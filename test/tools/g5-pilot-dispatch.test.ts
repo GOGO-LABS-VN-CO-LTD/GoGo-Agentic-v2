@@ -133,6 +133,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           const spki = pinKey.export({ format: 'der', type: 'spki' });
           return [{ spki, spki_digest: sha256(spki) }];
         }
+        if (statement.includes('v2.g5_worker_key_pin')) {
+          assert.deepEqual(parameters, [config.environmentId]);
+          return [{ spki_digest: sha256(issuer.publicKey.export({ format: 'der', type: 'spki' })) }];
+        }
         if (statement.includes('pg_try_advisory_lock')) return [{ locked: true }];
         if (statement.includes('pg_advisory_unlock')) return [];
         if (statement.includes('v2.control_grant')) return [{ allowed: !revoked || parameters?.[1] !== repo.grantId }];
@@ -190,7 +194,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   t.mock.method(PolicyGate.prototype, 'authorizeIn', () => Promise.resolve());
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
-    recovery: () => Promise.resolve(pool), journal, control: () => Promise.resolve(pool),
+    recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
     resolve(role) {
       const context = role === 'owner' ? ownerContext : workerSession;
       return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
@@ -383,7 +387,7 @@ void test('F-03 prepare refuses a shorter configured expiry for the same run', a
 void test('Fable F-01 requires an Owner signature bound to the goal, review, digest and expiry', async t => {
   const pilot = fixture(t, 'review');
   await assert.rejects(pilot.approve(), blocked('owner_approval_signature'));
-  await assert.rejects(pilot.approve(decision, signed(decision, generateKeyPairSync('ed25519').privateKey)),
+  await assert.rejects(pilot.approve(decision, signed(decision, issuer.privateKey)),
     blocked('owner_approval_signature'));
   for (const claims of [
     { ...decision, goalId: 'other-goal' },

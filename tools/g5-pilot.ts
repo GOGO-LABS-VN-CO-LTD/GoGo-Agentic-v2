@@ -12,7 +12,8 @@ import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSch
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
-import { g5OwnerSpkiDigest, readG5OwnerKey, requireG5OwnerKeyPin } from '../src/persistence/g5-owner-key.ts';
+import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5OwnerKey,
+  requireG5OwnerKeyPin, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal, genesis, Recovery } from '../src/persistence/journal.ts';
 import { PolicyDenied } from '../src/persistence/policy.ts';
 import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/principal-broker.ts';
@@ -78,6 +79,12 @@ export async function readPilotSecret(path: string): Promise<Buffer> {
   } finally { await file.close(); }
 }
 
+async function workerIssuer(config: PilotConfig): Promise<KeyObject> {
+  const path = config.dispatch?.attempt?.workerProofPublicKey;
+  requireCheck(path, 'worker_key_pin');
+  return parseG5WorkerPublicKey(await readPilotSecret(path));
+}
+
 export async function verifiedIdentity(config: PilotConfig, role: 'owner' | 'worker', pinnedKey?: KeyObject) {
   const binding = config.identities[role];
   async function readCommissionKey() {
@@ -130,9 +137,16 @@ export async function bootstrapPilot(admin: ConnectionPool, passwords: Record<st
   }));
 }
 
-export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, ownerKey: KeyObject) {
+export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, ownerKey: KeyObject, workerKey: KeyObject) {
   const scope = scopeKey(config.scope);
   await withConnection(pool, client => transaction(client, async sql => {
+    const ownerDigest = await check('owner_key_pin', () => Promise.resolve(g5OwnerSpkiDigest(ownerKey)));
+    const workerDigest = await check('worker_key_pin', () => {
+      requireCheck(workerKey, 'worker_key_pin');
+      const workerSpkiDigest = g5WorkerSpkiDigest(workerKey);
+      requireCheck(workerSpkiDigest !== ownerDigest, 'worker_key_pin');
+      return Promise.resolve(workerSpkiDigest);
+    });
     await sql.query('SET LOCAL ROLE v2_provision');
     await sql.query('INSERT INTO v2.deployment (environment_id,policy_digest) VALUES ($1,$2) ON CONFLICT DO NOTHING',
       [config.environmentId, config.policyDigest]);
@@ -140,12 +154,20 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
     requireCheck(deployment.rows[0]?.environment_id === config.environmentId
       && deployment.rows[0].policy_digest === config.policyDigest, 'deployment_binding');
     await check('owner_key_pin', async () => {
-      const pin = [config.environmentId, g5OwnerSpkiDigest(ownerKey), ownerKey.export({ format: 'der', type: 'spki' })];
+      const pin = [config.environmentId, ownerDigest, ownerKey.export({ format: 'der', type: 'spki' })];
       await sql.query(`INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)
         ON CONFLICT DO NOTHING`, pin);
       await sql.query(`UPDATE v2.g5_owner_key_pin SET spki=$3
         WHERE singleton AND spki IS NULL AND environment_id=$1 AND spki_digest=$2`, pin);
       await requireG5OwnerKeyPin(sql, config.environmentId, ownerKey);
+    });
+    await check('worker_key_pin', async () => {
+      await sql.query(`INSERT INTO v2.g5_worker_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)
+        ON CONFLICT (singleton) DO UPDATE SET spki=EXCLUDED.spki
+        WHERE g5_worker_key_pin.spki IS NULL AND g5_worker_key_pin.environment_id=EXCLUDED.environment_id
+          AND g5_worker_key_pin.spki_digest=EXCLUDED.spki_digest`,
+      [config.environmentId, workerDigest, workerKey.export({ format: 'der', type: 'spki' })]);
+      await requireG5WorkerKeyPin(sql, config.environmentId, workerKey);
     });
 
     const [kind, root, workspace, product] = scopeParts(config.scope);
@@ -325,6 +347,10 @@ export function identityResolver(config: PilotConfig, app: ConnectionPool, journ
 
 export async function readPilotReadiness(config: PilotConfig, app: ConnectionPool, observer: ConnectionPool) {
   const { journal, head } = await readyCustody(config, app, observer);
+  await check('worker_key_pin', async () => {
+    const key = await workerIssuer(config);
+    await withConnection(observer, sql => requireG5WorkerKeyPin(sql, config.environmentId, key));
+  });
   const resolve = identityResolver(config, app, journal, observer, true);
   const owner = await resolve('owner');
   const worker = await resolve('worker');
@@ -383,7 +409,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         return pool(url.href, max);
       });
       return await runPilotDispatch(config, {
-        resolve: identityResolver(config, app, journal, observer), journal,
+        resolve: identityResolver(config, app, journal, observer), journal, observer,
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
       }, [command, ...args.slice(2)]);
@@ -394,6 +420,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       await verifiedIdentity(config, 'worker');
       return key;
     });
+    const workerKey = await check('worker_key_pin', () => workerIssuer(config));
     const pin = await check('inventory_pin', async () => {
       const pin = await readBrainInventoryPin(testInventoryPinPath);
       requireCheck(pin.environmentId === config.environmentId, 'inventory_environment');
@@ -432,14 +459,15 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
           GRANT USAGE ON SCHEMA v2 TO g5_doctor;
           GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required, brain_inventory_proof_id,
             registry_incarnation) ON v2.recovery_gate TO g5_doctor;
-          GRANT SELECT (singleton, environment_id, spki_digest, spki) ON v2.g5_owner_key_pin TO g5_doctor
+          GRANT SELECT (singleton, environment_id, spki_digest, spki) ON v2.g5_owner_key_pin TO g5_doctor;
+          GRANT SELECT (singleton, environment_id, spki_digest) ON v2.g5_worker_key_pin TO g5_doctor, g5_exec_app
         `)));
         await check('app_login', () => requireG5AppLogin(app));
         await check('recovery_commission', async () => {
           const state = await gateState(recovery);
           if (state.is_open) await requireCommittedInventoryPin(admin, state, pin);
         });
-        await check('provision', () => provisionPilot(pool(provisionUrl.href), config, ownerKey));
+        await check('provision', () => provisionPilot(pool(provisionUrl.href), config, ownerKey, workerKey));
         await check('temporal_config', () => renderTemporalConfig(config.temporal, readPilotSecret));
         const head = await check('recovery_commission', () =>
           recoverPilot(config, admin, recovery, pool(verifierUrl.href), testInventoryPinPath));

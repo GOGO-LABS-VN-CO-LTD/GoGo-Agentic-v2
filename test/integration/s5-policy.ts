@@ -472,8 +472,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
-  // The pilot control and doctor logins are outside the v2_app principal matrix.
-  g5_owner_key_pin: rule(none),
+  // The named pilot logins are outside the v2_app principal matrix.
+  g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
   goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),

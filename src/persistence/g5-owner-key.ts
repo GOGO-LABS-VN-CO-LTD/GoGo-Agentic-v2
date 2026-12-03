@@ -13,7 +13,32 @@ const approvalProof = z.strictObject({
 
 export function g5OwnerSpkiDigest(key: KeyObject): string {
   if (key.type !== 'public' || key.asymmetricKeyType !== 'ed25519') throw new Error('g5_owner_key_type');
+  return g5SpkiDigest(key);
+}
+
+function g5SpkiDigest(key: KeyObject): string {
   return sha256(key.export({ format: 'der', type: 'spki' }));
+}
+
+export function parseG5WorkerPublicKey(pem: Buffer): KeyObject {
+  const publicPem = pem.toString('utf8');
+  if (!/^-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=]+\r?\n-----END PUBLIC KEY-----(?:\r?\n)?$/u.test(publicPem)) {
+    throw new Error('g5_worker_key_type');
+  }
+  const key = createPublicKey(publicPem);
+  g5WorkerSpkiDigest(key);
+  return key;
+}
+
+export function g5WorkerSpkiDigest(key: KeyObject): string {
+  if (key.type !== 'public' || key.asymmetricKeyType !== 'ed25519') throw new Error('g5_worker_key_type');
+  return g5SpkiDigest(key);
+}
+
+export async function requireG5WorkerKeyPin(sql: Sql, environmentId: string, key: KeyObject): Promise<void> {
+  const { rows } = await sql.query('SELECT spki_digest FROM v2.g5_worker_key_pin WHERE singleton AND environment_id=$1',
+    [id.parse(environmentId)]);
+  if (rows.length !== 1 || rows[0]?.spki_digest !== g5WorkerSpkiDigest(key)) throw new Error('g5_worker_key_pin');
 }
 
 export async function requireG5OwnerKeyPin(sql: Sql, environmentId: string, key: KeyObject): Promise<void> {

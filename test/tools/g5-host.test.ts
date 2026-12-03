@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +10,7 @@ const hostScript = 'deploy/g5/host/g5-host.sh';
 const network = 'g5rt-pg';
 const pgdataVolume = 'g5rt-pgdata';
 const pgSecretVolume = 'g5rt-pgsecret';
+const configVolume = 'g5rt-temporal-config';
 const pgLogin = 'g5_bootstrap';
 
 function fixture(t: TestContext) {
@@ -88,6 +89,8 @@ export const Connection = { lazy(options) {
     writeFileSync(join(secrets, store + '.password'), 'fixture-secret', { mode: 0o600 });
   }
   writeFileSync(join(bootstrap, 'pg-superuser.password'), 'fixture-secret', { mode: 0o600 });
+  const stagedPgSecret = join(root, 'pg-superuser.password');
+  writeFileSync(stagedPgSecret, 'fixture-secret', { mode: 0o400 });
   for (const name of [pgdataVolume, pgSecretVolume]) writeFileSync(join(root, name + '.volume'), '');
   writeFileSync(join(root, 'pg-volume-state'), 'ready');
   writeFileSync(witness, '{}\n', { mode: 0o600 });
@@ -140,7 +143,7 @@ export const Connection = { lazy(options) {
     assert.doesNotMatch(output, /fixture-secret/u);
     return { status: result.status, output, events, docker };
   }
-  return { run, root, pg, savePg, vmDisk, bootstrap, secrets, outside, config, configure, dynamic, yaml };
+  return { run, root, pg, savePg, vmDisk, bootstrap, secrets, outside, config, configure, dynamic, yaml, stagedPgSecret };
 }
 
 void test('prepare refuses custody escapes and rejects drift before sending any credential', t => {
@@ -199,6 +202,59 @@ void test('prepare emits owner and ACL checks and revokes PUBLIC inside the reco
     (verb === 'volume' && subcommand === 'create' && args.some(arg => [pgdataVolume, pgSecretVolume].includes(arg)))), false);
   assert.equal(result.events.some(([kind, name]) => kind === 'stage' && name === 'pg-superuser.password'), false);
   assert.ok(result.docker.some(([verb, subcommand, name]) => verb === 'volume' && subcommand === 'rm' && name === 'schema-volume'));
+});
+
+void test('prepare rejects invalid bootstrap password metadata on initialized PGDATA before using PG', t => {
+  const f = fixture(t);
+  // A stopped PG must stay stopped, and no administrative SQL or secret staging may run.
+  f.pg.State.Running = false;
+  f.savePg();
+  chmodSync(f.stagedPgSecret, 0o644);
+  const assertRefusal = (env?: NodeJS.ProcessEnv) => {
+    const result = f.run('prepare', env);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /invalid PG bootstrap password custody in VM volume/u);
+    assert.equal(result.docker.some(([verb, ...args]) => verb === 'start' || verb === 'exec' || args.includes('-i')), false);
+    assert.equal(result.events.some(([kind]) => kind === 'sql'), false);
+  };
+
+  assertRefusal();
+  chmodSync(f.stagedPgSecret, 0o400);
+  assertRefusal({ FIXTURE_PG_SECRET_OWNER: '998:999' });
+  assertRefusal({ FIXTURE_PG_SECRET_OWNER: '999:998' });
+  rmSync(f.stagedPgSecret);
+  assertRefusal();
+  const target = join(f.root, 'regular-password');
+  writeFileSync(target, 'fixture-secret', { mode: 0o400 });
+  symlinkSync(target, f.stagedPgSecret);
+  assertRefusal();
+  rmSync(f.stagedPgSecret);
+  mkdirSync(f.stagedPgSecret, { mode: 0o400 });
+  assertRefusal();
+});
+
+void test('start-temporal rejects running and stopped config volume consumers before streaming any config', t => {
+  const f = fixture(t);
+  writeFileSync(join(f.root, configVolume + '.volume'), '');
+  const consumer = join(f.root, 'other.json');
+  for (const Running of [true, false]) {
+    writeFileSync(consumer, JSON.stringify([{ State: { Running }, Mounts: [{ Type: 'volume', Name: configVolume }] }]));
+    const result = f.run('start-temporal');
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /Temporal config volume is mounted by another container/u);
+    assert.equal(result.docker.some(([verb]) => ['run', 'create', 'start'].includes(verb!)), false);
+    assert.equal(existsSync(f.dynamic), false);
+  }
+
+  for (const [env, error] of [
+    [{ FIXTURE_CONTAINER_LIST_FAIL: '1' }, /list containers for Temporal config volume/u],
+    [{ FIXTURE_MOUNT_INSPECT_FAIL: 'other' }, /inspect container mounts for Temporal config volume/u],
+  ] as const) {
+    const result = f.run('start-temporal', env);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, error);
+    assert.equal(result.docker.some(([verb]) => ['run', 'create', 'start'].includes(verb!)), false);
+  }
 });
 
 void test('start-temporal rejects PG image, PGDATA and configured or live port drift before mounting credentials', t => {
@@ -289,5 +345,7 @@ void test('start-temporal waits for SERVING and fails on bounded health timeouts
   const drift = f.run('start-temporal');
   assert.equal(drift.status, 1, drift.output);
   assert.match(drift.output, /staged config differs/u);
+  assert.equal(drift.events.some(([kind]) => kind === 'stage' || kind === 'health'), false);
+  assert.equal(drift.docker.some(([verb]) => verb === 'start' || verb === 'create'), false);
   assert.deepEqual(result.events.filter(([name]) => name.startsWith('health')), [health, health, close]);
 });

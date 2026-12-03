@@ -82,7 +82,7 @@ function contains(root: string, path: string) {
   return fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot);
 }
 
-async function custodyPaths(custody: PilotConfig['custody'], vmDisk: string[] | undefined, account: UserInfo<string>) {
+async function custodyPaths(custody: PilotConfig['custody'], vmDisk: readonly string[] | undefined, account: UserInfo<string>) {
   const denials = join(custody.directory, 'denials.jsonl');
   await requirePilotCustody(custody, account);
   await requirePilotCustody({ ...custody, witness: denials }, account);
@@ -203,7 +203,7 @@ async function vmDiskRoots(path: string) {
   requireAbsolute(path);
   const target = await realpath(path);
   requireValid((await stat(target)).isDirectory());
-  return [resolve(path), target];
+  return [resolve(path), target] as const;
 }
 
 async function workRootTarget(path: string): Promise<string> {
@@ -267,8 +267,13 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
   });
 
   // HOST_PGDATA identifies the host directory containing the VM disk, where Docker stores PGDATA.
-  const vmDisk = vmDiskPath ? await vmDiskRoots(vmDiskPath).catch(() => undefined) : undefined;
-  if (vmDisk) {
+  // Match prepare's g5rt path and its requirement that the profile directory resolve to itself.
+  const expectedPath = join(account.homedir, '.colima/_lima/colima-g5rt');
+  const expectedDisk = await vmDiskRoots(expectedPath).catch(() => undefined);
+  const suppliedDisk = vmDiskPath ? await vmDiskRoots(vmDiskPath).catch(() => undefined) : undefined;
+  const vmDisk = expectedDisk?.[1] === expectedPath ? expectedDisk : undefined;
+  const matchedDisk = vmDisk && suppliedDisk?.[1] === vmDisk[1] ? suppliedDisk : undefined;
+  if (matchedDisk) {
     await check('host_pgdata', 'vm_disk_overlaps_work_or_invalid_work_root', async () => {
       const work = [join(account.homedir, 'work'), '/Users/gogo-exec/work'];
       for (const config of configs) {
@@ -276,9 +281,11 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
       }
       for (const path of work) requireAbsolute(path);
       const roots = [...work.map(path => resolve(path)), ...await Promise.all(work.map(workRootTarget))];
-      requireValid(vmDisk.every(disk => roots.every(workRoot =>
+      requireValid(matchedDisk.every(disk => roots.every(workRoot =>
         !contains(workRoot, disk) && !contains(disk, workRoot))));
     });
+  } else if (vmDisk && suppliedDisk) {
+    results.push(fail('host_pgdata', 'vm_disk_profile_mismatch'));
   } else {
     results.push(blocked('host_pgdata', 'host_vm_disk_unavailable'));
   }
@@ -290,7 +297,7 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
     await privateDirectory(dirname(custody.witness), account.uid);
     requireValid(await entry(custody.witness) === undefined && (await readdir(custody.directory)).length === 0);
     requireValid((await checkFile(custody.keyFile, account.uid)).size >= 32);
-    await custodyPaths(custody, vmDisk, account);
+    await custodyPaths(custody, matchedDisk ?? expectedDisk, account);
   });
 
   const inputs = await check('input_paths', 'invalid_path_or_permissions', async () => {

@@ -100,7 +100,7 @@ void test('F-03 first-run checklist refuses existing configs before writing eith
 });
 
 async function fixture(t: TestContext) {
-  const root = await fs.mkdtemp(join(os.tmpdir(), 'g5-preflight-'));
+  const root = await fs.realpath(await fs.mkdtemp(join(os.tmpdir(), 'g5-preflight-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const local = (path: string) => path.replaceAll('/Users/gogo-runtime/g5', root);
   const commission = JSON.parse(local(JSON.stringify(commissionTemplate))) as typeof commissionTemplate;
@@ -281,6 +281,36 @@ void test('custody checks initial witness, empty journal and HMAC length', async
   assert.equal(await run(), 'FAIL');
 });
 
+void test('preflight rejects a valid directory outside the work roots when it is not the g5rt VM disk', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  const other = join(f.root, 'other-disk');
+  const alias = join(f.root, 'disk-alias');
+  const keyFile = join(f.vmDisk, 'journal.hmac');
+  await f.write(keyFile, Buffer.alloc(32));
+  const originalKey = f.commission.custody.keyFile;
+  f.commission.custody.keyFile = f.doctor.custody.keyFile = keyFile;
+  await f.save();
+  await fs.mkdir(other, { mode: 0o700 });
+  await fs.symlink(other, alias, 'dir');
+  for (const disk of [other, alias]) {
+    const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+    assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
+      { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_profile_mismatch' });
+    assert.equal(statusOf(results, 'custody'), 'FAIL');
+  }
+
+  f.commission.custody.keyFile = f.doctor.custody.keyFile = originalKey;
+  await f.save();
+  await fs.unlink(alias);
+  await fs.symlink(f.vmDisk, alias, 'dir');
+  const results = await preflight([f.commissionPath, f.doctorPath, alias], () => Promise.resolve({
+    status: 'PASS', name: 'postgres', reason: 'fixture',
+  }));
+  assert.equal(statusOf(results, 'host_pgdata'), 'PASS');
+  assert.equal(statusOf(results, 'postgres'), 'PASS');
+});
+
 void test('preflight blocks credentials when the VM disk overlaps a work root', async t => {
   const f = await fixture(t);
   f.asRuntime();
@@ -289,18 +319,22 @@ void test('preflight blocks credentials when the VM disk overlaps a work root', 
   const runtimeDisk = join(f.work, 'runtime-disk');
   const alias = join(f.root, 'disk-alias');
   for (const path of [execWork, dispatchWork, runtimeDisk]) await fs.mkdir(path, { mode: 0o700 });
-  await fs.symlink(runtimeDisk, alias, 'dir');
+  await fs.symlink(f.vmDisk, alias, 'dir');
   const realpath = fs.realpath;
   t.mock.method(fs, 'realpath', (path: string) => realpath(path === '/Users/gogo-exec/work' ? execWork : path));
   syncBuiltinESMExports();
 
-  for (const disk of [f.work, runtimeDisk, alias, execWork, f.root]) {
+  for (const disk of [f.work, runtimeDisk, execWork, f.root]) {
     const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
     assert.equal(statusOf(results, 'host_pgdata'), 'FAIL');
   }
   f.doctor.dispatch.worktreeRoot = dispatchWork;
   await f.save();
-  assert.equal(statusOf(await preflight(f.args, noProbe), 'host_pgdata'), 'FAIL');
+  for (const disk of [f.vmDisk, alias]) {
+    const results = await preflight([f.commissionPath, f.doctorPath, disk], noProbe);
+    assert.deepEqual(results.find(result => result.name === 'host_pgdata'),
+      { status: 'FAIL', name: 'host_pgdata', reason: 'vm_disk_overlaps_work_or_invalid_work_root' });
+  }
 });
 
 void test('custody excludes the VM disk and both work roots through parent aliases', async t => {

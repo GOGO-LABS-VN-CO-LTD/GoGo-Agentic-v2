@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [command, ...args] = process.argv.slice(2);
@@ -8,7 +9,17 @@ const network = process.env.PG_NETWORK!;
 const state = (name: string) => join(root, name);
 const log = (event: string, data: readonly string[] | string) =>
   appendFileSync(state('events'), JSON.stringify([event, data]) + '\n');
-type Inspect = [{ Image: string; State: { Running: boolean } }];
+type Inspect = [{ Image: string; State: { Running: boolean }; Mounts: { Name: string }[] }];
+const containerId = (name: string) => 'id-' + name;
+
+function runVolumeCheck(script: string, value: string, input?: Buffer) {
+  // Run the host kit's shell program against the fixture files. Only the VM
+  // identity, GNU stat metadata and volume paths are emulated.
+  const shims = ['id', 'stat'].map(verb => verb + '() { "$FIXTURE_NODE" "$FIXTURE_DRIVER" ' + verb + ' "$@"; }');
+  const result = spawnSync('/bin/sh', ['-ec', [...shims, script].join('\n'), '--', value], { input, encoding: 'utf8' });
+  assert.ifError(result.error);
+  process.exitCode = result.status ?? 1;
+}
 
 function docker() {
   log('docker', args);
@@ -42,11 +53,35 @@ function docker() {
         Options: {}, Containers: { pg: { Name: 'pg' } } }]));
       return;
     case 'container': {
+      if (subcommand === 'ls') {
+        assert.ok(args.includes('--quiet') && args.includes('--no-trunc'));
+        if (process.env.FIXTURE_CONTAINER_LIST_FAIL) process.exit(1);
+        for (const entry of readdirSync(root).filter(name => name.endsWith('.json'))) {
+          const [container] = JSON.parse(readFileSync(state(entry), 'utf8')) as Inspect;
+          if (args.includes('--all') || container.State.Running) console.log(containerId(entry.slice(0, -5)));
+        }
+        return;
+      }
       assert.equal(subcommand, 'inspect');
-      const name = state(last + '.json');
+      const container = last.replace(/^id-/u, '');
+      const name = state(container + '.json');
       if (!existsSync(name)) process.exit(1);
       const data = readFileSync(name, 'utf8');
-      console.log(args.includes('--format') ? String((JSON.parse(data) as Inspect)[0].State.Running) : data);
+      switch (args.includes('--format') ? option('--format') : undefined) {
+        case '{{.State.Running}}':
+          console.log(String((JSON.parse(data) as Inspect)[0].State.Running));
+          break;
+        case '{{.Id}}':
+          console.log(containerId(container));
+          break;
+        case '{{json .Mounts}}':
+          if (process.env.FIXTURE_MOUNT_INSPECT_FAIL === container) process.exit(1);
+          console.log(JSON.stringify((JSON.parse(data) as Inspect)[0].Mounts));
+          break;
+        default:
+          assert.ok(!args.includes('--format'));
+          console.log(data);
+      }
       return;
     }
     case 'volume': {
@@ -126,6 +161,13 @@ function docker() {
         console.log(readFileSync(state('pg-volume-state'), 'utf8'));
         return;
       }
+      if (option('--mount')?.includes('src=g5rt-pgsecret,dst=/run/secrets/pg,')) {
+        assert.ok(!args.includes('-i') && args.includes('sha256:pg-image'));
+        assert.equal(option('--user'), '0');
+        assert.match(option('--mount')!, /dst=\/run\/secrets\/pg,readonly,volume-nocopy$/u);
+        runVolumeCheck(args.at(-3)!, root);
+        return;
+      }
       assert.ok(args.includes('-i'));
       if (option('--user') === '0') {
         const [script, separator, name, owner, mode] = args.slice(-5);
@@ -137,7 +179,8 @@ function docker() {
         if (name?.startsWith('production')) {
           assert.equal(owner, '505:20');
           assert.equal(mode, '0600');
-          writeFileSync(state(name), payload);
+          rmSync(state(name), { force: true });
+          writeFileSync(state(name), payload, { mode: process.env.FIXTURE_CONFIG_UNREADABLE ? 0o000 : 0o600 });
         } else {
           assert.equal(owner, '999:999');
           assert.equal(mode, '0400');
@@ -148,8 +191,8 @@ function docker() {
       assert.equal(option('--user'), '505:20');
       assert.ok(args.includes('sha256:temporal-image'));
       assert.match(option('--mount')!, /src=g5rt-temporal-config,.*readonly/u);
-      assert.match(args.at(-3)!, /test -r "\$config" && test "\$\(stat -c "%u:%a" "\$config"\)" = "\$\(id -u\):600"/u);
-      if (process.env.FIXTURE_CONFIG_UNREADABLE || !readFileSync(state(last)).equals(readFileSync(0))) process.exit(1);
+      const script = args.at(-3)!.replace('/etc/temporal/config/', '$FIXTURE_STATE/');
+      runVolumeCheck(script, last, readFileSync(0));
       return;
     }
     default:
@@ -165,8 +208,15 @@ switch (command) {
     console.log(args[0] === '-un' ? 'gogo-runtime' : args[0] === '-g' ? '20' : '505');
     break;
   case 'stat':
-    assert.deepEqual(args.slice(0, -1), ['-f', '%u:%Lp']);
-    console.log('505:' + (statSync(args.at(-1)!).mode & 0o777).toString(8));
+    {
+      const mode = (statSync(args.at(-1)!).mode & 0o7777).toString(8);
+      if (args[0] === '-c' && args[1] === '%u:%g:%a') {
+        console.log((process.env.FIXTURE_PG_SECRET_OWNER ?? '999:999') + ':' + mode);
+      } else {
+        assert.ok((args[0] === '-c' && args[1] === '%u:%a') || (args[0] === '-f' && args[1] === '%u:%Lp'));
+        console.log('505:' + mode);
+      }
+    }
     break;
   case 'colima':
     assert.deepEqual(args, ['status', '--profile', 'g5rt']);

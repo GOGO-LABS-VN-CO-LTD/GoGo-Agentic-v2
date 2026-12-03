@@ -232,6 +232,16 @@ pg_volume_state() {
     ' -- "$pg_dest" || fail 'PGDATA volume is neither empty nor initialized with PG17'
 }
 
+# shellcheck disable=SC2016
+check_pg_bootstrap_secret() {
+  d run --rm --pull=never --network none --user 0 --entrypoint sh \
+    --mount "type=volume,src=$pg_secret,dst=$pg_secret_dest,readonly,volume-nocopy" "$pg_id" -ec '
+      password="$1/pg-superuser.password"
+      test -f "$password" && test ! -L "$password" &&
+        test "$(stat -c "%u:%g:%a" "$password")" = "999:999:400"
+    ' -- "$pg_secret_dest" >/dev/null || fail 'invalid PG bootstrap password custody in VM volume'
+}
+
 prepare() {
   : "${G5_BOOTSTRAP_LOGIN:?set the PG bootstrap login}" "${G5_RUNTIME_DB:?set the dedicated runtime DB name}"
   : "${TEMPORAL_SECRETS_DIR:?set the schema tool secret directory}"
@@ -281,6 +291,8 @@ prepare() {
     private_file "$password" || fail 'bootstrap password custody'
     check_pg false
     stage_file "$pg_secret" pg-superuser.password 999:999 0400 "$password"
+  else
+    check_pg_bootstrap_secret
   fi
   start pg
   check_pg true
@@ -433,6 +445,22 @@ JS
   ) || fail 'Temporal gRPC health did not reach SERVING at 127.0.0.1:7233 within 60s'
 }
 
+check_temporal_config_mounts() (
+  # Include stopped containers, whose mounts would become accessible on restart.
+  containers=$(d container ls --all --quiet --no-trunc) || fail 'list containers for Temporal config volume'
+  while IFS= read -r container; do
+    [ -n "$container" ] && [ "$container" != "$1" ] || continue
+    mounts=$(d container inspect --format '{{json .Mounts}}' "$container") ||
+      fail 'inspect container mounts for Temporal config volume'
+    node -e '
+      const mounts = JSON.parse(process.argv[1]) ?? [];
+      if (!Array.isArray(mounts) || mounts.some(mount => mount.Name === process.argv[2])) process.exitCode = 1;
+    ' -- "$mounts" "$config_volume" 2>/dev/null || fail 'Temporal config volume is mounted by another container or mounts are invalid'
+  done <<EOF
+$containers
+EOF
+)
+
 start_temporal() {
   : "${COMMISSION_CONFIG:?set the commission JSON path}"
   pg_settings
@@ -483,8 +511,11 @@ JS
   network existing
   pg_volumes
   check_pg true
+  temporal_id=''
   if exists g5-temporal; then
     temporal_exists=true
+    temporal_id=$(d container inspect --format '{{.Id}}' g5-temporal) || fail 'read Temporal container ID'
+    [ -n "$temporal_id" ] || fail 'missing Temporal container ID'
     [ -f "$dynamic" ] || fail 'existing Temporal dynamic config missing'
   else
     temporal_exists=false
@@ -496,6 +527,7 @@ JS
   if [ "$temporal_exists" = true ]; then
     check_container g5-temporal "$server_id" 7233 7233 "$temporal_mounts" "$entry" "$args" false "$server_user"
   fi
+  check_temporal_config_mounts "$temporal_id"
   if [ ! -e "$dynamic" ] && [ ! -L "$dynamic" ]; then
     (set -C; printf '{}\n' >"$dynamic")
   fi

@@ -87,6 +87,25 @@ class DiagnosticDockerLauncher extends DockerLauncher {
   }
 }
 
+function lastBuildStep(progress: string) {
+  const names = new Map<string, string>();
+  let last: { vertex: string; step: string; status: string } | 'unobserved' = 'unobserved';
+  for (const line of progress.split(/\r?\n/)) {
+    const match = /^(#\d+) (.+)$/.exec(line);
+    if (!match) continue;
+    const [, vertex = '', detail = ''] = match;
+    if (/^(?:\[|exporting |importing |resolving |building )/.test(detail)) {
+      names.set(vertex, detail.replace(/[^ -~]/g, '?').slice(0, 160));
+    }
+    const step = names.get(vertex);
+    if (step) {
+      const status = /^(DONE|CACHED|ERROR|CANCELED)(?:[: ]|$)/.exec(detail)?.[1] ?? 'in_progress';
+      last = { vertex, step, status };
+    }
+  }
+  return last;
+}
+
 void test('LangGraph and Docker launcher isolation, fairness and quarantine', { timeout: 540_000 }, async t => {
   const graph = await loadGraph();
   let count = 0;
@@ -121,8 +140,15 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   });
   const images = new Map<string, string>();
   for (const [target, tag] of Object.entries(tags)) {
-    await run(['build', '-f', 'deploy/reasoning/Dockerfile', '--build-arg', `NODE_BASE=${NODE_BASE}`,
-      '--target', target, '-t', tag, '.'], 120_000);
+    const started = performance.now();
+    const result = await docker(['build', '--progress=plain', '-f', 'deploy/reasoning/Dockerfile',
+      '--build-arg', `NODE_BASE=${NODE_BASE}`, '--target', target, '-t', tag, '.'], { timeout: 120_000 });
+    if (result.code !== 0 || result.interrupted) {
+      assert.fail(`Docker build --target ${target} ${JSON.stringify({
+        code: result.code, timedOut: result.timedOut ?? false, interrupted: result.interrupted ?? false,
+        elapsed_ms: Math.round(performance.now() - started), last: lastBuildStep(result.stderr ?? ''),
+      })}`);
+    }
     images.set(target, await run(['image', 'inspect', '--format', '{{.Id}}', tag]));
   }
   const image = images.get('stub') ?? assert.fail('stub image missing');

@@ -71,5 +71,22 @@ jobs:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
+      - name: Prepare KVM for the G5 guest
+        id: g5-kvm
+        continue-on-error: true
+        run: |
+          test -s protected/tools/trusted-admission/guest-image.json
+          if [[ ! -w /dev/kvm ]]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sudo udevadm settle
+          fi
+          test -w /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Run guest-like checks
+        env:
+          GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
         run: node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"

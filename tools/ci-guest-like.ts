@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { observeSuite } from './trusted-admission/gate.ts';
+import { guestResult, observeSuite, parseGuestFailure, requireGuestImage, runGuest } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 
 const checkout = '/checkout';
@@ -56,22 +56,6 @@ try {
 }
 SWC_PREFLIGHT
 "$@" || exit 1`;
-
-const telegramStartup = String.raw`
-node --input-type=commonjs - <<'TELEGRAM_STARTUP'
-const { spawnSync } = require('node:child_process');
-const preload = '--import=tsx --import=file://${checkout}/test/integration/fixtures/telegram-once-config.ts';
-const env = { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, preload].filter(Boolean).join(' ') };
-for (const [tool, args] of [['npm', ['--version']], ['node', ['-e', '']]]) {
-  const started = performance.now();
-  // A stalled preload may ignore SIGTERM. The startup diagnostics must yield to the suite.
-  const result = spawnSync(tool, args, { env, stdio: 'ignore', timeout: 5_000, killSignal: 'SIGKILL' });
-  const elapsed = Math.round(performance.now() - started);
-  console.error('telegram startup %s elapsed_ms=%d exit=%s', tool, elapsed,
-    result.error?.code ?? result.status ?? result.signal ?? 'unknown');
-}
-TELEGRAM_STARTUP
-exec "$@"`;
 
 const offlineProbe = String.raw`
 failed=0
@@ -160,7 +144,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
   const v2 = stage === 'v2';
   const slot = stage === 'slot' || v2;
   const script = command.at(-1);
-  const dockerBuild = script === 'test:launcher:it' || script === 'test:g5-stop:it';
+  const dockerBuild = script === 'test:launcher:it';
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
@@ -180,6 +164,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
     ...(v2 ? ['TMPDIR=/tmp'] : []),
+    ...(slot && script === 'test:it' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];
@@ -192,8 +177,7 @@ export function guestInstallArgs(config: Container) {
 export function guestSlotArgs(config: Container, script: string, daemon?: IsolatedDaemon) {
   const npm = ['npm', '--ignore-scripts', 'run', '--silent', script];
   if (script === 'check') return containerArgs(config, 'v2', ['sh', '-ec', v2Preflight, '--', ...npm]);
-  const command = script === 'test:it' ? ['sh', '-c', telegramStartup, '--', ...npm] : npm;
-  return containerArgs(config, 'slot', command, daemon);
+  return containerArgs(config, 'slot', npm, daemon);
 }
 
 function run(tool: string, args: string[]) {
@@ -310,6 +294,41 @@ function readJson(directory: string, path: string): unknown {
   return JSON.parse(readFileSync(join(directory, path), 'utf8'));
 }
 
+function runG5Guest(gate: z.infer<typeof policySchema>['roster'][number], admission: string,
+  candidate: string, head: string, fixtureImage: string) {
+  let image;
+  try {
+    image = requireGuestImage(readJson(admission, 'guest-image.json'));
+    if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
+  } catch (error) {
+    console.error(`${gate.slot} BLOCKED: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+
+  try {
+    // The Actions checkout is shallow and its HEAD was checked before dispatch. Pack only that exact revision.
+    const pack = execFileSync('git', ['pack-objects', '--stdout', '--revs'], {
+      cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    const { tap, status } = runGuest(image, { head, pack, script: gate.script, g5FixtureImage: fixtureImage });
+    console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
+    if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
+    const failure = parseGuestFailure(status);
+    if (failure?.head === head) throw new Error(`guest supervisor step=${failure.step} exit=${failure.exit}`);
+    const observation = guestResult(head, gate, status, tap);
+    if (observation.kind !== 'tap' || observation.directPassed < 12) {
+      throw new Error('G5 requires all 12 supervised stop subtests');
+    }
+    console.log(`${gate.slot} PASS`);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
+    console.error(`${gate.slot} FAIL: ${message.replace(/[\r\n]/g, ' ').slice(0, 512)}`);
+    return false;
+  }
+}
+
 function main(protectedPath: string, candidatePath: string, head: string) {
   const trusted = resolve(protectedPath);
   const candidate = resolve(candidatePath);
@@ -376,6 +395,10 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     let daemon: IsolatedDaemon | undefined;
     let daemonError: unknown;
     for (const gate of roster) {
+      if (gate.slot === 'integration-g5-stop') {
+        if (!runG5Guest(gate, admission, candidate, head, nodeImage.ref)) unsuccessful = true;
+        continue;
+      }
       if (gate.kind === 'tap' && !daemonAttempted) {
         daemonAttempted = true;
         try {

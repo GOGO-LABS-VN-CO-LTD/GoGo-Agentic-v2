@@ -13,8 +13,10 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 type Job = {
   if: string;
   'runs-on': string;
+  'timeout-minutes': number;
   env: { CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
-  steps: { uses?: string; with?: Record<string, unknown>; run?: string }[];
+  steps: { uses?: string; with?: Record<string, unknown>; run?: string; id?: string;
+    env?: Record<string, string>; 'continue-on-error'?: boolean }[];
   needs?: string | string[];
 };
 type Workflow = {
@@ -92,6 +94,19 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
+void test('G5 KVM preparation uses the protected pin and leaves other slots runnable on failure', () => {
+  const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
+  const setup = job.steps.at(-2) ?? assert.fail('missing KVM preparation');
+  assert.equal(setup.id, 'g5-kvm');
+  assert.equal(setup['continue-on-error'], true);
+  for (const command of ['protected/tools/trusted-admission/guest-image.json', 'test -w /dev/kvm',
+    'qemu-system-x86 qemu-utils xorriso', 'echo "ready=true" >> "$GITHUB_OUTPUT"']) {
+    assert.ok(setup.run?.includes(command), command);
+  }
+  assert.equal(job.steps.at(-1)?.env?.GUEST_LIKE_KVM_READY, '${{ steps.g5-kvm.outputs.ready }}');
+  assert.equal(job['timeout-minutes'], 30);
+});
+
 void test('F-01 dispatch selects only first-parent develop history', t => {
   const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
   const select = job.steps.find(step => step.run?.includes('checkout --detach'))?.run ?? assert.fail('missing selection');
@@ -159,11 +174,12 @@ void test('container commands enforce offline install and read-only guest slots'
     buildx: '/stage/docker-buildx', scratch: '/stage/scratch', dockerHome: '/home/node',
   };
   const install = guestInstallArgs(config);
-  const { roster } = policySchema.parse(JSON.parse(
+  const policy = policySchema.parse(JSON.parse(
     readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8'),
   ));
+  const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 9);
+  assert.equal(slots.length, 8);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {
@@ -204,7 +220,7 @@ void test('container commands enforce offline install and read-only guest slots'
       assert.deepEqual(tmpfs(args), [nonExecutableTmp]);
       assert.ok(!args.some(arg => arg.includes('/v2-tmp')));
       const expectedTmpfs = [nonExecutableTmp];
-      if (gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
+      if (gate.slot === 'integration-launcher') {
         expectedTmpfs.push('/home/node/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700');
       }
       assert.deepEqual(tmpfs(guestSlotArgs(config, gate.script, daemon)), expectedTmpfs, gate.slot);

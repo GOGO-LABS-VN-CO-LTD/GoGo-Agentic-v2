@@ -542,6 +542,7 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
     createPull: () => assert.fail('unexpected PR'),
   });
   const sql: Sql = { query: statement => {
+    if (statement.includes('FROM v2.goal_heads')) return Promise.resolve({ rowCount: 1, rows: [] });
     if (statement.includes('FOR UPDATE')) return Promise.resolve({ rowCount: Number(expired || released), rows: [] });
     if (statement.includes('SELECT body, lease_id')) return Promise.resolve({ rowCount: 0, rows: [] });
     if (statement.includes('INSERT INTO v2.action_intents')) return Promise.resolve({ rowCount: 1, rows: [] });

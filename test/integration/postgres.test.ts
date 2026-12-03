@@ -364,6 +364,13 @@ for (const boundary of ['before_launch', 'running', 'probe_lost', 'publish_dispa
   });
 }
 
+const { g5PilotDispatchCase, publicationCases } = await import('./g5-pilot-dispatch.ts');
+for (const boundary of publicationCases) {
+  void test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
+    skip: !optedIn, timeout: 240_000,
+  }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
+}
+
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
   timeout: 15 * 60_000,

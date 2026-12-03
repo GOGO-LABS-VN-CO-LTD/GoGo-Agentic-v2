@@ -14,6 +14,7 @@ import { scopeKey } from '../../persistence/postgres.ts';
 import type { Sql } from '../../persistence/postgres.ts';
 import type { ExecutionSuccess } from '../index.ts';
 import { WorkflowProjectionLag } from '../policy.ts';
+import { githubPublishDeadline } from './github-publish.ts';
 import type { SavedWorkManifest, SavedWorkStore, StoppedDenialReason } from './saved-work.ts';
 import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
@@ -41,6 +42,11 @@ class PublishDenied extends Error {
 }
 
 const finished = Object.freeze({ status: 'blocked', reason: 'execution_attempt_finished' } as const);
+const recoveryRequired = Object.freeze({ status: 'blocked', reason: 'publish_recovery_required' } as const);
+
+class PublishReadUnavailable extends Error {
+  constructor(cause: unknown) { super('publish_readback_unavailable', { cause }); }
+}
 
 function commitSavedFile(root: string, write: ExecutionWrite, saved: SavedWorkManifest, stagingRoot: string): string {
   const [file] = saved.files;
@@ -116,8 +122,7 @@ export class SandboxPublisher {
     const prior = this.#read(key);
     if (!prior && !stopped) {
       const disposition = cancellation && await runSql(cancellation.readDisposition);
-      return disposition === 'publish_recovery_required'
-        ? { status: 'blocked', reason: 'publish_recovery_required' } : undefined;
+      return disposition === 'publish_recovery_required' || disposition === 'published' ? recoveryRequired : undefined;
     }
     if (prior && prior.value.intent !== intent) throw new Error('publish_key_conflict');
     if (prior?.discarded) return finished;
@@ -136,13 +141,14 @@ export class SandboxPublisher {
         : { status: 'blocked' as const, reason };
     };
     const readAttempt = async (sql: Sql, sha: string) => {
-      const { rows: [row] } = await sql.query(`SELECT body, lease_id, lease_epoch::text FROM v2.delivery_attempts WHERE ${deliveryKey}`, delivery);
-      if (!row) return false;
+      const { rows: [row] } = await sql.query(`SELECT body, lease_id, lease_epoch::text, g5_publish_fenced
+        FROM v2.delivery_attempts WHERE ${deliveryKey}`, delivery);
+      if (!row) return undefined;
       if (row.lease_id !== binding.leaseId || Number(row.lease_epoch) !== binding.leaseEpoch
           || canonicalDigest(row.body) !== canonicalDigest({ version: 1, kind: 'g5_publish', intent, sha })) {
         throw new Error('publish_key_conflict');
       }
-      return true;
+      return { fenced: row.g5_publish_fenced === true };
     };
     const fence = { lockGoal: cancellation?.lockGoal ?? ((sql: Sql) =>
       sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE', delivery.slice(0, 2))) };
@@ -162,46 +168,94 @@ export class SandboxPublisher {
       const saved = store.read(binding, attemptId);
       await leases.recordStop(binding, current.stop, saved.evidenceRef);
     };
-    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof prepared>, durable: boolean) => {
+    const lockLease = (sql: Sql, inactive = false) => sql.query(`SELECT 1 FROM v2.leases
+      WHERE (scope_id,lease_id,epoch)=($1,$2,$3)${inactive
+    ? " AND (state='released' OR expires_at <= clock_timestamp())" : ''} FOR UPDATE`,
+    [delivery[0], binding.leaseId, binding.leaseEpoch]);
+    const lockedReadback = <T>(work: (sql: Sql) => Promise<T>) => runSql(async sql => {
+      await fence.lockGoal(sql);
+      return work(sql);
+    });
+    const readDispatch = async (sql: Sql) =>
+      (await sql.query(`SELECT 1 FROM v2.g5_publish_dispatches WHERE ${deliveryKey}`, delivery)).rowCount === 1;
+    const latestPreparation = (sha: string) => {
+      const latest = this.#read(key);
+      if (!latest || latest.discarded || latest.value.intent !== intent || latest.value.sha !== sha) {
+        throw new Error('publish_key_conflict');
+      }
+      return latest;
+    };
+    const saveReceipt = async (result: ExecutionSuccess, current: z.infer<typeof prepared>) => {
       const validated = receipt.parse(result);
-      if (durable) await runSql(sql => appendReceipt(sql, 'confirmed', canonicalDigest(validated)));
+      await lockedReadback(async sql => {
+        if (!(await lockLease(sql)).rowCount) throw new Error('publish_key_conflict');
+        const attempt = await readAttempt(sql, current.sha);
+        if (!attempt || attempt.fenced && !await readDispatch(sql)) throw new Error('publish_key_conflict');
+        const latest = latestPreparation(current.sha);
+        if ((!latest.pullDispatched && !latest.receipt)
+            || latest.receipt && canonicalDigest(latest.receipt) !== canonicalDigest(validated)) {
+          throw new Error('publish_readback_conflict');
+        }
+        await appendReceipt(sql, 'confirmed', canonicalDigest(validated));
+      });
       this.#ledger(db => db.prepare('UPDATE g5_publish SET receipt=? WHERE key=?').run(JSON.stringify(validated), key));
       await releaseStopped(current);
       return validated;
     };
 
+    const readRemote = async <T>(work: () => Promise<T>, operation: 'connect' | 'http' = 'http') => {
+      try { return await githubPublishDeadline(work, operation); }
+      catch (error) { throw new PublishReadUnavailable(error); }
+    };
+    const recoverRead = (error: PublishReadUnavailable) => {
+      const latest = this.#read(key);
+      return !!(latest?.pushDispatched || latest?.pullDispatched || latest?.receipt)
+        || error.cause instanceof Error && error.cause.message === 'github_publish_timeout';
+    };
+    const connect = () => readRemote(() => this.connect(target), 'connect');
     const observe = async (remote: PublishRemote, sha: string) => {
-      const actual = await remote.readRef(ref);
-      const pulls = await remote.findPulls(head, base);
+      const actual = await readRemote(() => remote.readRef(ref));
+      const pulls = await readRemote(() => remote.findPulls(head, base));
       if ((actual !== null && actual !== sha) || pulls.length > 1 || pulls.some(pull => pull.sha !== sha)
           || (pulls.length > 0 && actual !== sha)) throw new Error('publish_readback_conflict');
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
+    const recordAbsence = async (sql: Sql, current: z.infer<typeof prepared>) => {
+      const latest = latestPreparation(current.sha);
+      const attempt = await readAttempt(sql, current.sha);
+      if (latest.pushDispatched || latest.pullDispatched || latest.receipt
+          || cancellation && ((attempt && !attempt.fenced) || await readDispatch(sql))) return false;
+      if (attempt) {
+        const denial = store.readDiffDenial(binding, attemptId);
+        await appendReceipt(sql, 'absent', denial?.publishObservation === 'no_dispatch' ? denial.evidenceRef.digest
+          : canonicalDigest({ intent, sha: current.sha, dispatched: false }));
+      }
+      return true;
+    };
     const assertNotCancelled = async (sql: Sql) => {
       if (await cancellation?.blocksMutation(sql)) throw new AttemptCancelled();
     };
-    // Commit the write-ahead marker on a second connection while the mutation transaction
-    // holds the Goal and lease. A failed remote call can roll back that transaction.
-    const markDispatch = () => runSql(sql => sql.query(`INSERT INTO v2.g5_publish_dispatches
-      (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
-      ON CONFLICT DO NOTHING`, delivery));
     const finishCancellation = async () => {
       const latest = this.#read(key);
       if (latest && latest.value.intent !== intent) throw new Error('publish_key_conflict');
       const disposition = cancellation && await runSql(cancellation.readDisposition);
-      if (disposition === 'publish_recovery_required' && (!latest || latest.discarded)) {
-        return { status: 'blocked' as const, reason: 'publish_recovery_required' };
+      const reconcile = disposition === 'publish_recovery_required' || disposition === 'published'
+        || latest?.pushDispatched || latest?.pullDispatched || latest?.receipt;
+      if (reconcile) {
+        if (!latest || latest.discarded) return recoveryRequired;
+        try {
+          const { result } = await observe(await connect(), latest.value.sha);
+          return result ? saveReceipt(result, latest.value) : recoveryRequired;
+        } catch (error) {
+          if (error instanceof PublishReadUnavailable) return recoveryRequired;
+          throw error;
+        }
       }
       if (latest && !latest.discarded) {
-        const durable = await runSql(sql => readAttempt(sql, latest.value.sha));
-        if (latest.pushDispatched || latest.pullDispatched || latest.receipt || disposition === 'publish_recovery_required') {
-          const { result } = await observe(await this.connect(target), latest.value.sha);
-          if (!result) return { status: 'blocked' as const, reason: 'publish_recovery_required' };
-          return saveReceipt(result, latest.value, durable);
-        }
-        if (durable) await runSql(sql => appendReceipt(sql, 'absent',
-          canonicalDigest({ intent, sha: latest.value.sha, dispatched: false })));
+        const absent = await lockedReadback(async sql =>
+          !!(await lockLease(sql)).rowCount && await recordAbsence(sql, latest.value));
+        if (!absent) return recoveryRequired;
       }
       const stop = stopped?.receipt ?? (latest && !latest.discarded ? latest.value.stop : undefined);
       if (stop?.outcome === 'verified_stopped') {
@@ -219,25 +273,24 @@ export class SandboxPublisher {
       return { status: 'blocked' as const, reason: 'execution_attempt_cancelled' };
     };
     if (cancellation && await runSql(cancellation.blocksMutation)) return finishCancellation();
-    const lockInactiveLease = (sql: Sql) => sql.query(`SELECT 1 FROM v2.leases
-      WHERE (scope_id,lease_id,epoch)=($1,$2,$3) AND (state='released' OR expires_at <= clock_timestamp()) FOR UPDATE`,
-    [delivery[0], binding.leaseId, binding.leaseEpoch]);
     const denyPrepared = async (current: z.infer<typeof prepared>, reason: 'approval_required' | 'publish_base_changed',
       branchPresent = false) => {
-      await runSql(async sql => {
-        const lock = await sql.query(`SELECT 1 FROM v2.leases WHERE (scope_id,lease_id,epoch)=($1,$2,$3) FOR UPDATE`,
-          [delivery[0], binding.leaseId, binding.leaseEpoch]);
-        const latest = this.#read(key);
-        if (!lock.rowCount || !latest || latest.discarded || latest.value.intent !== intent
-            || latest.value.sha !== current.sha || (!branchPresent && latest.pushDispatched) || latest.pullDispatched || latest.receipt) {
-          throw new Error('publish_recovery_required');
-        }
+      const recorded = await lockedReadback(async sql => {
+        if (!(await lockLease(sql)).rowCount) return false;
+        const latest = latestPreparation(current.sha);
+        const attempt = await readAttempt(sql, current.sha);
+        if (await cancellation?.blocksMutation(sql) || latest.pullDispatched || latest.receipt
+            || !branchPresent && (latest.pushDispatched
+              || cancellation && ((attempt && !attempt.fenced) || await readDispatch(sql)))) return false;
         const denial = store.recordExecutionDenial(binding, attemptId, current.stop, reason,
           branchPresent ? 'branch_present' : 'no_dispatch');
-        if (!branchPresent && await readAttempt(sql, current.sha)) await appendReceipt(sql, 'absent', denial.evidenceRef.digest);
-        // A confirmed branch without a PR is still a remote effect. Lease release fences that delivery as unknown.
+        if (!branchPresent && attempt) await appendReceipt(sql, 'absent', denial.evidenceRef.digest);
+        // Lease release fences an observed branch without a PR as unknown.
+        return true;
       });
-      return finishDenial(current.stop, reason, true);
+      if (!recorded) return recoveryRequired;
+      const result = await finishDenial(current.stop, reason, true);
+      return branchPresent && cancellation ? recoveryRequired : result;
     };
     const existingDenial = () => {
       const saved = store.readDiffDenial(binding, attemptId);
@@ -255,54 +308,53 @@ export class SandboxPublisher {
     const denial = existingDenial();
     if (denial) return denial;
 
-    let durable = prior ? await runSql(sql => readAttempt(sql, prior.value.sha)) : false;
+    let durable = !!(prior && await runSql(sql => readAttempt(sql, prior.value.sha)));
     let connected: PublishRemote | undefined;
-    if (prior && !durable && !prior.pushDispatched && !prior.pullDispatched && !prior.receipt) {
-      const recovery = await runSql(async sql => {
-        if (!(await lockInactiveLease(sql)).rowCount) return;
-        const latest = this.#read(key);
-        if (!latest || latest.value.intent !== intent) throw new Error('publish_key_conflict');
-        if (latest.discarded) return 'finished';
-        // Preparation and dispatch both hold the lease fence. Recheck after any concurrent transaction ends.
-        if (await readAttempt(sql, latest.value.sha)) return 'durable';
-        if (latest.pushDispatched || latest.pullDispatched || latest.receipt) return;
-        const { actual } = await observe(await this.connect(target), latest.value.sha);
-        if (actual !== null) throw new Error('publish_readback_conflict');
-        return 'absent';
-      });
-      if (recovery === 'finished') return finished;
-      if (recovery === 'absent') {
-        // Keep the stop evidence replayable until the release commits. The tombstone carries only the intent.
-        await finishDenial(prior.value.stop, 'execution_attempt_finished', true);
-        const value = discarded.parse({ intent, status: 'discarded' });
-        this.#ledger(db => db.prepare('UPDATE g5_publish SET prepared=? WHERE key=?').run(JSON.stringify(value), key));
-        return finished;
-      }
-      durable = recovery === 'durable';
-    }
-    // Read back durable deliveries before the mutation fence. Older callers only have SQLite dispatch evidence.
-    if (prior && (durable || prior.pullDispatched || prior.receipt)) {
-      connected = await this.connect(target);
-      const { actual, result } = await observe(connected, prior.value.sha);
-      if (prior.receipt && (!result || canonicalDigest(result) !== canonicalDigest(prior.receipt))) {
-        throw new Error('publish_readback_missing');
-      }
-      if (result) return saveReceipt(result, prior.value, durable);
-      if (durable && actual === null && !prior.pushDispatched && !prior.pullDispatched) {
-        const absent = await runSql(async sql => {
-          // Wait for any in-flight mutation before checking its write-ahead dispatch markers.
-          const fenced = await lockInactiveLease(sql);
-          if (!fenced.rowCount) return false;
-          const latest = this.#read(key);
-          if (!latest || latest.discarded || latest.value.intent !== intent || latest.pushDispatched
-              || latest.pullDispatched || latest.receipt) return false;
-          await appendReceipt(sql, 'absent', canonicalDigest({ intent, sha: prior.value.sha, dispatched: false }));
-          return true;
-        });
-        if (absent) {
-          return finishDenial(prior.value.stop, 'execution_attempt_finished', true);
+    let observation: Awaited<ReturnType<typeof observe>> | undefined;
+    try {
+      if (prior && !durable && !prior.pushDispatched && !prior.pullDispatched && !prior.receipt) {
+        const inactive = await lockedReadback(async sql => !!(await lockLease(sql, true)).rowCount);
+        if (inactive) {
+          connected = await connect();
+          const { actual } = await observe(connected, prior.value.sha);
+          const outcome = await lockedReadback(async sql => {
+            if (!(await lockLease(sql, true)).rowCount) return;
+            const latest = this.#read(key);
+            if (latest?.discarded && latest.value.intent === intent) return 'finished';
+            latestPreparation(prior.value.sha);
+            if (await readAttempt(sql, prior.value.sha)) return 'durable';
+            if (actual !== null) throw new Error('publish_readback_conflict');
+            if (await recordAbsence(sql, prior.value)) return 'absent';
+          });
+          if (outcome === 'finished') return finished;
+          if (outcome === 'absent') {
+            // Preserve stop evidence until the release commits.
+            await finishDenial(prior.value.stop, 'execution_attempt_finished', true);
+            const value = discarded.parse({ intent, status: 'discarded' });
+            this.#ledger(db => db.prepare('UPDATE g5_publish SET prepared=? WHERE key=?').run(JSON.stringify(value), key));
+            return finished;
+          }
+          durable = outcome === 'durable';
         }
       }
+      if (prior && (durable || prior.pushDispatched || prior.pullDispatched || prior.receipt)) {
+        connected ??= await connect();
+        observation = await observe(connected, prior.value.sha);
+        if (prior.receipt && (!observation.result || canonicalDigest(observation.result) !== canonicalDigest(prior.receipt))) {
+          throw new Error('publish_readback_missing');
+        }
+        if (observation.result) return saveReceipt(observation.result, prior.value);
+        if (durable && observation.actual === null && !prior.pushDispatched && !prior.pullDispatched) {
+          const absent = await lockedReadback(async sql => !!(await lockLease(sql, true)).rowCount && await recordAbsence(sql, prior.value));
+          if (absent) return finishDenial(prior.value.stop, 'execution_attempt_finished', true);
+        }
+      }
+    } catch (error) {
+      if (error instanceof PublishReadUnavailable) {
+        if (recoverRead(error)) return recoveryRequired;
+        throw error.cause;
+      }
+      throw error;
     }
 
     let current: z.infer<typeof prepared>;
@@ -360,67 +412,67 @@ export class SandboxPublisher {
       }
       throw error;
     }
-    let completed: ExecutionSuccess;
+    const claimDispatch = (step: 'push' | 'pull') => leases.withMutation(binding, async (guard, sql) => {
+      await assertNotCancelled(sql);
+      const latest = latestPreparation(current.sha);
+      if (latest.receipt || latest.pullDispatched || step === 'push' && latest.pushDispatched
+          || store.readDiffDenial(binding, attemptId)) return false;
+      const attempt = await readAttempt(sql, current.sha);
+      if (!attempt) throw new Error('publish_key_conflict');
+      if (cancellation && !attempt.fenced && !latest.pushDispatched) return false;
+      const saved = store.read(binding, attemptId);
+      store.assertEvidence(binding, saved.evidenceRef, current.stop);
+      await assertApproval(sql);
+      await guard.assertHeld();
+      if (cancellation) {
+        const marker = await sql.query(`INSERT INTO v2.g5_publish_dispatches
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
+          ON CONFLICT DO NOTHING`, delivery);
+        // A PostgreSQL-only marker from an interrupted older dispatcher permits readback only.
+        if (marker.rowCount !== 1 && !latest.pushDispatched) return false;
+      }
+      // A failed PostgreSQL commit burns the SQLite marker. Only a successful commit authorizes I/O.
+      const column = step === 'push' ? 'push_dispatched' : 'pull_dispatched';
+      return this.#ledger(db => db.prepare(`UPDATE g5_publish SET ${column}=1 WHERE key=? AND ${column}=0`).run(key).changes === 1);
+    }, undefined, fence);
+
     let branchPresent = false;
     try {
-      completed = await leases.withMutation(binding, async (guard, sql) => {
-        await assertNotCancelled(sql);
-        if (store.readDiffDenial(binding, attemptId)) throw new Error('publish_recovery_required');
-        const saved = store.read(binding, attemptId);
-        store.assertEvidence(binding, saved.evidenceRef, current.stop);
-        const { sha, root } = current;
-        const remote = connected ?? await this.connect(target);
-        let observation = await observe(remote, sha);
-        const assertBase = async () => {
-          if (await remote.readRef(write.baseRef) !== write.baseSha) throw new PublishDenied('publish_base_changed');
-        };
-        if (!observation.actual) {
-          if (this.#read(key)?.pushDispatched) throw new Error('publish_push_unconfirmed');
-          await assertBase();
-          await assertApproval(sql);
-          await guard.assertHeld();
-          if (cancellation) {
-            await markDispatch();
-            await assertApproval(sql);
-            await guard.assertHeld();
-          }
-          this.#ledger(db => db.prepare('UPDATE g5_publish SET push_dispatched=1 WHERE key=?').run(key));
-          await dispatchResponse(() => remote.push(root, ref, null, sha));
-          observation = await observe(remote, sha);
-          if (!observation.actual) throw new Error('publish_push_unconfirmed');
-        }
-        if (!observation.result) {
-          branchPresent = observation.actual === sha;
-          if (this.#read(key)?.pullDispatched) throw new Error('publish_pr_unconfirmed');
-          await assertBase();
-          if (await remote.readRef(ref) !== sha) throw new Error('publish_readback_conflict');
-          await assertApproval(sql);
-          await guard.assertHeld();
-          if (cancellation) {
-            await markDispatch();
-            await assertApproval(sql);
-            await guard.assertHeld();
-          }
-          this.#ledger(db => db.prepare('UPDATE g5_publish SET pull_dispatched=1 WHERE key=?').run(key));
-          await dispatchResponse(() => remote.createPull(head, base));
-          observation = await observe(remote, sha);
-        }
-        if (!observation.result) throw new Error('publish_pr_unconfirmed');
-        return observation.result;
-      }, undefined, fence);
+      const { sha, root } = current;
+      const remote = connected ?? await connect();
+      observation ??= await observe(remote, sha);
+      const assertBase = async () => {
+        if (await readRemote(() => remote.readRef(write.baseRef)) !== write.baseSha) throw new PublishDenied('publish_base_changed');
+      };
+      if (!observation.actual) {
+        await assertBase();
+        if (!await claimDispatch('push')) return recoveryRequired;
+        await dispatchResponse(() => githubPublishDeadline(() => remote.push(root, ref, null, sha), 'push'));
+        observation = await observe(remote, sha);
+        if (!observation.actual) return recoveryRequired;
+      }
+      if (!observation.result) {
+        branchPresent = observation.actual === sha;
+        await assertBase();
+        if (await readRemote(() => remote.readRef(ref)) !== sha) throw new Error('publish_readback_conflict');
+        if (!await claimDispatch('pull')) return recoveryRequired;
+        await dispatchResponse(() => githubPublishDeadline(() => remote.createPull(head, base), 'http'));
+        observation = await observe(remote, sha);
+      }
+      return observation.result ? saveReceipt(observation.result, current) : recoveryRequired;
     } catch (error) {
       if (error instanceof AttemptCancelled) return finishCancellation();
+      if (error instanceof PublishReadUnavailable) {
+        if (recoverRead(error)) return recoveryRequired;
+        throw error.cause;
+      }
       const replay = existingDenial();
       if (replay) return replay;
       if (error instanceof WorkflowProjectionLag) return { status: 'blocked', reason: error.message };
       const reason = error instanceof PolicyDenied ? 'approval_required'
         : error instanceof PublishDenied && error.reason === 'publish_base_changed' ? error.reason : undefined;
-      const latest = this.#read(key);
-      if (reason && latest && (branchPresent || !latest.pushDispatched) && !latest.pullDispatched && !latest.receipt) {
-        return denyPrepared(current, reason, branchPresent);
-      }
+      if (reason) return denyPrepared(current, reason, branchPresent);
       throw error;
     }
-    return saveReceipt(completed, current, true);
   }
 }

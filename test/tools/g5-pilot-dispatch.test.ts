@@ -79,6 +79,20 @@ void test('G5 Owner cancels the exported scheduler attempt and replays the decis
   assert.ok(!audit.includes(manifestRequest.attemptId) && !audit.includes('owner-cancel'));
 });
 
+void test('#288 Owner cancel replay returns reconciled publish with the original correlation', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { requestFile } = await pilot.attempt('export') as { requestFile: string };
+  const request = G5ManifestSchema.shape.request.parse(JSON.parse(readFileSync(requestFile, 'utf8')));
+  const command = ['cancel-attempt', path.goalId, request.attemptId, canonicalDigest(request), 'owner-cancel-publish'];
+  pilot.observePublish('unknown');
+  const recovery = await pilot.cancel(command);
+  assert.partialDeepStrictEqual(recovery, { status: 'publish_recovery_required', correlationId: command[4] });
+  assert.deepEqual(await pilot.cancel(command), recovery);
+  pilot.observePublish('confirmed');
+  assert.deepEqual(await pilot.cancel(command), { ...recovery, status: 'published' });
+});
+
 void test('G5 cancellation after a negative poll prevents publish-ready inventory', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();

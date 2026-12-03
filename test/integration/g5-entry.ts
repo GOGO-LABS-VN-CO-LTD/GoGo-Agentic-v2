@@ -889,14 +889,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   if (variant === 'interrupted_cleanup') {
     await assert.rejects(first, /caller_interrupted_before_rm/);
-    await assert.rejects(submitExecution(request), /readback_unavailable/);
+    assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'publish_recovery_required' });
   } else {
     await Promise.race([removePending, first.then(() => assert.fail('caller finished before removal'))]);
     try {
       assert.deepEqual(await submitExecution(request), { status: 'busy', holder: run.executionRunId, epoch: request.leaseEpoch });
       assert.equal(removeCalls, 1);
     } finally { resumeRemove(); }
-    await assert.rejects(first, /readback_unavailable/);
+    assert.deepEqual(await first, { status: 'blocked', reason: 'publish_recovery_required' });
   }
 
   if (variant === 'expired_publish') await expire();

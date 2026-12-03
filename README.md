@@ -12,6 +12,42 @@ The [foundation records](docs/README.md) cover the TypeScript workspace, offline
 Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tools/ci-shards.ts` and the `integration` aggregate.
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
 
+### Goal CLI on the managed host
+
+In the staged release directory, run the following command as the host release owner.
+
+```sh
+npm run release:goal -- /path/to/host-binding.mts
+```
+
+This atomically installs the host module as `src/entry/goal-deployment.mts` and builds
+the staged release. Both `npm run goal` and the compiled entry
+`node dist/production/src/entry/goal.js` then use the installed binding.
+
+The host module exports a default factory returning `GoalCliDeployment`. Call
+`openGoalDeployment` from `./goal-services.ts` with the app PostgreSQL URI, Temporal address
+and namespace, pinned Ed25519 session public key, deployment policy, denial journal,
+grant resolver, artifact intake and the command authority for Owner approvals.
+Never embed a password-bearing PostgreSQL URI in the binding source. Read the URI at
+runtime from a host-owned secret file outside the release tree with mode `0600`.
+The build sets the compiled deployment module to mode `0600`.
+Subscribe to the Node diagnostics channel `gogo.goal.failure` in a trusted host
+preload and write its records to the host's private diagnostic sink.
+The CLI owns its PostgreSQL pool and Temporal connection. The binding's optional
+`close` releases resources opened by its factory. Module imports resolve from the
+installed location. The host controls the release directory and Node startup environment.
+
+The host session issuer signs the canonical JSON (version 1) of
+`{ channel: "cli", environmentId, externalId, sessionId, expiresAt }` for an
+authenticated, registered CLI session. Pass its short-lived
+`{ claims, signature }` proof on stdin as JSON, with the signature encoded as
+base64url. The private key stays with the issuer. The CLI verifies the proof
+before `PrincipalBroker` resolves the session against membership in the requested Product.
+
+```sh
+npm run goal -- --scope "$PRODUCT_JSON" status "$GOAL_ID" < "$SESSION_PROOF"
+```
+
 ### G4 Telegram cursor recovery
 
 A trusted host preload configures the Telegram binding for the Owner. Use

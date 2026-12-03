@@ -70,6 +70,7 @@ import { g5EntryVariants } from './g5-entry.ts';
 import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
+import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
@@ -345,6 +346,9 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   }
   return { lineage, sequence, token: orderState.cursor.token };
 }
+
+void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
+void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
 const optedIn = process.env.V2_PG_IT === '1';
 void test('#244 PG17 blank runtime commission and read-only doctor', {
@@ -1370,6 +1374,50 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await rm(directory, { recursive: true, force: true });
     }
   });
+  await t.test('#270 Goal executable commits, reads and approves through PostgreSQL', () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      const appUri = uri(databaseUri('postgres', 'app'));
+      const cliApp = postgresPool(appUri, 1);
+      const cliRuntime = postgresPool(uri(databaseUri('postgres', 'runtime_admin')), 1);
+      const cliRecovery = postgresPool(uri(databaseUri('postgres', 'recovery')), 1);
+      const verifier = postgresPool(uri(databaseUri('postgres', 'brain_inventory_verifier')), 1);
+      try {
+        await seed(db);
+        await restoreEmptyFixture(cliRecovery, verifier, journal);
+        const base = { postgresUri: appUri, head: await journal.head() };
+        await productBGoalCliCase(db, base);
+
+        const f = await reviewFixture('goal-cli-owner', [], plan.tasks,
+          { admin: db, app: cliApp, runtimeAdmin: cliRuntime, broker: fixtureBroker(cliApp, journal) });
+        const goalResource = { scope: gogo, kind: 'goal', resourceId: f.target.goalId } as const;
+        const approvalResource = { ...f.candidate.path, kind: 'approval', resourceId: f.candidate.path.planId, taskId: null } as const;
+        const refs = [
+          ['goal.read', 'read', goalResource],
+          ['owner_review.open', 'open', approvalResource],
+          ['owner_review.respond', 'respond', approvalResource],
+        ] as const;
+        const grantRef = ({ grantId, revision, revokeEpoch }: Grant) => ({ grantId, revision, revokeEpoch });
+        const grants: Record<string, ReturnType<typeof grantRef>> = {};
+        await provision(db, async sql => {
+          for (const [operation, action, resource] of refs) {
+            const grant = direct('goal-cli-' + operation, f.cli, f.cli, {
+              version: 1, capabilityId: 'goal-cli-owner-review', action, purpose: 'owner-review', exportAllowed: false, resource,
+            });
+            await storeGrant(sql, grant, f.cli);
+            grants[operation] = grantRef(grant);
+          }
+        });
+        const approval = f.grantFor(f.candidate, 'approve');
+        await ownerGoalCliCase(db, f.target, planDigest(f.candidate), { ...base, grants, review: {
+          candidate: f.candidate, digests: pinnedDigests,
+          decision: { grants: { ...grantSnapshot, grants: [approval] },
+            authorization: { capability: approval.capability, grant: grantRef(approval) } },
+        } });
+      } finally {
+        await Promise.all([cliApp, cliRuntime, cliRecovery, verifier].map(pool => pool.end()));
+      }
+    }));
+
   await t.test('S4a PostgreSQL ingress', async suite => {
     const name = 'v2_s4a_ingress';
     await inspect(host, sql => sql.query('CREATE DATABASE v2_s4a_ingress'));

@@ -119,13 +119,12 @@ export class Scheduler {
 
       const found = await findClaim(sql, scope, requestId);
       if (found) {
-        if (!found.preLease) return null;
         const { claim: prior } = found;
         const queue = queues.find(queue => samePlan(queue.path, prior.path)
           && queue.planDigest === prior.planDigest && queue.scopeEpoch === prior.scopeEpoch);
         if (!queue || (await currentPlan(sql, context, queue))?.approvalId !== prior.approvalId) return null;
         await this.checkClaim?.(sql);
-        return prior;
+        return found.preLease ? prior : null;
       }
 
       const ordered = queues.toSorted((a, b) => a.path.goalId < b.path.goalId ? -1 : 1);

@@ -468,7 +468,7 @@ const recovery056Manifest: ReadonlyMap<string, string> = new Map([
 
 const recovery057Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery056Manifest,
-  ['0057_scheduler_claim_lifecycle.sql', '152cfb34cebb2d7180600d0b3323f21619d8675e5f192ae7f348ef33919e0068'],
+  ['0057_scheduler_claim_lifecycle.sql', 'cf7c6d05683cd4e7b3e52d7ef3000c81f83f39d7b718a9b02865882cfbf05541'],
 ]);
 
 const registryRecoveryCuts = {

@@ -205,6 +205,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
   for (const column of columns) {
     const key = `${table}.${column.name}`;
     const { name, type } = column;
+    // Pre-lease claims use database defaults and have no lifecycle binding.
+    if (table === 'scheduler_claims' && !column.notnull) continue;
     if (name === 'scope_id') row[name] = scopeKey(scope);
     else if (name === 'body' || name === 'canonical_bytes') continue;
     // usage_ledger allows one record per kind and invocation: the probe row is the settlement.

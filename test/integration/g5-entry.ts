@@ -43,7 +43,7 @@ import { fields } from './temporal-fixture.ts';
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
-  'legacy_claim_upgrade', 'concurrent_claim_submissions', 'material_replan_replay', 'stop_authority_mismatch'] as const;
+  'legacy_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch'] as const;
 
 export async function assertG5CancellationStop(inventory: string, request: ExecutionRequest, uncertain: boolean) {
   const files = (await readdir(inventory)).filter(file => file.endsWith('.json'));
@@ -873,61 +873,6 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.equal(outcomes.filter(result => result === 'committed').length, 1);
     assert.deepEqual(outcomes.filter(result => result !== 'committed'),
       appUri ? ['lost_at_binding'] : [{ status: 'denied', reason: 'approval_required' }]);
-    assert.deepEqual(fake.calls, []);
-    return;
-  }
-  if (variant === 'material_replan_replay') {
-    // Seed the persisted result of material replan and Owner approval. The
-    // scheduler claim suite exercises the replan command that writes this state.
-    const path = { ...plan.path, planId: 'g5-replacement-plan' };
-    const replacement = { ...plan, path, revision: plan.revision + 1, scopeEpoch: plan.scopeEpoch + 1,
-      tasks: plan.tasks.map(task => ({ ...task, path: { ...path, taskId: task.path.taskId } })) };
-    const planBinding = { path, planDigest: planDigest(replacement), scopeEpoch: replacement.scopeEpoch };
-    assert.ok(ownerGrant.kind === 'direct');
-    const replacementGrant = { ...ownerGrant, grantId: 'g5-replacement-approval-grant', expiresAt: '2999-01-01T00:00:00Z',
-      capability: { ...ownerGrant.capability, resource: { ...ownerGrant.capability.resource, ...path, resourceId: path.planId } } };
-    await provision(admin, sql => storeGrant(sql, replacementGrant, seedOwner));
-    const nextApproval = ApprovalSchema.parse({ ...approval, ...planBinding, planRevision: replacement.revision,
-      approvalId: 'g5-replacement-approval', commandId: 'g5-approve-replacement', authorization: grantRef(replacementGrant.grantId) });
-    const nextEvent = EventSchema.parse({ ...event, sequence: 2, eventId: nextApproval.commandId, commandId: nextApproval.commandId,
-      scopeEpoch: replacement.scopeEpoch,
-      reference: { evidenceId: nextApproval.approvalId, revision: 1, digest: canonicalDigest(nextApproval) } });
-    await withConnection(admin, client => transaction(client, async sql => {
-      const replacementKeys = [...keys.slice(0, 2), path.planId];
-      await sql.query(`INSERT INTO v2.plan_versions(scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [...replacementKeys, replacement.revision, planBinding.planDigest, replacement, planBytes(replacement)]);
-      await sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', [...replacementKeys, run.taskId]);
-      await sql.query('INSERT INTO v2.inbox VALUES ($1,$2,$3,$3,$4,$5,$6,$7)',
-        [...keys.slice(0, 2), nextApproval.commandId, owner.actorId, owner.principalId, canonicalDigest(nextApproval), nextEvent]);
-      await sql.query('INSERT INTO v2.outbox(scope_id,goal_id,sequence,command_id,event_id,body) VALUES ($1,$2,2,$3,$3,$4)',
-        [...keys.slice(0, 2), nextApproval.commandId, nextEvent]);
-      await sql.query(`INSERT INTO v2.approvals
-        (scope_id,goal_id,plan_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
-        VALUES ($1,$2,$3,$4,$4,$5,$6,2,$7)`,
-      [...replacementKeys, nextApproval.approvalId, nextApproval.commandId, nextApproval.planDigest, nextApproval]);
-      await sql.query(`UPDATE v2.goal_heads SET admission_open=false,plan_id=$3,scope_epoch=$4,revision=$5,sequence=2,workflow_sequence=2
-        WHERE (scope_id,goal_id)=($1,$2)`, [...replacementKeys, replacement.scopeEpoch, replacement.revision]);
-      await sql.query("UPDATE v2.scheduler_claims SET disposition='superseded' WHERE (scope_id,request_id)=($1,$2)",
-        [scope, scheduled.requestId]);
-    }));
-    await principals.transactions.run(context, { purpose: 'command', action: 'read', order: { ...order, sequence: 2 } },
-      async sql => {
-        assert.equal((await sql.query('UPDATE v2.goal_heads SET admission_open=true WHERE (scope_id,goal_id)=($1,$2)',
-          keys.slice(0, 2))).rowCount, 1);
-      });
-    const replacementClaim = await scheduler.claim(context, { queues: [planBinding] }, 'g5-replacement-request');
-    assert.ok(replacementClaim);
-    assert.equal(await scheduler.admit(context, replacementClaim), true);
-    const goalWrites = async () => (await withConnection(admin, sql => sql.query(`SELECT
-      (SELECT count(*)::int FROM v2.executions WHERE (scope_id,goal_id)=($1,$2)) AS executions,
-      (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id)=($1,$2)) AS leases,
-      (SELECT count(*)::int FROM v2.delivery_attempts WHERE (scope_id,goal_id)=($1,$2)) AS effect_attempts,
-      (SELECT count(*)::int FROM v2.effect_receipts WHERE (scope_id,goal_id)=($1,$2)) AS effect_receipts`, keys.slice(0, 2)))).rows;
-    const before = await goalWrites();
-    assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
-    assert.deepEqual(await goalWrites(), before);
-    assert.deepEqual({ delivered, connections, pushes, creates }, { delivered: 0, connections: 0, pushes: 0, creates: 0 });
     assert.deepEqual(fake.calls, []);
     return;
   }

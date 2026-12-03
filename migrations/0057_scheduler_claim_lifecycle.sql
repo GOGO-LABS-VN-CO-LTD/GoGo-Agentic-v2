@@ -9,7 +9,7 @@ ALTER TABLE v2.scheduler_claims
   ADD COLUMN request_digest v2.digest,
   ADD COLUMN verified_stop_digest v2.digest,
   ADD CONSTRAINT scheduler_claim_disposition CHECK (
-    disposition IN ('active','abandoned','leased','cancelled','released','superseded')
+    disposition IN ('active','abandoned','leased','cancelled','released')
     AND num_nonnulls(run_id,attempt_id,session_id,lease_id,lease_epoch,worktree_id,request_digest) =
       CASE WHEN run_id IS NULL THEN 0 ELSE 7 END
     AND (run_id IS NOT NULL OR disposition NOT IN ('leased','cancelled','released'))
@@ -58,8 +58,6 @@ CREATE POLICY claim_control_head ON v2.goal_heads FOR SELECT TO v2_owner
   USING (v2.owned(scope_id,'command'));
 CREATE POLICY claim_control_head_lock ON v2.goal_heads FOR UPDATE TO v2_owner
   USING (v2.owned(scope_id,'command')) WITH CHECK (false);
-CREATE POLICY claim_replan_read ON v2.replan_decisions FOR SELECT TO v2_owner
-  USING (v2.owned(scope_id,'command'));
 CREATE POLICY claim_cancellation_read ON v2.g5_attempt_cancellations FOR SELECT TO v2_owner
   USING (v2.owned(scope_id,'command') OR v2.owned(scope_id,'dispatch'));
 CREATE POLICY claim_effect_attempt_read ON v2.delivery_attempts FOR SELECT TO v2_owner
@@ -176,35 +174,9 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION v2.supersede_scheduler_claims(target_scope text, target_goal v2.id, previous_plan v2.id,
-  replacement_plan v2.id, replacement_epoch v2.counter, decision v2.id)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-BEGIN
-  IF (v2.owned(target_scope,'command') AND v2.setting('role')='service'
-      AND v2.setting('channel')='worker' AND v2.setting('purpose')='planning') IS NOT TRUE
-      OR v2.lock_open_gate(v2.setting('watermark'),v2.setting('head')) IS NOT TRUE THEN
-    RAISE EXCEPTION 'scheduler_claim_replan_denied' USING ERRCODE='42501';
-  END IF;
-  -- Commands has already locked and advanced this head and recorded the material decision.
-  IF NOT EXISTS (SELECT 1 FROM v2.goal_heads h JOIN v2.replan_decisions d USING (scope_id,goal_id)
-    WHERE (h.scope_id,h.goal_id,h.plan_id,h.scope_epoch)=(target_scope,target_goal,replacement_plan,replacement_epoch)
-      AND NOT h.admission_open AND (d.plan_id,d.decision_id)=(previous_plan,decision)
-      AND d.body->>'impact'='material' AND d.body->>'replacementPlanId'=replacement_plan
-      AND (d.body->>'scopeEpoch')::bigint=replacement_epoch-1)
-    OR EXISTS (SELECT 1 FROM v2.leases WHERE (scope_id,goal_id)=(target_scope,target_goal) AND state<>'released') THEN
-    RAISE EXCEPTION 'scheduler_claim_replan_binding' USING ERRCODE='42501';
-  END IF;
-  UPDATE v2.scheduler_claims SET disposition='superseded'
-    WHERE (scope_id,goal_id,plan_id)=(target_scope,target_goal,previous_plan)
-      AND disposition IN ('active','leased');
-END
-$$;
-
 REVOKE ALL ON FUNCTION
   v2.bind_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id),
-  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest,v2.digest),
-  v2.supersede_scheduler_claims(text,v2.id,v2.id,v2.id,v2.counter,v2.id) FROM PUBLIC;
+  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest,v2.digest) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION
   v2.bind_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id),
-  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest,v2.digest),
-  v2.supersede_scheduler_claims(text,v2.id,v2.id,v2.id,v2.counter,v2.id) TO v2_app;
+  v2.reconcile_scheduler_claim(text,v2.id,v2.id,v2.id,v2.id,v2.digest,v2.id,v2.id,v2.id,v2.counter,v2.id,v2.digest,v2.digest) TO v2_app;

@@ -153,7 +153,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
         if (statement.includes('INSERT INTO v2.scheduler_claims')) {
           const [, goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id] = parameters!;
-          saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id };
+          saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id, disposition: 'active', unexpired: true };
           return [];
         }
         if (statement.includes('FROM v2.scheduler_claims')) return saved ? [saved] : [];
@@ -214,9 +214,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
   return {
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
-    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch)]),
+    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), 'pilot-dispatch-attempt']),
     attempt: (verb: string, ...args: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
-      [verb, path.goalId, approval.planDigest, String(epoch), ...args]),
+      [verb, path.goalId, approval.planDigest, String(epoch), 'pilot-dispatch-attempt', ...args]),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
     review: () => runPilotDispatch(deployment, host, ['review', path.goalId]),
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,

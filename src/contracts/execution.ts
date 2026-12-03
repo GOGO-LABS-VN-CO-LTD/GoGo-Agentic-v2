@@ -24,7 +24,7 @@ export function sandboxPublishArguments(write: ExecutionWrite, repositoryId: num
 }
 
 export const ExecutionRequestSchema = z.strictObject({
-  version, path: RunPathSchema, planDigest: digest, scopeEpoch: revision, approvalId: id, invocationId: id,
+  version, path: RunPathSchema, planDigest: digest, scopeEpoch: revision, approvalId: id, claimRequestId: id, invocationId: id,
   attemptId: id, reservationId: id, provider: ExecutionProviderSchema, role: ExecutionRoleSchema, sessionId: id,
   repositoryId: id, worktreeId: id, leaseId: id, leaseEpoch: revision, operation: ExecutionOperationSchema, write: ExecutionWriteSchema.optional(),
 });

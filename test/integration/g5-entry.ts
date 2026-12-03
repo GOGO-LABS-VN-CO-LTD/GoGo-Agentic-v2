@@ -37,7 +37,7 @@ import { fields } from './temporal-fixture.ts';
 
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
-  'usage_before_publish', 'usage_before_release'] as const;
+  'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment'] as const;
 
 export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'host_preload_descendant', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
@@ -51,6 +51,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
+  const reassignedDependency = variant === 'dependency_after_reassignment';
   const usageBeforePublish = variant === 'usage_before_publish';
   const usageBeforeRelease = variant === 'usage_before_release';
   const usageLag = usageBeforePublish || usageBeforeRelease;
@@ -84,7 +85,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const prerequisite = { ...writeTask, path: { ...task.path, taskId: 'prerequisite' }, allowedActions: [] };
   const plan = planAuthority(dependency
     ? [prerequisite, { ...writeTask, dependencies: [prerequisite.path.taskId] }]
-    : [writeTask]).plan;
+    : reassignedDependency ? [writeTask, { ...writeTask, path: { ...task.path, taskId: 'successor' },
+      dependencies: [writeTask.path.taskId] }] : [writeTask]).plan;
   plan.planning.repositories[0]!.installationId = String(target.installationId);
   const digest = planDigest(plan);
   const approval = ApprovalSchema.parse({ version: 1, canonicalizationVersion: 1, approvalId: 'approval-1',
@@ -94,7 +96,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const event = EventSchema.parse({ version: 1, path: { scope: gogo, goalId: run.goalId }, kind: 'approval',
     eventId: approval.commandId, commandId: approval.commandId, correlationId: approval.commandId, sequence: 1,
     scopeEpoch: 3, occurredAt: start, reference: { evidenceId: approval.approvalId, revision: 1, digest: canonicalDigest(approval) } });
-  const request = executionRequest({ planDigest: digest, repositoryId, worktreeId, write });
+  const request = executionRequest({ planDigest: digest, repositoryId, worktreeId, write,
+    claimRequestId: dependency ? 'g5-after-prerequisite-succeeds' : 'g5-schedule' });
   const agentGrant = grant(worker, { version: 1, capabilityId: 'g5-codex', purpose: 'execution', action: 'use', exportAllowed: false,
     resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } }, 'g5-codex-grant');
   const controlGrant = grant(owner, { version: 1, capabilityId: 'g5-goal-control', purpose: 'execution', action: 'control',
@@ -177,6 +180,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const scheduler = new Scheduler(principals.transactions);
   const queue = { path: plan.path, planDigest: digest, scopeEpoch: plan.scopeEpoch };
   const claim = (requestId: string) => scheduler.claim(context, { queues: [queue] }, requestId);
+  const expireClaim = (requestId: string) => withConnection(admin, sql => sql.query(
+    "UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second' WHERE (scope_id,request_id)=($1,$2)",
+    [scope, requestId]));
   const schedule = async () => {
     const scheduled = await claim('g5-schedule');
     assert.ok(scheduled);
@@ -389,7 +395,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     t.diagnostic('new subprocess replay: same PR/SHA, cumulative launch/push/PR 1/1/1');
     return;
   }
+  if (reassignedDependency) {
+    const original = await claim('g5-lost-worker');
+    assert.equal(original?.path.taskId, writeTask.path.taskId);
+    await expireClaim('g5-lost-worker');
+  }
   const scheduled = await schedule();
+  if (reassignedDependency) {
+    assert.equal(await claim('g5-lost-worker'), null);
+    assert.equal(await claim('g5-before-replacement-lease'), null);
+  }
   const commitVerify = async () => {
     const ownerContext = await resolveFixtureIdentity(app, seedOwner, journal);
     await verifyWithLag(principals, ownerContext, context, event.path, controlGrant.grantId);
@@ -634,6 +649,18 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   assert.equal(delivered, 0);
   assert.equal(fake.calls.length, 0);
+  if (variant === 'abandoned_before_lease') {
+    await expireClaim(scheduled.requestId);
+    const replacement = await claim('g5-replacement');
+    assert.deepEqual(replacement, { ...scheduled, requestId: 'g5-replacement' });
+    const result = await submitExecution(request);
+    const writes = await taskWrites();
+    t.diagnostic(JSON.stringify({ original: scheduled.requestId, replacement: replacement?.requestId, result, writes }));
+    assert.deepEqual(writes, { executions: 0, leases: 0, launch_intents: 0 },
+      'abandoned worker must not acquire the replacement worker\'s lease');
+    assert.deepEqual(result, { status: 'denied', reason: 'approval_required' });
+    return;
+  }
   if (variant === 'completed_before_lease') {
     await principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
       recordCompletedTask(sql, writeTask.path, queue));
@@ -794,6 +821,26 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const leases = await withConnection(admin, sql => sql.query('SELECT state FROM v2.leases WHERE lease_id=$1', [request.leaseId]));
     assert.deepEqual(leases.rows, [{ state: 'released' }]);
     assert.equal(fake.calls.length, 0);
+    return;
+  }
+  if (reassignedDependency) {
+    const published = await submitExecution(request);
+    assert.equal(published.status, 'published');
+    assert.deepEqual(await submitExecution(request), published);
+    assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    const { rows } = await withConnection(admin, sql => sql.query(`SELECT state, run_id, launch_intent
+      FROM v2.leases WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`, [...keys, run.taskId]));
+    assert.deepEqual(rows, [{ state: 'released', run_id: request.path.executionRunId, launch_intent: request.attemptId }]);
+    await expireClaim(scheduled.requestId);
+    assert.equal(await claim('g5-after-release'), null, 'lease history still fences T and release does not complete T');
+    const complete = (completion: Parameters<typeof recordCompletedTask>[2]) =>
+      principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
+        recordCompletedTask(sql, writeTask.path, completion));
+    await complete({ ...queue, planDigest: hash });
+    await complete({ ...queue, scopeEpoch: queue.scopeEpoch - 1 });
+    assert.equal(await claim('g5-after-wrong-success'), null);
+    await complete(queue);
+    assert.equal((await claim('g5-after-bound-success'))?.path.taskId, 'successor');
     return;
   }
   const first = submitExecution(request);

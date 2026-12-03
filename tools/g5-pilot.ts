@@ -54,7 +54,7 @@ const loginNames = {
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
-const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 5, revoke: 4, export: 5, attest: 6, receipt: 5, reconcile: 5 };
+const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 6, revoke: 4, export: 6, attest: 7, receipt: 6, reconcile: 6 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {

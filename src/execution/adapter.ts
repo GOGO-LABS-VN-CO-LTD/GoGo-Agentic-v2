@@ -173,11 +173,12 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         plan.approvalCapabilityId, grantPolicyVersion, path.goalId]);
       if (live.rows[0]?.allowed !== true) fail();
       if (mode === 'lease') {
-        const { planDigest, scopeEpoch, approvalId } = expected;
+        const { planDigest, scopeEpoch, approvalId, claimRequestId } = expected;
         const claim = await sql.query(`SELECT 1 FROM v2.scheduler_claims
           WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)
-            AND (plan_digest,scope_epoch,approval_id)=($5,$6,$7)`,
-        [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId]);
+            AND (plan_digest,scope_epoch,approval_id,request_id)=($5,$6,$7,$8)
+            AND disposition='active' AND expires_at > clock_timestamp()`,
+        [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId, claimRequestId]);
         if (claim.rowCount !== 1 || (await completedTasks(sql, plan, planDigest, path.taskId)).has(path.taskId)) fail();
       }
       if (lag > 0) {

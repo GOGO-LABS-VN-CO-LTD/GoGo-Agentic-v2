@@ -1,14 +1,15 @@
 import { randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema, StopResultSchema } from '../src/contracts/execution.ts';
 import { ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
-import type { TaskPath } from '../src/contracts/scope.ts';
+import type { Scope } from '../src/contracts/scope.ts';
+import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import { G5ManifestSchema, G5WorkerProofSchema } from '../src/entry/g5-attempt-contracts.ts';
 import type { G5Manifest, G5WorkerClaims } from '../src/entry/g5-attempt-contracts.ts';
@@ -34,18 +35,18 @@ const sha = z.string().regex(/^[a-f0-9]{40}$/u);
 const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
 const workerProofMaxTtlMs = 10 * 60_000;
 
-export function attemptIds(task: TaskPath) {
+export function attemptIds(scope: Scope, requestId: string) {
   return {
-    executionRunId: canonicalDigest({ task, kind: 'g5-pilot-run' }),
-    invocationId: canonicalDigest({ task, kind: 'g5-pilot-invocation' }),
-    attemptId: canonicalDigest({ task, kind: 'g5-pilot-attempt' }),
-    reservationId: canonicalDigest({ task, kind: 'g5-pilot-reservation' }),
-    leaseId: canonicalDigest({ task, kind: 'g5-pilot-lease' }),
+    executionRunId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-run' }),
+    invocationId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-invocation' }),
+    attemptId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-attempt' }),
+    reservationId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-reservation' }),
+    leaseId: canonicalDigest({ scope, requestId, kind: 'g5-pilot-lease' }),
   };
 }
 
-function paths(settings: Settings, goalId: string) {
-  const directory = join(settings.tenantRoot, 'g5-attempts', goalId);
+function paths(settings: Settings, scope: Scope, requestId: string) {
+  const directory = join(settings.tenantRoot, 'g5-attempts', canonicalDigest({ scope, requestId }));
   return { directory, manifestFile: join(directory, 'manifest.json'), requestFile: join(directory, 'request.json'),
     proofFile: join(directory, 'worker.json') };
 }
@@ -78,9 +79,13 @@ async function checkPaths(settings: Settings, directory: string, create: boolean
   };
   requirePilot(!inside(settings.worktreeRoot, top) && !inside(top, settings.worktreeRoot), 'attempt_directory_custody');
   for (const path of [top, directory]) {
-    if (create) await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
+    if (create) {
+      await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      const parent = await open(dirname(path), constants.O_RDONLY | constants.O_NOFOLLOW);
+      try { await parent.sync(); } finally { await parent.close(); }
+    }
     await checkDirectory(path);
   }
 }
@@ -110,6 +115,18 @@ async function writeOnce(directory: string, path: string, value: unknown) {
   } finally { await rm(temporary, { force: true }); }
 }
 
+export async function rememberClaimRequest(settings: Settings, queue: SchedulerRequest['queues'][number], requestId: string) {
+  const { directory } = paths(settings, queue.path.scope, requestId);
+  await checkPaths(settings, directory, true);
+  return withAttemptLock(directory, async () => {
+    const file = join(directory, 'claim.json');
+    const expected = { queue, requestId };
+    await writeOnce(directory, file, expected);
+    requirePilot(canonicalDigest(await readJson(file)) === canonicalDigest(expected), 'claim_request_binding');
+    return requestId;
+  });
+}
+
 export function isolationFor({ request, workspace, queueId }: G5Manifest) {
   return ExecutionIsolationSchema.parse({
     version: 1, scope: request.path.scope, queueId, credentialId: workspace.credentialRef,
@@ -128,7 +145,8 @@ function bindingFor(manifest: G5Manifest) {
 }
 
 export async function exportAttempt(settings: Settings, manifest: G5Manifest, ensureBinding: () => Promise<void>) {
-  const { directory, manifestFile, requestFile } = paths(settings, manifest.request.path.goalId);
+  const { path, claimRequestId } = manifest.request;
+  const { directory, manifestFile, requestFile } = paths(settings, path.scope, claimRequestId);
   await checkPaths(settings, directory, true);
   return withAttemptLock(directory, async () => {
     await writeOnce(directory, manifestFile, manifest);
@@ -142,8 +160,8 @@ export async function exportAttempt(settings: Settings, manifest: G5Manifest, en
   });
 }
 
-export async function readAttempt(settings: Settings, goalId: string) {
-  const { directory, manifestFile, requestFile } = paths(settings, goalId);
+export async function readAttempt(settings: Settings, scope: Scope, requestId: string) {
+  const { directory, manifestFile, requestFile } = paths(settings, scope, requestId);
   await checkPaths(settings, directory, false);
   const manifest = G5ManifestSchema.parse(await readJson(manifestFile));
   requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(requestFile))) === canonicalDigest(manifest.request),
@@ -153,7 +171,8 @@ export async function readAttempt(settings: Settings, goalId: string) {
 
 export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,
   expiresAt: string, signer: NonNullable<PilotAttemptPorts['sign']>, observer: ConnectionPool) {
-  const { directory, proofFile } = paths(settings, manifest.request.path.goalId);
+  const { path, claimRequestId } = manifest.request;
+  const { directory, proofFile } = paths(settings, path.scope, claimRequestId);
   const { externalId } = config.identities.worker;
   requirePilot(context.sessionId === manifest.request.sessionId && sameSubject(context.principal.subject, manifest.subject),
     'attempt_worker_binding');

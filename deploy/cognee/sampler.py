@@ -153,6 +153,7 @@ def main():
     check.add_argument("control", type=Path, help="control JSON with window, monotonicWindowMs, lifecycle, marks, down and topologyDigest")
     check.add_argument("stage_events", type=Path, help="control JSON array of bound ingest/rebuild start/end events (monoMs)")
     check.add_argument("cap", type=Path, help="Gate 0 cap file from trusted control")
+    check.add_argument("--gate0-report", type=Path, help="Gate 0 report.md whose SHA-256 the Owner approved")
     args = parser.parse_args()
     if args.command == "run":
         loop(args.run_id, args.candidate_sha, args.components, args.out)
@@ -166,7 +167,7 @@ def main():
     try:
         binding(args.run_id, args.candidate_sha)
         receipt = contract_v2.check_resource_files(args.run_id, args.candidate_sha, args.samples,
-                                                   args.control, args.stage_events, args.cap)
+                                                   args.control, args.stage_events, args.cap, args.gate0_report)
     except contract_v2.ResourceBlocked as error:
         print(f"BLOCKED: {error}", file=sys.stderr)
         return 2

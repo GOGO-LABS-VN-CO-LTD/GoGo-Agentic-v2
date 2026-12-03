@@ -572,10 +572,27 @@ class ResourceCheckCLI(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        # Use the real CLI and loader with a fixture registry confined to the temporary control tree.
-        self.control_root = shutil.copytree(here, self.root / "control", ignore=shutil.ignore_patterns("__pycache__"))
+        # Use the real CLI and Git status with a disposable reviewed control checkout.
+        self.checkout = self.root / "checkout"
+        self.control_root = shutil.copytree(here, self.checkout / "deploy" / "cognee",
+                                            ignore=shutil.ignore_patterns("__pycache__"))
+        topology_ts = self.checkout / "src" / "temporal" / "topology.ts"
+        topology_ts.parent.mkdir(parents=True)
+        shutil.copyfile(here.parent.parent / "src" / "temporal" / "topology.ts", topology_ts)
+        self.git("init", "--quiet")
+        self.snapshot_checkout()
+        evidence = self.root / "gate0-evidence"
+        evidence.mkdir()
+        (evidence / "run.json").write_text(json.dumps({"id": "fixture", "host": "mini", "sha": SHA, "pins": {}}))
+        for phase in "abcde":
+            (evidence / f"{phase}.json").write_text(json.dumps({"status": "MEASURED", "metrics": {}}))
+        self.report_path = evidence / "report.md"
+        with self.report_path.open("wb") as report:
+            subprocess.run([sys.executable, "-IB", self.control_root / "gate0.py", "--run", evidence, "report"],
+                           stdout=report, check=True)
+        self.report_digest = hashlib.sha256(self.report_path.read_bytes()).hexdigest()
         head = {"version": 1, "runId": RUN, "candidateSha": SHA}
-        self.topology = "d" * 64
+        self.topology = contract["topology"].repository_digest()
         self.control = {**head, "topologyDigest": self.topology, "window": [100, 120],
                         "monotonicWindowMs": [50000, 70000],
                         "lifecycle": {"cognee": [[105, 115]], "recorder": [[105, 115]]}, "marks": [], "down": []}
@@ -592,24 +609,43 @@ class ResourceCheckCLI(unittest.TestCase):
                        for stage, edge, tick in (("ingest", "start", 56000), ("ingest", "end", 58000),
                                                  ("rebuild", "start", 61000), ("rebuild", "end", 64000))]
 
-    def write_cap(self, approve=True, gate0_digest="e" * 64):
+    def git(self, *args):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                        "-c", "user.name=Test", "-c", "user.email=test@example.test", *args],
+                       cwd=self.checkout, capture_output=True, check=True)
+
+    def snapshot_checkout(self):
+        self.git("add", ".")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "Fixture control")
+
+    def write_cap(self, approve=True, approval_overrides=None, decision_change=None):
         raw = json.dumps(self.cap).encode()
         (self.root / "cap.json").write_bytes(raw)
         if approve:
             registry_path = self.control_root / "owner-decisions.json"
             registry = json.loads(registry_path.read_text())
+            record = "2026-12-04 FIXTURE-BR24 approves the BR-24 resource cap."
+            decision = {"id": "FIXTURE-BR24", "source": "decisions-log", "date": "2026-12-04",
+                        "signer": "Owner", "authorizes": {"rows": ["BR-24", "BR-25"]}, "record": record,
+                        "record_sha256": hashlib.sha256(record.encode()).hexdigest()}
+            if decision_change is not None:
+                decision_change(decision)
+            registry["decisions"] = [entry for entry in registry["decisions"] if entry["id"] != decision["id"]]
+            registry["decisions"].append(decision)
             registry["br24CapApprovals"] = {hashlib.sha256(raw).hexdigest(): {
-                "topologyDigest": self.topology, "gate0ReportSha256": gate0_digest,
-                "ownerDecisionRef": "fixture-decision",
+                "topologyDigest": self.topology, "gate0ReportSha256": self.report_digest,
+                "ownerDecisionRef": "decisions-log 2026-12-04 FIXTURE-BR24", **(approval_overrides or {}),
             }}
             registry_path.write_text(json.dumps(registry))
+            self.snapshot_checkout()
 
-    def run_check(self, status=0, message=""):
+    def run_check(self, status=0, message="", *, report=True):
         (self.root / "samples.jsonl").write_text("".join(json.dumps(item) + "\n" for item in self.samples))
         (self.root / "control.json").write_text(json.dumps(self.control))
         (self.root / "stages.json").write_text(json.dumps(self.events))
         result = subprocess.run([sys.executable, "-IB", self.control_root / "sampler.py", "check", RUN, SHA,
-                                 "samples.jsonl", "control.json", "stages.json", "cap.json"],
+                                 "samples.jsonl", "control.json", "stages.json", "cap.json",
+                                 *(["--gate0-report", self.report_path] if report else [])],
                                 cwd=self.root, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, status, result.stderr)
         self.assertIn(message, result.stderr)
@@ -625,20 +661,37 @@ class ResourceCheckCLI(unittest.TestCase):
                                            for name in ("cognee", "recorder")})
         self.assertEqual(receipt["stageElapsedMs"], {"ingest": 2000, "rebuild": 3000})
         self.assertEqual(receipt["capSha256"], hashlib.sha256((self.root / "cap.json").read_bytes()).hexdigest())
-        self.assertEqual(receipt["gate0ReportSha256"], "e" * 64)
-        limits = {name: budget["memLimit"] for name, budget in self.cap["components"].items()}
-        contract["validate_resources"](receipt, RUN, SHA, self.control["window"], self.control["lifecycle"],
-                                       limits, self.control["marks"], self.control["down"],
-                                       caps=self.cap["components"], monotonic_window_ms=self.control["monotonicWindowMs"])
-        metadata = {"topologyDigest": self.topology, "capSha256": receipt["capSha256"], "gate0ReportSha256": "e" * 64,
+        self.assertEqual(receipt["gate0ReportSha256"], self.report_digest)
+        metadata = {"topologyDigest": self.topology, "capSha256": receipt["capSha256"],
+                    "gate0ReportSha256": self.report_digest,
                     "stageElapsedMs": self.cap["stageMaxMs"]}
+        self.replay(receipt, metadata)
         for key, changed in (("capSha256", "f" * 64), ("stageElapsedMs", {"ingest": 1999, "rebuild": 3000})):
             with self.subTest(key=key), self.assertRaises(Refused) as caught:
-                contract["validate_resources"]({**receipt, key: changed}, RUN, SHA, self.control["window"],
-                                               self.control["lifecycle"], limits, self.control["marks"], self.control["down"],
-                                               caps=self.cap["components"], monotonic_window_ms=self.control["monotonicWindowMs"],
-                                               receipt_metadata=metadata)
+                self.replay({**receipt, key: changed}, metadata)
             self.assertEqual(caught.exception.code, "resources_receipt_metadata")
+
+    def replay(self, receipt, metadata=None):
+        limits = {name: budget["memLimit"] for name, budget in self.cap["components"].items()}
+        contract["validate_resources"](receipt, RUN, SHA, self.control["window"], self.control["lifecycle"],
+                                       limits, self.control["marks"], self.control["down"], caps=self.cap,
+                                       monotonic_window_ms=self.control["monotonicWindowMs"], receipt_metadata=metadata)
+
+    def test_replay_requires_metadata_and_enforces_stage_caps(self):
+        self.write_cap()
+        receipt = self.run_check()
+        with self.assertRaises(Refused) as caught:
+            self.replay(receipt)
+        self.assertEqual(caught.exception.code, "resources_receipt_metadata")
+        metadata = {key: receipt[key] for key in ("topologyDigest", "capSha256", "gate0ReportSha256", "stageElapsedMs")}
+        for stage in ("ingest", "rebuild"):
+            with self.subTest(stage=stage):
+                over_cap = {**metadata, "stageElapsedMs": {
+                    **metadata["stageElapsedMs"], stage: self.cap["stageMaxMs"][stage] + 1}}
+                with self.assertRaises(contract["ResourceRefused"]) as caught:
+                    self.replay({**receipt, **over_cap}, over_cap)
+                self.assertEqual(caught.exception.code, "resources_cap_exceeded")
+                self.assertIn(f"{stage} measured=", str(caught.exception))
 
     def test_recorder_peak_survives_a_later_inspect_failure(self):
         self.write_cap()
@@ -727,7 +780,7 @@ class ResourceCheckCLI(unittest.TestCase):
         self.run_check(2, "BLOCKED: resources_cap_or_owner_approval_missing")
         self.write_cap(approve=False)
         self.run_check(2, "BLOCKED: resources_cap_or_owner_approval_missing")
-        self.write_cap(gate0_digest=None)
+        self.write_cap(approval_overrides={"gate0ReportSha256": None})
         self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
         self.write_cap()
         self.control["topologyDigest"] = "e" * 64
@@ -738,6 +791,40 @@ class ResourceCheckCLI(unittest.TestCase):
         self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
         self.write_cap()
         self.run_check(2, "BLOCKED: resources_cap_thresholds_missing_or_invalid")
+
+    def test_cap_requires_a_verified_br24_owner_decision(self):
+        for name, change in (
+                ("missing signer", lambda decision: decision.pop("signer")),
+                ("missing record", lambda decision: decision.pop("record")),
+                ("edited record", lambda decision: decision.update(record=decision["record"] + " edited")),
+                ("wrong scope", lambda decision: decision.update(authorizes={"rows": ["BR-23"]}))):
+            with self.subTest(name=name):
+                self.write_cap(decision_change=change)
+                self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
+
+    def test_gate0_report_must_exist_and_match_the_approved_digest(self):
+        self.write_cap(approval_overrides={"gate0ReportSha256": "e" * 64})
+        self.run_check(2, "BLOCKED: resources_gate0_report_digest_mismatch")
+        self.write_cap()
+        self.run_check(2, "BLOCKED: resources_gate0_report_missing", report=False)
+        self.report_path.unlink()
+        self.run_check(2, "BLOCKED: resources_gate0_report_missing")
+
+    def test_checkout_must_be_clean(self):
+        self.write_cap()
+        stray = self.checkout / "untracked"
+        stray.touch()
+        self.run_check(2, "Use a clean checkout at the reviewed SHA")
+        stray.unlink()
+        registry = self.control_root / "owner-decisions.json"
+        registry.write_text(registry.read_text() + "\n")
+        self.run_check(2, "Use a clean checkout at the reviewed SHA")
+
+    def test_topology_digest_must_match_the_checked_out_topology(self):
+        self.topology = "d" * 64
+        self.control["topologyDigest"] = self.cap["topologyDigest"] = self.topology
+        self.write_cap()
+        self.run_check(2, "topology digest mismatch")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ def _load(name):
 
 cops = _load("cops")
 sampler = _load("sampler")
+gate0 = _load("gate0")
+topology = _load("a3_topology")
 br18 = _load("br18")
 temporal = _load("temporal_scan")
 Refused = cops.Refused
@@ -200,7 +202,9 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
     teardown. `lifecycle` maps every expected component to the intervals in which control expects it
     running. Samples must cover the whole window without a gap, every sample must list every expected
     component, a component expected running must be present with its identity and metrics, and the
-    summary (peaks, limits, margins, marks, outages) must equal what the samples and control say."""
+    summary (peaks, limits, margins, marks, outages) must equal what the samples and control say.
+    With an approved cap file, `caps` includes components and stageMaxMs, and control must supply
+    independently verified receipt metadata."""
     keys = {"version", "runId", "candidateSha", "intervalS", "startedAt", "endedAt", "samples", "peaks", "limits",
             "margins", "marks", "down"}
     digest_keys = {"topologyDigest", "capSha256", "gate0ReportSha256"}
@@ -213,8 +217,10 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
         if (any(type(value[key]) is not str or not DIGEST.fullmatch(value[key]) for key in digest_keys)
                 or type(elapsed) is not dict or set(elapsed) != {"ingest", "rebuild"}
                 or any(type(tick) is not int or tick < 0 for tick in elapsed.values())
-                or (receipt_metadata is not None and {key: value[key] for key in metadata_keys} != receipt_metadata)):
+                or {key: value[key] for key in metadata_keys} != receipt_metadata):
             raise Refused("resources_receipt_metadata")
+        for stage, measured in elapsed.items():
+            _check_cap(stage, measured, caps["stageMaxMs"][stage], "ms")
     samples = value["samples"]
     if type(samples) is not list or not samples or value["intervalS"] != sampler.INTERVAL_S:
         raise Refused("resources_samples")
@@ -273,7 +279,7 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
         if intervals:
             raise ResourceRefused("resources_component_missing", f"{name} lifecycle interval {min(intervals)} s")
     for name, peak in peaks.items():
-        budget = caps[name] if caps is not None else {"memBytes": limits[name]}
+        budget = caps["components"][name] if caps is not None else {"memBytes": limits[name]}
         for metric, unit in (("memBytes", "bytes"), ("cpuPct", "%")):
             if metric in budget:
                 _check_cap(f"{name}.{metric}", peak[metric], budget[metric], unit)
@@ -284,22 +290,36 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
         raise Refused("resources_summary")
 
 
-def _approved_resource_cap(path, topology):
+def _approved_resource_cap(path, topology_digest, report_path):
     # Only reviewed trusted control can add a post-Gate-0 Owner approval to this registry.
     # The CLI accepts the cap path, never the approval registry or an assertion of approval.
     try:
         raw = path.read_bytes()
         cap = json.loads(raw)
-        approvals = read_json(_here / "owner-decisions.json")["br24CapApprovals"]
+        registry = gate0.DECISIONS.read_bytes()
+        approvals = json.loads(registry)["br24CapApprovals"]
     except (OSError, ValueError, KeyError, TypeError):
         raise ResourceBlocked("resources_cap_or_owner_approval_missing") from None
     digest = hashlib.sha256(raw).hexdigest()
     approval = approvals.get(digest) if type(approvals) is dict else None
-    if not (DIGEST.fullmatch(str(topology)) and type(cap) is dict and cap.get("topologyDigest") == topology
-            and type(approval) is dict and approval.get("topologyDigest") == topology
-            and DIGEST.fullmatch(str(approval.get("gate0ReportSha256")))
-            and type(approval.get("ownerDecisionRef")) is str and approval["ownerDecisionRef"].strip()):
+    if not (type(cap) is dict and cap.get("topologyDigest") == topology_digest
+            and type(approval) is dict and approval.get("topologyDigest") == topology_digest
+            and type(approval.get("gate0ReportSha256")) is str and DIGEST.fullmatch(approval["gate0ReportSha256"])):
         raise ResourceBlocked("resources_cap_owner_approval_unverified")
+    try:
+        decision = gate0.owner_decision(approval.get("ownerDecisionRef"), row="BR-24")
+    except ValueError:
+        raise ResourceBlocked("resources_cap_owner_approval_unverified") from None
+    if decision["registry_sha256"] != hashlib.sha256(registry).hexdigest():
+        raise ResourceBlocked("resources_cap_owner_approval_unverified")
+    if report_path is None:
+        raise ResourceBlocked("resources_gate0_report_missing")
+    try:
+        report_digest = hashlib.sha256(report_path.read_bytes()).hexdigest()
+    except OSError:
+        raise ResourceBlocked("resources_gate0_report_missing") from None
+    if report_digest != approval.get("gate0ReportSha256"):
+        raise ResourceBlocked("resources_gate0_report_digest_mismatch")
     components, stages = cap.get("components"), cap.get("stageMaxMs")
     if (type(components) is not dict or "recorder" not in components
             or any(type(budget) is not dict or set(budget) != {"cpuPct", "memBytes", "memLimit"}
@@ -309,10 +329,10 @@ def _approved_resource_cap(path, topology):
             or type(stages) is not dict or set(stages) != {"ingest", "rebuild"}
             or any(type(limit) is not int or limit < 0 for limit in stages.values())):
         raise ResourceBlocked("resources_cap_thresholds_missing_or_invalid")
-    return cap, digest, approval["gate0ReportSha256"]
+    return cap, digest, report_digest
 
 
-def _resource_stage_elapsed(events, run_id, candidate_sha, monotonic_window_ms, limits):
+def _resource_stage_elapsed(events, run_id, candidate_sha, monotonic_window_ms):
     expected = [(stage, event) for stage in ("ingest", "rebuild") for event in ("start", "end")]
     if type(events) is not list or len(events) != len(expected):
         raise Refused("resources_stage_events_missing_or_extra")
@@ -326,17 +346,25 @@ def _resource_stage_elapsed(events, run_id, candidate_sha, monotonic_window_ms, 
             raise ResourceRefused("resources_stage_order_or_clock", f"expected {stage} {edge}")
         if edge == "end":
             elapsed[stage] = tick - previous
-            _check_cap(stage, elapsed[stage], limits[stage], "ms")
         previous = tick
     return elapsed
 
 
-def check_resource_files(run_id, candidate_sha, sample_path, control_path, stage_path, cap_path):
+def check_resource_files(run_id, candidate_sha, sample_path, control_path, stage_path, cap_path, report_path=None):
+    try:
+        gate0.require_clean_checkout()
+    except gate0.Blocked as error:
+        raise ResourceBlocked(f"resources_checkout_unverified: {error}") from None
     control = read_json(control_path)
     _bound(control, run_id, candidate_sha, {"version", "runId", "candidateSha", "topologyDigest",
                                           "window", "monotonicWindowMs", "lifecycle", "marks", "down"})
-    topology = control["topologyDigest"]
-    cap, digest, gate0_digest = _approved_resource_cap(cap_path, topology)
+    try:
+        topology_digest = topology.repository_digest()
+    except OSError:
+        raise ResourceBlocked("resources_topology_unavailable") from None
+    if control["topologyDigest"] != topology_digest:
+        raise ResourceBlocked("resources_cap_owner_approval_unverified: topology digest mismatch")
+    cap, digest, gate0_digest = _approved_resource_cap(cap_path, topology_digest, report_path)
     components = cap["components"]
     window, lifecycle = control["window"], control["lifecycle"]
     monotonic_window = control["monotonicWindowMs"]
@@ -354,12 +382,12 @@ def check_resource_files(run_id, candidate_sha, sample_path, control_path, stage
         samples = [json.loads(line) for line in stream]
     limits = {name: budget["memLimit"] for name, budget in components.items()}
     marks, outages = control["marks"], control["down"]
-    elapsed = _resource_stage_elapsed(read_json(stage_path), run_id, candidate_sha, monotonic_window, cap["stageMaxMs"])
-    metadata = {"topologyDigest": topology, "capSha256": digest, "gate0ReportSha256": gate0_digest,
+    elapsed = _resource_stage_elapsed(read_json(stage_path), run_id, candidate_sha, monotonic_window)
+    metadata = {"topologyDigest": topology_digest, "capSha256": digest, "gate0ReportSha256": gate0_digest,
                 "stageElapsedMs": elapsed}
     receipt = {**sampler.build_resources(run_id, candidate_sha, samples, limits, marks, outages), **metadata}
     validate_resources(receipt, run_id, candidate_sha, window, lifecycle, limits, marks, outages,
-                       caps=components, monotonic_window_ms=monotonic_window, receipt_metadata=metadata)
+                       caps=cap, monotonic_window_ms=monotonic_window, receipt_metadata=metadata)
     return receipt
 
 

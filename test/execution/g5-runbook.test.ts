@@ -19,12 +19,40 @@ import { productB, worker } from '../contracts/fixtures.ts';
 import { bootId, image } from './fake-daemon.ts';
 import { executionRequest } from './fixtures.ts';
 
+const runbook = readFileSync(new URL('../../docs/g5-host-runbook.md', import.meta.url), 'utf8');
 const checklist = readFileSync(new URL('../../docs/g5-mac-mini-checklist.md', import.meta.url), 'utf8');
 const checklistShell = (marker: string) => {
   const block = checklist.split('```').find(section => section.startsWith('sh\n') && section.includes(marker));
   assert.ok(block, `missing checklist shell block: ${marker}`);
   return block.slice(3);
 };
+
+void test('F-01 runbook blocks 0057 until all launched 0056 attempts are reconciled and leases released', () => {
+  const cutover = runbook.split('### Nâng cấp 0056 → 0057')[1]?.split('\n## 6.')[0]?.replace(/\s+/gu, ' ');
+  assert.ok(cutover);
+  assert.match(cutover, /Trên 0056, hoàn tất và reconcile mọi attempt đã launch/u);
+  assert.match(cutover, /lease đã `released`.*trước khi nâng/u);
+  assert.match(cutover, /\*\*BLOCKED\*\* nếu còn bất kỳ lease `held` từ 0056/u);
+});
+
+void test('F-02 runbook verifies the host stop key before first launch and documents replacement', () => {
+  const setup = runbook.split('## 3.')[1]?.split('\n## 4.')[0]?.replace(/\s+/gu, ' ');
+  assert.ok(setup);
+  assert.match(setup, /custodian do Owner chỉ định cấp key.*Ghi tên người cấp/u);
+  assert.match(setup, /Trước lượt chạy đầu, .*`G5_STOP_AUTHORITY_KEY`/u);
+  assert.match(setup, /SELECT encode\(sha256\(secret\), 'hex'\) = \$2 AS key_matches FROM v2\.g5_stop_authority WHERE environment_id = \$1/u);
+  assert.match(setup, /Chỉ chạy khi truy vấn trả đúng một dòng `key_matches = true`/u);
+  assert.match(setup, /chỉ có `INSERT`, nên key không thể xoay tại chỗ/u);
+  assert.match(setup, /provision environment mới hoặc dùng migration riêng đã được Owner duyệt/u);
+});
+
+void test('F-03 runbook keeps #290 open while real publish leaves the claim leased', () => {
+  const publish = runbook.split('## 5.')[1]?.split('\n### Nâng cấp')[0]?.replace(/\s+/gu, ' ');
+  assert.ok(publish);
+  assert.match(publish, /Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`/u);
+  assert.match(publish, /chưa có writer production ghi execution `succeeded`, nên task kế tiếp chưa tự tiến/u);
+  assert.match(publish, /Giữ \[#290\]\([^)]+\/issues\/290\) mở/u);
+});
 
 void test('F-05 checklist revokes PUBLIC access immediately after creating each Temporal database', () => {
   const section = checklist.split('## 2. PostgreSQL 17 và schema Temporal')[1]?.split('\n## 3.')[0];

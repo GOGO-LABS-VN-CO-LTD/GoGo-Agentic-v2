@@ -213,7 +213,7 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
 type Fixture = Awaited<ReturnType<typeof schedulerFixture>>;
 
 // Observe the server's lock graph so the test releases the barrier only after both sessions arrive.
-async function blockedSessions(sql: Sql, expected: number) {
+export async function blockedSessions(sql: Sql, expected: number) {
   const deadline = Date.now() + 5_000;
   let count: number;
   do {

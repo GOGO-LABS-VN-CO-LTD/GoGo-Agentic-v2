@@ -354,7 +354,7 @@ void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
 
-for (const boundary of ['before_launch', 'running', 'probe_lost', 'publish_dispatched'] as const) {
+for (const boundary of ['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel'] as const) {
   void test('#289 G5 attempt cancellation via Owner CLI and worker entry: ' + boundary, {
     skip: !optedIn, timeout: 240_000,
   }, async t => {

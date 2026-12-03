@@ -363,8 +363,16 @@ bootstrap theo đường dẫn trong commission config.
 ```sh
 set -eu
 test -f "$G5_PILOT_CONFIG"
-bootstrap_dsn="$(jq -er '.database.bootstrap | select(type == "string" and startswith("/"))' "$COMMISSION_CONFIG")"
-rm -f -- "$bootstrap_dsn"
+node --input-type=module - "$COMMISSION_CONFIG" <<'NODE'
+import { readFileSync, rmSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+
+const [commissionPath] = process.argv.slice(2);
+const config = JSON.parse(readFileSync(commissionPath, 'utf8'));
+const bootstrapPath = config.database.bootstrap;
+if (typeof bootstrapPath !== 'string' || !isAbsolute(bootstrapPath)) throw new Error('invalid bootstrap DSN path');
+rmSync(bootstrapPath, { force: true });
+NODE
 ```
 
 **`gogo-runtime`.** Cần config dispatch theo

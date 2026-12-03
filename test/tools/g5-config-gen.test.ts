@@ -314,7 +314,7 @@ void test('the checklist retires the bootstrap DSN and preserves the generated p
   const pilot = join(destination, 'pilot.json');
   const before = await readFile(pilot);
   const checklist = await readFile(join(repo, 'docs/g5-mac-mini-checklist.md'), 'utf8');
-  const block = checklist.split('```').find(section => section.startsWith('sh\n') && section.includes('bootstrap_dsn='));
+  const block = checklist.split('```').find(section => section.startsWith('sh\n') && section.includes('test -f "$G5_PILOT_CONFIG"'));
   assert.ok(block);
   const result = spawnSync('sh', ['-ec', block.slice(3)], {
     encoding: 'utf8', env: { ...process.env, COMMISSION_CONFIG: join(destination, 'commission.json'), G5_PILOT_CONFIG: pilot },

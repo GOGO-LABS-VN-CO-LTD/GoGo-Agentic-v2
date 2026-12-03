@@ -4,8 +4,10 @@ Dormant under the legacy contract. `validate_v2` refuses unless trusted policy s
 `a3-rev2` before dispatch; the version is never inferred from which files are present.
 """
 
+import hashlib
 import importlib.util
 import json
+import math
 import re
 from pathlib import Path
 
@@ -165,7 +167,35 @@ def validate_temporal(value, run_id, candidate_sha, manifest=None, starts=None, 
         raise Refused("temporal_verdict")
 
 
-def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, marks, outages):
+class ResourceBlocked(Exception):
+    pass
+
+
+class ResourceRefused(Refused):
+    def __init__(self, code, detail):
+        super().__init__(code)
+        self.detail = detail
+
+    def __str__(self):
+        return f"{self.code}: {self.detail}"
+
+
+def _check_cap(subject, measured, cap, unit):
+    if measured > cap:
+        raise ResourceRefused("resources_cap_exceeded", f"{subject} measured={measured} {unit}, cap={cap} {unit}")
+
+
+def _resource_number(value):
+    return _number(value) and (type(value) is int or math.isfinite(value))
+
+
+def _resource_interval(value):
+    return (type(value) is list and len(value) == 2
+            and all(map(_resource_number, value)) and value[0] <= value[1])
+
+
+def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, marks, outages,
+                       *, caps=None, monotonic_window_ms=None):
     """BR-24 (Owner D-6). `window` is control's measurement window, from before startup to after
     teardown. `lifecycle` maps every expected component to the intervals in which control expects it
     running. Samples must cover the whole window without a gap, every sample must list every expected
@@ -180,46 +210,145 @@ def validate_resources(value, run_id, candidate_sha, window, lifecycle, limits, 
     start, end = window
     previous_mono = None
     covered = []
+    pending = {name: set(map(tuple, intervals)) for name, intervals in lifecycle.items()} if caps is not None else {}
     for item in samples:
         if type(item) is not dict or item.get("runId") != run_id or item.get("candidateSha") != candidate_sha:
             raise Refused("resources_other_run")
         if item.get("foreign"):
             raise Refused("resources_foreign_container")
-        if not start - sampler.INTERVAL_S <= item["at"] <= end + sampler.INTERVAL_S:
+        at = item.get("at")
+        if not _resource_number(at) or not start - sampler.INTERVAL_S <= at <= end + sampler.INTERVAL_S:
             raise Refused("resources_outside_run_window")
         mono = item.get("mono")
         if not _number(mono) or mono == float("inf") or (previous_mono is not None and mono <= previous_mono):
             raise Refused("resources_clock")
         previous_mono = mono
-        if "error" in item:
-            continue  # a failed read is not coverage
         if set(item["containers"]) != set(lifecycle):
             raise Refused("resources_inventory")
+        if "error" in item:
+            continue  # a failed read is not coverage
         for name, entry in item["containers"].items():
-            expected = any(begin <= item["at"] <= finish for begin, finish in lifecycle[name])
+            active = [(begin, finish) for begin, finish in lifecycle[name] if begin <= at <= finish]
             if entry.get("present"):
                 if entry.get("project") != run_id or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("id"))):
                     raise Refused("resources_foreign_container")
                 if entry.get("oomKilled"):
                     raise Refused("resources_oom")
-            if expected:
+            if active or any(metric in entry for metric in ("cpuPct", "memBytes", "memLimit")):
                 if not (entry.get("present") and entry.get("running")
-                        and all(_number(entry.get(metric)) for metric in ("cpuPct", "memBytes", "memLimit"))):
-                    raise Refused("resources_component_missing")
+                        and _resource_number(entry.get("cpuPct"))
+                        and all(type(entry.get(metric)) is int and entry[metric] >= 0
+                                for metric in ("memBytes", "memLimit"))):
+                    raise ResourceRefused("resources_component_missing", f"{name} at {at} s")
             if "memLimit" in entry and (name not in limits or entry["memLimit"] != limits[name]):
                 raise Refused("resources_mem_limit")
+            if caps is not None:
+                pending[name].difference_update(active)
         covered.append(item)
-    if not covered or covered[0]["at"] > start + sampler.INTERVAL_S or covered[-1]["at"] < end - sampler.INTERVAL_S:
+    edge_tolerance = sampler.INTERVAL_S if caps is None else 0
+    if not covered or covered[0]["at"] > start + edge_tolerance or covered[-1]["at"] < end - edge_tolerance:
+        raise Refused("resources_window_coverage")
+    if monotonic_window_ms is not None and (
+            round(covered[0]["mono"] * 1000) > monotonic_window_ms[0]
+            or round(covered[-1]["mono"] * 1000) < monotonic_window_ms[1]):
         raise Refused("resources_window_coverage")
     for before, after in zip(covered, covered[1:]):
-        if after["mono"] - before["mono"] > sampler.MAX_GAP_S:
-            raise Refused("resources_gap")
+        # Sampler writes monotonic seconds to millisecond precision.
+        gap_ms = round((after["mono"] - before["mono"]) * 1000)
+        if gap_ms > sampler.MAX_GAP_S * 1000:
+            raise ResourceRefused("resources_gap", f"{gap_ms} ms between successful reads")
     peaks = sampler.summarize(covered)
+    for name, intervals in pending.items():
+        if intervals:
+            raise ResourceRefused("resources_component_missing", f"{name} lifecycle interval {min(intervals)} s")
+    for name, peak in peaks.items():
+        budget = caps[name] if caps is not None else {"memBytes": limits[name]}
+        for metric, unit in (("memBytes", "bytes"), ("cpuPct", "%")):
+            if metric in budget:
+                _check_cap(f"{name}.{metric}", peak[metric], budget[metric], unit)
     margins = {name: limits[name] - peak["memBytes"] for name, peak in peaks.items() if name in limits}
     if (value["startedAt"], value["endedAt"]) != (samples[0]["at"], samples[-1]["at"]) or value["peaks"] != peaks \
             or value["limits"] != limits or value["margins"] != margins or value["marks"] != marks \
             or value["down"] != [list(item) for item in outages]:
         raise Refused("resources_summary")
+
+
+def _approved_resource_cap(path, topology):
+    # Only reviewed trusted control can add a post-Gate-0 Owner approval to this registry.
+    # The CLI accepts the cap path, never the approval registry or an assertion of approval.
+    try:
+        raw = path.read_bytes()
+        cap = json.loads(raw)
+        approvals = read_json(_here / "owner-decisions.json")["br24CapApprovals"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ResourceBlocked("resources_cap_or_owner_approval_missing") from None
+    digest = hashlib.sha256(raw).hexdigest()
+    approval = approvals.get(digest) if type(approvals) is dict else None
+    if not (DIGEST.fullmatch(str(topology)) and type(cap) is dict and cap.get("topologyDigest") == topology
+            and type(approval) is dict and approval.get("topologyDigest") == topology
+            and DIGEST.fullmatch(str(approval.get("gate0ReportSha256")))
+            and type(approval.get("ownerDecisionRef")) is str and approval["ownerDecisionRef"].strip()):
+        raise ResourceBlocked("resources_cap_owner_approval_unverified")
+    components, stages = cap.get("components"), cap.get("stageMaxMs")
+    if (type(components) is not dict or "recorder" not in components
+            or any(type(budget) is not dict or set(budget) != {"cpuPct", "memBytes", "memLimit"}
+                   or not _resource_number(budget["cpuPct"])
+                   or any(type(budget[key]) is not int or budget[key] < 0 for key in ("memBytes", "memLimit"))
+                   for budget in components.values())
+            or type(stages) is not dict or set(stages) != {"ingest", "rebuild"}
+            or any(type(limit) is not int or limit < 0 for limit in stages.values())):
+        raise ResourceBlocked("resources_cap_thresholds_missing_or_invalid")
+    return cap, digest, approval["gate0ReportSha256"]
+
+
+def _resource_stage_elapsed(events, run_id, candidate_sha, monotonic_window_ms, limits):
+    expected = [(stage, event) for stage in ("ingest", "rebuild") for event in ("start", "end")]
+    if type(events) is not list or len(events) != len(expected):
+        raise Refused("resources_stage_events_missing_or_extra")
+    previous, end = monotonic_window_ms
+    elapsed = {}
+    for event, (stage, edge) in zip(events, expected):
+        _bound(event, run_id, candidate_sha, {"version", "runId", "candidateSha", "stage", "event", "monoMs"})
+        tick = event["monoMs"]
+        if (event["stage"], event["event"]) != (stage, edge) or type(tick) is not int \
+                or not previous <= tick <= end:
+            raise ResourceRefused("resources_stage_order_or_clock", f"expected {stage} {edge}")
+        if edge == "end":
+            elapsed[stage] = tick - previous
+            _check_cap(stage, elapsed[stage], limits[stage], "ms")
+        previous = tick
+    return elapsed
+
+
+def check_resource_files(run_id, candidate_sha, sample_path, control_path, stage_path, cap_path):
+    control = read_json(control_path)
+    _bound(control, run_id, candidate_sha, {"version", "runId", "candidateSha", "topologyDigest",
+                                          "window", "monotonicWindowMs", "lifecycle", "marks", "down"})
+    topology = control["topologyDigest"]
+    cap, digest, gate0_digest = _approved_resource_cap(cap_path, topology)
+    components = cap["components"]
+    window, lifecycle = control["window"], control["lifecycle"]
+    monotonic_window = control["monotonicWindowMs"]
+    if (not _resource_interval(window) or window[0] == window[1]
+            or not _resource_interval(monotonic_window) or monotonic_window[0] == monotonic_window[1]
+            or not all(type(tick) is int for tick in monotonic_window)):
+        raise Refused("resources_control_window")
+    if type(lifecycle) is not dict or set(lifecycle) != set(components):
+        raise Refused("resources_inventory")
+    if any(type(intervals) is not list or not intervals or any(
+            not _resource_interval(interval) or not window[0] <= interval[0] <= interval[1] <= window[1]
+            for interval in intervals) for intervals in lifecycle.values()):
+        raise Refused("resources_lifecycle")
+    with sample_path.open() as stream:
+        samples = [json.loads(line) for line in stream]
+    limits = {name: budget["memLimit"] for name, budget in components.items()}
+    marks, outages = control["marks"], control["down"]
+    receipt = sampler.build_resources(run_id, candidate_sha, samples, limits, marks, outages)
+    validate_resources(receipt, run_id, candidate_sha, window, lifecycle, limits, marks, outages,
+                       caps=components, monotonic_window_ms=monotonic_window)
+    elapsed = _resource_stage_elapsed(read_json(stage_path), run_id, candidate_sha, monotonic_window, cap["stageMaxMs"])
+    return {**receipt, "topologyDigest": topology, "capSha256": digest, "gate0ReportSha256": gate0_digest,
+            "stageElapsedMs": elapsed}
 
 
 def validate_v2(policy_path, *_):

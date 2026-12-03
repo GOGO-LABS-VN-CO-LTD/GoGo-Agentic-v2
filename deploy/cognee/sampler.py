@@ -11,6 +11,8 @@ as absent and sampling continues; a Docker read failure is recorded and never st
 Dormant under the legacy contract: the legacy driver keeps its own `stats.jsonl`.
 """
 
+import argparse
+import importlib.util
 import json
 import re
 import subprocess
@@ -71,10 +73,7 @@ def sample(run_id, candidate_sha, components, read=docker_read, wall=time.time, 
                 row = json.loads(line)
                 stats[row["ID"]] = row
         for container_id in ids:
-            try:
-                info = json.loads(read(["inspect", "--format", "{{json .}}", container_id]))
-            except SamplerError:
-                continue  # removed between ps and inspect: stays absent
+            info = json.loads(read(["inspect", "--format", "{{json .}}", container_id]))
             labels = info.get("Config", {}).get("Labels") or {}
             name = labels.get(SERVICE_LABEL) or info.get("Name", "").lstrip("/")
             # Identity read back from the container itself, not from the caller.
@@ -131,8 +130,46 @@ def loop(run_id, candidate_sha, components, out, read=docker_read, sleep=time.sl
         sleep(INTERVAL_S)
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="collect host samples until terminated")
+    check = commands.add_parser("check", help="write a validated resources.json receipt to stdout, offline")
+    for command in (run, check):
+        command.add_argument("run_id")
+        command.add_argument("candidate_sha")
+    run.add_argument("out")
+    run.add_argument("components", nargs="+")
+    check.add_argument("samples", type=Path, help="sampler JSONL")
+    check.add_argument("control", type=Path, help="control JSON with window, monotonicWindowMs, lifecycle, marks, down and topologyDigest")
+    check.add_argument("stage_events", type=Path, help="control JSON array of bound ingest/rebuild start/end events (monoMs)")
+    check.add_argument("cap", type=Path, help="Gate 0 cap file from trusted control")
+    args = parser.parse_args()
+    if args.command == "run":
+        loop(args.run_id, args.candidate_sha, args.components, args.out)
+        return 0
+
+    # Load the sibling from trusted control even with Python's isolated mode (-I).
+    spec = importlib.util.spec_from_file_location("contract_v2", Path(__file__).resolve().with_name("contract_v2.py"))
+    contract_v2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract_v2)
+
+    try:
+        binding(args.run_id, args.candidate_sha)
+        receipt = contract_v2.check_resource_files(args.run_id, args.candidate_sha, args.samples,
+                                                   args.control, args.stage_events, args.cap)
+    except contract_v2.ResourceBlocked as error:
+        print(f"BLOCKED: {error}", file=sys.stderr)
+        return 2
+    except (SamplerError, contract_v2.sampler.SamplerError, contract_v2.Refused) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"FAIL: resources_invalid_input ({type(error).__name__})", file=sys.stderr)
+        return 1
+    print(json.dumps(receipt, sort_keys=True))
+    return 0
+
+
 if __name__ == "__main__":
-    # sampler.py run <run-id> <candidate-sha> <out.jsonl> <component>...  (loops until terminated)
-    if sys.argv[1:2] != ["run"] or len(sys.argv) < 6:
-        raise SystemExit("usage: sampler.py run <run-id> <candidate-sha> <out.jsonl> <component>...")
-    loop(sys.argv[2], sys.argv[3], sys.argv[5:], sys.argv[4])
+    sys.exit(main())

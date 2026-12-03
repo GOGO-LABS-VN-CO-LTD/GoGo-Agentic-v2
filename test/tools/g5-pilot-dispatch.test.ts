@@ -9,6 +9,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
@@ -19,9 +21,9 @@ import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
-import { start, worker } from '../contracts/fixtures.ts';
+import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
-import { agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
@@ -171,6 +173,85 @@ void test('receipt and reconcile still check stored evidence after main advances
   for (const verb of ['export', 'attest']) {
     await assert.rejects(pilot.attempt(verb), blocked('sandbox_base_moved'));
   }
+});
+
+void test('0056 reads back an attempt published under 0055 using the original claim', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const legacyId = (kind: string) => canonicalDigest({ task: taskPath, kind: 'g5-pilot-' + kind });
+  const { claimRequestId, ...fields } = manifest.request;
+  assert.ok(claimRequestId);
+  const request = { ...fields, version: 1, path: { ...taskPath, executionRunId: legacyId('run') }, invocationId: legacyId('invocation'),
+    attemptId: legacyId('attempt'), reservationId: legacyId('reservation'), leaseId: legacyId('lease') };
+  const legacyDir = join(root, 'g5-attempts', path.goalId);
+  mkdirSync(legacyDir, { mode: 0o700 });
+  t.after(() => rmSync(legacyDir, { recursive: true, force: true }));
+  writeFileSync(join(legacyDir, 'manifest.json'), JSON.stringify({ ...manifest, request }), { mode: 0o600 });
+  writeFileSync(join(legacyDir, 'request.json'), JSON.stringify(request), { mode: 0o600 });
+  assert.equal(ExecutionRequestSchema.safeParse(request).success, false);
+  pilot.restoreLegacyClaim();
+
+  const { invocationId, attemptId, sessionId, leaseId, leaseEpoch, worktreeId, provider } = request;
+  const { credentialRef, canonicalRef, baseOid, allowedPathsDigest } = manifest.workspace;
+  const { queueId, hostId, bootId, daemonId } = attempt;
+  const slotNonce = randomUUID();
+  const containerId = 'c'.repeat(64);
+  const identity = { version: 1, path: request.path, provider, slotNonce, invocationId, attemptId, sessionId, hostId,
+    bootId, daemonId, containerId, imageId: 'sha256:' + 'a'.repeat(64), startedAt: start, pid: 1, pgid: 1, processStart: '1' };
+  const observation = { attemptId, slotNonce, daemonId, containerId, exited: true, removed: true, everStarted: true,
+    exitCode: 0, hostProcesses: 0 };
+  const stop = { version: 1, outcome: 'verified_stopped', identity, requestedSignal: 'none', signalDelivery: 'not_requested',
+    killed: false, observation, evidence: stopEvidence(observation), recordedAt: now };
+  mkdirSync(attempt.inventoryRoot, { recursive: true, mode: 0o700 });
+  const record = join(attempt.inventoryRoot, slotNonce + '.json');
+  t.after(() => rmSync(record, { force: true }));
+  writeFileSync(record, JSON.stringify({ version: 1, slotNonce, phase: 'released', path: request.path, provider,
+    tenant: canonicalDigest(gogo), request: invocationId, attemptId, invocationId, sessionId, hostId, bootId, daemonId,
+    containerName: 'g5-' + slotNonce, containerId, identity, stop, updatedAt: now, exitObserved: null, startDispatched: true }),
+  { mode: 0o600 });
+
+  const sha = 'b'.repeat(40);
+  const binding = { version: 1 as const, path: request.path, repositoryId, canonicalRef, baseOid, queueId, worktreeId, sessionId,
+    credentialRef, leaseId, leaseEpoch, allowedPathsDigest };
+  const worktreeRoot = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(gogo, binding).worktreeRoot;
+  const intent = canonicalDigest({ write, target: pilotTarget, binding, attemptId });
+  const publishKey = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
+  const published = { status: 'published', number: 1, url: 'https://example.invalid/pull/1', sha };
+  const ledger = new DatabaseSync(attempt.ledgerPath);
+  try {
+    ledger.exec('CREATE TABLE g5_publish (key TEXT PRIMARY KEY, prepared TEXT, receipt TEXT)');
+    ledger.prepare('INSERT INTO g5_publish VALUES (?, ?, ?)').run(publishKey,
+      JSON.stringify({ intent, root: worktreeRoot, sha, stop }), JSON.stringify(published));
+  } finally { ledger.close(); }
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+
+  pilot.receiptRows.set('executions', { body: { version: 1, path: request.path, agentId: manifest.agentId,
+    planDigest: request.planDigest, scopeEpoch: epoch, leaseEpoch, state: 'succeeded', sessionId,
+    isolation: { version: 1, scope: gogo, queueId, credentialId: credentialRef, repositoryId, worktreeId, leaseId },
+    invocationId, fixRoundId: null, requestedModel: model, servedModel: model } });
+  pilot.receiptRows.set('leases', { state: 'released', launch_intent: attemptId, launch_started: true,
+    body: { version: 1, path: request.path, leaseId, holder: worker, worktreeId, epoch: leaseEpoch, scopeEpoch: epoch,
+      state: 'released', acquiredAt: start, expiresAt: now } });
+  pilot.receiptRows.set('delivery_attempts', { lease_id: leaseId, lease_epoch: leaseEpoch, action_id: publishKey,
+    attempt_id: attemptId, status: 'confirmed', evidence_digest: canonicalDigest(published),
+    body: { version: 1, kind: 'g5_publish', intent, sha } });
+
+  const receipt = await pilot.attemptFor(legacyRequestId, 'receipt') as Record<string, unknown>;
+  assert.partialDeepStrictEqual(receipt, { path: request.path, attemptId, leaseId, preparedSha: sha, published });
+  assert.deepEqual(await pilot.attemptFor(legacyRequestId, 'reconcile'), { ...receipt, ref: 'refs/heads/g5/' + publishKey });
+  await assert.rejects(pilot.attemptFor('wrong-claim-id', 'receipt'), blocked('attempt_export_required'));
+  await assert.rejects(pilot.attemptFor(legacyRequestId, 'attest', now), blocked('attempt_export_required'));
+});
+
+void test('an expired active claim cannot replay before reassignment', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.scheduler.claim(workerContext, { queues: [queue] }, 'worker-a');
+  assert.ok(claim);
+  pilot.expireClaim();
+  assert.equal(await pilot.scheduler.admit(workerContext, claim), false);
+  assert.equal(await pilot.scheduler.claim(workerContext, { queues: [queue] }, claim.requestId), null);
 });
 
 void test('F-05 attest rejects an overlong worker proof before invoking the issuer', async t => {

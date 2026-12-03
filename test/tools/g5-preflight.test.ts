@@ -104,6 +104,7 @@ async function fixture(t: TestContext) {
   const local = (path: string) => path.replaceAll('/Users/gogo-runtime/g5', root);
   const commission = JSON.parse(local(JSON.stringify(commissionTemplate))) as typeof commissionTemplate;
   const doctor = JSON.parse(local(JSON.stringify(doctorTemplate))) as typeof doctorTemplate;
+  commission.temporal.probeDbPort = doctor.temporal.probeDbPort = 5432;
   const commissionPath = join(root, 'commission.json');
   const doctorPath = join(root, 'doctor.json');
   const pgdata = join(root, 'pgdata');
@@ -316,7 +317,9 @@ void test('custody excludes PGDATA and both work roots through parent aliases', 
     assert.equal(url.username, 'postgres');
     return probePostgres(url, () => ({
       connect: () => Promise.resolve({
-        query: () => Promise.resolve({ rows: [{ version: 170006, vector_available: true }], rowCount: 1 }),
+        query: () => Promise.resolve({
+          rows: [{ version: 170006, vector_available: true, temporal_public_access: [false, false] }], rowCount: 1,
+        }),
         release() {},
       }),
       end: () => Promise.resolve(),
@@ -367,29 +370,41 @@ void test('Temporal endpoints and deployment pairing are checked offline', async
     assert.equal(statusOf(await preflight(f.args, noProbe), 'temporal'), 'FAIL');
     f.doctor.temporal = original;
   }
+  const probePort = f.doctor.temporal.probeDbPort;
+  f.commission.temporal.probeDbPort = f.doctor.temporal.probeDbPort = 55432;
+  await f.save();
+  assert.equal(statusOf(await preflight(f.args, noProbe), 'runtime_dsn'), 'FAIL');
+  f.commission.temporal.probeDbPort = f.doctor.temporal.probeDbPort = probePort;
   f.doctor.environmentId = 'different-deployment';
   await f.save();
   assert.equal(statusOf(await preflight(f.args, noProbe), 'deployment'), 'FAIL');
 });
 
 void test('PostgreSQL evidence uses SELECT only, classifies results and closes on success or failure', async () => {
-  for (const [version, vector, expected] of [
-    [170006, true, 'PASS'], [160013, true, 'FAIL'], [170000, false, 'FAIL'], [null, null, 'BLOCKED'],
+  for (const [version, vector, access, status, reason] of [
+    [170006, true, [false, false], 'PASS', 'pg17_vector_available'],
+    [160013, true, [false, false], 'FAIL', 'requires_pg17'],
+    [170000, false, [false, false], 'FAIL', 'vector_unavailable'],
+    [170006, true, [false, true], 'FAIL', 'temporal_public_access'],
+    [170006, true, [false], 'BLOCKED', 'temporal_databases_unavailable'],
+    [170006, true, null, 'BLOCKED', 'evidence_unavailable'],
+    [null, null, null, 'BLOCKED', 'evidence_unavailable'],
   ] as const) {
     let released = false;
     let closed = false;
     const calls: string[] = [];
     const query: Sql['query'] = statement => {
       calls.push(statement);
-      return Promise.resolve({ rows: [{ version, vector_available: vector }], rowCount: 1 });
+      return Promise.resolve({ rows: [{ version, vector_available: vector, temporal_public_access: access }], rowCount: 1 });
     };
     const result = await probePostgres(new URL(dsn('postgres')), () => ({
       connect: () => Promise.resolve({ query, release() { released = true; } }),
       end() { closed = true; return Promise.resolve(); },
     }));
-    assert.equal(result.status, expected);
+    assert.deepEqual(result, { status, name: 'postgres', reason });
     assert.equal(calls.length, 1);
     assert.match(calls[0]!, /^SELECT\s+current_setting\('server_version_num'\).*pg_catalog\.pg_available_extensions/su);
+    assert.match(calls[0]!, /acl\.grantee = 0 AND acl\.privilege_type IN \('CONNECT', 'TEMPORARY'\)/u);
     assert.ok(released && closed);
   }
   let closed = false;

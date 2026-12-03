@@ -169,15 +169,32 @@ export async function probePostgres(url: URL,
   try {
     const pool = openPool(url.href);
     try {
+      // PUBLIC is ACL grantee 0. A null datacl represents the default grants.
       const { rows } = await withConnection(pool, sql => sql.query(`SELECT
         current_setting('server_version_num')::int AS version,
-        EXISTS (SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector') AS vector_available`),
+        EXISTS (SELECT 1 FROM pg_catalog.pg_available_extensions WHERE name = 'vector') AS vector_available,
+        ARRAY(
+          SELECT EXISTS (
+            SELECT 1
+            FROM pg_catalog.aclexplode(COALESCE(db.datacl, pg_catalog.acldefault('d', db.datdba))) AS acl
+            WHERE acl.grantee = 0 AND acl.privilege_type IN ('CONNECT', 'TEMPORARY')
+          )
+          FROM pg_catalog.pg_database AS db
+          WHERE db.datname IN ('temporal_persistence', 'temporal_visibility')
+        ) AS temporal_public_access`),
       AbortSignal.timeout(5_000));
       const row = rows[0];
       if (rows.length !== 1 || typeof row?.version !== 'number' || !Number.isInteger(row.version)
         || typeof row.vector_available !== 'boolean') return blocked(name, 'evidence_unavailable');
       if (row.version < 170000 || row.version >= 180000) return fail(name, 'requires_pg17');
-      return row.vector_available ? pass(name, 'pg17_vector_available') : fail(name, 'vector_unavailable');
+      if (!row.vector_available) return fail(name, 'vector_unavailable');
+      const access: unknown = row.temporal_public_access;
+      if (!Array.isArray(access) || access.some(value => typeof value !== 'boolean')) {
+        return blocked(name, 'evidence_unavailable');
+      }
+      if (access.includes(true)) return fail(name, 'temporal_public_access');
+      if (access.length !== 2) return blocked(name, 'temporal_databases_unavailable');
+      return pass(name, 'pg17_vector_available');
     } finally { await pool.end(); }
   } catch { return blocked(name, 'evidence_unavailable'); }
 }
@@ -267,6 +284,7 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
       const admin = first.get('bootstrap')!;
       requireValid([...first.values(), ...second.values()].every(url =>
         url.host === admin.host && url.pathname === admin.pathname));
+      requireValid(admin.hostname === loopbackAddressHost(a.probeDbHost) && Number(admin.port) === a.probeDbPort);
       return admin;
     });
     if (target && results.every(result => result.status === 'PASS')) results.push(await probe(target));

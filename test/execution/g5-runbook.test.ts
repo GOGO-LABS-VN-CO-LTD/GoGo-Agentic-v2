@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,43 @@ import doctorTemplate from '../../deploy/g5/templates/doctor.json' with { type: 
 import { productB, worker } from '../contracts/fixtures.ts';
 import { bootId, image } from './fake-daemon.ts';
 import { executionRequest } from './fixtures.ts';
+
+const checklist = readFileSync(new URL('../../docs/g5-mac-mini-checklist.md', import.meta.url), 'utf8');
+const checklistShell = (marker: string) => {
+  const block = checklist.split('```').find(section => section.startsWith('sh\n') && section.includes(marker));
+  assert.ok(block, `missing checklist shell block: ${marker}`);
+  return block.slice(3);
+};
+
+void test('F-05 checklist revokes PUBLIC access immediately after creating each Temporal database', () => {
+  const section = checklist.split('## 2. PostgreSQL 17 và schema Temporal')[1]?.split('\n## 3.')[0];
+  assert.ok(section);
+  for (const database of ['temporal_persistence', 'temporal_visibility']) {
+    assert.ok(section.includes(`CREATE DATABASE ${database} OWNER ${database};\n`
+      + `REVOKE CONNECT, TEMPORARY ON DATABASE ${database} FROM PUBLIC;`));
+  }
+});
+
+void test('F-06 checklist creates a private pilot config without bootstrap and removes its DSN file', t => {
+  const root = mkdtempSync(join(tmpdir(), 'g5-pilot-config-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bootstrap = join(root, 'bootstrap.dsn');
+  const commissionPath = join(root, 'commission.json');
+  const pilotPath = join(root, 'pilot.json');
+  const commission = { ...commissionTemplate, database: { ...commissionTemplate.database, bootstrap } };
+  writeFileSync(bootstrap, 'unused fixture');
+  writeFileSync(commissionPath, JSON.stringify(commission));
+
+  const result = spawnSync('sh', ['-ec', checklistShell('delete config.database.bootstrap')], {
+    encoding: 'utf8', env: { ...process.env, G5_ROOT: root, COMMISSION_CONFIG: commissionPath },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const { bootstrap: removed, ...database } = commission.database;
+  assert.deepEqual(JSON.parse(readFileSync(pilotPath, 'utf8')), { ...commission, database });
+  assert.equal(statSync(pilotPath).mode & 0o777, 0o600);
+  assert.equal(existsSync(removed), false);
+});
 
 void test('G5 receipt and reconcile reject conflicting delivery, stop or remote evidence', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-receipt-')));
@@ -97,14 +134,29 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
   const receipt = await invoke();
   assert.partialDeepStrictEqual(receipt, { containerId, leaseId, leaseEpoch, preparedSha: sha, stop: 'verified_stopped', hostProcesses: 0 });
   await t.test('F-04 checklist delivers inventory and a standalone SQLite snapshot readable by receipt', async () => {
-    const checklist = readFileSync(new URL('../../docs/g5-mac-mini-checklist.md', import.meta.url), 'utf8');
-    const sections = checklist.split('```');
-    const block = sections.find(section => section.startsWith('sh\n') && section.includes('RECEIPT_ROOT'))?.slice(3) ?? '';
     const runtime = join(root, 'runtime');
     const receiptRoot = join(runtime, 'receipt');
     mkdirSync(runtime, { mode: 0o700 });
-    const handoff = () => spawnSync('sh', ['-c', 'chown() { test "$1:$2" = "-R:gogo-runtime"; }\n' + block], {
-      encoding: 'utf8', env: { ...process.env, RECEIPT_ROOT: receiptRoot, G5_INVENTORY_ROOT: inventory, G5_LEDGER_PATH: ledgerPath },
+    const stage = () => spawnSync('sh', ['-c', 'id() { test "$1" = "-un" && printf "%s\\n" gogo-exec; }\n'
+      + checklistShell('copy_regular()')], {
+      encoding: 'utf8', env: { ...process.env, G5_INVENTORY_ROOT: inventory, G5_LEDGER_PATH: ledgerPath },
+    });
+    const linkedRecord = join(inventory, 'linked.json');
+    symlinkSync(recordFile, linkedRecord);
+    assert.equal(stage().status, 1);
+    rmSync(linkedRecord);
+    const staged = stage();
+    assert.ifError(staged.error);
+    assert.equal(staged.status, 0, staged.stderr);
+    const staging = staged.stdout.trim();
+    t.after(() => rmSync(staging, { recursive: true, force: true }));
+    const env = { ...process.env, G5_RECEIPT_STAGING: staging, RECEIPT_ROOT: receiptRoot };
+    const admin = spawnSync('sh', ['-c', 'chown() { test "$1:$2:$3" = "-RP:gogo-runtime:$G5_RECEIPT_STAGING"; }\n'
+      + checklistShell('chown -RP')], { encoding: 'utf8', env });
+    assert.ifError(admin.error);
+    assert.equal(admin.status, 0, admin.stderr);
+    const handoff = () => spawnSync('sh', ['-c', checklistShell('renameSync')], {
+      encoding: 'utf8', env,
     });
     const run = handoff();
     assert.ifError(run.error);
@@ -117,7 +169,7 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
       assert.equal(statSync(attempt.inventoryRoot).mode & 0o777, 0o700);
       assert.equal(statSync(attempt.ledgerPath).mode & 0o777, 0o600);
     }
-    assert.equal(handoff().status, 1);
+    assert.match(handoff().stderr, /Receipt destination already exists/u);
   });
   for (const bad of [{ ...delivery, lease_id: 'other' }, { ...delivery, lease_epoch: '99' },
     { ...delivery, evidence_digest: 'a'.repeat(64) }, { ...delivery, body: { ...delivery.body, intent: 'other' } }]) {

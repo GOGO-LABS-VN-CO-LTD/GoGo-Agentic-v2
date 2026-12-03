@@ -90,9 +90,14 @@ CREATE ROLE temporal_visibility LOGIN;
 \password temporal_visibility
 CREATE DATABASE :"runtime_db";
 CREATE DATABASE temporal_persistence OWNER temporal_persistence;
+REVOKE CONNECT, TEMPORARY ON DATABASE temporal_persistence FROM PUBLIC;
 CREATE DATABASE temporal_visibility OWNER temporal_visibility;
+REVOKE CONNECT, TEMPORARY ON DATABASE temporal_visibility FROM PUBLIC;
 SQL
 ```
+
+Nếu hai database Temporal đã tồn tại, chạy riêng hai lệnh `REVOKE` bằng
+quyền quản trị trước khi tạo schema.
 
 Lưu mật khẩu datastore qua secret custody vào hai file
 `temporal_persistence.password` và `temporal_visibility.password`. Bàn giao bản
@@ -168,8 +173,9 @@ psql -XAt -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U temporal_vi
 ```
 
 Bàn giao hai password probe riêng vào `probePasswordFile` tương ứng của
-doctor. Cấu hình `serverDbHost` cho private network. Dùng host loopback và
-port thật của PostgreSQL ở `probeDbHost` và `probeDbPort`.
+doctor. Cấu hình `serverDbHost` cho private network. Điền cùng địa chỉ
+loopback và port của runtime DSN vào `probeDbHost` và `probeDbPort` để
+preflight đọc ACL đúng PostgreSQL instance.
 
 **PASS** khi hai schema tool exit 0, version từng DB đã ghi và hai probe đọc
 được `public.schema_version` bằng login đúng DB. **BLOCKED** nếu thiếu
@@ -179,9 +185,12 @@ PG17/vector, image pin, quyền, password file, mapping hoặc version thật.
 
 **`gogo-runtime`.** Cần hai config đã điền, pin đã cài và biến
 `HOST_PGDATA` là mapping tuyệt đối Owner đã xác minh. Preflight cần cửa sổ
-bootstrap login để đọc PG17 và `pg_available_extensions` trước khi role G5
-được cấp. `temporal.configFile` là output chứa secret do commission render,
-tách khỏi JSON và các file password đầu vào.
+bootstrap login để đọc PG17, `pg_available_extensions` và quyền `PUBLIC` của
+hai database Temporal trước khi role G5 được cấp. Preflight trả `FAIL postgres
+temporal_public_access` nếu còn `CONNECT` hoặc `TEMPORARY`, và `BLOCKED postgres
+temporal_databases_unavailable` nếu thiếu database. `temporal.configFile` là
+output chứa secret do commission render, tách khỏi JSON và các file password
+đầu vào.
 
 ```sh
 : "${HOST_PGDATA:?mapping PGDATA thật trên Mac}"
@@ -203,7 +212,8 @@ psql -XAt -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U "$G5_BOOTST
 
 **PASS** khi commission trả đúng deployment và signed head, witness đã
 tồn tại và SELECT trả `vector`. **BLOCKED** nếu pin, bootstrap, journal hoặc
-extension lỗi.
+extension lỗi. Khi đạt **PASS**, thực hiện khối tạo pilot config và thu hồi
+bootstrap ở §4, rồi quay lại bước khởi động Temporal bên dưới.
 
 **Host operator.** Dùng `TEMPORAL_SERVER_IMAGE` với digest release đã duyệt
 và đã preload. Tạo dynamic config rỗng nếu file này chưa tồn tại. Mount read-only
@@ -236,14 +246,40 @@ và chạy `doctor`. Tuyệt đối không xóa witness để preflight xanh.
 
 ## 4. Một lượt pilot dương tính
 
-**`gogo-runtime`.** Cần config dispatch theo
-[§1](g5-host-runbook.md#1-chuẩn-bị-một-task-pilot), proof mới, Owner grant và
-trusted preload có route thật. Dùng commission config đã chuẩn bị cho
-`G5_PILOT_CONFIG` vì dispatch cần thêm DSN recovery/control. Dùng phiên
-riêng với `umask 077` và thư mục evidence riêng `E`.
+**`gogo-runtime` và custodian.** Ngay sau khi commission đạt **PASS** ở §3,
+tạo `pilot.json` từ commission config đã điền để giữ đúng binding và DSN
+recovery/control của lượt. Xoá file DSN bootstrap trên host và yêu cầu
+custodian thu hồi hoặc rotate credential bootstrap đã cấp cho cửa sổ
+commission. Chỉ bắt đầu pilot sau khi hoàn tất cả hai việc.
 
 ```sh
-export G5_PILOT_CONFIG="$COMMISSION_CONFIG"
+umask 077
+export G5_PILOT_CONFIG="$G5_ROOT/pilot.json"
+node --input-type=module - "$COMMISSION_CONFIG" "$G5_PILOT_CONFIG" <<'NODE'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+
+const [commissionPath, pilotPath] = process.argv.slice(2);
+const config = JSON.parse(readFileSync(commissionPath, 'utf8'));
+const bootstrapPath = config.database.bootstrap;
+if (typeof bootstrapPath !== 'string' || !isAbsolute(bootstrapPath)) throw new Error('invalid bootstrap DSN path');
+delete config.database.bootstrap;
+writeFileSync(pilotPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+try {
+  rmSync(bootstrapPath, { force: true });
+} catch (error) {
+  rmSync(pilotPath);
+  throw error;
+}
+NODE
+```
+
+**`gogo-runtime`.** Cần config dispatch theo
+[§1](g5-host-runbook.md#1-chuẩn-bị-một-task-pilot), proof mới, Owner grant và
+trusted preload có route thật. Dùng `G5_PILOT_CONFIG` với `umask 077`
+và thư mục evidence riêng `E`.
+
+```sh
 pilot() { node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$@"; }
 pilot prepare "$G5_PILOT_CONFIG" >"$E/prepare.json"
 export GOAL_ID="$(jq -er '.path.goalId' "$E/prepare.json")"
@@ -320,36 +356,38 @@ test "$(jq -cS . "$E/publish.json")" = "$(jq -cS . "$E/replay.json")"
 **BLOCKED** nếu thiếu route, quyền, mount/process evidence hoặc replay lệch.
 Giữ lease và slot khi stop chưa xác minh.
 
-**Host administrator.** Sau khi publish và replay khớp, xác minh
+**`gogo-exec`.** Sau khi publish và replay khớp, xác minh
 `verified_stopped` và zero host process trong inventory. Dừng mọi writer
 vào inventory và ledger cho đến khi bàn giao xong. Lấy
 `G5_INVENTORY_ROOT` và `G5_LEDGER_PATH` từ shell preload của `gogo-exec`
 cho cùng lượt chạy. §3 runbook ghi mặc định dưới
 `/Users/gogo-exec/.local/state/gogo/g5`.
-Đặt `RECEIPT_ROOT` thành thư mục cha chung của
-`dispatch.attempt.inventoryRoot` và `dispatch.attempt.ledgerPath` trong
-cả hai config, mặc định `/Users/gogo-runtime/g5/receipt`. Giữ tên đích
-`inventory` và `publish.sqlite` khi đổi thư mục cha chung. Thư mục cha của
-`RECEIPT_ROOT` phải tồn tại. Mỗi lượt dùng một đích mới. Nếu đã bàn giao
-cùng lượt, dùng lại snapshot đã xác minh.
+Tạo staging riêng dưới `/tmp` trên cùng filesystem với đích handover.
 
 ```sh
 set -eu
 umask 077
-: "${G5_INVENTORY_ROOT:?preload inventory}" "${G5_LEDGER_PATH:?preload ledger}" "${RECEIPT_ROOT:?receipt destination}"
-if [ -e "$RECEIPT_ROOT" ] || [ -L "$RECEIPT_ROOT" ]; then
-  printf 'Receipt destination already exists: %s\n' "$RECEIPT_ROOT" >&2
-  exit 1
-fi
-snapshot="$(mktemp -d "$(dirname "$RECEIPT_ROOT")/.receipt.XXXXXX")"
+test "$(id -un)" = gogo-exec
+: "${G5_INVENTORY_ROOT:?preload inventory}" "${G5_LEDGER_PATH:?preload ledger}"
+test -d "$G5_INVENTORY_ROOT" && test ! -L "$G5_INVENTORY_ROOT" || exit 1
+snapshot="$(mktemp -d /tmp/g5-receipt.XXXXXX)"
 trap 'if [ -n "$snapshot" ]; then rm -rf "$snapshot"; fi' 0
 mkdir -m 0700 "$snapshot/inventory"
+mkdir -m 0700 "$snapshot/source"
+copy_regular() {
+  test -f "$1" && test ! -L "$1" || return 1
+  cp -RP "$1" "$2"
+  test ! -L "$2" && test -f "$2" || return 1
+  chmod 0600 "$2"
+}
 for record in "$G5_INVENTORY_ROOT"/*.json; do
-  test -f "$record"
-  test ! -L "$record"
-  install -m 0600 "$record" "$snapshot/inventory/"
+  copy_regular "$record" "$snapshot/inventory/${record##*/}"
 done
-node --input-type=module - "$G5_LEDGER_PATH" "$snapshot/publish.sqlite" <<'NODE'
+copy_regular "$G5_LEDGER_PATH" "$snapshot/source/publish.sqlite"
+if [ -e "$G5_LEDGER_PATH-wal" ] || [ -L "$G5_LEDGER_PATH-wal" ]; then
+  copy_regular "$G5_LEDGER_PATH-wal" "$snapshot/source/publish.sqlite-wal"
+fi
+node --input-type=module - "$snapshot/source/publish.sqlite" "$snapshot/publish.sqlite" <<'NODE'
 import { DatabaseSync, backup } from 'node:sqlite';
 
 const [source, destination] = process.argv.slice(2);
@@ -361,14 +399,42 @@ try {
 }
 NODE
 chmod 0600 "$snapshot/publish.sqlite"
-chown -R gogo-runtime "$snapshot"
-node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$snapshot" "$RECEIPT_ROOT"
+rm -r "$snapshot/source"
+printf '%s\n' "$snapshot"
 snapshot=
 ```
 
-SQLite backup lấy cả dữ liệu đã commit trong WAL. Bàn giao snapshot cùng
-publish receipt và request. **BLOCKED** nếu stop chưa xác minh, còn writer,
-snapshot lỗi hoặc path/owner lệch.
+SQLite backup lấy cả dữ liệu đã commit trong WAL từ bản sao staging. Bàn
+giao đường dẫn staging tuyệt đối cùng publish receipt và request.
+
+**Host administrator.** Đặt `G5_RECEIPT_STAGING` thành đúng đường dẫn staging
+vừa nhận. Chỉ chuyển ownership của cây staging, dùng physical traversal
+để tránh follow symlink.
+
+```sh
+chown -RP gogo-runtime "${G5_RECEIPT_STAGING:?gogo-exec receipt staging}"
+```
+
+**`gogo-runtime`.** Đặt `RECEIPT_ROOT` thành thư mục cha chung của
+`dispatch.attempt.inventoryRoot` và `dispatch.attempt.ledgerPath` trong
+pilot config, mặc định `/Users/gogo-runtime/g5/receipt`. Giữ tên đích
+`inventory` và `publish.sqlite`. Thư mục cha của `RECEIPT_ROOT` phải tồn
+tại và thuộc `gogo-runtime`. Mỗi lượt dùng một đích mới. Nếu đã bàn giao
+cùng lượt, dùng lại snapshot đã xác minh.
+
+```sh
+set -eu
+: "${G5_RECEIPT_STAGING:?gogo-exec receipt staging}" "${RECEIPT_ROOT:?receipt destination}"
+if [ -e "$RECEIPT_ROOT" ] || [ -L "$RECEIPT_ROOT" ]; then
+  printf 'Receipt destination already exists: %s\n' "$RECEIPT_ROOT" >&2
+  exit 1
+fi
+test -d "$G5_RECEIPT_STAGING" && test ! -L "$G5_RECEIPT_STAGING" || exit 1
+node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$G5_RECEIPT_STAGING" "$RECEIPT_ROOT"
+```
+
+**BLOCKED** nếu stop chưa xác minh, còn writer, snapshot lỗi hoặc
+path/owner lệch.
 
 **`gogo-runtime`.** Đối chiếu request và publish receipt cùng run. Dùng
 hai đường dẫn snapshot trong config rồi chạy receipt và reconcile.

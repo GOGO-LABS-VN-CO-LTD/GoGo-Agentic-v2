@@ -31,6 +31,26 @@ export function safeDockerStderr(stderr: string) {
   return scrubSecrets(stderr).slice(0, 400);
 }
 
+export function lastBuildStep(progress: string) {
+  const names = new Map<string, string>();
+  let last: { vertex: string; step: string; status: string } | 'unobserved' = 'unobserved';
+  for (const line of progress.split(/\r?\n/)) {
+    const match = /^(#\d+) (.+)$/.exec(line);
+    if (!match) continue;
+    const [, vertex = '', detail = ''] = match;
+    if (vertex === '#0' && detail.startsWith('building with ')) continue;
+    if (/^(?:\[|exporting |importing |resolving |building )/.test(detail)) {
+      names.set(vertex, detail.replace(/[^ -~]/g, '?').slice(0, 160));
+    }
+    const step = names.get(vertex);
+    if (step) {
+      const status = /^(DONE|CACHED|ERROR|CANCELED)(?:[: ]|$)/.exec(detail)?.[1] ?? 'in_progress';
+      last = { vertex, step, status };
+    }
+  }
+  return last;
+}
+
 function safeMount(value: string) {
   return value.split(',').map(field => {
     const [key, ...rest] = field.split('=');

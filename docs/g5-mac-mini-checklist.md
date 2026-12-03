@@ -313,7 +313,8 @@ còn hạn. **BLOCKED** nếu tuple lệch, thiếu custody hoặc hết hạn.
 **`gogo-runtime`.** Nhận `APPROVAL_FILE` từ Owner. Kiểm tuple trong
 `.claims` khớp card trước khi dùng expiry và signature.
 Lấy `SCOPE_EPOCH` từ card. `ATTEST_EXPIRES_AT` là hạn worker proof UTC đã
-chốt cho lượt chạy và replay, tối đa mười phút kể từ lúc attest.
+chốt cho lượt chạy và replay, tối đa mười phút kể từ lúc attest. Lưu claim ID
+vào `G5_CLAIM_REQUEST_FILE` theo bước 2 của host runbook và dùng lại file đó khi retry.
 
 ```sh
 jq -e --arg goal "$GOAL_ID" --arg review "$REVIEW_ID" --arg plan "$PLAN_DIGEST" \
@@ -321,8 +322,9 @@ jq -e --arg goal "$GOAL_ID" --arg review "$REVIEW_ID" --arg plan "$PLAN_DIGEST" 
 EXPIRES_AT="$(jq -er '.claims.expiresAt' "$APPROVAL_FILE")"
 OWNER_SIGNATURE="$(jq -er '.signature' "$APPROVAL_FILE")"
 pilot approve "$G5_PILOT_CONFIG" "$GOAL_ID" "$REVIEW_ID" "$PLAN_DIGEST" "$EXPIRES_AT" "$OWNER_SIGNATURE"
-pilot await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" >"$E/claim.json"
-run_pilot() { verb="$1"; shift; pilot "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$@"; }
+CLAIM_REQUEST_ID="$(cat "${G5_CLAIM_REQUEST_FILE:?saved claim ID file}")"
+run_pilot() { verb="$1"; shift; pilot "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}" "$@"; }
+run_pilot await-claim >"$E/claim.json"
 run_pilot export >"$E/export.json"
 run_pilot attest "$ATTEST_EXPIRES_AT" >"$E/attest.json"
 jq -e '.admitted == true' "$E/claim.json"

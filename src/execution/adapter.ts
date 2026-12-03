@@ -118,7 +118,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const { path } = expected;
   const scope = scopeKey(path.scope);
   const expectedDigest = canonicalDigest(expected);
-  const cancellation = attemptCancellation(expected);
+  const cancellation = attemptCancellation(expected, target, bound);
   const cancelled = { status: 'blocked', reason: 'execution_attempt_cancelled' } as const;
   const assertNotCancelled = async (sql: Sql) => {
     if (await cancellation.blocksMutation(sql)) throw new AttemptCancelled();
@@ -182,11 +182,12 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         plan.approvalCapabilityId, grantPolicyVersion, path.goalId]);
       if (live.rows[0]?.allowed !== true) fail();
       if (mode === 'lease') {
-        const { planDigest, scopeEpoch, approvalId } = expected;
+        const { planDigest, scopeEpoch, approvalId, claimRequestId } = expected;
         const claim = await sql.query(`SELECT 1 FROM v2.scheduler_claims
           WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)
-            AND (plan_digest,scope_epoch,approval_id)=($5,$6,$7)`,
-        [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId]);
+            AND (plan_digest,scope_epoch,approval_id,request_id)=($5,$6,$7,$8)
+            AND disposition='active' AND expires_at > clock_timestamp()`,
+        [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId, claimRequestId]);
         if (claim.rowCount !== 1 || (await completedTasks(sql, plan, planDigest, path.taskId)).has(path.taskId)) fail();
       }
       if (lag > 0) {
@@ -219,12 +220,16 @@ export function configureExecution(deployment: ExecutionDeployment): void {
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
         const prior = recordedAttempt();
         const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
-        await currentApproval(context, await isCancelled(context) || publisher.hasAttempt(write, target)
-          || store.readDiffDenial(bound, expected.attemptId) !== undefined
-          || prior?.phase === 'stopped' || prior?.phase === 'exited'
-          || prior?.stop?.outcome === 'verified_stopped'
-          || (prior?.phase === 'released' && prior.stop?.outcome === 'never_started')
-          || await leases.canRecoverUnstarted(bound, expected.attemptId));
+        // The bound worker can reconcile a dispatched effect after revocation.
+        // Publisher dispatch and workload launch still check live approval.
+        if (!publisher.hasDispatchEvidence(write, target, bound, expected.attemptId)) {
+          await currentApproval(context, await isCancelled(context)
+            || store.readDiffDenial(bound, expected.attemptId) !== undefined
+            || prior?.phase === 'stopped' || prior?.phase === 'exited'
+            || prior?.stop?.outcome === 'verified_stopped'
+            || (prior?.phase === 'released' && prior.stop?.outcome === 'never_started')
+            || await leases.canRecoverUnstarted(bound, expected.attemptId));
+        }
         return { admitted: true, value: await withAdmission(request, admission => {
           contexts.set(admission, context);
           return effect(admission);
@@ -270,7 +275,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       }
       const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
-        : publish);
+        : publish, 'reconcile');
       if (existing) return existing;
       if (await isCancelled(context)) {
         if (prior?.stop?.outcome === 'stop_unconfirmed') {
@@ -360,7 +365,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
-      const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } });
+      const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } }, 'reconcile');
       if (!published) throw new Error('publish_missing');
       return published;
     },

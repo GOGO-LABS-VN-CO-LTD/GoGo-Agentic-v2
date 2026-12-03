@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { observeSuite } from './trusted-admission/gate.ts';
+import { guestResult, observeSuite, parseGuestFailure, requireGuestImage, runGuest } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 
 const checkout = '/checkout';
@@ -18,7 +18,6 @@ const daemonHost = `unix://${daemonSocketDir}/docker.sock`;
 const dockerCli = '/usr/local/bin/docker';
 const buildx = '/usr/local/libexec/docker/cli-plugins/docker-buildx';
 const scratch = '/scratch';
-const v2Temp = '/v2-tmp';
 const preflightExit = 42;
 class V2PreflightError extends Error {}
 
@@ -134,7 +133,7 @@ const installEnv = ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CON
 const installOptions = ['--ignore-scripts', '--no-audit', '--no-fund'];
 
 type Container = { image: string; source: string; modules: string; dist: string; cache: string; home: string };
-type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string };
+type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string; dockerHome: string };
 
 function bind(source: string, target: string, readOnly: boolean) {
   return ['--mount', `type=bind,src=${source},dst=${target}${readOnly ? ',readonly' : ''}`];
@@ -144,11 +143,13 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
   const warm = stage === 'cache';
   const v2 = stage === 'v2';
   const slot = stage === 'slot' || v2;
+  const script = command.at(-1);
+  const dockerBuild = script === 'test:launcher:it';
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-    '--ipc=none', '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
-    ...(v2 ? ['--tmpfs', `${v2Temp}:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700`] : []),
+    '--ipc=none', '--tmpfs', v2 ? '/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700' : '/tmp:rw,nosuid,nodev,mode=1777',
+    ...(daemon && dockerBuild ? ['--tmpfs', `${daemon.dockerHome}/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700`] : []),
     '--workdir', checkout, '--entrypoint', '/usr/bin/env',
     ...bind(config.source, checkout, true),
     ...bind(config.home, '/home/admission', true),
@@ -162,7 +163,8 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
       ...bind(daemon.scratch, scratch, false),
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
-    ...(v2 ? [`TMPDIR=${v2Temp}`] : []),
+    ...(v2 ? ['TMPDIR=/tmp'] : []),
+    ...(slot && script === 'test:it' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];
@@ -220,14 +222,14 @@ function docker(stage: string, args: string[]) {
 
 const imageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:\-]*@sha256:[a-f0-9]{64}$/);
 
-function startIsolatedDaemon(work: string, name: string, refs: string[]): IsolatedDaemon {
+function startIsolatedDaemon(work: string, name: string, refs: string[], dockerHome: string): IsolatedDaemon {
   if (!process.env.GUEST_LIKE_DAEMON_IMAGE) {
     throw new Error('CI_GUEST_LIKE_DAEMON_IMAGE requires an approved rootless DinD image digest');
   }
   const image = imageRef.parse(process.env.GUEST_LIKE_DAEMON_IMAGE);
   const runtime = join(work, 'docker-runtime');
   const daemon = { name, runtime, cli: join(work, 'docker-cli'),
-    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch') };
+    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch'), dockerHome };
   mkdirSync(runtime, { mode: 0o700 });
   mkdirSync(daemon.scratch, { mode: 0o700 });
   run('sudo', ['-n', 'chown', '1000:1000', runtime, daemon.scratch]);
@@ -235,13 +237,19 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
 
   // Only the protected bootstrap image has privileges. The candidate gets the nested
   // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
+  // Privileged mode supplies host devices implicitly, so mask KVM from the rootless daemon.
   docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
     '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
     '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
+    ...bind('/dev/null', '/dev/kvm', true),
     ...bind(runtime, daemonSocketDir, false),
     ...bind(daemon.scratch, scratch, false), image, 'dockerd', '--host', daemonHost]);
   const client = `docker -H ${daemonHost}`;
   const security = docker('daemon health', ['exec', name, 'sh', '-ec', [
+    'if ! test -c /dev/kvm || [ "$(stat -c %t:%T /dev/kvm)" != 1:3 ]; then',
+    '  echo "Expected /dev/kvm to be masked by /dev/null" >&2',
+    '  exit 1',
+    'fi',
     `for i in $(seq 1 30); do if ${client} info >/dev/null 2>&1; then break; fi; sleep 1; done`,
     `${client} info --format '{{range .SecurityOptions}}{{println .}}{{end}}'`,
   ].join('\n')]);
@@ -290,6 +298,41 @@ const inputsSchema = z.object({
 
 function readJson(directory: string, path: string): unknown {
   return JSON.parse(readFileSync(join(directory, path), 'utf8'));
+}
+
+function runG5Guest(gate: z.infer<typeof policySchema>['roster'][number], admission: string,
+  candidate: string, head: string, fixtureImage: string) {
+  let image;
+  try {
+    image = requireGuestImage(readJson(admission, 'guest-image.json'));
+    if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
+  } catch (error) {
+    console.error(`${gate.slot} BLOCKED: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+
+  try {
+    // The Actions checkout is shallow and its HEAD was checked before dispatch. Pack only that exact revision.
+    const pack = execFileSync('git', ['pack-objects', '--stdout', '--revs'], {
+      cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    const { tap, status } = runGuest(image, { head, pack, script: gate.script, g5FixtureImage: fixtureImage });
+    console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
+    if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
+    const failure = parseGuestFailure(status);
+    if (failure?.head === head) throw new Error(`guest supervisor step=${failure.step} exit=${failure.exit}`);
+    const observation = guestResult(head, gate, status, tap, { requireG5Measurements: true });
+    if (observation.kind !== 'tap' || observation.directPassed < 12) {
+      throw new Error('G5 requires all 12 supervised stop subtests');
+    }
+    console.log(`${gate.slot} PASS`);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
+    console.error(`${gate.slot} FAIL: ${message.replace(/[\r\n]/g, ' ').slice(0, 512)}`);
+    return false;
+  }
 }
 
 function main(protectedPath: string, candidatePath: string, head: string) {
@@ -343,19 +386,29 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const runtime = docker('runtime', containerArgs(config, 'slot', ['sh', '-ec', [
       'for tool in git bash openssl; do command -v "$tool" >/dev/null || { printf "missing %s\\n" "$tool"; exit 1; }; done',
       'node -v', 'npm -v',
+      // The child Docker CLI derives its home from passwd because it runs without HOME.
+      "awk -F: '$3 == 1000 { print $6 }' /etc/passwd",
     ].join('\n')]));
-    if (runtime.trim() !== `${lock.node.version}\n${lock.node.npm}`) {
+    const [nodeVersion, npmVersion, dockerHome, ...extra] = runtime.trimEnd().split('\n');
+    if (nodeVersion !== lock.node.version || npmVersion !== lock.node.npm) {
       throw new Error('pinned runtime does not match the Node/npm toolchain');
+    }
+    if (!dockerHome || extra.length || !/^(\/[\w.-]+)+$/.test(dockerHome) || resolve(dockerHome) !== dockerHome) {
+      throw new Error('pinned runtime must provide one absolute home directory for UID 1000');
     }
 
     let unsuccessful = false;
     let daemon: IsolatedDaemon | undefined;
     let daemonError: unknown;
     for (const gate of roster) {
+      if (gate.slot === 'integration-g5-stop') {
+        if (!runG5Guest(gate, admission, candidate, head, nodeImage.ref)) unsuccessful = true;
+        continue;
+      }
       if (gate.kind === 'tap' && !daemonAttempted) {
         daemonAttempted = true;
         try {
-          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref));
+          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), dockerHome);
         } catch (error) {
           daemonError = error;
         }

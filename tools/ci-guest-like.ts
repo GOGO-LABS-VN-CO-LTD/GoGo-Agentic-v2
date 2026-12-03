@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { guestResult, observeSuite, parseGuestFailure, requireGuestImage, runGuest } from './trusted-admission/gate.ts';
+import { guestResult, observeSuite, parseGuestFailure, requireGuestImage, runGuest, systemHost } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 
 const checkout = '/checkout';
@@ -302,36 +302,49 @@ function readJson(directory: string, path: string): unknown {
 
 function runG5Guest(gate: z.infer<typeof policySchema>['roster'][number], admission: string,
   candidate: string, head: string, fixtureImage: string) {
-  let image;
+  const g5 = gate.slot === 'integration-g5-stop';
+  const started = performance.now();
+  let bootAttempted = false;
   try {
-    image = requireGuestImage(readJson(admission, 'guest-image.json'));
+    const image = requireGuestImage(readJson(admission, 'guest-image.json'));
     if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
-  } catch (error) {
-    console.error(`${gate.slot} BLOCKED: ${error instanceof Error ? error.message : String(error)}`);
-    return false;
-  }
 
-  try {
     // The Actions checkout is shallow and its HEAD was checked before dispatch. Pack only that exact revision.
     const pack = execFileSync('git', ['pack-objects', '--stdout', '--revs'], {
       cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
     });
-    const { tap, status } = runGuest(image, { head, pack, script: gate.script, g5FixtureImage: fixtureImage });
-    console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
+    const { tap, status } = runGuest(image, {
+      head, pack, script: gate.script, ...(g5 ? { g5FixtureImage: fixtureImage } : {}),
+    }, {
+      ...systemHost,
+      boot(directory) {
+        bootAttempted = true;
+        console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
+        return systemHost.boot(directory);
+      },
+    });
     if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
     const failure = parseGuestFailure(status);
     if (failure?.head === head) throw new Error(`guest supervisor step=${failure.step} exit=${failure.exit}`);
-    const observation = guestResult(head, gate, status, tap, { requireG5Measurements: true });
-    if (observation.kind !== 'tap' || observation.directPassed < 12) {
-      throw new Error('G5 requires all 12 supervised stop subtests');
+    if (g5) {
+      const observation = guestResult(head, gate, status, tap, { requireG5Measurements: true });
+      if (observation.kind !== 'tap' || observation.directPassed < 12) {
+        throw new Error('G5 requires all 12 supervised stop subtests');
+      }
+    } else {
+      guestResult(head, gate, status, tap);
     }
+    console.log(`[${gate.slot}] receipt ${status.trimEnd()}`);
     console.log(`${gate.slot} PASS`);
     return true;
   } catch (error) {
     const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
-    console.error(`${gate.slot} FAIL: ${message.replace(/[\r\n]/g, ' ').slice(0, 512)}`);
+    const verdict = bootAttempted ? 'FAIL' : 'BLOCKED';
+    console.error(`${gate.slot} ${verdict}: ${message.replace(/[\r\n]/g, ' ').slice(0, 512)}`);
     return false;
+  } finally {
+    console.log(`${gate.slot} elapsed_ms=${Math.round(performance.now() - started)}`);
   }
 }
 
@@ -401,7 +414,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     let daemon: IsolatedDaemon | undefined;
     let daemonError: unknown;
     for (const gate of roster) {
-      if (gate.slot === 'integration-g5-stop') {
+      if (gate.slot === 'integration-postgres' || gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
         if (!runG5Guest(gate, admission, candidate, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }

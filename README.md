@@ -9,10 +9,14 @@ Production rewrite of GoGo-Agentic as a TypeScript multi-agent software-engineer
 
 The [foundation records](docs/README.md) cover the TypeScript workspace, offline V1 parity inputs and verification commands.
 
+## CI
+
 Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tools/ci-shards.ts` and the `integration` aggregate.
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
 
-### Goal CLI on the managed host
+See the [Owner runbook for CI Guest-like](docs/ci-guest-like-runbook.md) for image approval, dispatch and Blacksmith acceptance.
+
+## Goal CLI on the managed host
 
 In the staged release directory, run the following command as the host release owner.
 
@@ -48,7 +52,7 @@ before `PrincipalBroker` resolves the session against membership in the requeste
 npm run goal -- --scope "$PRODUCT_JSON" status "$GOAL_ID" < "$SESSION_PROOF"
 ```
 
-### G4 Telegram cursor recovery
+## G4 Telegram cursor recovery
 
 A trusted host preload configures the Telegram binding for the Owner. Use
 `once` for polling and `reset <expected-offset> <target-offset> "<reason>"`
@@ -75,7 +79,7 @@ denials block the lane, as do database, network and authority lookup failures.
 Redelivery of a committed command rechecks authorization and correlation. A
 correlation mismatch marks the cursor as conflicted.
 
-### G5 sandbox execution on the executor host
+## G5 sandbox execution on the executor host
 
 Run the execution entry as `gogo-exec`. A trusted Node preload registers an
 `ExecutionHostDeployment` through `configureExecutionDeployment` in

@@ -40,7 +40,8 @@ const expected: Record<string, Record<string, unknown>> = {
   // #143-a: KVM guest measurement, dispatch from develop only; pull requests only compile without privileges.
   'brain-dispatch-window.yml': { compile: blacksmith, refuse: blacksmith, measure: blacksmith },
   'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
-  'ci.yml': { 'admitted-tree': blacksmith, scope: blacksmith, receipts: blacksmith, v2: blacksmith,
+  'ci-guest-like.yml': { 'guest-like': blacksmith },
+  'ci.yml': { 'guest-like': undefined, 'admitted-tree': blacksmith, scope: blacksmith, receipts: blacksmith, v2: blacksmith,
     'integration-suite-linux': blacksmith, integration: blacksmith },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },

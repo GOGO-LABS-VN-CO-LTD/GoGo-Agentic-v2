@@ -40,6 +40,28 @@ test -z "$(ls -A "$G5_ROOT/journal")"
 test ! -e "$G5_ROOT/witness/head.json" && test ! -L "$G5_ROOT/witness/head.json"
 ```
 
+**Owner trên máy riêng.** Dùng checkout release đã duyệt và các key
+riêng tương ứng. Giữ private PEM Ed25519 mode `0600` trên máy ký.
+`owner-claims.json` và `worker-claims.json` chứa `channel` (lần lượt
+`cli` và `worker`), `externalId`, `sessionId`, `subject`, `scope`,
+`environmentId`, `policyDigest` và `expiresAt` (ISO UTC, tối đa 30 phút
+kể từ lúc ký). Điền theo binding của deployment đã xác minh.
+`inventory.bin` là canonical bytes, gồm cả trường hợp inventory 0 row.
+Xác minh nguồn của `inventory-pin.json` trước khi ký.
+
+```sh
+sign_g5() { node --import tsx tools/g5-owner-sign.ts "$@"; }
+sign_g5 proof "$OWNER_KEY_FILE" owner.pub owner-claims.json owner-proof.json
+sign_g5 proof "$WORKER_KEY_FILE" worker.pub worker-claims.json worker-proof.json
+sign_g5 inventory "$INVENTORY_KEY_FILE" inventory-pin.json inventory.bin inventory.sig
+```
+
+Bàn giao `owner-proof.json`, `worker-proof.json`, hai public key SPKI
+tương ứng, public key riêng của attempt issuer, `inventory.bin` và
+`inventory.sig`. Điền `inventory.artifact` bằng đường dẫn tới
+`inventory.bin`. Host administrator nhận pin qua kênh đã xác minh.
+Lệnh ký approval chạy ở §4 sau khi Owner đọc review card.
+
 Điền hai JSON cùng deployment, scope, policy và `policyDigest` của release,
 cùng custody, DB target và public key. Thay ID, SHA, boot/daemon và thời gian
 grant mẫu. Dùng host ID do Owner giao. Chuẩn bị HMAC nhị phân ≥32 byte từ
@@ -74,36 +96,50 @@ hay volume trong VM tự nó chưa chứng minh được vị trí trên host.
 
 ## 2. PostgreSQL 17 và schema Temporal
 
-**PostgreSQL administrator.** Chuẩn bị PG17 có extension `vector` khả dụng,
-runtime DB trắng và hai DB trắng `temporal_persistence`,
-`temporal_visibility`. Đặt `G5_PG_HOST`, `G5_PG_PORT`, `G5_BOOTSTRAP_LOGIN`,
-`G5_RUNTIME_DB` theo release. Dùng runtime DB dành riêng cho G5.
-Nếu ba DB chưa được tạo, dùng login có quyền tạo chúng.
+**`gogo-runtime` và custodian.** Dùng shell login trên Mac mini, Colima
+profile `g5rt` đang chạy và Docker context `colima-g5rt` trỏ tới
+`$HOME/.colima/g5rt/docker.sock`. Preload ba image theo
+[Dockerfile schema](../deploy/g5/temporal/schema-tools.Dockerfile) và
+[Temporal pins](../src/temporal/topology.ts). Cần `jq`, PostgreSQL client
+và Node theo release. Export các biến sau theo release.
 
-```sh
-psql -X -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U "$G5_BOOTSTRAP_LOGIN" -d postgres \
-  -v runtime_db="$G5_RUNTIME_DB" <<'SQL'
-SET password_encryption = 'scram-sha-256';
-CREATE ROLE temporal_persistence LOGIN;
-CREATE ROLE temporal_visibility LOGIN;
-\password temporal_persistence
-\password temporal_visibility
-CREATE DATABASE :"runtime_db";
+- `PG_NETWORK` là tên bridge riêng cho G5. `G5_PG_PORT` là port loopback
+  PostgreSQL trên Mac. `G5_RUNTIME_DB` và `G5_BOOTSTRAP_LOGIN` khớp DSN.
+- `G5_PGDATA` là thư mục tuyệt đối đã tạo riêng trên Mac, nằm trong
+  writable mount của `g5rt`. Dùng thư mục rỗng cho lần đầu.
+- `G5_PG_BOOTSTRAP_DIR` là thư mục custody riêng đã mount vào `g5rt`,
+  chỉ chứa file `password` mode `0600` thuộc `gogo-runtime`. Đặt cùng
+  password trong bootstrap DSN. Sau §4 giữ thư mục mount và thu hồi file.
+- `TEMPORAL_SECRETS_DIR` là thư mục tuyệt đối đã mount vào `g5rt`, chứa
+  `temporal_persistence.password` và `temporal_visibility.password` đọc
+  được bởi UID `postgres` trong schema container. Tại prompt tạo role,
+  dùng password tương ứng với từng file. Dùng hai password riêng cho
+  probe login và bàn giao vào `probePasswordFile` của doctor. Bản dành
+  cho commission nằm trong `passwordFile` của từng datastore.
+
+Nếu chuẩn bị PostgreSQL thủ công, tạo trước hai role owner tương ứng.
+Với mỗi database Temporal mới, thu hồi quyền `PUBLIC` ngay sau khi tạo.
+
+```sql
 CREATE DATABASE temporal_persistence OWNER temporal_persistence;
 REVOKE CONNECT, TEMPORARY ON DATABASE temporal_persistence FROM PUBLIC;
 CREATE DATABASE temporal_visibility OWNER temporal_visibility;
 REVOKE CONNECT, TEMPORARY ON DATABASE temporal_visibility FROM PUBLIC;
-SQL
 ```
 
-Nếu hai database Temporal đã tồn tại, chạy riêng hai lệnh `REVOKE` bằng
-quyền quản trị trước khi tạo schema.
+Với host kit, chạy [`g5-host.sh prepare`](../deploy/g5/host/g5-host.sh).
 
-Lưu mật khẩu datastore qua secret custody vào hai file
-`temporal_persistence.password` và `temporal_visibility.password`. Bàn giao bản
-dành cho `gogo-runtime` vào `passwordFile` của commission. Đặt tám file DSN
-trên cùng host loopback, port và runtime DB. Mỗi DSN một dòng, password
-percent-encoded khi cần, bỏ query và fragment.
+```sh
+deploy/g5/host/g5-host.sh prepare
+```
+
+Nhập mật khẩu qua prompt. Ghi lại hai dòng `temporal_persistence=…`,
+`temporal_visibility=…` và dòng `HOST_PGDATA=…`. Điền version từng
+datastore trong cả hai config. Đặt `serverDbHost=pg`, `serverDbPort=5432`,
+`probeDbHost=127.0.0.1`, `probeDbPort` bằng `G5_PG_PORT` và
+`frontendAddress=127.0.0.1:7233`. Đặt tám file DSN trên cùng loopback,
+port và runtime DB. Mỗi DSN một dòng, password percent-encoded khi cần,
+bỏ query và fragment.
 
 | Trường / file dưới `inputs/` | Login và phạm vi |
 | --- | --- |
@@ -120,66 +156,12 @@ Chuẩn bị mật khẩu cho các login G5 trước bootstrap. Commission tạo
 áp quyền theo [bootstrap.sql](../deploy/g5/bootstrap.sql). Doctor dùng hai
 DSN `app`, `doctor`.
 
-**Host operator có quyền chạy schema container.** Cần hai image đã preload
-theo release, private network `PG_NETWORK` với PostgreSQL ở `pg:5432`, và
-`TEMPORAL_SECRETS_DIR` tuyệt đối. Trong container, secret mount chỉ đọc và UID
-`postgres` phải đọc được hai password file. Chuẩn bị bản bàn giao cho UID
-này qua custody, tránh mở quyền đọc chung.
-
-```sh
-docker build --network=none \
-  -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
-docker run --rm --pull=never --user postgres --network "$PG_NETWORK" -e G5_TEMPORAL_DB_HOST=pg \
-  -v "$PWD/deploy/g5/temporal-schema.sh:/tmp/temporal-schema.sh:ro" \
-  -v "$TEMPORAL_SECRETS_DIR:/run/secrets/temporal:ro" \
-  g5-temporal-schema sh -ec '
-    test -r /run/secrets/temporal/temporal_persistence.password
-    test -r /run/secrets/temporal/temporal_visibility.password
-    exec sh /tmp/temporal-schema.sh /run/secrets/temporal
-  '
-```
-
-**PostgreSQL administrator.** Lấy hai version thực từ output
-`temporal_persistence=…` và `temporal_visibility=…`, điền vào từng datastore
-của cả hai config. Cấp hai login probe chỉ đọc sau khi tạo schema.
-
-```sh
-pg_admin() { psql -X -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U "$G5_BOOTSTRAP_LOGIN" "$@"; }
-pg_admin -d temporal_persistence <<'SQL'
-SET password_encryption = 'scram-sha-256';
-CREATE ROLE temporal_persistence_probe LOGIN;
-\password temporal_persistence_probe
-GRANT CONNECT ON DATABASE temporal_persistence TO temporal_persistence_probe;
-GRANT USAGE ON SCHEMA public TO temporal_persistence_probe;
-GRANT SELECT ON public.schema_version TO temporal_persistence_probe;
-SQL
-pg_admin -d temporal_visibility <<'SQL'
-SET password_encryption = 'scram-sha-256';
-CREATE ROLE temporal_visibility_probe LOGIN;
-\password temporal_visibility_probe
-GRANT CONNECT ON DATABASE temporal_visibility TO temporal_visibility_probe;
-GRANT USAGE ON SCHEMA public TO temporal_visibility_probe;
-GRANT SELECT ON public.schema_version TO temporal_visibility_probe;
-SQL
-```
-
-Xác minh từng login bằng password tương ứng qua prompt.
-
-```sh
-psql -XAt -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U temporal_persistence_probe \
-  -d temporal_persistence -c 'SELECT curr_version FROM public.schema_version WHERE db_name=current_database()'
-psql -XAt -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U temporal_visibility_probe \
-  -d temporal_visibility -c 'SELECT curr_version FROM public.schema_version WHERE db_name=current_database()'
-```
-
-Bàn giao hai password probe riêng vào `probePasswordFile` tương ứng của
-doctor. Cấu hình `serverDbHost` cho private network. Điền cùng địa chỉ
-loopback và port của runtime DSN vào `probeDbHost` và `probeDbPort` để
-preflight đọc ACL đúng PostgreSQL instance.
-
-**PASS** khi hai schema tool exit 0, version từng DB đã ghi và hai probe đọc
-được `public.schema_version` bằng login đúng DB. **BLOCKED** nếu thiếu
-PG17/vector, image pin, quyền, password file, mapping hoặc version thật.
+**PASS** khi `prepare` exit 0, xác minh mapping Mac/Colima, PG port,
+ACL của hai database Temporal và hai probe đọc đúng schema version.
+**BLOCKED** nếu thiếu image preload, custody, writable mount hoặc khi
+container, port hay ACL hiện hữu lệch. Giữ nguyên dữ liệu để điều tra.
+Trong cửa sổ bootstrap, chạy lại `prepare` để ghi nhận cùng mapping,
+port, ACL và hai schema version. Đối chiếu dữ liệu trước và sau lần chạy lại.
 
 ## 3. Preflight, commission, Temporal, doctor
 
@@ -206,7 +188,7 @@ node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 TEMPORAL_CONFIG="$(jq -er '.temporal.configFile' "$COMMISSION_CONFIG")"
 test -s "$TEMPORAL_CONFIG"
 test -s "$(jq -er '.custody.witness' "$COMMISSION_CONFIG")"
-psql -XAt -W -v ON_ERROR_STOP=1 -h "$G5_PG_HOST" -p "$G5_PG_PORT" -U "$G5_BOOTSTRAP_LOGIN" \
+psql -XAt -W -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$G5_PG_PORT" -U "$G5_BOOTSTRAP_LOGIN" \
   -d "$G5_RUNTIME_DB" -c "SELECT extname FROM pg_catalog.pg_extension WHERE extname = 'vector'"
 ```
 
@@ -215,20 +197,12 @@ tồn tại và SELECT trả `vector`. **BLOCKED** nếu pin, bootstrap, journal
 extension lỗi. Khi đạt **PASS**, thực hiện khối tạo pilot config và thu hồi
 bootstrap ở §4, rồi quay lại bước khởi động Temporal bên dưới.
 
-**Host operator.** Dùng `TEMPORAL_SERVER_IMAGE` với digest release đã duyệt
-và đã preload. Tạo dynamic config rỗng nếu file này chưa tồn tại. Mount read-only
-và publish duy nhất frontend loopback. Giữ membership, history, matching
-và worker trong private network.
+**`gogo-runtime`.** Sau khối tạo pilot config và thu hồi bootstrap ở §4,
+chạy lệnh sau với cùng `PG_NETWORK` và `COMMISSION_CONFIG`. Host kit kiểm
+image pin, mount config read-only và frontend loopback.
 
 ```sh
-: "${TEMPORAL_SERVER_IMAGE:?Temporal server image đã pin}" "${PG_NETWORK:?private PG network}"
-DYNAMIC_CONFIG="$(dirname "$TEMPORAL_CONFIG")/production-dynamic.yaml"
-if [ ! -e "$DYNAMIC_CONFIG" ]; then (umask 077; printf '{}\n' >"$DYNAMIC_CONFIG"); fi
-docker run -d --name g5-temporal --pull=never --network "$PG_NETWORK" \
-  -p 127.0.0.1:7233:7233 \
-  -v "$TEMPORAL_CONFIG:/etc/temporal/config/production.yaml:ro" \
-  -v "$DYNAMIC_CONFIG:/etc/temporal/config/production-dynamic.yaml:ro" \
-  --entrypoint temporal-server "$TEMPORAL_SERVER_IMAGE" --root /etc/temporal --env production start
+deploy/g5/host/g5-host.sh start-temporal
 ```
 
 **`gogo-runtime`.** Dùng doctor config đã chuẩn bị. Có thể bỏ
@@ -248,9 +222,10 @@ và chạy `doctor`. Tuyệt đối không xóa witness để preflight xanh.
 
 **`gogo-runtime` và custodian.** Ngay sau khi commission đạt **PASS** ở §3,
 tạo `pilot.json` từ commission config đã điền để giữ đúng binding và DSN
-recovery/control của lượt. Xoá file DSN bootstrap trên host và yêu cầu
-custodian thu hồi hoặc rotate credential bootstrap đã cấp cho cửa sổ
-commission. Chỉ bắt đầu pilot sau khi hoàn tất cả hai việc.
+recovery/control của lượt. Xoá file DSN bootstrap trên host. Custodian thu hồi file
+`$G5_PG_BOOTSTRAP_DIR/password` và thu hồi hoặc rotate credential
+bootstrap đã cấp cho cửa sổ commission. Giữ thư mục mount. Hoàn tất các
+việc này rồi quay lại §3 để chạy `start-temporal` và `doctor` trước pilot.
 
 ```sh
 umask 077
@@ -296,35 +271,27 @@ proof hoặc quyền thiếu. Giữ nguyên run ID khi retry.
 
 **Owner trên máy riêng.** Đọc card, đối chiếu Goal, review, plan digest,
 grant refs, repository và base như [§2](g5-host-runbook.md#2-owner-duyệt-và-worker-claim).
-Export `GOAL_ID`, `REVIEW_ID`, `PLAN_DIGEST`, `REVIEW_EXPIRES_AT`,
-`OWNER_KEY_FILE` trong shell Owner từ checkout release đã duyệt.
+Tạo `approval-claims.json` với `goalId`, `reviewId`, `planDigest`
+từ card và `expiresAt` ISO UTC, giới hạn bởi deadline của review và tối
+đa 5 phút kể từ lúc ký.
 
 ```sh
-node --import tsx --input-type=module <<'NODE'
-import { sign } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { canonicalDigest } from './src/contracts/digests.ts';
-
-const { GOAL_ID, REVIEW_ID, PLAN_DIGEST, REVIEW_EXPIRES_AT, OWNER_KEY_FILE } = process.env;
-if (!(GOAL_ID && REVIEW_ID && PLAN_DIGEST && REVIEW_EXPIRES_AT && OWNER_KEY_FILE)) throw new Error('missing signing inputs');
-const now = Date.now();
-const deadline = Math.min(Date.parse(REVIEW_EXPIRES_AT), now + 5 * 60_000);
-if (!Number.isFinite(deadline) || deadline <= now) throw new Error('review expired');
-const claims = { goalId: GOAL_ID, reviewId: REVIEW_ID, planDigest: PLAN_DIGEST, expiresAt: new Date(deadline).toISOString() };
-const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), readFileSync(OWNER_KEY_FILE)).toString('base64url');
-process.stdout.write(JSON.stringify({ expiresAt: claims.expiresAt, signature }) + '\n');
-NODE
+node --import tsx tools/g5-owner-sign.ts approval "$OWNER_KEY_FILE" owner.pub approval-claims.json approval.json
 ```
 
-Gửi `expiresAt` và signature qua kênh riêng. **PASS** khi đủ approval đúng
-card và còn hạn. **BLOCKED** khi tuple lệch, thiếu private signing custody
-hoặc approval hết hạn.
+Gửi `approval.json` qua kênh riêng. **PASS** khi approval khớp card và
+còn hạn. **BLOCKED** nếu tuple lệch, thiếu custody hoặc hết hạn.
 
-**`gogo-runtime`.** Nhận `EXPIRES_AT` và `OWNER_SIGNATURE` từ Owner.
+**`gogo-runtime`.** Nhận `APPROVAL_FILE` từ Owner. Kiểm tuple trong
+`.claims` khớp card trước khi dùng expiry và signature.
 Lấy `SCOPE_EPOCH` từ card. `ATTEST_EXPIRES_AT` là hạn worker proof UTC đã
 chốt cho lượt chạy và replay, tối đa mười phút kể từ lúc attest.
 
 ```sh
+jq -e --arg goal "$GOAL_ID" --arg review "$REVIEW_ID" --arg plan "$PLAN_DIGEST" \
+  '.claims | .goalId == $goal and .reviewId == $review and .planDigest == $plan' "$APPROVAL_FILE" >/dev/null
+EXPIRES_AT="$(jq -er '.claims.expiresAt' "$APPROVAL_FILE")"
+OWNER_SIGNATURE="$(jq -er '.signature' "$APPROVAL_FILE")"
 pilot approve "$G5_PILOT_CONFIG" "$GOAL_ID" "$REVIEW_ID" "$PLAN_DIGEST" "$EXPIRES_AT" "$OWNER_SIGNATURE"
 pilot await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" >"$E/claim.json"
 run_pilot() { verb="$1"; shift; pilot "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$@"; }

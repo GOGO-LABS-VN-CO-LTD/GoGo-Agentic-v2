@@ -5,9 +5,17 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DockerClient } from '../../src/launcher/docker.ts';
-import { agentErrorFields, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from '../integration/agent-diagnostics.ts';
+import { agentErrorFields, lastBuildStep, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from '../integration/agent-diagnostics.ts';
 
 const secret = '{"token":"real-credential-value"}';
+
+void test('F-01 the Buildx banner does not count as a daemon vertex', () => {
+  const banner = '#0 building with "default" instance using docker driver\n';
+  assert.equal(lastBuildStep(banner), 'unobserved');
+  assert.deepEqual(lastBuildStep(banner + '\n#1 [internal] load build definition from Dockerfile\n#1 DONE 0.0s\n'), {
+    vertex: '#1', step: '[internal] load build definition from Dockerfile', status: 'DONE',
+  });
+});
 
 void test('GOGO-82 a failed agent turn reports the first error fields, never stderr contents', () => {
   // What Node prints when the stub's delivered credential assertion meets other contents.

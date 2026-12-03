@@ -28,7 +28,7 @@ import { NODE_BASE } from '../../src/launcher/pins.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { loadGraph } from '../../src/reasoning/graph.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
-import { agentErrorFields, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from './agent-diagnostics.ts';
+import { agentErrorFields, lastBuildStep, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from './agent-diagnostics.ts';
 
 type LauncherConfig = ConstructorParameters<typeof DockerLauncher>[1];
 type LauncherDiagnostics = ReturnType<typeof recordLauncherDiagnostics>;
@@ -121,8 +121,15 @@ void test('LangGraph and Docker launcher isolation, fairness and quarantine', { 
   });
   const images = new Map<string, string>();
   for (const [target, tag] of Object.entries(tags)) {
-    await run(['build', '-f', 'deploy/reasoning/Dockerfile', '--build-arg', `NODE_BASE=${NODE_BASE}`,
-      '--target', target, '-t', tag, '.'], 120_000);
+    const started = performance.now();
+    const result = await docker(['build', '--progress=plain', '-f', 'deploy/reasoning/Dockerfile',
+      '--build-arg', `NODE_BASE=${NODE_BASE}`, '--target', target, '-t', tag, '.'], { timeout: 120_000 });
+    if (result.code !== 0 || result.interrupted) {
+      assert.fail(`Docker build --target ${target} ${JSON.stringify({
+        code: result.code, timedOut: result.timedOut ?? false, interrupted: result.interrupted ?? false,
+        elapsed_ms: Math.round(performance.now() - started), last: lastBuildStep(result.stderr ?? ''),
+      })}`);
+    }
     images.set(target, await run(['image', 'inspect', '--format', '{{.Id}}', tag]));
   }
   const image = images.get('stub') ?? assert.fail('stub image missing');

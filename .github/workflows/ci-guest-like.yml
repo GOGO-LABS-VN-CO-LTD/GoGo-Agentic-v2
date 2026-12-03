@@ -71,5 +71,21 @@ jobs:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
+      - name: Prepare KVM for the G5 guest
+        id: g5-kvm
+        continue-on-error: true
+        run: |
+          test -s protected/tools/trusted-admission/guest-image.json
+          test -c /dev/kvm
+          sudo apt-get update
+          # The runner's rolling apt mirror can drop superseded versions. An exact pin needs a snapshot.
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils xorriso
+          dpkg-query -W qemu-system-x86 qemu-utils
+          sudo chown root:root /dev/kvm
+          sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm || exit 1
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Run guest-like checks
+        env:
+          GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
         run: node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"

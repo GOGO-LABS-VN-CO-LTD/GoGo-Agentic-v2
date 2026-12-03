@@ -237,13 +237,19 @@ function startIsolatedDaemon(work: string, name: string, refs: string[], dockerH
 
   // Only the protected bootstrap image has privileges. The candidate gets the nested
   // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
+  // Privileged mode supplies host devices implicitly, so mask KVM from the rootless daemon.
   docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
     '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
     '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
+    ...bind('/dev/null', '/dev/kvm', true),
     ...bind(runtime, daemonSocketDir, false),
     ...bind(daemon.scratch, scratch, false), image, 'dockerd', '--host', daemonHost]);
   const client = `docker -H ${daemonHost}`;
   const security = docker('daemon health', ['exec', name, 'sh', '-ec', [
+    'if ! test -c /dev/kvm || [ "$(stat -c %t:%T /dev/kvm)" != 1:3 ]; then',
+    '  echo "Expected /dev/kvm to be masked by /dev/null" >&2',
+    '  exit 1',
+    'fi',
     `for i in $(seq 1 30); do if ${client} info >/dev/null 2>&1; then break; fi; sleep 1; done`,
     `${client} info --format '{{range .SecurityOptions}}{{println .}}{{end}}'`,
   ].join('\n')]);

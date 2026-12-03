@@ -107,6 +107,21 @@ void test('G5 KVM preparation uses the protected pin and leaves other slots runn
   assert.equal(job['timeout-minutes'], 30);
 });
 
+void test('KVM is granted only to the host runner and masked from the TAP daemon', () => {
+  const setup = workflow('ci-guest-like').jobs['guest-like']?.steps.find(step => step.id === 'g5-kvm')?.run
+    ?? assert.fail('missing KVM preparation');
+  assert.doesNotMatch(setup, /0666|kvm4all/);
+  assert.match(setup, /sudo chown root:root \/dev\/kvm/);
+  assert.ok(setup.includes('sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm'));
+
+  const harness = readFileSync(new URL('tools/ci-guest-like.ts', root), 'utf8');
+  const daemonStart = /docker\('daemon start', \[([\s\S]+?)\]\);/.exec(harness)?.[1]
+    ?? assert.fail('missing daemon start');
+  assert.ok(daemonStart.includes("'--user=1000:1000'"));
+  assert.ok(daemonStart.includes("...bind('/dev/null', '/dev/kvm', true)"));
+  assert.doesNotMatch(daemonStart, /--device|bind\('\/dev\/kvm'/);
+});
+
 void test('F-01 dispatch selects only first-parent develop history', t => {
   const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
   const select = job.steps.find(step => step.run?.includes('checkout --detach'))?.run ?? assert.fail('missing selection');
@@ -223,7 +238,10 @@ void test('container commands enforce offline install and read-only guest slots'
       if (gate.slot === 'integration-launcher') {
         expectedTmpfs.push('/home/node/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700');
       }
-      assert.deepEqual(tmpfs(guestSlotArgs(config, gate.script, daemon)), expectedTmpfs, gate.slot);
+      const tapArgs = guestSlotArgs(config, gate.script, daemon);
+      assert.deepEqual(tmpfs(tapArgs), expectedTmpfs, gate.slot);
+      assert.equal(tapArgs[tapArgs.indexOf('--user') + 1], '1000:1000', gate.slot);
+      assert.ok(!tapArgs.some(arg => /--privileged|--device|\/dev\/kvm/.test(arg)), gate.slot);
     }
   }
 });

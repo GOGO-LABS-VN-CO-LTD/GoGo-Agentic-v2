@@ -76,15 +76,14 @@ jobs:
         continue-on-error: true
         run: |
           test -s protected/tools/trusted-admission/guest-image.json
-          if [[ ! -w /dev/kvm ]]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-            sudo udevadm control --reload-rules
-            sudo udevadm trigger --name-match=kvm
-            sudo udevadm settle
-          fi
-          test -w /dev/kvm
+          test -c /dev/kvm
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          # The runner's rolling apt mirror can drop superseded versions. An exact pin needs a snapshot.
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils xorriso
+          dpkg-query -W qemu-system-x86 qemu-utils
+          sudo chown root:root /dev/kvm
+          sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm || exit 1
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Run guest-like checks
         env:

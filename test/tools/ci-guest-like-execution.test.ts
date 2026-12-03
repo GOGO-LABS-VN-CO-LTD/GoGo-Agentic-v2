@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -125,14 +125,6 @@ if (args[0] === 'run' && args.includes('--privileged')) {
 if (args.some(arg => arg.includes('node -v'))) {
   const { node } = JSON.parse(readFileSync('tools/trusted-admission/guest-image/inputs.lock.json'));
   process.stdout.write(node.version + '\\n' + node.npm + '\\n');
-  if (args.some(arg => arg.includes('/etc/passwd'))) {
-    const home = args.includes(process.env.GUEST_LIKE_RUNTIME_IMAGE) ? '/home/runner' : '/home/node';
-    const passwd = 'root:x:0:0:root:/root:/bin/sh\\nrunner:x:1000:1000:runtime:' + home + ':/bin/sh\\n';
-    const result = spawnSync('/bin/sh', ['-ec', args.at(-1).split('\\n').at(-1).replace('/etc/passwd', '')], {
-      input: passwd, stdio: ['pipe', 'inherit', 'inherit'],
-    });
-    if (result.status !== 0) process.exit(result.status ?? 99);
-  }
 }
 if (args[0] === 'exec' && args.some(arg => arg.includes('info --format'))) process.stdout.write('rootless\\n');
 if (args[0] === 'network' && args[1] === 'disconnect' && process.env.GUEST_TEST_TAP === 'online') process.exit(43);
@@ -175,12 +167,14 @@ if (args[0] === 'run' && gate) {
 `);
   chmodSync(command, 0o755);
   executable(join(bin, 'xorriso'), 'touch seed.iso');
-  executable(join(bin, 'curl'), `case "$(cat "$(dirname "$0")/guest-scenario")" in
+  executable(join(bin, 'curl'), `printf 'download\\n' >> "$(dirname "$0")/guest-events"
+  case "$(cat "$(dirname "$0")/guest-scenario")" in
     download-error) exit 22 ;;
     bad-digest) printf 'wrong disk' > guest.qcow2 ;;
     *) printf '%s' '${guestDisk}' > guest.qcow2 ;;
   esac`);
   executable(join(bin, 'sha256sum'), [
+    'printf "sha256\\n" >> "$(dirname "$0")/guest-events"',
     "node -e 'const { createHash } = require(\"node:crypto\");",
     'console.log(createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"));\' "$1"',
   ].join('\n'));
@@ -188,7 +182,7 @@ if (args[0] === 'run' && gate) {
   writeFileSync(join(bin, 'qemu-system-x86_64'), `#!${process.execPath}
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, chmodSync, existsSync, readFileSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const head = readFileSync('seed/head', 'utf8').trim();
 assert.equal(head, ${JSON.stringify(head)});
@@ -202,6 +196,9 @@ assert.ok(${JSON.stringify(guestSlots)}.includes(gate?.slot), script);
 const args = process.argv.slice(2);
 assert.equal(args[args.indexOf('-nic') + 1], 'none');
 assert.ok(args.includes('-snapshot'));
+assert.equal(args[args.indexOf('-drive') + 1], 'file=guest.qcow2,if=virtio,format=qcow2');
+assert.equal(statSync('guest.qcow2').mode & 0o777, 0o400);
+appendFileSync(join(__dirname, 'guest-events'), 'boot ' + gate.slot + '\\n');
 const g5 = gate.slot === 'integration-g5-stop';
 const fixturePath = 'seed/g5-fixture-image';
 assert.equal(existsSync(fixturePath), g5);
@@ -213,6 +210,11 @@ if (g5) {
   if (scenario !== 'no-residue' && scenario !== 'legacy') measurements += ' g5-residue=ok';
 }
 const postgres = gate.slot === 'integration-postgres';
+if (postgres && scenario === 'disk-changed') {
+  chmodSync('guest.qcow2', 0o600);
+  writeFileSync('guest.qcow2', 'changed between boots');
+  chmodSync('guest.qcow2', 0o400);
+}
 const receiptHead = postgres && scenario === 'wrong-head' ? '0'.repeat(40) : head;
 const exit = postgres && scenario === 'nonzero-exit' ? 1 : 0;
 writeFileSync('status', 'admission-v1 ' + receiptHead + ' ' + exit + measurements + '\\n');
@@ -239,9 +241,12 @@ if (args[0] === 'stat') {
   }
 }
 `, { mode: 0o755 });
+  const eventsPath = join(bin, 'guest-events');
+  const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
   const run = (scenario: string, image = '', kvmReady = '') => {
-    // runGuest passes only PATH and HOME to its host tools.
+    // Host tools receive only PATH and HOME.
     writeFileSync(join(bin, 'guest-scenario'), scenario);
+    writeFileSync(eventsPath, '');
     return spawnSync(process.execPath, ['tools/ci-guest-like.ts', fixture, fixture, head], {
       cwd: repository, encoding: 'utf8', env: {
         ...process.env, PATH: `${bin}:${process.env.PATH}`,
@@ -252,6 +257,7 @@ if (args[0] === 'stat') {
   };
   const full = run('full');
   await t.test('KVM unavailable blocks only VM slots without daemon fallback', () => {
+    assert.deepEqual(guestEvents(), []);
     assert.equal(full.status, 1, full.stderr);
     assert.deepEqual([...full.stderr.matchAll(/^(\S+) BLOCKED: KVM preparation did not complete$/gm)]
       .map(([, slot]) => slot), guestSlots);
@@ -261,6 +267,8 @@ if (args[0] === 'stat') {
   await t.test('three offline VM callers use their pinned image, script and receipt at the candidate head', () => {
     const result = run('full', '', 'true');
     assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(guestEvents(), ['download', 'sha256',
+      ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
     assert.deepEqual([...result.stdout.matchAll(/^\[(integration-\S+)\] # script (\S+)$/gm)]
       .map(([, slot, script]) => [slot, script]), [
       ['integration-postgres', 'test:it'],
@@ -285,6 +293,8 @@ if (args[0] === 'stat') {
       try {
         const result = run(scenario, '', 'true');
         assert.equal(result.status, 1, result.stderr);
+        assert.deepEqual(guestEvents(), scenario === 'missing-pin' ? [] :
+          scenario === 'download-error' ? ['download'] : ['download', 'sha256']);
         assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
         for (const slot of guestSlots) {
           assert.ok(result.stderr.includes(`${slot} BLOCKED: ${diagnostic}`), result.stderr);
@@ -295,6 +305,16 @@ if (args[0] === 'stat') {
       }
     });
   }
+  await t.test('changing the shared qcow2 after one boot blocks the remaining boots', () => {
+    const result = run('disk-changed', '', 'true');
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres', 'sha256', 'sha256']);
+    assert.deepEqual([...result.stderr.matchAll(/^(\S+) BLOCKED: Admission guest image digest mismatch$/gm)]
+      .map(([, slot]) => slot), guestSlots.slice(1));
+    assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
+      ['v2', 'integration-postgres', ...daemonSlots]);
+    assert.deepEqual(readdirSync(temp), []);
+  });
   for (const [scenario, slot, diagnostic] of [
     ['wrong-head', 'integration-postgres', 'Guest supervisor did not confirm successful execution'],
     ['nonzero-exit', 'integration-postgres', 'Guest supervisor did not confirm successful execution'],

@@ -104,7 +104,7 @@ void test('G5 KVM preparation uses the protected pin and leaves other slots runn
     assert.ok(setup.run?.includes(command), command);
   }
   assert.equal(job.steps.at(-1)?.env?.GUEST_LIKE_KVM_READY, '${{ steps.g5-kvm.outputs.ready }}');
-  assert.equal(job['timeout-minutes'], 30);
+  assert.equal(job['timeout-minutes'], 90);
 });
 
 void test('KVM is granted only to the host runner and masked from the TAP daemon', () => {
@@ -186,7 +186,7 @@ void test('container commands enforce offline install and read-only guest slots'
   const nonExecutableTmp = '/tmp:rw,nosuid,nodev,mode=1777';
   const daemon = {
     name: 'guest-like-daemon', runtime: '/stage/docker-runtime', cli: '/stage/docker-cli',
-    buildx: '/stage/docker-buildx', scratch: '/stage/scratch', dockerHome: '/home/node',
+    buildx: '/stage/docker-buildx', scratch: '/stage/scratch',
   };
   const install = guestInstallArgs(config);
   const policy = policySchema.parse(JSON.parse(
@@ -234,12 +234,9 @@ void test('container commands enforce offline install and read-only guest slots'
     } else {
       assert.deepEqual(tmpfs(args), [nonExecutableTmp]);
       assert.ok(!args.some(arg => arg.includes('/v2-tmp')));
-      const expectedTmpfs = [nonExecutableTmp];
-      if (gate.slot === 'integration-launcher') {
-        expectedTmpfs.push('/home/node/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700');
-      }
       const tapArgs = guestSlotArgs(config, gate.script, daemon);
-      assert.deepEqual(tmpfs(tapArgs), expectedTmpfs, gate.slot);
+      assert.deepEqual(tmpfs(tapArgs), [nonExecutableTmp], gate.slot);
+      assert.ok(!tapArgs.includes('V2_TELEGRAM_PROCESS_TRACE=1'), gate.slot);
       assert.equal(tapArgs[tapArgs.indexOf('--user') + 1], '1000:1000', gate.slot);
       assert.ok(!tapArgs.some(arg => /--privileged|--device|\/dev\/kvm/.test(arg)), gate.slot);
     }

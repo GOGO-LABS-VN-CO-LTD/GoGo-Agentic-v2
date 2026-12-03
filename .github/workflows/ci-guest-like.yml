@@ -24,7 +24,9 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    timeout-minutes: 30
+    # Three guests can take 18 minutes each. Run them sequentially to limit RAM use,
+    # with time left for the shared image download, runner setup and container slots.
+    timeout-minutes: 90
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
       TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}

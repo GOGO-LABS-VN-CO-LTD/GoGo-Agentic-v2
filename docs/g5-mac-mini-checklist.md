@@ -27,9 +27,13 @@ test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
 test "$(node -p 'process.versions.node')" = "$(node -p "require('./package.json').engines.node")"
 export G5_ROOT="$HOME/g5"
 export COMMISSION_CONFIG="$G5_ROOT/commission.json" DOCTOR_CONFIG="$G5_ROOT/doctor.json"
+for config in "$COMMISSION_CONFIG" "$DOCTOR_CONFIG"; do
+  if [ -e "$config" ] || [ -L "$config" ]; then
+    printf 'Config already exists: %s\n' "$config" >&2
+    exit 1
+  fi
+done
 install -d -m 0700 "$G5_ROOT/inputs" "$G5_ROOT/journal" "$G5_ROOT/witness" "$G5_ROOT/temporal"
-test ! -e "$COMMISSION_CONFIG" && test ! -L "$COMMISSION_CONFIG"
-test ! -e "$DOCTOR_CONFIG" && test ! -L "$DOCTOR_CONFIG"
 install -m 0600 deploy/g5/templates/commission.json "$COMMISSION_CONFIG"
 install -m 0600 deploy/g5/templates/doctor.json "$DOCTOR_CONFIG"
 test -z "$(ls -A "$G5_ROOT/journal")"
@@ -42,6 +46,16 @@ grant mẫu. Dùng host ID do Owner giao. Chuẩn bị HMAC nhị phân ≥32 by
 custodian. Config, secret và public-key file là regular file thuộc
 `gogo-runtime`, mode `0600` hoặc `0400`. Tách journal, witness và HMAC khỏi cả
 hai work root, PGDATA, Temporal data và backup set, kể cả khi resolve symlink.
+
+Điền `dispatch.repository` bằng đường dẫn tuyệt đối tới checkout sandbox có
+`refs/heads/main`, mặc định `/Users/gogo-exec/GoGo-Agentic-v2-sandbox`.
+Giữ `dispatch.tenantRoot` là home của `gogo-exec` và tạo
+`dispatch.worktreeRoot` dưới `~/work` của tài khoản đó. Cấp quyền cho
+`gogo-runtime` chạy Git trên checkout, tạo linked worktree và sở hữu
+`g5-attempts` mode `0700` ngay dưới `tenantRoot` theo §3 runbook. Cấp quyền
+cho `gogo-exec` dùng linked worktree và Git metadata của nó. Nếu Git cần
+`safe.directory` khi hai tài khoản dùng chung checkout, chỉ thêm đường dẫn
+tuyệt đối đã được Owner duyệt vào Git config của tài khoản chạy lệnh.
 
 **Host administrator.** Cài pin đã xác minh ở
 `/etc/gogo/brain/inventory-pin.json` trên read-only mount **trước commission**.
@@ -306,8 +320,58 @@ test "$(jq -cS . "$E/publish.json")" = "$(jq -cS . "$E/replay.json")"
 **BLOCKED** nếu thiếu route, quyền, mount/process evidence hoặc replay lệch.
 Giữ lease và slot khi stop chưa xác minh.
 
-**`gogo-runtime`.** Nhận publish receipt và request từ `gogo-exec`, giữ
-cùng run và tuple. Dùng API chỉ đọc của preload để reconcile.
+**Host administrator.** Sau khi publish và replay khớp, xác minh
+`verified_stopped` và zero host process trong inventory. Dừng mọi writer
+vào inventory và ledger cho đến khi bàn giao xong. Lấy
+`G5_INVENTORY_ROOT` và `G5_LEDGER_PATH` từ shell preload của `gogo-exec`
+cho cùng lượt chạy. §3 runbook ghi mặc định dưới
+`/Users/gogo-exec/.local/state/gogo/g5`.
+Đặt `RECEIPT_ROOT` thành thư mục cha chung của
+`dispatch.attempt.inventoryRoot` và `dispatch.attempt.ledgerPath` trong
+cả hai config, mặc định `/Users/gogo-runtime/g5/receipt`. Giữ tên đích
+`inventory` và `publish.sqlite` khi đổi thư mục cha chung. Thư mục cha của
+`RECEIPT_ROOT` phải tồn tại. Mỗi lượt dùng một đích mới. Nếu đã bàn giao
+cùng lượt, dùng lại snapshot đã xác minh.
+
+```sh
+set -eu
+umask 077
+: "${G5_INVENTORY_ROOT:?preload inventory}" "${G5_LEDGER_PATH:?preload ledger}" "${RECEIPT_ROOT:?receipt destination}"
+if [ -e "$RECEIPT_ROOT" ] || [ -L "$RECEIPT_ROOT" ]; then
+  printf 'Receipt destination already exists: %s\n' "$RECEIPT_ROOT" >&2
+  exit 1
+fi
+snapshot="$(mktemp -d "$(dirname "$RECEIPT_ROOT")/.receipt.XXXXXX")"
+trap 'if [ -n "$snapshot" ]; then rm -rf "$snapshot"; fi' 0
+mkdir -m 0700 "$snapshot/inventory"
+for record in "$G5_INVENTORY_ROOT"/*.json; do
+  test -f "$record"
+  test ! -L "$record"
+  install -m 0600 "$record" "$snapshot/inventory/"
+done
+node --input-type=module - "$G5_LEDGER_PATH" "$snapshot/publish.sqlite" <<'NODE'
+import { DatabaseSync, backup } from 'node:sqlite';
+
+const [source, destination] = process.argv.slice(2);
+const ledger = new DatabaseSync(source, { readOnly: true });
+try {
+  await backup(ledger, destination);
+} finally {
+  ledger.close();
+}
+NODE
+chmod 0600 "$snapshot/publish.sqlite"
+chown -R gogo-runtime "$snapshot"
+node -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$snapshot" "$RECEIPT_ROOT"
+snapshot=
+```
+
+SQLite backup lấy cả dữ liệu đã commit trong WAL. Bàn giao snapshot cùng
+publish receipt và request. **BLOCKED** nếu stop chưa xác minh, còn writer,
+snapshot lỗi hoặc path/owner lệch.
+
+**`gogo-runtime`.** Đối chiếu request và publish receipt cùng run. Dùng
+hai đường dẫn snapshot trong config rồi chạy receipt và reconcile.
 
 ```sh
 run_pilot receipt >"$E/local-receipt.json"

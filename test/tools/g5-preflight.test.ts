@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -8,7 +8,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { ProductSchema } from '../../src/contracts/scope.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
+import { TrustedWorkspaceRegistry, workspaceEntry } from '../../src/execution/internal/worktrees.ts';
 import { preflight, probePostgres } from '../../tools/g5-preflight.ts';
 import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
 import doctorTemplate from '../../deploy/g5/templates/doctor.json' with { type: 'json' };
@@ -21,6 +23,80 @@ const blockedProbe = 'BLOCKED postgres evidence_unavailable';
 const ownerPem = () => generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });
 const stdoutLine = (result: { stdout: string; stderr: string }, line: string) =>
   assert.ok(result.stdout.split('\n').includes(line), `Expected line: ${line}\n${result.stdout}${result.stderr}`);
+
+const templates = [commissionTemplate, doctorTemplate].map(template => ({ ...template, scope: ProductSchema.parse(template.scope) }));
+const execHome = '/Users/gogo-exec';
+const sandboxName = 'GoGo-Agentic-v2-sandbox';
+const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+async function sandboxCheckout(t: TestContext) {
+  const root = await fs.realpath(await fs.mkdtemp(join(os.tmpdir(), 'g5-sandbox-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const checkout = join(root, sandboxName);
+  git('clone', '--shared', '--no-checkout', repo, checkout);
+  const baseOid = git('-C', repo, 'rev-parse', 'HEAD');
+  git('-C', checkout, 'update-ref', 'refs/heads/main', baseOid);
+  return { root, checkout, baseOid };
+}
+
+void test('F-01 templates point prepare to the local sandbox checkout', async t => {
+  const { root, checkout, baseOid } = await sandboxCheckout(t);
+  for (const { dispatch, scope } of templates) {
+    const repository = dispatch.repository.replace(execHome + '/', root + '/');
+    const workspace = workspaceEntry({ ...dispatch, repository, scope, ref: 'refs/heads/main', allowedPaths: ['g5-proof.txt'] });
+    assert.equal(repository, checkout);
+    assert.equal(workspace.baseOid, baseOid);
+  }
+});
+
+void test('F-02 template workspace layout is accepted by TrustedWorkspaceRegistry', async t => {
+  const { root, checkout } = await sandboxCheckout(t);
+  for (const { dispatch, scope } of templates) {
+    const tenantRoot = dispatch.tenantRoot.replace(execHome, root);
+    const worktreeRoot = dispatch.worktreeRoot.replace(execHome, root);
+    await fs.mkdir(tenantRoot, { recursive: true });
+    await fs.mkdir(worktreeRoot, { recursive: true });
+    const workspace = workspaceEntry({ ...dispatch, repository: checkout, scope, ref: 'refs/heads/main', tenantRoot, worktreeRoot,
+      allowedPaths: ['g5-proof.txt'] });
+    assert.deepEqual(new TrustedWorkspaceRegistry([workspace]).list(scope), [workspace]);
+    assert.equal(tenantRoot, root);
+    assert.equal(dirname(worktreeRoot), join(root, 'work'));
+  }
+});
+
+void test('F-03 first-run checklist refuses existing configs before writing either file', async t => {
+  const root = await fs.mkdtemp(join(os.tmpdir(), 'g5-checklist-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const checklist = await fs.readFile(join(repo, 'docs/g5-mac-mini-checklist.md'), 'utf8');
+  const fence = '```';
+  const block = checklist.split(fence + 'sh\n')[1]!.split('\n' + fence)[0]!;
+  const run = (home: string) => {
+    const result = spawnSync('sh', ['-c', 'id() { printf "%s\\n" gogo-runtime; }\n' + block], {
+      cwd: repo, encoding: 'utf8', env: { ...process.env, HOME: home, RELEASE_SHA: git('rev-parse', 'HEAD') },
+    });
+    assert.ifError(result.error);
+    return result;
+  };
+  const fresh = join(root, 'fresh');
+  const first = run(fresh);
+  assert.equal(first.status, 0, first.stderr);
+  for (const name of ['commission.json', 'doctor.json']) {
+    assert.equal(await fs.readFile(join(fresh, 'g5', name), 'utf8'), await fs.readFile(join(repo, 'deploy/g5/templates', name), 'utf8'));
+  }
+  for (const [existing, absent] of [['commission.json', 'doctor.json'], ['doctor.json', 'commission.json']] as const) {
+    for (const symlink of [false, true]) {
+      const home = await fs.mkdtemp(join(root, 'existing-'));
+      const target = join(home, 'g5', existing);
+      await fs.mkdir(dirname(target));
+      if (symlink) await fs.symlink('missing.json', target);
+      else await fs.writeFile(target, sentinel);
+      assert.equal(run(home).status, 1, existing + ', symlink=' + symlink);
+      await assert.rejects(fs.lstat(join(home, 'g5', absent)), { code: 'ENOENT' });
+      if (symlink) assert.equal(await fs.readlink(target), 'missing.json');
+      else assert.equal(await fs.readFile(target, 'utf8'), sentinel);
+    }
+  }
+});
 
 async function fixture(t: TestContext) {
   const root = await fs.mkdtemp(join(os.tmpdir(), 'g5-preflight-'));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +13,8 @@ import type { Sql } from '../../src/persistence/postgres.ts';
 import { G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { isolationFor, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
 import { pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
+import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
+import doctorTemplate from '../../deploy/g5/templates/doctor.json' with { type: 'json' };
 import { productB, worker } from '../contracts/fixtures.ts';
 import { bootId, image } from './fake-daemon.ts';
 import { executionRequest } from './fixtures.ts';
@@ -69,9 +72,10 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
   const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
   const published = { status: 'published', number: 7, url: 'https://example.test/7', sha };
   const db = new DatabaseSync(ledgerPath);
+  t.after(() => db.close());
+  db.exec('PRAGMA journal_mode=WAL');
   db.exec('CREATE TABLE g5_publish (key TEXT PRIMARY KEY, prepared TEXT NOT NULL, receipt TEXT NOT NULL)');
   db.prepare('INSERT INTO g5_publish VALUES (?, ?, ?)').run(action, JSON.stringify({ intent, sha, stop, root: runRoot }), JSON.stringify(published));
-  db.close();
 
   const run = { version: 1, path, planDigest: request.planDigest, scopeEpoch: request.scopeEpoch, agentId: manifest.agentId,
     leaseEpoch, state: 'running', sessionId, invocationId, fixRoundId: null, isolation: isolationFor(manifest),
@@ -80,7 +84,7 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
     holder: worker, state: 'released', acquiredAt: '2026-11-30T23:59:00.000Z', expiresAt: recordedAt };
   const delivery = { action_id: action, attempt_id: attemptId, lease_id: leaseId, lease_epoch: String(leaseEpoch), status: 'confirmed',
     evidence_digest: canonicalDigest(published), body: { version: 1, kind: 'g5_publish', intent, sha } };
-  const invoke = (deliveryRows = [delivery], execution = run) => {
+  const invoke = (deliveryRows = [delivery], execution = run, attempt = settings.attempt) => {
     const sql: Sql = { query(statement, arguments_) {
       assert.deepEqual(arguments_, [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId]);
       const rows = statement.includes('FROM v2.executions') ? [{ body: execution }]
@@ -88,10 +92,33 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
           : deliveryRows;
       return Promise.resolve({ rows, rowCount: rows.length });
     } };
-    return readReceipt(settings, manifest, pilotTarget, sql);
+    return readReceipt({ ...settings, attempt }, manifest, pilotTarget, sql);
   };
   const receipt = await invoke();
   assert.partialDeepStrictEqual(receipt, { containerId, leaseId, leaseEpoch, preparedSha: sha, stop: 'verified_stopped', hostProcesses: 0 });
+  await t.test('F-04 checklist delivers inventory and a standalone SQLite snapshot readable by receipt', async () => {
+    const checklist = readFileSync(new URL('../../docs/g5-mac-mini-checklist.md', import.meta.url), 'utf8');
+    const sections = checklist.split('```');
+    const block = sections.find(section => section.startsWith('sh\n') && section.includes('RECEIPT_ROOT'))?.slice(3) ?? '';
+    const runtime = join(root, 'runtime');
+    const receiptRoot = join(runtime, 'receipt');
+    mkdirSync(runtime, { mode: 0o700 });
+    const handoff = () => spawnSync('sh', ['-c', 'chown() { test "$1:$2" = "-R:gogo-runtime"; }\n' + block], {
+      encoding: 'utf8', env: { ...process.env, RECEIPT_ROOT: receiptRoot, G5_INVENTORY_ROOT: inventory, G5_LEDGER_PATH: ledgerPath },
+    });
+    const run = handoff();
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stderr);
+    for (const template of [commissionTemplate, doctorTemplate]) {
+      const paths = template.dispatch.attempt;
+      const local = (path: string) => path.replace('/Users/gogo-runtime/g5', runtime);
+      const attempt = { ...settings.attempt, inventoryRoot: local(paths.inventoryRoot), ledgerPath: local(paths.ledgerPath) };
+      assert.deepEqual(await invoke([delivery], undefined, attempt), receipt);
+      assert.equal(statSync(attempt.inventoryRoot).mode & 0o777, 0o700);
+      assert.equal(statSync(attempt.ledgerPath).mode & 0o777, 0o600);
+    }
+    assert.equal(handoff().status, 1);
+  });
   for (const bad of [{ ...delivery, lease_id: 'other' }, { ...delivery, lease_epoch: '99' },
     { ...delivery, evidence_digest: 'a'.repeat(64) }, { ...delivery, body: { ...delivery.body, intent: 'other' } }]) {
     await assert.rejects(invoke([bad]), /delivery_receipt_binding/u);

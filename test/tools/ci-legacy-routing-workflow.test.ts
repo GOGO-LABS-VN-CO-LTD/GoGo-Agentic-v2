@@ -13,7 +13,7 @@ import type { Approval, Receipt } from '../../tools/trusted-admission/ledger.ts'
 type Job = { name?: string; if?: string; needs?: string | string[]; outputs?: Record<string, string>; steps?: {
   id?: string; if?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown>;
 }[] };
-type Workflow = { on: { pull_request: { types: string[] } | null; push: { branches: string[] }; workflow_dispatch: null };
+type Workflow = { on: { pull_request: { types: string[] } | null; push: { branches: string[] }; workflow_dispatch: { inputs: Record<string, { required?: boolean }> } };
   concurrency: { group: string; 'cancel-in-progress': string }; jobs: Record<string, Job> };
 type Outcome = { result: string; outputs: Record<string, string> };
 
@@ -41,6 +41,7 @@ function condition(expression: string, context: object): unknown {
     toJSON: JSON.stringify,
     fromJSON: JSON.parse,
     contains: (labels: string[], name: string) => labels.some(label => label.toLowerCase() === name.toLowerCase()),
+    inputs: { candidate_sha: '' },
     ...context,
   }, { timeout: 100 });
 }
@@ -103,7 +104,10 @@ void test('labeled draft develop CI and other active lanes keep full scope', t =
   assert.deepEqual(workflow.on.pull_request?.types,
     ['opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft']);
   assert.deepEqual(workflow.on.push.branches, ['master', 'develop']);
-  assert.equal(workflow.on.workflow_dispatch, null);
+  assert.ok(workflow.on.workflow_dispatch);
+  for (const input of Object.values(workflow.on.workflow_dispatch.inputs ?? {})) {
+    assert.notEqual(input.required, true);
+  }
   const directory = mkdtempSync(join(tmpdir(), 'ci-draft-scope-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const f = fixture(directory);
@@ -207,6 +211,7 @@ void test('dispatch and unproven develop pushes run all legacy suites without re
     const outcomes = runJobs(event, lookup);
     assertSuite(outcomes, 'success', event.event_name);
     assert.equal(outcomes.receipts?.result, 'skipped', event.event_name);
+    assert.equal(outcomes['guest-like']?.result, 'skipped', event.event_name);
   }
   for (const name of suite.slice(0, 2)) {
     assert.equal(workflow.jobs[name]?.steps?.[0]?.with?.ref, '${{ github.event.pull_request.head.sha || github.sha }}');

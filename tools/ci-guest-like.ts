@@ -1,0 +1,298 @@
+import { randomUUID } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { z } from 'zod';
+import { hash, policySchema, sha } from './trusted-admission/contract.ts';
+import { observeSuite } from './trusted-admission/gate.ts';
+import { requireObservation } from './trusted-admission/verify.ts';
+
+const checkout = '/checkout';
+const platform = 'linux/amd64';
+const slotRuntime = '/run/user/1000';
+const dockerSocket = `${slotRuntime}/docker.sock`;
+const daemonRuntime = '/ci-docker';
+const daemonSocketDir = '/ci-docker-socket';
+const daemonHost = `unix://${daemonSocketDir}/docker.sock`;
+const dockerCli = '/usr/local/bin/docker';
+const buildx = '/usr/local/libexec/docker/cli-plugins/docker-buildx';
+const scratch = '/scratch';
+const admissionEnv = [
+  'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/home/admission',
+  'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null',
+  'GIT_CONFIG_COUNT=1', 'GIT_CONFIG_KEY_0=safe.directory', `GIT_CONFIG_VALUE_0=${checkout}`,
+  `XDG_RUNTIME_DIR=${slotRuntime}`, `DOCKER_HOST=unix://${dockerSocket}`,
+  `V2_DOCKER_HOST=unix://${dockerSocket}`, 'TESTCONTAINERS_RYUK_DISABLED=true',
+  'NPM_CONFIG_IGNORE_SCRIPTS=true',
+];
+// The mounted HOME is empty. npm rejects using one path for both user and global config.
+const installEnv = ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CONFIG_GLOBALCONFIG=/dev/null'];
+const installOptions = ['--ignore-scripts', '--no-audit', '--no-fund'];
+
+type Container = { image: string; source: string; modules: string; dist: string; cache: string; home: string };
+type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string };
+
+function bind(source: string, target: string, readOnly: boolean) {
+  return ['--mount', `type=bind,src=${source},dst=${target}${readOnly ? ',readonly' : ''}`];
+}
+
+function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot', command: string[], daemon?: IsolatedDaemon) {
+  const warm = stage === 'cache';
+  const slot = stage === 'slot';
+  return [
+    'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
+    '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+    '--ipc=none', '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
+    '--workdir', checkout, '--entrypoint', '/usr/bin/env',
+    ...bind(config.source, checkout, true),
+    ...bind(config.home, '/home/admission', true),
+    ...bind(config.modules, `${checkout}/node_modules`, slot),
+    ...(warm ? [] : bind(config.dist, `${checkout}/dist`, false)),
+    ...(slot ? [] : bind(config.cache, '/cache', !warm)),
+    ...(daemon ? [
+      ...bind(daemon.runtime, slotRuntime, true),
+      ...bind(daemon.cli, dockerCli, true),
+      ...bind(daemon.buildx, buildx, true),
+      ...bind(daemon.scratch, scratch, false),
+    ] : []),
+    config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
+    ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
+    ...command,
+  ];
+}
+
+export function guestInstallArgs(config: Container) {
+  return containerArgs(config, 'install', ['npm', 'ci', '--offline', ...installOptions]);
+}
+
+export function guestSlotArgs(config: Container, script: string, daemon?: IsolatedDaemon) {
+  return containerArgs(config, 'slot', ['npm', '--ignore-scripts', 'run', '--silent', script], daemon);
+}
+
+function run(tool: string, args: string[]) {
+  execFileSync(tool, args, { stdio: 'inherit' });
+}
+
+function git(cwd: string, args: string[]) {
+  return execFileSync('git', args, {
+    cwd, encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+  }).trim();
+}
+
+function stageCheckout(candidate: string, source: string, head: string) {
+  mkdirSync(source, { mode: 0o755 });
+  git(source, ['init', '--quiet', '--template=']);
+  // Fetch objects locally without carrying the runner checkout's config, hooks or credentials.
+  git(source, ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate, head]);
+  git(source, ['checkout', '--quiet', '--detach', head]);
+  const files = git(source, ['ls-files', '--stage', '-z']).split('\0');
+  if (files.some(file => file && !/^100(?:644|755) /.test(file)) ||
+      git(source, ['ls-files', '--', 'dist', 'node_modules'])) {
+    throw new Error('Candidate tracks a symlink, submodule or reserved mount path');
+  }
+  mkdirSync(join(source, 'node_modules'));
+  mkdirSync(join(source, 'dist'));
+}
+
+function docker(stage: string, args: string[]) {
+  const result = spawnSync('docker', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+  // Prefix subprocess lines so candidate output cannot become Actions commands.
+  for (const output of [result.stdout, result.stderr]) {
+    if (output) console.log(output.trimEnd().replace(/^/gm, `[${stage}] `));
+  }
+  if (result.error || result.status !== 0) {
+    throw new Error(`${stage} failed (${result.error?.message ?? result.signal ?? `exit=${result.status}`})`);
+  }
+  return result.stdout;
+}
+
+const imageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:\-]*@sha256:[a-f0-9]{64}$/);
+
+function startIsolatedDaemon(work: string, name: string, refs: string[]): IsolatedDaemon {
+  if (!process.env.GUEST_LIKE_DAEMON_IMAGE) {
+    throw new Error('CI_GUEST_LIKE_DAEMON_IMAGE requires an approved rootless DinD image digest');
+  }
+  const image = imageRef.parse(process.env.GUEST_LIKE_DAEMON_IMAGE);
+  const runtime = join(work, 'docker-runtime');
+  const daemon = { name, runtime, cli: join(work, 'docker-cli'),
+    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch') };
+  mkdirSync(runtime, { mode: 0o700 });
+  mkdirSync(daemon.scratch, { mode: 0o700 });
+  run('sudo', ['-n', 'chown', '1000:1000', runtime, daemon.scratch]);
+  docker('daemon image', ['pull', `--platform=${platform}`, image]);
+
+  // Only the protected bootstrap image has privileges. The candidate gets the nested
+  // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
+  docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
+    '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
+    '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
+    ...bind(runtime, daemonSocketDir, false),
+    ...bind(daemon.scratch, scratch, false), image, 'dockerd', '--host', daemonHost]);
+  const client = `docker -H ${daemonHost}`;
+  const security = docker('daemon health', ['exec', name, 'sh', '-ec', [
+    `for i in $(seq 1 30); do if ${client} info >/dev/null 2>&1; then break; fi; sleep 1; done`,
+    `${client} info --format '{{range .SecurityOptions}}{{println .}}{{end}}'`,
+  ].join('\n')]);
+  if (!security.split(/\r?\n/).some(line => line === 'rootless' || line === 'name=rootless')) {
+    throw new Error('Expected a rootless daemon');
+  }
+  for (const ref of refs) {
+    docker('daemon preload', ['exec', name, 'docker', '-H', daemonHost, 'pull', `--platform=${platform}`, ref]);
+  }
+  docker('daemon CLI', ['cp', `${name}:${dockerCli}`, daemon.cli]);
+  docker('daemon buildx', ['cp', `${name}:${buildx}`, daemon.buildx]);
+  docker('daemon disconnect', ['network', 'disconnect', 'bridge', name]);
+  // Slots share the disconnected namespace so published fixture ports remain reachable
+  // on loopback. Even a nested host-network build/container can only reach this namespace.
+  docker('daemon offline', ['exec', name, 'sh', '-ec', [
+    'links=$(ls /sys/class/net)',
+    'ipv4=$(ip -4 route show)',
+    'ipv6=$(ip -6 route show default)',
+    'test "$links" = lo && test -z "$ipv4" && test -z "$ipv6"',
+  ].join('\n')]);
+  for (const ref of refs) {
+    docker('daemon pinned image', ['exec', name, 'docker', '-H', daemonHost, 'image', 'inspect',
+      '--format', '{{.Id}}', ref]);
+  }
+  return daemon;
+}
+
+function validDaemonRuntime(runtime: string) {
+  try {
+    // The private staging parent is owned by the harness and is never mounted.
+    const parent = lstatSync(dirname(runtime));
+    if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o077) !== 0) return false;
+
+    // GNU stat uses lstat semantics by default. sudo can traverse the daemon's 0700 directory.
+    const entries = execFileSync('sudo', ['-n', 'stat', '--format=%f:%u', '--', runtime, join(runtime, 'docker.sock')], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim().split('\n');
+    // Linux st_mode starts with hex 4 for a directory and c for a Unix socket.
+    return /^4[0-9a-f]{3}:1000$/.test(entries[0] ?? '') && /^c[0-9a-f]{3}:1000$/.test(entries[1] ?? '');
+  } catch {
+    return false;
+  }
+}
+
+const inputsSchema = z.object({
+  node: z.object({ version: z.string().regex(/^v\d+\.\d+\.\d+$/), npm: z.string().regex(/^\d+\.\d+\.\d+$/) }),
+  images: z.array(z.object({ source: z.string(), ref: imageRef, amd64: z.string().regex(/^sha256:[a-f0-9]{64}$/) })),
+  npmLocks: z.array(z.string()),
+  npmRegistry: z.literal('https://registry.npmjs.org/'),
+});
+
+function readJson(directory: string, path: string): unknown {
+  return JSON.parse(readFileSync(join(directory, path), 'utf8'));
+}
+
+function main(protectedPath: string, candidatePath: string, head: string) {
+  const trusted = resolve(protectedPath);
+  const candidate = resolve(candidatePath);
+  if (git(candidate, ['rev-parse', 'HEAD']) !== sha.parse(head)) throw new Error('Candidate checkout SHA mismatch');
+  const admission = join(trusted, 'tools/trusted-admission');
+  const { roster } = policySchema.parse(readJson(admission, 'policy.json'));
+  const lock = inputsSchema.parse(readJson(admission, 'guest-image/inputs.lock.json'));
+  const nodeImage = lock.images.find(image => image.source === 'src/launcher/pins.ts NODE_BASE');
+  if (!nodeImage?.ref.startsWith(`node:${lock.node.version.slice(1)}-alpine@sha256:`)) {
+    throw new Error('BLOCKED: no pinned linux/amd64 Node runtime');
+  }
+  const image = process.env.GUEST_LIKE_RUNTIME_IMAGE
+    ? imageRef.parse(process.env.GUEST_LIKE_RUNTIME_IMAGE)
+    : `node@${nodeImage.amd64}`;
+  console.log(`candidate=${head} protected=${git(trusted, ['rev-parse', 'HEAD'])} image=${image}`);
+
+  const work = mkdtempSync(join(realpathSync(tmpdir()), 'ci-guest-like-'));
+  const config = {
+    image, source: join(work, 'source'), modules: join(work, 'modules'), dist: join(work, 'dist'),
+    cache: join(work, 'cache'), home: join(work, 'home'),
+  };
+  const daemonName = `guest-like-${randomUUID()}`;
+  let daemonAttempted = false;
+  try {
+    stageCheckout(candidate, config.source, head);
+    // Only the approved lock from the staged, symlink-free tree enters online cache preparation.
+    const packageLock = join(config.source, 'package-lock.json');
+    if (!lock.npmLocks.includes(hash(readFileSync(packageLock)))) {
+      throw new Error('package-lock.json has no approved input pin');
+    }
+    const manifest = join(work, 'manifest');
+    const warmModules = join(work, 'warm-modules');
+    for (const path of [manifest, config.home, config.modules, config.dist, config.cache, warmModules]) {
+      mkdirSync(path, { mode: 0o755 });
+    }
+    mkdirSync(join(manifest, 'node_modules'));
+    copyFileSync(join(trusted, 'package.json'), join(manifest, 'package.json'));
+    copyFileSync(packageLock, join(manifest, 'package-lock.json'));
+    run('sudo', ['-n', 'chown', '-R', '0:0', config.source, config.home, manifest]);
+    run('sudo', ['-n', 'chown', '1000:1000', config.modules, config.dist, config.cache, warmModules]);
+
+    run('docker', ['pull', `--platform=${platform}`, image]);
+    docker('cache', containerArgs({ ...config, source: manifest, modules: warmModules }, 'cache', [
+      'npm', 'ci', ...installOptions, `--registry=${lock.npmRegistry}`,
+    ]));
+    docker('install', guestInstallArgs(config));
+    run('sudo', ['-n', 'chown', '-hR', '0:0', config.modules]);
+
+    const runtime = docker('runtime', containerArgs(config, 'slot', ['sh', '-ec', [
+      'for tool in git bash openssl; do command -v "$tool" >/dev/null || { printf "missing %s\\n" "$tool"; exit 1; }; done',
+      'node -v', 'npm -v',
+    ].join('\n')]));
+    if (runtime.trim() !== `${lock.node.version}\n${lock.node.npm}`) {
+      throw new Error('pinned runtime does not match the Node/npm toolchain');
+    }
+
+    let unsuccessful = false;
+    let daemon: IsolatedDaemon | undefined;
+    let daemonError: unknown;
+    for (const gate of roster) {
+      if (gate.kind === 'tap' && !daemonAttempted) {
+        daemonAttempted = true;
+        try {
+          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref));
+        } catch (error) {
+          daemonError = error;
+        }
+      }
+      if (gate.kind === 'tap' && !daemon) {
+        console.error(`${gate.slot} BLOCKED: isolated daemon preparation failed (${String(daemonError)})`);
+        unsuccessful = true;
+        continue;
+      }
+      const slotDaemon = gate.kind === 'tap' ? daemon : undefined;
+      if (slotDaemon && !validDaemonRuntime(slotDaemon.runtime)) {
+        console.error(`${gate.slot} BLOCKED: invalid isolated daemon runtime or socket`);
+        unsuccessful = true;
+        continue;
+      }
+      try {
+        const tap = docker(gate.slot, guestSlotArgs(config, gate.script, slotDaemon));
+        requireObservation(observeSuite(gate, tap), gate);
+        console.log(`${gate.slot} PASS`);
+      } catch (error) {
+        console.error(`${gate.slot} FAIL: ${error instanceof Error ? error.message : String(error)}`);
+        unsuccessful = true;
+      }
+    }
+    if (unsuccessful) process.exitCode = 1;
+  } catch (error) {
+    for (const { slot } of roster) {
+      console.error(`${slot} BLOCKED: preparation failed (${error instanceof Error ? error.message : String(error)})`);
+    }
+    process.exitCode = 1;
+  } finally {
+    if (daemonAttempted) spawnSync('docker', ['rm', '--force', daemonName], { stdio: 'ignore' });
+    run('sudo', ['-n', 'rm', '-rf', '--', work]);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const [trusted, candidate, head] = process.argv.slice(2);
+    if (!trusted || !candidate || !head) throw new Error('Expected protected checkout, candidate checkout and candidate SHA');
+    main(trusted, candidate, head);
+  } catch (error) {
+    console.error(`guest-like: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
+}

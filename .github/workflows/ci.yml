@@ -5,6 +5,16 @@ on:
   push:
     branches: [master, develop]
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Candidate commit for guest-like checks (leave blank for normal CI)
+        type: string
+      trusted_sha:
+        description: Same protected develop commit for both fixture runs and replay
+        type: string
+      image_pins_sha256:
+        description: SHA-256 of the approved guest-like image references printed by the job
+        type: string
 permissions:
   contents: read
 # A PR update (including draft transitions on develop) cancels older CI on that PR.
@@ -19,6 +29,16 @@ concurrency:
     (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')) }}
 # TA-HOST-132 (Owner 2026-11-27): candidate CI runs on ephemeral Blacksmith VMs.
 jobs:
+  guest-like:
+    if: github.event_name == 'workflow_dispatch' && inputs.candidate_sha != ''
+    uses: ./.github/workflows/ci-guest-like.yml
+    permissions:
+      contents: read
+    with:
+      candidate_sha: ${{ inputs.candidate_sha }}
+      trusted_sha: ${{ inputs.trusted_sha }}
+      image_pins_sha256: ${{ inputs.image_pins_sha256 }}
+
   admitted-tree:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     runs-on: blacksmith-4vcpu-ubuntu-2604

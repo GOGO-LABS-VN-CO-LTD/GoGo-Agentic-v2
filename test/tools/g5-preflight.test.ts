@@ -33,9 +33,10 @@ async function sandboxCheckout(t: TestContext) {
   const root = await fs.realpath(await fs.mkdtemp(join(os.tmpdir(), 'g5-sandbox-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const checkout = join(root, sandboxName);
-  git('clone', '--shared', '--no-checkout', repo, checkout);
-  const baseOid = git('-C', repo, 'rev-parse', 'HEAD');
-  git('-C', checkout, 'update-ref', 'refs/heads/main', baseOid);
+  git('init', '--template=', '--initial-branch=main', '--object-format=sha1', checkout);
+  git('-C', checkout, '-c', 'user.name=G5 fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--allow-empty', '--no-gpg-sign', '-m', 'Fixture sandbox base');
+  const baseOid = git('-C', checkout, 'rev-parse', 'HEAD');
   return { root, checkout, baseOid };
 }
 

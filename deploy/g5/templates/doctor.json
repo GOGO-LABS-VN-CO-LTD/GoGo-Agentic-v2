@@ -1,0 +1,89 @@
+{
+  "environmentId": "g5-mac-mini",
+  "rolePolicy": {
+    "version": 1,
+    "policyId": "replace-with-release-policy",
+    "operations": []
+  },
+  "policyDigest": "40b9d9ed0f3431942d80a83112339f5f24e2a713edb46ac91abc269be492a9af",
+  "scope": {
+    "version": 1,
+    "kind": "organization",
+    "organizationId": "example-org",
+    "workspaceId": "example-workspace",
+    "productId": "example-product"
+  },
+  "identities": {
+    "owner": {
+      "subject": {
+        "principalId": "g5-owner",
+        "actorId": "g5-owner"
+      },
+      "externalId": "g5-owner",
+      "epoch": 1,
+      "proofFile": "/Users/gogo-runtime/g5/inputs/owner-proof.json"
+    },
+    "worker": {
+      "subject": {
+        "principalId": "g5-worker",
+        "actorId": "g5-worker"
+      },
+      "externalId": "g5-worker",
+      "epoch": 1,
+      "proofFile": "/Users/gogo-runtime/g5/inputs/worker-proof.json",
+      "publicKeyFile": "/Users/gogo-runtime/g5/inputs/worker.pub"
+    }
+  },
+  "database": {
+    "app": "/Users/gogo-runtime/g5/inputs/runtime-app.dsn",
+    "doctor": "/Users/gogo-runtime/g5/inputs/runtime-doctor.dsn"
+  },
+  "custody": {
+    "directory": "/Users/gogo-runtime/g5/journal",
+    "witness": "/Users/gogo-runtime/g5/witness/head.json",
+    "keyFile": "/Users/gogo-runtime/g5/inputs/journal.hmac"
+  },
+  "inventory": {
+    "artifact": "/Users/gogo-runtime/g5/inputs/inventory.json",
+    "signature": "/Users/gogo-runtime/g5/inputs/inventory.sig"
+  },
+  "temporal": {
+    "serverDbHost": "pg",
+    "serverDbPort": 5432,
+    "probeDbHost": "127.0.0.1",
+    "probeDbPort": 55432,
+    "frontendAddress": "127.0.0.1:7233",
+    "configFile": "/Users/gogo-runtime/g5/temporal/production.yaml",
+    "persistence": {
+      "version": "1.1",
+      "probePasswordFile": "/Users/gogo-runtime/g5/inputs/temporal_persistence_probe.password"
+    },
+    "visibility": {
+      "version": "1.1",
+      "probePasswordFile": "/Users/gogo-runtime/g5/inputs/temporal_visibility_probe.password"
+    }
+  },
+  "dispatch": {
+    "runId": "example-g5-pilot",
+    "createdAt": "2026-01-01T00:00:00Z",
+    "grantExpiresAt": "2026-01-01T01:00:00Z",
+    "namespace": "g5-pilot",
+    "agentId": "codex",
+    "approvalCapabilityId": "g5-owner-approval",
+    "repository": "/Users/gogo-exec/GoGo-Agentic-v2-sandbox",
+    "tenantRoot": "/Users/gogo-exec",
+    "worktreeRoot": "/Users/gogo-exec/work/worktrees",
+    "credentialRef": "g5-sandbox-app",
+    "baseSha": "0000000000000000000000000000000000000000",
+    "attempt": {
+      "queueId": "g5-pilot-queue",
+      "leaseEpoch": 1,
+      "workerProofPublicKey": "/Users/gogo-runtime/g5/inputs/attempt-issuer.pub",
+      "inventoryRoot": "/Users/gogo-runtime/g5/receipt/inventory",
+      "ledgerPath": "/Users/gogo-runtime/g5/receipt/publish.sqlite",
+      "hostId": "g5-mac-mini",
+      "bootId": "00000000-0000-4000-8000-000000000000",
+      "daemonId": "replace-with-daemon-id"
+    }
+  }
+}

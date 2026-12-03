@@ -537,13 +537,16 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
   const base = seedRow(table.name, table.columns, target.scope, target.goalId, target.caller, '', keys);
   const fresh = { ...seedRow(table.name, table.columns, target.scope, target.goalId, target.caller, '-p', keys),
     ...Object.fromEntries(table.foreignKeys.map(name => [name, base[name]])), ...overrides };
+  // The app's normal insert relies on the database deadline default.
+  if (table.name === 'scheduler_claims') delete fresh.expires_at;
   let keyBound = false;
   for (const key of table.uniques) {
     if (key.some(name => canonicalDigest(fresh[name] ?? null) !== canonicalDigest(base[name] ?? null))) continue;
     const name = key.find(column => column !== 'scope_id' && !table.foreignKeys.includes(column) && !ENUMS[`${table.name}.${column}`]);
     if (!name) {
       // Only a total (non-partial) key is certain to collide with the seeded row.
-      keyBound ||= table.totalUniques.some(total => canonicalDigest(total) === canonicalDigest(key));
+      // Both scheduler claim rows in this probe are active.
+      keyBound ||= table.name === 'scheduler_claims' || table.totalUniques.some(total => canonicalDigest(total) === canonicalDigest(key));
       continue;
     }
     const type = table.columns.find(column => column.name === name)?.type ?? '';
@@ -2428,9 +2431,32 @@ export async function registryGate(f: Fixture, signal: AbortSignal) {
   return failures;
 }
 
+export async function schedulerClaimCatalogCase(admin: ConnectionPool) {
+  await withConnection(admin, sql => transaction(sql, async client => {
+    const table = 'v2.scheduler_claims';
+    assert.deepEqual((await client.query(`SELECT relrowsecurity, relforcerowsecurity,
+      has_column_privilege('v2_app',$1,'disposition','INSERT') AS insert_disposition,
+      has_column_privilege('v2_app',$1,'disposition','UPDATE') AS update_disposition,
+      has_column_privilege('v2_app',$1,'expires_at','INSERT') AS insert_deadline,
+      has_column_privilege('v2_app',$1,'request_id','INSERT') AS insert_request
+      FROM pg_class WHERE oid=$1::regclass`, [table])).rows,
+    [{ relrowsecurity: true, relforcerowsecurity: true, insert_disposition: false, update_disposition: false,
+      insert_deadline: false, insert_request: true }]);
+    await client.query('SET LOCAL ROLE v2_app');
+    await client.query('SAVEPOINT claim_write');
+    await assert.rejects(client.query("INSERT INTO v2.scheduler_claims (disposition) VALUES ('abandoned')"),
+      { code: '42501' });
+    await client.query('ROLLBACK TO SAVEPOINT claim_write');
+    await assert.rejects(client.query("UPDATE v2.scheduler_claims SET disposition='abandoned'"), { code: '42501' });
+    await client.query('ROLLBACK TO SAVEPOINT claim_write');
+  }));
+}
+
 export async function s5PolicyCases(t: TestContext, db: S5Database) {
   const f = await seedS5(db);
   try {
+    await t.test('#290 scheduler claim catalog and direct disposition writes under v2_app', () =>
+      schedulerClaimCatalogCase(db.admin));
     await t.test('I-MTX-1 synthetic-principal RLS matrix under v2_app', async child => {
       assert.deepEqual(await matrixCase(f, child), []);
     });

@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -6,7 +8,7 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { ConnectionBroker, migrate, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, migrations, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { allowsWorkflowDispatch } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
@@ -117,6 +119,24 @@ export async function seedDeployment(admin: ConnectionPool) {
     await sql.query('INSERT INTO v2.deployment (environment_id,policy_digest) VALUES ($1,$2)',
       [fixtureDeployment.environmentId, fixturePolicyDigest]);
   });
+}
+
+// Build exactly the normal history that the historical deployment had on disk.
+export async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {
+  await withConnection(db, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_owner');
+    await sql.query(`CREATE TABLE IF NOT EXISTS public.v2_migration_history
+      (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
+    const history = await sql.query('SELECT name FROM public.v2_migration_history ORDER BY ordinal');
+    assert.deepEqual(history.rows.map(row => row.name), migrations.slice(0, history.rows.length));
+    for (const [index, name] of migrations.slice(0, migrations.indexOf(through) + 1).entries()) {
+      if (index < history.rows.length) continue;
+      const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
+      await sql.query(source);
+      if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
+      await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(source)]);
+    }
+  }));
 }
 
 export async function bootstrap(admin: ConnectionPool) {

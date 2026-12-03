@@ -17,7 +17,8 @@ import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { receipt } from '../../src/persistence/principal-broker.ts';
-import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { Scheduler } from '../../src/scheduler/claim.ts';
+import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
@@ -86,6 +87,8 @@ const approval = { version: 1, canonicalizationVersion: 1, path, taskId: null, a
   commandId: 'pilot-approve', decidedAt: now, authorization: ref(approvalGrant), owner, decision: 'approve',
   planDigest: planDigest(plan), planRevision: plan.revision, scopeEpoch: epoch,
   effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest };
+const queue = { path, planDigest: approval.planDigest, scopeEpoch: epoch };
+const legacyRequestId = canonicalDigest({ queue, taskPath });
 const issuer = generateKeyPairSync('ed25519');
 const workerProofPublicKey = join(root, 'worker.pub');
 writeFileSync(workerProofPublicKey, issuer.publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o600 });
@@ -118,6 +121,10 @@ configurePilotDispatch({
       signatures++;
       return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
     },
+    readRemote: (_target, _ref, _file, sha) => Promise.resolve({
+      refSha: sha, pulls: [{ number: 1, url: 'https://example.invalid/pull/1', sha }],
+      parents: [baseSha], content: dispatch.runId + '\n',
+    }),
   },
 });
 
@@ -126,6 +133,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let revokeAfterClaim = false;
   let goals = setup === 'empty' ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
+  const receiptRows = new Map<string, Record<string, unknown>>();
   let workerSession = workerContext;
   let ownerSession = ownerContext;
   let ownerUnavailable = false;
@@ -140,6 +148,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
+        for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
           cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
           return [cancellation];
@@ -211,15 +220,15 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
         if (statement.includes('INSERT INTO v2.scheduler_claims')) {
           const [, goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id] = parameters!;
-          saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id };
+          saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id, disposition: 'active', unexpired: true };
           return [];
         }
-        if (statement.includes('FROM v2.scheduler_claims')) {
-          if (saved && statement.includes('approval_id,request_id)')) {
-            assert.deepEqual(parameters?.slice(1), Object.values(saved));
-          }
+        if (statement.includes('SELECT 1 FROM v2.scheduler_claims')) {
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId,
+            approval.planDigest, epoch, approval.approvalId, saved?.request_id]);
           return saved && missingCancelBinding !== 'claim' ? [saved] : [];
         }
+        if (statement.includes('FROM v2.scheduler_claims')) return saved?.request_id === parameters?.[1] && saved ? [saved] : [];
         if (statement.includes('FROM v2.task_fences')) return [];
         if (statement.includes('FROM v2.execution_bindings')) {
           return missingCancelBinding !== 'execution' && isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
@@ -286,11 +295,19 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         } } });
     },
   };
+  const attemptFor = (requestId: string, verb: string, ...args: string[]) =>
+    runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+      [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
-    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch)]),
-    attempt: (verb: string, ...args: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
-      [verb, path.goalId, approval.planDigest, String(epoch), ...args]),
+    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), 'pilot-dispatch-attempt']),
+    attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
+    attemptFor, scheduler: new Scheduler(transactions), receiptRows,
+    expireClaim: () => { saved!.unexpired = false; },
+    restoreLegacyClaim: () => {
+      saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
+        scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };
+    },
     refreshOwner: () => {
       ownerSession = createTrustedAdapter(() => ({ ...session(owner, gogo, 'owner'),
         scopeEpoch: epoch + 1, sessionId: 'refreshed-owner' }))(null);
@@ -316,6 +333,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
 }
 
-export { agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signed, workerProofPublicKey, write };
 export const signatureCount = () => signatures;

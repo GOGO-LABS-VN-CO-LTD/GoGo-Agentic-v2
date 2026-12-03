@@ -342,14 +342,14 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         [approvalId, card.planDigest, restored.grantId]);
       const service = await resolve('worker');
       const queue = { path, planDigest: card.planDigest, scopeEpoch: prepared.scopeEpoch };
-      const requestId = canonicalDigest({ queue, taskPath: prepared.taskPath });
+      const requestId = 'pilot-dispatch-attempt';
       assert.equal(await new Scheduler(service.broker.transactions).claim(service.context, { queues: [queue] }, requestId), null);
       await app.end();
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 1, claims: 0, builder_grants: 2 });
 
       const spec = workspaceEntry({ ...settings, scope: config.scope, ref: prepared.write.baseRef, allowedPaths: [prepared.write.file] });
       const request = executionRequest({ path: { ...prepared.taskPath, executionRunId: 'g5-execution-probe' },
-        planDigest: card.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, repositoryId: spec.repositoryId,
+        planDigest: card.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, claimRequestId: requestId, repositoryId: spec.repositoryId,
         worktreeId: spec.worktreeId, sessionId: service.context.sessionId, write: prepared.write });
       const isolation = { version: 1, scope: config.scope, queueId: 'pilot-execution', credentialId: spec.credentialRef,
         repositoryId: spec.repositoryId, worktreeId: spec.worktreeId, leaseId: request.leaseId };
@@ -364,7 +364,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         allowedPathsDigest: spec.allowedPathsDigest });
       await files.file('workspace.json', JSON.stringify(spec));
       const requestFile = await files.file('execution-request.json', JSON.stringify(request));
-      const awaitClaim = () => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch));
+      const awaitClaim = (attempt = requestId) => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch), attempt);
+      let latestAttempt = requestId;
       let pending: Promise<unknown> | undefined;
       try {
         await withConnection(admin, connection => transaction(connection, async sql => {
@@ -382,7 +383,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             return true;
           });
           assert.deepEqual(JSON.parse(await readFile(gateTrace, 'utf8')), { rows: 0, keys: [
-            ...keys, request.path.taskId, request.planDigest, request.scopeEpoch, approvalId,
+            ...keys, request.path.taskId, request.planDigest, request.scopeEpoch, approvalId, requestId,
           ] });
           assert.deepEqual((await sql.query(`SELECT
             (SELECT count(*)::int FROM v2.leases WHERE scope_id=$1) AS leases,
@@ -403,7 +404,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
       await t.test(unsafeDiff ? 'F-06 execution denies a path outside the exported manifest'
         : '#246 export, attest, execution entry, replay, receipt and reconciliation', async subtest => {
-        const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch)];
+        const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch), requestId];
         const command = ['node', '--import', 'tsx', '--import', './' + preload, 'test/integration/g5-pilot-cli.ts',
           '<test-inventory-pin>', 'export', '<pilot-config>', ...args].join(' ');
         subtest.diagnostic(JSON.stringify({ sha, command, claim: expected }));
@@ -429,6 +430,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         assert.equal(exported.planDigest, card.planDigest);
         assert.equal(exported.scopeEpoch, prepared.scopeEpoch);
         assert.equal(exported.approvalId, approvalId);
+        assert.equal(exported.claimRequestId, requestId);
         assert.equal(exported.repositoryId, prepared.repositoryId);
         assert.equal(exported.sessionId, service.context.sessionId);
         assert.deepEqual(exported.write, prepared.write);
@@ -749,27 +751,63 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
           return;
         }
-        const first = await runEntry();
+        latestAttempt = 'pilot-dispatch-reassignment';
+        assert.equal((await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
+          WHERE (scope_id,request_id)=($1,$2)`, [key, requestId])).rowCount, 1);
+        const replacement = { ...expected, requestId: latestAttempt };
+        assert.deepEqual(await awaitClaim(latestAttempt), replacement);
+        assert.deepEqual(await awaitClaim(latestAttempt), replacement);
+        await assert.rejects(awaitClaim(), /BLOCKED scheduler_claim/u);
+        await assert.rejects(cli('export', ...args), /BLOCKED scheduler_admit/u);
+        const replacementArgs = [...args.slice(0, 3), replacement.requestId];
+        const replacementExport = z.object({ requestFile: z.string(), manifestFile: z.string(), worktree: z.string() })
+          .parse(await cli('export', ...replacementArgs));
+        const requestB = ExecutionRequestSchema.parse(await readJson(replacementExport.requestFile));
+        const proofB = z.object({ proofFile: z.string() }).parse(await cli('attest', ...replacementArgs, expiry));
+        assert.notEqual(replacementExport.requestFile, exportedRequest);
+        assert.notEqual(replacementExport.manifestFile, manifestFile);
+        assert.notEqual(replacementExport.worktree, worktree);
+        assert.notEqual(requestB.attemptId, exported.attemptId);
+        assert.equal(requestB.claimRequestId, replacement.requestId);
+        const taskWrites = () => query(`SELECT
+          (SELECT count(*)::int FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)) AS executions,
+          (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)) AS leases`,
+        [...keys, prepared.taskPath.taskId]);
+        const hostB = { G5_TEST_TREE: replacementExport.worktree, G5_TEST_REQUEST: replacementExport.requestFile,
+          G5_MANIFEST_PATH: replacementExport.manifestFile, G5_WORKER_PROOF: proofB.proofFile };
+        const submitB = () => runEntry(hostB, replacementExport.requestFile);
+        let releaseB!: () => void;
+        const beforeLeaseB = new Promise<void>(resolve => { releaseB = resolve; });
+        const pendingB = beforeLeaseB.then(submitB);
+        await assert.rejects(runEntry(), denied('approval_required'));
+        assert.deepEqual((await taskWrites()).rows, [{ executions: 0, leases: 0 }]);
+        releaseB();
+        const first = await pendingB;
         const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number() }).parse(first);
-        assert.deepEqual(await runEntry(), first);
-        const cancelPublished = [path.goalId, exported.attemptId, canonicalDigest(exported), 'cancel-published'];
+        assert.deepEqual(await submitB(), first);
+        assert.deepEqual((await taskWrites()).rows, [{ executions: 1, leases: 1 }]);
+        assert.deepEqual((await query(`SELECT l.run_id,l.lease_id,l.launch_intent FROM v2.leases l
+          JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+          WHERE (l.scope_id,l.goal_id,l.plan_id,l.task_id)=($1,$2,$3,$4)`, [...keys, prepared.taskPath.taskId])).rows,
+        [{ run_id: requestB.path.executionRunId, lease_id: requestB.leaseId, launch_intent: requestB.attemptId }]);
+        const cancelPublished = [path.goalId, requestB.attemptId, canonicalDigest(requestB), 'cancel-published'];
         const disposition = await cli('cancel-attempt', ...cancelPublished);
-        assert.partialDeepStrictEqual(disposition, { status: 'published', attemptId: exported.attemptId });
+        assert.partialDeepStrictEqual(disposition, { status: 'published', attemptId: requestB.attemptId });
         assert.deepEqual(await cli('cancel-attempt', ...cancelPublished), disposition);
-        assert.deepEqual(await runEntry(), first);
+        assert.deepEqual(await submitB(), first);
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1, sha: published.sha });
         assert.deepEqual((await query(`SELECT state, launch_started FROM v2.leases
           WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
         assert.equal((await query(`SELECT 1 FROM v2.delivery_attempts WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rowCount, 1);
         git('update-ref', 'refs/heads/main', published.sha, baseSha);
         try {
-          const local = await cli('receipt', ...args);
-          assert.partialDeepStrictEqual(local, { attemptId: exported.attemptId, leaseId: exported.leaseId, stop: 'verified_stopped',
+          const local = await cli('receipt', ...replacementArgs);
+          assert.partialDeepStrictEqual(local, { attemptId: requestB.attemptId, leaseId: requestB.leaseId, stop: 'verified_stopped',
             hostProcesses: 0, preparedSha: published.sha, published });
-          const remote = await invoke(['--import', driver], hostEnv, 'reconcile', ...args);
-          assert.partialDeepStrictEqual(remote, { attemptId: exported.attemptId, preparedSha: published.sha, published });
+          const remote = await invoke(['--import', driver], { ...hostEnv, ...hostB }, 'reconcile', ...replacementArgs);
+          assert.partialDeepStrictEqual(remote, { attemptId: requestB.attemptId, preparedSha: published.sha, published });
           const counts = z.object({ launches: z.literal(1), pushes: z.literal(1), pulls: z.literal(1) }).parse(await readJson(effects));
-          subtest.diagnostic(JSON.stringify({ ...counts, releasedLeases: 1, deliveries: 1, attemptId: exported.attemptId,
+          subtest.diagnostic(JSON.stringify({ ...counts, releasedLeases: 1, deliveries: 1, attemptId: requestB.attemptId,
             stop: 'verified_stopped', published, replay: 'same_receipt' }));
         } finally {
           // Restore the fixture base so await-claim checks revocation instead of a moved ref.
@@ -783,7 +821,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       assert.deepEqual((await query(`SELECT kind, target_id FROM v2.denials
         WHERE scope_id=$1 AND kind='revoke_grant' AND target_id=ANY($2::text[]) ORDER BY target_id`, [key, grantIds])).rows,
       grantIds.map(target_id => ({ kind: 'revoke_grant', target_id })));
-      await assert.rejects(awaitClaim(), /BLOCKED dispatch\/repository/u);
+      await assert.rejects(awaitClaim(latestAttempt), /BLOCKED dispatch\/repository/u);
       t.diagnostic(JSON.stringify({ sha: process.env.CANDIDATE_SHA ?? null, baseSha,
         command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,

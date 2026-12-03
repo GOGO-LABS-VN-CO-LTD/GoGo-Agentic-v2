@@ -423,21 +423,14 @@ Trước commission, Owner gửi public key Ed25519 PEM SPKI qua kênh đã xác
 
 Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
 
-Build image chạy schema từ thư mục repo. Dockerfile dùng hai image đã preload và pin digest trong [guest lockfile](../tools/trusted-admission/guest-image/inputs.lock.json). PG17 cung cấp `psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema PostgreSQL.
-
-```sh
-docker build --network=none \
-  -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
-```
-
-Đặt `TEMPORAL_SECRETS_DIR` bằng đường dẫn tuyệt đối tới thư mục chứa `temporal_persistence.password` và `temporal_visibility.password`. Kiểm UID của schema tool đọc được hai file. Đặt `PG_NETWORK` bằng tên private network có PostgreSQL tại `pg:5432`.
-
-```sh
-docker run --rm --network "$PG_NETWORK" -e G5_TEMPORAL_DB_HOST=pg \
-  -v "$PWD/deploy/g5/temporal-schema.sh:/tmp/temporal-schema.sh:ro" \
-  -v "$TEMPORAL_SECRETS_DIR:/run/secrets/temporal:ro" \
-  g5-temporal-schema sh /tmp/temporal-schema.sh /run/secrets/temporal
-```
+Trên Mac mini, chạy `deploy/g5/host/g5-host.sh prepare` theo
+[checklist §2](g5-mac-mini-checklist.md#2-postgresql-17-và-schema-temporal).
+Kit build schema image từ hai image đã preload và pin digest trong
+[Dockerfile schema](../deploy/g5/temporal/schema-tools.Dockerfile). PG17 cung cấp
+`psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema.
+Kit chuyển schema script và hai file password trong `TEMPORAL_SECRETS_DIR` qua
+stdin vào một Docker volume tạm trong VM `g5rt`. Schema tool đọc volume qua
+mount read-only rồi kết nối PostgreSQL tại `pg:5432` trên private network.
 
 Script in version hiện có của từng database, chạy setup ở version `0.0` cho database trống và update từ cây `versioned` tương ứng. Nếu persistence đã xong mà visibility còn trắng, chạy lại cùng script và hai secret file. Script đọc version từng DB trước khi quyết định bước tiếp theo. Nếu metadata dở dang hoặc version lệch pin, dừng và giữ output cùng PGDATA để đối chiếu.
 
@@ -451,7 +444,13 @@ node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
 
-File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
+File `production.yaml` chứa credential của hai datastore. Chạy
+`deploy/g5/host/g5-host.sh start-temporal` theo
+[checklist §3](g5-mac-mini-checklist.md#3-preflight-commission-temporal-doctor).
+Kit tạo `production-dynamic.yaml` với nội dung `{}` nếu file chưa tồn tại,
+chuyển cả hai file qua stdin vào volume và mount volume read-only ở
+`/etc/temporal/config`. Kit chạy `temporal-server --root /etc/temporal --env production start`
+bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
 
 Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, `dispatch.attempt.workerProofPublicKey` để đối chiếu issuer, hai `probePasswordFile` để đọc schema version và proof còn hạn.
 

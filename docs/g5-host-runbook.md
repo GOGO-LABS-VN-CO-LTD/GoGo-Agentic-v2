@@ -127,7 +127,8 @@ Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot
 
 Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
 builder grant. Dùng `repositoryId` nội bộ trong output `prepare` và cùng
-config/run đã cấp grant. Owner cần quyền `grant.revoke` theo policy. Nếu
+config/run đã cấp grant. RolePolicy ở §7 cấp `grant.revoke` cho `g5-owner`
+qua `cli` với role `owner` và purpose `access-control`. Nếu
 pilot đã chạy, áp dụng quy trình stop và kiểm chứng ở bước 5–6.
 
 ```sh
@@ -447,6 +448,7 @@ dùng `worker` với role `service`.
 | `effect.dispatch` | `worker` / `service` | `repository` | `execution` | [EffectBroker kiểm dispatch](../src/persistence/effects.ts#L109) |
 | `agent.use` | `worker` / `service` | `agent` | `execution` | [execution adapter kiểm agent grant](../src/execution/adapter.ts#L157) |
 | `grant.issue_root` | `cli` / `owner` | `agent`, `repository` | `access-control` | [prepare cấp hai grant](../tools/g5-pilot-dispatch.ts#L408) |
+| `grant.revoke` | `cli` / `owner` | `agent`, `repository` | `access-control` | [revoke thu hồi hai builder grant](../tools/g5-pilot-dispatch.ts#L175) |
 
 Owner đối chiếu từng row với [OPERATION_REGISTRY](../src/contracts/policy.ts#L68).
 Custodian cấp membership nghiệp vụ và grant `approve/owner-review` riêng,

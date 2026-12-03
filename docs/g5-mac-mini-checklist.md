@@ -12,8 +12,9 @@ Giữ evidence theo cùng host, release SHA và run ID. Runbook chi tiết ở
 `package.json`, người giữ custody và đường dẫn tuyệt đối trên Mac tới thư mục đĩa VM chứa
 volume của PostgreSQL. Nhận ba public key Ed25519 SPKI qua
 kênh đã xác minh. Dùng key riêng cho Owner environment, worker identity
-proof và attempt issuer. Custodian ký hai identity proof và detached signature nhị phân
-cho inventory sau khi sinh artifact. Xác minh pin và key ký inventory
+proof và attempt issuer. Owner ký `owner-proof.json` và approval trên máy riêng.
+Custodian dùng khóa worker để ký `worker-proof.json` và khóa ký inventory để
+tạo detached signature nhị phân sau khi sinh artifact. Xác minh pin và key ký inventory
 theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini).
 
 Chọn một cách chuẩn bị config ở §1 và dùng khối shell tương ứng ở §4.
@@ -124,19 +125,26 @@ và lấy Owner approval trước commission. Custodian chuẩn bị file và th
 tồn tại trong thư mục riêng, HMAC nhị phân ≥32 byte. Tách cả ba khỏi work
 root, PGDATA, Temporal data và backup set, kể cả qua symlink.
 
-**Custodian trên máy ký.** Dùng checkout release đã duyệt và private PEM
-Ed25519 mode `0600`. Đối chiếu từng bộ claims với binding đã duyệt, điền
-`expiresAt` dạng ISO UTC vào cả hai file claims ngay trước khi ký.
-Tại lúc ký, `0 < TTL ≤ 30 phút`. Dùng đúng `inventory.bin` đã chuẩn bị cho
-lượt này và xác minh nguồn của `inventory-pin.json` trước khi ký. Chạy từ
-thư mục checkout, với `G5_CONFIG_DIR` trên máy ký trỏ đến thư mục chứa hai
-file claims và `inventory.bin`.
+Mỗi người ký dùng checkout release đã duyệt, private PEM Ed25519 mode `0600`
+và `G5_CONFIG_DIR` trỏ đến thư mục chứa artifact cần ký trên máy của mình.
+Đối chiếu claims với binding đã duyệt rồi điền `expiresAt` dạng ISO UTC
+ngay trước khi ký proof, với `0 < TTL ≤ 30 phút` tại lúc ký.
+
+**Owner trên máy riêng.** Đối chiếu `owner-claims.json`, ký bằng khóa Owner
+và chuyển `owner-proof.json` cùng `owner.pub` qua kênh đã xác minh. Giữ
+khóa Owner trên máy riêng để ký approval ở §4.
 
 ```sh
-sign_g5() { node --import tsx tools/g5-owner-sign.ts "$@"; }
-sign_g5 proof "$OWNER_KEY_FILE" owner.pub "$G5_CONFIG_DIR/owner-claims.json" owner-proof.json
-sign_g5 proof "$WORKER_KEY_FILE" worker.pub "$G5_CONFIG_DIR/worker-claims.json" worker-proof.json
-sign_g5 inventory "$INVENTORY_KEY_FILE" inventory-pin.json "$G5_CONFIG_DIR/inventory.bin" inventory.sig
+node --import tsx tools/g5-owner-sign.ts proof "$OWNER_KEY_FILE" owner.pub "$G5_CONFIG_DIR/owner-claims.json" owner-proof.json
+```
+
+**Custodian trên máy ký.** Đối chiếu `worker-claims.json` và ký proof bằng
+khóa worker. Dùng đúng `inventory.bin` của lượt này, xác minh nguồn của
+`inventory-pin.json` và ký inventory bằng khóa ký inventory của Custodian.
+
+```sh
+node --import tsx tools/g5-owner-sign.ts proof "$WORKER_KEY_FILE" worker.pub "$G5_CONFIG_DIR/worker-claims.json" worker-proof.json
+node --import tsx tools/g5-owner-sign.ts inventory "$INVENTORY_KEY_FILE" inventory-pin.json "$G5_CONFIG_DIR/inventory.bin" inventory.sig
 ```
 
 Bàn giao hai proof, hai public key SPKI tương ứng, public key riêng của
@@ -558,8 +566,10 @@ Sau publish thật, claim vẫn ở `leased` dù lease đã `released`. Task k�
 chưa tự tiến. Giữ #290 mở cho tới khi có writer production ghi execution
 `succeeded`.
 
-**`gogo-runtime` với quyền Owner đã cấp.** Dùng `REPOSITORY_ID` nội bộ từ
-`prepare` để thu hồi grant theo §2.
+**`gogo-runtime` với binding `g5-owner` qua `cli`.** Dùng `REPOSITORY_ID` nội
+bộ từ `prepare` để thu hồi cả hai builder grant theo [runbook §2](g5-host-runbook.md#2-owner-duyệt-và-worker-claim).
+RolePolicy cho phép role `owner` dùng `grant.revoke` trên `agent` và
+`repository` với purpose `access-control`.
 
 ```sh
 node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOSITORY_ID" >"$E/revoked.json"

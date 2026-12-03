@@ -53,6 +53,7 @@ const allowlist: Partial<Record<OperationId, Restriction>> = {
   'effect.dispatch': worker(['repository'], 'execution'),
   'agent.use': worker(['agent'], 'execution'),
   'grant.issue_root': owner(['agent', 'repository'], 'access-control'),
+  'grant.revoke': owner(['agent', 'repository'], 'access-control'),
 };
 
 function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) {

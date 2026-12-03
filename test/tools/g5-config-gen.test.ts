@@ -6,11 +6,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
+import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { decide, OPERATION_REGISTRY, OperationSchema, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
+import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import { decodeBrainInventory, encodeBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import { checkStaticConfigPair } from '../../tools/g5-preflight.ts';
 import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
+import { hash, session } from '../contracts/fixtures.ts';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const environmentId = 'g5-macmini-pilot';
@@ -25,6 +28,7 @@ const operations = [
   ['owner_review.respond', 'cli', 'owner', 'owner-review', ['approval']],
   ['effect.dispatch', 'worker', 'service', 'execution', ['repository']],
   ['agent.use', 'worker', 'service', 'execution', ['agent']],
+  ['grant.revoke', 'cli', 'owner', 'access-control', ['agent', 'repository']],
   ['grant.issue_root', 'cli', 'owner', 'access-control', ['agent', 'repository']],
 ] as const;
 
@@ -153,6 +157,44 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
   ] as const) {
     await writeFile(path('doctor.json'), JSON.stringify(tampered));
     assert.deepEqual(await checkPair(), expected, label);
+  }
+});
+
+void test('the generated pilot policy authorizes Owner revocation of both builder grants', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-revoke-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  const chosen = decisions(root);
+  await writeFile(input, JSON.stringify(chosen));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, result.stderr);
+  const pilot = configSchema.parse(JSON.parse(await readFile(join(destination, 'pilot.json'), 'utf8')));
+  const { subject, epoch: scopeEpoch } = pilot.identities.owner;
+  const context = createTrustedAdapter(() => ({
+    ...session(subject, pilot.scope, 'owner'), scopeEpoch, sessionId: chosen.identities.owner.sessionId,
+  }))(null);
+  const now = chosen.dispatch.createdAt;
+  const authority: PolicyAuthority = {
+    version: 1, now, channel: 'cli', environmentId: pilot.environmentId, rolePolicy: pilot.rolePolicy,
+    registryRow: OperationSchema.parse(OPERATION_REGISTRY.find(row => row.operationId === 'grant.revoke')),
+    epoch: { version: 1, scopeEpoch, denyWatermark: 0, denyHead: hash,
+      environmentId: pilot.environmentId, rolePolicyDigest: pilot.policyDigest },
+    membership: { principal: context.principal, active: true, scopeEpoch, purposes: ['access-control'], privileges: ['command'] },
+    grants: { version: 1, now, policyVersion: pilot.rolePolicy.policyId, denyWatermark: 0,
+      replayedDenyWatermark: 0, grants: [], revokedGrantIds: [] },
+    revocation: { grantor: subject, grantorActive: true },
+  };
+
+  for (const [kind, resourceId] of [['agent', chosen.dispatch.agentId], ['repository', hash]] as const) {
+    await t.test(kind, () => {
+      const commandId = `revoke-${kind}`;
+      const decision = decide(context, {
+        version: 1, operation: 'grant.revoke', resource: { kind, scope: pilot.scope, resourceId },
+        purpose: 'access-control', correlationId: commandId,
+      }, authority, { kind: 'policy_mutation', commandId });
+      assert.equal(decision.outcome, 'allow', decision.code);
+    });
   }
 });
 
@@ -299,6 +341,21 @@ void test('a later write failure preserves a replacement at an earlier output pa
   assert.equal(await readFile(join(destination, 'commission.json'), 'utf8'), 'custodian config');
   assert.deepEqual(await readdir(destination), ['commission.json']);
   assert.deepEqual((await readdir(root)).sort(), ['decisions.json', 'fail-write.mjs', 'generated']);
+});
+
+void test('the checklist assigns owner-proof signing to the Owner on their own machine', async () => {
+  const checklist = await readFile(join(repo, 'docs/g5-mac-mini-checklist.md'), 'utf8');
+  const signing = checklist.split('### Ký và bàn giao artifact\n')[1]?.split('\n## 2.')[0];
+  assert.ok(signing);
+  const owner = signing.split('**Owner trên máy riêng.**')[1]?.split('**Custodian trên máy ký.**')[0];
+  assert.ok(owner);
+  const custodian = signing.split('**Custodian trên máy ký.**')[1];
+  assert.ok(custodian);
+  const ownerProof = /^node --import tsx tools\/g5-owner-sign\.ts proof "\$OWNER_KEY_FILE" owner\.pub "\$G5_CONFIG_DIR\/owner-claims\.json" owner-proof\.json$/m;
+  assert.match(owner, ownerProof);
+  assert.doesNotMatch(custodian, /\$\{?OWNER_KEY_FILE|^.*\bproof\b .* owner-proof\.json$/m);
+  assert.match(custodian, /^node --import tsx tools\/g5-owner-sign\.ts proof "\$WORKER_KEY_FILE" worker\.pub "\$G5_CONFIG_DIR\/worker-claims\.json" worker-proof\.json$/m);
+  assert.match(custodian, /^node --import tsx tools\/g5-owner-sign\.ts inventory "\$INVENTORY_KEY_FILE" inventory-pin\.json "\$G5_CONFIG_DIR\/inventory\.bin" inventory\.sig$/m);
 });
 
 void test('the checklist retires the bootstrap DSN and preserves the generated pilot', async t => {

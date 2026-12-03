@@ -24,7 +24,7 @@ import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { migrate, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import { authenticate, gogo, grant, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
@@ -37,7 +37,8 @@ import { fields } from './temporal-fixture.ts';
 
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
-  'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment'] as const;
+  'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
+  'legacy_claim_upgrade'] as const;
 
 export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'host_preload_probe_lost', 'host_preload_descendant', 'publish', 'revoked', 'unsafe_diff', 'unconfirmed_stop', 'credential_cleanup',
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
@@ -400,7 +401,36 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.equal(original?.path.taskId, writeTask.path.taskId);
     await expireClaim('g5-lost-worker');
   }
-  const scheduled = await schedule();
+  async function upgradeLegacyClaim() {
+    const legacy = { ...queue, path: writeTask.path, approvalId: request.approvalId, requestId: request.claimRequestId };
+    const dispatch = { purpose: 'dispatch', action: 'read' } as const;
+    const fields = [...keys, legacy.path.taskId, legacy.planDigest, legacy.scopeEpoch, legacy.approvalId, legacy.requestId];
+    const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+    const savedClaims = () => withConnection(admin, sql => sql.query('SELECT * FROM v2.scheduler_claims WHERE scope_id=$1', [scope]));
+    const { rows: before } = await history();
+    assert.equal(before.at(-1)?.name, '0054_g5_worker_key_pin.sql');
+    await principals.transactions.run(context, dispatch, sql => sql.query(`INSERT INTO v2.scheduler_claims
+      (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, fields));
+    const { rows: original } = await savedClaims();
+    assert.equal(original.length, 1);
+
+    await migrate(admin);
+    const { rows: upgraded } = await history();
+    assert.deepEqual(upgraded.slice(0, -1), before);
+    assert.equal(upgraded.at(-1)?.name, '0055_scheduler_claim_expiry.sql');
+    await migrate(admin);
+    assert.deepEqual((await history()).rows, upgraded);
+
+    assert.equal(await claim(legacy.requestId), null, 'legacy claim must not replay');
+    assert.equal(await scheduler.admit(context, legacy), false);
+    assert.equal(await claim('g5-legacy-replacement'), null, 'legacy claim must still fence its task');
+    const { rows } = await principals.transactions.run(context, dispatch, sql =>
+      sql.query('SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced', [...fields, 'g5-legacy-replacement']));
+    assert.deepEqual(rows, [{ replaced: false }]);
+    assert.deepEqual((await savedClaims()).rows, original.map(row => ({ ...row, expires_at: null, disposition: 'active' })));
+    return legacy;
+  }
+  const scheduled = await (variant === 'legacy_claim_upgrade' ? upgradeLegacyClaim() : schedule());
   if (reassignedDependency) {
     assert.equal(await claim('g5-lost-worker'), null);
     assert.equal(await claim('g5-before-replacement-lease'), null);
@@ -460,6 +490,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   let verifyCommittedBeforePublish = false;
   let verifyCommittedBeforeLaunch = false;
   let checkedReleaseApproval = false;
+  let leaseClaimRows: number | null = null;
   let goalLockedAtRecheck: boolean | undefined;
   let goalLockedAtRelease: boolean | undefined;
   let releaseRaceVerifyCommitted = false;
@@ -481,6 +512,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       let preparedDelivery = false;
       const query: typeof client.query = async (statement, params) => {
         if (statement.includes('v2.record_policy_denial')) policyDenials++;
+        if (variant === 'legacy_claim_upgrade' && statement.includes('FROM v2.scheduler_claims')) {
+          const result = await client.query(statement, params);
+          assert.deepEqual(params, [...keys, run.taskId, request.planDigest, request.scopeEpoch, request.approvalId, request.claimRequestId]);
+          leaseClaimRows = result.rowCount;
+          return result;
+        }
         if (variant === 'verify_at_release') {
           if (checkedReleaseApproval && goalLockedAtRecheck === undefined && statement.includes('SELECT body, state, expires_at')) {
             // Probe the Owner's lock at the boundary between the final approval and lease checks.
@@ -649,6 +686,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   assert.equal(delivered, 0);
   assert.equal(fake.calls.length, 0);
+  if (variant === 'legacy_claim_upgrade') {
+    assert.equal(leaseClaimRows, null, 'invalid requests must stop before the lease gate');
+    assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+    assert.equal(leaseClaimRows, 0, 'the lease gate must reject the matching legacy row');
+    assert.deepEqual(await taskWrites(), { executions: 0, leases: 0, launch_intents: 0 });
+    assert.deepEqual(fake.calls, []);
+    return;
+  }
   if (variant === 'abandoned_before_lease') {
     await expireClaim(scheduled.requestId);
     const replacement = await claim('g5-replacement');

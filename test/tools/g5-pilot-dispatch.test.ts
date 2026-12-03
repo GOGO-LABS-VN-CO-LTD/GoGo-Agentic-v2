@@ -291,7 +291,7 @@ void test('0055 reads back an attempt published under 0054 using the original cl
   const legacyId = (kind: string) => canonicalDigest({ task: taskPath, kind: 'g5-pilot-' + kind });
   const { claimRequestId, ...fields } = manifest.request;
   assert.ok(claimRequestId);
-  const request = { ...fields, path: { ...taskPath, executionRunId: legacyId('run') }, invocationId: legacyId('invocation'),
+  const request = { ...fields, version: 1, path: { ...taskPath, executionRunId: legacyId('run') }, invocationId: legacyId('invocation'),
     attemptId: legacyId('attempt'), reservationId: legacyId('reservation'), leaseId: legacyId('lease') };
   const legacyDir = join(root, 'g5-attempts', path.goalId);
   mkdirSync(legacyDir, { mode: 0o700 });

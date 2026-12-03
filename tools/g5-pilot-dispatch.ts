@@ -274,7 +274,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string, legacy = false) => {
       const { executionRunId, ...identifiers } = attemptIds(legacy ? { task: taskPath } : { scope: path.scope, requestId });
       return G5ManifestSchema.parse({
-        request: { version: 1, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
+        request: { version: 2, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
           operation: 'start', planDigest: exactDigest, scopeEpoch: context.scopeEpoch, approvalId, claimRequestId: requestId,
           sessionId: context.sessionId,
           repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: attempt.leaseEpoch, write },

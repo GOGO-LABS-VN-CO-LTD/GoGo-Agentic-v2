@@ -8,7 +8,7 @@ export const productBTenant = canonicalDigest(productB);
 
 export function executionRequest(overrides: Partial<ExecutionRequest> = {}): ExecutionRequest {
   return {
-    version: 1, path: run, planDigest: hash, scopeEpoch: 3, approvalId: 'approval-1', claimRequestId: 'g5-schedule', invocationId: 'invocation-1',
+    version: 2, path: run, planDigest: hash, scopeEpoch: 3, approvalId: 'approval-1', claimRequestId: 'g5-schedule', invocationId: 'invocation-1',
     attemptId: 'attempt-1', reservationId: 'reservation-1', provider: 'codex', role: 'builder', sessionId: 'session-1',
     repositoryId: 'example-repo', worktreeId: 'tree-1', leaseId: 'lease-1', leaseEpoch: 1, operation: 'start', ...overrides,
   };

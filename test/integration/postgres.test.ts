@@ -1476,7 +1476,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
         try {
           await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
             GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-          await migrate(database);
+          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0054_g5_worker_key_pin.sql');
+          else await migrate(database);
           await seedDeployment(database);
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
             execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },

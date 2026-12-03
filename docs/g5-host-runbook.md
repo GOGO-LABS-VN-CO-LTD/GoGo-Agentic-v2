@@ -109,6 +109,20 @@ Control worker xử lý approval theo thứ tự. CLI đợi có giới hạn t�
 `executing`, `admission_open` và `sequence === workflow_sequence`. Receipt
 gồm `path`, `planDigest`, `scopeEpoch`, `approvalId`, `requestId` và
 `admitted: true`. Retry cùng binding trả cùng receipt khi claim còn hợp lệ.
+TTL để lấy lease là **10 phút** tính từ lúc `await-claim` ghi claim vào
+PostgreSQL lần đầu. Retry cùng ID giữ nguyên deadline. Nếu claim hết hạn
+trước khi lấy lease, execution trả `approval_required`. Sau khi xác minh
+chưa có lease và approval vẫn hiệu lực, tạo file `G5_CLAIM_REQUEST_FILE` mới,
+chạy lại `await-claim` với ID mới rồi chạy `export` và `attest` cho ID đó.
+Giữ file ID và receipt cũ để đối chiếu. Nếu đã có lease, xử lý theo bước 5–6.
+
+`request_id` là bearer ID trong scope vì service worker cùng scope có thể
+đọc claim qua RLS. Trusted caller chỉ dùng ID của chính lượt claim mình đã
+lưu và giữ file ID trong thư mục operator được bảo vệ. Temporal Scheduler
+Activity hiện chỉ chạy trong fixture integration. Khi nối execution
+production, caller Temporal phải giữ nguyên `requestId` do Activity trả về
+trong `ExecutionRequest.claimRequestId` qua mọi retry.
+
 Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot 3.
 
 Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
@@ -321,6 +335,27 @@ test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
 gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
+
+### Nâng cấp 0054 → 0055
+
+Operator dừng nhận claim mới trước cutover. **Hoãn 0055 khi còn attempt dở.**
+Trên 0054, hoàn tất publish hoặc xác minh stop, release lease và reconcile
+effect theo bước 5–6. Lưu receipt kết thúc cho Owner đối chiếu trước khi nâng.
+Giữ nguyên manifest, request và worker proof đã ký. `ExecutionRequest` v2
+yêu cầu `claimRequestId` để bind đúng lượt claim tại lease gate. Đổi version
+giúp nhận diện rõ request cũ. Đường đọc receipt/reconcile vẫn đọc manifest
+v1, còn replay execution của attempt v1 phải hoàn tất trên 0054.
+
+Với claim legacy chưa tới lease, operator dừng caller cũ, xác minh binding
+đó chưa tạo lease và chưa phát sinh effect, rồi lưu readback cùng scope,
+Goal, plan ID, task, digest, epoch, approval và claim ID trong receipt riêng.
+Owner xác nhận đóng lượt pilot cũ, chạy `revoke` theo bước 2 và đối chiếu
+hai receipt thu hồi builder grant với denial ledger. Sau 0055, dùng
+`dispatch.runId` mới và chạy lại `prepare`, `review`, `approve` để có
+Goal, plan và approval mới. Operator dùng digest và epoch của lượt mới,
+tạo claim ID mới và lưu receipt `await-claim` cùng approval receipt. Dòng
+legacy `expires_at IS NULL` được giữ để audit và fence plan cũ. Nếu thiếu
+quyền hoặc receipt, giữ lượt chạy ở trạng thái **BLOCKED**.
 
 ## 6. Reconcile lease
 

@@ -34,7 +34,8 @@ type Settings = NonNullable<PilotConfig['dispatch']>;
 const sha = z.string().regex(/^[a-f0-9]{40}$/u);
 const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
 const workerProofMaxTtlMs = 10 * 60_000;
-const legacyRequestSchema = ExecutionRequestSchema.omit({ claimRequestId: true });
+// The original v1 bytes are accepted only for receipt/reconcile readback.
+const legacyRequestSchema = ExecutionRequestSchema.omit({ claimRequestId: true }).extend({ version: z.literal(1) });
 const legacyManifestSchema = G5ManifestSchema.extend({ request: legacyRequestSchema });
 
 export function attemptIds(binding: { scope: Scope; requestId: string } | { task: TaskPath }) {
@@ -175,7 +176,7 @@ export async function readAttempt(settings: Settings, scope: Scope, requestId: s
     const legacy = legacyManifestSchema.parse(await readJson(join(legacyDirectory, 'manifest.json')));
     const request = legacyRequestSchema.parse(await readJson(join(legacyDirectory, 'request.json')));
     requirePilot(canonicalDigest(request) === canonicalDigest(legacy.request), 'attempt_request_binding');
-    return { manifest: { ...legacy, request: { ...request, claimRequestId: requestId } }, legacy: true };
+    return { manifest: G5ManifestSchema.parse({ ...legacy, request: { ...request, version: 2, claimRequestId: requestId } }), legacy: true };
   }
   const manifest = G5ManifestSchema.parse(rawManifest);
   requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(requestFile))) === canonicalDigest(manifest.request),

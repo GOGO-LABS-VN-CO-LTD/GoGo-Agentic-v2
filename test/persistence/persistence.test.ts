@@ -40,7 +40,8 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0039_company_goal_evidence.sql', '0040_v1_import_history.sql', '0041_v1_import_history_write.sql',
     '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql', '0044_g5_execution_recovery.sql',
     '0045_scheduler_claims.sql', '0046_company_finance_totals.sql', '0047_handoff_reassignment.sql',
-    '0048_skill_versions.sql']);
+    '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
+    '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -551,13 +552,15 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
   const ledger = await Promise.all(migrations.map(async (name, index) => ({
     ordinal: index + 1, name, digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')),
   })));
-  for (const [cut, length] of [['035', 33], ['036', 34], ['037', 35]] as const) {
+  const cuts = [['035', 33], ['036', 34], ['037', 35], ['046', 44], ['052', 50], ['053', 51], ['054', 52]] as const;
+  for (const [cut, length] of cuts) {
     const approved = ledger.slice(0, length);
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`);
     const badPrefix = new RegExp(`recovery_${cut}_unapproved_prefix`);
+    const validation = length >= 44 ? ['validate', 'COMMIT'] : [];
     const cases = [
-      ['apply next', approved.slice(0, -1), ['migration', 'ledger', 'restore', 'COMMIT'], undefined],
-      ['verify complete', approved, ['restore', 'COMMIT'], undefined],
+      ['apply next', approved.slice(0, -1), ['migration', 'ledger', 'restore', 'COMMIT', ...validation], undefined],
+      ['verify complete', approved, ['restore', 'COMMIT', ...validation], undefined],
       ['short prefix', approved.slice(0, -2), [], badPrefix],
       ['long prefix', [...approved, { ordinal: length + 1, name: 'extra.sql', digest: '0'.repeat(64) }], [], badPrefix],
       ['wrong ordinal', approved.map((row, i) => i === length - 2 ? { ...row, ordinal: length + 1 } : row), [], mismatch],
@@ -576,7 +579,8 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
             assert.deepEqual(params, [last.ordinal, last.name, last.digest]);
             writes.push('ledger');
           }
-          if (statement.startsWith('-- G4 PR-D/D2.') || statement.startsWith('-- G4 PR-D/D2b-1.') || statement.startsWith('-- G4 PR-D/D2b-2.')) writes.push('migration');
+          if (sha256(statement) === approved.at(-1)!.digest) writes.push('migration');
+          if (statement.startsWith('ALTER TABLE v2.goal_evidence_bindings VALIDATE CONSTRAINT')) writes.push('validate');
           if (statement === 'COMMIT') writes.push('COMMIT');
           return Promise.resolve({ rows: [], rowCount: null });
         },

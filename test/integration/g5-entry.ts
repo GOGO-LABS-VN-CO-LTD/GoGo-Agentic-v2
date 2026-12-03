@@ -20,6 +20,7 @@ import { InventoryStopAuthority } from '../../src/execution/internal/saved-work.
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
+import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -231,6 +232,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     writeFileSync(join(root, '.codex', 'auth.json'), '{"fixture":"codex-auth"}', { mode: 0o600 });
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const { privateKey: signingKey, publicKey } = generateKeyPairSync('ed25519');
+    await provision(admin, async sql => {
+      await sql.query('INSERT INTO v2.g5_worker_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
+        [fixtureDeployment.environmentId, g5WorkerSpkiDigest(publicKey), publicKey.export({ format: 'der', type: 'spki' })]);
+    });
     const key = save('app.pem', privateKey.export({ format: 'pem', type: 'pkcs8' }));
     const input = save('request.json', JSON.stringify(request));
     const effects = join(root, 'effects.json');
@@ -315,7 +320,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         G5_GITHUB_REPOSITORY_ID: '1476144937', G5_WORKLOAD_IMAGE: 'g5:latest', G5_EGRESS_IMAGE: 'g5-egress:latest',
         G5_DAEMON_ID: 'daemon-other', G5_DOCKER_SOCKET: 'unix:///fixture/docker.sock', G5_CREDENTIAL_REF: 'other',
         G5_CREDENTIAL_TENANT: canonicalDigest(productB),
-        G5_PG_CONFIG_PATH: save('bad-pg.json', JSON.stringify({ url: appUri.replace('v2_app_fixture', 'v2_provision') })),
+        G5_PG_CONFIG_PATH: save('bad-pg.json', JSON.stringify({ url: appUri.replace('g5_exec_app', 'v2_provision') })),
         G5_GITHUB_PRIVATE_KEY_PATH: save('bad.pem', 'invalid pem'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
         G5_POLICY_PATH: save('wrong-policy.json', JSON.stringify({ ...fixtureDeployment, environmentId: 'other-environment' })) })) {
         expectedDenial(invoke({ [name]: value }), 'policy_unavailable');

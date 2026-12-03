@@ -37,7 +37,7 @@ function reportReceiptFailure(code: 'policy_receipt_unavailable', decisionId: st
 }
 
 export class PolicyDenied extends Error {
-  constructor(readonly decisionId: string) {
+  constructor(readonly decisionId: string, readonly code?: string) {
     super('denied');
   }
 }
@@ -142,11 +142,11 @@ export class PolicyGate {
           || bound.deployment.policyDigest !== this.principals.policyDigest) throw error;
       const owner = bound.context;
       const decision = refusal(decide(owner, input, undefined, binding), 'policy_transaction_binding_mismatch');
-      return rollbackWith(sql, new PolicyDenied(decision.decisionId), () => this.principals.recordDenial(owner, bound.head,
+      return rollbackWith(sql, new PolicyDenied(decision.decisionId, decision.code), () => this.principals.recordDenial(owner, bound.head,
         decision, request?.correlationId ?? randomUUID(), this.signal));
     }
     const authority = await this.principals.authority(sql, context, head, row);
-    const reject = (decision: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(decision.decisionId),
+    const reject = (decision: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(decision.decisionId, decision.code),
       () => this.principals.recordDenial(context, head, decision, request?.correlationId ?? randomUUID(), this.signal));
 
     let decision = decide(context, input, authority, binding);
@@ -319,7 +319,7 @@ export class PolicyAdmin {
       await this.principals.bind(sql, context, accessControl, head);
       const authority = await this.principals.authority(sql, context, head, operations.get(request.operation));
       const decision = decide(context, request, authority, binding);
-      const reject = (failure: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(failure.decisionId),
+      const reject = (failure: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(failure.decisionId, failure.code),
         () => this.principals.recordDenial(context, head, failure, request.correlationId, this.signal));
       if (!ready) return reject(refusal(decision, 'denial_authority_unavailable'));
       // Delegation attenuates the parent's actual action (e.g. read), checked by the fenced mutator itself.
@@ -347,7 +347,7 @@ export class PolicyAdmin {
     await this.recovery.apply(denial, async (sql, head) => {
       await this.principals.bind(sql, context, accessControl, head);
       const authority = await this.principals.authority(sql, context, head, operations.get(request.operation));
-      const reject = (failure: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(failure.decisionId),
+      const reject = (failure: PolicyDecision): never => rollbackWith(sql, new PolicyDenied(failure.decisionId, failure.code),
         () => this.principals.recordDenial(context, head, failure, request.correlationId, this.signal));
       let decision = decide(context, request, authority, binding);
       if (decision.outcome !== 'allow' && decision.code !== 'revoke_not_authorized') return reject(decision);

@@ -84,8 +84,8 @@ def facts(op, foreign_status=403, foreign_body='{"detail":"forbidden"}', owner_b
     return [side["observe"](op, item, MARKERS, BOUND) for item in rows]
 
 
-def judge(op, observed, proof=None, expect=EXPECT):
-    return side["judge_cell"](op, observed, expect, BOUND, proof)
+def judge(op, observed, proof=None, expect=EXPECT, *, readback=None):
+    return side["judge_cell"](op, observed, expect, BOUND, proof, readback=readback)
 
 
 def audit_proof(observed):
@@ -299,16 +299,33 @@ class SideDoorContract(unittest.TestCase):
             with self.subTest(row=row):
                 value, served, cell = self.caller_mutation(row, legacy=True)
                 op = value["operations"][0]
-                cell_verdict = {**BOUND, "id": op["id"], "opDigest": side["digest"](op),
-                                "factsDigest": side["digest"](cell["facts"]), "verdict": "pass", "code": None}
-                recorded = {**BOUND, "row": row, "contractDigest": side["digest"](value), "verdict": "pass", "code": None,
-                            "openApiSha256": value["openApi"]["sha256"], "cellDigests": {op["id"]: side["digest"](cell_verdict)}}
+                recorded = self.recorded_mutation_pass(row, value, cell)
                 self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "journal_verdict_mismatch")
                 self.assertEqual(judge(op, cell["facts"], expect=cell["expect"])["code"], "destructive_positive_missing")
                 blocked = {**BOUND, "row": row, "contractDigest": side["digest"](value),
                            "verdict": "blocked", "code": "side_door_cell_unresolved"}
                 self.assertEqual(self.verify_mutation(row, value, served, cell, blocked),
                                  ("blocked", "side_door_cell_unresolved"))
+
+    def test_caller_mutation_journal_refuses_mutating_readback(self):
+        for row in side["ROWS"]:
+            for method, path in (("DELETE", "/api/v1/search/history"), ("GET", "/api/v1/search/unapproved")):
+                with self.subTest(row=row, method=method):
+                    changes = {phase: {"method": method, "path": path} for phase in ("foreign", "foreign-impact")}
+                    value, served, cell = self.caller_mutation(row, changes=changes)
+                    recorded = self.recorded_mutation_pass(row, value, cell)
+                    self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "cell_binding")
+
+    def test_caller_mutation_journal_refuses_unapproved_204_readback(self):
+        for row in side["ROWS"]:
+            with self.subTest(row=row):
+                value, served, cell = self.caller_mutation(
+                    row, changes={"foreign-impact": {"status": 204}}, bodies={"foreign-impact": ""})
+                recorded = self.recorded_mutation_pass(row, value, cell)
+                self.assertEqual(self.verify_mutation(row, value, served, cell, recorded), "journal_verdict_mismatch")
+                failed = {**BOUND, "row": row, "contractDigest": side["digest"](value),
+                          "verdict": "fail", "code": "side_door_cell_failed"}
+                self.assertEqual(self.verify_mutation(row, value, served, cell, failed), ("fail", "side_door_cell_failed"))
 
     def test_caller_scoped_mutation_uses_all_five_response_bodies(self):
         leaks = [({phase: selector}, "foreign_disclosure")
@@ -320,12 +337,11 @@ class SideDoorContract(unittest.TestCase):
                 with self.subTest(row=row, bodies=bodies):
                     value, served, cell = self.caller_mutation(row, bodies=bodies)
                     op = value["operations"][0]
-                    cell_verdict = judge(op, cell["facts"], expect=cell["expect"])
+                    cell_verdict = judge(op, cell["facts"], expect=cell["expect"], readback=value["operations"][1])
                     self.assertEqual(cell_verdict["code"], code)
                     recorded = {**BOUND, "row": row, "contractDigest": side["digest"](value)}
                     if code is None:
-                        recorded.update(verdict="pass", code=None, openApiSha256=value["openApi"]["sha256"],
-                                        cellDigests={op["id"]: side["digest"](cell_verdict)})
+                        recorded = self.recorded_mutation_pass(row, value, cell)
                     else:
                         recorded.update(verdict="fail", code="side_door_cell_failed")
                     self.assertEqual(self.verify_mutation(row, value, served, cell, recorded),
@@ -347,7 +363,7 @@ class SideDoorContract(unittest.TestCase):
             for label, phase, change, expected in cases:
                 with self.subTest(row=row, case=label):
                     value, served, cell = self.caller_mutation(row)
-                    recorded = side["judge_row"](value, row, served, {value["operations"][0]["id"]: cell}, BOUND)
+                    recorded = self.recorded_mutation_pass(row, value, cell)
                     if phase is None:
                         cell["facts"][2], cell["facts"][3] = cell["facts"][3], cell["facts"][2]
                     elif label in ("run", "candidate"):
@@ -362,7 +378,8 @@ class SideDoorContract(unittest.TestCase):
         markers = {"marker": f"marker-{owner}", "objectId": f"object-{owner}", "foreignMarker": f"marker-{caller}"}
         expect = {**EXPECT, "objectId": markers["objectId"]}
         op = op_of("SD-08", method="DELETE", path="/api/v1/search/history", oracle="caller-scoped-list")
-        value = {**complete_contract(), "scope": ["/api/v1/search"], "operations": [op]}
+        readback = {**op, "id": "SD-history-read", "method": "GET"}
+        value = {**complete_contract(), "scope": ["/api/v1/search"], "operations": [op, readback]}
         served = served_doc(value)
         owner_body = json.dumps([markers["marker"], markers["objectId"]])
         own_body = json.dumps([markers["foreignMarker"]])
@@ -381,6 +398,21 @@ class SideDoorContract(unittest.TestCase):
             observed.append(side["observe"](op, {**raw(op, phase, principal, 200, response), **request}, markers, BOUND))
         return value, served, {"facts": observed, "expect": expect, "aclProof": None}
 
+    def mutation_readback_cell(self, value):
+        readback = value["operations"][1]
+        own = json.dumps([MARKERS["foreignMarker"]])
+        return {"facts": facts(readback, 200, own), "expect": EXPECT, "aclProof": None}
+
+    def recorded_mutation_pass(self, row, value, cell):
+        op, readback = value["operations"]
+        mutation_verdict = {**BOUND, "id": op["id"], "opDigest": side["digest"](op),
+                            "factsDigest": side["digest"](cell["facts"]), "verdict": "pass", "code": None}
+        read_cell = self.mutation_readback_cell(value)
+        read_verdict = judge(readback, read_cell["facts"])
+        return {**BOUND, "row": row, "contractDigest": side["digest"](value), "verdict": "pass", "code": None,
+                "openApiSha256": value["openApi"]["sha256"],
+                "cellDigests": {op["id"]: side["digest"](mutation_verdict), readback["id"]: side["digest"](read_verdict)}}
+
     def verify_mutation(self, row, value, served, cell, recorded):
         directory = temp_dir(self)
         (directory / "acks").mkdir()
@@ -388,6 +420,7 @@ class SideDoorContract(unittest.TestCase):
         channel = cops.Channel(RUN, SHA, {}, path, directory / "acks")
         channel.open_row(row)
         channel.record("side-door-cell", row, {"opId": value["operations"][0]["id"], **cell})
+        channel.record("side-door-cell", row, {"opId": value["operations"][1]["id"], **self.mutation_readback_cell(value)})
         channel.record("side-door-verdict", row, recorded)
         channel.close_row(row)
         channel.seal()

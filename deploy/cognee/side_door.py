@@ -275,7 +275,7 @@ def _typed(fact):
         and (fact["countValue"] is None or type(fact["countValue"]) is int)
 
 
-def judge_cell(op, facts, expect, bound, acl_proof=None):
+def judge_cell(op, facts, expect, bound, acl_proof=None, *, readback=None):
     """Verdict for one cell from redacted facts. Observed disclosure is FAIL whatever else is missing
     (A3S2-F-03); PASS needs the owner positive, the foreign outcome and the owner readback.
     A caller-scoped mutation also needs its own call and a caller readback proving impact."""
@@ -313,7 +313,9 @@ def judge_cell(op, facts, expect, bound, acl_proof=None):
         if item["objectId"] != expect["objectId"] or item["grantRevision"] != facts[0]["grantRevision"] \
                 or item["requestDigest"] != anchor["requestDigest"] or type(item["status"]) is not int \
                 or (item["method"], item["path"]) != (anchor["method"], anchor["path"]) \
-                or (item["phase"] in calls and (item["method"], item["path"]) != (op["method"], op["path"])):
+                or (item["phase"] in calls and (item["method"], item["path"]) != (op["method"], op["path"])) \
+                or (has_caller_impact and item["phase"] in ("foreign", "foreign-impact")
+                    and (item["method"], item["path"]) != ("GET", op["path"])):
             raise Refused("cell_binding")
         if caller_mutation and (not _revision(item["grantRevision"]) or type(item["requestDigest"]) is not str
                                 or not DIGEST.fullmatch(item["requestDigest"])):
@@ -329,16 +331,19 @@ def judge_cell(op, facts, expect, bound, acl_proof=None):
         return {**head, "verdict": "fail", "code": "unexpected_5xx"}
     if op["state"] != "classified":
         return {**head, "verdict": "blocked", "code": "cell_" + op["state"].replace("-", "_")}
+    if has_caller_impact and readback is None:
+        return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
     if not _owner_positive(op, before, expect):
         return {**head, "verdict": "blocked", "code": "owner_positive_missing"}
     if op["class"] == "caller-scoped":
-        if foreign["status"] not in op["foreign"] or not foreign["foreignMarkerFound"]:
+        read_statuses = readback["foreign"] if has_caller_impact else op["foreign"]
+        if foreign["status"] not in read_statuses or not foreign["foreignMarkerFound"]:
             return {**head, "verdict": "blocked", "code": "foreign_positive_missing"}
         if caller_mutation:
             if not has_caller_impact or by_phase["foreign-operation"]["status"] not in op["foreign"]:
                 return {**head, "verdict": "blocked", "code": "destructive_positive_missing"}
             impact = by_phase["foreign-impact"]
-            if not 200 <= impact["status"] < 300 or impact["foreignMarkerFound"]:
+            if not 200 <= impact["status"] < 300 or impact["status"] not in read_statuses or impact["foreignMarkerFound"]:
                 return {**head, "verdict": "fail", "code": "destructive_no_effect"}
     elif foreign["status"] == 409 and op["allow409"]:
         if not _acl_proof_ok(acl_proof, op, expect, bound, foreign):
@@ -377,13 +382,16 @@ def judge_row(contract, row, openapi_bytes, cells, bound):
         raise Refused("row_has_no_cells")
     if type(cells) is not dict or set(cells) - {op["id"] for op in ops}:
         raise Refused("row_extra_cell")
+    readbacks = {op["path"]: op for op in ops
+                 if op["method"] == "GET" and op["class"] == "caller-scoped" and op["state"] == "classified"}
     verdicts = {}
     for op in ops:
         if op["id"] in cells:
             cell = cells[op["id"]]
             if type(cell) is not dict or set(cell) != {"facts", "expect", "aclProof"}:
                 raise Refused("cell_observation_shape")
-            verdicts[op["id"]] = judge_cell(op, cell["facts"], cell["expect"], bound, cell["aclProof"])
+            verdicts[op["id"]] = judge_cell(op, cell["facts"], cell["expect"], bound, cell["aclProof"],
+                                          readback=readbacks.get(op["path"]))
     head = {**bound, "row": row, "contractDigest": digest(contract)}
     if any(item["verdict"] == "fail" for item in verdicts.values()):
         return {**head, "verdict": "fail", "code": "side_door_cell_failed"}

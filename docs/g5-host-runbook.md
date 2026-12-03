@@ -154,11 +154,30 @@ CLI đọc lại binding qua app login trước khi trả đường dẫn. Manif
 request nằm trong `g5-attempts` ngoài `~/work`, với mode 0600. Workload chỉ
 được yêu cầu ghi run ID và một newline vào `g5-proof.txt`.
 
-Sau migration 0057, sinh một key ngẫu nhiên 32 byte riêng cho stop authority.
-Dùng kết nối provision với tham số bind để ghi
+Sau migration 0057, custodian do Owner chỉ định cấp key ngẫu nhiên 32 byte
+riêng cho stop authority. Ghi tên người cấp, `environmentId` và thời điểm
+bàn giao vào hồ sơ vận hành. Dùng kết nối provision với tham số bind để ghi
 `INSERT INTO v2.g5_stop_authority(environment_id,secret) VALUES ($1,$2)`
 với `environmentId` và key dạng `bytea`. Đặt cùng key dạng binary tại
 `$C/stop-authority.key`, owner `gogo-exec`, mode 0600, ngoài `~/work`.
+
+Trước lượt chạy đầu, `gogo-exec` tính SHA-256 từ đúng file được cấu hình qua
+`G5_STOP_AUTHORITY_KEY`. Custodian dùng kết nối quản trị đã được Owner cấp
+quyền đọc (`v2_owner`, với `v2.environment` đặt thành `environmentId` đã
+provision). Bind `$1` là `environmentId` và `$2` là trường hex đầu tiên trong
+output của `shasum -a 256 < "$G5_STOP_AUTHORITY_KEY"`.
+
+```sql
+SELECT encode(sha256(secret), 'hex') = $2 AS key_matches
+FROM v2.g5_stop_authority
+WHERE environment_id = $1;
+```
+
+Chỉ chạy khi truy vấn trả đúng một dòng `key_matches = true`. **BLOCKED**
+nếu thiếu quyền đọc, thiếu dòng hoặc key lệch. Chỉ lưu kết quả đối chiếu vào
+evidence. Provision role chỉ có `INSERT`, nên key không thể xoay tại chỗ.
+Khi cần thay key, provision environment mới hoặc dùng migration riêng đã
+được Owner duyệt. Cấp key theo quy trình trên và kiểm tra lại trước khi chạy.
 
 `attest` xác thực worker và session qua broker trước khi gọi
 `attempt.sign(claims)` đã cấu hình trong trusted preload. Adapter gửi yêu cầu
@@ -318,6 +337,11 @@ run_pilot reconcile >"$E/reconciled.json"
 jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/reconciled.json"
 ```
 
+Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`.
+Hiện chưa có writer production ghi execution `succeeded`, nên task kế tiếp
+chưa tự tiến. Giữ [#290](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/290)
+mở cho phần còn thiếu này.
+
 Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
 Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới
 thư mục này và cung cấp `GH_TOKEN` qua cơ chế cấp secret trên máy Owner. Token
@@ -367,6 +391,17 @@ Goal, plan và approval mới. Operator dùng digest và epoch của lượt m�
 tạo claim ID mới và lưu receipt `await-claim` cùng approval receipt. Dòng
 legacy `expires_at IS NULL` được giữ để audit và fence plan cũ. Nếu thiếu
 quyền hoặc receipt, giữ lượt chạy ở trạng thái **BLOCKED**.
+
+### Nâng cấp 0056 → 0057
+
+Operator dừng nhận claim và launch mới trước cutover. Trên 0056, hoàn tất và
+reconcile mọi attempt đã launch theo bước 5–6. Đối chiếu inventory, lease và
+evidence của từng attempt; xác nhận lease đã `released` và kết quả publish
+hoặc stop đã được ghi nhận trước khi nâng.
+
+**BLOCKED** nếu còn bất kỳ lease `held` từ 0056 hoặc attempt đã launch chưa
+reconcile xong. Giữ nguyên 0056 để xử lý và đối chiếu lại trước khi áp dụng
+0057, kể cả khi migration được chạy qua `commission`.
 
 ## 6. Reconcile lease
 
@@ -457,6 +492,8 @@ Sau khi tạo schema, bootstrap operator tạo hai login `temporal_persistence_p
 node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 ```
 
+Với deployment đang ở 0056, hoàn tất [gate 0056 → 0057](#nâng-cấp-0056--0057)
+trước khi chạy `commission` có 0057 trong migration registry.
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
 
 File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.

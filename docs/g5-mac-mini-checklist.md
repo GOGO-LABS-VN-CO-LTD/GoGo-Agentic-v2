@@ -183,6 +183,10 @@ PG17/vector, image pin, quyền, password file, mapping hoặc version thật.
 
 ## 3. Preflight, commission, Temporal, doctor
 
+Nếu dùng checklist khi nâng từ 0056, phải qua
+[gate 0056 → 0057](g5-host-runbook.md#nâng-cấp-0056--0057) trước `commission`.
+**BLOCKED** nếu còn lease `held` từ 0056 hoặc attempt đã launch chưa reconcile.
+
 **`gogo-runtime`.** Cần hai config đã điền, pin đã cài và biến
 `HOST_PGDATA` là mapping tuyệt đối Owner đã xác minh. Preflight cần cửa sổ
 bootstrap login để đọc PG17, `pg_available_extensions` và quyền `PUBLIC` của
@@ -344,6 +348,10 @@ manifest, request và proof theo [§3](g5-host-runbook.md#3-operator-xuất-mani
 **`gogo-exec` UID 502.** Hoàn tất khối host preload của §3, có `REQ`,
 `G5_MANIFEST_PATH`, `G5_WORKER_PROOF`, checkout ngoài `~/work`, daemon/boot
 khớp, image pin đúng, egress và observer đã sẵn sàng theo §5.
+Trước lượt chạy đầu, custodian phải xác nhận `G5_STOP_AUTHORITY_KEY` khớp
+dòng `v2.g5_stop_authority` của environment theo
+[§3](g5-host-runbook.md#3-operator-xuất-manifest-và-chuẩn-bị-host).
+**BLOCKED** cho tới khi `key_matches = true`.
 
 ```sh
 test "$(id -un):$(id -u)" = 'gogo-exec:502'
@@ -456,6 +464,10 @@ và sole parent, chỉ đổi `g5-proof.txt`. Sau readback, xác minh
 thứ hai theo [§6](g5-host-runbook.md#6-reconcile-lease). **BLOCKED** nếu
 `stop_unconfirmed`, `quarantined`, thiếu evidence hoặc remote outcome chưa
 rõ. Giữ lease và slot để đối chiếu.
+
+Sau publish thật, claim vẫn ở `leased` dù lease đã `released`. Task kế tiếp
+chưa tự tiến. Giữ #290 mở cho tới khi có writer production ghi execution
+`succeeded`.
 
 **`gogo-runtime` với quyền Owner đã cấp.** Dùng `REPOSITORY_ID` nội bộ từ
 `prepare` để thu hồi grant theo §2.

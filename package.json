@@ -14,6 +14,7 @@
     "release:goal": "sh -ec 'npm run install:goal-binding -- \"$@\" && npm run build' --",
     "telegram": "node --import tsx src/entry/telegram.ts",
     "execution:start": "node --import tsx src/entry/execution.ts",
+    "g5:preflight": "node --import tsx tools/g5-preflight.ts",
     "typecheck": "tsc --noEmit",
     "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && chmod 0600 dist/production/src/entry/goal-deployment.mjs",
     "check:build": "node --import tsx tools/check-build-artifacts.ts",

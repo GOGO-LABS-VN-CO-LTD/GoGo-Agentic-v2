@@ -34,7 +34,7 @@ import { authenticate, gogo, grant, grantRef, hash, model, organization, owner, 
 import { bootId, daemon, image, limits } from '../execution/fake-daemon.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
-import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 import { fields } from './temporal-fixture.ts';
 
@@ -429,16 +429,39 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
     const savedClaims = () => withConnection(admin, sql => sql.query('SELECT * FROM v2.scheduler_claims WHERE scope_id=$1', [scope]));
     const { rows: before } = await history();
-    assert.equal(before.length, 53);
-    assert.equal(before.at(-1)?.name, '0055_g5_attempt_cancellation.sql');
+    assert.equal(before.length, 52);
+    assert.equal(before.at(-1)?.name, '0054_g5_worker_key_pin.sql');
     await principals.transactions.run(context, dispatch, sql => sql.query(`INSERT INTO v2.scheduler_claims
       (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, fields));
     const { rows: original } = await savedClaims();
     assert.equal(original.length, 1);
 
+    await applyHistoricalMigrations(admin, '0055_g5_attempt_cancellation.sql');
+    const cancel = (taskId: string, claimRequestId: string, commandId: string) => withConnection(admin, sql =>
+      sql.query(`INSERT INTO v2.g5_attempt_cancellations
+        (scope_id,goal_id,plan_id,task_id,run_id,attempt_id,claim_request_id,request_digest,
+         session_id,lease_id,lease_epoch,command_id,disposition,grant_id,grant_revision,grant_epoch)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$6,'cancelled',$11,1,1) RETURNING *`,
+      [...keys, taskId, request.path.executionRunId, commandId, claimRequestId, canonicalDigest(request),
+        request.sessionId, request.leaseId, controlGrant.grantId]));
+    const cancellation = await cancel(legacy.path.taskId, legacy.requestId, 'legacy-cancel');
+    const otherTask = 'other-task';
+    await withConnection(admin, sql => sql.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', [...keys, otherTask]));
+    const insertClaim = (taskId: string, requestId: string) => withConnection(admin, sql => sql.query(`INSERT INTO v2.scheduler_claims
+      (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [...keys, taskId, legacy.planDigest, legacy.scopeEpoch, legacy.approvalId, requestId]));
+    // 0055's two independent FKs admit this crossed identity for a privileged writer.
+    await insertClaim(otherTask, 'other-request');
+    await cancel(legacy.path.taskId, 'other-request', 'crossed-legacy');
+    const history055 = (await history()).rows;
+    await assert.rejects(migrate(admin), { code: '23503', constraint: 'g5_cancellation_claim_fkey' });
+    assert.deepEqual((await history()).rows, history055);
+    await withConnection(admin, sql => sql.query("DELETE FROM v2.g5_attempt_cancellations WHERE command_id='crossed-legacy'"));
+    await withConnection(admin, sql => sql.query("DELETE FROM v2.scheduler_claims WHERE request_id='other-request'"));
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -1), before);
+    assert.deepEqual(upgraded.slice(0, -2), before);
+    assert.equal(upgraded.at(-2)?.name, '0055_g5_attempt_cancellation.sql');
     assert.equal(upgraded.length, 54);
     assert.equal(upgraded.at(-1)?.name, '0056_scheduler_claim_expiry.sql');
     await migrate(admin);
@@ -451,6 +474,24 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       sql.query('SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced', [...fields, 'g5-legacy-replacement']));
     assert.deepEqual(rows, [{ replaced: false }]);
     assert.deepEqual((await savedClaims()).rows, original.map(row => ({ ...row, expires_at: null, disposition: 'active' })));
+    assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT * FROM v2.g5_attempt_cancellations'))).rows,
+      cancellation.rows);
+    await assert.rejects(insertClaim(otherTask, legacy.requestId), { code: '23505', constraint: 'scheduler_claims_scope_id_request_id_key' });
+    await assert.rejects(insertClaim(legacy.path.taskId, 'duplicate-active'), { code: '23505', constraint: 'scheduler_claims_active_task' });
+    await insertClaim(otherTask, 'other-request');
+    await assert.rejects(cancel(legacy.path.taskId, 'other-request', 'wrong-claim'), { code: '23503', constraint: 'g5_cancellation_claim_fkey' });
+    const otherCancel = await cancel(otherTask, 'other-request', 'other-cancel');
+    await expireClaim('other-request');
+    const replacement = await principals.transactions.run(context, dispatch, sql =>
+      sql.query('SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced',
+        [...keys, otherTask, legacy.planDigest, legacy.scopeEpoch, legacy.approvalId, 'other-request', 'next-request']));
+    assert.deepEqual(replacement.rows, [{ replaced: true }]);
+    const claims = await withConnection(admin, sql => sql.query(`SELECT request_id,disposition FROM v2.scheduler_claims
+      WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4) ORDER BY request_id`, [...keys, otherTask]));
+    assert.deepEqual(claims.rows, [{ request_id: 'next-request', disposition: 'active' },
+      { request_id: 'other-request', disposition: 'abandoned' }]);
+    assert.deepEqual((await withConnection(admin, sql => sql.query(
+      'SELECT * FROM v2.g5_attempt_cancellations WHERE command_id=$1', ['other-cancel']))).rows, otherCancel.rows);
     return legacy;
   }
   const scheduled = await (variant === 'legacy_claim_upgrade' ? upgradeLegacyClaim() : schedule());

@@ -16,7 +16,6 @@ import { OwnerReview as PolicyOwnerReview } from '../../src/planning/review-ingr
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
 import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
 import { mapV1Acl, rolePolicyDigest } from '../../src/contracts/policy.ts';
-import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import assert from 'node:assert/strict';
 import type { Client } from '@temporalio/client';
 import { fork } from 'node:child_process';
@@ -107,7 +106,7 @@ import { pgPilotCases } from './g5-pilot.ts';
 import { withPilotTopology } from './temporal-topology.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
-import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
+import { applyHistoricalMigrations, assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 import copiedState from '../fixtures/g1-5/copied-state.manifest.json' with { type: 'json' };
@@ -1219,24 +1218,6 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
-  // Build exactly the normal history that the historical deployment had on disk.
-  async function applyHistoricalMigrations(db: ConnectionPool, through: typeof migrations[number]) {
-    await withConnection(db, client => transaction(client, async sql => {
-      await sql.query('SET LOCAL ROLE v2_owner');
-      await sql.query(`CREATE TABLE IF NOT EXISTS public.v2_migration_history
-        (ordinal integer PRIMARY KEY, name text NOT NULL UNIQUE, digest text NOT NULL)`);
-      const history = await sql.query('SELECT name FROM public.v2_migration_history ORDER BY ordinal');
-      assert.deepEqual(history.rows.map(row => row.name), migrations.slice(0, history.rows.length));
-      for (const [index, name] of migrations.slice(0, migrations.indexOf(through) + 1).entries()) {
-        if (index < history.rows.length) continue;
-        const source = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
-        await sql.query(source);
-        if (name === '0011_reasoning_recovery.sql') await migrateReasoningContent(sql);
-        await sql.query('INSERT INTO public.v2_migration_history VALUES ($1,$2,$3)', [index + 1, name, sha256(source)]);
-      }
-    }));
-  }
-
   async function brainRegistrySchemaDigest(db: ConnectionPool) {
     const relations = ['brain_route_generations', 'brain_source_registrations',
       'brain_principal_credentials', 'brain_provider_events'];
@@ -1485,7 +1466,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         try {
           await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
             GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0055_g5_attempt_cancellation.sql');
+          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0054_g5_worker_key_pin.sql');
           else await migrate(database);
           await seedDeployment(database);
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {

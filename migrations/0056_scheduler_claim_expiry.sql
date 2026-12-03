@@ -3,9 +3,21 @@ ALTER TABLE v2.scheduler_claims ADD COLUMN expires_at timestamptz;
 ALTER TABLE v2.scheduler_claims ALTER COLUMN expires_at SET DEFAULT (clock_timestamp() + interval '10 minutes');
 ALTER TABLE v2.scheduler_claims ADD COLUMN disposition text NOT NULL DEFAULT 'active'
   CHECK (disposition IN ('active', 'abandoned'));
+-- A cancellation identifies one request on one task, including after reassignment.
+ALTER TABLE v2.g5_attempt_cancellations
+  DROP CONSTRAINT g5_attempt_cancellations_scope_id_goal_id_plan_id_task_id_fkey,
+  DROP CONSTRAINT g5_attempt_cancellations_scope_id_claim_request_id_fkey;
 ALTER TABLE v2.scheduler_claims DROP CONSTRAINT scheduler_claims_pkey;
-ALTER TABLE v2.scheduler_claims ADD PRIMARY KEY (scope_id, request_id);
-ALTER TABLE v2.scheduler_claims DROP CONSTRAINT scheduler_claims_scope_id_request_id_key;
+ALTER TABLE v2.scheduler_claims ADD PRIMARY KEY (scope_id, goal_id, plan_id, task_id, request_id);
+-- FORCE RLS hides historical rows from the migration owner. Both tables are
+-- already locked ACCESS EXCLUSIVE; these validation policies never commit.
+CREATE POLICY validate_claim_identity ON v2.scheduler_claims FOR SELECT TO v2_owner USING (true);
+CREATE POLICY validate_claim_identity ON v2.g5_attempt_cancellations FOR SELECT TO v2_owner USING (true);
+ALTER TABLE v2.g5_attempt_cancellations ADD CONSTRAINT g5_cancellation_claim_fkey
+  FOREIGN KEY (scope_id, goal_id, plan_id, task_id, claim_request_id)
+  REFERENCES v2.scheduler_claims (scope_id, goal_id, plan_id, task_id, request_id);
+DROP POLICY validate_claim_identity ON v2.g5_attempt_cancellations;
+DROP POLICY validate_claim_identity ON v2.scheduler_claims;
 CREATE UNIQUE INDEX scheduler_claims_active_task ON v2.scheduler_claims (scope_id, goal_id, plan_id, task_id)
   WHERE disposition = 'active';
 

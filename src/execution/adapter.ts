@@ -278,6 +278,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           return { status: 'blocked', reason: 'stop_unconfirmed' };
         }
         if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') await leases.recordStop(bound, prior.stop);
+        if (!prior) await leases.releaseExpiredUnstarted(bound, expected.attemptId);
         return cancelled;
       }
       if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') {
@@ -344,7 +345,13 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           return { status: 'blocked', reason: 'workflow_projection_lag' };
         }
       } else {
-        const stopped = await lifecycle.supervise(started.process, undefined, () => isCancelled(context));
+        const stopped = await lifecycle.supervise(started.process, undefined, () => isCancelled(context),
+          recordCompletion => publish.runSql(async sql => {
+            // Fence the durable exit observation against Owner cancellation on the same Goal row.
+            if ((await cancellation.lockGoal(sql)).rowCount !== 1) throw new Error('goal_unavailable');
+            await assertNotCancelled(sql);
+            recordCompletion();
+          }));
         receipt = stopped.result;
         completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';
       }

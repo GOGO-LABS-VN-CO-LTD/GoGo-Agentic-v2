@@ -182,12 +182,12 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
       && sameRun(request.path, { ...taskPath, executionRunId: ids.executionRunId })
       && request.attemptId === ids.attemptId && request.leaseId === ids.leaseId
       && request.invocationId === ids.invocationId && request.reservationId === ids.reservationId
-      && request.leaseEpoch === attempt.leaseEpoch && request.scopeEpoch === context.scopeEpoch
+      && request.leaseEpoch === attempt.leaseEpoch
       && manifest.queueId === attempt.queueId && sameSubject(manifest.subject, config.identities.worker.subject),
     'cancel_attempt_binding');
 
     const cancellation = attemptCancellation(request);
-    const queue = { path, planDigest: request.planDigest, scopeEpoch: context.scopeEpoch };
+    const queue = { path, planDigest: request.planDigest, scopeEpoch: request.scopeEpoch };
     const claimRequestId = canonicalDigest({ queue, taskPath });
     const policy = await ingressRequest({ grant: lookupGrant }, context, 'goal.control.owner', goalResource(path),
       'execution', { correlationId });

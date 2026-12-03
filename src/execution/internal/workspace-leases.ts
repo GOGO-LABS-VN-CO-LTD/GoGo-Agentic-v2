@@ -72,6 +72,21 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
     return this.#run(binding, async sql => Boolean(await this.#recoverableUnstarted(sql, binding, launchIntent)), 'execution');
   }
 
+  #releaseUnstarted(sql: Sql, lease: Lease) {
+    return sql.query(`UPDATE v2.leases SET state='released', body=$4
+      WHERE (scope_id,lease_id,epoch)=($1,$2,$3)`,
+    [scopeKey(lease.path.scope), lease.leaseId, lease.epoch, { ...lease, state: 'released' }]);
+  }
+
+  releaseExpiredUnstarted(bindingInput: WorkspaceBinding, launchIntent: string): Promise<void> {
+    const binding = WorkspaceBindingSchema.parse(bindingInput);
+    return this.#run(binding, async sql => {
+      await lockKeys(sql, binding);
+      const lease = await this.#recoverableUnstarted(sql, binding, launchIntent);
+      if (lease?.state === 'held') await this.#releaseUnstarted(sql, lease);
+    }, 'execution');
+  }
+
   claim(input: LeaseClaim, beforeClaim?: (sql: Sql) => void | Promise<void>, launchIntent?: string): Promise<LeaseClaimResult> {
     const binding = WorkspaceBindingSchema.parse(input.binding);
     const execution = AgentExecutionSchema.parse(input.execution);
@@ -111,11 +126,9 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       if (canonicalDigest(provisioned) !== canonicalDigest(expected)) throw new Error('workspace_binding_mismatch');
       const active = await sql.query(`SELECT body, launch_intent, launch_started, expires_at <= clock_timestamp() AS expired FROM v2.leases
         WHERE scope_id=$1 AND worktree_id=$2 AND state <> 'released' FOR UPDATE`, [scope, binding.worktreeId]);
-      const release = (pending: Lease) => sql.query(`UPDATE v2.leases SET state='released', body=$4
-        WHERE (scope_id,lease_id,epoch)=($1,$2,$3)`, [scope, pending.leaseId, pending.epoch, { ...pending, state: 'released' }]);
       const unstarted = launchIntent === undefined ? undefined : await this.#recoverableUnstarted(sql, binding, launchIntent);
       if (unstarted) {
-        if (unstarted.state === 'held') await release(unstarted);
+        if (unstarted.state === 'held') await this.#releaseUnstarted(sql, unstarted);
         return { kind: 'never_started' };
       }
       const row = active.rows[0];
@@ -124,7 +137,7 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
         && row.expired === true && row.launch_intent !== null && row.launch_started === false;
       if (releasePending) {
         // A pending intent could not pass beginLaunch under these same locks.
-        await release(holder);
+        await this.#releaseUnstarted(sql, holder);
       }
       if (holder && !releasePending) return { kind: 'busy', holder: holder.path.executionRunId, epoch: holder.epoch };
       const history = await sql.query('SELECT COALESCE(MAX(epoch),0)::text AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',

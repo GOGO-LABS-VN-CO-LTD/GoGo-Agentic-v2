@@ -48,6 +48,33 @@ before `PrincipalBroker` resolves the session against membership in the requeste
 npm run goal -- --scope "$PRODUCT_JSON" status "$GOAL_ID" < "$SESSION_PROOF"
 ```
 
+### G4 Telegram cursor recovery
+
+A trusted host preload configures the Telegram binding for the Owner. Use
+`once` for polling and `reset <expected-offset> <target-offset> "<reason>"`
+to recover a lane in `conflict` after checking the cause and target offset.
+For an abandoned `open` request (process death or an ambiguous transport reply),
+use the current offset for both arguments. PostgreSQL takes the bot's advisory
+lock before reset. Retrying at that offset preserves the committed prefix and
+does not acknowledge unseen updates. Normal completion requires the original
+request nonce, epoch and offset.
+
+```sh
+NODE_OPTIONS="--import=tsx --import=/path/to/trusted-telegram-deployment.mjs" \
+  npm run telegram -- reset 102 89 "Verified Telegram update ID rollover"
+```
+
+The reset records the Owner identity, timestamp, offsets and reason, and bumps
+the poll epoch. A lower target in `conflict` starts a new update ID generation.
+
+For each new update, malformed input, binding misses, unsupported commands or
+buttons, and missing, consumed, expired or superseded review tickets (including
+session, topic, epoch, revision or plan digest mismatches) produce a `rejected` receipt with null Goal, command and event IDs. The receipt
+and cursor advance commit together. Grant, policy and host topic or product
+denials block the lane, as do database, network and authority lookup failures.
+Redelivery of a committed command rechecks authorization and correlation. A
+correlation mismatch marks the cursor as conflicted.
+
 ### G5 sandbox execution on the executor host
 
 Run the execution entry as `gogo-exec`. A trusted Node preload registers an

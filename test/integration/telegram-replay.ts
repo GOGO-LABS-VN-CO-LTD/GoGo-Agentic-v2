@@ -84,11 +84,11 @@ export async function telegramReplayCases<Fixture extends ReplayFixture>(parent:
       const reviews = new OwnerReview(principals.transactions, {
         submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'pending' }),
       }, policy, authority);
-      const adapter = new TelegramReplay(reviews, { botId: receivingBot.botId, botUsername: 'ProjectBot', reviewRef: v1ReviewRef,
+      const adapter = new TelegramReplay(reviews, { botId: receivingBot.botId, botUsername: 'ProjectBot',
         async resolve(sender) {
           if (sender.chatId !== receivingBot.chatId || sender.topicId !== topicId) return deny('review_topic_mismatch');
           if (sender.userId !== userId && sender.userId !== otherUser) return deny('invalid_principal_binding');
-          return { path: target, context: await resolveFixtureIdentity(app, sender.userId === userId ? telegram : other, journal) };
+          return { path: target, reviewRef: v1ReviewRef, context: await resolveFixtureIdentity(app, sender.userId === userId ? telegram : other, journal) };
         },
       });
       return { adapter, commands, broker: principals.transactions };

@@ -7,15 +7,17 @@ import type { ReplanEvidence } from '../contracts/replan.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import type { OperationId } from '../contracts/policy.ts';
-import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { deliverNext, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
+import { deliverNext, findGoalHead, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { openReplanEscalation, pendingTriggers } from '../persistence/replan.ts';
+import { recordTelegramUpdate, telegramReviewCommandId, TelegramTicketDenied } from '../persistence/telegram-poll.ts';
+import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
 import { readCritiqueDraft, readPlanCritique } from './critique-ledger.ts';
 import { ReviewResponse, ReviewTicket, ReviewToken, reviewFacts, sameResponse } from './owner-review.ts';
@@ -97,7 +99,7 @@ export class OwnerReview {
       await this.#requireOwner(context, path);
       return true;
     } catch (error) {
-      if (error instanceof Error && ['goal_owner_required', 'review_topic_mismatch'].includes(error.message)) return false;
+      if (error instanceof DomainDenial && ['goal_owner_required', 'review_topic_mismatch'].includes(error.message)) return false;
       throw error;
     }
   }
@@ -157,20 +159,55 @@ export class OwnerReview {
   }
 
   async #issueReview(context: TenantContext, path: GoalPath, taskId: string | null, reviewId: string,
-    identity?: { commandId: string; correlationId: string }) {
+    identity?: { commandId: string; correlationId: string; poll?: TelegramPollUpdate }) {
     const { revision } = await this.status(context, path);
     return this.ingress.submit(context, { ...this.#fields(path, revision, identity?.commandId ?? reviewId),
       ...(identity && { correlationId: identity.correlationId }),
-      kind: 'open_owner_review', reviewId, taskId } satisfies Command);
+      kind: 'open_owner_review', reviewId, taskId } satisfies Command, identity?.poll);
+  }
+
+  // Only these facts about a fresh poll update are terminal. A missing, answered
+  // or stale ticket, a button other than approve, and opening a completed or
+  // cancelled Goal can be discarded. Authorization and command failures propagate.
+  async #pollReview(context: TenantContext, path: GoalPath, input: ReplayReviewInput, commandId: string):
+    Promise<{ ignored: 'rejected' } | { ticket: ReviewTicket } | null> {
+    // Leave owner/topic failures to the gate so its denial receipt is preserved.
+    if (!await this.#allowedOwner(context, path)) return null;
+    return this.broker.run(context, access, async sql => {
+      if (!await this.#matchesGoalOwner(sql, context, path)) return null;
+      // Serialize the inbox and ticket reads with a concurrent review command.
+      // A committed update must still pass replay authorization and correlation.
+      const head = await findGoalHead(sql, path);
+      if (!head) return null;
+      const existing = await sql.query('SELECT 1 FROM v2.inbox WHERE scope_id=$1 AND command_id=$2', [goalKey(path)[0], commandId]);
+      if (existing.rowCount) return null;
+      if ('command' in input) {
+        return intakeCancelled(head) || head.workflow_phase === 'completed' || head.workflow_phase === 'cancelled'
+          ? { ignored: 'rejected' } : null;
+      }
+      const [reviewId, token] = input.callbackData;
+      const row = await this.#ticketRow(sql, path, reviewId);
+      if (!row || row.consumed || row.expired) return { ignored: 'rejected' };
+      const ticket = ReviewTicket.parse(row.body);
+      if (!this.#ticketBound(context, ticket) || ticket.scopeEpoch !== head.scope_epoch
+          || (ticket.plan?.path.planId ?? null) !== head.plan_id
+          || !ticket.buttons.some(button => button.token === token && button.kind === 'approve')
+          || !await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision)) return { ignored: 'rejected' };
+      const digest = head.plan_id ? planDigest((await loadPlan(sql, context, path, head)).plan) : null;
+      return digest === (ticket.plan?.digest ?? null) ? { ticket } : { ignored: 'rejected' };
+    });
   }
 
   async replayTelegram(context: TenantContext, path: GoalPath, updateId: number,
-    input: ReplayReviewInput): Promise<{ event: Event; card?: Card; delivery?: Awaited<ReturnType<GoalIngress['submit']>>['delivery'] }> {
+    input: ReplayReviewInput, poll?: TelegramPollUpdate): Promise<{ ignored: 'rejected' } |
+      { event: Event; card?: Card; delivery?: Awaited<ReturnType<GoalIngress['submit']>>['delivery'] }> {
     const telegram = context.telegram ?? deny('review_topic_mismatch');
     const opening = 'command' in input;
-    await this.authorizeTelegram(context, path, opening ? 'telegram.command.goal-review' : 'telegram.command.goal-approve');
-    const commandId = canonicalDigest({ source: 'telegram-review-replay', botId: telegram.botId, updateId });
+    const commandId = telegramReviewCommandId(telegram.botId, updateId, poll?.generation);
     const correlationId = canonicalDigest({ path, telegram, session: context.sessionId, epoch: context.scopeEpoch, input, commandId });
+    const candidate = poll && !poll.redelivery ? await this.#pollReview(context, path, input, commandId) : null;
+    if (candidate && 'ignored' in candidate) return candidate;
+    await this.authorizeTelegram(context, path, opening ? 'telegram.command.goal-review' : 'telegram.command.goal-approve');
     const saved = () => this.broker.run(context, access, async sql => {
       if (!await this.#matchesGoalOwner(sql, context, path)) return deny('goal_owner_required');
       const row = (await sql.query('SELECT body FROM v2.inbox WHERE scope_id=$1 AND command_id=$2',
@@ -178,47 +215,60 @@ export class OwnerReview {
       if (!row) return null;
       const event = EventSchema.parse(row.body);
       if (event.correlationId !== correlationId) return deny('telegram_replay_binding_mismatch');
+      if (poll) await recordTelegramUpdate(sql, context, poll, event);
       return { event };
     });
     const prior = await saved();
     if (prior) return prior;
+    if (poll?.redelivery) return deny('telegram_replay_binding_mismatch');
     let ticket: ReviewTicket | undefined;
     let responseValidated = false;
     try {
       if (opening) {
         // The command ID fences redelivery at commit, including concurrent callers.
         const reviewId = randomUUID();
-        const { event } = await this.#issueReview(context, path, null, reviewId, { commandId, correlationId });
+        const { event } = await this.#issueReview(context, path, null, reviewId, { commandId, correlationId, ...(poll && { poll }) });
         const card = await this.#card(context, path, await this.#ticket(context, path, reviewId), event.reference.digest);
         return { event, card };
       }
       const [reviewId, token] = input.callbackData;
-      ticket = await this.#ticket(context, path, reviewId);
+      ticket = candidate?.ticket ?? await this.#ticket(context, path, reviewId);
       const button = ticket.buttons.find(candidate => candidate.token === token);
       if (button?.kind !== 'approve') return deny('owner_review_binding_mismatch');
       responseValidated = true;
-      return await this.#submitResponse(context, path, ticket, token, { kind: button.kind }, { commandId, correlationId });
+      return await this.#submitResponse(context, path, ticket, token, { kind: button.kind }, { commandId, correlationId, ...(poll && { poll }) });
     } catch (error) {
       const committed = await saved();
       if (committed) return committed;
-      if (!opening && !responseValidated) return this.#rejectResponse(error, context, path, ticket);
+      if (poll && !poll.redelivery && !opening && error instanceof DomainDenial
+          && (error instanceof TelegramTicketDenied || ['owner_review_unavailable_or_consumed', 'owner_review_binding_mismatch']
+            .includes(error.message))) return { ignored: 'rejected' };
+      if (!poll && !opening && !responseValidated) return this.#rejectResponse(error, context, path, ticket);
       throw error;
     }
+  }
+
+  async #ticketRow(sql: Sql, path: GoalPath, reviewId: string) {
+    return (await sql.query(`SELECT r.body, s.review_id AS consumed,
+      (r.body->>'expiresAt')::timestamptz <= clock_timestamp() AS expired FROM v2.owner_reviews r
+        LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+        WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...goalKey(path), z.uuid().parse(reviewId)])).rows[0];
   }
 
   async #ticket(context: TenantContext, path: GoalPath, reviewId: string) {
     await this.#requireOwner(context, path);
     return this.broker.run(context, access, async sql => {
-      const row = (await sql.query(`SELECT r.body, s.review_id AS consumed FROM v2.owner_reviews r
-        LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
-        WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...goalKey(path), z.uuid().parse(reviewId)])).rows[0];
+      const row = await this.#ticketRow(sql, path, reviewId);
       if (!row || row.consumed) return deny('owner_review_unavailable_or_consumed');
       const ticket = ReviewTicket.parse(row.body);
-      if (!sameSubject(ticket.owner, context.principal.subject) || ticket.sessionId !== context.sessionId
-          || ticket.membershipEpoch !== context.scopeEpoch
-          || canonicalDigest(ticket.telegram) !== canonicalDigest(context.telegram ?? null)) return deny('owner_review_binding_mismatch');
-      return ticket;
+      return this.#ticketBound(context, ticket) ? ticket : deny('owner_review_binding_mismatch');
     });
+  }
+
+  #ticketBound(context: TenantContext, ticket: ReviewTicket) {
+    return sameSubject(ticket.owner, context.principal.subject) && ticket.sessionId === context.sessionId
+      && ticket.membershipEpoch === context.scopeEpoch
+      && canonicalDigest(ticket.telegram) === canonicalDigest(context.telegram ?? null);
   }
 
   async #card(context: TenantContext, path: GoalPath, ticket: ReviewTicket, referenceDigest: string): Promise<Card> {
@@ -248,8 +298,7 @@ export class OwnerReview {
     })) };
   }
 
-  async respond(context: TenantContext, path: GoalPath, reviewId: string, response: ReviewResponse,
-    confirmation: { kind: 'cli'; digest: string | null; task: boolean } | { kind: 'telegram'; token: string }) {
+  async respond(context: TenantContext, path: GoalPath, reviewId: string, response: ReviewResponse, confirmation: ReviewConfirmation) {
     let ticket: ReviewTicket | undefined;
     let token: string;
     try {
@@ -263,19 +312,20 @@ export class OwnerReview {
     } catch (error) {
       return this.#rejectResponse(error, context, path, ticket);
     }
+    if (confirmation.kind === 'cli') await confirmation.verify?.(ticket.reviewId);
     return this.#submitResponse(context, path, ticket, token, response);
   }
 
   async #submitResponse(context: TenantContext, path: GoalPath, ticket: ReviewTicket, token: string, response: ReviewResponse,
-    identity?: { commandId: string; correlationId: string }) {
+    identity?: { commandId: string; correlationId: string; poll?: TelegramPollUpdate }) {
     const { revision } = await this.broker.run(context, access, sql => lockGoal(sql, path, 'metadata'));
     return this.ingress.submit(context, { ...this.#fields(path, revision, identity?.commandId),
       ...(identity && { correlationId: identity.correlationId }), kind: 'respond_owner_review',
-      reviewId: ticket.reviewId, token, planDigest: ticket.plan?.digest ?? null, response } satisfies Command);
+      reviewId: ticket.reviewId, token, planDigest: ticket.plan?.digest ?? null, response } satisfies Command, identity?.poll);
   }
 
   async #rejectResponse(error: unknown, context: TenantContext, path: GoalPath, ticket?: ReviewTicket): Promise<never> {
-    if (!(error instanceof Error && ['invalid_or_stale_scope', 'goal_owner_required', 'review_topic_mismatch',
+    if (!(error instanceof DomainDenial && ['invalid_or_stale_scope', 'goal_owner_required', 'review_topic_mismatch',
       'owner_review_binding_mismatch', 'owner_review_unavailable_or_consumed'].includes(error.message))) throw error;
     const purpose = 'owner-review';
     const planId = ticket?.plan?.path.planId ?? path.goalId;
@@ -416,11 +466,11 @@ const telegramResponseOperation = {
 } as const;
 
 export async function telegramReviewReplay<Delivery>(reviews: OwnerReview, gateway: TelegramReplayVerifier<Delivery>,
-  delivery: Delivery): ReturnType<OwnerReview['replayTelegram']> {
+  delivery: Delivery, poll?: TelegramPollUpdate): ReturnType<OwnerReview['replayTelegram']> {
   const { context, path: unparsedPath, input, updateId } = await gateway.verify(delivery);
   const path = GoalPathSchema.parse(unparsedPath);
   if (context.channel !== 'gogo_telegram' || !context.telegram) return deny('review_topic_mismatch');
-  return reviews.replayTelegram(context, path, z.int().nonnegative().parse(updateId), replayReviewInput.parse(input));
+  return reviews.replayTelegram(context, path, z.int().nonnegative().parse(updateId), replayReviewInput.parse(input), poll);
 }
 
 export async function telegramReview<Delivery>(reviews: TelegramIngress, gateway: TelegramVerifier<Delivery>,
@@ -455,6 +505,10 @@ export async function telegramReview<Delivery>(reviews: TelegramIngress, gateway
   return reviews.respond(context, path, reviewId, update.response, { kind: 'telegram', token });
 }
 
+type ReviewConfirmation =
+  | { kind: 'cli'; digest: string | null; task: boolean; verify?: (reviewId: string) => Promise<void> }
+  | { kind: 'telegram'; token: string };
+
 // The CLI host resolves its authenticated OS/session identity before parsing argv.
 export function gogoGoal(reviews: ReviewIngress, context: TenantContext, argv: readonly string[]) {
   if (context.channel !== 'cli') return deny('cli_session_required');
@@ -474,3 +528,5 @@ export function gogoGoal(reviews: ReviewIngress, context: TenantContext, argv: r
   const exactDigest = confirmation === '-' && (kind === 'answer' || kind === 'answer_text') ? null : digest.parse(confirmation);
   return reviews.respond(context, path, reviewId, response, { kind: 'cli', digest: exactDigest, task: verb === 'approve-node' });
 }
+
+export { callbackData as telegramReviewCallbackData };

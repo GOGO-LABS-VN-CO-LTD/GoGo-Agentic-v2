@@ -12,6 +12,7 @@
     "goal": "node --import tsx src/entry/goal.ts",
     "install:goal-binding": "node --import tsx tools/install-goal-binding.ts",
     "release:goal": "sh -ec 'npm run install:goal-binding -- \"$@\" && npm run build' --",
+    "telegram": "node --import tsx src/entry/telegram.ts",
     "execution:start": "node --import tsx src/entry/execution.ts",
     "typecheck": "tsc --noEmit",
     "build": "node -e \"require('node:fs').rmSync('dist/production',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && chmod 0600 dist/production/src/entry/goal-deployment.mjs",

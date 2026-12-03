@@ -1,28 +1,20 @@
-import { createPublicKey, verify as verifySignature } from 'node:crypto';
+import { verify as verifySignature } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { daemonIdSchema, ExecutionRequestSchema, imageIdSchema } from '../contracts/execution.ts';
-import { GrantRefSchema } from '../contracts/expansion.ts';
+import { daemonIdSchema, imageIdSchema } from '../contracts/execution.ts';
 import { RolePolicySchema } from '../contracts/policy.ts';
-import { digest, id, sameSubject, SubjectSchema } from '../contracts/scope.ts';
-import { g5GuestProbe, WorkspaceManifestEntrySchema } from '../execution/adapter.ts';
+import { digest, id, sameSubject } from '../contracts/scope.ts';
+import { g5GuestProbe } from '../execution/adapter.ts';
+import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../persistence/g5-owner-key.ts';
 import { FileDenialJournal } from '../persistence/journal.ts';
 import { PrincipalBroker } from '../persistence/policy.ts';
 import type { ExecutionHostDeployment } from './execution-config.ts';
 import { postgresPool, withConnection } from '../persistence/postgres.ts';
+import { requireG5AppLogin } from './g5-app-login.ts';
+import { G5ManifestSchema, G5WorkerProofSchema } from './g5-attempt-contracts.ts';
 import { configureExecutionDeployment, g5HostHome, privatePath, readPrivateFile } from './execution-config.ts';
 
-const manifestSchema = z.strictObject({
-  request: ExecutionRequestSchema, workspace: WorkspaceManifestEntrySchema, subject: SubjectSchema,
-  agentId: id, agentGrant: GrantRefSchema, queueId: id, approvalGrantPolicyVersion: id,
-  prompt: z.string().min(1), timeoutMs: z.int().min(1_000).max(3_600_000),
-});
-const workerProof = z.strictObject({
-  claims: z.strictObject({ channel: z.literal('worker'), externalId: z.string().min(1).max(512), sessionId: id,
-    subject: SubjectSchema, requestDigest: digest, expiresAt: z.iso.datetime() }),
-  signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u),
-});
 const policySchema = z.strictObject({ environmentId: id, rolePolicy: RolePolicySchema });
 const configSchema = z.object({
   G5_MANIFEST_PATH: z.string().min(1), G5_POLICY_PATH: z.string().min(1),
@@ -43,11 +35,11 @@ async function load(): Promise<void> {
   const operatorHome = g5HostHome();
   const read = async (path: string): Promise<string> => (await readPrivateFile(path, operatorHome)).toString('utf8');
   const [manifest, policy, pg, proof, publicKey, journalKey] = await Promise.all([
-    read(config.G5_MANIFEST_PATH).then(data => manifestSchema.parse(JSON.parse(data))),
+    read(config.G5_MANIFEST_PATH).then(data => G5ManifestSchema.parse(JSON.parse(data))),
     read(config.G5_POLICY_PATH).then(data => policySchema.parse(JSON.parse(data))),
     read(config.G5_PG_CONFIG_PATH).then(data => pgSchema.parse(JSON.parse(data))),
-    read(config.G5_WORKER_PROOF).then(data => workerProof.parse(JSON.parse(data))),
-    read(config.G5_WORKER_PUBLIC_KEY).then(data => createPublicKey(data)),
+    read(config.G5_WORKER_PROOF).then(data => G5WorkerProofSchema.parse(JSON.parse(data))),
+    readPrivateFile(config.G5_WORKER_PUBLIC_KEY, operatorHome).then(parseG5WorkerPublicKey),
     readPrivateFile(config.G5_JOURNAL_KEY, operatorHome),
   ]);
   const { claims } = proof;
@@ -74,13 +66,8 @@ async function load(): Promise<void> {
   };
   const pool = postgresPool(pg.url, 1, { allowExitOnIdle: true, connectionTimeoutMillis: 4_000 });
   try {
-    await withConnection(pool, async sql => {
-      const { rows } = await sql.query(`SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
-        AND pg_has_role(current_user, 'v2_app', 'MEMBER')
-        AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname NOT IN ('v2_app', current_user)
-          AND pg_has_role(current_user, oid, 'MEMBER')) AS app_only FROM pg_roles WHERE rolname = current_user`);
-      if (rows[0]?.app_only !== true) throw new Error('g5_app_role_required');
-    });
+    await requireG5AppLogin(pool);
+    await withConnection(pool, sql => requireG5WorkerKeyPin(sql, policy.environmentId, publicKey));
     const broker = new PrincipalBroker(pool, journal, policy, verify);
     const resolved = await broker.resolve(credentials, manifest.request.path.scope);
     if (resolved.principal.role !== 'service' || !sameSubject(resolved.principal.subject, manifest.subject)) {

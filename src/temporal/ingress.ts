@@ -6,6 +6,7 @@ import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
 import { CommandSchema, goalKey, intakeCancelled, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
+import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { Commands } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
@@ -77,9 +78,10 @@ export class GoalIngress {
     id.parse(environmentId);
   }
 
-  async submit(context: TenantContext, input: unknown) {
+  async submit(context: TenantContext, input: unknown, poll?: TelegramPollUpdate) {
     const command = CommandSchema.parse(input);
-    const event = await this.commands.execute(context, command, this.environmentId);
+    const event = poll ? await this.commands.executeTelegramReview(context, command, poll, this.environmentId)
+      : await this.commands.execute(context, command, this.environmentId);
     return { event, delivery: await this.wake(context, command.path).catch(() => 'pending' as const) };
   }
 

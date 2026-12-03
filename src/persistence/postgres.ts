@@ -259,6 +259,7 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
     environmentId, policyDigest, context.channel, externalDigest,
   ]);
+  if (context.telegram) await sql.query("SELECT set_config('v2.telegram_bot', $1, true)", [context.telegram.botId]);
   if (request.order) {
     const { lineage, sequence, token } = request.order;
     await sql.query(`SELECT set_config('v2.order_lineage', $1, true), set_config('v2.order_sequence', $2, true),
@@ -319,7 +320,13 @@ const recovery045Migrations = [...recovery044Migrations, '0045_scheduler_claims.
 const recovery046Migrations = [...recovery045Migrations, '0046_company_finance_totals.sql'] as const;
 const recovery047Migrations = [...recovery046Migrations, '0047_handoff_reassignment.sql'] as const;
 const recovery048Migrations = [...recovery047Migrations, '0048_skill_versions.sql'] as const;
-export const migrations = recovery048Migrations;
+const recovery050Migrations = [...recovery048Migrations, '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql'] as const;
+const recovery051Migrations = [...recovery050Migrations, '0051_g5_owner_approval.sql'] as const;
+const recovery052Migrations = [...recovery051Migrations, '0052_telegram_open_recovery.sql'] as const;
+const recovery053Migrations = [...recovery052Migrations, '0053_telegram_binding.sql'] as const;
+// Append to recovery/053 so the existing ledger ordinals are preserved.
+const recovery054Migrations = [...recovery053Migrations, '0054_g5_worker_key_pin.sql'] as const;
+export const migrations = recovery054Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -420,6 +427,32 @@ const recovery048Manifest: ReadonlyMap<string, string> = new Map([
   ['0048_skill_versions.sql', '4b61b5f69aed824b5af547ea11e8829700dd04c23a425698a8dc9f87428746fa'],
 ]);
 
+const recovery050Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery048Manifest,
+  ['0049_g5_owner_key_pin.sql', 'f2b4933bbd817c827a6d7f2a3367b21fbe5203e63bb3426bcd6845bd51e30d98'],
+  ['0050_g5_owner_key_pin_rls.sql', '4af22118ab17fb34ef2b0e896b218c45f890e6c4964ba21d63d927ce61e54517'],
+]);
+
+const recovery051Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery050Manifest,
+  ['0051_g5_owner_approval.sql', 'b1a8b40f905987b0ab05956c4fe30c31b9acab5ddc40969fac7d450fc530dffe'],
+]);
+
+const recovery052Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery051Manifest,
+  ['0052_telegram_open_recovery.sql', 'e819ca2ae2ba6a6f8bf0d40e12caf16f372ed35f0aef003baff19c0366abd5d2'],
+]);
+
+const recovery053Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery052Manifest,
+  ['0053_telegram_binding.sql', '0378ddb02c96ffa2a7e4efd5fc3f3961433efb35fcf089fab57dd4975f72b19c'],
+]);
+
+const recovery054Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery053Manifest,
+  ['0054_g5_worker_key_pin.sql', '473568e2b4a7a2bef617ef221d1304fbd04760b2dcac5dbea82eb9c423296b57'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -434,19 +467,44 @@ const registryRecoveryCuts = {
   'recovery/046': { names: recovery046Migrations, manifest: recovery046Manifest, failure: 'recovery_046' },
   'recovery/047': { names: recovery047Migrations, manifest: recovery047Manifest, failure: 'recovery_047' },
   'recovery/048': { names: recovery048Migrations, manifest: recovery048Manifest, failure: 'recovery_048' },
+  'recovery/050': { names: recovery050Migrations, manifest: recovery050Manifest, failure: 'recovery_050' },
+  'recovery/051': { names: recovery051Migrations, manifest: recovery051Manifest, failure: 'recovery_051' },
+  'recovery/052': { names: recovery052Migrations, manifest: recovery052Manifest, failure: 'recovery_052' },
+  'recovery/053': { names: recovery053Migrations, manifest: recovery053Manifest, failure: 'recovery_053' },
+  'recovery/054': { names: recovery054Migrations, manifest: recovery054Manifest, failure: 'recovery_054' },
 } as const;
+
+const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
+
+async function readMigration(name: string) {
+  const sql = await readFile(new URL(migrationDirectory + name, import.meta.url), 'utf8');
+  return { sql, digest: sha256(sql) };
+}
+
+export async function checkDefaultMigrationHistory(sql: Sql): Promise<void> {
+  const { rows } = await sql.query(`SELECT c.relkind, r.rolname,
+    to_regnamespace('v2') IS NOT NULL AS has_schema
+    FROM (SELECT to_regclass('public.v2_migration_history') AS ledger) status
+    LEFT JOIN pg_class c ON c.oid=status.ledger LEFT JOIN pg_roles r ON r.oid=c.relowner`);
+  const status = rows[0];
+  if (status?.relkind === null && status.has_schema === false) return;
+  if (status?.relkind !== 'r' || status.rolname !== 'v2_owner' || !status.has_schema) deny('migration_history_mismatch');
+  const history = await sql.query('SELECT ordinal, name, digest FROM public.v2_migration_history ORDER BY ordinal');
+  if (history.rows.length === 0) deny('migration_history_mismatch');
+  await Promise.all(history.rows.map(async (row, index) => {
+    const name = migrations[index];
+    if (name === undefined || row.ordinal !== index + 1 || row.name !== name
+        || row.digest !== (await readMigration(name)).digest) deny('migration_history_mismatch');
+  }));
+}
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
   release?: 'recovery/014' | keyof typeof registryRecoveryCuts): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
-  const directory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
   const registryCut = release && release !== 'recovery/014' ? registryRecoveryCuts[release] : undefined;
   const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const
     : registryCut?.names ?? migrations;
-  const scripts = new Map(await Promise.all(registered.map(async name => {
-    const sql = await readFile(new URL(directory + name, import.meta.url), 'utf8');
-    return [name, { sql, digest: sha256(sql) }] as const;
-  })));
+  const scripts = new Map(await Promise.all(registered.map(async name => [name, await readMigration(name)] as const)));
   await withConnection(pool, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query("SELECT pg_advisory_xact_lock(171, 1)");

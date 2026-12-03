@@ -103,6 +103,8 @@ import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, planningMetadata, model, tool, isolation, args,
   effectAuthority, grant, worker } from '../contracts/fixtures.ts';
 import { legacyPlanText, legacyVectors } from '../contracts/legacy-vectors.ts';
+import { pgPilotCases } from './g5-pilot.ts';
+import { withPilotTopology } from './temporal-topology.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
 import { assertPolicyDenial, resolveFixtureIdentity, seedFixtureIdentity, fixtureBroker, fixtureEffectsPolicy, storeEffectGrant, bootstrap, fixtureDeployment, fixturePolicyDigest, seedDeployment, startPostgres, PG_PREPARED_CAPACITY, PGVECTOR_IMAGE, fixtureDispatchCheck, provision, storeGrant } from './pg-fixture.ts';
@@ -349,9 +351,13 @@ void test('#270 Goal release protects the compiled binding and reports private d
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
 const optedIn = process.env.V2_PG_IT === '1';
+void test('#244 PG17 blank runtime commission and read-only doctor', {
+  skip: !optedIn, timeout: 180_000,
+}, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
+
 void test('PostgreSQL + pgvector persistence and restore', {
   skip: optedIn ? false : 'Set V2_PG_IT=1 or run npm run test:it on the DEV Docker host',
-  timeout: 420_000,
+  timeout: 15 * 60_000,
 }, async t => {
   const container = await startPostgres(undefined, true);
   const active = new Map<ConnectionPool, { label: string; max: number }>();
@@ -403,10 +409,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     if (applicationName) url.searchParams.set('application_name', applicationName);
     return url.toString();
   }
-  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string) {
+  function pool(db = 'test', user?: 'app' | 'runtime_admin' | 'recovery' | 'route_writer' | 'credential_writer' | 'brain_broker' | 'brain_ingress' | 'brain_inventory_verifier', max = 1, applicationName?: string,
+    options?: Parameters<typeof postgresPool>[2]) {
     const label = `${db}/${user ?? 'admin'}${applicationName ? `/${applicationName}` : ''}`;
     try {
-      const result = postgresPool(databaseUri(db, user, applicationName), max);
+      const result = postgresPool(databaseUri(db, user, applicationName), max, options);
       active.set(result, { label, max });
       return result;
     } catch (error) {
@@ -838,7 +845,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   }
 
   async function reviewFixture(label: string, questions: PlanVersion['planning']['ownerQuestions'] = [],
-    taskDrafts = plan.tasks, db: ReviewDatabase = { admin, app, runtimeAdmin, broker }) {
+    taskDrafts = plan.tasks, db: ReviewDatabase = { admin, app, runtimeAdmin, broker }, caseJournal = journal) {
     const { admin, app, runtimeAdmin, broker } = db;
     const { path: target } = await seedOutboxGoal(label, broker);
     const newPath = { ...target, planId: label + '-plan' };
@@ -909,7 +916,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       },
     };
     const compose = () => {
-      const commands = new Commands(broker, policy, fixtureBroker(runtimeAdmin, journal, true));
+      const commands = new Commands(broker, policy, fixtureBroker(runtimeAdmin, caseJournal, true));
       return { commands, reviews: new OwnerReview(broker, {
         submit: async (context, input) => ({ event: await commands.execute(context, input), delivery: 'sent' }),
       }, policy) };
@@ -920,11 +927,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const orderState = initialOrder(target);
     await orderThrough(broker, commands, 2, orderState);
     const session = replaySession(contexts.gogo, target);
-    const telegram = await issueFixtureContext(session(address), admin);
+    const telegram = await issueFixtureContext(session(address), admin, caseJournal);
     await provision(admin, sql => seedFixtureIdentity(sql, session({ ...address, userId: '402' })));
-    const gateway = new RecordingTelegram(telegramAddress => resolveFixtureIdentity(app, session(telegramAddress), journal));
+    const gateway = new RecordingTelegram(telegramAddress => resolveFixtureIdentity(app, session(telegramAddress), caseJournal));
     const cli = await issueFixtureContext(createTrustedAdapter(() => ({ version: 1, channel: 'cli', authenticatedActorId: goal.owner.actorId,
-      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null), admin);
+      selectedPrincipal: contexts.gogo.principal, boundScope: gogo, scopeEpoch: epoch, sessionId: 'verified-cli-owner' }))(null), admin, caseJournal);
     const replay = (input: unknown, overrides = {}, service = reviews) => telegramReview(service, gateway,
       { address, path: target, input, verified: true, ...overrides });
     const readRows = async (table: 'approvals' | 'owner_replan_requests' | 'owner_review_responses') =>
@@ -968,6 +975,74 @@ void test('PostgreSQL + pgvector persistence and restore', {
       verifier: (value: typeof proofReadback) => { proofReadback = value; } };
   }
 
+  async function telegramDatabase(suite: TestContext, name: string) {
+    const directory = join(temporary, name);
+    const journalKey = randomBytes(32);
+    await mkdir(directory, { mode: 0o700 });
+    const caseJournal = new FileDenialJournal(directory, join(directory, 'head.json'), journalKey);
+    await caseJournal.initialize();
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    const caseAdmin = pool(name);
+    const caseApp = pool(name, 'app', 2);
+    const caseRuntimeAdmin = pool(name, 'runtime_admin');
+    suite.after(async () => { await Promise.all([close(caseRuntimeAdmin), close(caseApp), close(caseAdmin)]); });
+    await inspect(caseAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(caseAdmin);
+    await seedDeployment(caseAdmin);
+    await seed(caseAdmin);
+    await inspect(caseAdmin, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton AND NOT restore_required'));
+    const db = { admin: caseAdmin, app: caseApp, runtimeAdmin: caseRuntimeAdmin, broker: fixtureBroker(caseApp, caseJournal) };
+    return { db, caseJournal, directory, journalKey };
+  }
+
+  await t.test('G4 Telegram long-poll ticket dispositions', async suite => {
+    const { telegramPollTicketCases } = await import('./telegram-long-poll.ts');
+    for (const scenario of ['tickets', 'superseded', 'replan'] as const) {
+      await suite.test(scenario, async cases => {
+        const name = 'v2_telegram_poll_' + scenario;
+        const { db, caseJournal } = await telegramDatabase(cases, name);
+        cases.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
+        const fixture = await reviewFixture('g4-poll-' + scenario, [], plan.tasks, db, caseJournal);
+        await telegramPollTicketCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+          project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
+          async replan(revision) {
+            const digest = planDigest(fixture.candidate);
+            await recordReplan(fixture, { kind: 'owner_constraint', path: fixture.candidate.path, planDigest: digest,
+              source: { evidenceId: 'poll-replan', revision: 1, digest }, taskIds: [] }, revision, fixture.cli);
+            await fixture.successor(null, revision + 1);
+          } });
+      });
+    }
+  });
+
+  await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_long_poll';
+    const { db, caseJournal, directory, journalKey } = await telegramDatabase(suite, name);
+    const fixture = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, db, caseJournal);
+    const card = await fixture.reviews.open(fixture.telegram, fixture.target);
+    await orderThrough(db.broker, fixture.commands, 3, fixture.orderState);
+    const { telegramLongPollCase } = await import('./telegram-long-poll.ts');
+    await telegramLongPollCase(suite, {
+      ...fixture, buttons: card.buttons, admin: db.admin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
+      directory, journalKey, owner: contexts.gogo,
+    });
+  });
+
+  await t.test('G4 #16 Telegram once resolves two Goals in one batch', { timeout: 120_000 }, async suite => {
+    const name = 'v2_telegram_binding';
+    const { db, directory, journalKey, caseJournal } = await telegramDatabase(suite, name);
+    const first = await reviewFixture('g4-telegram-long-poll', [], plan.tasks, db, caseJournal);
+    const second = await reviewFixture('g4-telegram-second-topic', [], plan.tasks, db, caseJournal);
+    const { telegramBindingCase } = await import('./telegram-binding.ts');
+    await telegramBindingCase(suite, {
+      first, second, admin: db.admin, appUrl: databaseUri(name, 'app'), directory, journalKey, owner: contexts.gogo,
+      advance: which => {
+        const binding = which === 'first' ? first : second;
+        return orderThrough(db.broker, binding.commands, 3, binding.orderState);
+      },
+    });
+  });
 
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
@@ -1390,6 +1465,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
   });
 
   await t.test('G5 start through the admitted execution caller', async suite => {
+    const pilotPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1408,7 +1486,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
           worker.stdout?.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
           const exited = once(worker, 'close');
           try {
-            worker.send({ admin: databaseUri(name), app: databaseUri(name, 'app'), variant } satisfies G5EntryInput);
+            const appUrl = new URL(databaseUri(name, 'app'));
+            if (variant.startsWith('host_preload')) {
+              appUrl.username = 'g5_exec_app';
+              appUrl.password = pilotPassword;
+            }
+            worker.send({ admin: databaseUri(name), app: appUrl.href, variant } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();
@@ -4350,6 +4433,36 @@ void test('PostgreSQL + pgvector persistence and restore', {
     advance: ({ commands, orderState }, sequence) => orderThrough(broker, commands, sequence, orderState),
   });
   await (await import('./telegram-help-replay.ts')).telegramHelpReplayCases(t, { reviewFixture, admin, app, journal });
+
+  await t.test('G4 #272 Telegram catalog replay with PostgreSQL', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_catalog';
+    const journalRoot = await mkdtemp(join(temporary, 'telegram-catalog-'));
+    const catalogJournal = new FileDenialJournal(join(journalRoot, 'journal'), join(journalRoot, 'witness', 'head.json'), randomBytes(32));
+    await mkdir(join(journalRoot, 'journal'), { mode: 0o700 });
+    await mkdir(join(journalRoot, 'witness'), { mode: 0o700 });
+    await catalogJournal.initialize();
+
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
+    const pools: ConnectionPool[] = [];
+    function catalogPool(user?: 'app' | 'recovery' | 'brain_inventory_verifier') {
+      const connection = pool(name, user, 1, undefined, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
+      pools.push(connection);
+      return connection;
+    }
+    try {
+      const catalogAdmin = catalogPool();
+      await inspect(catalogAdmin, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
+        GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+      await migrate(catalogAdmin);
+      await seedDeployment(catalogAdmin);
+      await restoreEmptyFixture(catalogPool('recovery'), catalogPool('brain_inventory_verifier'), catalogJournal);
+      await (await import('./telegram-catalog-replay.ts')).telegramCatalogReplayCases(suite,
+        { admin: catalogAdmin, app: catalogPool('app'), journal: catalogJournal });
+    } finally {
+      await Promise.all(pools.map(close));
+      await inspect(host, sql => sql.query(`DROP DATABASE ${name}`));
+    }
+  });
 
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
     const f = await reviewFixture('v2-011-card');

@@ -53,7 +53,7 @@ const claimUpgradeVariants = Object.keys(claimUpgradeDispositions) as (keyof typ
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
-  'legacy_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch',
+  'legacy_claim_upgrade', 'abandoned_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch',
   'successor_approval_before_lease', 'lease_before_material_replan', ...claimUpgradeVariants] as const;
 
 export async function assertG5CancellationStop(inventory: string, request: ExecutionRequest, uncertain: boolean) {
@@ -82,7 +82,7 @@ export type G5EntryVariant = typeof g5EntryVariants[number];
 
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
   if (variant === 'legacy_claim_upgrade') return '0054_g5_worker_key_pin.sql';
-  if (variant === 'abandoned_before_lease' || Object.hasOwn(claimUpgradeDispositions, variant)) {
+  if (variant === 'abandoned_claim_upgrade' || Object.hasOwn(claimUpgradeDispositions, variant)) {
     return '0057_scheduler_claim_lifecycle.sql';
   }
 }
@@ -1050,17 +1050,20 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(fake.calls, []);
     return;
   }
-  if (variant === 'abandoned_before_lease') {
+  if (variant === 'abandoned_before_lease' || variant === 'abandoned_claim_upgrade') {
     await expireClaim(scheduled.requestId);
     const replacement = await claim('g5-replacement');
     assert.deepEqual(replacement, { ...scheduled, requestId: 'g5-replacement' });
+    if (variant === 'abandoned_claim_upgrade') {
+      await verifyClaimUpgrade(['abandoned', 'active']);
+      return;
+    }
     const result = await submitExecution(request);
     const writes = await taskWrites();
     t.diagnostic(JSON.stringify({ original: scheduled.requestId, replacement: replacement?.requestId, result, writes }));
     assert.deepEqual(writes, { executions: 0, leases: 0, launch_intents: 0 },
       'abandoned worker must not acquire the replacement worker\'s lease');
     assert.deepEqual(result, { status: 'denied', reason: 'approval_required' });
-    await verifyClaimUpgrade(['abandoned', 'active']);
     return;
   }
   if (variant === 'completed_before_lease') {

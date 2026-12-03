@@ -689,6 +689,54 @@ void test('G5 F-01 replay of an unobserved push skips the expired mutation fence
   assert.equal(state.confirmed, undefined);
 });
 
+void test('G5 replay of a missing previously observed branch retains pull lease expiry', async t => {
+  const { ledger, state, input, initial } = publishReplayFixture(t);
+  let branch: string | null = null;
+  const connect = () => Promise.resolve({
+    readRef: (ref: string) => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : branch),
+    findPulls: () => Promise.resolve([]),
+    push: (_root: string, _ref: string, _old: null, sha: string) => {
+      state.pushes++;
+      branch = sha;
+      state.expired = true;
+      return Promise.resolve();
+    },
+    createPull: () => assert.fail('pull after expiry'),
+  });
+  await assert.rejects(new SandboxPublisher(ledger, connect).publish(initial), /lease_expired/);
+  branch = null;
+  await assert.rejects(new SandboxPublisher(ledger, connect).publish(input), /lease_expired/);
+  assert.equal(state.pushes, 1);
+  assert.equal(state.confirmed, undefined);
+});
+
+for (const expiry of ['lease', 'approval'] as const) {
+  void test(`G5 rechecks ${expiry} after pull readback before confirming live dispatch`, async t => {
+    const { ledger, state, input, initial } = publishReplayFixture(t);
+    let branch: string | null = null;
+    const pull = { number: 1, url: 'https://github.com/fixture/sandbox/pull/1' };
+    const connect = () => Promise.resolve({
+      readRef: (ref: string) => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : branch),
+      findPulls: () => Promise.resolve(branch && state.pulls ? [{ ...pull, sha: branch }] : []),
+      push: (_root: string, _ref: string, _old: null, sha: string) => {
+        state.pushes++;
+        branch = sha;
+        return Promise.resolve();
+      },
+      createPull: () => { state.pulls++; state.expired = expiry === 'lease'; return Promise.resolve(); },
+    });
+    const assertApproval = () => expiry === 'approval' && state.pulls
+      ? Promise.reject(new PolicyDenied('fixture-denial')) : Promise.resolve();
+    await assert.rejects(new SandboxPublisher(ledger, connect).publish({ ...initial, assertApproval }),
+      expiry === 'lease' ? /lease_expired/ : PolicyDenied);
+    assert.equal(state.confirmed, undefined);
+    assert.deepEqual(await new SandboxPublisher(ledger, connect).publish({ ...input, assertApproval }), {
+      status: 'published', ...pull, sha: branch,
+    });
+    assert.deepEqual([state.pushes, state.pulls], [1, 1]);
+  });
+}
+
 void test('G5 F-02 Owner and worker replay a confirmed cancelled publish with GitHub offline', async t => {
   const { ledger, state, input, initial } = publishReplayFixture(t);
   let branch: string | null = null;

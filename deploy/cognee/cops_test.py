@@ -393,7 +393,8 @@ class Sampler(unittest.TestCase):
             if args[0] == "stats":
                 return "\n".join(json.dumps({"ID": cid[:12], "CPUPerc": "12.5%", "MemUsage": "512MiB / 6GiB"}) for cid in args[5:])
             if args[-1] in gone:
-                raise sampler.SamplerError("sampler_read_failed")
+                return sampler.docker_read(args, runner=lambda argv, **_: subprocess.CompletedProcess(
+                    argv, 1, stderr=f"Error: No such object: {args[-1]}\n"))
             return json.dumps(inspected or container(RUN))
         read.calls = calls
         return read
@@ -435,7 +436,7 @@ class Sampler(unittest.TestCase):
         self.assertTrue(records[1]["containers"]["cognee"]["running"])
         self.assertEqual(records[1]["containers"]["registry"], {"present": False})
         self.assertEqual(records[2]["containers"]["cognee"], {"present": False})
-        self.assertEqual(records[2]["error"], "sampler_read_failed")
+        self.assertNotIn("error", records[2])
         self.assertEqual(records[3]["error"], "sampler_read_failed")
 
     def test_confirmation_f05_docker_timeouts_are_recorded_and_the_next_tick_runs(self):
@@ -625,6 +626,44 @@ class ResourceCheckCLI(unittest.TestCase):
         self.assertEqual(receipt["stageElapsedMs"], {"ingest": 2000, "rebuild": 3000})
         self.assertEqual(receipt["capSha256"], hashlib.sha256((self.root / "cap.json").read_bytes()).hexdigest())
         self.assertEqual(receipt["gate0ReportSha256"], "e" * 64)
+        limits = {name: budget["memLimit"] for name, budget in self.cap["components"].items()}
+        contract["validate_resources"](receipt, RUN, SHA, self.control["window"], self.control["lifecycle"],
+                                       limits, self.control["marks"], self.control["down"],
+                                       caps=self.cap["components"], monotonic_window_ms=self.control["monotonicWindowMs"])
+        metadata = {"topologyDigest": self.topology, "capSha256": receipt["capSha256"], "gate0ReportSha256": "e" * 64,
+                    "stageElapsedMs": self.cap["stageMaxMs"]}
+        for key, changed in (("capSha256", "f" * 64), ("stageElapsedMs", {"ingest": 1999, "rebuild": 3000})):
+            with self.subTest(key=key), self.assertRaises(Refused) as caught:
+                contract["validate_resources"]({**receipt, key: changed}, RUN, SHA, self.control["window"],
+                                               self.control["lifecycle"], limits, self.control["marks"], self.control["down"],
+                                               caps=self.cap["components"], monotonic_window_ms=self.control["monotonicWindowMs"],
+                                               receipt_metadata=metadata)
+            self.assertEqual(caught.exception.code, "resources_receipt_metadata")
+
+    def test_recorder_peak_survives_a_later_inspect_failure(self):
+        self.write_cap()
+        self.control["lifecycle"]["cognee"] = [[105, 109]]
+        self.samples[3]["containers"]["cognee"] = {"present": False}
+        recorder_id, cognee_id = "b2" * 32, "a1" * 32
+        recorder = container(RUN, cid=recorder_id)
+        recorder["Config"]["Labels"][sampler.SERVICE_LABEL] = "recorder"
+
+        for stderr in (f"Error: No such object: {cognee_id}\n", "Cannot connect to the Docker daemon\n"):
+            with self.subTest(stderr=stderr):
+                def runner(argv, **_):
+                    if argv[1] == "ps":
+                        return subprocess.CompletedProcess(argv, 0, stdout=f"{recorder_id}\n{cognee_id}\n")
+                    if argv[1] == "stats":
+                        row = {"ID": recorder_id, "CPUPerc": "12.5%", "MemUsage": "536870913B / 6GiB"}
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(row) + "\n")
+                    if argv[-1] == recorder_id:
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(recorder))
+                    return subprocess.CompletedProcess(argv, 1, stderr=stderr)
+
+                self.samples[2] = sampler.sample(RUN, SHA, self.control["lifecycle"],
+                                                 read=lambda args: sampler.docker_read(args, runner),
+                                                 wall=lambda: 110, clock=lambda: 60)
+                self.run_check(1, "recorder.memBytes measured=536870913 bytes, cap=536870912 bytes")
 
     def test_each_component_metric_and_stage_enforces_its_own_cap(self):
         self.write_cap()

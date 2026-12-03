@@ -581,7 +581,7 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   };
   const publisher = new SandboxPublisher(ledgerPath, connect);
   await assert.rejects(publisher.publish({ ...input, stopped: { root, receipt: stop } }), /delivery_transaction_rolled_back/);
-  assert.equal(publisher.hasAttempt(input.write, input.target), true);
+  assert.equal(publisher.hasDispatchEvidence(input.write, input.target, bound, input.attemptId), false);
   expired = true;
   await assert.rejects(publisher.publish(input), /readback_unavailable/);
   assert.equal(released, false);

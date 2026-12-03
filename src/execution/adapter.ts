@@ -219,9 +219,9 @@ export function configureExecution(deployment: ExecutionDeployment): void {
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
         const prior = recordedAttempt();
         const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
-        // The bound worker can reconcile a prepared effect after revocation.
+        // The bound worker can reconcile a dispatched effect after revocation.
         // Publisher dispatch and workload launch still check live approval.
-        if (!publisher.hasAttempt(write, target)) {
+        if (!publisher.hasDispatchEvidence(write, target, bound, expected.attemptId)) {
           await currentApproval(context, await isCancelled(context)
             || store.readDiffDenial(bound, expected.attemptId) !== undefined
             || prior?.phase === 'stopped' || prior?.phase === 'exited'

@@ -98,8 +98,10 @@ export class SandboxPublisher {
     });
   }
 
-  hasAttempt(write: ExecutionWrite, target: PublishTarget): boolean {
-    return this.#read(canonicalDigest({ repositoryId: target.repositoryId, key: write.key })) !== undefined;
+  hasDispatchEvidence(write: ExecutionWrite, target: PublishTarget, binding: WorkspaceBinding, attemptId: string): boolean {
+    const row = this.#read(canonicalDigest({ repositoryId: target.repositoryId, key: write.key }));
+    return !!row && !row.discarded && row.value.intent === canonicalDigest({ write, target, binding, attemptId })
+      && !!(row.pushDispatched || row.pullDispatched || row.receipt);
   }
 
   // For each push or pull: lock Goal, check lease, cancellation and approval, commit

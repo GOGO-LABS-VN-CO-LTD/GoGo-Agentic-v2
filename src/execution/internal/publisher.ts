@@ -152,6 +152,8 @@ export class SandboxPublisher {
     };
     const fence = { lockGoal: cancellation?.lockGoal ?? ((sql: Sql) =>
       sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE', delivery.slice(0, 2))) };
+    const readReceipts = (sql: Sql, status: 'confirmed' | 'absent') =>
+      sql.query(`SELECT evidence_digest FROM v2.effect_receipts WHERE ${deliveryKey} AND status=$8`, [...delivery, status]);
     const appendReceipt = async (sql: Sql, status: 'confirmed' | 'absent', digest: string) => {
       await sql.query(`INSERT INTO v2.effect_receipts
         (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
@@ -160,8 +162,7 @@ export class SandboxPublisher {
         FROM v2.effect_receipts WHERE ${deliveryKey}
         HAVING count(*) FILTER (WHERE status IN ('confirmed','absent'))=0
         ON CONFLICT DO NOTHING`, [...delivery, digest, status]);
-      const { rows } = await sql.query(`SELECT evidence_digest FROM v2.effect_receipts
-        WHERE ${deliveryKey} AND status=$8`, [...delivery, status]);
+      const { rows } = await readReceipts(sql, status);
       if (rows.length !== 1 || rows[0]?.evidence_digest !== digest) throw new Error('publish_readback_conflict');
     };
     const releaseStopped = async (current: z.infer<typeof prepared>) => {
@@ -244,6 +245,21 @@ export class SandboxPublisher {
         || latest?.pushDispatched || latest?.pullDispatched || latest?.receipt;
       if (reconcile) {
         if (!latest || latest.discarded) return recoveryRequired;
+        if (disposition === 'published' && latest.receipt) {
+          const confirmed = await runSql(async sql => {
+            if (!await readAttempt(sql, latest.value.sha)) throw new Error('publish_key_conflict');
+            const { rows } = await readReceipts(sql, 'confirmed');
+            if (rows.length === 0) return false;
+            if (rows.length !== 1 || rows[0]?.evidence_digest !== canonicalDigest(latest.receipt)) {
+              throw new Error('publish_readback_conflict');
+            }
+            return true;
+          });
+          if (confirmed) {
+            await releaseStopped(latest.value);
+            return latest.receipt;
+          }
+        }
         try {
           const { result } = await observe(await connect(), latest.value.sha);
           return result ? saveReceipt(result, latest.value) : recoveryRequired;
@@ -412,29 +428,33 @@ export class SandboxPublisher {
       }
       throw error;
     }
-    const claimDispatch = (step: 'push' | 'pull') => leases.withMutation(binding, async (guard, sql) => {
-      await assertNotCancelled(sql);
-      const latest = latestPreparation(current.sha);
-      if (latest.receipt || latest.pullDispatched || step === 'push' && latest.pushDispatched
-          || store.readDiffDenial(binding, attemptId)) return false;
-      const attempt = await readAttempt(sql, current.sha);
-      if (!attempt) throw new Error('publish_key_conflict');
-      if (cancellation && !attempt.fenced && !latest.pushDispatched) return false;
-      const saved = store.read(binding, attemptId);
-      store.assertEvidence(binding, saved.evidenceRef, current.stop);
-      await assertApproval(sql);
-      await guard.assertHeld();
-      if (cancellation) {
-        const marker = await sql.query(`INSERT INTO v2.g5_publish_dispatches
-          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
-          ON CONFLICT DO NOTHING`, delivery);
-        // A PostgreSQL-only marker from an interrupted older dispatcher permits readback only.
-        if (marker.rowCount !== 1 && !latest.pushDispatched) return false;
-      }
-      // A failed PostgreSQL commit burns the SQLite marker. Only a successful commit authorizes I/O.
-      const column = step === 'push' ? 'push_dispatched' : 'pull_dispatched';
-      return this.#ledger(db => db.prepare(`UPDATE g5_publish SET ${column}=1 WHERE key=? AND ${column}=0`).run(key).changes === 1);
-    }, undefined, fence);
+    const claimDispatch = async (step: 'push' | 'pull') => {
+      const alreadyDispatched = (latest: ReturnType<typeof latestPreparation>) =>
+        latest.receipt || latest.pullDispatched || step === 'push' && latest.pushDispatched;
+      if (alreadyDispatched(latestPreparation(current.sha))) return false;
+      return leases.withMutation(binding, async (guard, sql) => {
+        await assertNotCancelled(sql);
+        const latest = latestPreparation(current.sha);
+        if (alreadyDispatched(latest) || store.readDiffDenial(binding, attemptId)) return false;
+        const attempt = await readAttempt(sql, current.sha);
+        if (!attempt) throw new Error('publish_key_conflict');
+        if (cancellation && !attempt.fenced && !latest.pushDispatched) return false;
+        const saved = store.read(binding, attemptId);
+        store.assertEvidence(binding, saved.evidenceRef, current.stop);
+        await assertApproval(sql);
+        await guard.assertHeld();
+        if (cancellation) {
+          const marker = await sql.query(`INSERT INTO v2.g5_publish_dispatches
+            (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
+            ON CONFLICT DO NOTHING`, delivery);
+          // A PostgreSQL-only marker from an interrupted older dispatcher permits readback only.
+          if (marker.rowCount !== 1 && !latest.pushDispatched) return false;
+        }
+        // A failed PostgreSQL commit burns the SQLite marker. Only a successful commit authorizes I/O.
+        const column = step === 'push' ? 'push_dispatched' : 'pull_dispatched';
+        return this.#ledger(db => db.prepare(`UPDATE g5_publish SET ${column}=1 WHERE key=? AND ${column}=0`).run(key).changes === 1);
+      }, undefined, fence);
+    };
 
     let branchPresent = false;
     try {

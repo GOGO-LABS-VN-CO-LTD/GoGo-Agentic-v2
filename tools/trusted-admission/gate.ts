@@ -12,7 +12,7 @@ import { requireObservation } from './verify.ts';
 type Gate = Policy['roster'][number];
 type Observation = ResultManifest['proofs'][number]['observation'];
 const maxTap = 8 * 1024 * 1024;
-const supervisorSteps = ['start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'gate', 'report'];
+const supervisorSteps = ['start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'fixture', 'gate', 'residue', 'report'];
 
 export function parseGuestFailure(status: string) {
   const match = /^admission-v1 ([0-9a-f]{40}|unknown) fail:([a-z]+):([1-9][0-9]{0,2})\r?\n$/.exec(status);
@@ -82,8 +82,14 @@ export function observeSuite(gate: Gate, tap: string): Observation {
     ...(requiredCase ? { requiredCase } : {}) };
 }
 
-export function guestResult(head: string, gate: Gate, status: string, tap: string): Observation {
-  if (status !== `admission-v1 ${head} 0\n` && status !== `admission-v1 ${head} 0\r\n`) {
+export function guestResult(head: string, gate: Gate, status: string, tap: string,
+  options?: { requireG5Measurements: boolean }): Observation {
+  const measurements = options?.requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
+  const receipt = `admission-v1 ${head} 0${measurements}`;
+  if (status !== receipt + '\n' && status !== receipt + '\r\n') {
+    if (options?.requireG5Measurements) {
+      throw new Error('Guest supervisor did not confirm G5 fixture and residue at the requested SHA');
+    }
     throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
   }
   const observation = observeSuite(gate, tap);
@@ -125,7 +131,12 @@ export function captureGuestTap(directory: string): string {
 }
 
 export type GuestImage = ReturnType<typeof requireGuestImage>;
-export interface GuestInput { head: string; pack: Buffer; script: string }
+export interface GuestInput {
+  head: string;
+  pack: Buffer;
+  script: string;
+  g5FixtureImage?: string;
+}
 export interface GuestHost {
   slotParent?: string;
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
@@ -165,6 +176,7 @@ export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost =
     writeFileSync(join(seed, 'candidate.pack'), input.pack);
     writeFileSync(join(seed, 'head'), `${input.head}\n`);
     writeFileSync(join(seed, 'command'), `${input.script}\n`);
+    if (input.g5FixtureImage) writeFileSync(join(seed, 'g5-fixture-image'), `${input.g5FixtureImage}\n`);
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);

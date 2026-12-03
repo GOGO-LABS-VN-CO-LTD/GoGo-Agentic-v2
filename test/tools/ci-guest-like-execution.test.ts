@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,32 +22,21 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     copyFileSync(join(repository, path), join(fixture, path));
   }
   execFileSync('git', ['add', '.'], { cwd: fixture });
-  execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
-    'commit', '--quiet', '--no-gpg-sign', '-m', 'Guest-like fixture'], { cwd: fixture });
+  const tree = execFileSync('git', ['write-tree'], { cwd: fixture, encoding: 'utf8' }).trim();
+  const head = execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit-tree', tree, '-m', 'Guest-like fixture'], { cwd: fixture, encoding: 'utf8' }).trim();
+  execFileSync('git', ['update-ref', 'HEAD', head], { cwd: fixture });
+  const guestDisk = 'offline guest disk fixture';
+  writeFileSync(join(fixture, 'tools/trusted-admission/guest-image.json'), JSON.stringify({
+    url: 'https://images.example.test/guest.qcow2', sha256: createHash('sha256').update(guestDisk).digest('hex'),
+  }));
   const temp = join(bin, 'tmp');
   const probe = join(bin, 'probe');
   mkdirSync(temp);
   mkdirSync(probe);
   const executable = (path: string, script: string) => writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  const startupPreloads = '--import=tsx --import=file:///checkout/test/integration/fixtures/telegram-once-config.ts';
-  executable(join(bin, 'npm'), `case "$*" in
-    --version)
-      test "$NODE_OPTIONS" = '${startupPreloads}' || exit 2
-      printf 'npm probe stdout\\n'
-      case "$GUEST_TEST_TAP" in
-        startup-failure) exit 23 ;;
-        startup-hang) trap '' TERM; exec sleep 8 ;;
-      esac ;;
-    '--ignore-scripts run --silent test:it') exec '${process.execPath}' --test-reporter=tap -e "$GUEST_TEST_TAP_SOURCE" ;;
-    '--ignore-scripts run --silent check') printf 'check invoked\\n' ;;
-    *) exit 2 ;;
-  esac`);
-  executable(join(bin, 'node'), `if [ "$#" = 2 ] && [ "$1" = -e ] && [ -z "$2" ]; then
-    test "$NODE_OPTIONS" = '${startupPreloads}' || exit 2
-    printf 'node probe stdout\\n'
-  else
-    exec '${process.execPath}' "$@"
-  fi`);
+  executable(join(bin, 'npm'), 'test "$*" = "--ignore-scripts run --silent check" && printf "check invoked\\n"');
+  executable(join(bin, 'node'), 'exec "' + process.execPath + '" "$@"');
   executable(join(bin, 'chmod'), 'if [ "$GUEST_TEST_TAP" = shim ]; then shift; /bin/chmod 0600 "$@"; else /bin/chmod "$@"; fi');
   executable(join(probe, 'readlink'), 'test "$1" = /proc/self/ns/net && printf "net:[1234]\\n"');
   executable(join(probe, 'ls'), `test "$1" = /sys/class/net || exit 2
@@ -175,14 +165,35 @@ if (args[0] === 'run' && gate) {
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i) + ', () => {});').join('');
   const source = 'const {test} = require("node:test"); test(' + JSON.stringify(gate.title) +
     ', async t => {' + cases + '});';
-  const command = args.indexOf('sh', args.indexOf('-i'));
-  if (script === 'test:it' && command !== -1) shell(args.slice(command + 1), { GUEST_TEST_TAP_SOURCE: source });
   process.stdout.write(execFileSync(process.execPath, ['--test-reporter=tap', '-e', source], {
     env: { PATH: process.env.PATH }
   }));
 }
 `);
   chmodSync(command, 0o755);
+  executable(join(bin, 'xorriso'), 'touch seed.iso');
+  executable(join(bin, 'curl'), "printf '%s' '" + guestDisk + "' > guest.qcow2");
+  executable(join(bin, 'sha256sum'), [
+    "node -e 'const { createHash } = require(\"node:crypto\");",
+    'console.log(createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"));\' "$1"',
+  ].join('\n'));
+  executable(join(bin, 'qemu-img'), "printf '%s\\n' '{\"format\":\"qcow2\"}'");
+  writeFileSync(join(bin, 'qemu-system-x86_64'), '#!' + process.execPath + '\n' + [
+    "const assert = require('node:assert/strict');",
+    "const { readFileSync, writeFileSync } = require('node:fs');",
+    "const { join } = require('node:path');",
+    "const head = readFileSync('seed/head', 'utf8').trim();",
+    "assert.equal(readFileSync('seed/command', 'utf8'), 'test:g5-stop:it\\n');",
+    "assert.match(readFileSync('seed/g5-fixture-image', 'utf8'), /^node:.+@sha256:[a-f0-9]{64}\\n$/);",
+    "const measurements = readFileSync(join(__dirname, 'g5-measurements'), 'utf8');",
+    "writeFileSync('status', 'admission-v1 ' + head + ' 0' + measurements + '\\n');",
+    "const cases = Array.from({ length: 12 }, (_, i) =>",
+    "  '    ok ' + (i + 1) + ' - ' + (i === 0 ? 'VerifiedStopUnder20ContendedRuns' : 'fixture case ' + i));",
+    "console.log(['TAP version 13', '# Subtest: G5 supervised stop', ...cases, '    1..12',",
+    "  'ok 1 - G5 supervised stop', '1..1', '# tests 13', '# fail 0', '# skipped 0', '# todo 0',",
+    "  '# g5 fixture teardown containers=0 processes=0 cgroups=0',",
+    "  '# g5 suite teardown containers=0 cgroups=0 volume_set=unchanged suite_exit=0'].join('\\n'));",
+  ].join('\n'), { mode: 0o755 });
   writeFileSync(join(bin, 'sudo'), `#!${process.execPath}
 const { execFileSync } = require('node:child_process');
 const { lstatSync } = require('node:fs');
@@ -198,19 +209,40 @@ if (args[0] === 'stat') {
   }
 }
 `, { mode: 0o755 });
-  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: fixture, encoding: 'utf8' }).trim();
-  const run = (scenario: string, image = '') => spawnSync(process.execPath, [
+  const run = (scenario: string, image = '', kvmReady = '') => spawnSync(process.execPath, [
     'tools/ci-guest-like.ts', fixture, fixture, head,
   ], {
     cwd: repository, encoding: 'utf8', env: {
       ...process.env, PATH: `${bin}:${process.env.PATH}`,
       GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
-      GUEST_LIKE_RUNTIME_IMAGE: image,
+      GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
     },
   });
   const full = run('full');
-  assert.equal(full.status, 0, full.stderr);
-  assert.equal(full.stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
+  assert.match(full.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
+  assert.doesNotMatch(full.stdout, /^\[integration-g5-stop\] run argv/m);
+  assert.equal(full.status, 1, full.stderr);
+  assert.equal(full.stdout.match(/^integration-.+ PASS$/gm)?.length, 7);
+  for (const [name, measurements] of [
+    ['legacy receipt', ''],
+    ['missing fixture marker', ' g5-residue=ok'],
+    ['missing residue marker', ' g5-fixture=ok'],
+    ['both markers', ' g5-fixture=ok g5-residue=ok'],
+  ] as const) {
+    await t.test('G5 with 12 passing cases and ' + name, () => {
+      writeFileSync(join(bin, 'g5-measurements'), measurements);
+      const result = run('full', '', 'true');
+      assert.match(result.stdout, /^\[integration-g5-stop\]     1\.\.12$/m, result.stderr);
+      if (name === 'both markers') {
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /^integration-g5-stop PASS$/m);
+      } else {
+        assert.doesNotMatch(result.stdout, /^integration-g5-stop PASS$/m);
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /^integration-g5-stop FAIL: .*G5 fixture and residue/m);
+      }
+    });
+  }
   for (const [tap, slot] of [['short', 'integration-postgres'], ['missing', 'integration-launcher']] as const) {
     const result = run(tap);
     assert.equal(result.status, 1, result.stderr);
@@ -219,6 +251,7 @@ if (args[0] === 'stat') {
   const online = run('online');
   assert.equal(online.status, 1, online.stderr);
   assert.match(online.stderr, /integration-postgres BLOCKED: .*daemon disconnect failed/);
+  assert.match(online.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
   assert.doesNotMatch(online.stdout, /^\[integration-/m);
   const symlink = run('symlink');
   assert.equal(symlink.status, 1, symlink.stderr);
@@ -241,13 +274,13 @@ if (args[0] === 'stat') {
     assert.deepEqual(readdirSync(temp), []);
   });
 
-  await t.test('only the two Docker build slots mount a private Docker CLI directory', () => {
+  await t.test('only the launcher slot mounts a private Docker CLI directory', () => {
     const assertDockerMounts = (stdout: string, home: string) => {
       const slots = slotArgs(stdout).filter(({ slot }) => slot.startsWith('integration-'));
-      assert.equal(slots.length, 8);
+      assert.equal(slots.length, 7);
       for (const { slot, args } of slots) {
         const mounts = ['/tmp:rw,nosuid,nodev,mode=1777'];
-        if (slot === 'integration-launcher' || slot === 'integration-g5-stop') {
+        if (slot === 'integration-launcher') {
           mounts.push(`${home}/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700`);
         }
         assert.deepEqual(tmpfsMounts(args), mounts, slot);
@@ -256,27 +289,17 @@ if (args[0] === 'stat') {
     };
     assertDockerMounts(full.stdout, '/home/node');
     const override = run('full', `node@sha256:${'b'.repeat(64)}`);
-    assert.equal(override.status, 0, override.stderr);
+    assert.equal(override.status, 1, override.stderr);
     assertDockerMounts(override.stdout, '/home/runner');
   });
 
-  await t.test('only test:it measures both Telegram preloads and runs TAP after probe failure', () => {
-    const probes = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] telegram startup (npm|node) elapsed_ms=\d+ exit=(\w+)$/gm)]
-      .map(match => match.slice(1));
-    assert.deepEqual(probes(full.stdout), [['integration-postgres', 'npm', '0'], ['integration-postgres', 'node', '0']]);
-    const failedProbe = run('startup-failure');
-    assert.equal(failedProbe.status, 0, failedProbe.stderr);
-    assert.deepEqual(probes(failedProbe.stdout), [['integration-postgres', 'npm', '23'], ['integration-postgres', 'node', '0']]);
-    // The harness forwards Docker stdout (TAP) before stderr (probe diagnostics).
-    assert.match(failedProbe.stdout, /^\[integration-postgres\] # fail 0\n[\s\S]*^\[integration-postgres\] telegram startup npm /m);
-    assert.match(failedProbe.stdout, /^integration-postgres PASS$/m);
-    assert.doesNotMatch(failedProbe.stdout, /probe stdout/);
-
-    const hungProbe = run('startup-hang');
-    assert.equal(hungProbe.status, 0, hungProbe.stderr);
-    assert.deepEqual(probes(hungProbe.stdout), [['integration-postgres', 'npm', 'ETIMEDOUT'], ['integration-postgres', 'node', '0']]);
-    assert.match(hungProbe.stdout, /^\[integration-postgres\] # fail 0$/m);
-    assert.match(hungProbe.stdout, /^integration-postgres PASS$/m);
+  await t.test('only test:it traces the real Telegram caller without a wrapper', () => {
+    const slots = slotArgs(full.stdout);
+    assert.deepEqual(slots.filter(({ args }) => args.includes('V2_TELEGRAM_PROCESS_TRACE=1')).map(({ slot }) => slot),
+      ['integration-postgres']);
+    const postgres = slots.find(({ slot }) => slot === 'integration-postgres')?.args ?? assert.fail('missing postgres');
+    const command = postgres.slice(postgres.indexOf('-i') + 1).filter(arg => !/^[A-Z_][A-Z_0-9]*=/.test(arg));
+    assert.deepEqual(command, ['npm', '--ignore-scripts', 'run', '--silent', 'test:it']);
   });
 
   for (const [scenario, diagnostic] of [
@@ -306,8 +329,8 @@ if (args[0] === 'stat') {
     const namespace = stdout.match(/^\[daemon offline\] probe namespace (\S+)$/m)?.[1];
     assert.ok(namespace);
     assert.deepEqual([...stdout.matchAll(/^\[integration-.+\] TAP namespace (\S+)$/gm)].map(match => match[1]),
-      Array(8).fill(namespace));
-    assert.equal(stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
+      Array(7).fill(namespace));
+    assert.equal(stdout.match(/^integration-.+ PASS$/gm)?.length, 7);
   };
   await t.test('daemon accepts loopback with addresses in the namespace shared by all TAP callers', () => {
     assertProbe(full.stdout);
@@ -319,7 +342,7 @@ if (args[0] === 'stat') {
   await t.test('daemon accepts all seven inactive unaddressed kernel tunnels for all TAP callers', () => {
     const result = run('tunnels');
     const probeOutput = result.stdout.split('\n').filter(line => line.startsWith('[daemon offline]')).join('\n');
-    assert.equal(result.status, 0, `${probeOutput}\n${result.stderr}`);
+    assert.equal(result.status, 1, `${probeOutput}\n${result.stderr}`);
     assertProbe(result.stdout);
     assertTapsInProbeNamespace(result.stdout);
     for (const tunnel of tunnels) {
@@ -348,7 +371,7 @@ if (args[0] === 'stat') {
       assertProbe(result.stdout);
       assert.ok(result.stdout.includes(`[daemon offline] ${measurement} ${diagnostic}`), result.stdout);
       assert.ok(result.stdout.includes(`[daemon offline] ${measurement} verdict=${verdict}\n`), result.stdout);
-      assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 8);
+      assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 7);
       assert.doesNotMatch(result.stdout, /^\[integration-/m);
     });
   }

@@ -38,6 +38,7 @@ import { upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
+const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
 const runId = 'dispatch-rehearsal';
 const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
   budgetPolicyDigest: canonicalDigest('g5-budget-policy') };
@@ -49,6 +50,8 @@ const fixtureFiles = z.strictObject({
   signingKeyFile: z.string(),
 });
 const readJson = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, 'utf8'));
+export const publicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull',
+  'revoke-before-push', 'revoke-before-pull', 'read-after-push', 'push', 'pull', 'cancel-during-pull', 'revoke-during-pull'] as const;
 
 function metadata(config: PilotConfig, task: PlanTask) {
   const { scope, environmentId } = config;
@@ -172,7 +175,8 @@ const childFixture = process.env.G5_TEST_DISPATCH_FIXTURE;
 if (childFixture) await setupChild(childFixture);
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
-  cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched') {
+  cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched',
+  publication?: typeof publicationCases[number]) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -507,7 +511,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         const driver = './test/integration/fixtures/g5-preload-driver.ts';
         const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest) => {
           const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
-            '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', requestPath],
+            '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
+            'src/entry/execution.ts', requestPath],
           { env: { ...process.env, ...hostEnv, ...overrides }, timeout: 25_000 });
           return JSON.parse(child.stdout) as unknown;
         };
@@ -541,6 +546,145 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
         await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+        if (publication) {
+          const barrier = join(hostRoot, 'publish-barrier');
+          const remoteLog = join(hostRoot, 'publish-remote.jsonl');
+          const hide = join(hostRoot, 'publish-hidden');
+          const guarded = publication.startsWith('cancel-before-') || publication.startsWith('revoke-before-');
+          const controlDuringPull = publication === 'cancel-during-pull' || publication === 'revoke-during-pull';
+          const stage = guarded ? publication.slice(publication.indexOf('-') + 1)
+            : publication === 'two-workers' ? 'push' : controlDuringPull ? 'pull' : publication;
+          const gone = { status: 'blocked', reason: 'publish_recovery_required' };
+          const env = { G5_TEST_REMOTE_LOG: remoteLog, ...(!guarded && { G5_TEST_HIDE_READBACK: hide }) };
+          const workerOutcome = (overrides: NodeJS.ProcessEnv = {}) => runEntry({ ...env, ...overrides })
+            .catch((error: Error & { stdout?: string; code?: number }) => {
+              assert.equal(error.code, 1);
+              return JSON.parse(error.stdout ?? '') as unknown;
+            });
+          const readCalls = async () => (await readFile(remoteLog, 'utf8').catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return '';
+            throw error;
+          })).trim().split('\n').filter(Boolean).map(line => z.object({
+            kind: z.enum(['push', 'pull']), ref: z.string().optional(), sha: z.string().optional(),
+            head: z.string().optional(), base: z.string().optional(),
+          }).parse(JSON.parse(line)));
+          const statuses = async () => (await query('SELECT status FROM v2.effect_receipts WHERE scope_id=$1 AND attempt_id=$2 ORDER BY sequence',
+            [key, exported.attemptId])).rows.map(row => row.status);
+          const cancel = (extraPreload: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) => invoke(extraPreload, extraEnv,
+            'cancel-attempt', path.goalId, exported.attemptId, canonicalDigest(exported), 'publish-cancel');
+          async function beforeRelease<T>(operation: Promise<T>, name: string, timeoutMs = 3_500) {
+            const timeout = new AbortController();
+            try {
+              return await Promise.race([operation, delay(timeoutMs, undefined, { signal: timeout.signal })
+                .then(() => assert.fail(name + ' did not complete while the remote barrier was closed'))]);
+            } finally { timeout.abort(); }
+          }
+          const gate = join(hostRoot, 'contender');
+          const contenderEnv = { G5_TEST_CONTENDER_GATE: gate };
+          function startContender() {
+            if (publication === 'two-workers') return workerOutcome(contenderEnv);
+            if (!guarded && !controlDuringPull) return;
+            if (publication?.startsWith('cancel-')) return cancel(['--import', contenderPreload], contenderEnv);
+            return invoke(['--import', contenderPreload], contenderEnv, 'revoke', path.goalId, prepared.repositoryId);
+          }
+          const contender = startContender();
+          async function decide(name: string) {
+            assert.ok(contender && first);
+            return beforeRelease(Promise.race([writeFile(gate + '.go', '').then(() => contender),
+              first.then(() => assert.fail('publisher finished before ' + name))]), name);
+          }
+          const polling = new AbortController();
+          const pollSignal = AbortSignal.any([polling.signal, subtest.signal]);
+          async function waitForFile(file: string, value: string, child: Promise<unknown>) {
+            await Promise.race([beforeRelease((async () => {
+              while (true) {
+                try { if (await readFile(file, 'utf8') === value) return; }
+                catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+                await delay(15, undefined, { signal: pollSignal });
+              }
+            })(), file, 15_000), child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome)))]);
+          }
+          let first: Promise<unknown> | undefined;
+          try {
+            if (contender) await waitForFile(gate + '.ready', '', contender);
+            first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier });
+            await waitForFile(barrier + '.entered', stage, first);
+            await withConnection(admin, connection => transaction(connection, async sql => {
+              assert.equal((await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
+                keys.slice(0, 2))).rowCount, 1);
+              assert.equal((await sql.query('SELECT 1 FROM v2.leases WHERE scope_id=$1 AND lease_id=$2 AND epoch=$3 FOR UPDATE NOWAIT',
+                [key, exported.leaseId, exported.leaseEpoch])).rowCount, 1);
+            }));
+            const beforePush = stage === 'before-push';
+            assert.equal((await query('SELECT 1 FROM v2.g5_publish_dispatches WHERE scope_id=$1 AND attempt_id=$2',
+              [key, exported.attemptId])).rowCount, Number(!beforePush));
+            const ledger = new DatabaseSync(attempt.ledgerPath, { readOnly: true });
+            try {
+              assert.deepEqual({ ...ledger.prepare('SELECT push_dispatched, pull_dispatched FROM g5_publish').get() },
+                { push_dispatched: Number(!beforePush), pull_dispatched: Number(stage === 'pull') });
+            } finally { ledger.close(); }
+            subtest.diagnostic(JSON.stringify({ sha, stage, committedAtRemoteEntry: !beforePush, goalAndLeaseLockAvailable: true }));
+            if (guarded) {
+              const cancelled = publication.startsWith('cancel-');
+              const decision = await decide(publication);
+              if (cancelled) assert.partialDeepStrictEqual(decision, { status: beforePush ? 'cancelled' : gone.reason });
+              else assert.deepEqual(decision, { path, revoked: prepared.builderGrants });
+              await writeFile(barrier + '.release', '');
+              assert.deepEqual(await first, beforePush ? {
+                status: 'blocked', reason: cancelled ? 'execution_attempt_cancelled' : 'approval_required',
+              } : gone);
+              assert.deepEqual((await readCalls()).map(call => call.kind), beforePush ? [] : ['push']);
+              assert.deepEqual(await statuses(), beforePush ? ['absent'] : cancelled ? [] : ['unknown']);
+              return;
+            }
+            if (publication === 'two-workers') {
+              assert.deepEqual(await decide('second worker decision'), gone);
+              subtest.diagnostic('Dispatch marker committed at push entry. Second worker decided recovery with push barrier closed.');
+              await rm(hide);
+              await writeFile(barrier + '.release', '');
+              assert.partialDeepStrictEqual(await first, { status: 'published' });
+            } else if (controlDuringPull) {
+              const cancelReceipt = publication === 'cancel-during-pull' ? await decide('Owner cancel') : undefined;
+              if (cancelReceipt) assert.partialDeepStrictEqual(cancelReceipt, { status: gone.reason, correlationId: 'publish-cancel' });
+              else assert.deepEqual(await decide('Owner revoke'),
+                { path, revoked: prepared.builderGrants });
+              assert.deepEqual(await statuses(), []);
+              await rm(hide);
+              await writeFile(barrier + '.release', '');
+              assert.partialDeepStrictEqual(await first, { status: 'published' });
+              if (cancelReceipt) {
+                assert.deepEqual(await cancel(), { ...cancelReceipt, status: 'published' });
+                assert.deepEqual((await query('SELECT disposition, command_id FROM v2.g5_attempt_cancellations WHERE scope_id=$1 AND attempt_id=$2',
+                  [key, exported.attemptId])).rows, [{ disposition: gone.reason, command_id: 'publish-cancel' }]);
+              }
+            } else {
+              // Wait for the production deadline with the barrier still closed. Readback stays hidden across restart.
+              assert.deepEqual(await first, gone);
+              const calls = await readCalls();
+              assert.deepEqual(await workerOutcome(), gone);
+              assert.deepEqual(await readCalls(), calls);
+              assert.deepEqual(await statuses(), []);
+              assert.deepEqual(calls.map(call => call.kind), stage === 'pull' ? ['push', 'pull'] : ['push']);
+              subtest.diagnostic(JSON.stringify({ calls, outcome: gone, receipts: [] }));
+              return;
+            }
+            const calls = await readCalls();
+            assert.deepEqual(calls.map(call => call.kind), ['push', 'pull']);
+            const [push, pull] = calls;
+            assert.equal(pull?.head, push?.ref?.slice('refs/heads/'.length));
+            assert.equal(pull?.base, 'main');
+            assert.deepEqual(await statuses(), ['confirmed']);
+            assert.partialDeepStrictEqual(await workerOutcome(), { status: 'published', sha: push?.sha });
+            assert.deepEqual(await readCalls(), calls);
+            subtest.diagnostic(JSON.stringify({ calls, receipts: await statuses() }));
+          } finally {
+            await writeFile(barrier + '.release', '');
+            polling.abort();
+            if (contender) await writeFile(gate + '.stop', '');
+            await Promise.allSettled([first, contender]);
+          }
+          return;
+        }
         if (cancellation) {
           const command = [path.goalId, exported.attemptId, canonicalDigest(exported), 'fixture-cancel'];
           const refuse = async (command: string[], reason: string, extraEnv: NodeJS.ProcessEnv = {}) => {
@@ -576,7 +720,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             return true;
           };
           if (cancellation === 'publish_dispatched') {
-            await assert.rejects(runEntry({ G5_TEST_PUSH_READBACK_LOST: '1' }), blocked('execution_entry_failed'));
+            await assert.rejects(runEntry({ G5_TEST_PUSH_READBACK_LOST: '1' }), blocked('publish_recovery_required'));
             const decision = await cli('cancel-attempt', ...command);
             assert.partialDeepStrictEqual(decision, { status: 'publish_recovery_required', attemptId: exported.attemptId });
             assert.deepEqual(await cli('cancel-attempt', ...command), decision);

@@ -27,7 +27,7 @@ import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import * as publisher from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
 import { doneSchema, history, intentSchema, jobTimeoutMinutes, journalDuplicateFixture, leaseMs, opsName,
-  readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
+  readOps, recordDecision, requireLease } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -1026,7 +1026,7 @@ AbortSignal.timeout = ms => {
   return signal;
 };
 globalThis.fetch = async (input, init = {}) => {
-  const url = new URL(String(input)); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
+  const url = new URL(input instanceof Request ? input.url : input); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
   log(method + ' ' + path);
   const body = init.body ? JSON.parse(init.body) : undefined;
   if (path === 'https://storage.example.test/slow') {
@@ -2207,6 +2207,109 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'decidedAt ove
       assert.ok(reads.length > 1 && (reads.at(-1) ?? 0) >= 7_000);
       assert.ok(reads.every(time => time < 8_000));
     } else assert.equal(reads.length, 1);
+  });
+}
+
+for (const scenario of ['older', 'older until deadline', 'reordered JSON', 'successor deny', 'successor success',
+  'missing snapshot', 'snapshot for another ID', 'expired success'] as const) {
+  void test(`#153 canonical journal read-back: ${scenario}`, async t => {
+    const { ctx, checks } = setup();
+    await markPending(ctx, { runId: 799, attempt: 1 }, 7);
+    const first = checkRunSchema.parse(checks.canonical()[0]);
+    await markPending(ctx, { runId: 800, attempt: 1 }, 7);
+    const prior = checkRunSchema.parse(checks.canonical()[0]);
+    assert.equal(decisionOf(prior).generation, 2);
+    const ownerApproval = scenario === 'expired success'
+      ? approval({ issuedAt: at(-24).toISOString(), expiresAt: at(2).toISOString() }) : approval();
+    if (scenario === 'expired success' || scenario === 'successor success') await append(ctx, ownerApproval);
+
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+    t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+    const reads: number[] = [];
+    const writes: string[] = [];
+    let successor: Decision | undefined;
+    let acknowledged: Decision | undefined;
+    let cleanup = false;
+    const api = new RestChecks(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const method = init?.method;
+      if (url.pathname.includes('/commits/')) {
+        const name = url.searchParams.get('check_name') ?? '';
+        if (name === prior.name && acknowledged && scenario === 'older until deadline') cleanup = true;
+        const runs = await checks.list(candidate, name);
+        return Response.json({ total_count: runs.length, check_runs: runs });
+      }
+      if (method === 'POST' || method === 'PATCH') {
+        assert.ok(typeof init?.body === 'string');
+        const { output, ...body } = JSON.parse(init.body) as Omit<CheckWrite, 'title' | 'summary'> &
+          { output: Pick<CheckWrite, 'title' | 'summary'> };
+        if (body.name === prior.name) writes.push(method);
+        const run = method === 'POST' ? await checks.create(candidate, { ...body, ...output }) :
+          await checks.update(prior.id, { ...body, ...output });
+        if (run.id === prior.id && writes.length === 1) acknowledged = decisionOf(run);
+        return Response.json(run);
+      }
+      const id = Number(url.pathname.split('/').at(-1));
+      const run = await checks.get(id);
+      if (id !== prior.id || !acknowledged || writes.length !== 1 || cleanup) return Response.json(run);
+      reads.push(performance.now());
+      if (scenario === 'older until deadline' || (scenario === 'older' && reads.length === 1)) return Response.json(first);
+      if (scenario === 'reordered JSON') {
+        const reordered = Object.fromEntries(Object.entries(decisionOf(run)).reverse());
+        return Response.json({ ...run, output: { ...run.output, summary: JSON.stringify(reordered, null, 2) } });
+      }
+      if (scenario !== 'older' && !successor) {
+        const deny = scenario === 'successor deny';
+        const next = deny ? decide(null, [], policy, subject, at(1), { denial: 'newer denial',
+          request: { runId: 800, attempt: 1 }, pullRequest: 7 }) : scenario === 'expired success' || scenario === 'successor success'
+          ? decide({ ...receipt(), executorArtifact: { runId: 901, attempt: 1 } }, [ownerApproval],
+            policy, subject, scenario === 'expired success' ? at(-1) : t0)
+          : { ...acknowledged, executor: { runId: 901, attempt: 1 } };
+        successor = { ...next, generation: acknowledged.generation + 1 };
+        const updated = await checks.update(run.id, { name: run.name, external_id: 'canonical',
+          conclusion: deny ? 'failure' : 'success', title: deny ? 'Denied' : 'Admitted', summary: JSON.stringify(successor) });
+        if (scenario !== 'missing snapshot') {
+          await recordDecision({ ...ctx, checks }, scenario === 'snapshot for another ID'
+            ? { ...updated, id: updated.id + 1 } : updated, successor);
+        }
+        assert.equal(successor.admit, !deny);
+        if (scenario === 'expired success') assert.equal(successor.invalidateBy, t0.toISOString());
+        return Response.json(updated);
+      }
+      return Response.json(run);
+    }, 'example/repository', appId, 'read', 'write');
+    ctx.checks = api;
+    const result = scenario === 'older until deadline' || scenario === 'older' || scenario === 'reordered JSON'
+      ? markPending(ctx, { runId: 801, attempt: 1 }, 7) : pub(ctx, receipt(false));
+    const accepted = scenario === 'older' || scenario === 'reordered JSON' ||
+      scenario === 'successor deny' || scenario === 'successor success';
+    const verified = accepted ? result.then(decision => {
+      assert.deepEqual(decision, successor ?? acknowledged);
+    }) : assert.rejects(result, /Canonical check read-back does not match the write/);
+    void verified.catch(() => {});
+    for (let step = 0; step < 81; step++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      t.mock.timers.tick(100);
+    }
+    await verified;
+    assert.ok(writes.every(method => method === 'PATCH'));
+    assert.equal(writes.length, accepted || scenario === 'older until deadline' ? 1 : 2);
+    assert.equal(checks.canonical().length, 1);
+    if (accepted) {
+      assert.deepEqual(decisionOf(checks.canonical()[0]), successor ?? acknowledged);
+      const ops = await readOps(ctx);
+      assert.ok(ops.some(({ op }) => op.type === 'snapshot' && op.decision.generation === acknowledged?.generation));
+      const done = ops.at(-1)?.op;
+      assert.ok(done?.type === 'done');
+      assert.deepEqual(done.decision, successor ?? acknowledged);
+    } else {
+      assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+    }
+    if (scenario === 'older' || scenario === 'older until deadline') {
+      assert.ok(reads.length > 1);
+      assert.ok(reads.every(time => time < 8_000));
+      if (scenario === 'older until deadline') assert.ok((reads.at(-1) ?? 0) >= 7_000);
+    }
   });
 }
 

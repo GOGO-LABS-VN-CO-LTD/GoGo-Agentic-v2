@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { test } from 'node:test';
+import manifest from '../../package.json' with { type: 'json' };
+import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
+
+const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
+
+// Top-level TAP names from the lane before the planner cases moved.
+const originalNames = [
+  'Temporal server container builder receives 1 vCPU and 1 GiB',
+  'Temporal admin-tools container builder receives 1 vCPU and 1 GiB',
+  'Temporal topology PostgreSQL container builder receives 1 vCPU and 1 GiB',
+  'duplicate wake waits for the Workflow Task consuming the idle poll',
+  'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+  '#244 Temporal schema resume and frontend readiness',
+  suite,
+  '#245 G5 approved pilot task reaches durable dispatchability',
+  '#327 production dispatch preload keeps the off-host attempt bound through replay',
+  'F-06 G5 exported manifest denies out-of-scope workload changes',
+  'G5 worker proof is denied on an upgraded deployment before explicit commission',
+  '#331 G5 prepare binds a loopback planner settlement before critique',
+  '#331 G5 Owner approval rejects a revoked planner grant snapshot',
+  '#331 G5 restart retains an ambiguous planner reservation without a second call',
+  '#331 G5 rejects a different served model before candidate custody',
+  '#331 G5 credential and switch refusals happen before provider start',
+  '#331 G5 restart settles a retained authenticated planner response once',
+  ...[
+    'critic-closed', 'critic-pass', 'critic-wrong-model', 'critic-lost', 'critic-busy',
+    'critic-grant', 'critic-evidence', 'critic-kill', 'critic-objection', 'critic-publish',
+    'critic-deadline', 'critic-final-grant', 'critic-final-evidence', 'critic-cleanup-pending',
+    'critic-relay',
+  ].map(scenario => '#332 G5 prepare through pinned shell and durable critic fences: ' + scenario),
+];
+
+void test('Temporal lifecycle files register each original top-level case exactly once', () => {
+  const script = manifest.scripts['test:temporal-lifecycle:it'];
+  assert.deepEqual(policy.roster.find(entry => entry.slot === 'integration-temporal-lifecycle'), {
+    slot: 'integration-temporal-lifecycle', kind: 'tap', script: 'test:temporal-lifecycle:it',
+    title: suite, minimum: 23,
+  });
+  assert.match(script, /^V2_TEMPORAL_IT=1 /u);
+  assert.match(script, / --test-concurrency=1 --test-timeout=540000 /u);
+  const files = script.split(' ').filter(arg => arg.endsWith('.test.ts'));
+  assert.deepEqual(files, [
+    'test/integration/temporal.test.ts',
+    'test/integration/temporal-pilot-planner.test.ts',
+    'test/integration/temporal-pilot-critique.test.ts',
+  ]);
+  for (const entry of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
+    assert.deepEqual(entry.split(' ').filter(arg => files.includes(arg)), files);
+  }
+
+  const tap = execFileSync('sh', ['-ec', script.replace(/^V2_TEMPORAL_IT=1 /u, 'V2_TEMPORAL_IT=0 ')], {
+    cwd: new URL('../../', import.meta.url), encoding: 'utf8', timeout: 60_000,
+    env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
+  const names = [...tap.matchAll(/^# Subtest: (.+)$/gmu)]
+    .map(([, name = '']) => name.replaceAll('\\#', '#'));
+  assert.deepEqual(names.sort(), [...originalNames].sort());
+});

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, rmSync, writeSync } from 'node:fs';
@@ -68,6 +68,7 @@ const maxOwnerLockBackoffMs = 20;
 const ownerLockSleep = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 function acquireOwner(path: string): DatabaseSync {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const deadline = performance.now() + ownerLockRetryBudgetMs;
   let backoffMs = 1;
 

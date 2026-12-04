@@ -1,3 +1,4 @@
+import { redactGithubTokens } from '../../contracts/github.ts';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
@@ -80,14 +81,13 @@ const supervisorState = z.object({
 export type SupervisorState = z.infer<typeof supervisorState>;
 const procList = z.array(z.object({ pid: z.int().positive(), ppid: z.int().nonnegative(), pgid: z.int().nonnegative(), start: processStartSchema }));
 
-// Bearer first, so the whole credential phrase is replaced before the token pattern matches.
 const secrets = [
-  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, /\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g, /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+  /\bBearer\s+(?:[A-Za-z0-9._~+/-]|\[redacted\])+=*/gi, /\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g, /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g,
 ];
 // Stored output never carries provider credentials or bearer material.
 export function redactOutput(text: string): string {
-  return secrets.reduce((value, pattern) => value.replace(pattern, '[redacted]'), text);
+  return secrets.reduce((value, pattern) => value.replace(pattern, '[redacted]'), redactGithubTokens(text));
 }
 
 // Reuse the CLI receipt parser: Claude final result and Codex completed-turn usage, or a pending

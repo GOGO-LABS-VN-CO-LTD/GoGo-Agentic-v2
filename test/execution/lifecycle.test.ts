@@ -20,6 +20,7 @@ import type { WorkspaceBinding } from '../../src/execution/internal/worktrees.ts
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { worker } from '../contracts/fixtures.ts';
 import { runGuestScan } from '../integration/fixtures/g5-guest.ts';
+import { fixtureToken } from '../integration/fixtures/g5-token.ts';
 import { codexSample } from '../reasoning/codex-sample.ts';
 import { executionRequest, fixtureAdmission, gogoTenant, productBTenant } from './fixtures.ts';
 
@@ -268,6 +269,19 @@ void test('G5 unit: stored output drops bearer phrases and provider tokens', () 
   assert.equal(redactOutput(line), 'opened deploy/reasoning/redeploy-notes.txt Authorization: [redacted]');
   assert.equal(redactOutput(`key sk-ant-${'a'.repeat(20)} token ghp_${'b'.repeat(24)} AKIA${'C'.repeat(16)}`),
     'key [redacted] token [redacted] [redacted]');
+  for (const prefix of ['ghs_', 'ghp_', 'github_pat_']) {
+    assert.equal(redactOutput(`received ${prefix}${fixtureToken.slice(4)}- from GitHub`),
+      'received [redacted] from GitHub');
+  }
+});
+
+void test('G5 unit: stored output redacts a stateless GitHub token after an underscore', () => {
+  assert.equal(redactOutput(`received prefix_${fixtureToken} from GitHub`),
+    'received prefix_[redacted] from GitHub');
+});
+
+void test('stored output redacts the entire GitHub token after sk-', () => {
+  assert.equal(redactOutput(`received sk-${fixtureToken} from GitHub`), 'received sk-[redacted] from GitHub');
 });
 
 const running = async (h: ReturnType<typeof harness>, request = executionRequest()) => {

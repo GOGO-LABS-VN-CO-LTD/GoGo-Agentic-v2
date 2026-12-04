@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
+import type { Event } from '../contracts/domain.ts';
 import { WorkflowClient, WorkflowExecutionAlreadyStartedError } from '@temporalio/client';
 import type { Client } from '@temporalio/client';
 import { requireContext } from '../contracts/identity.ts';
@@ -15,7 +17,7 @@ import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
-import { ensureEnvelope, opaqueWorkflowId, workflowQueues } from './wire.ts';
+import { ensureEnvelope, opaqueWorkflowId, project, workflowQueues } from './wire.ts';
 import { allowsWorkflowDispatch, REDRIVE_SIGNAL, STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
 import { snapshotSchema } from './workflows/schema.ts';
 
@@ -198,4 +200,27 @@ export async function scopedGoalCli<Credential>(ingress: Pick<GoalIngress, 'oper
   const scope = ProductSchema.parse(parseJson(argv[1]));
   const context = await principals.resolve(credential, scope);
   return ingress.operatorCli(context, argv.slice(2), writeLine);
+}
+
+// Fresh-goal planning uses the committed create cursor as its Temporal fence.
+export function pilotPlanningFence(client: Client, created: Event, environmentId: string) {
+  const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection,
+    queryRejectCondition: 'NOT_OPEN' });
+  const pending = project(created, { kind: 'create' });
+  const key = workflowKey(environmentId, created.path);
+  return async (goal: string, lineage: string, sequence: number, token: string) => {
+    if (goal !== key || sequence !== pending.sequence || sequence !== 1
+        || token !== canonicalDigest({ ref: { goal, lineage }, before: { sequence: 0, token: null },
+          pending, phase: 'intake', wait: null, admission: false })) return false;
+    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
+      workflows.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY)).catch(() => null);
+    const state = snapshotSchema.safeParse(result).data;
+    return state?.goal === goal && state.lineage === lineage && state.phase === 'intake'
+      && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
+      && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
+      && !state.wait && !state.reasoning && !state.approvedReasoning && !state.reasoningTrigger
+      && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
+        && !state.recovery.readback && !state.recovery.through && !state.recovery.afterNotice
+        && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation));
+  };
 }

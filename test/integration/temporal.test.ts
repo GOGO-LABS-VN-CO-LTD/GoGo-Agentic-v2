@@ -153,6 +153,10 @@ void test('#245 G5 approved pilot task reaches durable dispatchability', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t));
 
+void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
+
 void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, true));
@@ -160,6 +164,31 @@ void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
 void test('G5 worker proof is denied on an upgraded deployment before explicit commission', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, false, true));
+
+void test('#331 G5 prepare binds a loopback planner settlement before critique', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'candidate'));
+
+void test('#331 G5 Owner approval rejects a revoked planner grant snapshot', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'revoked'));
+
+void test('#331 G5 restart retains an ambiguous planner reservation without a second call', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'lost'));
+
+void test('#331 G5 rejects a different served model before candidate custody', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'wrong-model'));
+
+void test('#331 G5 credential and switch refusals happen before provider start', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'preflight'));
+
+void test('#331 G5 restart settles a retained authenticated planner response once', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'observed'));
+
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },

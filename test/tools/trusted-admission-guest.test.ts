@@ -49,6 +49,8 @@ function guestFixture(t: TestContext) {
       preinstall: 'printf "lifecycle write\\n" > input.txt',
       precheck: 'touch "$HOME/precheck-ran"',
       check: 'git rev-parse HEAD && mkdir -p dist && cat input.txt > dist/result',
+      'test:it:a': 'printf "%s\\n" "${V2_TELEGRAM_PROCESS_TRACE:-unset}"',
+      'test:it:b': 'printf "%s\\n" "${V2_TELEGRAM_PROCESS_TRACE:-unset}"',
     },
   }));
   npm(['install', '--package-lock-only', '--ignore-scripts', '--offline', '--no-audit', '--no-fund']);
@@ -104,6 +106,24 @@ void test('TA2-F-01 installs and runs the gate with lifecycle hooks disabled and
   overwriteCopiedDag(fixture.work(), join(fixture.work(), 'dist', 'docs'));
   for (const path of ['', '.git', 'node_modules', 'input.txt', 'package.json', 'docs/inputs/approved-dag.txt']) {
     assert.equal(statSync(join(fixture.work(), path)).mode & 0o022, 0, path);
+  }
+});
+
+void test('the supervisor enables Telegram process tracing only for the opted-in PostgreSQL shard A', async t => {
+  for (const [script, optIn, expectedTrace] of [
+    ['test:it:a', true, '1'],
+    ['test:it:a', false, 'unset'],
+    ['test:it:b', true, 'unset'],
+  ] as const) {
+    await t.test(`${script} with trace opt-in ${optIn}`, t => {
+      const fixture = guestFixture(t);
+      writeFileSync(join(fixture.dir, 'command'), `${script}\n`);
+      if (optIn) writeFileSync(join(fixture.dir, 'telegram-process-trace'), '');
+      const result = fixture.run();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(fixture.status(), `admission-v1 ${fixture.sha} 0\n`);
+      assert.equal(readFileSync(join(fixture.dir, 'tap'), 'utf8'), `${expectedTrace}\n`);
+    });
   }
 });
 

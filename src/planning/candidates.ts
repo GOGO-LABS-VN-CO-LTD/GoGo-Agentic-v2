@@ -84,6 +84,14 @@ const PlannerReply = z.strictObject({
   candidate: Draft,
   alternatives: z.array(z.strictObject({ planId: id, reason: copy, draft: Draft })).max(8),
 });
+const PilotPlannerReply = PlannerReply.extend({ alternatives: z.tuple([]) });
+
+export function parsePilotDraft(input: unknown) {
+  const parsed = PilotPlannerReply.safeParse(input);
+  if (!parsed.success) return deny('invalid_planner_output');
+  return parsed.data;
+}
+
 type Draft = z.infer<typeof Draft>;
 type Repository = z.infer<typeof Repository>;
 type Manifest = z.infer<typeof EvidenceManifestSchema>;

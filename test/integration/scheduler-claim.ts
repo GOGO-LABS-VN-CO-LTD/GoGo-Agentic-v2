@@ -391,16 +391,12 @@ export async function schedulerClaimCases(t: TestContext, admin: ConnectionPool,
     const a = await f.claim([queue.planBinding], 'claim-a');
     assert.ok(a);
     assert.equal(a.path.taskId, 'task-0');
-    await queue.complete('task-0', { planDigest: canonicalDigest('stale-plan'), scopeEpoch: a.scopeEpoch });
-    await queue.complete('task-0', { planDigest: a.planDigest, scopeEpoch: a.scopeEpoch - 1 });
+    await assert.rejects(queue.complete('task-0', { planDigest: canonicalDigest('stale-plan'), scopeEpoch: a.scopeEpoch }), { code: '42501' });
+    await assert.rejects(queue.complete('task-0', { planDigest: a.planDigest, scopeEpoch: a.scopeEpoch - 1 }), { code: '42501' });
     assert.equal(await f.scheduler.admit(f.workerContext, a), true);
     assert.equal(await f.claim([queue.planBinding], 'before-completion'), null);
-    await queue.complete('task-0');
-    const b = await f.claim([queue.planBinding], 'claim-b');
-    assert.ok(b);
-    assert.equal(b.path.taskId, 'task-1');
-    assert.equal(await f.scheduler.admit(f.workerContext, b), true);
-    assert.equal(await f.scheduler.admit(f.workerContext, a), false, 'F-03 completed task admitted again');
+    await assert.rejects(queue.complete('task-0'), { code: '42501' });
+    assert.equal(await f.claim([queue.planBinding], 'claim-b'), null);
   });
   await t.test('#21/1.03 round robin while both queues retain eligible backlog', async sub => {
     const a = await f.queue('queue-a', [[], [], [], []]);

@@ -8,7 +8,7 @@ import { ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, DeliveryAttem
   RiskSchema } from '../contracts/domain.ts';
 import type { ActionIntent, DeliveryAttempt } from '../contracts/domain.ts';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
-import { ToolManifestSchema } from '../contracts/expansion.ts';
+import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
 import type { Grant, GrantRef, Resource, ToolManifest } from '../contracts/expansion.ts';
 import { deny, DomainDenial, EvidenceRefSchema, ExecutionIsolationSchema, id, sameRun } from '../contracts/scope.ts';
 import type { TaskPath } from '../contracts/scope.ts';
@@ -483,4 +483,116 @@ export class Effects {
     }
     return status;
   }
+}
+
+// Fresh-goal planning has no executable plan, scheduler claim or workload
+// lease. Its durable single-use planner lease is consumed by this transaction.
+export async function startPilotPlanner(input: {
+  broker: Pick<ConnectionBroker, 'run'>; policy: EffectsPolicy; context: TenantContext;
+  path: import('../contracts/scope.ts').PlanPath; taskId: string; revision: number; envelopeDigest: string;
+  manifestDigest: string; invocation: UsageInvocation; window: string; signal: AbortSignal;
+  check: (head: EffectReadout['head']) => Promise<boolean>;
+  recheck: (sql: Sql) => Promise<void>;
+}) {
+  const { broker, policy, context, path, taskId, revision, envelopeDigest, manifestDigest, invocation, signal } = input;
+  requireEffectsPolicy(policy);
+  requireContext(context, path.scope, context.scopeEpoch);
+  const { launcherTool, ROUTES, LAUNCH_MS } = await import('../reasoning/routes.ts');
+  const { reserveG3 } = await import('./benchmark.ts');
+  const route = ROUTES.synthesis;
+  const tool = launcherTool(route.provider);
+  const requested = { provider: route.provider, model: route.model, family: route.family };
+  if (invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis' || invocation.work.kind !== 'planning'
+      || invocation.work.goalId !== path.goalId || canonicalDigest(invocation.requested) !== canonicalDigest(requested)
+      || invocation.route !== route.ledger || canonicalDigest(invocation.scope) !== canonicalDigest(path.scope)) {
+    return deny('pilot_planner_turn_mismatch');
+  }
+  const reserve = apiReserveMicros(invocation) ?? deny('budget_reservation_unavailable');
+  const keys = goalKey(path);
+  const leaseId = canonicalDigest({ invocation: invocation.invocationId, envelopeDigest, manifestDigest });
+  const operation = 'effect.preplan_read';
+  const resource = { kind: 'tool', scope: path.scope, resourceId: tool.manifestId } as const;
+  const purpose = 'reason';
+  const request = await ingressRequest(policy, context, operation, resource, purpose, {
+    correlationId: invocation.invocationId, expectedRevision: revision,
+    approval: { path, taskId, planDigest: envelopeDigest },
+  });
+  const gate: EffectsPolicy['gate'] = policy.gate;
+  return broker.run(context, { purpose, action: 'read' }, async sql => {
+    const head = await lockGoal(sql, path);
+    if (head.revision !== revision || head.sequence !== revision || head.scope_epoch !== context.scopeEpoch
+        || head.plan_id !== null || head.admission_open || head.intake_digest || head.workflow_fenced || head.workflow_block
+        || head.recovery_readback || head.workflow_resume_sequence != null || head.workflow_needs_reconciliation
+        || head.workflow_terminal_pending || head.workflow_phase !== 'intake' || head.workflow_sequence !== revision
+        || !head.workflow_lineage || !head.workflow_key || !head.workflow_token) return deny('pilot_planning_fence');
+    const creation = (await sql.query(`SELECT (body->>'occurredAt')::timestamptz + interval '180 seconds' AS deadline
+      FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3) AND workflow_control->>'kind'='create'`,
+    [...keys, revision])).rows[0];
+    const planningDeadline = z.date().safeParse(creation?.deadline).data;
+    if (!planningDeadline || planningDeadline.getTime() <= Date.parse(await databaseTime(sql))) return deny('pilot_planning_deadline');
+    const pinned = await sql.query(`SELECT 1 FROM v2.pilot_planning_envelopes
+      WHERE (scope_id,goal_id,revision,envelope_digest,manifest_digest)=($1,$2,$3,$4,$5)`,
+    [...keys, revision, envelopeDigest, manifestDigest]);
+    if (pinned.rowCount !== 1) return deny('pilot_planner_envelope_changed');
+    const existing = await sql.query('SELECT 1 FROM v2.pilot_planner_turns WHERE scope_id=$1 AND goal_id=$2', [...keys]);
+    if (existing.rowCount) return deny('pilot_planning_reconciliation_required');
+    const manifest = await sql.query(`SELECT t.body, t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
+      USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled`,
+    [keys[0], tool.manifestId, tool.manifestVersion]);
+    const registered = ToolManifestSchema.parse(manifest.rows[0]?.body);
+    if (registered.approvalClass !== 'read_only' || !registered.enabled || registered.destination !== tool.destination
+        || registered.budgetScopeId !== input.window || canonicalDigest(registered.workspace) !== canonicalDigest(path.scope)
+        || canonicalDigest(registered.capability.resource) !== canonicalDigest(resource)
+        || registered.capability.action !== 'read' || !registered.capability.exportAllowed
+        || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
+        || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
+    await input.recheck(sql);
+    await reserveG3(sql, input.window, invocation, reserve);
+    const grant = request.grant;
+    const readGrant = async () => {
+      const stored = grant && (await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
+        [keys[0], grant.grantId, grant.revision, grant.revokeEpoch, resource.kind, resource.resourceId, operation])).rows[0]?.body;
+      const live = GrantSchema.safeParse(stored).data;
+      if (!live || live.kind !== 'direct' || live.capability.capabilityId !== tool.capabilityId
+          || !live.capability.exportAllowed || live.capability.action !== 'read' || live.capability.purpose !== purpose
+          || canonicalDigest(live.capability) !== canonicalDigest(registered.capability)) {
+        return deny('pilot_planner_grant');
+      }
+      await assertControlGrant(sql, live);
+      return live;
+    };
+    const decision = await gate.authorizeIn(sql, context, request,
+      { kind: 'attempt', attemptId: invocation.invocationId, leaseId, leaseEpoch: 1 }, {
+        load: async () => {
+          await readGrant();
+          return { approval: { kind: 'pilot_preplan', path, taskId, revision, scopeEpoch: context.scopeEpoch,
+            envelopeDigest, phase: 'plan', role: 'synthesis' } };
+        },
+      });
+    if (!decision.epoch) return deny('operation_not_authorized');
+    const epoch = decision.epoch;
+    return gate.withAuthorizedIn(sql, operation, decision, async token => {
+      gate.requireAuthorizedOperation(token, operation, resource, epoch);
+      if (!await transactionIO(() => input.check(head))) return deny('pilot_planning_fence');
+      const live = await readGrant();
+      signal.throwIfAborted();
+      const fenceDigest = canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
+        sequence: head.workflow_sequence, token: head.workflow_token });
+      const before = performance.now();
+      const result = await sql.query(`WITH timing AS (
+        SELECT clock_timestamp() AS started,
+          LEAST(v2.lock_g2_window($10), $11::timestamptz, $14::timestamptz,
+            clock_timestamp() + $12::integer * interval '1 millisecond') AS expires
+        WHERE v2.lock_g2_window($10) IS NOT NULL
+      )
+      INSERT INTO v2.pilot_planner_turns (scope_id,goal_id,invocation_id,actor_id,principal_id,revision,envelope_digest,
+        manifest_digest,fence_digest,lease_id,started_at,lease_expires_at)
+      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$13,started,expires FROM timing WHERE expires > started
+      RETURNING (extract(epoch FROM (lease_expires_at - started_at)) * 1000)::double precision AS remaining`,
+      [...keys, invocation.invocationId, context.principal.subject.actorId, context.principal.subject.principalId,
+        revision, envelopeDigest, manifestDigest, fenceDigest, input.window, live.expiresAt, LAUNCH_MS, leaseId, planningDeadline]);
+      if (result.rowCount !== 1) return deny('stale_lease_or_execution');
+      return before + z.number().parse(result.rows[0]?.remaining);
+    });
+  }, signal);
 }

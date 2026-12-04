@@ -514,3 +514,16 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   };
   return Object.assign(run, { prepare, cancelWaiter, relayNotices });
 }
+
+// The API call starts only after the fresh-goal effect and its reservation commit.
+export async function runPilotPlannerActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotPlanner>[0],
+  api: ApiTurn, prompt: string) {
+  if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
+  const { startPilotPlanner } = await import('../persistence/effects.ts');
+  const deadline = await startPilotPlanner(input);
+  const remaining = Math.floor(deadline - performance.now());
+  if (remaining <= 0) return deny('pilot_planning_deadline');
+  const signal = AbortSignal.any([input.signal, AbortSignal.timeout(remaining)]);
+  signal.throwIfAborted();
+  return api('synthesis', prompt, signal);
+}

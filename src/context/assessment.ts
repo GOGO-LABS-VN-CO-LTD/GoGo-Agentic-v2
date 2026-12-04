@@ -1,3 +1,4 @@
+import { githubTokenPattern, redactGithubTokens } from '../contracts/github.ts';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { AssumptionSchema, QuestionSchema } from '../contracts/domain.ts';
@@ -91,12 +92,14 @@ export function contextUnknowns(evidence: readonly Collected[], raw: ContextRequ
 // V1 goal-planner.validatePlannerQuestion feeds OwnerPromptStore.create.
 const invalidPlannerText = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>`]|https?:|@[\w_]+|\/goal-|(?:^|\s)(?:sudo|curl|bash|sh)\s/iu;
 const assignedSecret = /(?:password|secret|token|api[_-]?key)\s*[:=]\s*(\S+)/gi;
-const secretPatterns = [
-  /(?:sk-or-v1-|sk-ant-|github_pat_|ghp_|ghs_|xox[baprs]-)[\w-]+/gi,
+const otherSecretPatterns = [
+  /(?:sk-or-v1-|sk-ant-|xox[baprs]-)[\w-]+/gi,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
   /\b\d{8,}:\w{20,}\b/g,
   assignedSecret,
 ];
+
+const secretPatterns = [githubTokenPattern, ...otherSecretPatterns];
 
 export function containsSecret(value: string) {
   return secretPatterns.some(pattern => value.search(pattern) !== -1);
@@ -127,7 +130,7 @@ function overlapsSecret(bytes: Uint8Array, byteStart: number, quoteLength: numbe
 }
 
 function redactSecrets(value: string) {
-  return secretPatterns.reduce((redacted, pattern) => redacted.replace(pattern, '[REDACTED]'), value);
+  return otherSecretPatterns.reduce((redacted, pattern) => redacted.replace(pattern, '[REDACTED]'), redactGithubTokens(value, '[REDACTED]'));
 }
 
 function redactOutbound(value: string) {

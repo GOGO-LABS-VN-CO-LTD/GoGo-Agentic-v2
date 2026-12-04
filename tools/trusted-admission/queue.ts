@@ -171,7 +171,7 @@ export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Dec
 }
 
 export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string;
-  acknowledged?: { run: CheckRun; decision: Decision }; superseded?: boolean };
+  acknowledged?: { run: CheckRun; decision: Decision; highestGeneration?: number }; superseded?: boolean };
 
 /** The protected job already holds the writer slot. Fixture recovery can only confirm B. */
 export async function journalDuplicateFixture(

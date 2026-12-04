@@ -39,6 +39,7 @@ export type Ctx = {
 };
 type Canonical = { run: CheckRun; decision: Decision | null };
 type Recovery = { acknowledged: CheckRun; previous: CheckRun; decision: Decision };
+class SupersededRequest extends Error {}
 const retiredExternalId = 'retired';
 const duplicateFixtureLabel = 'trusted-admission-fixture';
 const acknowledgedCanonicalIds = new WeakMap<Ctx, number>();
@@ -128,21 +129,31 @@ function malformedResponse(error: unknown, phase: string, id: number | undefined
 }
 
 async function confirmSuccessor(ctx: Ctx, original: Decision, observed: CheckRun, held: Held): Promise<Decision | null> {
-  const first = parseDecision(observed.output.summary);
-  if (!first || first.generation <= original.generation || !sameSubject(first, ctx.subject)) return null;
-  const observedExpected = expectedRun(ctx, observed.id, first);
-  if (!matchesCanonicalReadBack(observedExpected, observed)) return null;
+  const observedDecision = (run: CheckRun) => {
+    const decision = parseDecision(run.output.summary);
+    if (!decision || decision.generation <= original.generation || !sameSubject(decision, ctx.subject) ||
+        !matchesCanonicalReadBack(expectedRun(ctx, observed.id, decision), run)) return null;
+    const ack = held.acknowledged;
+    if (ack?.run.id === run.id) ack.highestGeneration = Math.max(ack.highestGeneration ?? 0, decision.generation);
+    return decision;
+  };
+  const first = observedDecision(observed);
+  if (!first) return null;
 
   const { canonical } = await canonicalChecks(ctx);
   const [listed] = canonical;
-  if (canonical.length !== 1 || listed?.run.id !== observedExpected.id || listed.run.url !== observedExpected.url ||
+  const listedDecision = canonical.find(entry => entry.run.id === observed.id);
+  const newer = listedDecision && observedDecision(listedDecision.run);
+  if (canonical.length !== 1 || listed?.run.id !== observed.id || listed.run.url !== observed.url ||
       listed.run.external_id !== canonicalExternalId) return null;
 
   // LIST can be ahead of GET on the same ID. Confirm at least that generation.
   const next = listed.decision && listed.decision.generation > first.generation ? listed.decision : first;
   const expected = expectedRun(ctx, observed.id, next);
-  if (next !== first && !matchesCanonicalReadBack(expected, listed.run)) return null;
-  if (!matchesCanonicalReadBack(expected, await readWritten(ctx, observed.id, next, 'successor GET')) ||
+  if (next !== first && !newer) return null;
+  const back = await readWritten(ctx, observed.id, next, 'successor GET');
+  observedDecision(back);
+  if (!matchesCanonicalReadBack(expected, back) ||
       !hasDecisionSnapshot(await readOps(ctx), observed.id, next)) return null;
 
   if (next.admit) {
@@ -276,7 +287,7 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
   if (!request) throw new Error('Admission decision is missing its controller request');
   const fresh = async () => {
     await ctx.fresh();
-    if (!await ctx.isLatest(request)) throw new Error('Newer or ambiguous controller request');
+    if (!await ctx.isLatest(request)) throw new SupersededRequest('Newer or ambiguous controller request');
   };
   const ready = async () => {
     await fresh();
@@ -306,6 +317,13 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
       }
       return mismatch('canonical check changed', 'confirmation', expected, actual).message;
     }
+    if (freshness?.error instanceof SupersededRequest) {
+      const back = await readWritten(ctx, expected.id, decision, 'confirmation GET');
+      if (back.id === expected.id) {
+        const successor = await confirmSuccessor(ctx, decision, back, held);
+        if (successor) return successor;
+      }
+    }
     if (freshness) throw freshness.error;
     const latest = await ledger(ctx);
     const ops = history(await readOps(ctx));
@@ -329,7 +347,7 @@ async function recoverCanonical(ctx: Ctx, reason: string, held: Held): Promise<D
   const previous = ack.decision;
   const denied = { ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
     denial: reason, request: previous.request, pullRequest: previous.pullRequest,
-  }), generation: previous.generation + 1 };
+  }), generation: Math.max(previous.generation, ack.highestGeneration ?? 0) + 1 };
   const body = canonicalBody(denied);
   let back: CheckRun;
   for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {

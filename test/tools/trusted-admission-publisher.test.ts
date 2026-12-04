@@ -2246,7 +2246,7 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'decidedAt ove
   });
 }
 
-void test('pubmm F-01 confirmation keeps a valid newer request published after the first GET', async () => {
+void test('pubmm F-01 confirmation keeps a valid newer request despite stale LIST', async () => {
   const { ctx, checks } = setup();
   const current = receipt(false);
   const next = { ...current, controllerArtifact: { runId: 801, attempt: 1 } };
@@ -2259,12 +2259,16 @@ void test('pubmm F-01 confirmation keeps a valid newer request published after t
     patches.push(checkId);
     return update(checkId, body);
   };
+  const list = checks.list.bind(checks);
+  let stale: CheckRun | undefined;
+  checks.list = async (sha, name) => name === canonicalName('develop') && stale ? [stale] : list(sha, name);
   let latest = current.controllerArtifact;
   let successor: Decision | undefined;
   ctx.isLatest = request => Promise.resolve(request.runId === latest.runId);
   checks.get = async checkId => {
     const run = await get(checkId);
     if (checkId === id && run.conclusion === 'success' && !successor) {
+      stale = run;
       latest = next.controllerArtifact;
       successor = { ...decide(next, [], policy, subject, t0), generation: decisionOf(run).generation + 1 };
       await recordDecision(ctx, await update(id, canonicalBody(successor)), successor);
@@ -2321,10 +2325,12 @@ void test('pubmm F-02 a newer LIST denial blocks confirmation by a stale GET suc
 
   await assert.rejects(pub(ctx, current), /Canonical check read-back does not match the write/);
   assert.deepEqual(observations, [['GET', 3], ['LIST', 4], ['GET', 3]]);
-  assert.equal((await get(id)).conclusion, 'failure');
+  const canonical = await get(id);
+  assert.equal(canonical.conclusion, 'failure');
+  assert.ok(decisionOf(canonical).generation >= 4);
   const done = (await readOps(ctx)).at(-1)?.op;
   assert.ok(done?.type === 'done');
-  assert.equal(done.decision?.admit, false);
+  assert.deepEqual(done.decision, decisionOf(canonical));
 });
 
 for (const scenario of ['older', 'older until deadline', 'reordered JSON', 'successor deny', 'successor success',

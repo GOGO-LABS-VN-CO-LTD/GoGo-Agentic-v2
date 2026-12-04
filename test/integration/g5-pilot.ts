@@ -86,7 +86,7 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     } : { temporal };
     const configPath = await file(command + '.json', JSON.stringify({ ...config, ...overrides, ...inputs }));
     const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
-      pinPath, command, configPath], { timeout: 45_000 });
+      pinPath, command, configPath], { signal: t.signal });
     return JSON.parse(stdout) as Record<string, unknown>;
   } };
 }

@@ -457,7 +457,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     const appUrl = await check('app_dsn', () => dsn('app'));
     const doctorUrl = await check('doctor_dsn', () => dsn('doctor'));
     requireCheck(appUrl.host === doctorUrl.host && appUrl.pathname === doctorUrl.pathname, 'database_target');
-    const app = pool(appUrl.href);
+    const app = pool(appUrl.href, command === 'prepare' ? 3 : command === 'doctor' || command === 'commission' ? 1 : 2);
     if (command === 'doctor') {
       const readiness = await readPilotReadiness(config, app, pool(doctorUrl.href));
       const temporal = await readTemporal(config.temporal, pool, readPilotSecret, check);

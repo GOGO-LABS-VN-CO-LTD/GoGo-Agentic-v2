@@ -12,6 +12,7 @@ import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contra
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import type { PilotDispatchPorts } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotBriefEvidence, pilotProofAcceptance } from '../../src/entry/g5-pilot-planning.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
@@ -76,13 +77,21 @@ const controlGrant = { ...approvalGrant, grantId: 'pilot-control', capability: {
   resource: { scope: gogo, kind: 'goal' as const, resourceId: path.goalId },
 } };
 const ref = ({ grantId, revision, revokeEpoch }: Grant) => ({ grantId, revision, revokeEpoch });
-const proofTask = { ...task, path: taskPath, baseRevision: baseSha, repositoryId, allowedPaths: [write.file],
+const proof = pilotBriefEvidence(path, {
+  runId: dispatch.runId, content: dispatch.runId + '\n', baseSha, repositoryId, file: 'g5-proof.txt',
+  createdAt: dispatch.createdAt, expiresAt: dispatch.grantExpiresAt, owner,
+}).evidence.ref;
+const proofTask = { ...task, path: taskPath, baseRevision: baseSha, repositoryId, allowedPaths: [write.file], evidence: [proof],
+  commands: [{ commandId: 'verify-file', argv: ['test', '-s', write.file] }],
+  dod: [{ ...task.dod[0]!, dodId: 'proof-file', verificationCheckId: 'verify-file' }],
   allowedActions: [agent, repo].map(grant => ({ capability: grant.capability, grant: ref(grant), tool: null,
     argumentsDigest: grant === repo ? sandboxPublishArguments(write, pilotTarget.repositoryId)
       : canonicalDigest({ write, agentId: dispatch.agentId }) })) };
-const basePlan = { ...planAuthority().plan, path, requestedBy: worker, tasks: [proofTask],
+const basePlan = { ...planAuthority().plan, path, requestedBy: worker, tasks: [proofTask], evidence: [proof],
   approvalCapabilityId: dispatch.approvalCapabilityId };
 const plan = { ...basePlan, planning: { ...planningMetadata(basePlan),
+  checks: [{ taskId: taskPath.taskId, bindings: [{ dodId: 'proof-file', commandId: 'verify-file',
+    owner, environmentId: config.environmentId, acceptance: [{ assertionId: pilotProofAcceptance, evidence: proof }] }] }],
   repositories: [{ repositoryId, installationId: String(pilotTarget.installationId) }] } };
 const goal = { version: 1, path: { scope: gogo, goalId: path.goalId }, owner, environmentId: config.environmentId,
   phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt: start };
@@ -119,7 +128,8 @@ const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests: () => assert.fail('unexpected plan construction') },
-  planInputs: () => assert.fail('unexpected plan construction'), attestPlan: () => assert.fail('unexpected plan write'),
+  planCandidate: () => assert.fail('unexpected plan construction'),
+  validateCandidate: () => assert.fail('unexpected plan validation'), attestPlan: () => assert.fail('unexpected plan write'),
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
   attempt: {
     provision: (binding: ExecutionIsolation) => { isolation = binding; return Promise.resolve(); },
@@ -142,10 +152,12 @@ configurePilotDispatch({
   cancelGrant: () => Promise.resolve(ports.grant),
 });
 
-function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review', policy = rolePolicy, pinKey = ownerKey.publicKey) {
+function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'missing-acceptance',
+  policy = rolePolicy, pinKey = ownerKey.publicKey) {
   let revoked = false;
   let revokeAfterClaim = false;
-  let goals = setup === 'empty' ? 0 : 1;
+  const noGoal = setup === 'empty' || setup === 'missing-acceptance';
+  let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
   const receiptRows = new Map<string, Record<string, unknown>>();
   let workerSession = workerContext;
@@ -239,7 +251,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('v2.owner_reviews')) return parameters?.[2] === reviewId
           ? [{ body: ticket, consumed: responses > 0 ? reviewId : null }] : [];
-        if (statement.includes('v2.goal_heads')) return setup === 'empty'
+        if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
           scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered', workflow_sequence: 3,
           workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval' }];
@@ -290,8 +302,17 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       return Promise.resolve({ event: { kind: 'approval' } });
     }
     goals++;
+    if (setup === 'missing-acceptance') return Promise.resolve({ event: {
+      version: 1, eventId: 'create', path: goal.path, kind: 'goal_phase', commandId: 'create', sequence: 1,
+      correlationId: 'create', scopeEpoch: epoch, occurredAt: new Date().toISOString(), reference: proof,
+    } });
     throw create;
   });
+  if (setup === 'missing-acceptance') t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
+    effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest, budgetPolicyDigest: plan.budgetPolicyDigest,
+    review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
+      readEvidence: () => assert.fail('unexpected review readback') },
+  }));
   t.mock.method(PolicyGate.prototype, 'checkIn', () => Promise.resolve());
   t.mock.method(PolicyGate.prototype, 'authorizeIn', () => Promise.resolve());
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };

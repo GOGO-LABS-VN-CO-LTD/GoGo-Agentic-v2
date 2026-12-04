@@ -26,4 +26,4 @@ if [ "${1:-}" = cancel-attempt ]; then
   unset G5_DISPATCH_SERVICES
 fi
 unset NODE_OPTIONS
-exec node --import tsx --import ./tools/g5-pilot-preload.ts tools/g5-pilot.ts "$@"
+exec node --import tsx --import ./tools/g5-pilot-host-preload.ts tools/g5-pilot.ts "$@"

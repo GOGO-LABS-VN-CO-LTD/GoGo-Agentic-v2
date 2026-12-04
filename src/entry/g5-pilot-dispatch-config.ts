@@ -1,11 +1,14 @@
 import type { z } from 'zod';
-import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
+import type { Approval } from '../contracts/domain.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { ExecutionIsolationSchema, PlanPath, Product } from '../contracts/scope.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import type { sandboxGitHubReadback } from '../execution/adapter.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
+import type { EffectsPolicy } from '../persistence/effects.ts';
+import type { PlanCandidate } from '../planning/candidates.ts';
+import type { PilotEnvelope } from './g5-pilot-planning.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ConnectionBroker, ConnectionPool } from '../persistence/postgres.ts';
 import type { CritiqueAuthority, CritiqueDispatch } from '../planning/critique.ts';
@@ -13,7 +16,14 @@ import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { G5Manifest, G5WorkerClaims } from './g5-attempt-contracts.ts';
 
 type DirectGrant = Extract<Grant, { kind: 'direct' }>;
-type PlanInputs = Pick<PlanVersion, 'planning' | 'evidence' | 'pinnedModels' | 'skillDigests'>;
+export type PilotPlanRequest = {
+  envelope: PilotEnvelope;
+  revision: number;
+  signal: AbortSignal;
+  workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
+};
+export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;
+  file: 'g5-proof.txt'; createdAt: string; expiresAt: string; owner: TenantContext['principal']['subject'] }>;
 
 export type PilotAttemptPorts = {
   provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;
@@ -27,21 +37,22 @@ type PilotAuthorities = {
   authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
   };
-  planInputs: (context: TenantContext, task: PlanTask) => Promise<PlanInputs>;
+  planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;
+  validateCandidate: (context: TenantContext, request: PilotPlanRequest, candidate: PlanCandidate) => Promise<void>;
 };
 
 export type PilotDispatchPorts = PilotAuthorities & {
-  attestPlan: (context: TenantContext, plan: PlanVersion) => Promise<void>;
+  attestPlan: (context: TenantContext, candidate: PlanCandidate, request: PilotPlanRequest) => Promise<void>;
   notifyWorkflow: OwnerNoticeReceiver;
   attempt?: PilotAttemptPorts;
 };
 
-export type PilotPlanningServices = Pick<PilotAuthorities, 'intake' | 'planInputs'> & {
+export type PilotPlanningServices = Pick<PilotAuthorities, 'intake' | 'planCandidate' | 'validateCandidate'> & {
   authority: Omit<PilotAuthorities['authority'], 'approvalGrant'>;
-  critique: {
+  critique?: {
     collector: Pick<ContextCollector, 'use'>;
-    dispatch: CritiqueDispatch;
-    authority(context: TenantContext, plan: PlanVersion): Promise<CritiqueAuthority>;
+    dispatch?: CritiqueDispatch;
+    authority(context: TenantContext, candidate: PlanCandidate, request: PilotPlanRequest): Promise<CritiqueAuthority>;
   };
 };
 
@@ -59,7 +70,20 @@ export type PilotDispatchHost = PilotCustodyHost & {
   observer: ConnectionPool;
   provision(): Promise<ConnectionPool>;
   critiqueLedger(): Promise<{ reader: Pick<ConnectionBroker, 'run'>; writer: Pick<ConnectionBroker, 'run'> }>;
+  planning: Omit<PilotPlanningHost, 'grant' | 'plannerGrants' | 'approvalCurrent' | 'scope' | 'environmentId' | 'plan'> & {
+    approvalCurrent(approval: Approval, grant: DirectGrant): Promise<boolean>;
+  };
   issuerSignature: NonNullable<PilotAttemptPorts['sign']>;
+};
+
+export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'> & {
+  brief: PilotBrief;
+  builderGrants: readonly DirectGrant[];
+  plannerGrants: Readonly<Record<'effect.preplan_read' | 'evidence.read' | 'evidence.export', DirectGrant | undefined>>;
+  briefCurrent(): Promise<boolean>;
+  grant: IngressPolicy['grant'];
+  approvalCurrent(approval: Approval): Promise<boolean>;
+  principal(context: TenantContext): { broker: Pick<ConnectionBroker, 'run'>; gate: EffectsPolicy['gate'] & IngressPolicy['gate'] };
 };
 
 export class PilotBlocked extends Error {}
@@ -84,7 +108,7 @@ type Deployment = {
   cancelGrant(host: PilotCustodyHost): Promise<IngressPolicy['grant']>;
 };
 let deployment: PilotDispatchPorts | Deployment | undefined;
-let planning: ((host: Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'>) => Promise<PilotPlanningServices>) | undefined;
+let planning: ((host: PilotPlanningHost) => Promise<PilotPlanningServices>) | undefined;
 
 export function configurePilotDispatch(input: PilotDispatchPorts | Deployment) {
   if (deployment) throw new Error('pilot_dispatch_already_configured');
@@ -100,7 +124,7 @@ export function configurePilotPlanning(input: NonNullable<typeof planning>) {
   planning = input;
 }
 
-export async function pilotPlanningServices({ scope, environmentId, plan }: PilotDispatchHost) {
+export async function pilotPlanningServices(host: PilotPlanningHost) {
   requirePilot(planning, 'planning_services');
-  return permitted('planning_services', () => planning!({ scope, environmentId, plan }));
+  return permitted('planning_services', () => planning!(host));
 }

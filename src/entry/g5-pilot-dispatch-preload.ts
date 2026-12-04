@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
-import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
 import { githubToken } from '../contracts/github.ts';
 import { digest, id, PlanPathSchema, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
@@ -58,7 +58,9 @@ async function custodyGrants(host: PilotCustodyHost) {
 
 function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): IngressPolicy['grant'] {
   return (context, { operation }) => {
-    const grant = grants[operation];
+    const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
+      : operation === 'evidence.export' ? grants.ownerEvidenceExport : undefined;
+    const grant = context.principal.role === 'owner' && reviewGrant ? reviewGrant : grants[operation];
     // PostgreSQL PolicyGate resolves this reference again with live authority.
     return Promise.resolve(grant && sameSubject(grant.grantee, context.principal.subject) ? GrantRefSchema.parse({
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
@@ -107,27 +109,39 @@ async function requireSandboxHost(host: PilotCustodyHost) {
 
 async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   await requireSandboxHost(host);
-  const planning = await pilotPlanningServices(host);
   const grants = await permitted('grant_lookup', () => custodyGrants(host));
+  const grant = grantLookup(grants);
+  const planning = await pilotPlanningServices({ scope: host.scope, environmentId: host.environmentId, plan: host.plan,
+    ...host.planning, grant,
+    plannerGrants: { 'effect.preplan_read': grants['effect.preplan_read'], 'evidence.read': grants['evidence.read'],
+      'evidence.export': grants['evidence.export'] },
+    async briefCurrent() {
+      await requireSandboxHost(host);
+      return host.planning.briefCurrent();
+    },
+    approvalCurrent: approval => grants.approvalGrant
+      ? host.planning.approvalCurrent(approval, grants.approvalGrant)
+      : Promise.resolve(false),
+  });
   return {
-    grant: grantLookup(grants),
+    grant,
     intake: planning.intake,
     authority: {
       ...planning.authority,
       approvalGrant: path => Promise.resolve(samePlan(path, host.plan) ? grants.approvalGrant : undefined),
     },
-    planInputs: planning.planInputs,
-    async attestPlan(context, plan) {
+    planCandidate: planning.planCandidate,
+    validateCandidate: planning.validateCandidate,
+    async attestPlan(context, candidate, request) {
       const critique = planning.critique;
-      requirePilot(critique?.collector && typeof critique.dispatch?.run === 'function'
-        && typeof critique.authority === 'function', 'plan_critique');
+      requirePilot(critique?.collector && typeof critique.authority === 'function', 'plan_critique');
+      const authority = await critique.authority(context, candidate, request);
+      requirePilot(typeof critique.dispatch?.run === 'function', 'plan_critique');
       const { reader, writer } = await host.critiqueLedger();
       const ledger = new PostgresCritiqueLedger(reader, writer);
-      const authority = await critique.authority(context, plan);
       const critic = new PlanCritic(ledger, critique.collector, critique.dispatch,
         () => Promise.reject(new Error('pilot_finding_closure_requires_new_run')));
-      const result = await critic.review(context, { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) },
-        authority, AbortSignal.timeout(120_000));
+      const result = await critic.review(context, candidate, authority, AbortSignal.any([request.signal, AbortSignal.timeout(120_000)]));
       requirePilot(result.kind === 'reviewed' && result.ready, 'plan_critique');
     },
     async notifyWorkflow(notice) {

@@ -462,6 +462,11 @@ void test('F-02 prepare blocks missing plan.admit with zero Goals', async t => {
   assert.equal(result.message, 'plan.admit');
 });
 
+void test('#334 prepare blocks a planning service that omits the pinned proof acceptance', async t => {
+  const pilot = fixture(t, 'missing-acceptance');
+  await assert.rejects(pilot.prepare(), blocked('pilot_brief_acceptance'));
+});
+
 void test('F-03 prepare refuses a shorter configured expiry for the same run', async t => {
   const pilot = fixture(t, 'retry');
   await assert.rejects(pilot.prepare(), pilot.create);

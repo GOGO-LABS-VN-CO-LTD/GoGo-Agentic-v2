@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, pbkdf2Sync, sign } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -25,6 +25,30 @@ const temporal = {
   configFile: '/unused/production.yaml', serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
   frontendAddress: '127.0.0.1:7233', persistence: { version: '1.1' }, visibility: { version: '1.1' },
 };
+
+void test('#331 host wrapper starts a workflow thread without reloading CLI services', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'g5-host-worker-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dispatch = await realpath('src/entry/g5-pilot-dispatch-preload.ts');
+  const services = join(dir, 'services.mjs');
+  await writeFile(join(dir, 'worker.cjs'), "require('node:worker_threads').parentPort.postMessage('worker ready');\n");
+  await writeFile(services, [
+    "import { once } from 'node:events';",
+    "import { isMainThread, Worker } from 'node:worker_threads';",
+    "if (!isMainThread) throw new Error('CLI services loaded by workflow thread');",
+    "const worker = new Worker(new URL('./worker.cjs', import.meta.url));",
+    "const [message] = await once(worker, 'message');",
+    "console.log(message);",
+  ].join('\n'));
+  const result = spawnSync('/bin/sh', ['deploy/g5/host/g5-pilot.sh'], {
+    env: { ...process.env, G5_DISPATCH_PRELOAD: dispatch, G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(dispatch)),
+      G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
+    encoding: 'utf8', timeout: 15_000,
+  });
+  assert.equal(result.stdout.trim(), 'worker ready', result.stderr);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^usage$/mu);
+});
 
 void test('Fable F-01 rejects external DSNs, parser overrides and external Temporal probes', () => {
   for (const host of ['127.0.0.1', 'localhost', '[::1]']) {

@@ -7,7 +7,8 @@ configurePilotDispatch({
   grant: unexpected,
   intake: emptyGoalIntake,
   authority: { approvalGrant: unexpected, reviewExecution: unexpected, resolvePlanDigests: unexpected },
-  planInputs: unexpected,
+  planCandidate: unexpected,
+  validateCandidate: unexpected,
   attestPlan: unexpected,
   notifyWorkflow: unexpected,
 });

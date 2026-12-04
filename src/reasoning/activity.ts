@@ -548,10 +548,15 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   const stopped = new AbortController();
   const remaining = Math.max(0, Math.floor(lease.deadline - performance.now()));
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
+  let startFenceDenied = false;
   const checkLease = async (signal: AbortSignal, dispatch = false) => {
     signal.throwIfAborted();
     if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
-    await checkStart(signal, dispatch);
+    try { await checkStart(signal, dispatch); }
+    catch (error) {
+      startFenceDenied = true;
+      throw error;
+    }
     signal.throwIfAborted();
   };
   let checking = false;
@@ -576,6 +581,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
       output: null,
       receipt: { ...lost, raw: { source: 'unavailable' as const, reason: 'not_reported' as const } },
       neverStarted: true as const,
+      ...(startFenceDenied ? { startFenceDenied: true as const } : {}),
     } : undefined;
     return { lease, observation, stopped: clean, error: reason };
   } finally {

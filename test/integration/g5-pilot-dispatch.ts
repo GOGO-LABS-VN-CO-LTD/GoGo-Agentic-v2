@@ -751,6 +751,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.match(String(await prepare()), /BLOCKED plan_critique/u);
           } else if (mode === 'wrong-model') {
             assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'final-evidence') {
+            const denied = await query(`SELECT u.body->>'outcome' AS outcome FROM v2.pilot_critic_turns c
+              JOIN v2.usage_ledger u USING (scope_id,invocation_id)
+              WHERE c.scope_id=$1 AND c.slot='architecture' AND u.kind='settlement'`, [key]);
+            assert.deepEqual(denied.rows, [{ outcome: 'failed' }]);
+            await query(`UPDATE v2.source_acl SET export_allowed=true
+              WHERE scope_id=$1 AND brain_id='g5-pilot-planning'`, [key]);
+            assert.match(String(await prepare()), /BLOCKED plan_critique/u);
           } else if (mode === 'cleanup-pending') {
             const pending = await query('SELECT lease_closed,observation FROM v2.pilot_critic_turns WHERE scope_id=$1', [key]);
             assert.deepEqual(pending.rows, [{ lease_closed: false, observation: null }]);

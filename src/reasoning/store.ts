@@ -707,7 +707,9 @@ export class PilotPlannerStore {
 
 const PilotCriticObservation = PilotObservation.omit({ billedUsd: true }).extend({
   neverStarted: z.literal(true).optional(),
-}).refine(value => !value.neverStarted || (value.output === null && value.receipt.raw.source === 'unavailable'
+  startFenceDenied: z.literal(true).optional(),
+}).refine(value => !value.startFenceDenied || value.neverStarted)
+  .refine(value => !value.neverStarted || (value.output === null && value.receipt.raw.source === 'unavailable'
   && value.receipt.raw.reason === 'not_reported' && value.receipt.served === null));
 type PilotCriticObservation = z.infer<typeof PilotCriticObservation>;
 
@@ -790,7 +792,7 @@ export class PilotCriticStore {
       const bytes = await transactionIO(() => this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
         receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest)));
       if (sha256(bytes) !== stored.digest) return deny('critique_readback_mismatch');
-      const { receipt, output, neverStarted } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+      const { receipt, output, neverStarted, startFenceDenied } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
       if (receipt.raw.source === 'claude_result' ? receipt.raw.eventId !== row.session_id : row.session_id !== null) {
         return deny('critique_readback_mismatch');
       }
@@ -808,6 +810,7 @@ export class PilotCriticStore {
         ...expected, recordedAt: record.recordedAt, cost: 'billingPeriod' in expected.cost
           ? { ...expected.cost, billingPeriod: record.recordedAt.slice(0, 7) } : expected.cost,
       })) return deny('critique_readback_mismatch');
+      if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
       if (!exact) return { kind: 'unavailable' as const, reason: receipt.raw.source === 'claude_result'
         ? 'independent_family_unverified' as const : 'provider_unavailable' as const };
       if (record.outcome !== 'succeeded' || receipt.raw.source !== 'claude_result') {

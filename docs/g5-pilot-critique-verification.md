@@ -1,7 +1,7 @@
 # Kiểm chứng PR2 #332
 
 Base sau rebase `939678a912d1229b451e54be5dd2be0d705f878a` (PR1 #334).
-Head CI của #337 là `36b2826a2b76f3136af3d13b52b0c53dc22e756b`. Kết quả cục bộ bên dưới dùng worktree có patch trên head này.
+Head CI của #337 là `f239fac3d3139fc53ad6cd0f3ec29847d8cbf289`.
 
 ## RED và PASS cục bộ
 
@@ -56,29 +56,37 @@ kiểm đúng một planner request, settlement, một Goal và zero plan, appro
 claim khi caller trả `BLOCKED plan_critique`. Những số đếm này đến từ
 assertion của test. [Admission Temporal PR1](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/47360765125/job/145137678119) · [Kiểm chứng tree sau squash](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/47367700708/job/145161888471) · [Assertion PR1](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/blob/939678a912d1229b451e54be5dd2be0d705f878a/test/integration/g5-pilot-dispatch.ts#L615)
 
-Trên `36b2826`, TAP ghi ca caller #331 `ok 12`, `critic-closed` `ok 18`
-và `critic-pass` `ok 19`. Ca đóng gate có zero critic start, settlement,
-verdict và plan. Ca thành công có bốn start, bốn settlement, bốn verdict
-và một plan. Job sau đó trả mã 1 do cả file chạm timeout 540 giây. Lane
-PostgreSQL dừng ở assertion liệt kê ba bảng migration 0062 còn thiếu trong
-ma trận. [Temporal #337](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/47377299356/job/145196064813) · [PostgreSQL #337](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/47377299356/job/145196065052)
+Trên `f239fac`, log CI `dev/handoffs/agentic-v2/night/ci337b-fail.log`
+ghi đúng `CANDIDATE_SHA` ở dòng 27. Caller #331 qua ở dòng 4794
+(`ok 27`). Qua pinned shell, `critic-closed` dừng sau planner settlement
+với zero critic start và plan (`ok 1`, dòng 43). `critic-pass` có bốn
+start, bốn settlement, bốn verdict và một plan (`ok 2`, dòng 50).
 
-### Kiểm chứng patch cục bộ trên `36b2826`
+F-04 qua trên cùng head. `critic-relay` nhận `BLOCKED workflow_notice_inbox`
+khi thiếu thư mục. Sau deadline, hai lần relay trả 1 rồi 0, giữ cùng
+event ID và ghi ACK (`ok 15`, dòng 238). Tổng cộng 14/15 ca #332 qua.
+Ca đỏ duy nhất là `critic-final-evidence` (`not ok 13`, dòng 127).
+CI ghi hai reservation, hai settlement, một verdict và một notice thừa.
+SHA-256 của log là `3643446805e2f0aa23c64d4feadec7b2ba5b79dd498e15c05b5a3fbd04e929d7`.
+[Assertion caller và critic tại f239fac](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/blob/f239fac3d3139fc53ad6cd0f3ec29847d8cbf289/test/integration/g5-pilot-dispatch.ts#L714)
 
-- Trên PostgreSQL 17.5 nhúng (PGlite, pgvector), I-MTX-1 qua 4.444 ô
-  dưới `v2_app`, gồm ba bảng critic và kiểm tra tập cột INSERT/UPDATE.
-  Migration từ cut 061 tới 062 giữ nguyên history cũ, thêm đúng digest của
-  0062 và giữ nguyên history khi chạy lại recovery và migration đầy đủ.
-- Phép thử riêng gọi relay production với outbox trong PostgreSQL nhúng
-  và inbox trên filesystem. Khi thiếu thư mục, relay trả
-  `workflow_notice_inbox` và ACK còn trống. Sau khi tạo thư mục, hai lần
-  relay trả 1 rồi 0. Inbox có đúng một file mang event ID ban đầu và
-  database đã ghi ACK.
-- 170 regression test qua. `typecheck`, `lint`, `build` và năm script
-  `check:*` qua. Lượt chạy riêng `critic-relay` qua pinned shell vẫn bị
-  chặn tại `Network.start()` vì Testcontainers không truy cập được Docker.
-  Bộ 15 ca #332 hiện chạy trong file riêng, cùng script lifecycle và các
-  timeout cũ. Kết quả end-to-end của patch cần lane có Docker và Temporal.
+### Kiểm chứng patch cục bộ trên `f239fac`
+
+- Phép thử tập trung dùng cùng fixture trên head gốc và worktree có patch.
+  Fixture cấp lease và ném `EvidenceFailure('evidence_denied')` ở lần kiểm
+  cuối trước provider start. Activity, mã hóa observation, settlement và
+  readback dùng mã production với PostgreSQL 17.5 nhúng. Head gốc trả
+  `unavailable`. Với patch, provider start bằng 0, hai lần readback đều
+  trả `invalid_input` và ledger có đúng một settlement `failed` cho slot này.
+- Ma trận I-MTX-1 qua 4.444 ô dưới `v2_app`, gồm ba bảng migration 0062
+  và quyền INSERT/UPDATE theo cột. Recovery 061 → 062 giữ history cũ,
+  thêm đúng digest 0062 và chạy lại idempotent. Phép thử relay riêng qua
+  cả bước thiếu inbox, phát lại cùng event và ghi ACK.
+- 201 regression test qua. `typecheck`, `lint`, `build` và năm script
+  `check:*` qua. Ca tích hợp `critic-final-evidence` bổ sung kiểm tra
+  settlement `failed` và replay sau khi phục hồi export ACL. Lượt chạy
+  15 ca #332 cục bộ dừng ở `Network.start()` vì Testcontainers thiếu
+  Docker runtime. Kết quả end-to-end sau patch còn chờ lane Temporal.
 
 Host proof trên Mac mini và ma trận custody chín phép thử ở trạng thái
 **BLOCKED** cho tới khi có runtime, credential và witness đã duyệt.

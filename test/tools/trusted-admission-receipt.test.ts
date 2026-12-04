@@ -208,7 +208,7 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   const gates = fixture().context.policy.roster.filter(gate => gate.kind === 'tap');
   assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
   for (const shard of integrationShards) {
-    if (shard.kind !== 'temporal' && shard.kind !== 'g5') continue;
+    if (shard.kind === 'launcher') continue;
     assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
@@ -216,18 +216,20 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   }
 });
 
-void test('TA1-F-01 rejects a full run missing only the Brain shard', t => {
-  const f = fixture();
-  const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== 'integration-temporal-brain').map(({ name }) => name)];
-  retainEvidenceJobs(f, successfulSlots);
-  assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
-  t.diagnostic(`successfulSlots=${successfulSlots.join(',')}`);
-  assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+void test('TA1-F-01 rejects a full run missing either PostgreSQL slot or the Brain shard', t => {
+  for (const missing of ['integration-postgres-a', 'integration-postgres-b', 'integration-temporal-brain']) {
+    const f = fixture();
+    const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== missing).map(({ name }) => name)];
+    retainEvidenceJobs(f, successfulSlots);
+    assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
+    t.diagnostic(`missingSlot=${missing}`);
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+  }
 });
 
 void test('TA1-F-04 rejects a one-shard matrix accepted by the legacy integration aggregate', t => {
   const f = fixture();
-  const matrix = integrationShards.filter(shard => shard.kind === 'postgres');
+  const matrix = integrationShards.filter(shard => shard.name === 'integration-postgres-a');
   assert.equal(matrix.length, 1);
   const slots = matrix.map(({ name }) => name);
   retainEvidenceJobs(f, ['v2', ...slots]);
@@ -297,7 +299,7 @@ void test('M2 rejects a successful display step without the policy minimum', asy
   assert.ok(observation?.kind === 'tap');
   observation.directPassed = 41;
   f.repackResult();
-  await expectDenied(t, f, /Suite observation/, 'integration-postgres');
+  await expectDenied(t, f, /Suite observation/, 'integration-postgres-a');
 });
 
 void test('M2 requires the assigned job and step, actual execution, correct suite and combined launcher case', () => {
@@ -337,11 +339,11 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const f = fixture();
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
-    'v2', 'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'v2', 'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 9);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 10);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);

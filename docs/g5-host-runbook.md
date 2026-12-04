@@ -509,4 +509,4 @@ Output thành công chứa deployment, hai subject, signed head, số receipt th
 
 Khi dừng, quiesce worker rồi stop Temporal frontend và PostgreSQL. Giữ PGDATA của cả ba database, rendered config, denial log, witness và HMAC key. Khi resume, dùng cùng release pin, chạy lại schema script và `doctor`. Nghiệm thu host thật thuộc Owner.
 
-Suite PostgreSQL + pgvector giữ timeout tổng 15 phút. Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.
+Suite PostgreSQL + pgvector của `integration-postgres-a` (`npm run test:it:a`) giữ timeout 15 phút. Suite G5 cancellation và publication chạy ở `integration-postgres-b` (`npm run test:it:b`). Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.

@@ -49,6 +49,7 @@ import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-
 import { fields } from './temporal-fixture.ts';
 import { pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { g5CliReadback, prepareG5CliCustody } from './fixtures/g5-entry-readback.ts';
+import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 
 const claimUpgradeDispositions = {
   leased_claim_upgrade: 'leased', cancelled_claim_upgrade: 'cancelled', released_claim_upgrade: 'released',
@@ -132,7 +133,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const treeParent = subprocess ? join(root, 'work', 'tenant') : tenantRoot;
   mkdirSync(treeParent, { recursive: true });
   const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: baseBranch, tenantRoot,
-    worktreeRoot: join(treeParent, 'trees'), credentialRef: 'gogo-credential', allowedPaths: [file] });
+    worktreeRoot: join(treeParent, 'trees'), credentialRef: subprocess ? 'g5-sandbox-app' : 'gogo-credential', allowedPaths: [file] });
   const { repositoryId, baseOid: baseSha, canonicalRef: baseRef, worktreeId } = workspaceSpec;
   const claimRequestId = 'g5-schedule';
   const pilotPath = pilotPlanPath({ scope: gogo }, runId);
@@ -235,7 +236,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const verify = ({ externalId, sessionId }: { externalId: string; sessionId: string }) =>
     Promise.resolve({ externalId, channel: 'worker' as const, sessionId });
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, verify);
-  const binding = { version: 1, scope: gogo, queueId: 'queue-1', credentialId: 'gogo-credential',
+  const binding = { version: 1, scope: gogo, queueId: 'queue-1', credentialId: workspaceSpec.credentialRef,
     repositoryId, worktreeId: request.worktreeId, leaseId: request.leaseId };
   await withConnection(admin, client => transaction(client, async sql => {
     for (const parent of [organization, workspace, gogo]) {
@@ -369,13 +370,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     folder(state);
     folder(join(root, '.codex'));
     writeFileSync(join(root, '.codex', 'auth.json'), '{"fixture":"codex-auth"}', { mode: 0o600 });
-    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const installation = fixtureInstallation();
     const { privateKey: signingKey, publicKey } = generateKeyPairSync('ed25519');
     await provision(admin, async sql => {
       await sql.query('INSERT INTO v2.g5_worker_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
         [fixtureDeployment.environmentId, g5WorkerSpkiDigest(publicKey), publicKey.export({ format: 'der', type: 'spki' })]);
     });
-    const key = save('app.pem', privateKey.export({ format: 'pem', type: 'pkcs8' }));
     const input = save('request.json', JSON.stringify(request));
     const effects = join(root, 'effects.json');
     const manifest = { request, workspace: workspaceSpec, subject: worker,
@@ -410,7 +410,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_DOCKER_BINARY: join(root, 'fixture-docker'), G5_COLIMA_BINARY: join(root, 'fixture-colima'),
       G5_DAEMON_ID: 'daemon-1', G5_BOOT_ID: bootId, G5_HOST_ID: 'g5-fixture', G5_EGRESS_PREFIX: 'g5-fixture',
       G5_WORKLOAD_IMAGE: image, G5_EGRESS_IMAGE: `sha256:${'b'.repeat(64)}`,
-      G5_GITHUB_PRIVATE_KEY_PATH: key, G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
+      G5_GITHUB_TOKEN_PATH: save('installation.json', installation.bundle()),
+      G5_GITHUB_RECEIPT_PUBLIC_KEY: save('installation.pub', installation.pin),
+      G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
       G5_GITHUB_REPOSITORY_ID: '1476144936', G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
     };
     const preload = './src/entry/g5-host-preload.ts';
@@ -425,6 +427,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.doesNotMatch(child.stdout + child.stderr, secret);
       const recorded = readFileSync(effects, 'utf8');
       assert.doesNotMatch(recorded, secret);
+      const journalData = readFileSync(join(journalRoot, 'denials.jsonl'), 'utf8') + readFileSync(journalWitness, 'utf8');
+      for (const output of [child.stdout + child.stderr, recorded, journalData, JSON.stringify([argv, childEnv])]) {
+        assert.equal(output.includes(fixtureToken) || output.includes(fixtureBasic), false, 'installation credential leaked');
+      }
       const { launches, pushes, pulls, sha, probeCounts, workload, workloadMounts } = JSON.parse(recorded) as {
         launches: number; pushes: number; pulls: number; sha: string; probeCounts: number;
         workload: string[]; workloadMounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
@@ -461,7 +467,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         G5_DAEMON_ID: 'daemon-other', G5_DOCKER_SOCKET: 'unix:///fixture/docker.sock', G5_CREDENTIAL_REF: 'other',
         G5_CREDENTIAL_TENANT: canonicalDigest(productB),
         G5_PG_CONFIG_PATH: save('bad-pg.json', JSON.stringify({ url: appUri.replace('g5_exec_app', 'v2_provision') })),
-        G5_GITHUB_PRIVATE_KEY_PATH: save('bad.pem', 'invalid pem'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
+        G5_GITHUB_TOKEN_PATH: save('bad-token.json', '{}'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
         G5_POLICY_PATH: save('wrong-policy.json', JSON.stringify({ ...fixtureDeployment, environmentId: 'other-environment' })) })) {
         expectedDenial(invoke({ [name]: value }), 'policy_unavailable');
       }
@@ -490,7 +496,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [{ Type: 'bind', Source: tree, Destination: '/repo', RW: true, Propagation: 'rprivate' }]);
     assert.deepEqual(result.workloadMounts.filter(mount => mount.Type === 'volume').map(mount => mount.Destination),
       ['/run/egress', '/run/turn-login']);
-    for (const mount of result.workloadMounts) assert.doesNotMatch(mount.Source + mount.Destination, /docker\.sock|app\.pem/u);
+    for (const mount of result.workloadMounts) assert.doesNotMatch(mount.Source + mount.Destination, /docker\.sock|installation\.(json|pub)/u);
     if (variant !== 'host_preload') {
       assert.deepEqual(result.receipt, variant === 'host_preload_unsafe_diff' ? { status: 'denied', reason: 'workspace_path_denied' }
         : { status: 'blocked', reason: 'stop_unconfirmed' });

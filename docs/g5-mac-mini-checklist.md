@@ -118,10 +118,13 @@ export DOCTOR_CONFIG="$G5_CONFIG_DIR/doctor.json"
 export G5_PILOT_CONFIG="$G5_CONFIG_DIR/pilot.json"
 ```
 
-Generator ghi `githubReadbackTokenFile` vào `pilot.json`. Custodian đặt
-installation token riêng của control trong file thuộc `gogo-runtime`,
-bắt buộc mode `0600`, ngoài worktree và vùng worker có thể đọc. Cấp
-quyền đọc `Contents` và `Pull requests` trên đúng sandbox repository.
+Generator ghi DSN `provision` vào `pilot.json` để production dispatch
+preload tạo execution binding. Với preload này, cấp bundle chỉ đọc qua
+`G5_GITHUB_READ_TOKEN_FILE` theo [runbook §5](g5-host-runbook.md#5-chạy-replay-và-lấy-receipt)
+và bỏ trường `githubReadbackTokenFile` khỏi decisions JSON. Với các port
+cấu hình trực tiếp, generator đưa đường dẫn đó vào `pilot.json`. Custodian
+đặt token chỉ đọc của sandbox trong file thuộc `gogo-runtime`, mode `0600`,
+ngoài worktree và vùng worker có thể đọc.
 
 ### Ký và bàn giao artifact
 
@@ -316,6 +319,10 @@ read-only `g5rt-temporal-config`. Khi chạy lại, kit đối chiếu nội dun
 với bản đã chuyển vào volume. Lệnh chỉ báo thành công khi gRPC health của
 `WorkflowService` ở `127.0.0.1:7233` trả `SERVING` trong 60 giây.
 
+Nếu kit báo `remove g5-temporal and re-run` do thiếu hoặc sai `USER=temporal`,
+gỡ container đã dừng bằng `docker --context colima-g5rt rm g5-temporal`,
+giữ nguyên các volume rồi chạy lại lệnh bên dưới.
+
 ```sh
 deploy/g5/host/g5-host.sh start-temporal
 ```
@@ -447,6 +454,15 @@ lượt, admission vẫn mở và export/attest thành công. Đối chiếu cla
 request theo [§4](g5-host-runbook.md#4-đối-chiếu-claim-và-admission). Bàn giao
 manifest, request và proof theo [§3](g5-host-runbook.md#3-operator-xuất-manifest-và-chuẩn-bị-host).
 **BLOCKED** nếu route thiếu, claim rỗng, admission đóng hoặc binding lệch.
+
+**Bước 80 BLOCKED** cho tới khi custodian cập nhật kit ngoài repo
+`g5-pilot-80-execution.sh` theo release. Kit hiện export PEM của GitHub App.
+
+**Owner và custodian.** Mint trên máy Owner, pin public key receipt qua kênh
+độc lập và bàn giao token bundle riêng cho UID 502 theo §3 host runbook.
+Kiểm file `0600`, một hard link, ngoài share và state có thể ghi. Entry
+kiểm scope sandbox, receipt và TTL `deployment.timeoutMs + 120_000 ms` trước
+launch. Sau publish/replay, thu hồi token hoặc chờ hết hạn rồi dọn bundle.
 
 **`gogo-exec` UID 502.** Hoàn tất khối host preload của §3, có `REQ`,
 `G5_MANIFEST_PATH`, `G5_WORKER_PROOF`, checkout ngoài `~/work`, daemon/boot

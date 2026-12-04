@@ -15,10 +15,9 @@ import { digest, id, revision, samePlan, sameScope, sameSubject, sameTask, times
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, Commands, latestPlanDecision, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
-import type { CommandAuthority, GoalArtifactIntake } from '../src/persistence/commands.ts';
+import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
-import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { Recovery } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyGate } from '../src/persistence/policy.ts';
@@ -29,9 +28,10 @@ import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { isDispatchableGoalHead, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
-import type { OwnerNoticeReceiver } from '../src/temporal/worker.ts';
 import type { PilotConfig } from './g5-pilot.ts';
-import type { ControlReadback, PilotAttemptPorts } from './g5-pilot-attempt.ts';
+import type { ControlReadback } from './g5-pilot-attempt.ts';
+import { permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
   queueId: id, leaseEpoch: revision.min(1),
@@ -49,44 +49,7 @@ export const pilotDispatchSchema = z.strictObject({
   const lifetime = Date.parse(grantExpiresAt) - Date.parse(createdAt);
   return lifetime > 0 && lifetime <= maxBuilderGrantLifetimeMs;
 }, { path: ['grantExpiresAt'], message: 'Builder grant lifetime must be positive and at most 24 hours' });
-export const pilotTarget = {
-  repositoryId: 1476144936, installationId: 187497840, owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox',
-} as const;
-
 type DirectGrant = Extract<Grant, { kind: 'direct' }>;
-type PlanInputs = Pick<PlanVersion, 'planning' | 'evidence' | 'pinnedModels' | 'skillDigests'>;
-type Deployment = {
-  grant: IngressPolicy['grant'];
-  intake: GoalArtifactIntake;
-  authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>> & {
-    approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
-  };
-  planInputs: (context: TenantContext, task: PlanTask) => Promise<PlanInputs>;
-  attestPlan: (context: TenantContext, plan: PlanVersion) => Promise<void>;
-  notifyWorkflow: OwnerNoticeReceiver;
-  attempt?: PilotAttemptPorts;
-};
-
-let deployment: Deployment | undefined;
-
-// The commissioned installation supplies policy, critique and notice adapters in a trusted Node preload.
-export function configurePilotDispatch(input: Deployment) {
-  if (deployment) throw new Error('pilot_dispatch_already_configured');
-  deployment = input;
-}
-
-export class PilotBlocked extends Error {}
-export function requirePilot(condition: unknown, reason: string): asserts condition {
-  if (!condition) throw new PilotBlocked(reason);
-}
-
-export async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {
-  try { return await run(); }
-  catch (error) {
-    if (error instanceof PilotBlocked) throw error;
-    throw new PilotBlocked(reason);
-  }
-}
 
 export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string): PlanPath {
   const { scope } = config;
@@ -99,13 +62,14 @@ export type PilotIdentity = {
   context: TenantContext;
 };
 type Identity = PilotIdentity;
-type Host = {
+export type Host = {
   resolve(role: 'owner' | 'worker'): Promise<Identity>;
   control(): Promise<ConnectionPool>;
-  readRemote: ControlReadback;
+  readRemote?: ControlReadback;
   recovery(): Promise<ConnectionPool>;
   journal: FileDenialJournal;
   observer: ConnectionPool;
+  provision?(this: void): Promise<ConnectionPool>;
 };
 
 const commandRead = { purpose: 'command', action: 'read' } as const;
@@ -121,15 +85,19 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   requirePilot(settings, 'dispatch_config');
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
+  const deployment = pilotDispatchBinding();
+  const custody = { environmentId: config.environmentId, policyDigest: config.policyDigest, plan: path,
+    repository: settings.repository, tenantRoot: settings.tenantRoot, worktreeRoot: settings.worktreeRoot };
   if (verb === 'cancel-attempt') {
     const { cancelAttempt } = await import('./g5-pilot-attempt.ts');
-    return cancelAttempt(config, settings, path, role => host.resolve(role), deployment?.grant, host.journal,
+    const resolveGrant = async () => deployment && ('cancelGrant' in deployment ? deployment.cancelGrant(custody) : deployment.grant);
+    return cancelAttempt(config, settings, path, role => host.resolve(role), resolveGrant, host.journal,
       { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: args[4] });
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   const readback = verb === 'receipt' || verb === 'reconcile';
-  const attemptVerb = verb === 'export' || verb === 'attest' || readback;
+  const attemptVerb = ['export', 'attest', 'attest-export', 'attest-import'].includes(verb ?? '') || readback;
   const workerOnly = attemptVerb || verb === 'await-claim';
   // The caller retains this ID across retries and supplies a new ID for reassignment.
   const claimRequestId = workerOnly ? id.parse(args[4]) : undefined;
@@ -137,7 +105,6 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const worker = workerOnly || verb === 'prepare' ? await host.resolve('worker') : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
-  const runtime = deployment;
   const membership = async (identity: Identity, purposes: string[], privileges: string[]) =>
     identity.broker.transactions.run(identity.context, { purpose: 'g5-readiness', action: 'read' }, async sql => {
       const facts = await identity.broker.authority(sql, identity.context, await identity.broker.head());
@@ -183,10 +150,28 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       return { path, revoked: grants.map(grantRef) };
     });
   }
-  requirePilot(runtime, 'deployment_adapters');
+  requirePilot(deployment, 'deployment_adapters');
+  const usesDeployment = 'dispatch' in deployment;
+  const runtime = usesDeployment ? await deployment.dispatch({
+    ...custody, scope: path.scope, observer: host.observer,
+    provision: () => {
+      requirePilot(host.provision, 'execution_provision_unavailable');
+      return host.provision();
+    },
+    async critiqueLedger() {
+      return {
+        reader: (await host.resolve('worker')).broker.transactions,
+        writer: new ConnectionBroker(await host.control(), host.journal, true, config),
+      };
+    },
+    async issuerSignature(claims, manifest) {
+      const { readAttestationSignature } = await import('./g5-pilot-attempt.ts');
+      return readAttestationSignature(settings, claims, manifest);
+    },
+  }) : deployment;
   const gate = new PolicyGate(principal.broker);
   const ports = {
-    grant_lookup: runtime.grant, plan_inputs: runtime.planInputs, plan_critique: runtime.attestPlan,
+    grant_lookup: runtime.grant, artifact_intake: runtime.intake?.resolve?.bind(runtime.intake), plan_inputs: runtime.planInputs, plan_critique: runtime.attestPlan,
     plan_authority: runtime.authority?.resolvePlanDigests, approval_authority: runtime.authority?.approvalGrant,
     execution_route: runtime.authority?.reviewExecution, workflow_notice: runtime.notifyWorkflow,
   };
@@ -195,7 +180,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const approvalTarget = { path, taskId: null };
   const approvalResource = { ...path, kind: 'approval', taskId: null, resourceId: path.planId } as const;
   async function ownerGrant() {
-    const grant = await runtime!.authority.approvalGrant(path);
+    const grant = await runtime.authority.approvalGrant(path);
     requirePilot(grant && sameSubject(grant.grantee, config.identities.owner.subject)
       && sameScope(grant.granteeScope, config.scope) && matchesApprovalResource(grant.capability.resource, path, null)
       && grant.capability.purpose === 'owner-review' && grant.capability.action === 'approve'
@@ -261,14 +246,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && canonicalDigest(task.allowedActions) === canonicalDigest(actions)
       && plan.planning.repositories.length === 1
       && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId)
-      && (!attemptVerb || plan.planning.repositories[0].repositoryId === repositoryId), 'pilot_plan_binding');
+      && (!(attemptVerb || usesDeployment) || plan.planning.repositories[0].repositoryId === repositoryId),
+    'pilot_plan_binding');
     return plan;
   };
 
   if (attemptVerb) {
     const attempt = settings.attempt;
     requirePilot(attempt, 'attempt_config');
-    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, isolationFor, readAttempt, readReceipt, reconcileAttempt, verifyRemoteReceipt },
+    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, exportAttestation, importAttestation,
+      isolationFor, readAttempt, readReceipt, reconcileAttempt, verifyRemoteReceipt },
       { G5ManifestSchema, G5WorkerProofSchema }] = await Promise.all([
       import('./g5-pilot-attempt.ts'), import('../src/entry/g5-attempt-contracts.ts'),
     ]);
@@ -307,7 +294,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           return readReceipt(settings, previous, pilotTarget, sql);
         }));
         if (verb === 'receipt') return receipt;
-        const readRemote = host.readRemote;
+        // Commissioned deployments keep their signed token authority.
+        const readRemote = usesDeployment ? runtime.attempt?.readRemote : host.readRemote ?? runtime.attempt?.readRemote;
+        requirePilot(readRemote, 'remote_readback_unavailable');
         if (stored.legacy) {
           const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
           return { ...receipt, ref };
@@ -342,10 +331,22 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       requirePilot(await admit(), 'scheduler_admit');
     }));
     requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(), 'attempt_manifest_binding');
+    if (verb === 'attest-import') {
+      requirePilot(args[5] === '--in' && args[6], 'attempt_attest_usage');
+      const input = args[6];
+      return permitted('worker_attestation_import', () => importAttestation(config, settings, context, manifest, input, host.observer));
+    }
+    const expiry = G5WorkerProofSchema.shape.claims.shape.expiresAt.safeParse(args[5]);
+    requirePilot(expiry.success, 'worker_proof_expiry');
+    if (verb === 'attest-export') {
+      requirePilot(args[6] === '--out' && args[7], 'attempt_attest_usage');
+      const output = args[7];
+      return permitted('worker_attestation_export', () =>
+        exportAttestation(config, settings, context, manifest, expiry.data, output, host.observer));
+    }
     requirePilot(runtime.attempt?.sign, 'worker_issuer_unavailable');
-    const proofExpiry = G5WorkerProofSchema.shape.claims.shape.expiresAt.parse(args[5]);
     return permitted('worker_attestation', () =>
-      attestAttempt(config, settings, context, manifest, proofExpiry, runtime.attempt!.sign!, host.observer));
+      attestAttempt(config, settings, context, manifest, expiry.data, runtime.attempt!.sign!, host.observer));
   }
 
   const connection = Connection.lazy({ address: config.temporal.frontendAddress, connectTimeout: '4 seconds' });
@@ -362,7 +363,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     try {
       const order = new GoalOrder(db, worker!.context, config.scope, commands);
       const poller = await createGoalWorker({ connection: native, namespace: settings!.namespace, buildId: 'g5-pilot',
-        scope: config.scope, environmentId: config.environmentId, order, notifyWorkflow: runtime!.notifyWorkflow });
+        scope: config.scope, environmentId: config.environmentId, order, notifyWorkflow: runtime.notifyWorkflow });
       return await poller.runUntil(run);
     } finally { await native.close(); }
   }
@@ -436,14 +437,24 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           commands: [{ commandId: 'verify-file', argv: ['test', '-s', file] }], evidence: [], allowedActions: actions,
           dod: [{ version: 1, dodId: 'proof-file', assertion: 'The only change is g5-proof.txt with the run ID',
             verificationCheckId: 'verify-file', evidenceRequired: true }] };
-        const inputs = await permitted('plan_inputs', () => runtime!.planInputs(builder.context, task));
-        const { effectiveConfigDigest, grantSnapshotDigest, budgetPolicyDigest } = await authority.resolvePlanDigests(builder.context, path);
-        plan = requirePlan(PlanVersionSchema.parse({ ...inputs, effectiveConfigDigest, grantSnapshotDigest, budgetPolicyDigest,
-          version: 1, canonicalizationVersion: 1, path,
-          revision: created.event.sequence + 1, scopeEpoch: builder.context.scopeEpoch, requestedBy: builder.context.principal.subject,
-          risk: 'low', approvalCapabilityId: settings!.approvalCapabilityId, tasks: [task] }));
-        await permitted('plan_critique', () => runtime!.attestPlan(builder.context, plan!));
-        await ingress.submit(builder.context, { ...fields('publish', created.event.sequence), kind: 'publish_plan', plan });
+        const digests = await permitted('plan_authority', () => authority.resolvePlanDigests(builder.context, path));
+        const { effectiveConfigDigest, grantSnapshotDigest, budgetPolicyDigest } = digests;
+        const build = async () => {
+          const inputs = await permitted('plan_inputs', () => runtime.planInputs(builder.context, task));
+          return requirePlan(PlanVersionSchema.parse({ ...inputs, effectiveConfigDigest, grantSnapshotDigest, budgetPolicyDigest,
+            version: 1, canonicalizationVersion: 1, path,
+            revision: created.event.sequence + 1, scopeEpoch: builder.context.scopeEpoch, requestedBy: builder.context.principal.subject,
+            risk: 'low', approvalCapabilityId: settings!.approvalCapabilityId, tasks: [task] }));
+        };
+        const candidate = requirePlan(usesDeployment
+          ? await permitted('plan_candidate_custody', async () =>
+            (await import('./g5-pilot-attempt.ts')).preparedPilotCandidate(settings!, path.goalId, build))
+          : await build());
+        requirePilot(candidate.effectiveConfigDigest === effectiveConfigDigest && candidate.grantSnapshotDigest === grantSnapshotDigest
+          && candidate.budgetPolicyDigest === budgetPolicyDigest && candidate.revision === created.event.sequence + 1, 'plan_authority');
+        await permitted('plan_critique', () => runtime.attestPlan(builder.context, candidate));
+        await ingress.submit(builder.context, { ...fields('publish', created.event.sequence), kind: 'publish_plan', plan: candidate });
+        plan = candidate;
       }
       const candidate = requirePlan(plan);
       const ready = async () => {

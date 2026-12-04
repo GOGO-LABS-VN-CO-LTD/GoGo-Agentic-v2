@@ -18,16 +18,16 @@ import { fixtureDeployment, fixturePolicyDigest, provision } from './pg-fixture.
 
 const exec = promisify(execFile);
 const scope = { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' } as const;
-const deployment = { ...fixtureDeployment, policyDigest: fixturePolicyDigest };
 const logins = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control', app: 'g5_exec_app',
   recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 
-export async function pilotFiles(t: TestContext, adminUrl: string) {
+export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId) {
+  const deployment = { ...fixtureDeployment, environmentId, policyDigest: fixturePolicyDigest };
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-pilot-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const inventory = await signedInventory();
+  const inventory = await signedInventory([], environmentId);
   t.after(inventory.close);
   async function file(name: string, content: string | Buffer) {
     const path = join(directory, name);
@@ -339,7 +339,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   const app = postgresPool((await readFile(config.database.app, 'utf8')).trim(), 1);
   try {
     const journal = new FileDenialJournal(config.custody.directory, config.custody.witness, await readFile(config.custody.keyFile));
-    const broker = new PrincipalBroker(app, journal, deployment, (externalId: string) =>
+    const broker = new PrincipalBroker(app, journal, config, (externalId: string) =>
       Promise.resolve({ channel: 'cli', sessionId: 'owner-session', externalId }));
     await assert.rejects(broker.resolve('unbound-id', scope), /invalid_principal_binding/u);
   } finally { await app.end(); }

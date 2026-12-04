@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { generateKeyPairSync, verify } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
-import { githubInstallationTokens, sandboxGitHub } from '../../src/execution/internal/github-publish.ts';
+import { verifyG5Installation, sandboxGitHub } from '../../src/execution/internal/github-publish.ts';
+
+import { fixtureInstallation, fixtureRepo } from '../integration/fixtures/g5-token.ts';
 
 const target = { repositoryId: 1234, installationId: 5678, owner: 'goGo-fixture', repo: 'sandbox' };
 const slug = `${target.owner}/${target.repo}`;
@@ -16,32 +17,33 @@ const base = 'main';
 const examplePull = { number: 14, html_url: `https://github.com/${slug}/pull/14`,
   head: { ref: head, sha: oid, repo }, base: { ref: base, sha: 'b'.repeat(40), repo } };
 
-void test('G5 installation JWT requests only the granted repository and permissions, then checks the token scope', async t => {
-  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  let repositories = [repo];
+void test('G5 GitHub publisher rechecks the verified installation binding and TTL on reconnect', async t => {
+  const sandbox = { installationId: 187497840, repositoryId: fixtureRepo.id,
+    owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox' };
+  let now = Date.now();
+  const fixture = fixtureInstallation(now);
+  t.mock.method(Date, 'now', () => now);
+  const api = 'https://api.github.com';
   const fetch = t.mock.method(globalThis, 'fetch', (url: string, options: RequestInit) => {
-    assert.equal(url, 'https://api.github.com/app/installations/5678/access_tokens');
-    assert.equal(options.method, 'POST');
-    assert.equal(options.redirect, 'error');
-    assert.equal(typeof options.body, 'string');
-    assert.deepEqual(JSON.parse(options.body as string), {
-      repository_ids: [1234], permissions: { contents: 'write', pull_requests: 'write' },
-    });
-    const authorization = new Headers(options.headers).get('authorization')!;
-    const [header, payload, signature] = authorization.slice('Bearer '.length).split('.') as [string, string, string];
-    assert.deepEqual(JSON.parse(Buffer.from(header, 'base64url').toString()), { alg: 'RS256', typ: 'JWT' });
-    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString()) as { iss: string };
-    assert.equal(claims.iss, '9988');
-    assert.ok(verify('RSA-SHA256', Buffer.from(header + '.' + payload), publicKey, Buffer.from(signature, 'base64url')));
-    return Promise.resolve(Response.json({ token, repositories }));
+    assert.equal(new Headers(options.headers).get('authorization'), 'Bearer ' + token);
+    if (url === api + '/installation/repositories?per_page=2') {
+      return Promise.resolve(Response.json({ total_count: 1, repositories: [fixtureRepo] }));
+    }
+    assert.equal(url, api + '/repos/' + fixtureRepo.full_name);
+    return Promise.resolve(Response.json(fixtureRepo));
   });
-  const tokens = githubInstallationTokens('9988', () => Promise.resolve(privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()));
-  assert.equal(await tokens.forRepository(target), token);
-  for (const invalid of [[], [repo, repo], [{ ...repo, id: 99 }], [{ ...repo, full_name: 'somewhere/sandbox' }]]) {
-    repositories = invalid;
-    await assert.rejects(tokens.forRepository(target), /github_token_scope_mismatch/);
-  }
-  assert.equal(fetch.mock.callCount(), 5);
+  const tokens = await verifyG5Installation(Buffer.from(fixture.bundle()), Buffer.from(fixture.pin), 60_000);
+  const connect = sandboxGitHub(tokens);
+  assert.ok(await connect(sandbox));
+  await assert.rejects(connect({ ...sandbox, installationId: 187497841 }), { message: 'g5_installation_token_unavailable' });
+  await assert.rejects(connect({ ...sandbox, repositoryId: 1 }), { message: 'g5_installation_token_unavailable' });
+  now = Date.parse(fixture.claims.expiresAt) - 120_000;
+  assert.ok(await connect(sandbox));
+  now++;
+  await assert.rejects(connect(sandbox), { message: 'g5_installation_token_unavailable' });
+  now = Date.parse(fixture.claims.expiresAt);
+  await assert.rejects(connect(sandbox), { message: 'g5_installation_token_unavailable' });
+  assert.equal(fetch.mock.callCount(), 3);
 });
 
 void test('G5 GitHub connection verifies repository ID and slug before returning a writer', async t => {
@@ -57,6 +59,16 @@ void test('G5 GitHub connection verifies repository ID and slug before returning
     metadata = invalid;
     await assert.rejects(connect(target), /github_repository_mismatch/);
   }
+});
+
+void test('G5 GitHub transport errors do not expose installation credentials', async t => {
+  const basic = Buffer.from('x-access-token:' + token).toString('base64');
+  const sensitive = token + ' ' + basic;
+  const fetch = t.mock.method(globalThis, 'fetch', () => Promise.reject(new Error(sensitive)));
+  const connect = sandboxGitHub(installation);
+  await assert.rejects(connect(target), { message: 'github_publish_unavailable' });
+  fetch.mock.mockImplementation(() => Promise.resolve(new Response(sensitive)));
+  await assert.rejects(connect(target), { message: 'github_publish_unavailable' });
 });
 
 void test('G5 PR readback verifies both refs, both repositories and the canonical PR URL', async t => {

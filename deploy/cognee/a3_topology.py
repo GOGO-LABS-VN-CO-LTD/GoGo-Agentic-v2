@@ -14,6 +14,7 @@ and the repository's own Temporal pins in `src/temporal/topology.ts`:
 - the legacy driver and workflow do not reference the overlay (dormant until S6/S11 wire it).
 """
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -138,3 +139,11 @@ def verify_repository(root=None):
     return verify(json.loads((deploy / "a3-compose.json").read_text()), json.loads((deploy / "a3-pins.json").read_text()),
                   (root / "src" / "temporal" / "topology.ts").read_text(), (deploy / "compose.yml").read_text(),
                   [(deploy / "run-real.sh").read_text(), (root / ".github" / "workflows" / "brain-real.yml").read_text()])
+
+
+def repository_digest():
+    """Bind the BR-24 cap to the checked-out topology and its pins."""
+    root = _here.parent.parent
+    files = ("deploy/cognee/compose.yml", "deploy/cognee/a3-compose.json",
+             "deploy/cognee/a3-pins.json", "src/temporal/topology.ts")
+    return cops.digest({name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files})

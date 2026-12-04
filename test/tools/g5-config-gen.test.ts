@@ -131,10 +131,10 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
       });
     }
   }
-  const { app, doctor: doctorDsn, control, recovery } = chosen.database;
+  const { app, doctor: doctorDsn, control, recovery, provision } = chosen.database;
   assert.deepEqual(commission.database, chosen.database);
   assert.deepEqual(doctor.database, { app, doctor: doctorDsn });
-  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery });
+  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery, provision });
   for (const [store, version] of [['persistence', '1.19'], ['visibility', '1.14']] as const) {
     assert.deepEqual(commission.temporal[store], { version, passwordFile: chosen.temporal[store].passwordFile });
     assert.deepEqual(doctor.temporal[store], { version, probePasswordFile: chosen.temporal[store].probePasswordFile });

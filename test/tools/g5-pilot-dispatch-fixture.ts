@@ -10,6 +10,8 @@ import { Connection } from '@temporalio/client';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
+import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
+import type { PilotDispatchPorts } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
@@ -21,12 +23,13 @@ import { Scheduler } from '../../src/scheduler/claim.ts';
 import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { readAttestationSignature } from '../../tools/g5-pilot-attempt.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { epoch, gogo, now, owner, planAuthority, planningMetadata, session, start, task, worker } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
-import { configurePilotDispatch, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
+import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-dispatch-')));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -45,7 +48,7 @@ const dispatch = { runId: 'pilot-fixture', createdAt: start, grantExpiresAt: now
 const rolePolicy = RolePolicySchema.parse({ version: 1, policyId: 'pilot-policy', operations: OPERATION_REGISTRY });
 const store = { version: '1.0', passwordFile: 'unused' };
 const config: PilotConfig = {
-  environmentId: 'pilot-fixture', scope: gogo, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy),
+  environmentId: g5PilotEnvironment, scope: gogo, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy),
   identities: { owner: identity(owner), worker: identity(worker) }, database: { app: 'unused', doctor: 'unused', recovery: 'unused' },
   custody: { directory: root, witness: 'unused', keyFile: 'unused' }, inventory: { artifact: 'unused', signature: 'unused' },
   temporal: { frontendAddress: '127.0.0.1:7233', configFile: 'unused', serverDbHost: 'pg', serverDbPort: 5432,
@@ -98,6 +101,7 @@ const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKe
   hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' };
 let isolation: ExecutionIsolation | undefined;
 let signatures = 0;
+let importedIssuer = false;
 const ownerKey = generateKeyPairSync('ed25519');
 const reviewId = randomUUID();
 const button = { kind: 'approve' as const, token: 'a'.repeat(22) };
@@ -110,7 +114,8 @@ const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipE
 const signed = (claims = decision, key = ownerKey.privateKey) =>
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
-configurePilotDispatch({
+let planningAvailable = true;
+const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests: () => assert.fail('unexpected plan construction') },
@@ -118,11 +123,23 @@ configurePilotDispatch({
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
   attempt: {
     provision: (binding: ExecutionIsolation) => { isolation = binding; return Promise.resolve(); },
-    sign: (claims: unknown) => {
+    sign: (claims, manifest) => {
+      if (importedIssuer) return readAttestationSignature({ ...dispatch, attempt }, claims, manifest);
       signatures++;
       return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
     },
+    readRemote: (_target, _ref, _file, sha) => Promise.resolve({
+      refSha: sha, pulls: [{ number: 1, url: 'https://example.invalid/pull/1', sha }],
+      parents: [baseSha], content: dispatch.runId + '\n',
+    }),
   },
+};
+configurePilotDispatch({
+  dispatch() {
+    if (!planningAvailable) return Promise.reject(new PilotBlocked('planning_services'));
+    return Promise.resolve(ports);
+  },
+  cancelGrant: () => Promise.resolve(ports.grant),
 });
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review', policy = rolePolicy, pinKey = ownerKey.publicKey) {
@@ -280,10 +297,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
-    readRemote: (_target, _ref, _file, sha) => Promise.resolve({
-      refSha: sha, pulls: [{ number: 1, url: 'https://example.invalid/pull/1', sha }],
-      parents: [baseSha], content: dispatch.runId + '\n',
-    }),
     resolve(role) {
       if (role === 'owner' && ownerUnavailable) return Promise.reject(new Error('credential unavailable'));
       const context = role === 'owner' ? ownerSession : workerSession;
@@ -315,7 +328,16 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
-    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), 'pilot-dispatch-attempt']),
+    claim: (requestId = 'pilot-dispatch-attempt') =>
+      runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
+    useImportedIssuer: () => {
+      importedIssuer = true;
+      t.after(() => { importedIssuer = false; });
+    },
+    losePlanning: () => {
+      planningAvailable = false;
+      t.after(() => { planningAvailable = true; });
+    },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,
     expireClaim: () => { saved!.unexpired = false; },
@@ -348,6 +370,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
 }
 
-export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signed, workerProofPublicKey, write };
 export const signatureCount = () => signatures;

@@ -155,6 +155,7 @@ export interface GuestInput {
   pack: Buffer;
   script: string;
   g5FixtureImage?: string;
+  telegramProcessTrace?: boolean;
 }
 export interface GuestHost {
   slotParent?: string;
@@ -196,6 +197,7 @@ export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost =
     writeFileSync(join(seed, 'head'), `${input.head}\n`);
     writeFileSync(join(seed, 'command'), `${input.script}\n`);
     if (input.g5FixtureImage) writeFileSync(join(seed, 'g5-fixture-image'), `${input.g5FixtureImage}\n`);
+    if (input.telegramProcessTrace) writeFileSync(join(seed, 'telegram-process-trace'), '');
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);

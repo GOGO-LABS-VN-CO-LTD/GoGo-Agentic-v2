@@ -1,21 +1,21 @@
-import { randomUUID, verify } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
-import { AgentExecutionSchema, LeaseSchema } from '../src/contracts/domain.ts';
+import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema, type PlanVersion } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import type { PolicyDecision } from '../src/contracts/policy.ts';
-import { G5ManifestSchema, G5WorkerProofSchema } from '../src/entry/g5-attempt-contracts.ts';
-import type { G5Manifest, G5WorkerClaims } from '../src/entry/g5-attempt-contracts.ts';
+import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, verifyG5WorkerSignature,
+  workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
+import type { G5Manifest, G5WorkerClaims, G5WorkerProof } from '../src/entry/g5-attempt-contracts.ts';
 import { attemptCancellation } from '../src/execution/internal/attempt-cancellation.ts';
-import type { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readGoalOwner } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
@@ -31,14 +31,11 @@ import type { PilotConfig } from './g5-pilot.ts';
 import type { PilotIdentity } from './g5-pilot-dispatch.ts';
 import { permitted, PilotBlocked, pilotTarget, requirePilot } from './g5-pilot-dispatch.ts';
 
-export type PilotAttemptPorts = {
-  provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;
-  sign?: (claims: Readonly<G5WorkerClaims>) => Promise<string>;
-};
-export type ControlReadback = ReturnType<typeof sandboxGitHubReadback>;
+export type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
+import type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
+export type ControlReadback = NonNullable<PilotAttemptPorts['readRemote']>;
 
 type Settings = NonNullable<PilotConfig['dispatch']>;
-const workerProofMaxTtlMs = 10 * 60_000;
 // The original v1 bytes are accepted only for receipt/reconcile readback.
 const legacyRequestSchema = ExecutionRequestSchema.omit({ claimRequestId: true }).extend({ version: z.literal(1) });
 const legacyManifestSchema = G5ManifestSchema.extend({ request: legacyRequestSchema });
@@ -56,7 +53,8 @@ export function attemptIds(binding: { scope: Scope; requestId: string } | { task
 function paths(settings: Settings, scope: Scope, requestId: string) {
   const directory = join(settings.tenantRoot, 'g5-attempts', attemptIds({ scope, requestId }).attemptId);
   return { directory, manifestFile: join(directory, 'manifest.json'), requestFile: join(directory, 'request.json'),
-    proofFile: join(directory, 'worker.json') };
+    proofFile: join(directory, 'worker.json'), reviewFile: join(directory, 'issuer-review.json'),
+    responseFile: join(directory, 'issuer-response.json') };
 }
 
 function privateFile(stat: Awaited<ReturnType<typeof lstat>>) {
@@ -78,13 +76,14 @@ async function checkDirectory(path: string) {
     && (stat.mode & 0o7777) === 0o700, 'attempt_directory_custody');
 }
 
+function inside(root: string, candidate: string) {
+  const delta = relative(root, candidate);
+  return delta !== '..' && !delta.startsWith('../') && !isAbsolute(delta);
+}
+
 async function checkPaths(settings: Settings, directory: string, create: boolean) {
   requirePilot(await realpath(settings.tenantRoot) === settings.tenantRoot, 'attempt_directory_custody');
   const top = join(settings.tenantRoot, 'g5-attempts');
-  const inside = (root: string, candidate: string) => {
-    const delta = relative(root, candidate);
-    return delta !== '..' && !delta.startsWith('../') && !isAbsolute(delta);
-  };
   requirePilot(!inside(settings.worktreeRoot, top) && !inside(top, settings.worktreeRoot), 'attempt_directory_custody');
   for (const path of [top, directory]) {
     if (create) {
@@ -194,7 +193,7 @@ export async function readAttempt(settings: Settings, scope: Scope, requestId: s
 }
 
 export async function cancelAttempt(config: PilotConfig, settings: Settings, path: PlanPath,
-  resolve: (role: 'owner') => Promise<PilotIdentity>, lookupGrant: IngressPolicy['grant'] | undefined,
+  resolve: (role: 'owner') => Promise<PilotIdentity>, resolveGrant: () => Promise<IngressPolicy['grant'] | undefined>,
   journal: Pick<FileDenialJournal, 'recordCancelDenial'>,
   input: { goalId: string | undefined; attemptId: string | undefined; requestDigest: string | undefined;
     correlationId: string | undefined }) {
@@ -230,6 +229,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
     return recordDenial('cancel_owner_required');
   }
   const { context, broker } = scoped;
+  const lookupGrant = await resolveGrant();
   const attempt = settings.attempt;
   requirePilot(attempt && lookupGrant, 'attempt_config');
   const taskPath = { ...path, taskId: 'g5-proof' };
@@ -278,33 +278,131 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
   }
 }
 
-export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,
-  expiresAt: string, signer: NonNullable<PilotAttemptPorts['sign']>, observer: ConnectionPool) {
-  const { path, claimRequestId } = manifest.request;
-  const { directory, proofFile } = paths(settings, path.scope, claimRequestId);
+function workerClaims(config: PilotConfig, context: TenantContext, manifest: G5Manifest, expiresAt: string): G5WorkerClaims {
   const { externalId } = config.identities.worker;
-  requirePilot(context.sessionId === manifest.request.sessionId && sameSubject(context.principal.subject, manifest.subject),
-    'attempt_worker_binding');
+  requirePilot(context.channel === 'worker' && context.principal.role === 'service'
+    && context.sessionId === manifest.request.sessionId && sameSubject(context.principal.subject, manifest.subject)
+    && sameSubject(manifest.subject, config.identities.worker.subject), 'attempt_worker_binding');
   requirePilot(Date.parse(expiresAt) <= Date.now() + workerProofMaxTtlMs, 'worker_proof_expiry');
   requirePilot(Date.parse(expiresAt) > Date.now(), 'worker_proof_key');
-  const publicKey = await permitted('policy_unavailable', async () => {
+  return Object.freeze({ channel: 'worker', externalId, sessionId: context.sessionId,
+    subject: Object.freeze({ ...manifest.subject }), requestDigest: canonicalDigest(manifest.request), expiresAt });
+}
+
+function pinnedWorkerKey(config: PilotConfig, settings: Settings, observer: ConnectionPool) {
+  return permitted('policy_unavailable', async () => {
     const key = parseG5WorkerPublicKey(await readFile(settings.attempt!.workerProofPublicKey));
     await withConnection(observer, sql => requireG5WorkerKeyPin(sql, config.environmentId, key));
     return key;
   });
-  const claims = Object.freeze({ channel: 'worker' as const, externalId, sessionId: context.sessionId,
-    subject: Object.freeze({ ...manifest.subject }), requestDigest: canonicalDigest(manifest.request), expiresAt });
-  const authentic = (proof: z.infer<typeof G5WorkerProofSchema>) =>
-    canonicalDigest(proof.claims) === canonicalDigest(claims)
-    && verify(null, Buffer.from(canonicalDigest(proof.claims), 'ascii'), publicKey, Buffer.from(proof.signature, 'base64url'));
+}
+
+function attemptReview(config: PilotConfig, context: TenantContext, manifest: G5Manifest, expiresAt: string) {
+  const request = manifest.request;
+  return G5AttemptReviewSchema.parse({
+    claims: workerClaims(config, context, manifest, expiresAt), request, attemptId: request.attemptId,
+    scope: request.path.scope, environmentId: config.environmentId, policyDigest: config.policyDigest,
+    isolationDigest: canonicalDigest(isolationFor(manifest)),
+  });
+}
+
+async function readOptionalJson(path: string) {
+  return readJson(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+}
+
+async function checkHandoffDirectory(settings: Settings, file: string) {
+  const path = resolve(file);
+  const directory = dirname(path);
+  requirePilot(directory === join(settings.tenantRoot, 'g5-attestation-handoff')
+    && !inside(settings.worktreeRoot, directory) && !inside(directory, settings.worktreeRoot), 'attempt_handoff_custody');
+  await checkDirectory(directory);
+  return path;
+}
+
+// The caller holds the per-Goal advisory lock across prepare and publish.
+export async function preparedPilotCandidate(settings: Settings, goalId: string, build: () => Promise<PlanVersion>) {
+  const directory = join(settings.tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(goalId));
+  await checkPaths(settings, directory, true);
+  const path = join(directory, 'candidate.json');
+  const saved = await readOptionalJson(path);
+  if (saved !== undefined) return PlanVersionSchema.parse(saved);
+  const plan = await build();
+  await writeOnce(directory, path, plan);
+  return plan;
+}
+
+export async function exportAttestation(config: PilotConfig, settings: Settings, context: TenantContext,
+  manifest: G5Manifest, expiresAt: string, destination: string, observer: ConnectionPool) {
+  const { path, claimRequestId } = manifest.request;
+  const { directory, reviewFile } = paths(settings, path.scope, claimRequestId);
+  const review = attemptReview(config, context, manifest, expiresAt);
+  const output = await checkHandoffDirectory(settings, destination);
+  await pinnedWorkerKey(config, settings, observer);
   return withAttemptLock(directory, async () => {
-    const prior = await readJson(proofFile).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') throw error;
-      return undefined;
-    });
+    requirePilot(Date.parse(expiresAt) > Date.now(), 'worker_proof_key');
+    await writeOnce(directory, reviewFile, review);
+    requirePilot(canonicalDigest(await readJson(reviewFile)) === canonicalDigest(review), 'worker_review_conflict');
+    // Keep the attempt copy immutable and hand off a separate private file.
+    const temporary = output + '.' + randomUUID();
+    try {
+      await writeFile(temporary, JSON.stringify(review) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      try { await link(temporary, output); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        requirePilot(canonicalDigest(await readJson(output)) === canonicalDigest(review), 'worker_review_conflict');
+      }
+    } finally { await rm(temporary, { force: true }); }
+    const parent = await open(dirname(output), constants.O_RDONLY);
+    try { await parent.sync(); } finally { await parent.close(); }
+    return { reviewFile: output };
+  });
+}
+
+export async function importAttestation(config: PilotConfig, settings: Settings, context: TenantContext,
+  manifest: G5Manifest, input: string, observer: ConnectionPool) {
+  const { path, claimRequestId } = manifest.request;
+  const { directory, responseFile, reviewFile } = paths(settings, path.scope, claimRequestId);
+  const artifact = await checkHandoffDirectory(settings, input);
+  const proof = G5WorkerProofSchema.parse(await readJson(artifact));
+  return withAttemptLock(directory, async () => {
+    const exported = G5AttemptReviewSchema.parse(await readOptionalJson(reviewFile));
+    const expected = attemptReview(config, context, manifest, exported.claims.expiresAt);
+    requirePilot(canonicalDigest(exported) === canonicalDigest(expected)
+      && canonicalDigest(proof.claims) === canonicalDigest(expected.claims), 'worker_review_binding');
+    const publicKey = await pinnedWorkerKey(config, settings, observer);
+    requirePilot(verifyG5WorkerSignature(proof, publicKey), 'worker_proof_signature');
+    await writeOnce(directory, responseFile, proof);
+    requirePilot(canonicalDigest(await readJson(responseFile)) === canonicalDigest(proof), 'worker_response_conflict');
+    return { responseFile };
+  });
+}
+
+export async function readAttestationSignature(settings: Settings, claims: Readonly<G5WorkerClaims>, manifest: G5Manifest) {
+  const { path, claimRequestId } = manifest.request;
+  const { responseFile } = paths(settings, path.scope, claimRequestId);
+  const raw = await readOptionalJson(responseFile);
+  requirePilot(raw !== undefined, 'worker_issuer_response_required');
+  const proof = G5WorkerProofSchema.parse(raw);
+  requirePilot(canonicalDigest(proof.claims) === canonicalDigest(claims), 'worker_review_binding');
+  return proof.signature;
+}
+
+export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,
+  expiresAt: string, signer: NonNullable<PilotAttemptPorts['sign']>, observer: ConnectionPool) {
+  const { path, claimRequestId } = manifest.request;
+  const { directory, proofFile } = paths(settings, path.scope, claimRequestId);
+  const claims = workerClaims(config, context, manifest, expiresAt);
+  const publicKey = await pinnedWorkerKey(config, settings, observer);
+  const authentic = (proof: G5WorkerProof) =>
+    canonicalDigest(proof.claims) === canonicalDigest(claims) && verifyG5WorkerSignature(proof, publicKey);
+  return withAttemptLock(directory, async () => {
+    const prior = await readOptionalJson(proofFile);
     if (prior === undefined) {
-      const proof = G5WorkerProofSchema.parse({ claims, signature: await signer(claims) });
-      requirePilot(authentic(proof) && Date.parse(expiresAt) > Date.now(), 'worker_proof_signature');
+      const proof = G5WorkerProofSchema.parse({ claims, signature: await signer(claims, manifest) });
+      requirePilot(authentic(proof), 'worker_proof_signature');
       await writeOnce(directory, proofFile, proof);
     }
     requirePilot(authentic(G5WorkerProofSchema.parse(await readJson(proofFile))), 'worker_proof_signature');

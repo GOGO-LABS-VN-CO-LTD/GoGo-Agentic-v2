@@ -18,7 +18,7 @@ void test('G5 Owner CLI mints one bound token into a new private file and redact
   const receiptPath = join(root, 'receipt.pem');
   writeFileSync(rsaPath, appKey.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
   writeFileSync(receiptPath, receiptKey.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
-  const now = Date.now();
+  const now = Math.floor(Date.now() / 1_000) * 1_000;
   const expiry = new Date(now + 3_600_000).toISOString();
   const trace = join(root, 'api');
   const preload = join(root, 'github.mjs');
@@ -28,6 +28,7 @@ import assert from 'node:assert/strict'
 import { verify } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 const variant = process.env.G5_TEST_MINT
+const permission = process.env.G5_TEST_MINT_PERMISSION
 const repo = ${JSON.stringify(fixtureRepo)}
 const token = ${JSON.stringify(fixtureToken)}
 const appPublicKey = ${JSON.stringify(appKey.publicKey.export({ format: 'pem', type: 'spki' }))}
@@ -53,61 +54,81 @@ globalThis.fetch = async (url, options) => {
   assert.equal(url, 'https://api.github.com/app/installations/187497840/access_tokens')
   assert.equal(options.method, 'POST')
   assert.deepEqual(JSON.parse(options.body), { repository_ids: [1476144936],
-    permissions: { contents: 'write', pull_requests: 'write' } })
+    permissions: { contents: permission, pull_requests: permission } })
   appendFileSync(${JSON.stringify(trace)}, 'mint\\n')
   if (variant === 'network error') throw new Error(token + ' ' + ${JSON.stringify(fixtureBasic)})
-  const grants = { contents: 'write', pull_requests: 'write' }
+  const grants = { contents: permission, pull_requests: permission }
   if (variant !== 'no metadata') grants.metadata = 'read'
-  if (variant === 'extra permission') grants.issues = 'write'
+  if (variant === 'extra permission') grants.issues = 'read'
+  if (variant === 'contents write') grants.contents = 'write'
+  if (variant === 'pull requests write') grants.pull_requests = 'write'
+  if (variant === 'metadata write') grants.metadata = 'write'
+  if (variant === 'missing permission') delete grants.pull_requests
   const repositories = variant === 'extra repo' ? [repo, { id: 1, full_name: 'other/repo' }]
     : variant === 'wrong repo' ? [{ ...repo, id: 1 }] : [repo]
-  const ttl = variant === 'expired' ? 0 : variant === 'lifetime over one hour' ? 3_600_001 : 3_600_000
-  return Response.json({ token, permissions: grants, repositories, expires_at: new Date(now + ttl).toISOString() })
+  const skew = { 'clock skew at limit': 60_000, 'clock skew over limit': 61_000,
+    'lifetime over one hour': 60_000 }[variant] ?? 0
+  const ttl = { expired: 0, 'lifetime over one hour': 3_600_001, 'missing date with skew': 3_600_001 }[variant] ?? 3_600_000
+  const headers = variant === 'missing date with skew' ? {} : { Date: new Date(now + skew).toUTCString() }
+  return Response.json({ token, permissions: grants, repositories, expires_at: new Date(now + skew + ttl).toISOString() },
+    { headers })
 }
 `);
   const assertRedacted = (data: string) => {
     assert.equal(data.includes(fixtureToken) || data.includes(fixtureBasic), false, 'installation credential leaked');
   };
-  const invoke = (variant: string) => {
+  const invoke = (variant: string, permission: 'read' | 'write') => {
     rmSync(trace, { force: true });
+    const args = permission === 'read' ? ['--read-only', rsaPath, output] : [rsaPath, receiptPath, output];
     const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', preload, 'tools/g5-owner-mint-token.ts',
-      rsaPath, receiptPath, output], { encoding: 'utf8', timeout: 10_000, env: { PATH: process.env.PATH, G5_TEST_MINT: variant } });
+      ...args], { encoding: 'utf8', timeout: 10_000,
+      env: { PATH: process.env.PATH, G5_TEST_MINT: variant, G5_TEST_MINT_PERMISSION: permission } });
     assert.ifError(child.error);
     assertRedacted(child.stdout + child.stderr + readFileSync(trace, 'utf8'));
     return child;
   };
-  for (const variant of ['wrong installation', 'extra repo', 'wrong repo', 'extra permission', 'expired',
-    'lifetime over one hour', 'network error']) {
-    await t.test(variant, () => {
-      const result = invoke(variant);
-      assert.equal(result.status, 1);
-      assert.equal(result.stdout, '');
-      assert.match(result.stderr, /^G5 token mint failed\./u);
-      assert.equal(existsSync(output), false);
-      assert.equal(readFileSync(trace, 'utf8'), variant === 'wrong installation' ? 'lookup\n' : 'lookup\nmint\n');
-    });
-  }
-  for (const variant of ['default metadata', 'no metadata']) {
-    await t.test(variant, () => {
-      const result = invoke(variant);
-      assert.equal(result.status, 0);
-      assert.equal(result.stdout, expiry + '\n');
-      assert.equal(result.stderr, '');
-      const stat = lstatSync(output);
-      assert.ok(stat.isFile() && stat.nlink === 1);
-      assert.equal(stat.mode & 0o7777, 0o600);
-      const raw = readFileSync(output, 'utf8');
-      const { token, receipt } = g5TokenBundle.parse(JSON.parse(raw));
-      assert.equal(token === fixtureToken, true);
-      assertRedacted(JSON.stringify(receipt));
-      assert.equal(receipt.claims.tokenDigest, sha256(fixtureToken));
-      assert.equal(receipt.claims.expiresAt, expiry);
-      assert.equal(receipt.claims.mintedAt, new Date(now).toISOString());
-      assert.equal(receipt.claims.permissions.metadata, variant === 'no metadata' ? undefined : 'read');
-      assert.ok(verify(null, g5ReceiptBytes(receipt.claims), receiptKey.publicKey, Buffer.from(receipt.signature, 'base64url')));
-      assert.equal(invoke(variant).status, 1);
-      assert.equal(readFileSync(output, 'utf8') === raw, true, 'existing token file was changed');
-      rmSync(output);
-    });
+  for (const permission of ['write', 'read'] as const) {
+    const rejected = ['wrong installation', 'extra repo', 'wrong repo', 'extra permission', 'missing permission',
+      'metadata write', 'expired', 'clock skew over limit', 'lifetime over one hour', 'missing date with skew', 'network error'];
+    if (permission === 'read') rejected.push('contents write', 'pull requests write');
+    for (const variant of rejected) {
+      await t.test(permission + ': rejects ' + variant, () => {
+        const result = invoke(variant, permission);
+        assert.equal(result.status, 1);
+        assert.equal(result.stdout, '');
+        assert.match(result.stderr, /^G5 token mint failed\./u);
+        assert.equal(existsSync(output), false);
+        assert.equal(readFileSync(trace, 'utf8'), variant === 'wrong installation' ? 'lookup\n' : 'lookup\nmint\n');
+      });
+    }
+    for (const variant of ['default metadata', 'no metadata', 'clock skew at limit']) {
+      await t.test(permission + ': accepts ' + variant, () => {
+        const result = invoke(variant, permission);
+        const skew = variant === 'clock skew at limit' ? 60_000 : 0;
+        const expectedExpiry = skew ? new Date(now + 3_600_000 + skew).toISOString() : expiry;
+        assert.equal(result.status, 0);
+        assert.equal(result.stdout, expectedExpiry + '\n');
+        assert.equal(result.stderr, '');
+        const stat = lstatSync(output);
+        assert.ok(stat.isFile() && stat.nlink === 1);
+        assert.equal(stat.mode & 0o7777, 0o600);
+        const raw = readFileSync(output, 'utf8');
+        if (permission === 'read') {
+          assert.equal(raw === fixtureToken + '\n', true, 'readback requires the raw token');
+        } else {
+          const { token, receipt } = g5TokenBundle.parse(JSON.parse(raw));
+          assert.equal(token === fixtureToken, true);
+          assertRedacted(JSON.stringify(receipt));
+          assert.equal(receipt.claims.tokenDigest, sha256(fixtureToken));
+          assert.equal(receipt.claims.expiresAt, expectedExpiry);
+          assert.equal(receipt.claims.mintedAt, new Date(now + skew).toISOString());
+          assert.equal(receipt.claims.permissions.metadata, variant === 'no metadata' ? undefined : 'read');
+          assert.ok(verify(null, g5ReceiptBytes(receipt.claims), receiptKey.publicKey, Buffer.from(receipt.signature, 'base64url')));
+        }
+        assert.equal(invoke(variant, permission).status, 1);
+        assert.equal(readFileSync(output, 'utf8') === raw, true, 'existing token file was changed');
+        rmSync(output);
+      });
+    }
   }
 });

@@ -367,6 +367,24 @@ và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
 
+Owner mint token readback trên máy riêng bằng App RSA PEM của sandbox.
+PEM của GitHub App luôn ở máy Owner.
+
+```sh
+umask 077
+node --import tsx tools/g5-owner-mint-token.ts --read-only "$APP_RSA_KEY" "$NEW_READBACK_TOKEN"
+```
+
+CLI chỉ yêu cầu quyền `contents:read` và `pull_requests:read` cho sandbox.
+Output là file mới mode `0600` chứa token thô, stdout chỉ có expiry.
+Cả hai chế độ mint dùng giờ GitHub từ response khi đồng hồ Owner chậm tối đa
+60 giây và vẫn kiểm tuổi thọ tối đa một giờ.
+Bàn giao file qua kênh secret cho `gogo-runtime`. Đặt file thuộc
+`gogo-runtime`, mode `0600`, trong thư mục riêng ngoài worktree và vùng share
+vào VM, ví dụ `/Users/gogo-runtime/g5/inputs/github-readback.token`.
+Khi dùng route runtime readback của #319, đặt `githubReadbackTokenFile` trong
+`pilot.json` trỏ đến đường dẫn tuyệt đối đó. Cấp token mới khi token hết hạn.
+
 Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
 `await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.
 Gán ID đó cho `CLAIM_REQUEST_ID` khi gọi `receipt` và `reconcile`.

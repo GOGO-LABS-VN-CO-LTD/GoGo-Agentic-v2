@@ -213,10 +213,41 @@ Chuẩn bị `policy.json` gồm `environmentId` và `rolePolicy` khớp release
 provision. `pg.json` gồm `{"url":"postgresql://…"}` của app login chỉ thuộc
 `v2_app`. Denial custody cung cấp journal root, witness và signing key của
 recovery gate đang mở. Dùng file UID 502, mode 0600, dưới home riêng. Tất cả
-state, PEM, worker proof và journal nằm ngoài `~/work`. Ghim image theo Docker
+state, token bundle, worker proof và journal nằm ngoài `~/work`. Ghim image theo Docker
 image ID `sha256:…`. Codex egress sidecar đã khởi động từ image pin, tên
 `${G5_EGRESS_PREFIX}-codex`. Xác nhận source và destination của Colima mount
 chỉ chia sẻ cây `~/work`.
+
+**Bước 80 BLOCKED** cho tới khi custodian cập nhật
+`g5-pilot-80-execution.sh` ngoài repo theo release. Kit hiện export đường dẫn
+PEM của GitHub App. Entry từ chối cấu hình PEM, kể cả khi có token bundle.
+
+Owner mint trên máy riêng từ checkout release đã duyệt. Dùng RSA PEM của App
+`5992876` và một Ed25519 key riêng để ký receipt G5. Hai private key uid của
+Owner, mode `0600`, ở máy Owner. Tiếp tục dùng `g5-owner-sign.ts` cho proof,
+inventory và approval.
+
+```sh
+umask 077
+node --import tsx tools/g5-owner-mint-token.ts "$APP_RSA_KEY" "$RECEIPT_ED25519_KEY" "$NEW_TOKEN_BUNDLE"
+```
+
+CLI tra installation của sandbox, yêu cầu ID `187497840`, mint riêng cho repo
+`1476144936` với `contents:write`, `pull_requests:write` và chấp nhận mặc định
+`metadata:read`. Output là file mới `0600`, stdout chỉ có expiry. Custodian
+ghim public key Ed25519 SPKI từ nguồn Owner đã xác minh qua kênh độc lập với
+bundle. Bàn giao bundle riêng cho `gogo-exec` UID 502. Bundle và public key đều
+phải là regular file `0600`, một hard link, path thật dưới home, ngoài `~/work`
+và ngoài các đường dẫn state có thể ghi. Giữ token ngoài env, argv, log và
+evidence.
+
+Entry kiểm receipt ký đúng token, App, installation, repo, quyền và thời hạn.
+Chính token phải trả đúng một repo trên `GET /installation/repositories`, khớp
+ID và slug sandbox, không có trang kế tiếp. Tuổi thọ tối đa `1h`. Khi compose,
+TTL còn lại phải ít nhất `deployment.timeoutMs + 120_000 ms`. Phần
+`120_000 ms` dành cho publish/readback. Mỗi lần kết nối lại để publish hoặc
+replay kiểm còn ít nhất `120_000 ms`. Đồng bộ đồng hồ Owner và host. Mint
+bundle mới cùng binding nếu cần replay sau khi bundle cũ hết hạn.
 
 Chạy các lệnh dưới đây trong shell `gogo-exec` dành cho G5. Điền các biến báo
 thiếu bằng giá trị release. Lấy `APPROVED_G5_WORKLOAD_IMAGE` và
@@ -236,19 +267,23 @@ mkdir -p -m 700 "$S/inventory" "$S/artifacts" "$S/credentials" "$S/evidence"
 export G5_DOCKER_BINARY="$(command -v docker)" G5_COLIMA_BINARY="$(command -v colima)"
 export G5_DOCKER_SOCKET="unix://$HOME/.colima/g5/docker.sock"
 export G5_GITHUB_APP_ID=5992876 G5_GITHUB_INSTALLATION_ID=187497840 G5_GITHUB_REPOSITORY_ID=1476144936
-export G5_GITHUB_PRIVATE_KEY_PATH="$C/sandbox-app.pem"
+unset G5_GITHUB_PRIVATE_KEY_PATH
+export G5_GITHUB_TOKEN_PATH="$C/g5-installation.json"
+export G5_GITHUB_RECEIPT_PUBLIC_KEY="$C/g5-receipt.pub"
 export G5_POLICY_PATH="$C/policy.json" G5_PG_CONFIG_PATH="$C/pg.json"
 export G5_WORKER_PUBLIC_KEY="$C/worker.pub"
 export G5_INVENTORY_ROOT="$S/inventory" G5_ARTIFACT_ROOT="$S/artifacts" G5_CREDENTIAL_STATE="$S/credentials"
 export G5_LEDGER_PATH="$S/publish.sqlite" G5_SLOT_PATH="$S/slots.sqlite"
 : "${G5_JOURNAL_ROOT:?denial custody journal directory}" "${G5_JOURNAL_WITNESS:?signed head path}" "${G5_JOURNAL_KEY:?journal key path}"
 : "${G5_WORKLOAD_IMAGE:?approved workload image ID}" "${G5_EGRESS_IMAGE:?approved egress image ID}" "${G5_EGRESS_PREFIX:?egress name prefix}"
-: "${G5_HOST_ID:?deployment host ID}" "${G5_CREDENTIAL_REF:?credentialRef}" "${G5_CREDENTIAL_TENANT:?canonicalDigest(scope)}"
+: "${G5_HOST_ID:?deployment host ID}" "${G5_CREDENTIAL_TENANT:?canonicalDigest(scope)}"
 export G5_JOURNAL_ROOT G5_JOURNAL_WITNESS G5_JOURNAL_KEY G5_WORKLOAD_IMAGE G5_EGRESS_IMAGE G5_EGRESS_PREFIX
 export G5_STOP_AUTHORITY_KEY="$C/stop-authority.key"
 test "$(stat -f '%u:%Lp:%z' "$G5_STOP_AUTHORITY_KEY")" = 502:600:32
-export G5_HOST_ID G5_CREDENTIAL_REF G5_CREDENTIAL_TENANT
-test "$(stat -f '%u:%Lp' "$G5_GITHUB_PRIVATE_KEY_PATH")" = 502:600
+export G5_HOST_ID G5_CREDENTIAL_TENANT
+export G5_CREDENTIAL_REF=g5-sandbox-app
+test "$(stat -f '%u:%Lp:%l' "$G5_GITHUB_TOKEN_PATH")" = 502:600:1
+test "$(stat -f '%u:%Lp:%l' "$G5_GITHUB_RECEIPT_PUBLIC_KEY")" = 502:600:1
 test "$(stat -f '%u:%Lp' "$HOME/.codex/auth.json")" = 502:600
 test "$G5_WORKLOAD_IMAGE" = "${APPROVED_G5_WORKLOAD_IMAGE:?workload image ID from the approved release}"
 test "$G5_EGRESS_IMAGE" = "${APPROVED_G5_EGRESS_IMAGE:?egress image ID from the approved release}"
@@ -263,8 +298,12 @@ cp "$REQ" "$E/request.json"
 
 Owner kiểm `guest-mount-summary.txt` trước khi tiếp tục. Entry kiểm mount thực tế và
 dùng thư mục tạm trong `~/work` để xác nhận source trước khi cài binding.
-PEM và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
+Token bundle và Docker socket chỉ ở host. Nếu guest probe thiếu sudo, sai boot/daemon
 hoặc thiếu tầm nhìn `/proc`, entry phải deny hoặc giữ quarantine nếu lỗi xảy ra sau launch.
+
+Sau launch và readback/replay, thu hồi token qua GitHub hoặc chờ đến expiry.
+Dọn các bản bundle trên máy Owner, kênh bàn giao và host. Chỉ giữ expiry và
+evidence publish đã kiểm tra redaction.
 
 ## 4. Đối chiếu claim và admission
 

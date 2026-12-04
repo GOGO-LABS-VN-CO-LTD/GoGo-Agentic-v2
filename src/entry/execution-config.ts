@@ -1,4 +1,3 @@
-import { createPrivateKey } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
@@ -6,7 +5,8 @@ import { dirname, isAbsolute, normalize, relative, sep } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { daemonIdSchema, imageIdSchema } from '../contracts/execution.ts';
-import { configureSandboxExecution, matchesExecutionDaemon } from '../execution/adapter.ts';
+import { configureSandboxExecution, matchesExecutionDaemon, verifyG5Installation } from '../execution/adapter.ts';
+import { g5AppId, g5CredentialRef, g5Target } from '../execution/g5-installation.ts';
 
 type SandboxDeployment = Parameters<typeof configureSandboxExecution>[0];
 export type ExecutionHostDeployment = Omit<SandboxDeployment, 'docker' | 'github' | 'target'> & {
@@ -15,8 +15,6 @@ export type ExecutionHostDeployment = Omit<SandboxDeployment, 'docker' | 'github
 
 const uid = 502;
 const socket = 'unix:///Users/gogo-exec/.colima/g5/docker.sock';
-const target = { repositoryId: 1476144936, installationId: 187497840,
-  owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox' } as const;
 
 let host: ExecutionHostDeployment | undefined;
 
@@ -67,15 +65,16 @@ export async function readPrivateFile(path: string, home: string): Promise<Buffe
 }
 
 const hostConfig = z.object({
-  G5_GITHUB_APP_ID: z.literal('5992876'),
-  G5_GITHUB_INSTALLATION_ID: z.literal(String(target.installationId)),
-  G5_GITHUB_REPOSITORY_ID: z.literal(String(target.repositoryId)),
-  G5_GITHUB_PRIVATE_KEY_PATH: z.string().refine(isAbsolute),
+  G5_GITHUB_APP_ID: z.literal(String(g5AppId)),
+  G5_GITHUB_INSTALLATION_ID: z.literal(String(g5Target.installationId)),
+  G5_GITHUB_REPOSITORY_ID: z.literal(String(g5Target.repositoryId)),
+  G5_GITHUB_TOKEN_PATH: z.string().refine(isAbsolute),
+  G5_GITHUB_RECEIPT_PUBLIC_KEY: z.string().refine(isAbsolute),
   G5_DOCKER_SOCKET: z.literal(socket),
 });
 
 export async function composeExecutionDeployment(): Promise<void> {
-  if (!host) return;
+  if (!host || process.env.G5_GITHUB_PRIVATE_KEY_PATH !== undefined) return;
   try {
     const env = hostConfig.parse(process.env);
     const home = g5HostHome();
@@ -87,7 +86,8 @@ export async function composeExecutionDeployment(): Promise<void> {
         || typeof deployment.verify !== 'function' || !deployment.policy || !probe || typeof probe === 'function'
         || !credential || launcher.operatorHome !== home
         || credential.operatorHome !== home || credential.tenant !== canonicalDigest(request.path.scope)
-        || credential.credentialRef !== workspace.credentialRef || launcher.daemonId !== daemonIdSchema.parse(runtime.daemonId)
+        || credential.credentialRef !== g5CredentialRef || workspace.credentialRef !== g5CredentialRef
+        || launcher.daemonId !== daemonIdSchema.parse(runtime.daemonId)
         || launcher.image !== imageIdSchema.parse(runtime.image) || !imageIdSchema.safeParse(launcher.egressImage).success
         || await realpath(workspace.tenantRoot) !== workspace.tenantRoot
         || !within(home, workspace.tenantRoot) || !within(workspace.tenantRoot, deployment.artifactRoot)
@@ -95,10 +95,15 @@ export async function composeExecutionDeployment(): Promise<void> {
         || !within(home + '/work', workspace.worktreeRoot) || workspace.worktreeRoot === home + '/work') return;
     const directories = [deployment.inventoryRoot, deployment.artifactRoot, launcher.credentialState];
     const databases = [deployment.slotPath, deployment.ledgerPath];
+    const sidecars = ['', '-wal', '-shm', '-journal'];
     const writable = [...directories, ...databases];
-    const pemPath = env.G5_GITHUB_PRIVATE_KEY_PATH;
-    if (writable.some((path, index) => [...writable.slice(index + 1), pemPath].some(other =>
-      within(path, other) || within(other, path)))) return;
+    const secrets = [env.G5_GITHUB_TOKEN_PATH, env.G5_GITHUB_RECEIPT_PUBLIC_KEY];
+    const journalState = [process.env.G5_JOURNAL_ROOT, process.env.G5_JOURNAL_WITNESS];
+    const overlaps = (path: string, other: string) => within(path, other) || within(other, path);
+    if (writable.some((path, index) => writable.slice(index + 1).some(other => overlaps(path, other)))
+        || secrets.some(path => [...directories, ...databases.flatMap(db => sidecars.map(suffix => db + suffix)),
+          ...journalState].some(other => other !== undefined && overlaps(path, other)))
+        || overlaps(env.G5_GITHUB_TOKEN_PATH, env.G5_GITHUB_RECEIPT_PUBLIC_KEY)) return;
     for (const directory of directories) {
       const stat = await lstat(await privatePath(directory, home));
       if (!stat.isDirectory() || (stat.mode & 0o7777) !== 0o700) return;
@@ -106,7 +111,7 @@ export async function composeExecutionDeployment(): Promise<void> {
     for (const path of databases) {
       await privatePath(path, home, true);
       if (!(await lstat(dirname(path))).isDirectory()) return;
-      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      for (const suffix of sidecars) {
         const stat = await lstat(path + suffix).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
         });
@@ -115,20 +120,16 @@ export async function composeExecutionDeployment(): Promise<void> {
     }
     const login = await lstat(await privatePath(home + '/.codex/auth.json', home));
     if (!login.isFile() || (login.mode & 0o7777) !== 0o600 || login.nlink !== 1 || login.size === 0) return;
-    await privatePath(pemPath, home);
+    const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
     if (!await matchesExecutionDaemon(dockerBinary, socket, runtime.daemonId) || !probe.ready()) return;
-    // Only the host publisher opens the PEM. Validate it before admitting a launch.
-    const privateKey = async () => {
-      const pem = (await readPrivateFile(pemPath, home)).toString('utf8');
-      if (createPrivateKey(pem).asymmetricKeyType !== 'rsa') throw new Error('g5_rsa_key_required');
-      return pem;
-    };
-    await privateKey();
+    const pin = await readPrivateFile(env.G5_GITHUB_RECEIPT_PUBLIC_KEY, home);
+    const tokenFile = await readPrivateFile(env.G5_GITHUB_TOKEN_PATH, home);
+    const github = await verifyG5Installation(tokenFile, pin, timeoutMs).finally(() => tokenFile.fill(0));
     configureSandboxExecution({
       ...deployment,
       docker: { binary: dockerBinary, socket },
-      github: { appId: env.G5_GITHUB_APP_ID, privateKey },
-      target,
+      github,
+      target: g5Target,
     });
   } catch { /* Keep the default denial active on any incomplete host binding. */ }
 }

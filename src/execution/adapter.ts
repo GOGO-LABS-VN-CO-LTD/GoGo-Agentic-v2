@@ -17,7 +17,8 @@ import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { ExecutionInventory } from './internal/inventory.ts';
-import { githubInstallationTokens, sandboxGitHub } from './internal/github-publish.ts';
+import { sandboxGitHub } from './internal/github-publish.ts';
+import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
 import { SandboxPublisher } from './internal/publisher.ts';
@@ -82,9 +83,9 @@ export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 
   docker: { binary: string; socket: string };
   launcher: ConstructorParameters<typeof DockerLauncher>[1];
   slotPath: string;
-  github: { appId: string; privateKey(): Promise<string> };
+  github: InstallationTokens;
 }): void {
-  const { runtime, github, launcher } = deployment;
+  const { runtime, github, launcher, ...execution } = deployment;
   const credential = launcher.g5Credential;
   if (!credential || credential.tenant !== canonicalDigest(deployment.request.path.scope)
       || credential.credentialRef !== deployment.workspace.credentialRef || process.getuid?.() !== 502
@@ -95,7 +96,7 @@ export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 
   const docker = dockerClient(deployment.docker.binary, deployment.docker.socket);
   let launcherRuntime: DockerLauncher | undefined;
   const getLauncher = () => launcherRuntime ??= new DockerLauncher(docker, launcher);
-  configureExecution({ ...deployment, connect: sandboxGitHub(githubInstallationTokens(github.appId, () => github.privateKey())),
+  configureExecution({ ...execution, connect: sandboxGitHub(github),
     createLifecycle: inventory => new ProcessLifecycle(docker, new ProviderSlots(deployment.slotPath), inventory, {
       ...runtime, workspaceLauncher: {
         stageG5: async (...args) => getLauncher().stageG5(...args),
@@ -404,6 +405,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   });
 }
 
+export { verifyG5Installation } from './internal/github-publish.ts';
 export { WorkspaceManifestEntrySchema } from './internal/worktrees.ts';
 export { g5GuestProbe } from './internal/host-processes.ts';
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { gogo, worker } from '../contracts/fixtures.ts';
 import { bootId, image, limits } from './fake-daemon.ts';
+import { fixtureBasic, fixtureInstallation, fixtureToken } from '../integration/fixtures/g5-token.ts';
 import { executionRequest } from './fixtures.ts';
 
 void test('G5 production entry composes only a fully configured trusted preload', async t => {
@@ -31,7 +32,7 @@ void test('G5 production entry composes only a fully configured trusted preload'
   const expected = executionRequest({ repositoryId, write });
   const workspace = { version: 1, scope: gogo, repositoryId, worktreeId: expected.worktreeId,
     canonicalRef: write.baseRef, baseOid: write.baseSha, tenantRoot: directory, worktreeRoot: join(directory, 'work/trees'),
-    credentialRef: 'g5-fixture', allowedPaths: [write.file], allowedPathsDigest: canonicalDigest([write.file]) };
+    credentialRef: 'g5-sandbox-app', allowedPaths: [write.file], allowedPathsDigest: canonicalDigest([write.file]) };
   const spec = { request: expected, workspace, subject: worker, queueId: 'g5-fixture', agentId: 'g5-fixture',
     policy: { environmentId: 'dev-fixture', rolePolicy: { version: 1, policyId: 'g5-fixture', operations: OPERATION_REGISTRY } },
     agentGrant: { grantId: 'g5-fixture', revision: 1, revokeEpoch: 0 }, approvalGrantPolicyVersion: 'g5-fixture',
@@ -58,87 +59,150 @@ const deployment = { ...spec, runtime: { ...spec.runtime, processProbe: probe },
 if (process.env.G5_TEST_MISSING) delete deployment[process.env.G5_TEST_MISSING]
 if (process.env.G5_TEST_LEDGER) deployment.ledgerPath = process.env.G5_TEST_LEDGER
 if (process.env.G5_TEST_INVENTORY) deployment.inventoryRoot = process.env.G5_TEST_INVENTORY
+if (process.env.G5_TEST_CREDENTIAL_REF) {
+  deployment.workspace.credentialRef = process.env.G5_TEST_CREDENTIAL_REF
+  deployment.launcher.g5Credential.credentialRef = process.env.G5_TEST_CREDENTIAL_REF
+}
 config.configureExecutionDeployment(deployment)
 `);
+  const now = Date.now();
+  const installation = fixtureInstallation(now);
+  const tokenPath = join(directory, 'installation.json');
+  const pinPath = join(directory, 'installation.pub');
+  writeFileSync(tokenPath, installation.bundle(), { mode: 0o600 });
+  writeFileSync(pinPath, installation.pin, { mode: 0o600 });
   const env = { PATH: process.env.PATH, G5_TEST_ROOT: directory, G5_TEST_TREE: workspace.worktreeRoot,
-    G5_TEST_EFFECTS: join(directory, 'effects.json'), G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
-    G5_GITHUB_REPOSITORY_ID: '1476144936', G5_GITHUB_PRIVATE_KEY_PATH: key,
-    G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock' };
-  const invoke = (environment: NodeJS.ProcessEnv, entryPreload?: string, postgresConnections = 0) => {
+    G5_TEST_EFFECTS: join(directory, 'effects.json'), G5_TEST_NOW: String(now),
+    G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840', G5_GITHUB_REPOSITORY_ID: '1476144936',
+    G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
+    G5_GITHUB_TOKEN_PATH: tokenPath, G5_GITHUB_RECEIPT_PUBLIC_KEY: pinPath };
+  const invoke = (environment: NodeJS.ProcessEnv, entryPreload?: string, postgresConnections = 0, installationChecks = 0) => {
     rmSync(env.G5_TEST_EFFECTS, { force: true });
-    const result = (() => {
-      try {
-        return execFileSync(process.execPath, ['--import', 'tsx', ...(entryPreload ? ['--import', './test/integration/fixtures/g5-preload-driver.ts', '--import', entryPreload] : []),
-          'src/entry/execution.ts', request], { env: environment, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      } catch (error) {
-        assert.ok(error instanceof Error && 'stdout' in error && 'status' in error);
-        assert.equal(error.status, 1);
-        return String(error.stdout);
+    const child = spawnSync(process.execPath, ['--import', 'tsx',
+      ...(entryPreload ? ['--import', './test/integration/fixtures/g5-preload-driver.ts', '--import', entryPreload] : []),
+      'src/entry/execution.ts', request], { env: environment, encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 1);
+    const absent = (output: string) => {
+      for (const secret of [fixtureToken, fixtureBasic, 'swapped-installation-token']) {
+        assert.equal(output.includes(secret), false, 'installation credential leaked');
       }
-    })();
+    };
+    absent(child.stdout + child.stderr);
     if (entryPreload) {
-      const effects = JSON.parse(readFileSync(env.G5_TEST_EFFECTS, 'utf8')) as {
-        launches: number; pushes: number; pulls: number; postgresConnections: number;
+      const recorded = readFileSync(env.G5_TEST_EFFECTS, 'utf8');
+      absent(recorded);
+      const effects = JSON.parse(recorded) as {
+        launches: number; pushes: number; pulls: number; postgresConnections: number; installationChecks: number; pemOpens: number;
       };
       assert.deepEqual([effects.launches, effects.pushes, effects.pulls], [0, 0, 0]);
       assert.equal(effects.postgresConnections, postgresConnections, 'PostgreSQL checkouts');
+      assert.equal(effects.installationChecks, installationChecks, 'GitHub installation preflights');
+      assert.equal(effects.pemOpens, 0, 'RSA PEM opens');
     }
-    return JSON.parse(result) as unknown;
+    return JSON.parse(child.stdout) as unknown;
   };
   const unavailable = { status: 'denied', reason: 'policy_unavailable' };
-  const invokeDeployment = (environment: NodeJS.ProcessEnv = env) => invoke(environment, preload);
+  const approval = { status: 'denied', reason: 'approval_required' };
+  const invokeDeployment = (overrides: NodeJS.ProcessEnv = {}, checks = 0) => invoke({ ...env, ...overrides }, preload, 0, checks);
   assert.deepEqual(invoke(env), unavailable);
+  await t.test('off-host token reaches the approval guard', () => {
+    assert.deepEqual(invokeDeployment({}, 1), approval);
+  });
+  await t.test('legacy PEM alone is refused', () => {
+    assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: undefined, G5_GITHUB_RECEIPT_PUBLIC_KEY: undefined,
+      G5_GITHUB_PRIVATE_KEY_PATH: key }), unavailable);
+  });
+  await t.test('PEM plus token is refused before opening the PEM', () => {
+    assert.deepEqual(invokeDeployment({ G5_GITHUB_PRIVATE_KEY_PATH: key }), unavailable);
+  });
   for (const name of Object.keys(env).filter(name => name.startsWith('G5_GITHUB_') || name === 'G5_DOCKER_SOCKET')) {
-    assert.deepEqual(invokeDeployment({ ...env, [name]: '' }), unavailable, name);
+    assert.deepEqual(invokeDeployment({ [name]: '' }), unavailable, name);
   }
-  assert.deepEqual(invokeDeployment({ ...env, G5_GITHUB_PRIVATE_KEY_PATH: join(directory, 'missing.pem') }), unavailable);
-  chmodSync(key, 0o644);
+  assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: join(directory, 'missing.json') }), unavailable);
+  chmodSync(tokenPath, 0o644);
   assert.deepEqual(invokeDeployment(), unavailable);
-  chmodSync(key, 0o600);
+  chmodSync(tokenPath, 0o600);
   for (const field of ['policy', 'pool', 'journal', 'verify', 'request', 'workspace', 'inventoryRoot',
     'artifactRoot', 'slotPath', 'ledgerPath', 'launcher', 'runtime', 'guest']) {
-    assert.deepEqual(invokeDeployment({ ...env, G5_TEST_MISSING: field, G5_TEST_PROBE_UNAVAILABLE: field === 'guest' ? '1' : '' }), unavailable, field);
+    assert.deepEqual(invokeDeployment({ G5_TEST_MISSING: field, G5_TEST_PROBE_UNAVAILABLE: field === 'guest' ? '1' : '' }), unavailable, field);
   }
-  assert.deepEqual(invokeDeployment({ ...env, G5_TEST_SHARE_HOME: '1' }), unavailable);
-  assert.deepEqual(invokeDeployment({ ...env, G5_TEST_SHARE_HOME: 'nfs4' }), unavailable);
-  assert.deepEqual(invokeDeployment(), { status: 'denied', reason: 'approval_required' });
+  assert.deepEqual(invokeDeployment({ G5_TEST_SHARE_HOME: '1' }), unavailable);
+  assert.deepEqual(invokeDeployment({ G5_TEST_SHARE_HOME: 'nfs4' }), unavailable);
+  assert.deepEqual(invokeDeployment({ G5_TEST_CREDENTIAL_REF: 'other-credential' }), unavailable);
 
-  const sharedKey = join(directory, 'work', 'app.pem');
+  const sharedToken = join(directory, 'work', 'installation.json');
   const sharedInventory = join(directory, 'work', 'inventory');
-  copyFileSync(key, sharedKey);
+  copyFileSync(tokenPath, sharedToken);
   mkdirSync(sharedInventory, { mode: 0o700 });
   const writableAncestor = join(directory, 'writable');
   mkdirSync(writableAncestor, { mode: 0o700 });
-  const writableKey = join(writableAncestor, 'app.pem');
-  copyFileSync(key, writableKey);
+  const writableToken = join(writableAncestor, 'installation.json');
+  copyFileSync(tokenPath, writableToken);
   const alias = join(directory, 'inventory-alias');
   symlinkSync(spec.inventoryRoot, alias);
-  const overlappingKey = join(spec.inventoryRoot, 'app.pem');
-  copyFileSync(key, overlappingKey);
+  const tokenAlias = join(directory, 'installation-alias');
+  symlinkSync(tokenPath, tokenAlias);
+  const overlappingToken = join(spec.inventoryRoot, 'installation.json');
+  copyFileSync(tokenPath, overlappingToken);
+  const sidecar = spec.ledgerPath + '-wal';
+  copyFileSync(tokenPath, sidecar);
 
   for (const [name, overrides] of [
-    ['PEM under ~/work', { G5_GITHUB_PRIVATE_KEY_PATH: sharedKey }],
+    ['token under ~/work', { G5_GITHUB_TOKEN_PATH: sharedToken }],
     ['ledger under ~/work', { G5_TEST_LEDGER: join(directory, 'work', 'publish.sqlite') }],
     ['inventory under ~/work', { G5_TEST_INVENTORY: sharedInventory }],
     // A trailing slash lets lstat see the target directory. The canonical path must still match.
     ['symlink inventory directory', { G5_TEST_INVENTORY: alias + '/' }],
-    ['PEM nested in inventory', { G5_GITHUB_PRIVATE_KEY_PATH: overlappingKey }],
+    ['symlink token', { G5_GITHUB_TOKEN_PATH: tokenAlias }],
+    ['token nested in inventory', { G5_GITHUB_TOKEN_PATH: overlappingToken }],
+    ['token at SQLite sidecar', { G5_GITHUB_TOKEN_PATH: sidecar }],
     ['ledger identical to slot path', { G5_TEST_LEDGER: spec.slotPath }],
   ] as const) {
-    await t.test(name, () => assert.deepEqual(invokeDeployment({ ...env, ...overrides }), unavailable));
+    await t.test(name, () => assert.deepEqual(invokeDeployment(overrides), unavailable));
   }
   for (const [name, mode] of [['group-writable ancestor', 0o720], ['world-writable ancestor', 0o702]] as const) {
     await t.test(name, () => {
       chmodSync(writableAncestor, mode);
-      assert.deepEqual(invokeDeployment({ ...env, G5_GITHUB_PRIVATE_KEY_PATH: writableKey }), unavailable);
+      assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: writableToken }), unavailable);
     });
   }
-  await t.test('hardlinked PEM', () => {
-    const linked = join(directory, 'linked.pem');
-    linkSync(key, linked);
-    try { assert.deepEqual(invokeDeployment({ ...env, G5_GITHUB_PRIVATE_KEY_PATH: linked }), unavailable); }
+  await t.test('hardlinked token', () => {
+    const linked = join(directory, 'linked.json');
+    linkSync(tokenPath, linked);
+    try { assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: linked }), unavailable); }
     finally { rmSync(linked); }
   });
+  for (const variant of ['wrong ID', 'wrong slug', 'extra repo', 'next page', 'unavailable']) {
+    await t.test('installation API: ' + variant, () => {
+      assert.deepEqual(invokeDeployment({ G5_TEST_INSTALLATION: variant }, 1), unavailable);
+    });
+  }
+
+  const iso = (ms: number) => new Date(ms).toISOString();
+  // Admission requires timeoutMs plus the 120-second publish/readback budget.
+  const minimumExpiry = now + spec.timeoutMs + 120_000;
+  const wrongPin = join(directory, 'wrong.pub');
+  writeFileSync(wrongPin, fixtureInstallation(now).pin, { mode: 0o600 });
+  await t.test('signature must match the independently configured pin', () => {
+    assert.deepEqual(invokeDeployment({ G5_GITHUB_RECEIPT_PUBLIC_KEY: wrongPin }), unavailable);
+  });
+  for (const [name, bundle, result, checks] of [
+    ['expired', installation.bundle({ expiresAt: iso(now) }), unavailable, 0],
+    ['remaining TTL below minimum by 1 ms', installation.bundle({ expiresAt: iso(minimumExpiry - 1) }), unavailable, 0],
+    ['remaining TTL exactly at minimum', installation.bundle({ expiresAt: iso(minimumExpiry) }), approval, 1],
+    ['lifetime exceeds 1 hour', installation.bundle({ expiresAt: iso(now + 3_600_001) }), unavailable, 0],
+    ['same repo, wrong App', installation.bundle({ appId: 5992877 }), unavailable, 0],
+    ['same repo, wrong installation', installation.bundle({ installationId: 187497841 }), unavailable, 0],
+    ['token swapped after signing', installation.bundle({}, 'swapped-installation-token'), unavailable, 0],
+    ['extra permission', installation.bundle({ permissions: { ...installation.claims.permissions, issues: 'write' } }), unavailable, 0],
+  ] as const) {
+    await t.test(name, () => {
+      writeFileSync(tokenPath, bundle);
+      assert.deepEqual(invokeDeployment({}, checks), result);
+    });
+  }
+  writeFileSync(tokenPath, installation.bundle());
 
   const save = (name: string, contents: string | Buffer) => {
     const file = join(directory, name);
@@ -184,6 +248,8 @@ config.configureExecutionDeployment(deployment)
       writeFileSync(proofPath, JSON.stringify({ claims: payload, signature: signed }));
       writeFileSync(publicKeyPath, keyPair.publicKey.export({ type: 'spki', format: 'pem' }));
       assert.deepEqual(invoke(proofEnv, './src/entry/g5-host-preload.ts', checkouts), unavailable);
+      const journalData = readFileSync(join(journalRoot, 'denials.jsonl'), 'utf8') + readFileSync(journalWitness, 'utf8');
+      assert.equal(journalData.includes(fixtureToken) || journalData.includes(fixtureBasic), false, 'credential leaked into journal');
     });
   }
 });

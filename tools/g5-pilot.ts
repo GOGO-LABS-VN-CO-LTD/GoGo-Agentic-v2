@@ -10,6 +10,7 @@ import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
+import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5OwnerKey,
@@ -47,6 +48,7 @@ export const configSchema = z.strictObject({
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
   temporal: temporalSchema,
   dispatch: pilotDispatchSchema.optional(),
+  githubReadbackTokenFile: z.string().refine(isAbsolute).optional(),
 });
 export type PilotConfig = z.infer<typeof configSchema>;
 const loginNames = {
@@ -199,7 +201,7 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
   }));
 }
 
-export async function requirePilotCustody(custody: PilotConfig['custody'], account = userInfo(),
+export async function requirePilotCustody(custody: PilotConfig['custody'] | { controlSecret: string }, account = userInfo(),
   resolveRealPath: (path: string) => Promise<string> = realpath) {
   const executionWork = '/Users/gogo-exec/work';
   const home = await resolveRealPath(account.homedir);
@@ -220,7 +222,7 @@ export async function requirePilotCustody(custody: PilotConfig['custody'], accou
     requireCheck(isAbsolute(path) && workRoots.every(root => !insideWork(resolve(path), root)), 'custody_path');
     const parent = await resolveRealPath(dirname(path));
     const target = await resolveRealPath(path).catch((error: NodeJS.ErrnoException) => {
-      if (path === custody.witness && error.code === 'ENOENT') return join(parent, basename(path));
+      if ('witness' in custody && path === custody.witness && error.code === 'ENOENT') return join(parent, basename(path));
       throw error;
     });
     requireCheck([parent, target].every(location => [...workRoots, ...workTargets].every(root => !insideWork(location, root))),
@@ -405,6 +407,10 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
       const privilegedPool = (name: 'control' | 'recovery', max: number) => check(name + '_dsn', async () => {
+        if (name === 'control') {
+          requireCheck(config.database.control, 'control_dsn');
+          await requirePilotCustody({ controlSecret: config.database.control }, account);
+        }
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
         return pool(url.href, max);
@@ -413,6 +419,14 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         resolve: identityResolver(config, app, journal, observer), journal, observer,
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
+        readRemote: sandboxGitHubReadback({ forRepository: () => check('remote_readback_unavailable', async () => {
+          const controlSecret = config.githubReadbackTokenFile;
+          requireCheck(controlSecret, 'remote_readback_unavailable');
+          await requirePilotCustody({ controlSecret }, account);
+          const token = (await readPilotSecret(controlSecret)).toString('utf8').trim();
+          requireCheck(/^\S+$/u.test(token), 'remote_readback_unavailable');
+          return token;
+        }) }),
       }, [command, ...args.slice(2)]);
     }
 

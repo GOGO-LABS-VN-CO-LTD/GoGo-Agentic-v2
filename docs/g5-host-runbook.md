@@ -322,11 +322,19 @@ delivery đã xác nhận và một lease released qua tenant RLS. Sau stop và 
 bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
 [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
+
+Trên checkout 0059, readback dùng cấu hình preload sau.
+
 `reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
 đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
 và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
+
+Từ 0060, CLI đọc cùng evidence bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
+với installation token riêng, giới hạn đúng sandbox repository và quyền đọc
+`Contents` và `Pull requests`. `githubReadbackTokenFile` trỏ tới file token
+của `gogo-runtime`. Operator cập nhật file khi token hết hạn.
 
 Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
 `await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.
@@ -339,12 +347,25 @@ jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and 
 ```
 
 Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`.
+Trên checkout 0059, completion dùng quy trình sau.
+
 Từ migration 0059, `reconcile` cho request v2 cần DSN `control` của
 `gogo-runtime`. Sau khi remote readback khớp, CLI dùng login `g5_control`,
 đặt effective role `v2_app` và gọi `v2.complete_claim` trong worker session.
 Lần ghi đầu kiểm tra Goal còn cho phép dispatch và approval grant còn hiệu lực
 theo policy version dùng lúc cấp lease. Writer ghi digest của published receipt
 và remote readback cùng với trạng thái `succeeded` của execution và claim trong một transaction.
+
+Từ migration 0060, `reconcile` cho request v2 cần DSN `control` của
+`gogo-runtime`. Sau khi remote readback khớp, CLI dùng login `g5_control`,
+đặt effective role `v2_app` và gọi `v2.attest_g5_readback`. Hàm này kiểm
+`session_user` và gọi `v2.complete_claim` trong worker session.
+Lần ghi đầu kiểm tra Goal còn cho phép dispatch và approval grant còn hiệu lực
+theo policy version dùng lúc cấp lease. Writer ghi attestation bất biến gồm
+proof version, environment, scope, claim request ID và digest, attempt, action,
+confirmed receipt digest và digest của GitHub readback. Attestation được lưu
+cùng với trạng thái `succeeded` của execution và claim trong một transaction.
+
 Execution đi từ `running` qua `verifying` đến `succeeded` với exit receipt
 trỏ tới published receipt.
 Nếu mất response, chạy lại `reconcile` với cùng request. Khi proof khớp bản đã
@@ -422,6 +443,36 @@ quyền `SELECT` trên các cột `ordinal`, `name` và `digest` của
 `doctor` trả **BLOCKED** ở bước `migration`. Chạy `doctor` sau khi
 `commission` thành công và xác nhận **READY** trước khi tiếp tục pilot.
 
+### Nâng cấp 0059 → 0060
+
+1. Tạm dừng scheduler, execution caller và pilot đang dùng checkout 0059.
+   Tạo snapshot PostgreSQL và lưu migration history. Triển khai checkout
+   đã duyệt, chạy `commission` theo mục 7 rồi chạy `doctor` để xác nhận
+   **READY** và migration cuối là `0060_g5_readback_authority.sql`. Khi nâng
+   từ bản restore 0059 có history đã pin, dùng release `recovery/060` và
+   thực hiện quy trình recovery gate và reconcile workflow của Goal trước
+   khi mở lại admission.
+2. Chạy pilot và preload đã duyệt dưới OS account `gogo-runtime`. Đặt file
+   control DSN và `githubReadbackTokenFile` mode `0400` hoặc `0600`, bên
+   ngoài worktree, thư mục share vào VM và artifact do worker tạo. Kiểm tra
+   owner, quyền thư mục cha, ACL và mount từ tài khoản `gogo-exec` và môi
+   trường candidate. Hai môi trường này phải bị từ chối đọc hai secret và
+   bị từ chối sửa config, checkout, preload và các thư mục chứa chúng. Chạy
+   CLI bằng đường dẫn tin cậy và môi trường Node do operator kiểm soát.
+3. Claim `succeeded` từ 0059 được giữ để kiểm toán. Scheduler và lease gate
+   giữ task phụ thuộc bị chặn cho tới khi có attestation khớp. Để xác nhận
+   claim cũ, giữ nguyên request v2, manifest và inventory/ledger gốc. Chạy
+   `receipt` rồi `reconcile` với request ID gốc và token chỉ đọc trên route
+   được duyệt. `reconcile` đối chiếu GitHub hiện tại và confirmed receipt mới
+   nhất với bản completed đã lưu. Nếu evidence thiếu hoặc lệch, giữ task phụ
+   thuộc bị chặn. Không tạo attestation từ digest đã lưu.
+4. Đọc lại từ connection độc lập. Xác nhận claim và execution của A cùng
+   `succeeded`, attestation khớp confirmed receipt và B chỉ có lease sau khi
+   reconcile commit. Lưu revision, chứng cứ đã che secret và kết quả `doctor`.
+   Nếu upgrade hoặc recovery lỗi, giữ dispatch dừng và khôi phục trên checkout
+   0060 sau khi xác định nguyên nhân. Snapshot 0059 phải qua 0060 trước khi
+   cho phép dispatch để áp dụng cùng kiểm tra dependency.
+
 ## 6. Reconcile lease
 
 Nếu cần recovery, retry chính execution entry với cùng request. Entry
@@ -480,9 +531,13 @@ Cấu hình JSON có các trường sau.
 | `identities.owner`, `identities.worker` | Mỗi binding có `subject` gồm `actorId` và `principalId`, `externalId`, `epoch` và `proofFile`. Worker luôn cần `publicKeyFile`. Owner chỉ cần trường này lúc commission. Dùng hai subject, identity và signing key riêng. |
 | `dispatch.attempt.workerProofPublicKey` | Commission và doctor cần đường dẫn đến public key Ed25519 PEM SPKI đã xác minh của attempt issuer. Dùng key riêng cho `identities.worker.publicKeyFile`. |
 | `database` | Từng giá trị trỏ tới file DSN PostgreSQL một dòng có username và password. Cả bộ trỏ vào `127.0.0.1:55432/g5_runtime` cho pilot này. Bỏ query params và fragment khỏi DSN. Dùng percent-encoding cho ký tự đặc biệt trong password. Commission gửi SCRAM-SHA-256 verifier khi tạo role. |
+| `githubReadbackTokenFile` | Đường dẫn tuyệt đối tới file installation token chỉ đọc của `gogo-runtime`. Cần cho `reconcile`. |
 | `custody` | `directory`, `witness` và `keyFile`. |
 | `inventory` | `artifact` là inventory bytes canonical và `signature` là Ed25519 detached signature nhị phân. Inventory rỗng cũng phải ký. |
 | `temporal` | Server dùng `pg:5432` trên private network. Host probe dùng `127.0.0.1:55432` và frontend dùng `127.0.0.1:7233`. `configFile` trỏ tới `production.yaml`. Persistence dùng `1.19`, visibility dùng `1.14`. `passwordFile` dành cho commission và pilot. `probePasswordFile` dành cho doctor. |
+
+Với deployment dùng địa chỉ khác, toàn bộ DSN phải trỏ vào cùng host loopback
+(`127.0.0.1`, `[::1]` hoặc `localhost`), port và database runtime.
 
 | Key DSN | Login |
 | --- | --- |
@@ -541,6 +596,10 @@ Kit tạo `production-dynamic.yaml` với nội dung `{}` nếu file chưa tồn
 chuyển cả hai file qua stdin vào volume và mount volume read-only ở
 `/etc/temporal/config`. Kit chạy `temporal-server --root /etc/temporal --env production start`
 bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
+
+Nếu kit báo `remove g5-temporal and re-run` do thiếu hoặc sai `USER=temporal`,
+dùng `docker --context colima-g5rt rm g5-temporal` để gỡ container đã dừng,
+giữ nguyên các volume rồi chạy lại `start-temporal`.
 
 Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, `dispatch.attempt.workerProofPublicKey` để đối chiếu issuer, hai `probePasswordFile` để đọc schema version và proof còn hạn.
 

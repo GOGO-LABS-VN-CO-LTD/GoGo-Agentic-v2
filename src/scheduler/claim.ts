@@ -48,14 +48,23 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
 }
 
 export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string) {
+  const completed = new Set(plan.planning.replan?.carried.map(item => item.path.taskId));
+  // A pre-0060 database has no authoritative local completions.
+  const { rows: [schema] } = await sql.query("SELECT to_regclass('v2.g5_readback_attestations') IS NOT NULL AS ready");
+  if (schema?.ready !== true) return completed;
   const executions = await sql.query(`SELECT e.body FROM v2.executions e
     JOIN v2.scheduler_claims c ON
       (e.scope_id,e.goal_id,e.plan_id,e.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
       AND c.disposition='succeeded'
+    JOIN v2.g5_readback_attestations a ON
+      (a.proof_version,a.environment_id,a.scope_id,a.request_id,a.request_digest,a.attempt_id)=
+      (1,v2.setting('environment'),c.scope_id,c.request_id,c.request_digest,c.attempt_id)
+      AND c.completion=jsonb_build_object('environment',a.environment_id,'request',a.request_digest,
+        'attempt',a.attempt_id,'action',a.action_id,'receipt',a.receipt_digest,'readback',a.readback_digest)
+      AND e.exit_receipt->>'digest'=a.receipt_digest
     WHERE (e.scope_id,e.goal_id,e.plan_id)=($1,$2,$3) AND e.body->>'state'='succeeded'
       AND (e.run_id,e.body->>'sessionId',e.body->>'leaseEpoch',e.body#>>'{isolation,leaseId}',e.body#>>'{isolation,worktreeId}') =
         (c.run_id,c.session_id,c.lease_epoch::text,c.lease_id,c.worktree_id)`, [...goalKey(plan.path), plan.path.planId]);
-  const completed = new Set(plan.planning.replan?.carried.map(item => item.path.taskId));
   for (const row of executions.rows) {
     const run = AgentExecutionSchema.parse(row.body);
     if (samePlan(run.path, plan.path) && run.planDigest === expectedDigest && run.scopeEpoch === plan.scopeEpoch) {

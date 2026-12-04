@@ -214,10 +214,10 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
     (target, branch, file, head, base) => {
       assert.deepEqual([target, branch, file, head, base], [pilotTarget, ref, write.file, sha, 'main']);
       return Promise.resolve(readback);
-    }, work => work({ query: (statement, values) => {
+    }, 'fixture', work => work({ query: (statement, values) => {
       writes++;
-      assert.match(statement, /v2\.complete_claim/u);
-      assert.deepEqual(values, [request, canonicalDigest(request), action,
+      assert.match(statement, /v2\.attest_g5_readback/u);
+      assert.deepEqual(values, [1, 'fixture', request, canonicalDigest(request), action,
         canonicalDigest(published), canonicalDigest({ target: pilotTarget, ref, file: write.file, baseRef: write.baseRef, remote }),
         manifest.approvalGrantPolicyVersion]);
       return Promise.resolve({ rows: [{ completed }], rowCount: 1 });

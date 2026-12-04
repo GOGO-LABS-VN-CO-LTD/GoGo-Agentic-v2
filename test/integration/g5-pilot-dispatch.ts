@@ -19,7 +19,6 @@ import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
 import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import { configureExecution } from '../../src/execution/adapter.ts';
-import { sandboxGitHubReadback } from '../../src/execution/internal/github-publish.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
@@ -167,7 +166,6 @@ async function setupChild(path: string) {
         const key = createPrivateKey(await readFile(process.env.G5_TEST_SIGN_KEY ?? fixture.signingKeyFile));
         return sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
       },
-      readRemote: sandboxGitHubReadback({ forRepository: () => Promise.resolve('fixture-installation-token') }),
     },
   });
 }
@@ -217,7 +215,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(), attempt,
       namespace, agentId: 'g5-codex', approvalCapabilityId: 'pilot-approval', repository, tenantRoot, worktreeRoot,
       credentialRef: 'pilot-credential', baseSha };
-    const config: PilotConfig = { ...files.config, temporal, dispatch: settings, identities: {
+    const githubReadbackTokenFile = await files.file('github-readback.token', 'fixture-installation-token');
+    const config: PilotConfig = { ...files.config, temporal, dispatch: settings, githubReadbackTokenFile, identities: {
       ...files.config.identities, owner: { ...files.config.identities.owner, publicKeyFile: undefined },
     }, custody: {
       directory: await realpath(files.config.custody.directory), witness: join(hostRoot, 'witness.json'),
@@ -820,7 +819,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         assert.deepEqual((await taskWrites()).rows, [{ executions: 0, leases: 0 }]);
         releaseB();
         const first = await pendingB;
-        const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number() }).parse(first);
+        const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number(), url: z.url() }).parse(first);
         assert.deepEqual(await submitB(), first);
         assert.deepEqual((await taskWrites()).rows, [{ executions: 1, leases: 1 }]);
         assert.deepEqual((await query(`SELECT l.run_id,l.lease_id,l.launch_intent FROM v2.leases l
@@ -843,12 +842,23 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           const local = await cli('receipt', ...replacementArgs);
           assert.partialDeepStrictEqual(local, { attemptId: requestB.attemptId, leaseId: requestB.leaseId, stop: 'verified_stopped',
             hostProcesses: 0, preparedSha: published.sha, published });
+          const proofForAttempt = () => query(`SELECT proof_version,environment_id,request_digest,attempt_id,
+            receipt_digest,readback_digest,xmin::text AS row_version FROM v2.g5_readback_attestations
+            WHERE (scope_id,request_id)=($1,$2)`, [key, requestB.claimRequestId]);
+          assert.deepEqual((await proofForAttempt()).rows, []);
           const remote = await invoke(['--import', driver], { ...hostEnv, ...hostB }, 'reconcile', ...replacementArgs);
           assert.partialDeepStrictEqual(remote, { attemptId: requestB.attemptId, preparedSha: published.sha, published });
           assert.deepEqual((await query(`SELECT c.disposition, e.body->>'state' AS state
             FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
             WHERE (c.scope_id,c.request_id)=($1,$2)`, [key, requestB.claimRequestId])).rows,
           [{ disposition: 'succeeded', state: 'succeeded' }]);
+          const { rows: proof } = await proofForAttempt();
+          assert.equal(proof.length, 1);
+          assert.partialDeepStrictEqual(proof[0], { proof_version: 1, environment_id: config.environmentId,
+            request_digest: canonicalDigest(requestB), attempt_id: requestB.attemptId, receipt_digest: canonicalDigest(published) });
+          assert.match(String(proof[0]?.readback_digest), /^[a-f0-9]{64}$/u);
+          assert.deepEqual(await invoke(['--import', driver], { ...hostEnv, ...hostB }, 'reconcile', ...replacementArgs), remote);
+          assert.deepEqual((await proofForAttempt()).rows, proof);
           const counts = z.object({ launches: z.literal(1), pushes: z.literal(1), pulls: z.literal(1) }).parse(await readJson(effects));
           subtest.diagnostic(JSON.stringify({ ...counts, releasedLeases: 1, deliveries: 1, attemptId: requestB.attemptId,
             stop: 'verified_stopped', published, replay: 'same_receipt' }));

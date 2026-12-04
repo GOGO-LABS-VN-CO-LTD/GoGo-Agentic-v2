@@ -1480,14 +1480,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const exited = once(worker, 'close');
           try {
             const appUrl = new URL(databaseUri(name, 'app'));
-            if (variant.startsWith('host_preload')) {
+            if (variant.startsWith('host_preload') || variant === 'completion_dependency') {
               appUrl.username = 'g5_exec_app';
               appUrl.password = pilotPassword;
             }
             const controlUrl = new URL(appUrl);
             controlUrl.username = 'g5_control';
             controlUrl.password = controlPassword;
-            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant } satisfies G5EntryInput);
+            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant,
+              ...(variant === 'completion_readback_upgrade' && { restore: {
+                recovery: databaseUri(name, 'recovery'), verifier: databaseUri(name, 'brain_inventory_verifier'),
+              } }),
+            } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();

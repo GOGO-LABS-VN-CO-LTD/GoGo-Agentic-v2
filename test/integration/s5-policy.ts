@@ -2465,6 +2465,16 @@ export async function schedulerClaimCatalogCase(admin: ConnectionPool) {
       FROM pg_proc WHERE oid='v2.complete_claim(jsonb,v2.digest,v2.digest,v2.digest,v2.digest,v2.id)'::regprocedure`)).rows,
     [{ prosecdef: true, proconfig: ['search_path=pg_catalog, pg_temp'], owner: 'v2_owner',
       app_execute: true, public_execute: false, other_execute_grants: false, direct_proof: false }]);
+    assert.deepEqual((await client.query(`SELECT c.relrowsecurity AND c.relforcerowsecurity AS forced_rls,
+      has_table_privilege('v2_app', c.oid, 'SELECT') AS app_read,
+      has_table_privilege('v2_app', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE') AS app_write,
+      EXISTS (SELECT 1 FROM aclexplode(p.proacl) acl
+        WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE') AS public_execute,
+      p.prosecdef AND p.proconfig=ARRAY['search_path=pg_catalog, pg_temp'] AS pinned_definer
+      FROM pg_class c CROSS JOIN pg_proc p
+      WHERE c.oid='v2.g5_readback_attestations'::regclass
+        AND p.oid='v2.attest_g5_readback(integer,v2.id,jsonb,v2.digest,v2.digest,v2.digest,v2.digest,v2.id)'::regprocedure`)).rows,
+    [{ forced_rls: true, app_read: true, app_write: false, public_execute: false, pinned_definer: true }]);
     await client.query('SET LOCAL ROLE v2_app');
     await client.query('SAVEPOINT claim_write');
     await assert.rejects(client.query("INSERT INTO v2.scheduler_claims (disposition) VALUES ('abandoned')"),

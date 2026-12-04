@@ -15,13 +15,14 @@ import type { PolicyDecision } from '../src/contracts/policy.ts';
 import { G5ManifestSchema, G5WorkerProofSchema } from '../src/entry/g5-attempt-contracts.ts';
 import type { G5Manifest, G5WorkerClaims } from '../src/entry/g5-attempt-contracts.ts';
 import { attemptCancellation } from '../src/execution/internal/attempt-cancellation.ts';
+import type { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readGoalOwner } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import { PreparedPublishSchema, PublishReceiptSchema, type PublishTarget, type Pull } from '../src/execution/internal/publisher.ts';
+import { PreparedPublishSchema, PublishReceiptSchema, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -33,10 +34,8 @@ import { permitted, PilotBlocked, pilotTarget, requirePilot } from './g5-pilot-d
 export type PilotAttemptPorts = {
   provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;
   sign?: (claims: Readonly<G5WorkerClaims>) => Promise<string>;
-  readRemote?: (target: PublishTarget, ref: string, file: string, sha: string, base: string) => Promise<{
-    refSha: string | null; pulls: Pull[]; parents: string[]; content: string;
-  }>;
 };
+export type ControlReadback = ReturnType<typeof sandboxGitHubReadback>;
 
 type Settings = NonNullable<PilotConfig['dispatch']>;
 const workerProofMaxTtlMs = 10 * 60_000;
@@ -403,7 +402,7 @@ export async function readReceipt(settings: { attempt?: ReceiptSettings | undefi
 }
 
 export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
-  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: NonNullable<PilotAttemptPorts['readRemote']>) {
+  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: ControlReadback) {
   const write = manifest.request.write!;
   const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
   const ref = 'refs/heads/g5/' + key;
@@ -417,13 +416,14 @@ export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, man
 }
 
 export async function reconcileAttempt(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
-  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: NonNullable<PilotAttemptPorts['readRemote']>,
+  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: ControlReadback, environmentId: string,
   writer: (work: (sql: Sql) => Promise<void>) => Promise<void>) {
   const { ref, key, readbackDigest } = await verifyRemoteReceipt(settings, manifest, target, receipt, readRemote);
   const { request } = manifest;
   await writer(async sql => {
-    const { rows } = await sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
-      [request, canonicalDigest(request), key, canonicalDigest(receipt.published), readbackDigest, manifest.approvalGrantPolicyVersion]);
+    const { rows } = await sql.query('SELECT v2.attest_g5_readback($1,$2,$3,$4,$5,$6,$7,$8) AS completed',
+      [1, environmentId, request, canonicalDigest(request), key, canonicalDigest(receipt.published),
+        readbackDigest, manifest.approvalGrantPolicyVersion]);
     requirePilot(rows[0]?.completed === true, 'claim_completion_denied');
   });
   return { ...receipt, ref };

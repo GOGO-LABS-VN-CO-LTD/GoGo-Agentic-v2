@@ -31,7 +31,7 @@ import { GoalIngress } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
 import type { OwnerNoticeReceiver } from '../src/temporal/worker.ts';
 import type { PilotConfig } from './g5-pilot.ts';
-import type { PilotAttemptPorts } from './g5-pilot-attempt.ts';
+import type { ControlReadback, PilotAttemptPorts } from './g5-pilot-attempt.ts';
 
 const pilotAttemptSchema = z.strictObject({
   queueId: id, leaseEpoch: revision.min(1),
@@ -102,6 +102,7 @@ type Identity = PilotIdentity;
 type Host = {
   resolve(role: 'owner' | 'worker'): Promise<Identity>;
   control(): Promise<ConnectionPool>;
+  readRemote: ControlReadback;
   recovery(): Promise<ConnectionPool>;
   journal: FileDenialJournal;
   observer: ConnectionPool;
@@ -306,13 +307,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           return readReceipt(settings, previous, pilotTarget, sql);
         }));
         if (verb === 'receipt') return receipt;
-        requirePilot(runtime.attempt?.readRemote, 'remote_readback_unavailable');
-        const readRemote = runtime.attempt.readRemote;
+        const readRemote = host.readRemote;
         if (stored.legacy) {
           const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
           return { ...receipt, ref };
         }
-        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, readRemote,
+        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, readRemote, config.environmentId,
           async work => new ConnectionBroker(await host.control(), host.journal, true, config).run(context, executionRead, work)));
       }
     }

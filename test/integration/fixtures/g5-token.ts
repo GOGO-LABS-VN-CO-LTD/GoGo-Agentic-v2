@@ -1,7 +1,16 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { canonicalDigest } from '../../../src/contracts/digests.ts';
 
-export const fixtureToken = 'fixture-installation-token';
+export const fixtureToken = `ghs_5992876_${'a'.repeat(36)}.${'b'.repeat(128)}.${'fixture-installation-token'.padEnd(342, 'c')}`;
+export const invalidInstallationTokens = {
+  'invalid character': 'ghs_header.payload+signature',
+  'space': 'ghs_header.payload signature',
+  'newline': 'ghs_header.payload\nsignature',
+  'trailing newline': 'ghs_header.payload.signature\n',
+  'too long': 'ghs_' + 'a'.repeat(4093),
+  'wrong prefix': 'ghp_header.payload.signature',
+  'missing suffix': 'ghs_',
+} as const;
 export const fixtureBasic = Buffer.from('x-access-token:' + fixtureToken).toString('base64');
 export const fixtureRepo = { id: 1476144936, full_name: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox' };
 

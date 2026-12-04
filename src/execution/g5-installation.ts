@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { githubToken } from '../contracts/github.ts';
 
 export const g5AppId = 5992876;
 export const g5CredentialRef = 'g5-sandbox-app';
@@ -16,7 +17,7 @@ export const g5TokenPermissions = z.strictObject({
   contents: z.literal(g5WritePermissions.contents), pull_requests: z.literal(g5WritePermissions.pull_requests),
   metadata: z.literal('read').optional(),
 });
-export const githubToken = z.string().regex(/^[A-Za-z0-9_-]+$/u);
+export { githubToken };
 export const g5ReceiptClaims = z.strictObject({
   purpose: z.literal(g5TokenPurpose), appId: z.literal(g5AppId), installationId: z.literal(g5Target.installationId),
   repository: z.strictObject({ id: z.literal(g5Repo.id), full_name: z.literal(g5Repo.full_name) }),

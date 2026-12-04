@@ -61,6 +61,7 @@ export async function g5CliReadback(t: TestContext, input: {
   assert.ok(pull);
   const blob = Buffer.from(remote.content);
   const routes = new Map<string, unknown>([
+    ['/installation/repositories?per_page=2', { total_count: 1, repositories: [repo] }],
     [path, repo],
     [path + '/git/ref/' + ref.slice('refs/'.length), { ref, object: { type: 'commit', sha: remote.refSha } }],
     [path + '/pulls?' + new URLSearchParams({ head: target.owner + ':' + head, base, state: 'all', per_page: '2' }).toString(), [{

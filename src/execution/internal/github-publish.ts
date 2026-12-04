@@ -124,8 +124,20 @@ export function sandboxGitHub(tokens: InstallationTokens) {
 }
 
 export function sandboxGitHubReadback(tokens: InstallationTokens, testReadback?: TestReadbackTransport) {
+  const scopedTokens: InstallationTokens = {
+    async forRepository(target) {
+      const token = await tokens.forRepository(target);
+      const response = await request('/installation/repositories?per_page=2', token, undefined, testReadback);
+      const scope = z.object({ total_count: z.literal(1), repositories: z.tuple([repository]) }).safeParse(await json(response));
+      if (!scope.success || response.headers.has('link') || !matches(scope.data.repositories[0], target)) {
+        throw new Error('github_token_scope_mismatch');
+      }
+      return token;
+    },
+  };
+  const connect = githubRepository(scopedTokens, testReadback);
   return async (target: PublishTarget, ref: string, file: string, oid: string, base: string) => {
-    const remote = await githubRepository(tokens, testReadback)(target);
+    const remote = await connect(target);
     const [refSha, pulls, commit] = await Promise.all([
       remote.readRef(ref), remote.findPulls(ref.slice('refs/heads/'.length), base), remote.readCommit(oid, file),
     ]);

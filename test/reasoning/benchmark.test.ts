@@ -313,6 +313,14 @@ void test('B6 scrubs a stateless GitHub token after an underscore', () => {
     'received prefix_[redacted] from GitHub');
 });
 
+void test('B6 scrubs the entire GitHub token after a numeric ID', () => {
+  assert.equal(scrubGoal(`received 12345678:${fixtureToken} from GitHub`), 'received 12345678:[redacted] from GitHub');
+});
+
+void test('B6 scrubs the entire GitHub token before a sensitive prefix literal', () => {
+  assert.equal(scrubGoal(`received ${fixtureToken} from GitHub`, ['ghs_']), 'received [redacted] from GitHub');
+});
+
 void test('B6 secrets and PII are scrubbed before packet scoring or export', async () => {
   for (const prefix of ['ghs_', 'ghp_', 'github_pat_']) {
     assert.equal(scrubGoal(`received ${prefix}${fixtureToken.slice(4)}- from GitHub`),

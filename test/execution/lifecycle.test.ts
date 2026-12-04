@@ -280,6 +280,10 @@ void test('G5 unit: stored output redacts a stateless GitHub token after an unde
     'received prefix_[redacted] from GitHub');
 });
 
+void test('stored output redacts the entire GitHub token after sk-', () => {
+  assert.equal(redactOutput(`received sk-${fixtureToken} from GitHub`), 'received sk-[redacted] from GitHub');
+});
+
 const running = async (h: ReturnType<typeof harness>, request = executionRequest()) => {
   const outcome = await h.lifecycle.start(fixtureAdmission(request), spec);
   assert.equal(outcome.kind, 'running', JSON.stringify(outcome));

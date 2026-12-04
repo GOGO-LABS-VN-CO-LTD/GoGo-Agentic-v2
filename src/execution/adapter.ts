@@ -14,7 +14,7 @@ import type { ConnectionPool, DenialAuthority, DeploymentPolicy, Sql } from '../
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { ProviderSlots } from '../launcher/slots.ts';
 import { g5CodexArgs } from '../reasoning/routes.ts';
-import { completedTasks, isDispatchableGoalHead } from '../scheduler/claim.ts';
+import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { ExecutionInventory } from './internal/inventory.ts';
 import { githubInstallationTokens, sandboxGitHub } from './internal/github-publish.ts';
@@ -209,7 +209,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
             AND (plan_digest,scope_epoch,approval_id,request_id)=($5,$6,$7,$8)
             AND disposition='active' AND expires_at > clock_timestamp()`,
         [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId, claimRequestId]);
-        if (claim.rowCount !== 1 || (await completedTasks(sql, plan, planDigest, path.taskId)).has(path.taskId)) fail();
+        if (claim.rowCount !== 1 || !await taskReady(sql, plan, planDigest, path.taskId)) fail();
       }
       if (lag > 0) {
         // An unapplied control such as verify can invalidate the projected phase.

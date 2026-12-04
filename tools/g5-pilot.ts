@@ -354,6 +354,7 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
   const resolve = identityResolver(config, app, journal, observer, true);
   const owner = await resolve('owner');
   const worker = await resolve('worker');
+  await check('migration', () => withConnection(observer, sql => checkDefaultMigrationHistory(sql, true)));
   const receiptCount = await check('receipt_reader', () => owner.broker.transactions.run(owner.context,
     { purpose, action: 'read' }, async sql => {
       const { rows } = await sql.query(`SELECT v2.owned($1,'goal_read') AS allowed, count(*)::text AS count,
@@ -457,6 +458,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         await check('migration', () => migrate(pool(migrateUrl.href)));
         await check('doctor_grants', () => withConnection(admin, sql => sql.query(`
           GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+          GRANT SELECT (ordinal, name, digest) ON public.v2_migration_history TO g5_doctor;
           GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required, brain_inventory_proof_id,
             registry_incarnation) ON v2.recovery_gate TO g5_doctor;
           GRANT SELECT (singleton, environment_id, spki_digest, spki) ON v2.g5_owner_key_pin TO g5_doctor;

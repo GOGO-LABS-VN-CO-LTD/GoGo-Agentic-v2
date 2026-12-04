@@ -339,9 +339,17 @@ jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and 
 ```
 
 Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`.
-Hiện chưa có writer production ghi execution `succeeded`, nên task kế tiếp
-chưa tự tiến. Giữ [#290](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/290)
-mở cho phần còn thiếu này.
+Từ migration 0059, `reconcile` cho request v2 cần DSN `control` của
+`gogo-runtime`. Sau khi remote readback khớp, CLI dùng login `g5_control`,
+đặt effective role `v2_app` và gọi `v2.complete_claim` trong worker session.
+Lần ghi đầu kiểm tra Goal còn cho phép dispatch và approval grant còn hiệu lực
+theo policy version dùng lúc cấp lease. Writer ghi digest của published receipt
+và remote readback cùng với trạng thái `succeeded` của execution và claim trong một transaction.
+Execution đi từ `running` qua `verifying` đến `succeeded` với exit receipt
+trỏ tới published receipt.
+Nếu mất response, chạy lại `reconcile` với cùng request. Khi proof khớp bản đã
+lưu, writer trả thành công mà không ghi thêm, kể cả khi Goal đã tạm dừng hoặc
+grant đã hết hạn hay bị thu hồi. Với manifest v1, CLI chỉ trả readback.
 
 Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
 Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới
@@ -403,6 +411,16 @@ hoặc stop đã được ghi nhận trước khi nâng.
 **BLOCKED** nếu còn bất kỳ lease `held` từ 0056 hoặc attempt đã launch chưa
 reconcile xong. Giữ nguyên 0056 để xử lý và đối chiếu lại trước khi áp dụng
 0057, kể cả khi migration được chạy qua `commission`.
+
+Trên 0058, nếu approval được chèn qua đường import/provision với ngữ cảnh thiếu quyền `command`, trigger bỏ qua bước ghi `superseded` cho claim của plan tổ tiên. Lease gate vẫn chặn claim cũ, kể cả khi readback còn hiển thị `active`.
+
+### Nâng cấp 0058 → 0059
+
+Chạy lại `commission` theo mục 7 để áp dụng migration và cấp cho `g5_doctor`
+quyền `SELECT` trên các cột `ordinal`, `name` và `digest` của
+`public.v2_migration_history`. Nếu chỉ áp dụng migration mà chưa cấp quyền,
+`doctor` trả **BLOCKED** ở bước `migration`. Chạy `doctor` sau khi
+`commission` thành công và xác nhận **READY** trước khi tiếp tục pilot.
 
 ## 6. Reconcile lease
 
@@ -475,7 +493,7 @@ Cấu hình JSON có các trường sau.
 | `app` | `g5_exec_app`, đọc digest của worker pin để nạp execution deployment |
 | `recovery` | `g5_recovery` |
 | `verifier` | `g5_inventory_verifier` |
-| `doctor` | `g5_doctor`, chỉ đọc recovery gate, Owner key pin và digest của worker pin |
+| `doctor` | `g5_doctor`, đọc migration ledger để đối chiếu thứ tự, tên và digest với release hiện tại, cùng recovery gate, Owner key pin và digest của worker pin |
 
 Mỗi proof file chứa `{ claims, signature }`. Claims gồm `channel` (`cli` cho Owner, `worker` cho service worker), `externalId`, `sessionId`, `subject`, `scope`, `environmentId`, `policyDigest`, `expiresAt` theo ISO UTC. Tại thời điểm kiểm tra, proof phải còn hiệu lực và còn tối đa 30 phút. Signer được Owner duyệt ký ASCII của `canonicalDigest(claims)` bằng Ed25519. Mã hóa signature bằng base64url và lưu public key tương ứng dưới dạng PEM SPKI. Operator xác minh nguồn public key trước commission lần đầu.
 

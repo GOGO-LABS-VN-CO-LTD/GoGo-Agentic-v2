@@ -562,9 +562,10 @@ thứ hai theo [§6](g5-host-runbook.md#6-reconcile-lease). **BLOCKED** nếu
 `stop_unconfirmed`, `quarantined`, thiếu evidence hoặc remote outcome chưa
 rõ. Giữ lease và slot để đối chiếu.
 
-Sau publish thật, claim vẫn ở `leased` dù lease đã `released`. Task kế tiếp
-chưa tự tiến. Giữ #290 mở cho tới khi có writer production ghi execution
-`succeeded`.
+Sau publish, claim ở `leased` dù lease đã `released`. Từ migration 0059,
+chạy `reconcile` với DSN `control` đã cấp cho `gogo-runtime`. Đọc lại
+execution và claim của đúng attempt. Cả hai phải ở `succeeded` trước khi
+scheduler cấp claim cho task phụ thuộc.
 
 **`gogo-runtime` với binding `g5-owner` qua `cli`.** Dùng `REPOSITORY_ID` nội
 bộ từ `prepare` để thu hồi cả hai builder grant theo [runbook §2](g5-host-runbook.md#2-owner-duyệt-và-worker-claim).

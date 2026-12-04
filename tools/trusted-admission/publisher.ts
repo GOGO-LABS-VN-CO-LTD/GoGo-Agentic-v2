@@ -196,7 +196,7 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
  * run as the queue holder (`held`); `withLock` below is the normal entry.
  */
 export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, denial?: string,
-  meta: Pick<DecideOptions, 'request' | 'pullRequest' | 'guestFailure'> = {}): Promise<Decision | null> {
+  meta: Pick<DecideOptions, 'request' | 'pullRequest' | 'guestFailure'> & { executor?: Attempt } = {}): Promise<Decision | null> {
   const { canonical } = await canonicalChecks(ctx);
   if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
     await lower(ctx, 'ambiguous canonical check; reconcile required');
@@ -214,8 +214,16 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     held.acknowledged = { run: current.run, decision: current.decision };
   }
   const entries = await ledger(ctx);
+  const { executor, guestFailure: incomingFailure, ...binding } = meta;
+  const previous = current?.decision;
+  const storedFailure = previous?.guestFailure;
+  // Failure artifacts can expire between deliveries of the same executor completion.
+  const guestFailure = incomingFailure ?? (storedFailure && incoming && !receipt && denial && current?.run.conclusion === 'failure' &&
+    previous?.pullRequest === binding.pullRequest && isDeepStrictEqual(previous?.request, incoming) &&
+    isDeepStrictEqual(storedFailure.executor, executor) ? storedFailure : undefined);
   const desired = decide(receipt, entries, ctx.policy, ctx.subject, ctx.now(), {
-    ...meta, ...(denial === undefined ? {} : { denial }), latestRequest: held.history.latestRequest,
+    ...binding, ...(guestFailure ? { guestFailure } : {}), ...(denial === undefined ? {} : { denial }),
+    latestRequest: held.history.latestRequest,
   });
   const unchanged = current?.decision && projection(current.decision) === projection(desired) &&
     current.run.conclusion === (desired.admit ? 'success' : 'failure') ? current : null;
@@ -629,12 +637,12 @@ export function sweepTargets(eventName: string | undefined, event: unknown, repo
   return closed.pull_request.merged ? ['master'] : [];
 }
 
-type ExecutionSubject = Subject & { request: Attempt; pullRequest: number; guestFailure?: GuestFailure };
+type ExecutionSubject = Subject & { request: Attempt; pullRequest: number; executor?: Attempt; guestFailure?: GuestFailure };
 
 export function settleExecution(ctx: Ctx, subject: ExecutionSubject, receipt: Receipt | null, denial?: string) {
-  const meta = { request: subject.request, pullRequest: subject.pullRequest,
-    ...(subject.guestFailure ? { guestFailure: subject.guestFailure } : {}) };
-  return withLock(ctx, 'publish', subject.request, held => publish(ctx, held, receipt, denial, meta));
+  const { request, pullRequest, executor, guestFailure } = subject;
+  const meta = { request, pullRequest, ...(executor ? { executor } : {}), ...(guestFailure ? { guestFailure } : {}) };
+  return withLock(ctx, 'publish', request, held => publish(ctx, held, receipt, denial, meta));
 }
 
 /**

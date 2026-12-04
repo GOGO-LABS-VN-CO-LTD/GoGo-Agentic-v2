@@ -261,7 +261,10 @@ void test('#320 failed TAP reaches a separate exact-head receipt through runGate
     '    1..1',
     'not ok 1 - another suite',
     `# Subtest: ${pgTitle}`,
-    '    ok 1 - passed case',
+    '    not ok 1 - expected failure # TODO pending fix',
+    '      ---',
+    "      failureType: 'hookFailed'",
+    '      ...',
     '    # Subtest: nested suite',
     '        not ok 1 - nested case',
     '        1..1',
@@ -274,9 +277,10 @@ void test('#320 failed TAP reaches a separate exact-head receipt through runGate
     '    1..3',
     `not ok 2 - ${pgTitle}`,
     '# tests 7',
-    '# pass 1',
+    '# pass 0',
     '# fail 6',
     '# skipped 0',
+    '# todo 1',
     '',
   ].join('\n');
   const result = runGateFixture(dir, destination, head, { tap },
@@ -288,7 +292,7 @@ void test('#320 failed TAP reaches a separate exact-head receipt through runGate
   const text = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
   assert.deepEqual(failureReceiptSchema.parse(JSON.parse(text)).diagnostic, {
     slot: pgSlot, step: 'gate', exit: 1, ordinal: 2, name: pgCase, failureType: 'testCodeFailure',
-    pass: 1, fail: 6, skip: 0, tapBytes: Buffer.byteLength(tap),
+    pass: 0, fail: 6, skip: 0, tapBytes: Buffer.byteLength(tap),
   });
   assert.match(result.stderr, /"ordinal":2.*"failureType":"testCodeFailure"/);
   assert.doesNotMatch(result.stdout + result.stderr + text, /PrivateError42|AnotherPrivateCase42|OtherPrivateCase42|nested case/);

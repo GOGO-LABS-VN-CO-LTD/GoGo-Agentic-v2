@@ -1129,7 +1129,8 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
     assert.equal((await markPending(ctx, full.controller, 103))?.reason, 'admission request pending');
     await assert.rejects(verifyExecution(gh, revision, executorRun.id, 1), /Executor is not successful/);
     const outcome = await completion(gh, async (bound, receipt, denial) => {
-      assert.deepEqual(bound, { ...subject, pullRequest: 103, request: full.controller });
+      assert.deepEqual(bound, { ...subject, pullRequest: 103, request: full.controller,
+        ...(conclusion === 'failure' ? { executor: { runId: executorRun.id, attempt: 1 } } : {}) });
       await settleExecution(ctx, bound, receipt, denial);
     });
     assert.equal(outcome, 'denied', `${conclusion}, green slot: ${green}`);
@@ -1219,7 +1220,13 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
     assert.equal(checkSummary(first, subject.candidateSha).guestFailure, undefined);
   }
   assert.equal(await complete(full, firstExecutor, realController, failure, first), 'denied');
-  assert.deepEqual(checkSummary(first, subject.candidateSha).guestFailure?.diagnostic, failure.diagnostic);
+  const firstSummary = checkSummary(first, subject.candidateSha);
+  assert.deepEqual(firstSummary.guestFailure?.diagnostic, failure.diagnostic);
+  assert.equal(await complete(full, firstExecutor, realController, undefined, first), 'denied');
+  assert.deepEqual(checkSummary(first, subject.candidateSha), firstSummary, 'same attempt retains evidence when the artifact is missing');
+  const differentExecutor = { ...firstExecutor, id: secondExecutor.id };
+  assert.equal(await complete(full, differentExecutor, realController, undefined, first), 'denied');
+  assert.equal(checkSummary(first, subject.candidateSha).guestFailure, undefined, 'another executor cannot inherit evidence');
   assert.deepEqual(checkSummary(second, secondHead), secondSummary);
   const unexpectedSettle = () => assert.fail('Unbound executor must not publish');
   const otherHead = 'c'.repeat(40);
@@ -1229,7 +1236,8 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   const otherTitle = `admission-executor/${otherController.id}/1`;
   const retitled = github(otherRequest, failFast(false), { display_title: otherTitle }, otherController);
   assert.deepEqual(await executionSubject(retitled, revision, { ...executorRun, display_title: otherTitle }),
-    { ...subject, candidateSha: otherHead, pullRequest: 104, request: otherRequest.controller });
+    { ...subject, candidateSha: otherHead, pullRequest: 104, request: otherRequest.controller,
+      executor: { runId: executorRun.id, attempt: 1 } });
   assert.equal(await completion(retitled, unexpectedSettle), 'nothing', 'changed title cannot deny another PR');
   for (const gh of [
     github(full, failFast(false), { display_title, head_branch: 'feature/x' }),

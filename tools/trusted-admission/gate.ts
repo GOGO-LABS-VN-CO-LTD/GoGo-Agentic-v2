@@ -66,8 +66,9 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
       const child = /^ {4}(not ok|ok) ([1-9]\d*) - (.+)$/.exec(line);
       if (!child) continue;
       const ordinal = Number(child[2]);
-      if (!first && child[1] === 'not ok') {
-        first = { ordinal, name: unescape(child[3] ?? ''), line: index };
+      const name = child[3] ?? '';
+      if (!first && child[1] === 'not ok' && !/[ \t]+#[ \t]*TODO(?:[ \t]|$)/i.test(name)) {
+        first = { ordinal, name: unescape(name), line: index };
         duplicateOrdinal = ordinals.has(ordinal);
       } else if (first?.ordinal === ordinal) duplicateOrdinal = true;
       ordinals.add(ordinal);

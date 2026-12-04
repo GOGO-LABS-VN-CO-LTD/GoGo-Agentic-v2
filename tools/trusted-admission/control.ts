@@ -534,10 +534,11 @@ export async function executionSubject(gh: GitHub, revision: string,
       const controller = await gh.run(numericId.parse(Number(parent[1])));
       if (controller.id !== Number(parent[1]) || controller.run_attempt !== Number(parent[2])) return null;
       const { request, payload } = await loadRequest(gh, revision, controller);
-      const guestFailure = run.conclusion === 'failure'
-        ? await readGuestFailure(failureReads(), run, request, payload.artifact).catch(() => undefined)
-        : undefined;
-      return { ...requestSubject(request), ...(guestFailure ? { guestFailure } : {}) };
+      const subject = requestSubject(request);
+      if (run.conclusion !== 'failure') return subject;
+      const executor = { runId: run.id, attempt: run.run_attempt };
+      const guestFailure = await readGuestFailure(failureReads(), run, request, payload.artifact).catch(() => undefined);
+      return { ...subject, executor, ...(guestFailure ? { guestFailure } : {}) };
     }
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));

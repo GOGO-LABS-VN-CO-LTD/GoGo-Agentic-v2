@@ -3,8 +3,8 @@ on:
   pull_request_target:
     branches: [develop, master]
     types: [opened, reopened, synchronize, converted_to_draft, labeled]
-  workflow_call:
-    inputs:
+  workflow_dispatch:
+    inputs: &guest_inputs
       candidate_sha:
         required: true
         type: string
@@ -14,6 +14,8 @@ on:
       image_pins_sha256:
         required: true
         type: string
+  workflow_call:
+    inputs: *guest_inputs
 permissions:
   contents: read
 jobs:
@@ -24,10 +26,13 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    # PostgreSQL A/B, launcher and G5 stop run sequentially in KVM, with 18 minutes each
-    # to boot and run. Leave time for host setup, the shared download and the six container slots.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [containers, integration-postgres-a, integration-postgres-b, integration-launcher, integration-g5-stop]
     timeout-minutes: 110
     env:
+      GUEST_LIKE_GROUP: ${{ matrix.group }}
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
       TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}
       # Both repository variables must be approved digest references. The daemon image supplies
@@ -74,6 +79,7 @@ jobs:
           path: candidate
           persist-credentials: false
       - name: Prepare KVM for guest-like VM slots
+        if: (matrix.group == 'containers') == (hashFiles('protected/tools/ci-guest-like-vm.ts') == '')
         id: g5-kvm
         continue-on-error: true
         run: |
@@ -90,4 +96,18 @@ jobs:
       - name: Run guest-like checks
         env:
           GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
-        run: node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"
+        run: |
+          # Older protected harnesses run the entire roster in one invocation.
+          if [[ ! -f protected/tools/ci-guest-like-vm.ts ]]; then
+            [[ "$GUEST_LIKE_GROUP" == containers ]] || exit 0
+            unset GUEST_LIKE_GROUP
+          fi
+          node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA" || {
+            if [[ "${GUEST_LIKE_GROUP:-}" == integration-* ]]; then
+              id
+              getfacl -p /dev/kvm
+              grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+              df -Pk "${TMPDIR:-/tmp}"
+            fi
+            exit 1
+          }

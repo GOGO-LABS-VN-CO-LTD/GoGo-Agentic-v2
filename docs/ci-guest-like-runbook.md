@@ -60,11 +60,11 @@ pins=$(printf '%s\n' "$runtime_ref" "$daemon_ref" | openssl dgst -sha256 -r | cu
 
 candidate_sha='<SHA đầy đủ của commit cần chạy>'
 trusted_sha='<SHA đầy đủ của commit trên develop chứa harness đã duyệt>'
-gh workflow run ci.yml -R "$repo" --ref develop \
+gh workflow run ci-guest-like.yml -R "$repo" --ref develop \
   -f candidate_sha="$candidate_sha" -f trusted_sha="$trusted_sha" -f image_pins_sha256="$pins"
 ```
 
-Dùng SHA đầy đủ 40 ký tự. `trusted_sha` phải nằm trên lịch sử first-parent của `develop` và chứa harness, policy và input lock đã duyệt. Chạy từng SHA đỏ/xanh từ nhánh fixture qua cùng lệnh, giữ nguyên `trusted_sha`, hai repo variable và `pins` trong cả loạt. [Workflow dispatch](../.github/workflows/ci.yml) · [Workflow Guest-like](../.github/workflows/ci-guest-like.yml)
+Dùng SHA đầy đủ 40 ký tự. `trusted_sha` phải nằm trên lịch sử first-parent của `develop` và chứa harness, policy và input lock đã duyệt. Chạy từng SHA đỏ/xanh từ nhánh fixture qua cùng lệnh, giữ nguyên `trusted_sha`, hai repo variable và `pins` trong cả loạt. [Workflow dispatch qua CI](../.github/workflows/ci.yml) · [Workflow Guest-like](../.github/workflows/ci-guest-like.yml)
 
 ## 3. Nghiệm thu trên Blacksmith
 
@@ -77,4 +77,4 @@ Với mỗi cặp, lưu URL run, SHA đỏ/xanh, slot và dòng log chứng minh
 | #277 | `npm run release:goal` trả 0, `postrelease:goal` bị bỏ qua và đọc artifact báo `ENOENT` trong thư mục tạm sạch. | Build tường minh và caller đọc được artifact vừa tạo. |
 | #215 | Git chạy với UID 1000, từ chối `git clone --local` từ checkout thuộc root vào thư mục tạm ghi được vì ownership. | Caller tạo repo tạm thuộc UID 1000 và tạo linked worktree thành công. |
 
-Chốt bằng một run trên SHA cần nghiệm thu có đủ **9/9 slot PASS** (`v2` và tám slot integration). Sau đó gắn nhãn `ci:integration` cho một draft PR thật có base `develop` đã nhận lane. Lưu URL của run **CI Guest-like** do `pull_request_target` kích hoạt và kiểm tra job `guest-like` thực thi với đúng SHA head của draft, SHA base và hash pin đã duyệt.
+Chốt bằng một run trên SHA cần nghiệm thu có đủ **10/10 slot PASS**. Đếm sáu dòng PASS trong job `containers` và một dòng PASS kèm receipt đúng candidate SHA trong mỗi job VM (PostgreSQL A, PostgreSQL B, launcher, G5 stop). Sau đó gắn nhãn `ci:integration` cho một draft PR thật có base `develop` đã nhận lane. Lưu URL của run **CI Guest-like** do `pull_request_target` kích hoạt và kiểm tra job `guest-like` thực thi với đúng SHA head của draft, SHA base và hash pin đã duyệt.

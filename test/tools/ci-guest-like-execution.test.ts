@@ -246,7 +246,7 @@ if (args[0] === 'stat') {
 `, { mode: 0o755 });
   const eventsPath = join(bin, 'guest-events');
   const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
-  const run = (scenario: string, image = '', kvmReady = '') => {
+  const run = (scenario: string, image = '', kvmReady = '', group = '') => {
     // Host tools receive only PATH and HOME.
     writeFileSync(join(bin, 'guest-scenario'), scenario);
     writeFileSync(eventsPath, '');
@@ -254,7 +254,7 @@ if (args[0] === 'stat') {
       cwd: repository, encoding: 'utf8', env: {
         ...process.env, PATH: `${bin}:${process.env.PATH}`,
         GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
-        GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
+        GUEST_LIKE_GROUP: group, GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
       },
     });
   };
@@ -303,6 +303,22 @@ if (args[0] === 'stat') {
       assert.ok(result.stdout.includes(`[${slot}] receipt admission-v1 ${head} 0${markers}\n`), slot);
       assert.ok(!result.stdout.includes(`[${slot}] run argv`), slot);
     }
+  });
+  await t.test('matrix legs execute each roster slot once on the intended runner', () => {
+    const containers = run('full', '', '', 'containers');
+    assert.equal(containers.status, 0, containers.stderr);
+    assert.deepEqual(guestEvents(), []);
+    assert.deepEqual([...containers.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
+    for (const slot of guestSlots) {
+      const result = run('full', '', 'true', slot);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot ' + slot]);
+      assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, passed]) => passed), [slot]);
+      assert.doesNotMatch(result.stdout, /run argv/);
+    }
+    const failure = run('short-b', '', 'true', 'integration-postgres-b');
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /integration-postgres-b FAIL: Suite observation did not satisfy the policy/);
   });
   for (const [scenario, diagnostic] of [
     ['download-error', 'Admission guest host command failed'],

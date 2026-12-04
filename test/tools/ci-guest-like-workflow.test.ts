@@ -12,9 +12,10 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 type Job = {
   if: string;
+  strategy: unknown;
   'runs-on': string;
   'timeout-minutes': number;
-  env: { CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
+  env: { GUEST_LIKE_GROUP?: string; CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
   steps: { uses?: string; with?: Record<string, unknown>; run?: string; id?: string;
     env?: Record<string, string>; 'continue-on-error'?: boolean }[];
   needs?: string | string[];
@@ -36,6 +37,14 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   const actions = ['opened', 'reopened', 'synchronize', 'converted_to_draft', 'labeled'];
   assert.deepEqual(definition.on.pull_request_target.types, actions);
   assert.deepEqual(definition.on.workflow_call.inputs.candidate_sha, { required: true, type: 'string' });
+  const required = { required: true, type: 'string' };
+  assert.deepEqual(definition.on.workflow_dispatch.inputs, {
+    candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
+  });
+  assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
+    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-launcher', 'integration-g5-stop'],
+  } });
+  assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
   assert.equal(job['runs-on'], 'blacksmith-4vcpu-ubuntu-2604');
   const condition = job.if.trim().slice(3, -2)
@@ -86,11 +95,15 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
     writeFileSync(join(tools, 'ci-guest-like.ts'),
       "import { result } from './parser.ts'; console.log(result, process.argv.slice(2).join(' '));\n");
   }
-  const actual = execFileSync('bash', ['-ec', run], {
+  const execute = (group: string) => execFileSync('bash', ['-ec', run], {
     cwd: directory, encoding: 'utf8',
-    env: { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40) },
-  });
-  assert.equal(actual.trim(), `protected protected candidate ${'a'.repeat(40)}`);
+    env: { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40), GUEST_LIKE_GROUP: group },
+  }).trim();
+  const expected = `protected protected candidate ${'a'.repeat(40)}`;
+  assert.equal(execute('containers'), expected);
+  assert.equal(execute('integration-launcher'), '');
+  writeFileSync(join(directory, 'protected/tools/ci-guest-like-vm.ts'), '');
+  assert.equal(execute('integration-launcher'), expected);
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 

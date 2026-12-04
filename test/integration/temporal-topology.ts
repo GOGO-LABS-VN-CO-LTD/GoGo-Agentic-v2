@@ -284,11 +284,11 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
 
 type PilotTopology = Awaited<ReturnType<typeof startPilotTopology>>;
 
-export function withPilotTopology(t: TestContext, use: (topology: PilotTopology) => Promise<void>) {
-  return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown)));
+export function withPilotTopology(t: TestContext, use: (topology: PilotTopology) => Promise<void>, environmentId?: string) {
+  return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown, environmentId)));
 }
 
-async function startPilotTopology(t: TestContext, shutdown: Close[]) {
+async function startPilotTopology(t: TestContext, shutdown: Close[], environmentId?: string) {
   const network = await new Network().start();
   shutdown.push(() => network.stop());
   const pg = await buildTopologyPostgres().withNetwork(network).start();
@@ -338,7 +338,7 @@ async function startPilotTopology(t: TestContext, shutdown: Close[]) {
     schemaOutput = resumed.output;
   } finally { await tools.stop(); }
 
-  const files = await pilotFiles(t, url);
+  const files = await pilotFiles(t, url, environmentId);
   async function storeConfig(database: keyof typeof passwords) {
     const db = new URL(url);
     db.pathname = '/' + database;

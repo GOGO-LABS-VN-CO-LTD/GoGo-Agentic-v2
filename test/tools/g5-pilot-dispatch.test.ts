@@ -7,23 +7,26 @@ import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
+import { PlanVersionSchema } from '../../src/contracts/domain.ts';
+import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
-import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
@@ -41,13 +44,70 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   assert.equal(pilot.claimCount(), 1);
 });
 
-void test('G5 Owner cancels the exported scheduler attempt and replays the decision', async t => {
+void test('off-host attempt imports a signed response and rechecks it before creating the proof', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.useImportedIssuer();
+  const requestId = 'off-host-attempt';
+  const invoke = (verb: string, ...args: string[]) => pilot.attemptFor(requestId, verb, ...args);
+  await pilot.claim(requestId);
+  const { manifestFile } = await invoke('export') as { manifestFile: string };
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const handoff = join(root, 'g5-attestation-handoff');
+  const reviewFile = join(handoff, 'transfer-review.json');
+  const proofFile = join(dirname(manifestFile), 'worker.json');
+  const response = join(handoff, 'transfer-response.json');
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  await assert.rejects(invoke('attest', expiresAt), blocked('worker_issuer_response_required'));
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', proofFile), blocked('attempt_handoff_custody'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', join(root, 'stray.json')), blocked('attempt_handoff_custody'));
+  symlinkSync(dirname(manifestFile), handoff, 'dir');
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', join(handoff, 'worker.json')), blocked('attempt_directory_custody'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  rmSync(handoff);
+  mkdirSync(handoff, { mode: 0o700 });
+  await invoke('attest-export', expiresAt, '--out', reviewFile);
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  const review = G5AttemptReviewSchema.parse(JSON.parse(readFileSync(reviewFile, 'utf8')));
+  const evidencePath = join(root, 'trusted-review.json');
+  writeFileSync(evidencePath, JSON.stringify({
+    claims: { channel: 'worker', externalId: config.identities.worker.externalId, sessionId: workerContext.sessionId,
+      subject: worker, requestDigest: canonicalDigest(manifest.request), expiresAt },
+    request: manifest.request, attemptId: manifest.request.attemptId, scope: config.scope,
+    policyDigest: config.policyDigest, environmentId: config.environmentId, isolationDigest: canonicalDigest(isolationFor(manifest)),
+  }), { mode: 0o600 });
+  const issuerKey = join(root, 'issuer-for-owner-test.key');
+  writeFileSync(issuerKey, issuer.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const signed = spawnSync(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', 'attempt',
+    issuerKey, workerProofPublicKey, reviewFile, response], {
+    input: canonicalDigest(review.claims) + '\n', encoding: 'utf8', env: { ...process.env, G5_ATTEMPT_EVIDENCE: evidencePath },
+  });
+  assert.equal(signed.status, 0, signed.stderr);
+  rmSync(issuerKey);
+  const parsed = G5WorkerProofSchema.parse(JSON.parse(readFileSync(response, 'utf8')));
+  const { responseFile } = await invoke('attest-import', '--in', response) as { responseFile: string };
+  assert.deepEqual(await invoke('attest-import', '--in', response), { responseFile });
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  writeFileSync(responseFile, JSON.stringify({ ...parsed, signature: 'B'.repeat(86) }));
+  await assert.rejects(invoke('attest', expiresAt), blocked('worker_proof_signature'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  writeFileSync(responseFile, JSON.stringify(parsed));
+  assert.deepEqual(await invoke('attest', expiresAt), { proofFile });
+  assert.deepEqual(await invoke('attest', expiresAt), { proofFile });
+  t.mock.method(Date, 'now', () => Date.parse(expiresAt) + 1);
+  await assert.rejects(invoke('attest-import', '--in', response), blocked('worker_proof_key'));
+  await assert.rejects(invoke('attest', expiresAt), blocked('worker_proof_key'));
+});
+
+void test('G5 Owner cancels the exported attempt and replays the decision during a planning outage', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { requestFile } = await pilot.attempt('export') as { requestFile: string };
   const request: unknown = JSON.parse(readFileSync(requestFile, 'utf8'));
   const manifestRequest = G5ManifestSchema.shape.request.parse(request);
   const command = ['cancel-attempt', path.goalId, manifestRequest.attemptId, canonicalDigest(request), 'owner-cancel'];
+  pilot.losePlanning();
+  await assert.rejects(pilot.prepare(), blocked('planning_services'));
   const assertDenial = async (args: string[], reason: string) => {
     const prior = pilot.denials.length;
     const result = await pilot.cancel(args);
@@ -71,7 +131,12 @@ void test('G5 Owner cancels the exported scheduler attempt and replays the decis
   assert.partialDeepStrictEqual(result, { status: 'cancelled', attemptId: manifestRequest.attemptId, correlationId: 'owner-cancel' });
   assert.deepEqual(await pilot.cancel(command), result);
   pilot.useWorkerProof();
+  const deployment = pilotDispatchBinding();
+  assert.ok(deployment && 'cancelGrant' in deployment);
+  const lookup = t.mock.method(deployment, 'cancelGrant', () => Promise.reject(new PilotBlocked('grant_lookup')));
   await assertDenial(command, 'cancel_owner_required');
+  await assertDenial(['cancel-attempt', 'foreign-goal', ...command.slice(2)], 'cancel_scope_binding');
+  assert.equal(lookup.mock.callCount(), 0);
   pilot.loseOwnerProof();
   const unresolved = await pilot.cancel(command);
   assert.ok('decisionId' in unresolved);
@@ -401,6 +466,20 @@ void test('F-03 prepare refuses a shorter configured expiry for the same run', a
   const pilot = fixture(t, 'retry');
   await assert.rejects(pilot.prepare(), pilot.create);
   await assert.rejects(pilot.prepare({ ...dispatch, grantExpiresAt: '2026-01-01T12:00:00Z' }), blocked('builder_grant_mismatch'));
+});
+
+void test('#327 review checks deployment repository binding after plan readback', async t => {
+  const pilot = fixture(t, 'review');
+  const parse = PlanVersionSchema.parse.bind(PlanVersionSchema);
+  let loaded: ReturnType<typeof parse> | undefined;
+  t.mock.method(PlanVersionSchema, 'parse', (value: unknown) => {
+    const parsed = parse(value);
+    // The schema binds task and planning repositories. Inject the mismatch after its readback.
+    if (loaded && value === loaded) loaded.planning.repositories[0]!.repositoryId = 'foreign-repository';
+    if (value === plan) loaded = parsed;
+    return parsed;
+  });
+  await assert.rejects(pilot.review(), blocked('pilot_plan_binding'));
 });
 
 void test('Fable F-01 requires an Owner signature bound to the goal, review, digest and expiry', async t => {

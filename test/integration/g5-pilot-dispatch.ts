@@ -40,6 +40,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -225,7 +226,7 @@ async function setupChild(path: string) {
         const key = createPrivateKey(await readFile(process.env.G5_TEST_SIGN_KEY ?? signingKeyFile));
         return sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
       },
-      readRemote: sandboxGitHubReadback({ forRepository: () => Promise.resolve('fixture-installation-token') }),
+      readRemote: sandboxGitHubReadback({ forRepository: () => Promise.resolve(fixtureToken) }),
     },
   });
 }
@@ -279,7 +280,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const settings = { runId, createdAt: new Date(createdAt).toISOString(),
       grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(), attempt,
       namespace, agentId: 'g5-codex', approvalCapabilityId: 'pilot-approval', repository, tenantRoot, worktreeRoot,
-      credentialRef: 'pilot-credential', baseSha };
+      credentialRef: 'g5-sandbox-app', baseSha };
     const config: PilotConfig = { ...files.config, temporal, dispatch: settings, identities: {
       ...files.config.identities, owner: { ...files.config.identities.owner, publicKeyFile: undefined },
     }, custody: {
@@ -656,7 +657,7 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         }
         const save = async (name: string, content: string | Buffer) => realpath(await files.file(name, content));
         await save('.codex/auth.json', '{"fixture":"codex-auth"}');
-        const githubKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+        const installation = fixtureInstallation();
         const effects = join(hostRoot, 'effects.json');
         const hostEnv = { G5_TEST_ROOT: hostRoot, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: exportedRequest,
           G5_TEST_PROOF_CONTENT: runId, G5_MANIFEST_PATH: manifestFile, G5_WORKER_PROOF: proofFile,
@@ -673,14 +674,23 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           G5_WORKLOAD_IMAGE: `sha256:${'a'.repeat(64)}`, G5_EGRESS_IMAGE: `sha256:${'b'.repeat(64)}`,
           G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: String(pilotTarget.installationId),
           G5_GITHUB_REPOSITORY_ID: String(pilotTarget.repositoryId), G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
-          G5_GITHUB_PRIVATE_KEY_PATH: await save('fixture-app.pem', githubKey.export({ type: 'pkcs8', format: 'pem' })),
+          G5_GITHUB_TOKEN_PATH: await save('installation.json', installation.bundle()),
+          G5_GITHUB_RECEIPT_PUBLIC_KEY: await save('installation.pub', installation.pin),
         };
         const driver = './test/integration/fixtures/g5-preload-driver.ts';
+        const assertRedacted = (output: string) => {
+          assert.equal(output.includes(fixtureToken) || output.includes(fixtureBasic), false, 'installation credential leaked');
+        };
         const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest) => {
           const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
             '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
             'src/entry/execution.ts', requestPath],
-          { env: { ...process.env, ...hostEnv, ...overrides }, signal: subtest.signal });
+          { env: { ...process.env, ...hostEnv, ...overrides }, signal: subtest.signal })
+            .catch((error: Error & { stdout?: string; stderr?: string }) => {
+              assertRedacted((error.stdout ?? '') + (error.stderr ?? '') + error.message);
+              throw error;
+            });
+          assertRedacted(child.stdout + child.stderr);
           return JSON.parse(child.stdout) as unknown;
         };
         const denied = (reason: string) => (error: Error & { stdout?: string; code?: number }) => {

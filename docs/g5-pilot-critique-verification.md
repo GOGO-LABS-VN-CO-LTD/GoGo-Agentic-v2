@@ -1,8 +1,7 @@
 # Kiểm chứng PR2 #332
 
-Base `5e4212e1739572995948243156c704bfcbcc6e6b`, branch
-`feature/GOGO-332-pilot-critique`. Lát cắt kết thúc tại `prepare`.
-Bản triển khai nằm trong worktree và đang chờ CI trên candidate SHA.
+Base sau rebase `939678a912d1229b451e54be5dd2be0d705f878a` (PR1 #334).
+Patch review nằm trong worktree của #337 tại `613057c`.
 
 ## RED và PASS cục bộ
 
@@ -43,12 +42,22 @@ thật, với OpenRouter loopback và Claude launcher fixture chỉ được b�
 | `critic-grant`, `critic-evidence` | Đổi grant epoch hoặc export ACL trước start slot hai. Chỉ có một start, settlement và verdict, zero publish. |
 | `critic-kill`, `critic-deadline` | Gate đóng hoặc deadline bền hết sau slot đầu. Chỉ có một start, settlement và verdict, zero publish. |
 | `critic-publish`, `critic-objection` | Đóng gate ngay trước publish hoặc có objection P0 chưa có closure. Có bốn start, settlement và verdict, zero publish. |
+| `critic-final-grant`, `critic-final-evidence` | Đổi grant epoch hoặc export ACL sau khi reserve slot hai. Hai reservation, chỉ một provider start và verdict, lượt bị từ chối được ghi failed, zero publish. |
+| `critic-cleanup-pending` | Launcher chưa xác minh cleanup. Lease vẫn mở, observation và settlement chưa có. Replay giữ nguyên số start và reservation. |
+| `critic-relay` | Inbox lỗi sau commit outbox. Sau khi hết deadline critique, relay gửi cùng event ID, ghi ACK và chạy lại trả zero event. |
 
-Các ca CI trên là **SKIP** trong lượt local. Socket Docker trả
-`permission denied`. CI cần ghi SHA checkout, exit status, block reason
-và effect counts cho ca phân biệt PR1 và PR2. Migration mới là
-`0062_pilot_critic_turns.sql`, có pin trong manifest và recovery cut
-`recovery/062`.
+Run [47366654000](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/actions/runs/47366654000)
+ghi `CANDIDATE_SHA=126fe7b`. Ca #331 kiểm caller dừng ở
+`BLOCKED plan_critique` sau planner settlement với cấu hình PR1. Ca
+`critic-closed` qua, mười ca #332 còn lại lỗi. Hai lần đọc workflow head
+của critic đã dùng `PlanPath`, làm sai workflow key vốn được tính từ
+`GoalPath`. Patch sửa cả lần bind và lần đọc ở fence.
+
+Lượt local thử chạy ca #331 và `critic-pass`. Testcontainers dừng ở
+`Network.start()` vì runtime Docker không truy cập được. Bằng chứng
+caller trên commit PR1 và CI của patch cần ghi SHA checkout, exit status,
+block reason và effect counts. Migration `0062_pilot_critic_turns.sql`
+có pin cập nhật và nằm trong recovery cut `recovery/062`.
 
 Host proof trên Mac mini và ma trận custody chín phép thử ở trạng thái
 **BLOCKED** cho tới khi có runtime, credential và witness đã duyệt.

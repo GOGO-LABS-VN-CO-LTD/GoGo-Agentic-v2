@@ -95,6 +95,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     return cancelAttempt(config, settings, path, role => host.resolve(role), resolveGrant, host.journal,
       { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: args[4] });
   }
+  if (verb === 'relay-notices') {
+    const relay = deployment && 'dispatch' in deployment ? deployment.relayNotices : undefined;
+    requirePilot(relay, 'deployment_adapters');
+    const worker = await host.resolve('worker');
+    const delivered = await permitted('pilot_critique_notice_relay', () =>
+      relay(custody, worker.broker.transactions, worker.context));
+    return { path, delivered };
+  }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   const readback = verb === 'receipt' || verb === 'reconcile';

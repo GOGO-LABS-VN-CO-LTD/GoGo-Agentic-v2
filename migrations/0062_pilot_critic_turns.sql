@@ -48,6 +48,7 @@ CREATE TABLE v2.pilot_critique_outbox (
   turn_id v2.digest NOT NULL,
   reason v2.id NOT NULL,
   event_id v2.digest NOT NULL,
+  delivered_at timestamptz,
   PRIMARY KEY (scope_id,goal_id,turn_id,reason),
   UNIQUE (scope_id,event_id),
   FOREIGN KEY (scope_id,goal_id,plan_digest,actor_id,principal_id)
@@ -81,7 +82,9 @@ GRANT INSERT (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,ma
 GRANT INSERT (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,slot,request_digest,invocation_id,
   fence_digest,lease_id,started_at,lease_expires_at) ON v2.pilot_critic_turns TO v2_app;
 GRANT UPDATE (lease_closed,observation,session_id) ON v2.pilot_critic_turns TO v2_app;
-GRANT INSERT ON v2.pilot_critique_outbox TO v2_app;
+GRANT INSERT (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,reason,event_id)
+  ON v2.pilot_critique_outbox TO v2_app;
+GRANT UPDATE (delivered_at) ON v2.pilot_critique_outbox TO v2_app;
 
 CREATE FUNCTION v2.freeze_pilot_critic_readback() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,v2 AS $$
 BEGIN

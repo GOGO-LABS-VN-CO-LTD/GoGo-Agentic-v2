@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { readPilotClaudeToken } from '../../src/launcher/claude-token.ts';
 import { pilotCritiqueSlot, pilotNoticeId, requirePilotStart } from '../../src/entry/g5-pilot-critique.ts';
+import { pilotOwnerGateOpen } from '../../src/entry/g5-pilot-planning.ts';
 
 void test('pilot outbox identity is stable per scoped turn and failure reason', () => {
   const path = { scope: { tenantId: 'a' }, goalId: 'goal' };
@@ -50,4 +51,15 @@ void test('pilot Claude token custody rejects shared roots, symlink parents and 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+void test('pilot kill switch rejects a runtime-owned gate and writable parent', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'pilot-gate-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const gate = join(root, 'gate');
+  await writeFile(gate, 'open\n', { mode: 0o644 });
+  await chmod(root, 0o755);
+  await assert.rejects(pilotOwnerGateOpen(gate, []), /pilot_gate_custody/u);
+  await chmod(root, 0o775);
+  await assert.rejects(pilotOwnerGateOpen(gate, []), /pilot_gate_custody/u);
 });

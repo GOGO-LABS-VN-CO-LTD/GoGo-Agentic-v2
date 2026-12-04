@@ -497,7 +497,7 @@ const recovery061Manifest: ReadonlyMap<string, string> = new Map([
 ]);
 const recovery062Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery061Manifest,
-  ['0062_pilot_critic_turns.sql', 'e726e8c3b0e07676113f5abb37a3aa88c2a53d394f2bc7debe0aba8021219a38'],
+  ['0062_pilot_critic_turns.sql', 'b9035f6cee35503078b457e1cab87ff7f16f13f0d9ca62c71ccda41b57ca9af0'],
 ]);
 
 const registryRecoveryCuts = {

@@ -292,6 +292,10 @@ export const pilotCriticCases = {
   'critic-objection': ['objection', 'plan_critique', 4, 4, 4, 0],
   'critic-publish': ['publish', 'pilot_planning_disabled', 4, 4, 4, 0],
   'critic-deadline': ['deadline', 'pilot_planning_deadline', 1, 1, 1, 0],
+  'critic-final-grant': ['final-grant', 'pilot_planning_grant', 1, 2, 1, 0],
+  'critic-final-evidence': ['final-evidence', 'plan_critique', 1, 2, 1, 0],
+  'critic-cleanup-pending': ['cleanup-pending', 'plan_critique', 1, 0, 0, 0],
+  'critic-relay': ['relay', 'workflow_notice_inbox', 0, 0, 0, 1],
 } as const;
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
@@ -427,11 +431,11 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         await mkdir(bin, { mode: 0o700 });
         await writeFile(join(bin, 'node'), `#!/bin/sh
 set -eu
-[ "$1" = --import ] && [ "$2" = tsx ] && [ "$3" = --import ] && [ "$5" = tools/g5-pilot.ts ] || exit 1
-preload=$4
+[ "$1" = --import ] && [ "$3" = tools/g5-pilot.ts ] || exit 1
+preload=$2
 [ "$preload" = ./tools/g5-pilot-host-preload.ts ] || exit 1
-shift 5
-exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
+shift 3
+exec "$G5_TEST_NODE" --import "$preload" \\
   test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"
 `, { mode: 0o700 });
         Object.assign(wrapperEnv, { PATH: bin + ':' + process.env.PATH, G5_TEST_NODE: process.execPath,
@@ -648,7 +652,7 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           await query(`CREATE TRIGGER test_fail_critic_readback BEFORE UPDATE ON v2.pilot_critic_turns
             FOR EACH ROW WHEN (NEW.observation IS NOT NULL) EXECUTE FUNCTION public.test_fail_critic_readback()`, []);
         }
-        let result = await prepare();
+        let result = await prepare(critic?.[0] === 'relay' ? { G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'missing-inbox') } : {});
         assert.equal(requests.length, 1, 'First prepare result: ' + String(result));
         if (planner === 'observed') {
           assert.match(String(result), /BLOCKED pilot_planner/u);
@@ -661,7 +665,8 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           assert.equal(requests.length, 1);
         }
         assert.ok(!String(result).includes(canary));
-        assert.deepEqual(await counts(), { goals: 1, plans: critic?.[0] === 'pass' ? 1 : 0, approvals: 0, claims: 0, builder_grants: 2 });
+        assert.deepEqual(await counts(), { goals: 1, plans: critic?.[0] === 'pass' ? 1 : 0, approvals: 0, claims: 0, builder_grants: 2 },
+          String(result));
         assert.deepEqual((await query(`SELECT h.admission_open,
           (SELECT count(*)::int FROM v2.executions e WHERE (e.scope_id,e.goal_id)=(h.scope_id,h.goal_id)) AS executions
           FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id)=($1,$2)`, keys.slice(0, 2))).rows,
@@ -704,6 +709,7 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           assert.deepEqual(await readLedger(), ledger);
           return;
         }
+        assert.equal(charge.outcome, 'succeeded');
 
         if (critic) {
           const [mode, reason, starts, charges, verdicts, notices] = critic;
@@ -711,7 +717,7 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           else assert.equal(receipt.parse(result).planDigest, z.object({ planDigest: digest }).parse(turn.author).planDigest);
           const readEffects = async () => {
             const rows = (await query(`SELECT
-              (SELECT count(*)::int FROM v2.pilot_critic_turns WHERE scope_id=$1) AS starts,
+              (SELECT count(*)::int FROM v2.pilot_critic_turns WHERE scope_id=$1) AS turns,
               (SELECT count(*)::int FROM v2.usage_ledger WHERE scope_id=$1 AND kind='settlement'
                 AND body->'invocation'->>'phase'='critique') AS charges,
               (SELECT count(*)::int FROM v2.plan_critique_entries WHERE scope_id=$1 AND body->>'kind'='verdict') AS verdicts,
@@ -725,7 +731,8 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
             return { rows, trace };
           };
           const effects = await readEffects();
-          assert.deepEqual(effects.rows, [{ starts, charges, verdicts, notices, reservations: starts }]);
+          const turns = mode === 'final-grant' || mode === 'final-evidence' ? 2 : starts;
+          assert.deepEqual(effects.rows, [{ turns, charges, verdicts, notices, reservations: turns }], String(result));
           assert.deepEqual(effects.trace.trim().split('\n').filter(Boolean), ['ba', 'architecture', 'qa', 'security'].slice(0, starts));
           if (mode === 'pass') {
             assert.deepEqual(await prepare(), result);
@@ -744,6 +751,21 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
             assert.match(String(await prepare()), /BLOCKED plan_critique/u);
           } else if (mode === 'wrong-model') {
             assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'cleanup-pending') {
+            const pending = await query('SELECT lease_closed,observation FROM v2.pilot_critic_turns WHERE scope_id=$1', [key]);
+            assert.deepEqual(pending.rows, [{ lease_closed: false, observation: null }]);
+            assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'relay') {
+            const pending = await query('SELECT event_id,delivered_at FROM v2.pilot_critique_outbox WHERE scope_id=$1', [key]);
+            assert.equal(pending.rows.length, 1);
+            assert.equal(pending.rows[0]?.delivered_at, null);
+            await query("UPDATE v2.pilot_critique_runs SET deadline=clock_timestamp()-interval '1 second' WHERE scope_id=$1", [key]);
+            await mkdir(join(tenantRoot, 'notices'), { mode: 0o700, recursive: true });
+            assert.deepEqual(await cli('relay-notices'), { path, delivered: 1 });
+            assert.deepEqual(await cli('relay-notices'), { path, delivered: 0 });
+            const delivered = await query('SELECT event_id,delivered_at FROM v2.pilot_critique_outbox WHERE scope_id=$1', [key]);
+            assert.equal(delivered.rows[0]?.event_id, pending.rows[0]?.event_id);
+            assert.ok(delivered.rows[0]?.delivered_at instanceof Date);
           }
           if (notices) {
             const events = (await query('SELECT event_id,reason FROM v2.pilot_critique_outbox WHERE scope_id=$1', [key])).rows;
@@ -913,9 +935,11 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         const outage = { G5_TEST_PLANNING_OUTAGE: '1' };
         await assert.rejects(invoke([], outage, 'prepare'), /BLOCKED planning_services/u);
         const cancelArgs = [path.goalId, manifest.request.attemptId, canonicalDigest(manifest.request), 'cancel-during-planning-outage'];
-        const brokenServices = await files.file('broken-planning.mjs', 'throw new Error("planning startup unavailable");');
+        const brokenServices = join(hostRoot, 'missing-planning.mjs');
+        await assert.rejects(invoke([], { G5_DISPATCH_PRELOAD_SHA256: '0'.repeat(64) },
+          'cancel-attempt', ...cancelArgs), /BLOCKED dispatch_preload_pin/u);
         const cancelled = await invoke([], { G5_DISPATCH_SERVICES: brokenServices,
-          G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(brokenServices)) }, 'cancel-attempt', ...cancelArgs);
+          G5_DISPATCH_SERVICES_SHA256: 'broken-pin' }, 'cancel-attempt', ...cancelArgs);
         assert.partialDeepStrictEqual(cancelled, { status: 'cancelled', attemptId: manifest.request.attemptId,
           correlationId: cancelArgs[3], claimRequestId: requestId });
         assert.deepEqual(await invoke([], { G5_DISPATCH_SERVICES: '', G5_DISPATCH_SERVICES_SHA256: '' },

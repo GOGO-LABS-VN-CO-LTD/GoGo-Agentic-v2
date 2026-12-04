@@ -12,7 +12,7 @@ import { ArtifactEncryption } from '../persistence/brain.ts';
 import { configurePilotPlanning, permitted, requirePilot } from './g5-pilot-dispatch-config.ts';
 import { PilotCriticUnavailable } from './g5-pilot-critique.ts';
 import { g5PilotRuntimeHome } from './execution-config.ts';
-import { createPilotPlanning, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
+import { createPilotPlanning, pilotOwnerGateOpen, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
 
 const image = z.string().regex(/^(?:sha256:[a-f0-9]{64}|[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64})$/u);
 const settings = z.object({
@@ -85,7 +85,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     return runtime;
   };
   const gate = config.G5_PILOT_GATE_FILE;
-  const enabled = async () => Boolean(gate && await readPilotOpenRouterKey(gate, forbidden).catch(() => '') === 'open');
+  const enabled = async () => Boolean(gate && await pilotOwnerGateOpen(gate, forbidden).catch(() => false));
   const keyId = config.G5_PILOT_ARTIFACT_KEY_ID;
   const encryption = new ArtifactEncryption(async requested => {
     if (requested !== keyId) return undefined;

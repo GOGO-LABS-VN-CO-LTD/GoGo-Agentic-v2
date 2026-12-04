@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { digest } from '../contracts/scope.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { PlanPath } from '../contracts/scope.ts';
@@ -6,9 +7,10 @@ import type { UsageInvocation } from '../contracts/usage.ts';
 import type { Collected } from '../context/collection.ts';
 import type { PreparedLaunch } from '../launcher/docker.ts';
 import { scopeKey } from '../persistence/postgres.ts';
+import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { databaseTime, readGoalHead } from '../persistence/commands.ts';
 import type { startPilotCritic } from '../persistence/effects.ts';
-import { critiqueState, PostgresCritiqueLedger, slotsFor } from '../planning/critique-ledger.ts';
+import { critiqueState, DeferReason, PostgresCritiqueLedger, slotsFor } from '../planning/critique-ledger.ts';
 import type { CritiqueDispatch, CritiqueRequest } from '../planning/critique.ts';
 import { requirePilotCritiqueRequest } from '../reasoning/critique-dispatch.ts';
 import { runPilotCriticActivity } from '../reasoning/activity.ts';
@@ -34,6 +36,26 @@ export async function requirePilotStart(enabled: () => Promise<boolean>, deadlin
 }
 
 export type PilotCriticNotice = { path: PlanPath; turnId: string; reason: string; eventId: string };
+
+export async function relayPilotCritiqueNotices(broker: Pick<ConnectionBroker, 'run'>, context: TenantContext,
+  path: PlanPath, notify: (notice: PilotCriticNotice) => Promise<void>) {
+  const keys = [scopeKey(path.scope), path.goalId];
+  const request = { purpose: 'reason', action: 'read' } as const;
+  const pending = await broker.run(context, request, async sql => (await sql.query(`SELECT turn_id,reason,event_id
+    FROM v2.pilot_critique_outbox WHERE (scope_id,goal_id)=($1,$2) AND delivered_at IS NULL ORDER BY event_id`, keys)).rows);
+  for (const row of pending) {
+    const turnId = digest.parse(row.turn_id);
+    const reason = DeferReason.parse(row.reason);
+    const eventId = digest.parse(row.event_id);
+    requirePilot(eventId === pilotNoticeId(path, turnId, reason), 'pilot_critique_notice_conflict');
+    await notify({ path, turnId, reason, eventId });
+    await broker.run(context, request, async sql => {
+      await sql.query(`UPDATE v2.pilot_critique_outbox SET delivered_at=clock_timestamp()
+        WHERE (scope_id,goal_id,event_id)=($1,$2,$3) AND delivered_at IS NULL`, [...keys, eventId]);
+    });
+  }
+  return pending.length;
+}
 export class PilotCriticUnavailable extends Error {
   constructor(readonly reason: 'provider_busy' | 'provider_quarantined') { super(reason); }
 }
@@ -50,6 +72,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
   environmentId: string; objective: string; costCenterId: string; billingAccountId: string; options: PilotCriticOptions;
 }): CritiqueDispatch & { verify(requests: readonly CritiqueRequest[], signal: AbortSignal): Promise<void> } {
   const { path, store, options, context } = input;
+  const goal = { scope: path.scope, goalId: path.goalId };
   const route = CLI_ROUTES.challenger;
   const beforeStart = (signal: AbortSignal) => requirePilotStart(() => options.enabled(), input.deadline, signal);
   const bind = async (request: CritiqueRequest, signal: AbortSignal) => {
@@ -58,7 +81,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
     const requestDigest = canonicalDigest(request);
     const invocationId = canonicalDigest({ path, turnId, phase: 'critique' });
     const fenceDigest = await input.broker.run(context, { purpose: 'reason', action: 'read' }, async sql => {
-      const head = await readGoalHead(sql, path, input.environmentId);
+      const head = await readGoalHead(sql, goal, input.environmentId);
       requirePilot(await input.check(head), 'pilot_planning_fence');
       return canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
         sequence: head.workflow_sequence, token: head.workflow_token });
@@ -90,7 +113,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
       requirePilot(caller === context && request.planDigest === input.planDigest, 'pilot_critique_binding');
       const eventId = pilotNoticeId(path, request.turnId, reason);
       await store.queue(request.turnId, reason, eventId);
-      await options.notify({ path, turnId: request.turnId, reason, eventId });
+      await relayPilotCritiqueNotices(input.broker, context, path, notice => options.notify(notice));
     },
     async run(caller, request, signal) {
       requirePilot(caller === context, 'pilot_critique_binding');
@@ -120,22 +143,26 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
       }
       try {
         const result = await runPilotCriticActivity({ ...input, invocation, signal, beforeStart: () => beforeStart(signal) },
-          binding, launch, async leaseSignal => {
+          binding, launch, async (leaseSignal, dispatch) => {
             await beforeStart(leaseSignal);
             await input.broker.run(context, { purpose: 'reason', action: 'read' }, async sql => {
-              const head = await readGoalHead(sql, path, input.environmentId);
+              const head = await readGoalHead(sql, goal, input.environmentId);
               requirePilot(head.revision === input.revision && head.sequence === input.revision && head.plan_id === null
                 && !head.admission_open && !head.intake_digest && !head.workflow_fenced && !head.workflow_block
                 && !head.recovery_readback && head.workflow_resume_sequence == null && !head.workflow_needs_reconciliation
                 && !head.workflow_terminal_pending && head.scope_epoch === context.scopeEpoch
                 && await input.check(head), 'pilot_planning_fence');
+              requirePilot(canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
+                sequence: head.workflow_sequence, token: head.workflow_token }) === fenceDigest, 'pilot_planning_fence');
+              if (dispatch) await input.recheck(sql, leaseSignal);
               const row = (await sql.query(`SELECT lease_expires_at FROM v2.pilot_critic_turns WHERE
                 (scope_id,goal_id,invocation_id,request_digest,fence_digest)=($1,$2,$3,$4,$5) AND NOT lease_closed`,
               [scopeKey(path.scope), path.goalId, invocationId, requestDigest, fenceDigest])).rows[0];
               requirePilot(z.date().parse(row?.lease_expires_at).getTime() > Date.parse(await databaseTime(sql)), 'pilot_planning_deadline');
             }, leaseSignal);
+            if (dispatch) await beforeStart(leaseSignal);
           });
-        await store.close(invocationId, result.lease.leaseId, result.stopped ? result.observation : undefined);
+        if (result.stopped) await store.close(invocationId, result.lease.leaseId, result.observation);
         const saved = await store.readback(binding);
         requirePilot(saved.kind !== 'missing', 'pilot_planning_reconciliation_required');
         if (result.error instanceof PilotBlocked) throw result.error;

@@ -492,7 +492,7 @@ type PilotStart = {
   path: import('../contracts/scope.ts').PlanPath; taskId: string; revision: number; envelopeDigest: string;
   manifestDigest: string; invocation: UsageInvocation; window: string; signal: AbortSignal;
   check: (head: EffectReadout['head']) => Promise<boolean>;
-  recheck: (sql: Sql) => Promise<void>;
+  recheck: (sql: Sql, signal: AbortSignal) => Promise<void>;
   beforeStart?: () => Promise<void>;
 };
 type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
@@ -585,7 +585,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         || registered.capability.action !== 'read' || !registered.capability.exportAllowed
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
-    await input.recheck(sql);
+    await input.recheck(sql, signal);
     await reserveG3(sql, input.window, invocation, reserve);
     const grant = request.grant;
     const readGrant = async () => {

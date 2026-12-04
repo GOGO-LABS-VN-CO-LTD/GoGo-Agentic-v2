@@ -539,7 +539,7 @@ export async function runPilotPlannerActivity(input: Parameters<typeof import('.
 
 export async function runPilotCriticActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[0],
   binding: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[1], launch: PreparedLaunch,
-  checkStart: (signal: AbortSignal) => Promise<void>) {
+  checkStart: (signal: AbortSignal, dispatch: boolean) => Promise<void>) {
   const { startPilotCritic } = await import('../persistence/effects.ts');
   const lease = await startPilotCritic(input, binding).catch(async (error: unknown) => {
     await launch.cleanup().catch(() => false);
@@ -548,10 +548,10 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   const stopped = new AbortController();
   const remaining = Math.max(0, Math.floor(lease.deadline - performance.now()));
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
-  const checkLease = async (signal: AbortSignal) => {
+  const checkLease = async (signal: AbortSignal, dispatch = false) => {
     signal.throwIfAborted();
     if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
-    await checkStart(signal);
+    await checkStart(signal, dispatch);
     signal.throwIfAborted();
   };
   let checking = false;
@@ -562,7 +562,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   }, 250);
   try {
     await checkLease(signal);
-    const response = await launch.start({ ...lease, checkLease }, signal);
+    const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal, true) }, signal);
     const parsed = readCli('challenger', response.output, lease.attemptId, response);
     const output = CritiqueReply.safeParse(parsed.proposal);
     const observation = hasTerminalReceipt(parsed.receipt) || parsed.receipt.raw.source === 'claude_result'

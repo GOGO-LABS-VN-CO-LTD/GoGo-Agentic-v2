@@ -25,10 +25,11 @@ và lấy repository ID nội bộ bằng `workspaceEntry()`.
 preload cung cấp planning services. Giữ cả hai module cùng các import trong
 thư mục release đã xác minh, do host custodian quản lý. Đặt thư mục release,
 thư mục cha và dependency tree ở chế độ chỉ đọc đối với `gogo-runtime`,
-`gogo-exec`, `gogo-admission` và workload. Kit kiểm cả hai SHA trước khi nạp các module vào main thread của CLI. Chạy từ thư mục gốc checkout đã xác minh.
-`cancel-attempt` chỉ nạp dispatch preload. Nếu file planning services không
-truy cập được, đặt cả hai biến `G5_DISPATCH_SERVICES` và
-`G5_DISPATCH_SERVICES_SHA256` thành rỗng cho lệnh hủy.
+`gogo-exec`, `gogo-admission` và workload. Chạy từ thư mục gốc của
+release đã xác minh. Wrapper kiểm SHA-256 và đường dẫn vật lý của preload.
+Node kiểm đường dẫn vật lý của các dependency khi resolve.
+`cancel-attempt` và `relay-notices` chỉ nạp dispatch preload. Hai lệnh
+này bỏ qua file và pin của planning services.
 
 ```sh
 export G5_DISPATCH_PRELOAD="$PWD/src/entry/g5-pilot-dispatch-preload.ts"
@@ -60,7 +61,7 @@ reserve 425.984 micro-USD và bốn lượt Claude dùng quota của login riên
 
 | Cấu hình services | Giá trị |
 |---|---|
-| `G5_PILOT_GATE_FILE` | File gate của Owner. Nội dung `open` cho phép bắt đầu lượt và publish. File thiếu, lỗi đọc hoặc giá trị khác sẽ đóng gate. |
+| `G5_PILOT_GATE_FILE` | Đường dẫn vật lý tuyệt đối tới gate `root:wheel` mode `0644` trong thư mục `root:wheel` mode `0755`. |
 | `G5_PILOT_OPENROUTER_KEY`, `G5_PILOT_CLAUDE_TOKEN` | Đường dẫn tuyệt đối tới OpenRouter key và Claude OAuth token file riêng. |
 | `G5_PILOT_ARTIFACT_KEY`, `G5_PILOT_ARTIFACT_KEY_ID` | File chứa 32 byte mã hóa base64url và key ID đã provision cho evidence/readback. |
 | `G5_PILOT_WINDOW`, `G5_PILOT_COST_CENTER`, `G5_PILOT_BILLING_ACCOUNT`, `G5_PILOT_CRITIC_SKILL` | Window, cost center, billing account và SHA-256 của critic skill đã duyệt. |
@@ -78,6 +79,29 @@ token trong credential volume tạm của lượt. Turn dùng container read-onl
 không tool/MCP, tắt session persistence và Docker logging. Launcher kiểm
 container và volume vắng mặt trước khi xác nhận readback.
 
+Owner dùng tài khoản quản trị để tạo thư mục và thay gate nguyên tử. Chạy
+với `closed` khi provision và khi dừng pilot. Dùng `open` khi Owner
+cho phép chạy. Runtime cần quyền đọc file và traverse thư mục. Giữ
+các thư mục cha thuộc root, cấm ghi qua group, other và ACL của runtime.
+`gogo-runtime` chỉ đọc gate và không có quyền sudo để đổi gate.
+
+```sh
+sudo install -d -o root -g wheel -m 0755 /private/etc/g5-pilot
+sudo /bin/sh -eu -c '
+  case "$1" in open|closed) ;; *) exit 1 ;; esac
+  gate=/private/etc/g5-pilot/planning-gate
+  tmp=$(mktemp "${gate}.XXXXXX")
+  trap "rm -f \"\$tmp\"" EXIT
+  printf "%s\n" "$1" > "$tmp"
+  chown root:wheel "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$gate"
+' sh closed
+export G5_PILOT_GATE_FILE=/private/etc/g5-pilot/planning-gate
+```
+
+File thiếu, sai custody, lỗi đọc hoặc nội dung khác `open` đều đóng gate.
+
 Commission membership `g5-readiness`, grant tạo/đọc Goal, publish, Owner
 review, issue root grant và ordered admission qua deployment policy.
 `prepare` cần proof Owner/worker và DSN app, doctor, recovery, control,
@@ -94,8 +118,18 @@ CLI dùng một lượt planner và bốn slot `ba`, `architecture`, `qa`,
 critique và 180 giây cho planning, tính cả retry. `prepare` thành công
 khi Temporal ở `awaiting_approval` với admission đóng. Giữ `runId` để
 đối chiếu cùng plan digest, scope epoch, verdict và số call/charge khi
-replay. Đọc `v2.pilot_critique_outbox` và Owner inbox theo event ID khi
-route bị chặn. Lượt có outcome chưa rõ giữ reservation để reconciliation.
+replay. Chạy relay độc lập theo lịch vận hành cho config từng run, kể cả
+khi `prepare` hết 180 giây hoặc gate đã đóng. Dùng worker proof hiện hành
+cho cùng principal của run. Relay phát lại các event có `delivered_at IS NULL`
+vào Owner inbox với event ID ban đầu và ghi ACK sau khi inbox đã sync.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh relay-notices "$G5_PILOT_CONFIG"
+```
+
+Lượt có outcome chưa rõ giữ reservation để reconciliation. Nếu launcher
+chưa xác minh container và credential volume đã biến mất, lease trong
+PostgreSQL vẫn mở.
 
 Khi cần đóng gate, thay file gate nguyên tử thành `closed` với cùng owner
 và mode, rồi chờ CLI và launcher drain. Đối chiếu lease, usage, inventory

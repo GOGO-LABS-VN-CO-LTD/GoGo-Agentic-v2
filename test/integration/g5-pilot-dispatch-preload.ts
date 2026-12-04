@@ -43,7 +43,7 @@ if (isMainThread) {
         notify: (event: import('../../src/entry/g5-pilot-critique.ts').PilotCriticNotice) => host.custody!.notify(event),
         async prepare(_context: import('../../src/contracts/identity.ts').TenantContext,
           request: import('../../src/planning/critique.ts').CritiqueRequest) {
-          if (mode === 'busy') throw new PilotCriticUnavailable('provider_busy');
+          if (mode === 'busy' || mode === 'relay') throw new PilotCriticUnavailable('provider_busy');
           if (request.slot === 'architecture' && mode === 'grant') {
             await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
               WHERE scope_id=$1 AND grant_id='pilot-critic'`, [scopeKey(host.scope)]));
@@ -60,6 +60,14 @@ if (isMainThread) {
           return {
             async start(fence: import('../../src/persistence/effects.ts').EffectFenceToken &
               { checkLease(signal: AbortSignal): Promise<void> }, signal: AbortSignal) {
+              if (request.slot === 'architecture' && mode === 'final-grant') {
+                await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
+                  WHERE scope_id=$1 AND grant_id='pilot-critic'`, [scopeKey(host.scope)]));
+              }
+              if (request.slot === 'architecture' && mode === 'final-evidence') {
+                await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.source_acl SET export_allowed=false
+                  WHERE scope_id=$1 AND brain_id='g5-pilot-planning'`, [scopeKey(host.scope)]));
+              }
               await fence.checkLease(signal);
               started = true;
               await appendFile(trace, request.slot + '\n', { mode: 0o600 });
@@ -76,7 +84,7 @@ if (isMainThread) {
                 usage: { input_tokens: 100, output_tokens: 54 } });
               return { code: 0, model: 'claude-fable-5-2', output, stderr: '' };
             },
-            cleanup: () => Promise.resolve(true),
+            cleanup: () => Promise.resolve(mode !== 'cleanup-pending'),
             didStart: () => started,
           };
         },

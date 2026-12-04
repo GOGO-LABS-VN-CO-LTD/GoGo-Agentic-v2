@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { access, lstat, open, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -104,6 +104,40 @@ export async function readPilotOpenRouterKey(path: string, forbiddenRoots: reado
   } finally {
     await fd.close();
   }
+}
+
+export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[]) {
+  const uid = process.getuid?.();
+  requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
+    && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
+  const runtimeCannotWrite = (target: string) => access(target, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EACCES' || error.code === 'EPERM') return true;
+    throw error;
+  });
+  const directory = dirname(path);
+  const parent = await lstat(directory);
+  requirePilot(parent.isDirectory() && parent.uid === 0 && (parent.mode & 0o7777) === 0o755, 'pilot_gate_custody');
+  for (let component = directory; ; component = dirname(component)) {
+    const stat = await lstat(component);
+    requirePilot(stat.isDirectory() && stat.uid === 0 && (stat.mode & 0o022) === 0
+      && await runtimeCannotWrite(component), 'pilot_gate_custody');
+    if (component === dirname(component)) break;
+  }
+  const expected = await lstat(path);
+  const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const actual = await fd.stat();
+    const currentParent = await lstat(directory);
+    requirePilot(expected.isFile() && actual.isFile() && actual.uid === 0 && (actual.mode & 0o7777) === 0o644
+      && actual.nlink === 1 && actual.size <= 16 && actual.dev === expected.dev && actual.ino === expected.ino
+      && currentParent.dev === parent.dev && currentParent.ino === parent.ino && await realpath(path) === path
+      && await runtimeCannotWrite(path), 'pilot_gate_custody');
+    const bytes = Buffer.alloc(17);
+    const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
+    const current = await lstat(path);
+    return current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size
+      && bytes.subarray(0, bytesRead).toString('utf8').trim() === 'open';
+  } finally { await fd.close(); }
 }
 
 export const pilotProofAcceptance = 'G5-proof-file';
@@ -342,7 +376,8 @@ export function composePilotPlanning(host: PilotPlanningHost,
         && current.grantSnapshotDigest === authority.grantSnapshotDigest && current.budgetPolicyDigest === authority.budgetPolicyDigest,
       'plan_authority');
     };
-    const recheck = async (sql: Sql) => {
+    const recheck = async (sql: Sql, signal: AbortSignal) => {
+      signal.throwIfAborted();
       requirePilot(await options.enabled(), 'pilot_planning_disabled');
       requirePilot(await host.briefCurrent(), 'sandbox_base_moved');
       await verifyDigests(sql);
@@ -362,7 +397,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
       'pilot_planning_fence');
       requirePilot(await request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token),
         'pilot_planning_fence');
-      await recheck(sql);
+      await recheck(sql, request.signal);
       return head;
     }, request.signal);
     await revalidateCandidateEvidence(context, candidate, evidence, collectorFor(context), request.signal);

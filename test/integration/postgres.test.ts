@@ -1456,7 +1456,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G5 start through the admitted execution caller', async suite => {
     const pilotPassword = randomBytes(24).toString('hex');
     await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
-    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app')));
+    const controlPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_control LOGIN NOINHERIT IN ROLE v2_app,v2_runtime_admin PASSWORD '${controlPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1482,7 +1484,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
               appUrl.username = 'g5_exec_app';
               appUrl.password = pilotPassword;
             }
-            worker.send({ admin: databaseUri(name), app: appUrl.href, variant } satisfies G5EntryInput);
+            const controlUrl = new URL(appUrl);
+            controlUrl.username = 'g5_control';
+            controlUrl.password = controlPassword;
+            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();
@@ -4987,7 +4992,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const proofs: ReplanCompletion[] = [];
     for (const savedTask of old.tasks) {
       const path = { ...savedTask.path, executionRunId: 'completed-' + savedTask.path.taskId };
-      await broker.run(contexts.gogo, control, sql => sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
+      // Historical completed executions still require independent carry-forward verification.
+      await withConnection(admin, sql => sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
         [scopeKey(gogo), path.goalId, path.planId, path.taskId, path.executionRunId,
           { ...observed.execution, path, state: 'succeeded' }]));
       // The verifier cannot revalidate the stale task at the successor's revision.

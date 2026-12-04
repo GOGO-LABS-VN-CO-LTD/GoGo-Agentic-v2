@@ -46,12 +46,13 @@ void test('F-02 runbook verifies the host stop key before first launch and docum
   assert.match(setup, /provision environment mới hoặc dùng migration riêng đã được Owner duyệt/u);
 });
 
-void test('F-03 runbook keeps #290 open while real publish leaves the claim leased', () => {
+void test('F-03 runbook separates lease release from authenticated completion', () => {
   const publish = runbook.split('## 5.')[1]?.split('\n### Nâng cấp')[0]?.replace(/\s+/gu, ' ');
   assert.ok(publish);
   assert.match(publish, /Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`/u);
-  assert.match(publish, /chưa có writer production ghi execution `succeeded`, nên task kế tiếp chưa tự tiến/u);
-  assert.match(publish, /Giữ \[#290\]\([^)]+\/issues\/290\) mở/u);
+  assert.match(publish, /remote readback khớp, CLI dùng login `g5_control`/u);
+  assert.match(publish, /`v2.complete_claim` trong worker session/u);
+  assert.match(publish, /`succeeded` của execution và claim trong một transaction/u);
 });
 
 void test('F-05 checklist revokes PUBLIC access immediately after creating each Temporal database', () => {
@@ -208,16 +209,26 @@ void test('G5 receipt and reconcile reject conflicting delivery, stop or remote 
   const ref = 'refs/heads/g5/' + action;
   const remote = { refSha: sha, pulls: [{ number: published.number, url: published.url, sha }],
     parents: [write.baseSha], content: settings.runId + '\n' };
-  const reconcile = (readback: typeof remote) => reconcileAttempt(settings, manifest, pilotTarget, receipt,
+  let writes = 0;
+  const reconcile = (readback: typeof remote, completed = true) => reconcileAttempt(settings, manifest, pilotTarget, receipt,
     (target, branch, file, head, base) => {
       assert.deepEqual([target, branch, file, head, base], [pilotTarget, ref, write.file, sha, 'main']);
       return Promise.resolve(readback);
-    });
+    }, work => work({ query: (statement, values) => {
+      writes++;
+      assert.match(statement, /v2\.complete_claim/u);
+      assert.deepEqual(values, [request, canonicalDigest(request), action,
+        canonicalDigest(published), canonicalDigest({ target: pilotTarget, ref, file: write.file, baseRef: write.baseRef, remote }),
+        manifest.approvalGrantPolicyVersion]);
+      return Promise.resolve({ rows: [{ completed }], rowCount: 1 });
+    } }));
   assert.deepEqual(await reconcile(remote), { ...receipt, ref });
   for (const mismatch of [{ ...remote, refSha: write.baseSha }, { ...remote, pulls: [...remote.pulls, ...remote.pulls] },
     { ...remote, parents: [write.baseSha, sha] }, { ...remote, content: 'foreign run' }]) {
     await assert.rejects(reconcile(mismatch), /remote_receipt_binding/u);
   }
+  assert.equal(writes, 1, 'remote mismatch must not enter the writer transaction');
+  await assert.rejects(reconcile(remote, false), /claim_completion_denied/u);
   writeFileSync(recordFile, JSON.stringify({ ...record, stop: { ...stop, recordedAt: '2026-12-01T00:01:00.000Z' } }));
   await assert.rejects(invoke(), /publish_receipt_binding/u);
 });

@@ -2455,6 +2455,16 @@ export async function schedulerClaimCatalogCase(admin: ConnectionPool) {
       has_function_privilege('v2_app', oid, 'EXECUTE') AS app_execute
       FROM pg_proc WHERE oid='v2.supersede_scheduler_claims()'::regprocedure`)).rows,
     [{ prosecdef: true, proconfig: ['search_path=pg_catalog, pg_temp'], owner: 'v2_owner', app_execute: false }]);
+    assert.deepEqual((await client.query(`SELECT prosecdef, proconfig, pg_get_userbyid(proowner) AS owner,
+      has_function_privilege('v2_app',oid,'EXECUTE') AS app_execute,
+      EXISTS (SELECT 1 FROM aclexplode(coalesce(proacl,acldefault('f',proowner))) acl
+        WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE') AS public_execute,
+      EXISTS (SELECT 1 FROM aclexplode(coalesce(proacl,acldefault('f',proowner))) acl
+        WHERE acl.grantee NOT IN (0,proowner,'v2_app'::regrole::oid) AND acl.privilege_type='EXECUTE') AS other_execute_grants,
+      has_column_privilege('v2_app','v2.scheduler_claims','completion','INSERT,UPDATE') AS direct_proof
+      FROM pg_proc WHERE oid='v2.complete_claim(jsonb,v2.digest,v2.digest,v2.digest,v2.digest,v2.id)'::regprocedure`)).rows,
+    [{ prosecdef: true, proconfig: ['search_path=pg_catalog, pg_temp'], owner: 'v2_owner',
+      app_execute: true, public_execute: false, other_execute_grants: false, direct_proof: false }]);
     await client.query('SET LOCAL ROLE v2_app');
     await client.query('SAVEPOINT claim_write');
     await assert.rejects(client.query("INSERT INTO v2.scheduler_claims (disposition) VALUES ('abandoned')"),

@@ -24,7 +24,7 @@ import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } fr
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { configurePilotDispatch, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
@@ -266,7 +266,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         ...config, identities: { ...config.identities, owner: { ...config.identities.owner, proofFile: workerProof } },
       })) : configPath;
       const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, ...extraPreload,
-        'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, callerConfig, ...args], { env: { ...env, ...extraEnv }, timeout: 110_000 });
+        'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, callerConfig, ...args], { env: { ...env, ...extraEnv }, signal: t.signal });
       return JSON.parse(result.stdout) as unknown;
     };
     const cli = (verb: string, ...args: string[]) => invoke([], {}, verb, ...args);
@@ -379,9 +379,13 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           assert.equal((await sql.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [key])).rowCount, 1);
           pending = awaitClaim();
           void pending.catch(() => undefined);
-          await ordered(t, sql, keys.slice(0, 2));
+          await waitForCondition(t.signal, async () => {
+            const row = (await sql.query(`SELECT workflow_phase, admission_open, workflow_sequence=sequence AS caught_up
+              FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2))).rows[0];
+            return Boolean(row?.workflow_phase === 'executing' && row.admission_open && row.caught_up);
+          }, 100, pending.then(() => assert.fail('claim finished before ordered admission was observed')));
           await assert.rejects(exec(process.execPath, ['--import', 'tsx', '--import', './' + preload,
-            'src/entry/execution.ts', requestFile], { env: { ...env, G5_TEST_DISPATCH_EXECUTION: requestFile }, timeout: 15_000 }),
+            'src/entry/execution.ts', requestFile], { env: { ...env, G5_TEST_DISPATCH_EXECUTION: requestFile }, signal: t.signal }),
           (error: Error & { stdout?: string; code?: number }) => {
             assert.equal(error.code, 1);
             assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason: 'approval_required' });
@@ -518,7 +522,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
             '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
             'src/entry/execution.ts', requestPath],
-          { env: { ...process.env, ...hostEnv, ...overrides }, timeout: 25_000 });
+          { env: { ...process.env, ...hostEnv, ...overrides }, signal: subtest.signal });
           return JSON.parse(child.stdout) as unknown;
         };
         const denied = (reason: string) => (error: Error & { stdout?: string; code?: number }) => {
@@ -579,13 +583,6 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             'SELECT disposition FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)', [key, requestId])).rows;
           const cancel = (extraPreload: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) => invoke(extraPreload, extraEnv,
             'cancel-attempt', path.goalId, exported.attemptId, canonicalDigest(exported), 'publish-cancel');
-          async function beforeRelease<T>(operation: Promise<T>, name: string, timeoutMs = 3_500) {
-            const timeout = new AbortController();
-            try {
-              return await Promise.race([operation, delay(timeoutMs, undefined, { signal: timeout.signal })
-                .then(() => assert.fail(name + ' did not complete while the remote barrier was closed'))]);
-            } finally { timeout.abort(); }
-          }
           const gate = join(hostRoot, 'contender');
           const contenderEnv = { G5_TEST_CONTENDER_GATE: gate };
           function startContender() {
@@ -597,25 +594,19 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           const contender = startContender();
           async function decide(name: string) {
             assert.ok(contender && first);
-            return beforeRelease(Promise.race([writeFile(gate + '.go', '').then(() => contender),
-              first.then(() => assert.fail('publisher finished before ' + name))]), name);
-          }
-          const polling = new AbortController();
-          const pollSignal = AbortSignal.any([polling.signal, subtest.signal]);
-          async function waitForFile(file: string, value: string, child: Promise<unknown>) {
-            await Promise.race([beforeRelease((async () => {
-              while (true) {
-                try { if (await readFile(file, 'utf8') === value) return; }
-                catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-                await delay(15, undefined, { signal: pollSignal });
-              }
-            })(), file, 15_000), child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome)))]);
+            // Observe both exits before opening the contender gate. The remote barrier stays closed.
+            const decision = Promise.race([
+              first.then(() => assert.fail('publisher finished before ' + name)),
+              contender.then(outcome => ({ outcome })),
+            ]);
+            const [, { outcome }] = await Promise.all([writeFile(gate + '.go', ''), decision]);
+            return outcome;
           }
           let first: Promise<unknown> | undefined;
           try {
-            if (contender) await waitForFile(gate + '.ready', '', contender);
+            if (contender) await waitForMarker(subtest.signal, gate + '.ready', value => value === '', contender);
             first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier });
-            await waitForFile(barrier + '.entered', stage, first);
+            await waitForMarker(subtest.signal, barrier + '.entered', value => value === stage, first);
             await withConnection(admin, connection => transaction(connection, async sql => {
               assert.equal((await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
                 keys.slice(0, 2))).rowCount, 1);
@@ -690,7 +681,6 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             subtest.diagnostic(JSON.stringify({ calls, receipts: await statuses() }));
           } finally {
             await writeFile(barrier + '.release', '');
-            polling.abort();
             if (contender) await writeFile(gate + '.stop', '');
             await Promise.allSettled([first, contender]);
           }
@@ -761,17 +751,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
           void execution?.catch(() => undefined);
           // The independent Owner process commits only after the entry actually opens the workload gate.
           try {
-            if (execution) {
-              const deadline = performance.now() + 14_000;
-              for (;;) {
-                if (await readFile(releaseFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
-                  if (error.code !== 'ENOENT') throw error;
-                  return '';
-                })) break;
-                assert.ok(performance.now() < deadline, 'workload release was not observed');
-                await Promise.race([delay(25), execution.then(() => assert.fail('worker exited before cancel'))]);
-              }
-            }
+            if (execution) await waitForMarker(subtest.signal, releaseFile, value => value.length > 0, execution);
             const decision = await cli('cancel-attempt', ...command);
             assert.partialDeepStrictEqual(decision, { status: 'cancelled', path: exported.path, attemptId: exported.attemptId,
               leaseId: exported.leaseId, leaseEpoch: exported.leaseEpoch, sessionId: exported.sessionId,
@@ -865,6 +845,10 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
             hostProcesses: 0, preparedSha: published.sha, published });
           const remote = await invoke(['--import', driver], { ...hostEnv, ...hostB }, 'reconcile', ...replacementArgs);
           assert.partialDeepStrictEqual(remote, { attemptId: requestB.attemptId, preparedSha: published.sha, published });
+          assert.deepEqual((await query(`SELECT c.disposition, e.body->>'state' AS state
+            FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+            WHERE (c.scope_id,c.request_id)=($1,$2)`, [key, requestB.claimRequestId])).rows,
+          [{ disposition: 'succeeded', state: 'succeeded' }]);
           const counts = z.object({ launches: z.literal(1), pushes: z.literal(1), pulls: z.literal(1) }).parse(await readJson(effects));
           subtest.diagnostic(JSON.stringify({ ...counts, releasedLeases: 1, deliveries: 1, attemptId: requestB.attemptId,
             stop: 'verified_stopped', published, replay: 'same_receipt' }));
@@ -889,13 +873,26 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   });
 }
 
-async function ordered(t: TestContext, sql: Sql, keys: string[]) {
-  const deadline = performance.now() + 65_000;
-  while (performance.now() < deadline) {
-    const row = (await sql.query(`SELECT workflow_phase, admission_open, workflow_sequence=sequence AS caught_up
-      FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0];
-    if (row?.workflow_phase === 'executing' && row.admission_open && row.caught_up) return;
-    await delay(100, undefined, { signal: t.signal });
+async function waitForMarker(signal: AbortSignal, file: string, matches: (value: string) => boolean, child: Promise<unknown>) {
+  await waitForCondition(signal, async () => {
+    try { return matches(await readFile(file, 'utf8')); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return false;
+    }
+  }, 15, child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome))));
+}
+
+async function waitForCondition(signal: AbortSignal, check: () => Promise<boolean>, interval: number, earlyExit: Promise<never>) {
+  const polling = new AbortController();
+  const pollSignal = AbortSignal.any([polling.signal, signal]);
+  const observe = async () => {
+    pollSignal.throwIfAborted();
+    while (!await check()) await delay(interval, undefined, { signal: pollSignal });
+  };
+  try {
+    await Promise.race([observe(), earlyExit]);
+  } finally {
+    polling.abort();
   }
-  assert.fail('ordered admission did not complete');
 }

@@ -502,7 +502,9 @@ export async function executionSubject(gh: GitHub, revision: string,
       const controller = await gh.run(numericId.parse(Number(parent[1])));
       if (controller.id !== Number(parent[1]) || controller.run_attempt !== Number(parent[2])) return null;
       const { request } = await loadRequest(gh, revision, controller);
-      return requestSubject(request);
+      const subject = requestSubject(request);
+      const failedJob = await failedSuiteJob(gh, run, request);
+      return failedJob ? { ...subject, failedJob } : subject;
     }
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
@@ -523,6 +525,23 @@ function requestSubject(request: RequestManifest) {
 
 const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);
 const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
+
+export type FailedSuiteJob = { slot: string; runId: number; attempt: number; jobId: number };
+
+async function failedSuiteJob(gh: GitHub, run: Run, request: RequestManifest): Promise<FailedSuiteJob | undefined> {
+  // Job details are optional once the subject is bound. A read failure must still publish a denial.
+  const jobs = await gh.jobs(run).catch(() => []);
+  for (const { slot } of request.roster) {
+    const named = suiteJobs(jobs, slot);
+    const job = named[0];
+    if (named.length === 1 && job?.status === 'completed' && job.conclusion === 'failure' &&
+        job.run_id === run.id && (job.run_attempt === undefined || job.run_attempt === run.run_attempt) &&
+        job.head_sha === run.head_sha) {
+      return { slot, runId: run.id, attempt: run.run_attempt, jobId: job.id };
+    }
+  }
+  return undefined;
+}
 
 /**
  * The request a protected executor attempt ran, whatever the attempt's conclusion. A failed gate

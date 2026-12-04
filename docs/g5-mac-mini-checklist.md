@@ -78,6 +78,7 @@ toàn bộ giá trị trong dấu `<...>` bằng quyết định đã xác minh,
     "control": "<control-dsn-path>", "app": "<app-dsn-path>", "recovery": "<recovery-dsn-path>",
     "verifier": "<verifier-dsn-path>", "doctor": "<doctor-dsn-path>"
   },
+  "githubReadbackTokenFile": "<control-github-readback-token-path>",
   "custody": { "directory": "<journal-dir>", "witness": "<witness-path>", "keyFile": "<hmac-key-path>" },
   "inventory": { "signature": "<inventory-signature-path>" },
   "temporal": {
@@ -116,6 +117,11 @@ export COMMISSION_CONFIG="$G5_CONFIG_DIR/commission.json"
 export DOCTOR_CONFIG="$G5_CONFIG_DIR/doctor.json"
 export G5_PILOT_CONFIG="$G5_CONFIG_DIR/pilot.json"
 ```
+
+Generator ghi `githubReadbackTokenFile` vào `pilot.json`. Custodian đặt
+installation token riêng của control trong file thuộc `gogo-runtime`,
+mode `0400` hoặc `0600`, ngoài worktree và vùng worker có thể đọc. Cấp
+quyền đọc `Contents` và `Pull requests` trên đúng sandbox repository.
 
 ### Ký và bàn giao artifact
 

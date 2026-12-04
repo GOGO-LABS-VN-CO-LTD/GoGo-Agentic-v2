@@ -88,7 +88,7 @@ export async function permitted<T>(reason: string, run: () => Promise<T>): Promi
   }
 }
 
-export function pilotPlanPath(config: PilotConfig, runId: string): PlanPath {
+export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string): PlanPath {
   const { scope } = config;
   const goalId = 'g5-' + canonicalDigest({ scope, runId });
   return { scope, goalId, planId: goalId + '-plan' };

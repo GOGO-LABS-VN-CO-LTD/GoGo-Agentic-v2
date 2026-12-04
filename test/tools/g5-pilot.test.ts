@@ -207,6 +207,29 @@ void test('Fable F-04 rejects the wrong account before reading pilot files', asy
   }
 });
 
+void test('GitHub readback origin is restricted to production or an explicit loopback test', async t => {
+  const { config, file } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const loopback = await file('loopback.json', JSON.stringify({ ...config, temporal,
+    githubReadbackApiOrigin: 'http://127.0.0.1:8080' }));
+  const external = await file('external.json', JSON.stringify({ ...config, temporal,
+    githubReadbackApiOrigin: 'https://example.test' }));
+  const reconcile = (path: string) => ['reconcile', path, 'goal', 'a'.repeat(64), '1', 'request'];
+  const account = userInfo();
+  let username = 'gogo-runtime';
+  t.mock.method(os, 'userInfo', () => ({ ...account, username }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(runPilotCli(reconcile(loopback)), /github_readback_api_origin/u);
+    await assert.rejects(runPilotCli(reconcile(external)), /github_readback_api_origin/u);
+    await assert.rejects(runPilotCli(['--test-loopback-readback', ...reconcile(loopback)]), /test_loopback_readback/u);
+    username = 'fixture-control';
+    await assert.rejects(runPilotCli(['--test-loopback-readback', ...reconcile(external)]), /github_readback_api_origin/u);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 void test('Fable F-04 rejects every custody path under ~/work and symlink aliases', async t => {
   const { directory: homedir, config } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
   const work = join(homedir, 'work');

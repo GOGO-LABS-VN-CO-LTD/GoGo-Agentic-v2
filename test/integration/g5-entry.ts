@@ -36,7 +36,7 @@ import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persis
 import { ConnectionBroker, migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
-import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
+import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run as fixtureRun, start, task, worker, workspace } from '../contracts/fixtures.ts';
 import { bootId, daemon, image, limits } from '../execution/fake-daemon.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
@@ -45,8 +45,10 @@ import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
-import { readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
+import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
 import { fields } from './temporal-fixture.ts';
+import { pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
+import { g5CliReadback, prepareG5CliCustody } from './fixtures/g5-entry-readback.ts';
 
 const claimUpgradeDispositions = {
   leased_claim_upgrade: 'leased', cancelled_claim_upgrade: 'cancelled', released_claim_upgrade: 'released',
@@ -94,7 +96,7 @@ export function g5EntryMigrationCut(variant: G5EntryVariant) {
 
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
   variant: G5EntryVariant = 'publish', appUri?: string, adminUri?: string, controlConnection?: string | ConnectionPool,
-  restore?: { recovery: ConnectionPool; verifier: ConnectionPool }) {
+  restore?: { recovery: ConnectionPool; verifier: ConnectionPool }, doctorUri?: string) {
   const subprocess = variant.startsWith('host_preload');
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const concurrentSubmissions = variant === 'concurrent_claim_submissions';
@@ -105,7 +107,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
   const readbackUpgrade = variant === 'completion_readback_upgrade';
-  const readbackDependency = variant === 'completion_dependency' || readbackUpgrade;
+  const cliReadback = variant === 'completion_dependency';
+  const readbackDependency = cliReadback || readbackUpgrade;
   const terminalRace = variant.startsWith('completion_') && !readbackDependency ? variant.slice('completion_'.length) : null;
   const reassignedDependency = variant === 'dependency_after_reassignment' || variant.startsWith('completion_');
   const usageBeforePublish = variant === 'usage_before_publish';
@@ -115,8 +118,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const slots = new ProviderSlots(join(root, 'slots.sqlite'));
   t.after(() => { slots.close(); rmSync(root, { recursive: true, force: true }); });
   const repository = join(root, 'repo');
-  const file = subprocess ? 'g5-proof.txt' : 'README.md';
-  execFileSync('git', ['init', '--quiet', '-b', 'sandbox-base', '--template=', repository]);
+  const runId = cliReadback ? 'control-readback-regression' : 'Approved README change';
+  const baseBranch = cliReadback ? 'main' : 'sandbox-base';
+  const file = subprocess || cliReadback ? 'g5-proof.txt' : 'README.md';
+  execFileSync('git', ['init', '--quiet', '-b', baseBranch, '--template=', repository]);
   execFileSync('git', ['-C', repository, 'config', 'user.name', 'G5 Fixture']);
   execFileSync('git', ['-C', repository, 'config', 'user.email', 'g5@example.test']);
   writeFileSync(join(repository, file), 'G5 fixture baseline\n');
@@ -126,12 +131,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const tenantRoot = subprocess ? root : join(root, 'tenant');
   const treeParent = subprocess ? join(root, 'work', 'tenant') : tenantRoot;
   mkdirSync(treeParent, { recursive: true });
-  const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: 'sandbox-base', tenantRoot,
+  const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: baseBranch, tenantRoot,
     worktreeRoot: join(treeParent, 'trees'), credentialRef: 'gogo-credential', allowedPaths: [file] });
   const { repositoryId, baseOid: baseSha, canonicalRef: baseRef, worktreeId } = workspaceSpec;
-  const write = { key: 'update-readme', baseSha, baseRef, file };
-  const target = subprocess
-    ? { repositoryId: 1476144936, installationId: 187497840, owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox' }
+  const claimRequestId = 'g5-schedule';
+  const pilotPath = pilotPlanPath({ scope: gogo }, runId);
+  const { executionRunId, ...pilotIdentifiers } = attemptIds({ scope: gogo, requestId: claimRequestId });
+  const run = cliReadback ? { ...pilotPath, taskId: 'g5-proof', executionRunId } : fixtureRun;
+  const write = { key: cliReadback ? run.goalId : 'update-readme', baseSha, baseRef, file };
+  const target = subprocess || cliReadback
+    ? pilotTarget
     : { repositoryId: 123, installationId: 42, owner: 'gogo-fixture', repo: 'sandbox' };
   const publishGrant = grant(worker, { version: 1, capabilityId: 'g5-publish', purpose: 'execution', action: 'dispatch',
     exportAllowed: false, resource: { scope: gogo, kind: 'repository', resourceId: repositoryId } }, 'g5-repository-grant');
@@ -144,12 +153,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const allowedActions = concurrentSubmissions
     ? [publishAction, otherAction]
     : [publishAction];
-  const writeTask = { ...task, repositoryId, baseRevision: baseSha, allowedPaths: [file], allowedActions };
+  const writeTask = { ...task, path: cliReadback ? { ...pilotPath, taskId: run.taskId } : task.path,
+    repositoryId, baseRevision: baseSha, allowedPaths: [file], allowedActions };
   const prerequisite = { ...writeTask, path: { ...task.path, taskId: 'prerequisite' }, allowedActions: [] };
   const plan = planAuthority(dependency
     ? [prerequisite, { ...writeTask, dependencies: [prerequisite.path.taskId] }]
-    : (reassignedDependency || interruptedClaim || variant === 'legacy_claim_upgrade') ? [writeTask, { ...writeTask, path: { ...task.path, taskId: 'successor' },
+    : (reassignedDependency || interruptedClaim || variant === 'legacy_claim_upgrade') ? [writeTask, { ...writeTask, path: { ...writeTask.path, taskId: 'successor' },
       dependencies: [writeTask.path.taskId], ...(readbackDependency && { allowedActions: [otherAction] }) }] : [writeTask]).plan;
+  if (cliReadback) plan.path = pilotPath;
   plan.planning.repositories[0]!.installationId = String(target.installationId);
   const digest = planDigest(plan);
   const approval = ApprovalSchema.parse({ version: 1, canonicalizationVersion: 1, approvalId: 'approval-1',
@@ -160,14 +171,17 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     eventId: approval.commandId, commandId: approval.commandId, correlationId: approval.commandId, sequence: 1,
     scopeEpoch: 3, occurredAt: start, reference: { evidenceId: approval.approvalId, revision: 1, digest: canonicalDigest(approval) } });
   const request = executionRequest({ planDigest: digest, repositoryId, worktreeId, write,
+    ...(cliReadback && { path: run, ...pilotIdentifiers }),
     ...(variant === 'legacy_claim_upgrade' && { leaseEpoch: 2 }),
-    claimRequestId: dependency ? 'g5-after-prerequisite-succeeds' : 'g5-schedule' });
+    claimRequestId: dependency ? 'g5-after-prerequisite-succeeds' : claimRequestId });
   const agentGrant = grant(worker, { version: 1, capabilityId: 'g5-codex', purpose: 'execution', action: 'use', exportAllowed: false,
-    resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } }, 'g5-codex-grant');
+    resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } },
+  cliReadback ? canonicalDigest({ path: pilotPath, action: 'use', kind: 'agent' }) : 'g5-codex-grant');
   const controlGrant = grant(owner, { version: 1, capabilityId: 'g5-goal-control', purpose: 'execution', action: 'control',
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
   const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',
     exportAllowed: false, resource: { scope: gogo, kind: 'usage', resourceId: run.goalId } }, 'g5-usage-grant');
+  const policyVersion = cliReadback ? fixtureDeployment.rolePolicy.policyId : ownerGrant.policyVersion;
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
@@ -207,7 +221,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
   const order = { lineage, sequence: 1, token: canonicalDigest('g5-executing') };
-  const journal = { head: () => Promise.resolve(genesis) };
+  const cliCustody = cliReadback ? await prepareG5CliCustody(root) : undefined;
+  if (cliCustody) {
+    assert.ok(restore);
+    await restoreEmptyFixture(restore.recovery, restore.verifier, cliCustody.journal);
+  }
+  const journal = cliCustody?.journal ?? { head: () => Promise.resolve(genesis) };
   const verify = ({ externalId, sessionId }: { externalId: string; sessionId: string }) =>
     Promise.resolve({ externalId, channel: 'worker' as const, sessionId });
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, verify);
@@ -222,8 +241,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
         role === 'service' && (replanBeforeLease || leaseBeforeReplan) ? [...purposes, 'planning']
-          : usageLag && role === 'service' ? [...purposes, 'metering'] : purposes,
-        usageLag && role === 'service' ? ['command', 'dispatch', 'finance'] : ['command', 'dispatch']]);
+          : usageLag && role === 'service' ? [...purposes, 'metering'] : cliReadback && role === 'service' ? [...purposes, 'jobs'] : purposes,
+        usageLag && role === 'service' ? ['command', 'dispatch', 'finance']
+          : cliReadback && role === 'service' ? ['command', 'dispatch', 'jobs'] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
     await sql.query('INSERT INTO v2.goals(scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
@@ -254,7 +274,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     }
     await seedFixtureIdentity(sql, { ...seedWorker, channel: 'worker' });
     await seedFixtureIdentity(sql, seedOwner);
-    await storeGrant(sql, { ...ownerGrant, issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' } as Extract<typeof ownerGrant, { kind: 'direct' }>,
+    await storeGrant(sql, { ...ownerGrant, policyVersion, ...(cliReadback && ownerGrant.kind === 'direct' && {
+      capability: { ...ownerGrant.capability, resource: { ...ownerGrant.capability.resource, ...pilotPath, resourceId: pilotPath.planId } },
+    }), issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' } as Extract<typeof ownerGrant, { kind: 'direct' }>,
       seedOwner);
     assert.ok(publishGrant.kind === 'direct');
     await storeGrant(sql, { ...publishGrant, issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
@@ -714,7 +736,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     ...(variant === 'bad_identity' && { inspectFault: 'identity' as const }),
     exitAfterRelease: 0,
     onRelease: () => {
-      writeFileSync(join(tree, file), 'Approved README change\n');
+      writeFileSync(join(tree, file), runId + '\n');
       if (variant === 'unsafe_diff' || variant === 'stop_authority_mismatch') writeFileSync(join(tree, 'package.json'), '{}\n');
     },
     ...(['publish', 'interrupted_cleanup', 'expired_publish'].includes(variant) && { beforeRemove: async () => {
@@ -846,7 +868,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const executionDeployment: ExecutionDeployment = { pool: executionPool, policy: fixtureDeployment, journal, credentials, verify, subject: worker,
     request, workspace: workspaceSpec, queueId: binding.queueId, agentId: 'g5-codex', agentGrant: {
       grantId: agentGrant.grantId, revision: agentGrant.revision, revokeEpoch: agentGrant.revokeEpoch },
-    approvalGrantPolicyVersion: ownerGrant.policyVersion, prompt: 'Update the approved README.md', timeoutMs: 60_000,
+    approvalGrantPolicyVersion: policyVersion,
+    prompt: cliReadback ? 'Write exactly ' + JSON.stringify(runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.'
+      : 'Update the approved README.md', timeoutMs: 60_000,
     inventoryRoot, artifactRoot, stopAuthorityKey: variant === 'stop_authority_mismatch' ? randomBytes(32) : stopAuthorityKey,
     ledgerPath: join(tenantRoot, 'publish.sqlite'), target,
     createLifecycle: inventory => {
@@ -945,10 +969,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         createPull: (head, base) => {
           assert.ok(branch);
           assert.match(head, /^g5\/[a-f0-9]{64}$/u);
-          assert.equal(base, 'sandbox-base');
+          assert.equal(base, baseBranch);
           creates++;
           readbackUnavailable = !schedulerGate;
-          pull = { number: 7, url: 'https://github.com/gogo-fixture/sandbox/pull/7', sha: branch };
+          pull = { number: 7, url: `https://github.com/${target.owner}/${target.repo}/pull/7`, sha: branch };
           return schedulerGate ? Promise.resolve() : Promise.reject(new Error('pull_response_lost'));
         },
       });
@@ -1327,16 +1351,15 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const control = typeof controlConnection === 'string' ? postgresPool(controlConnection, 2) : controlConnection;
     if (typeof controlConnection === 'string') t.after(() => control.end());
     const broker = new ConnectionBroker(control, journal, true, fixtureDeployment);
-    const readRemote = () => Promise.resolve({ refSha: branch, pulls: pull ? [pull] : [],
+    const readback = { refSha: branch, pulls: pull ? [pull] : [],
       parents: [execFileSync('git', ['-C', tree, 'rev-parse', receipt.preparedSha + '^'], { encoding: 'utf8' }).trim()],
-      content: execFileSync('git', ['-C', tree, 'show', receipt.preparedSha + ':' + file], { encoding: 'utf8' }) });
-    const reconcile = (authority = broker, workerContext = context) => reconcileAttempt({ runId: 'Approved README change' }, manifest, target,
-      receipt, readRemote, fixtureDeployment.environmentId, work => authority.run(workerContext, service, work));
+      content: execFileSync('git', ['-C', tree, 'show', receipt.preparedSha + ':' + file], { encoding: 'utf8' }) };
+    const reconcile = (authority = broker, workerContext = context) => reconcileAttempt({ runId }, manifest, target,
+      receipt, () => Promise.resolve(readback), fixtureDeployment.environmentId, work => authority.run(workerContext, service, work));
     const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
-    const readback = await readRemote();
     const observedDigest = canonicalDigest({ target, ref: 'refs/heads/g5/' + action, file, baseRef, remote: readback });
     const publishedDigest = canonicalDigest(receipt.published);
-    const completionArgs = [request, canonicalDigest(request), action, publishedDigest, observedDigest, ownerGrant.policyVersion] as const;
+    const completionArgs = [request, canonicalDigest(request), action, publishedDigest, observedDigest, policyVersion] as const;
     const completeSql = 'SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed';
     const attestSql = 'SELECT v2.attest_g5_readback($1,$2,$3,$4,$5,$6,$7,$8) AS completed';
     const submitAttestation = (parameters: readonly unknown[]) => broker.run(context, service,
@@ -1396,7 +1419,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         assert.deepEqual(await successorLeases(), []);
       } else {
         const { rows } = await broker.run(context, service, sql => sql.query(completeSql,
-          [...completionArgs.slice(0, 4), canonicalDigest('unattested-readback'), ownerGrant.policyVersion]));
+          [...completionArgs.slice(0, 4), canonicalDigest('unattested-readback'), policyVersion]));
         const observed = { completed: rows[0]?.completed, states: (await states()).rows, leases: await successorLeases() };
         t.diagnostic(JSON.stringify(observed));
         assert.deepEqual(observed, { completed: false, states: waiting, leases: [] });
@@ -1448,7 +1471,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.deepEqual(await successor.submitExecution(nextRequest), { status: 'denied', reason: 'approval_required' });
       assert.deepEqual(await successorLeases(), []);
 
-      const first = await reconcile();
+      const complete = cliReadback ? await (async () => {
+        assert.ok(cliCustody && appUri && doctorUri && typeof controlConnection === 'string');
+        return g5CliReadback(t, { control: cliCustody, appUri, doctorUri, controlUri: controlConnection,
+          manifest: { request, workspace: workspaceSpec, subject: worker, queueId: binding.queueId,
+            agentId: executionDeployment.agentId, agentGrant: executionDeployment.agentGrant,
+            approvalGrantPolicyVersion: policyVersion, prompt: executionDeployment.prompt, timeoutMs: 60_000 },
+          attempt, runId, repository, target, remote: readback, preparedSha: receipt.preparedSha });
+      })() : reconcile;
+      const first = await complete();
+      assert.deepEqual(first, { ...receipt, ref: 'refs/heads/g5/' + action });
       const succeeded = [{ disposition: 'succeeded', state: 'succeeded' }];
       assert.deepEqual((await states()).rows, succeeded);
       const proof = [{ proof_version: 1, environment_id: fixtureDeployment.environmentId, scope_id: scope,
@@ -1457,7 +1489,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.deepEqual(await attestations(), proof);
       assert.deepEqual((await submitAttestation(valid.with(6, canonicalDigest('wrong-readback')))).rows, [{ completed: false }]);
       assert.deepEqual(await attestations(), proof);
-      assert.deepEqual(await reconcile(), first);
+      assert.deepEqual(await complete(), first);
       assert.deepEqual(await attestations(), proof);
       assert.deepEqual(await successorLeases(), []);
 
@@ -1467,7 +1499,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       await assert.rejects(successor.submitExecution(nextRequest), /successor_lease_observed/u);
       const leases = [{ lease_id: nextRequest.leaseId, run_id: nextRequest.path.executionRunId, epoch: nextRequest.leaseEpoch }];
       assert.deepEqual(await successorLeases(), leases);
-      assert.deepEqual(await reconcile(), first);
+      assert.deepEqual(await complete(), first);
       assert.deepEqual(await successorLeases(), leases);
       assert.deepEqual(await attestations(), proof);
       return;

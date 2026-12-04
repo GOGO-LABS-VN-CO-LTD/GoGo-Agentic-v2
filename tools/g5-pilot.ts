@@ -48,6 +48,7 @@ export const configSchema = z.strictObject({
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
   temporal: temporalSchema,
   dispatch: pilotDispatchSchema.optional(),
+  githubReadbackApiOrigin: z.url().optional(),
   githubReadbackTokenFile: z.string().refine(isAbsolute).optional(),
 });
 export type PilotConfig = z.infer<typeof configSchema>;
@@ -369,14 +370,21 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
 }
 
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
+  const loopbackReadback = args[0] === '--test-loopback-readback';
+  if (loopbackReadback) args = args.slice(1);
   const [command, configPath] = args;
   const lengths: Readonly<Record<string, number>> = {
     commission: 2, doctor: 2, ...dispatchLengths,
   };
   requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
   const account = userInfo();
-  requireCheck(testInventoryPinPath !== undefined || account.username === 'gogo-runtime', 'runtime_user');
+  const productionUser = account.username === 'gogo-runtime';
+  if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
+  else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
+  const readbackOrigin = config.githubReadbackApiOrigin ?? 'https://api.github.com';
+  requireCheck(loopbackReadback ? /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u.test(readbackOrigin)
+    : readbackOrigin === 'https://api.github.com', 'github_readback_api_origin');
   await check('custody', () => requirePilotCustody(config.custody, account));
   requireCheck(rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
   requireCheck(config.identities.owner.subject.actorId !== config.identities.worker.subject.actorId
@@ -426,7 +434,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
           const token = (await readPilotSecret(controlSecret)).toString('utf8').trim();
           requireCheck(/^\S+$/u.test(token), 'remote_readback_unavailable');
           return token;
-        }) }),
+        }) }, loopbackReadback ? (path, options) => fetch(readbackOrigin + path, options) : undefined),
       }, [command, ...args.slice(2)]);
     }
 
@@ -500,7 +508,7 @@ export async function pilotMain(args: string[], testInventoryPinPath?: string) {
     if ('status' in result && result.status === 'denied') process.exitCode = 1;
   }
   catch (error) {
-    const dispatch = Object.hasOwn(dispatchLengths, args[0] ?? '');
+    const dispatch = Object.hasOwn(dispatchLengths, (args[0] === '--test-loopback-readback' ? args[1] : args[0]) ?? '');
     process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
       : error instanceof PolicyDenied ? 'denied ' + error.decisionId
       : error instanceof PilotFailure ? (dispatch && error.message !== 'usage' ? 'BLOCKED ' : '') + error.message

@@ -45,6 +45,7 @@ function decisions(root: string) {
       control: path('control.dsn'), app: path('app.dsn'), recovery: path('recovery.dsn'), verifier: path('verifier.dsn'),
       doctor: path('doctor.dsn'),
     },
+    githubReadbackTokenFile: path('github-readback.token'),
     custody: { directory: path('journal'), witness: path('witness/head.json'), keyFile: path('journal.hmac') },
     inventory: { signature: path('inventory.sig') },
     temporal: {
@@ -99,6 +100,9 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
   const [commission, doctor, pilot] = await Promise.all(['commission.json', 'doctor.json', 'pilot.json']
     .map(async name => configSchema.parse(await readJson(name))));
   assert.ok(commission && doctor && pilot);
+  assert.equal(pilot.githubReadbackTokenFile, chosen.githubReadbackTokenFile);
+  assert.equal(commission.githubReadbackTokenFile, undefined);
+  assert.equal(doctor.githubReadbackTokenFile, undefined);
   const expectedPolicy = operations.map(([operationId, channel, role, purpose, resourceKinds]) => ({
     ...OPERATION_REGISTRY.find(row => row.operationId === operationId)!, channels: [channel], roles: [role],
     purposes: [purpose], resourceKinds,

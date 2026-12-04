@@ -334,7 +334,10 @@ với installation token chỉ đọc.
 Từ 0060, CLI đọc cùng evidence bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token riêng, giới hạn đúng sandbox repository và quyền đọc
 `Contents` và `Pull requests`. `githubReadbackTokenFile` trỏ tới file token
-của `gogo-runtime`. Operator cập nhật file khi token hết hạn.
+của `gogo-runtime`. Khi chuẩn bị config bằng host kit, khai báo đường dẫn
+này trong decisions JSON để generator đưa vào `pilot.json`. Operator cập
+nhật file khi token hết hạn. CLI trên host chỉ dùng
+`https://api.github.com` cho readback.
 
 Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
 `await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.

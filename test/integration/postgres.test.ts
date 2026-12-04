@@ -1458,7 +1458,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
     const controlPassword = randomBytes(24).toString('hex');
     await inspect(host, sql => sql.query(`CREATE ROLE g5_control LOGIN NOINHERIT IN ROLE v2_app,v2_runtime_admin PASSWORD '${controlPassword}'`));
-    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control')));
+    const doctorPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_doctor LOGIN PASSWORD '${doctorPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control,g5_doctor')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1471,6 +1473,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
           if (cut) await applyHistoricalMigrations(database, cut);
           else await migrate(database);
           await seedDeployment(database);
+          if (variant === 'completion_dependency') {
+            await inspect(database, sql => sql.query(`
+              GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+              GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required,
+                brain_inventory_proof_id, registry_incarnation) ON v2.recovery_gate TO g5_doctor
+            `));
+          }
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
             execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
             stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
@@ -1487,8 +1496,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
             const controlUrl = new URL(appUrl);
             controlUrl.username = 'g5_control';
             controlUrl.password = controlPassword;
+            const doctorUrl = new URL(appUrl);
+            doctorUrl.username = 'g5_doctor';
+            doctorUrl.password = doctorPassword;
             worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant,
-              ...(variant === 'completion_readback_upgrade' && { restore: {
+              ...(variant === 'completion_dependency' && { doctor: doctorUrl.href }),
+              ...((variant === 'completion_readback_upgrade' || variant === 'completion_dependency') && { restore: {
                 recovery: databaseUri(name, 'recovery'), verifier: databaseUri(name, 'brain_inventory_verifier'),
               } }),
             } satisfies G5EntryInput);

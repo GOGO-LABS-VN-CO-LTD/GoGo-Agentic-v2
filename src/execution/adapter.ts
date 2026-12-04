@@ -1,4 +1,4 @@
-import { AttemptCancelled, attemptCancellation } from './internal/attempt-cancellation.ts';
+import { AttemptCancelled, attemptCancellation, schedulerStopAttestor } from './internal/attempt-cancellation.ts';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { ApprovalSchema } from '../contracts/domain.ts';
@@ -6,7 +6,7 @@ import { ExecutionRequestSchema, sandboxPublishArguments } from '../contracts/ex
 import type { ExecutionRequest, StopResult } from '../contracts/execution.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
+import { deny, id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
 import { loadPlan, readGoalHead } from '../persistence/commands.ts';
 import { PolicyDenied, PolicyGate, PolicyProofDenied, PrincipalBroker } from '../persistence/policy.ts';
 import { scopeKey } from '../persistence/postgres.ts';
@@ -29,8 +29,23 @@ import type { WorkspaceManifestEntry } from './internal/worktrees.ts';
 import { denyExecutionPolicy, withAdmission, WorkflowProjectionLag } from './policy.ts';
 import type { Admission, ExecutionPolicyPort } from './policy.ts';
 
-type Binding = Readonly<{ policy: ExecutionPolicyPort; execute: (admission: Admission) => Promise<ExecutionOutcome> }>;
-const denied: Binding = { policy: denyExecutionPolicy, execute: () => Promise.reject(new Error('execution_effect_unreachable')) };
+type Binding = Readonly<{ submitExecution: (input: unknown) => Promise<ExecutionOutcome> }>;
+
+function bindSubmit({ policy, execute }: {
+  policy: ExecutionPolicyPort; execute: (admission: Admission) => Promise<ExecutionOutcome>;
+}): Binding {
+  return Object.freeze({ async submitExecution(input: unknown): Promise<ExecutionOutcome> {
+    const parsed = ExecutionRequestSchema.safeParse(input);
+    if (!parsed.success) return { status: 'rejected', reason: 'invalid_request' };
+    const decision = await policy.authorize(parsed.data, execute);
+    if (decision.admitted) return decision.value;
+    return decision.reason === 'workflow_projection_lag'
+      ? { status: 'blocked', reason: decision.reason }
+      : { status: 'denied', reason: decision.reason };
+  } });
+}
+
+const denied = bindSubmit({ policy: denyExecutionPolicy, execute: () => Promise.reject(new Error('execution_effect_unreachable')) });
 let binding = denied;
 
 export function executionBinding(): Binding { return binding; }
@@ -53,6 +68,7 @@ export type ExecutionDeployment = {
   inventoryRoot: string;
   artifactRoot: string;
   ledgerPath: string;
+  stopAuthorityKey?: Uint8Array;
   target: PublishTarget;
   connect: PublishConnection;
   createLifecycle(inventory: ExecutionInventory): Pick<ProcessLifecycle, 'start' | 'supervise' | 'reconcileFinished'>
@@ -91,6 +107,10 @@ export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 
 
 export function configureExecution(deployment: ExecutionDeployment): void {
   if (binding !== denied) throw new Error('execution_binding_already_configured');
+  binding = createExecutionBinding(deployment);
+}
+
+export function createExecutionBinding(deployment: ExecutionDeployment): Binding {
   const expected = ExecutionRequestSchema.parse(deployment.request);
   const write = expected.write;
   const entry = deployment.workspace;
@@ -118,7 +138,8 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const { path } = expected;
   const scope = scopeKey(path.scope);
   const expectedDigest = canonicalDigest(expected);
-  const cancellation = attemptCancellation(expected, target, bound);
+  const cancellation = attemptCancellation(expected, target, bound, deployment.stopAuthorityKey
+    && schedulerStopAttestor(deployment.policy.environmentId, deployment.stopAuthorityKey));
   const cancelled = { status: 'blocked', reason: 'execution_attempt_cancelled' } as const;
   const assertNotCancelled = async (sql: Sql) => {
     if (await cancellation.blocksMutation(sql)) throw new AttemptCancelled();
@@ -211,7 +232,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
   const recordedAttempt = () => inventory.list().find(record => record.attemptId === expected.attemptId
     && record.sessionId === expected.sessionId && canonicalDigest(record.path) === canonicalDigest(path));
 
-  binding = Object.freeze({
+  return bindSubmit({
     policy: { async authorize(request, effect) {
       if (canonicalDigest(request) !== expectedDigest) return { admitted: false, reason: 'approval_required' };
       try {
@@ -249,12 +270,23 @@ export function configureExecution(deployment: ExecutionDeployment): void {
           throw error;
         }
       };
-      const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store);
+      const leases = new WorkspaceLeaseCoordinator(principals.transactions, context, stops, store, [], {
+        ...cancellation,
+        async bindClaim(sql) {
+          if (!await cancellation.bindClaim(sql)) throw new PolicyProofDenied('current_owner_approval_required');
+        },
+      });
       const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
       const root = registry.authorizeFor(path.scope, bound).worktreeRoot;
       let prior = recordedAttempt();
+      if (prior?.phase === 'released') {
+        await publish.runSql(async sql => {
+          if ((await cancellation.lockGoal(sql)).rowCount !== 1) return deny('goal_unavailable');
+          await cancellation.reconcileClaim(sql);
+        });
+      }
       if (prior?.phase === 'running' && await isCancelled(context)) {
         await lifecycle.reconcileCancelled?.(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
@@ -369,7 +401,7 @@ export function configureExecution(deployment: ExecutionDeployment): void {
       if (!published) throw new Error('publish_missing');
       return published;
     },
-  } satisfies Binding);
+  });
 }
 
 export { WorkspaceManifestEntrySchema } from './internal/worktrees.ts';

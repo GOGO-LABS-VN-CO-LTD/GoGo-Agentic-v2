@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { readFileSync, readlinkSync } from 'node:fs';
+import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -28,6 +30,36 @@ const ownerUpdate = v1ReviewCommand;
 const ownerCommandId = telegramReviewCommandId(address.botId, ownerUpdate.update_id);
 const reviewGrantId = 'telegram-long-poll/telegram.command.goal-review';
 const success = (...updates: unknown[]) => ({ status: 200, body: { ok: true, result: updates } });
+
+function processGroup(pid: number) {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  // comm can contain spaces or parentheses. pgrp follows state and ppid.
+  const pgid = Number(stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[2]);
+  return Number.isSafeInteger(pgid) && pgid > 0 ? pgid : undefined;
+}
+
+function nodeChild(pid: number, group: number): { pid: number; pgid: number } | undefined {
+  try {
+    const children = readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim();
+    for (const entry of children.split(/\s+/)) {
+      if (!/^[1-9]\d*$/.test(entry)) continue;
+      const child = Number(entry);
+      try {
+        const pgid = processGroup(child);
+        if (pgid !== group) continue;
+        if (basename(readlinkSync(`/proc/${child}/exe`)) === 'node') return { pid: child, pgid };
+        const found = nodeChild(child, group);
+        if (found) return found;
+      } catch {
+        // A child can exit between the children list and its metadata read.
+      }
+    }
+  } catch {
+    // A missing or unreadable process tree remains unobserved.
+  }
+  return undefined;
+}
+
 export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; directory: string; journalKey: Buffer }) {
   const children = new Set<ReturnType<typeof launch>>();
   t.after(async () => {
@@ -38,6 +70,13 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
   function launch({ pause = false, denyTopic = false, args = ['once'], environment = {} }: {
     pause?: boolean; denyTopic?: boolean; args?: string[]; environment?: NodeJS.ProcessEnv;
   } = {}) {
+    const invocation = process.env.V2_TELEGRAM_PROCESS_TRACE === '1' ? randomUUID() : undefined;
+    const started = performance.now();
+    const trace = (event: string, metadata: Record<string, unknown> = {}) => {
+      if (invocation) console.error('telegram process %s', JSON.stringify({
+        invocation, elapsed_ms: Math.round(performance.now() - started), event, ...metadata,
+      }));
+    };
     const child = spawn('npm', ['run', 'telegram', '--', ...args], {
       detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx', '--import=' + preload].filter(Boolean).join(' '),
@@ -45,6 +84,32 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
         V2_TELEGRAM_TEST_JOURNAL: fixture.directory, V2_TELEGRAM_TEST_JOURNAL_KEY: fixture.journalKey.toString('hex'),
         V2_TELEGRAM_TEST_AFTER_COMMIT: pause ? 'pause' : '', V2_TELEGRAM_TEST_DENY_TOPIC: denyTopic ? '1' : '0', ...environment },
     });
+    if (invocation) {
+      let sampledNode: ReturnType<typeof nodeChild>;
+      let sampler: ReturnType<typeof setInterval> | undefined;
+      const sample = () => {
+        if (!child.pid || sampledNode) return;
+        sampledNode = nodeChild(child.pid, child.pid);
+        if (sampledNode) {
+          trace('node_observed', sampledNode);
+          clearInterval(sampler);
+        }
+      };
+      child.once('spawn', () => {
+        let pgid;
+        try { if (child.pid) pgid = processGroup(child.pid); } catch { /* npm may already have exited. */ }
+        trace('spawn', { npm_pid: child.pid, npm_pgid: pgid ?? 'unobserved' });
+        sampler = setInterval(sample, 100);
+        sampler.unref();
+        sample();
+      });
+      child.once('exit', (code, signal) => trace('exit', { code, signal }));
+      child.stdout.once('end', () => trace('stdout.end'));
+      child.once('close', () => {
+        clearInterval(sampler);
+        if (!sampledNode) trace('node_unobserved');
+      });
+    }
     child.stderr.resume();
     const send = child.stdin;
     send.on('error', () => undefined);
@@ -60,18 +125,23 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
     });
     const result = {
       done, messages, closeInput: () => send.end(),
-      kill() {
+      kill(reason: 'watchdog' | 'cleanup' = 'cleanup') {
         if (closed || !child.pid) return;
         try {
           process.kill(-child.pid, 'SIGKILL');
+          trace('signal', { reason, signal: 'SIGKILL', pgid: child.pid });
         } catch (error) {
           if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
+          trace('signal_missed', { reason, signal: 'SIGKILL', pgid: child.pid });
         }
       },
       async read() {
         for (;;) {
           const line = await lines.next();
-          if (line.done) assert.fail('telegram once exited before emitting the expected message');
+          if (line.done) {
+            const identity = invocation ? ` (invocation=${invocation})` : '';
+            assert.fail(`telegram once exited before emitting the expected message${identity}`);
+          }
           if (!line.value.startsWith('{')) continue;
           const message = JSON.parse(line.value) as Record<string, unknown>;
           messages.push(message);
@@ -83,7 +153,10 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
         if (!pause) send.end();
       },
     };
-    const deadline = setTimeout(() => result.kill(), 12_000);
+    const deadline = setTimeout(() => {
+      trace('watchdog');
+      result.kill('watchdog');
+    }, 12_000);
     void done.then(() => clearTimeout(deadline), () => clearTimeout(deadline));
     children.add(result);
     return result;

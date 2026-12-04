@@ -73,12 +73,81 @@ git diff --quiet --no-ext-diff --no-textconv HEAD --
 extra_paths=$(git ls-files --others -- . ':(exclude)node_modules')
 test -z "$extra_paths"
 
-# Keep owner-write on checked-out files so admission can edit its own copies.
+# The checkout and .git stay root-owned and read-only to admission.
 step=gate
 chmod -R go-w "$work"
 mkdir dist
 chown admission:admission dist
-as_admission npm --ignore-scripts run --silent "$command" >/dev/ttyS2 2>/dev/null
+
+g5_clean() {
+  local containers scopes
+  containers=$(as_admission docker container ls -aq --no-trunc) || return 1
+  scopes=$(find /sys/fs/cgroup -type d -name 'docker-*.scope' -print -quit) || return 1
+  [[ -z "$containers" && -z "$scopes" ]]
+}
+
+g5_fixture() {
+  local image info controllers id witness pid membership after readback=0
+  read -r image < "$seed/g5-fixture-image"
+  [[ "$image" =~ ^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$ ]] || return 1
+  as_admission env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user is-active --quiet docker.service
+  info=$(as_admission docker info --format '{{.CgroupVersion}}|{{.CgroupDriver}}|{{json .SecurityOptions}}')
+  [[ "$info" == 2\|systemd\|*rootless* ]] || return 1
+  controllers=$(cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cgroup.controllers)
+  for controller in cpu cpuset io memory pids; do
+    [[ " $controllers " == *" $controller "* ]] || return 1
+  done
+  g5_clean
+  id=$(as_admission docker create --pull=never --network=none --entrypoint sleep "$image" 300)
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  # Read the daemon PID and its cgroup with the same UID and /proc view as the suite.
+  as_admission docker start "$id" >/dev/null &&
+    witness=$(as_admission bash -ec '
+      test "$(id -u)" = 1000
+      pid=$(docker inspect --format "{{.State.Pid}}" "$1")
+      [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
+      read -r membership < "/proc/$pid/cgroup"
+      [[ "$membership" == 0::*/docker-"$1".scope ]] || exit 1
+      printf "%s %s\n" "$pid" "${membership#0::}"
+    ' -- "$id") || readback=$?
+  if (( readback == 0 )); then
+    read -r pid membership <<< "$witness"
+    printf '# g5 fixture live uid=1000 id=%s pid=%s cgroup=%s\n' "$id" "$pid" "$membership"
+  fi
+  as_admission docker rm --force --volumes "$id" >/dev/null
+  g5_clean
+  (( readback == 0 )) || return "$readback"
+  if [[ -d "/proc/$pid" ]]; then
+    if read -r after 2>/dev/null < "/proc/$pid/cgroup"; then
+      [[ "$after" != *"$id"* ]] || return 1
+    else
+      [[ ! -d "/proc/$pid" ]] || return 1
+    fi
+  fi
+  printf '# g5 fixture teardown containers=0 processes=0 cgroups=0\n'
+}
+
+if [[ -f "$seed/g5-fixture-image" ]]; then
+  step=fixture
+  [[ "$command" == test:g5-stop:it ]] || exit 1
+  g5_fixture >/dev/ttyS2 2>/dev/null
+  before_volumes=$(as_admission docker volume ls -q | sort)
+fi
+
+step=gate
+suite_status=0
+measurements=
+as_admission npm --ignore-scripts run --silent "$command" >/dev/ttyS2 2>/dev/null || suite_status=$?
+if [[ -f "$seed/g5-fixture-image" ]]; then
+  step=residue
+  g5_clean || exit 1
+  after_volumes=$(as_admission docker volume ls -q | sort)
+  [[ "$after_volumes" == "$before_volumes" ]] || exit 1
+  printf '# g5 suite teardown containers=0 cgroups=0 volume_set=unchanged suite_exit=%d\n' "$suite_status" >/dev/ttyS2
+  measurements=' g5-fixture=ok g5-residue=ok'
+fi
+step=gate
+(( suite_status == 0 )) || exit "$suite_status"
 # The candidate user never inherits the control port or a host handle.
 step=report
-printf 'admission-v1 %s 0\n' "$measured_head" >&3
+printf 'admission-v1 %s 0%s\n' "$measured_head" "$measurements" >&3

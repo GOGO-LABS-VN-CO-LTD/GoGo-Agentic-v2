@@ -21,6 +21,12 @@ export interface SavedWorkEvidenceAuthority {
   assertEvidence(binding: WorkspaceBinding, evidence: EvidenceRef, receipt: StopResult): void | 'quarantined';
 }
 
+type ClaimLifecycle = {
+  lockGoal(sql: Sql): Promise<{ rowCount: number | null }>;
+  bindClaim(sql: Sql): Promise<void>;
+  reconcileClaim(sql: Sql, verifiedStop?: string): Promise<unknown>;
+};
+
 function fields(binding: WorkspaceBinding): [string, string, string, string, string] {
   const { path } = binding;
   return [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId];
@@ -44,7 +50,7 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
 
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
     private readonly stops: StopReceiptAuthority, private readonly savedWork: SavedWorkEvidenceAuthority,
-    trustedHandoffs: readonly WorkspaceHandoff[] = []) {
+    trustedHandoffs: readonly WorkspaceHandoff[] = [], private readonly scheduler?: ClaimLifecycle) {
     // Supplied by trusted composition, independently of restore requests. Snapshot exact grants at construction.
     this.#handoffs = new Set(trustedHandoffs.map(grant => canonicalDigest(grant)));
   }
@@ -151,6 +157,7 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
         (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body,launch_intent)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
       [...key, lease.worktreeId, lease.leaseId, lease.epoch, lease.scopeEpoch, lease.state, lease.expiresAt, lease, launchIntent ?? null]);
+      await this.scheduler?.bindClaim(sql);
       return { kind: 'claimed', epoch: lease.epoch };
     }, launchIntent === undefined ? 'command' : 'execution');
   }
@@ -242,6 +249,7 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       throw new Error('saved_work_evidence_required');
     }
     return this.#run(binding, async sql => {
+      if (this.scheduler && (await this.scheduler.lockGoal(sql)).rowCount !== 1) return deny('goal_unavailable');
       await lockKeys(sql, binding);
       const row = await sql.query(`SELECT body, state FROM v2.leases
         WHERE scope_id=$1 AND lease_id=$2 AND worktree_id=$3 AND epoch=$4 FOR UPDATE`,
@@ -249,12 +257,16 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       if (row.rowCount !== 1) throw new Error('stale_lease_epoch');
       const lease = leaseBody(row.rows[0]!);
       await this.#assertExecution(sql, binding, lease);
-      if (row.rows[0]?.state === 'released') return 'released';
+      if (row.rows[0]?.state === 'released') {
+        await this.scheduler?.reconcileClaim(sql);
+        return 'released';
+      }
       this.stops.assertCurrent(binding, receipt);
       let disposition: void | 'quarantined' = undefined;
+      let evidence: EvidenceRef | undefined;
       if (savedWork) {
-        const evidence = typeof savedWork === 'function' ? savedWork() : savedWork;
-        disposition = this.savedWork.assertEvidence(binding, EvidenceRefSchema.parse(evidence), receipt);
+        evidence = EvidenceRefSchema.parse(typeof savedWork === 'function' ? savedWork() : savedWork);
+        disposition = this.savedWork.assertEvidence(binding, evidence, receipt);
         this.stops.assertCurrent(binding, receipt);
       }
       // An identity quarantine keeps the workspace fenced even though the process was verified stopped.
@@ -263,7 +275,11 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       await sql.query(`UPDATE v2.leases SET state=$5, body=$6
         WHERE scope_id=$1 AND lease_id=$2 AND worktree_id=$3 AND epoch=$4 AND state <> 'released'`,
       [scopeKey(binding.path.scope), binding.leaseId, binding.worktreeId, binding.leaseEpoch, state, next]);
+      if (state === 'released') {
+        await this.scheduler?.reconcileClaim(sql, receipt.outcome === 'verified_stopped'
+          ? canonicalDigest({ receipt, evidence }) : undefined);
+      }
       return state === 'released' ? 'released' : 'blocked';
-    });
+    }, this.scheduler ? 'execution' : 'command');
   }
 }

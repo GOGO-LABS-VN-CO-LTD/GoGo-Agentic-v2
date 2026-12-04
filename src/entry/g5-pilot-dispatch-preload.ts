@@ -9,11 +9,12 @@ import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
 import { digest, id, PlanPathSchema, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
 import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
+import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
-import type { PilotDispatchHost } from './g5-pilot-dispatch-config.ts';
+import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
 import { configurePilotDispatch, permitted, pilotPlanningServices, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
 
 const slug = pilotTarget.owner + '/' + pilotTarget.repo;
@@ -43,7 +44,7 @@ const custodyPlan = z.strictObject({
   grants: z.record(z.string(), GrantSchema.refine(grant => grant.kind === 'direct')),
 });
 
-async function custodyGrants(host: PilotDispatchHost) {
+async function custodyGrants(host: PilotCustodyHost) {
   const file = process.env.G5_APPROVED_CUSTODY_PLAN;
   requirePilot(file && isAbsolute(file) && await realpath(file) === file && inside(host.tenantRoot, file)
     && !inside(host.worktreeRoot, file), 'grant_lookup');
@@ -52,6 +53,16 @@ async function custodyGrants(host: PilotDispatchHost) {
     && proposal.environmentId === host.environmentId && proposal.policyDigest === host.policyDigest
     && samePlan(proposal.path, host.plan), 'grant_lookup');
   return proposal.grants;
+}
+
+function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): IngressPolicy['grant'] {
+  return (context, { operation }) => {
+    const grant = grants[operation];
+    // PostgreSQL PolicyGate resolves this reference again with live authority.
+    return Promise.resolve(grant && sameSubject(grant.grantee, context.principal.subject) ? GrantRefSchema.parse({
+      grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
+    }) : undefined);
+  };
 }
 
 async function privateBytes(path: string, requireSingleLink = true) {
@@ -84,24 +95,21 @@ async function acknowledgeNotice(inbox: string, name: string, contents: Buffer) 
   try { await directory.sync(); } finally { await directory.close(); }
 }
 
-configurePilotDispatch(async host => {
+async function requireSandboxHost(host: PilotCustodyHost) {
   requirePilot(host.environmentId === g5PilotEnvironment, 'pilot_environment');
   await permitted('sandbox_repository', () => Promise.resolve().then(() => {
     const url = execFileSync('/usr/bin/git', ['-C', host.repository, 'config', '--local', '--get-all', 'remote.origin.url'],
       { encoding: 'utf8', timeout: 4_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     requirePilot(url === origin || url === origin + '.git', 'sandbox_repository');
   }));
+}
 
+async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
+  await requireSandboxHost(host);
   const planning = await pilotPlanningServices(host);
   const grants = await permitted('grant_lookup', () => custodyGrants(host));
   return {
-    grant(context, { operation }) {
-      const grant = grants[operation];
-      // PostgreSQL PolicyGate resolves this reference again with live authority.
-      return Promise.resolve(grant && sameSubject(grant.grantee, context.principal.subject) ? GrantRefSchema.parse({
-        grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
-      }) : undefined);
-    },
+    grant: grantLookup(grants),
     intake: planning.intake,
     authority: {
       ...planning.authority,
@@ -168,4 +176,12 @@ configurePilotDispatch(async host => {
       }),
     },
   };
+}
+
+configurePilotDispatch({
+  dispatch,
+  async cancelGrant(host) {
+    await requireSandboxHost(host);
+    return grantLookup(await permitted('grant_lookup', () => custodyGrants(host)));
+  },
 });

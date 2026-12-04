@@ -84,31 +84,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const deployment = pilotDispatchBinding();
-  const productionPorts = async () => {
-    requirePilot(typeof deployment === 'function', 'deployment_adapters');
-    return deployment({
-      scope: path.scope, environmentId: config.environmentId, policyDigest: config.policyDigest, plan: path, repository: settings.repository,
-      tenantRoot: settings.tenantRoot, worktreeRoot: settings.worktreeRoot, observer: host.observer,
-      provision: () => {
-        requirePilot(host.provision, 'execution_provision_unavailable');
-        return host.provision();
-      },
-      async critiqueLedger() {
-        return {
-          reader: (await host.resolve('worker')).broker.transactions,
-          writer: new ConnectionBroker(await host.control(), host.journal, true, config),
-        };
-      },
-      async issuerSignature(claims, manifest) {
-        const { readAttestationSignature } = await import('./g5-pilot-attempt.ts');
-        return readAttestationSignature(settings, claims, manifest);
-      },
-    });
-  };
+  const custody = { environmentId: config.environmentId, policyDigest: config.policyDigest, plan: path,
+    repository: settings.repository, tenantRoot: settings.tenantRoot, worktreeRoot: settings.worktreeRoot };
   if (verb === 'cancel-attempt') {
     const { cancelAttempt } = await import('./g5-pilot-attempt.ts');
-    const runtime = typeof deployment === 'function' ? await productionPorts() : deployment;
-    return cancelAttempt(config, settings, path, role => host.resolve(role), runtime?.grant, host.journal,
+    const grant = deployment && ('cancelGrant' in deployment ? await deployment.cancelGrant(custody) : deployment.grant);
+    return cancelAttempt(config, settings, path, role => host.resolve(role), grant, host.journal,
       { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: args[4] });
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
@@ -168,7 +149,23 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
   }
   requirePilot(deployment, 'deployment_adapters');
-  const runtime = typeof deployment === 'function' ? await productionPorts() : deployment;
+  const runtime = 'dispatch' in deployment ? await deployment.dispatch({
+    ...custody, scope: path.scope, observer: host.observer,
+    provision: () => {
+      requirePilot(host.provision, 'execution_provision_unavailable');
+      return host.provision();
+    },
+    async critiqueLedger() {
+      return {
+        reader: (await host.resolve('worker')).broker.transactions,
+        writer: new ConnectionBroker(await host.control(), host.journal, true, config),
+      };
+    },
+    async issuerSignature(claims, manifest) {
+      const { readAttestationSignature } = await import('./g5-pilot-attempt.ts');
+      return readAttestationSignature(settings, claims, manifest);
+    },
+  }) : deployment;
   const gate = new PolicyGate(principal.broker);
   const ports = {
     grant_lookup: runtime.grant, artifact_intake: runtime.intake?.resolve?.bind(runtime.intake), plan_inputs: runtime.planInputs, plan_critique: runtime.attestPlan,

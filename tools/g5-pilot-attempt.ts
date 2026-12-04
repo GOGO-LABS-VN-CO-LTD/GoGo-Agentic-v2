@@ -314,8 +314,8 @@ async function readOptionalJson(path: string) {
 async function checkHandoffDirectory(settings: Settings, file: string) {
   const path = resolve(file);
   const directory = dirname(path);
-  requirePilot(inside(settings.tenantRoot, directory) && !inside(settings.worktreeRoot, directory)
-    && !inside(join(settings.tenantRoot, 'work'), directory), 'attempt_handoff_custody');
+  requirePilot(directory === join(settings.tenantRoot, 'g5-attestation-handoff')
+    && !inside(settings.worktreeRoot, directory) && !inside(directory, settings.worktreeRoot), 'attempt_handoff_custody');
   await checkDirectory(directory);
   return path;
 }

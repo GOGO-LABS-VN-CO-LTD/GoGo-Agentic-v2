@@ -45,14 +45,17 @@ export type PilotPlanningServices = Pick<PilotAuthorities, 'intake' | 'planInput
   };
 };
 
-export type PilotDispatchHost = {
-  scope: Product;
+export type PilotCustodyHost = {
   environmentId: string;
   policyDigest: string;
   repository: string;
   tenantRoot: string;
   worktreeRoot: string;
   plan: PlanPath;
+};
+
+export type PilotDispatchHost = PilotCustodyHost & {
+  scope: Product;
   observer: ConnectionPool;
   provision(): Promise<ConnectionPool>;
   critiqueLedger(): Promise<{ reader: Pick<ConnectionBroker, 'run'>; writer: Pick<ConnectionBroker, 'run'> }>;
@@ -76,11 +79,14 @@ export const pilotTarget = {
   repositoryId: 1476144936, installationId: 187497840, owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox',
 } as const;
 
-type Factory = (host: PilotDispatchHost) => Promise<PilotDispatchPorts>;
-let deployment: PilotDispatchPorts | Factory | undefined;
+type Deployment = {
+  dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts>;
+  cancelGrant(host: PilotCustodyHost): Promise<IngressPolicy['grant']>;
+};
+let deployment: PilotDispatchPorts | Deployment | undefined;
 let planning: ((host: Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'>) => Promise<PilotPlanningServices>) | undefined;
 
-export function configurePilotDispatch(input: PilotDispatchPorts | Factory) {
+export function configurePilotDispatch(input: PilotDispatchPorts | Deployment) {
   if (deployment) throw new Error('pilot_dispatch_already_configured');
   deployment = input;
 }

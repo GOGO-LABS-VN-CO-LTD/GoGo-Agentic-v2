@@ -11,6 +11,7 @@ import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
+import type { PilotDispatchPorts } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
@@ -28,7 +29,7 @@ import { epoch, gogo, now, owner, planAuthority, planningMetadata, session, star
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
-import { configurePilotDispatch, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
+import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-dispatch-')));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -113,7 +114,8 @@ const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipE
 const signed = (claims = decision, key = ownerKey.privateKey) =>
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
-configurePilotDispatch({
+let planningAvailable = true;
+const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests: () => assert.fail('unexpected plan construction') },
@@ -131,6 +133,13 @@ configurePilotDispatch({
       parents: [baseSha], content: dispatch.runId + '\n',
     }),
   },
+};
+configurePilotDispatch({
+  dispatch() {
+    if (!planningAvailable) return Promise.reject(new PilotBlocked('planning_services'));
+    return Promise.resolve(ports);
+  },
+  cancelGrant: () => Promise.resolve(ports.grant),
 });
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review', policy = rolePolicy, pinKey = ownerKey.publicKey) {
@@ -323,6 +332,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     useImportedIssuer: () => {
       importedIssuer = true;
       t.after(() => { importedIssuer = false; });
+    },
+    losePlanning: () => {
+      planningAvailable = false;
+      t.after(() => { planningAvailable = true; });
     },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,

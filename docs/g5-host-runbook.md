@@ -25,6 +25,9 @@ và lấy repository ID nội bộ bằng `workspaceEntry()`.
 preload cung cấp planning services. Giữ cả hai module cùng các import trong
 thư mục release đã xác minh, ngoài vùng ghi được của workload. Kit kiểm cả hai
 SHA trước khi truyền `--import`. Chạy từ thư mục gốc checkout đã xác minh.
+`cancel-attempt` chỉ nạp dispatch preload. Nếu file planning services không
+truy cập được, đặt cả hai biến `G5_DISPATCH_SERVICES` và
+`G5_DISPATCH_SERVICES_SHA256` thành rỗng cho lệnh hủy.
 
 ```sh
 export G5_DISPATCH_PRELOAD="$PWD/src/entry/g5-pilot-dispatch-preload.ts"
@@ -215,8 +218,8 @@ Khi cần thay key, provision environment mới hoặc dùng migration riêng đ
 
 `gogo-runtime` xuất manifest rồi tạo gói review. Chọn `EXPIRES_AT` UTC
 còn hiệu lực suốt lúc bàn giao, chạy và replay, tối đa 10 phút tính từ khi
-xuất. Giữ nguyên giá trị khi retry. Đặt `G5_HANDOFF` tới thư mục bàn giao
-mode 0700 dưới tenant root, ngoài `~/work`, thuộc UID `gogo-runtime`.
+xuất. Giữ nguyên giá trị khi retry. Tạo `$G5_TENANT_ROOT/g5-attestation-handoff`
+với mode 0700, thuộc UID `gogo-runtime`, và đặt `G5_HANDOFF` tới thư mục này.
 
 ```sh
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"

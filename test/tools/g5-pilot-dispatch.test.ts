@@ -7,7 +7,7 @@ import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
@@ -50,12 +50,22 @@ void test('off-host attempt imports a signed response and rechecks it before cre
   await pilot.claim(requestId);
   const { manifestFile } = await invoke('export') as { manifestFile: string };
   const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
-  const reviewFile = join(root, 'transfer-review.json');
+  const handoff = join(root, 'g5-attestation-handoff');
+  const reviewFile = join(handoff, 'transfer-review.json');
   const proofFile = join(dirname(manifestFile), 'worker.json');
-  const response = join(root, 'transfer-response.json');
+  const response = join(handoff, 'transfer-response.json');
   const expiresAt = new Date(Date.now() + 120_000).toISOString();
   await assert.rejects(invoke('attest', expiresAt), blocked('worker_issuer_response_required'));
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', proofFile), blocked('attempt_handoff_custody'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', join(root, 'stray.json')), blocked('attempt_handoff_custody'));
+  symlinkSync(dirname(manifestFile), handoff, 'dir');
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', join(handoff, 'worker.json')), blocked('attempt_directory_custody'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  rmSync(handoff);
+  mkdirSync(handoff, { mode: 0o700 });
   await invoke('attest-export', expiresAt, '--out', reviewFile);
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
   const review = G5AttemptReviewSchema.parse(JSON.parse(readFileSync(reviewFile, 'utf8')));
   const evidencePath = join(root, 'trusted-review.json');
   writeFileSync(evidencePath, JSON.stringify({
@@ -87,13 +97,15 @@ void test('off-host attempt imports a signed response and rechecks it before cre
   await assert.rejects(invoke('attest', expiresAt), blocked('worker_proof_key'));
 });
 
-void test('G5 Owner cancels the exported scheduler attempt and replays the decision', async t => {
+void test('G5 Owner cancels the exported attempt and replays the decision during a planning outage', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { requestFile } = await pilot.attempt('export') as { requestFile: string };
   const request: unknown = JSON.parse(readFileSync(requestFile, 'utf8'));
   const manifestRequest = G5ManifestSchema.shape.request.parse(request);
   const command = ['cancel-attempt', path.goalId, manifestRequest.attemptId, canonicalDigest(request), 'owner-cancel'];
+  pilot.losePlanning();
+  await assert.rejects(pilot.prepare(), blocked('planning_services'));
   const assertDenial = async (args: string[], reason: string) => {
     const prior = pilot.denials.length;
     const result = await pilot.cancel(args);

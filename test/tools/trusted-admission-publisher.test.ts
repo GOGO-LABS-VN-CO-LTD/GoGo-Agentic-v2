@@ -11,7 +11,7 @@ import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts
 import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
 import { controllerSubject, isLatestController, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
-import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
+import type { Evaluation, GuestFailure } from '../../tools/trusted-admission/contract.ts';
 import { runSchema } from '../../tools/trusted-admission/github.ts';
 import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
@@ -1642,13 +1642,19 @@ void test('#138 F-08 verification denial retains request identity and preserves 
   await onExecutorCompletion(() => Promise.resolve(verified), () => Promise.resolve(null), settle);
   const green = structuredClone(checks.canonical());
   assert.equal(green[0]?.conclusion, 'success');
+  const guestFailure: GuestFailure = {
+    executor: { runId: 910, attempt: 1 }, checkRunId: 911,
+    diagnostic: { slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 3, name: 'unknown',
+      failureType: 'testCodeFailure', pass: 10, fail: 2, skip: 0, tapBytes: 500 },
+  };
   const fail = () => Promise.reject(new Error('temporary verification failure'));
-  await onExecutorCompletion(fail, () => Promise.resolve(binding(old)), settle);
+  await onExecutorCompletion(fail, () => Promise.resolve({ ...binding(old), guestFailure }), settle);
   assert.deepEqual(checks.canonical(), green);
   assert.deepEqual(checks.writeLog, ['success']);
-  const newer = { ...subject, pullRequest: 7, request: { runId: 803, attempt: 1 } };
+  const newer = { ...subject, pullRequest: 7, request: { runId: 803, attempt: 1 }, guestFailure };
   await onExecutorCompletion(fail, () => Promise.resolve(newer), settle);
   const denied = decisionOf(checks.canonical()[0]);
+  assert.deepEqual(denied.guestFailure, guestFailure);
   assert.equal(denied.reason, 'receipt verification failed');
   assert.deepEqual([denied.request, denied.pullRequest], [newer.request, 7]);
   assert.deepEqual(history(await readOps(ctx)).latestRequest, newer.request);

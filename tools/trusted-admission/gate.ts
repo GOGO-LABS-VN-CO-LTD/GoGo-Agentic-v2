@@ -4,24 +4,101 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest } from './contract.ts';
-import type { Policy, RequestManifest, ResultManifest } from './contract.ts';
-import { gateInput, writeGateRecord } from './control.ts';
+import { digest, protectedCaseLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
+import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
+import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, git } from './github.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
 type Observation = ResultManifest['proofs'][number]['observation'];
 const maxTap = 8 * 1024 * 1024;
-const supervisorSteps = ['start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'fixture', 'gate', 'residue', 'report'];
 
 export function parseGuestFailure(status: string) {
   const match = /^admission-v1 ([0-9a-f]{40}|unknown) fail:([a-z]+):([1-9][0-9]{0,2})\r?\n$/.exec(status);
   if (!match) return undefined;
   const [, head = '', step = '', code = ''] = match;
   const exit = Number(code);
-  if (!supervisorSteps.includes(step) || exit > 255) return undefined;
-  return { head, step, exit };
+  const parsed = supervisorStep.safeParse(step);
+  if (!parsed.success || exit > 255) return undefined;
+  return { head, step: parsed.data, exit };
+}
+
+function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes: number): Omit<GuestFailure['diagnostic'], 'slot' | 'step' | 'exit'> {
+  const lines = tap.split(/\r?\n/);
+  lines.pop(); // A partial serial line is not evidence.
+  let suiteCount = 0;
+  let inside = false;
+  let yaml: { indent: string; types?: string[] } | undefined;
+  let first: { ordinal: number; name: string; line: number } | undefined;
+  let duplicateOrdinal = false;
+  const ordinals = new Set<number>();
+  let typeValues: string[] = [];
+  const footer = new Map<string, number[]>();
+  const unescape = (value: string) => value.replaceAll('\\#', '#');
+  for (const [index, line] of lines.entries()) {
+    if (yaml) {
+      if (line === `${yaml.indent}...`) {
+        if (yaml.types) typeValues = yaml.types;
+        yaml = undefined;
+      } else if (yaml.types && line.startsWith(`${yaml.indent}failureType:`)) {
+        yaml.types.push(line.slice(yaml.indent.length + 'failureType:'.length).trim());
+      }
+      continue;
+    }
+    const indent = /^( +)---$/.exec(line)?.[1];
+    if (indent) {
+      // Only an immediately following, completed direct-case diagnostic can provide the type.
+      yaml = { indent, ...(indent === '      ' && first?.line === index - 1 ? { types: [] } : {}) };
+      continue;
+    }
+    if (line.startsWith('# Subtest: ')) {
+      if (inside) suiteCount++; // The preceding suite did not close.
+      inside = unescape(line) === `# Subtest: ${gate.title}`;
+      if (inside) suiteCount++;
+      continue;
+    }
+    if (/^(?:ok|not ok) \d+ - /.test(line)) {
+      if (inside && unescape(line.replace(/^(?:ok|not ok) \d+ - /, '')) !== gate.title) suiteCount++;
+      inside = false;
+    }
+    if (inside) {
+      const child = /^ {4}(not ok|ok) ([1-9]\d*) - (.+)$/.exec(line);
+      if (!child) continue;
+      const ordinal = Number(child[2]);
+      if (!first && child[1] === 'not ok') {
+        first = { ordinal, name: unescape(child[3] ?? ''), line: index };
+        duplicateOrdinal = ordinals.has(ordinal);
+      } else if (first?.ordinal === ordinal) duplicateOrdinal = true;
+      ordinals.add(ordinal);
+      continue;
+    }
+    const field = /^# (pass|fail|skipped) (.*)$/.exec(line);
+    if (field?.[1]) {
+      const key = field[1];
+      const value = /^\d+$/.test(field[2] ?? '') ? Number(field[2]) : NaN;
+      const values = footer.get(key) ?? [];
+      values.push(value);
+      footer.set(key, values);
+    }
+  }
+  const validCase = first && !duplicateOrdinal && suiteCount === 1 && Number.isSafeInteger(first.ordinal) ? first : undefined;
+  const count = (key: string) => {
+    const values = footer.get(key);
+    return values?.length === 1 && Number.isSafeInteger(values[0]) ? values[0] : undefined;
+  };
+  const pass = count('pass');
+  const fail = count('fail');
+  const skip = count('skipped');
+  const complete = pass !== undefined && fail !== undefined && skip !== undefined && !(validCase && fail === 0);
+  const type = testFailureType.safeParse(typeValues.length === 1 ?
+    typeValues[0]?.replace(/^(['"])(.*)\1$/, '$2') : undefined);
+  return {
+    ordinal: validCase?.ordinal ?? unknown,
+    name: validCase ? protectedCaseLabel(gate.slot, validCase.name) : unknown,
+    failureType: validCase && type.success ? type.data : unknown,
+    pass: complete ? pass : unknown, fail: complete ? fail : unknown, skip: complete ? skip : unknown, tapBytes,
+  };
 }
 
 export function observeSuite(gate: Gate, tap: string): Observation {
@@ -115,6 +192,10 @@ function boundedText(file: string, limit: number) {
 export const guestTimeout = 1_080_000;
 
 export function captureGuestTap(directory: string, timeout = guestTimeout): string {
+  return captureGuestTapBuffer(directory, timeout).toString('utf8');
+}
+
+function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffer {
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > guestTimeout) {
     throw new RangeError(`Guest timeout must be an integer between 1 and ${guestTimeout} ms`);
   }
@@ -146,7 +227,7 @@ export function captureGuestTap(directory: string, timeout = guestTimeout): stri
     throw new Error('Guest TAP exceeded the receipt limit');
   }
   if (result.error || result.status !== 0) throw new Error('Admission guest host command failed');
-  return result.stdout.toString('utf8');
+  return result.stdout;
 }
 
 export type GuestImage = ReturnType<typeof requireGuestImage>;
@@ -159,7 +240,7 @@ export interface GuestInput {
 export interface GuestHost {
   slotParent?: string;
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
-  boot(directory: string): string;
+  boot(directory: string): Buffer | string;
   /** Clock for the shared host deadline; tests inject one. Defaults to Date.now. */
   now?(): number;
 }
@@ -175,11 +256,16 @@ export const systemHost: GuestHost = {
   run: (tool, args, { cwd, timeout }) => execFileSync(tool, args, {
     cwd, env: { PATH: process.env.PATH, HOME: cwd }, timeout, stdio: ['ignore', 'pipe', 'pipe'],
   }),
-  boot: captureGuestTap,
+  boot: captureGuestTapBuffer,
 };
 
 // Shared by per-PR admission and the image smoke: download, verify and boot one pinned image.
 export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
+  const { status, tap } = runGuestCapture(image, input, host);
+  return { status, tap: tap.toString() };
+}
+
+function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
   const directory = mkdtempSync(join(host.slotParent ?? tmpdir(), 'admission-guest-'));
   const now = () => host.now?.() ?? Date.now();
   let hostLeft = hostTimeout;
@@ -236,14 +322,24 @@ function readGuest(request: RequestManifest, gate: Gate) {
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
   const { head, pack } = preparePack(request);
-  return { head, ...runGuest(image, { head, pack, script: gate.script }) };
+  return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
 }
 
 function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest) {
   const { head, status, tap } = read(request, gate);
   const failure = parseGuestFailure(status);
-  if (failure?.head === head) throw new Error(`slot=${gate.slot} step=${failure.step} exit=${failure.exit}`);
-  return { measuredSha: head, observation: guestResult(head, gate, status, tap) };
+  if (head !== request.binding.candidateSha) throw new Error('Gate measured a different PR head');
+  const tapBytes = Buffer.isBuffer(tap) ? tap.length : Buffer.byteLength(tap);
+  const text = tap.toString();
+  if (failure?.head === head) {
+    const { step, exit } = failure;
+    const details: ReturnType<typeof tapFailure> = step === 'gate' && gate.kind === 'tap' ? tapFailure(gate, text, tapBytes) : {
+      ordinal: unknown, name: unknown, failureType: unknown, pass: unknown, fail: unknown, skip: unknown, tapBytes: unknown,
+    };
+    const diagnostic: GuestFailure['diagnostic'] = { slot: gate.slot, step, exit, ...details };
+    return { measuredSha: head, diagnostic };
+  }
+  return { measuredSha: head, observation: guestResult(head, gate, status, text) };
 }
 
 export function runGate(destinationArg: string | undefined, input = gateInput, read = readGuest) {
@@ -254,7 +350,16 @@ export function runGate(destinationArg: string | undefined, input = gateInput, r
     else {
       const gate = request.roster.find(entry => entry.slot === slot);
       if (!gate) throw new Error('Slot is missing from protected roster');
-      writeGateRecord(destination, { ...record, ...executeGuest(request, gate, read) });
+      const result = executeGuest(request, gate, read);
+      if (result.diagnostic) {
+        const { executor, requestArtifact, nonce, checkRunId } = record;
+        writeGateFailure(destination, { schemaVersion, executor, requestArtifact, nonce, checkRunId,
+          measuredSha: result.measuredSha, diagnostic: result.diagnostic });
+        const { step, exit } = result.diagnostic;
+        const details = step === 'gate' && gate.kind === 'tap' ? ` ${JSON.stringify(result.diagnostic)}` : '';
+        throw new Error(`slot=${slot} step=${step} exit=${exit}${details}`);
+      }
+      writeGateRecord(destination, { ...record, measuredSha: result.measuredSha, observation: result.observation });
     }
   } catch (error) {
     // Never replay untrusted serial output or a subprocess error containing arguments.

@@ -128,18 +128,22 @@ function malformedResponse(error: unknown, phase: string, id: number | undefined
 }
 
 async function confirmSuccessor(ctx: Ctx, original: Decision, observed: CheckRun, held: Held): Promise<Decision | null> {
-  const next = parseDecision(observed.output.summary);
-  if (!next || next.generation <= original.generation || !sameSubject(next, ctx.subject)) return null;
-  const expected = expectedRun(ctx, observed.id, next);
-  if (!matchesCanonicalReadBack(expected, observed)) return null;
+  const first = parseDecision(observed.output.summary);
+  if (!first || first.generation <= original.generation || !sameSubject(first, ctx.subject)) return null;
+  const observedExpected = expectedRun(ctx, observed.id, first);
+  if (!matchesCanonicalReadBack(observedExpected, observed)) return null;
 
-  const ops = await readOps(ctx);
-  if (!hasDecisionSnapshot(ops, observed.id, next)) return null;
   const { canonical } = await canonicalChecks(ctx);
   const [listed] = canonical;
-  if (canonical.length !== 1 || listed?.run.id !== expected.id || listed.run.url !== expected.url ||
-      listed.run.external_id !== canonicalExternalId ||
-      !matchesCanonicalReadBack(expected, await readWritten(ctx, observed.id, next, 'successor GET'))) return null;
+  if (canonical.length !== 1 || listed?.run.id !== observedExpected.id || listed.run.url !== observedExpected.url ||
+      listed.run.external_id !== canonicalExternalId) return null;
+
+  // LIST can be ahead of GET on the same ID. Confirm at least that generation.
+  const next = listed.decision && listed.decision.generation > first.generation ? listed.decision : first;
+  const expected = expectedRun(ctx, observed.id, next);
+  if (next !== first && !matchesCanonicalReadBack(expected, listed.run)) return null;
+  if (!matchesCanonicalReadBack(expected, await readWritten(ctx, observed.id, next, 'successor GET')) ||
+      !hasDecisionSnapshot(await readOps(ctx), observed.id, next)) return null;
 
   if (next.admit) {
     if (!next.request || !next.evaluation) return null;
@@ -290,11 +294,9 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
   const written = unchanged?.run ?? held.acknowledged!.run;
   const expected = expectedRun(ctx, written.id, decision);
   const confirmed = await (async () => {
-    await fresh();
+    // A stale original request can coexist with a fully confirmed successor on the same ID.
+    const freshness = await fresh().then(() => null, (error: unknown) => ({ error }));
     const { canonical: after } = await canonicalChecks(ctx);
-    const latest = await ledger(ctx);
-    const ops = history(await readOps(ctx));
-    const check = stillValid(decision, latest, ctx.policy, decision.evaluation?.policyDigest ?? '', ctx.now());
     if (after.length !== 1) return 'canonical check changed';
     const actual = after[0]!.run;
     if (!matchesCanonicalReadBack(expected, actual)) {
@@ -304,6 +306,10 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
       }
       return mismatch('canonical check changed', 'confirmation', expected, actual).message;
     }
+    if (freshness) throw freshness.error;
+    const latest = await ledger(ctx);
+    const ops = history(await readOps(ctx));
+    const check = stillValid(decision, latest, ctx.policy, decision.evaluation?.policyDigest ?? '', ctx.now());
     if (newerRequest(ops.latestRequest, decision.request)) return 'superseded by a newer admission request';
     return check.valid ? null : check.reason;
   })().catch((error: unknown) => error instanceof Error ? error.message : 'unreadable state');

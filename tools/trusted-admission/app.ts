@@ -1,4 +1,5 @@
 import { createPrivateKey, sign } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { canonicalDifferences, canonicalExternalId, canonicalRun, checkRunSchema, parseDecision } from './ledger.ts';
 import type { CheckRun } from './ledger.ts';
@@ -145,7 +146,7 @@ export class RestChecks implements ChecksApi {
         });
       if (!(result instanceof GitHubNotFound)) {
         const previous = visibility?.previous;
-        const unchanged = previous && canonicalDifferences(previous, result).length === 0;
+        const unchanged = previous && (isDeepStrictEqual(previous, result) || canonicalDifferences(previous, result).length === 0);
         if (!unchanged && !(visibility && isStale && await isStale(result))) return result;
       }
       if (performance.now() + delay < deadline) {
@@ -185,7 +186,13 @@ export class RestChecks implements ChecksApi {
         before.repositoryId === decision.repositoryId && before.target === decision.target &&
         previous.head_sha === run.head_sha && previous.name === run.name &&
         canonicalDifferences(canonicalRun(this.repoApi, this.appId, run.id, before), previous).length === 0;
-      this.visibility.set(run.id, { deadline, ...(stale ? { previous: checkRunSchema.parse(previous) } : {}) });
+      const retired = previous && body.external_id === 'retired' && body.conclusion === 'failure' &&
+        previous.id === run.id && previous.url === run.url && previous.app?.id === this.appId &&
+        previous.head_sha === run.head_sha && previous.name.startsWith('trusted-admission/') &&
+        run.name === previous.name.replace('trusted-admission/', 'trusted-admission-retired/') &&
+        run.status === 'completed' && run.conclusion === 'failure' &&
+        run.output.title === body.title && run.output.summary === body.summary;
+      this.visibility.set(run.id, { deadline, ...(stale || retired ? { previous: checkRunSchema.parse(previous) } : {}) });
     }
     return run;
   }

@@ -15,7 +15,7 @@ import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
 import { runSchema } from '../../tools/trusted-admission/github.ts';
 import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
-  approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
+  approvalPolicySchema, canonicalBody, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
 } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
 import { checkRunSchema } from '../../tools/trusted-admission/ledger.ts';
@@ -770,6 +770,42 @@ void test('TA3 Q2 Owner reconcile retires duplicates, leaves one canonical check
     run.name === 'trusted-admission-retired/develop').length, 1);
   assert.equal(checks.canonical().length, 1);
   assert.equal((await pub(ctx, receipt(false))).admit, true, 'no longer ambiguous');
+});
+
+void test('pubmm F-03 reconcile retries the exact pre-retirement check through RestChecks', async () => {
+  const { checks, ctx } = setup();
+  await pub(ctx, receipt(false));
+  const duplicate = checkRunSchema.parse(checks.canonical()[0]);
+  const survivor = checks.insert(candidate, canonicalBody(decisionOf(duplicate)));
+  const get = checks.get.bind(checks);
+  const update = checks.update.bind(checks);
+  let patches = 0;
+  let reads = 0;
+  const api = new RestChecks(async (url, init) => {
+    assert.equal(url, duplicate.url);
+    if (init?.method === 'PATCH') {
+      patches++;
+      assert.ok(typeof init.body === 'string');
+      const { output, ...body } = JSON.parse(init.body) as Omit<CheckWrite, 'title' | 'summary'> &
+        { output: Pick<CheckWrite, 'title' | 'summary'> };
+      return Response.json(await update(duplicate.id, { ...body, ...output }));
+    }
+    return Response.json(++reads === 1 ? duplicate : await get(duplicate.id));
+  }, 'example/repository', appId, 'read', 'write');
+  const reconcileCtx: Ctx = { ...ctx, checks: {
+    repoApi,
+    list: checks.list.bind(checks),
+    create: checks.create.bind(checks),
+    update: (id, body, previous) => id === duplicate.id ? api.update(id, body, previous) : update(id, body),
+    get: id => id === duplicate.id ? api.get(id) : get(id),
+  } };
+
+  assert.equal((await reconcile(reconcileCtx, () => Promise.resolve(receipt(false))))?.admit, true);
+  assert.deepEqual([patches, reads], [1, 2]);
+  const retired = await get(duplicate.id);
+  assert.deepEqual([retired.name, retired.external_id, retired.conclusion],
+    ['trusted-admission-retired/develop', 'retired', 'failure']);
+  assert.deepEqual(checks.canonical().map(run => run.id), [survivor.id]);
 });
 
 void test('F02 remainder: revoke validates kind before its lock; later revoke and sweep work holds intent', async () => {
@@ -2209,6 +2245,87 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'decidedAt ove
     } else assert.equal(reads.length, 1);
   });
 }
+
+void test('pubmm F-01 confirmation keeps a valid newer request published after the first GET', async () => {
+  const { ctx, checks } = setup();
+  const current = receipt(false);
+  const next = { ...current, controllerArtifact: { runId: 801, attempt: 1 } };
+  await markPending(ctx, current.controllerArtifact, 7);
+  const id = checks.canonical()[0]!.id;
+  const get = checks.get.bind(checks);
+  const update = checks.update.bind(checks);
+  const patches: number[] = [];
+  checks.update = (checkId, body) => {
+    patches.push(checkId);
+    return update(checkId, body);
+  };
+  let latest = current.controllerArtifact;
+  let successor: Decision | undefined;
+  ctx.isLatest = request => Promise.resolve(request.runId === latest.runId);
+  checks.get = async checkId => {
+    const run = await get(checkId);
+    if (checkId === id && run.conclusion === 'success' && !successor) {
+      latest = next.controllerArtifact;
+      successor = { ...decide(next, [], policy, subject, t0), generation: decisionOf(run).generation + 1 };
+      await recordDecision(ctx, await update(id, canonicalBody(successor)), successor);
+    }
+    return run;
+  };
+
+  assert.deepEqual(await pub(ctx, current), successor);
+  assert.ok(successor?.admit);
+  assert.deepEqual(patches, [id]);
+  assert.deepEqual(decisionOf(await get(id)), successor);
+  const done = (await readOps(ctx)).at(-1)?.op;
+  assert.ok(done?.type === 'done');
+  assert.deepEqual(done.decision, successor);
+});
+
+void test('pubmm F-02 a newer LIST denial blocks confirmation by a stale GET success', async () => {
+  const { ctx, checks } = setup();
+  const current = receipt(false);
+  await markPending(ctx, current.controllerArtifact, 7);
+  const id = checks.canonical()[0]!.id;
+  const get = checks.get.bind(checks);
+  const list = checks.list.bind(checks);
+  const update = checks.update.bind(checks);
+  const observations: [string, number][] = [];
+  let stale: CheckRun | undefined;
+  checks.get = async checkId => {
+    const run = await get(checkId);
+    if (checkId !== id) return run;
+    if (!stale && run.conclusion === 'success') {
+      const successor = { ...decisionOf(run), generation: decisionOf(run).generation + 1 };
+      stale = await update(id, canonicalBody(successor));
+      await recordDecision(ctx, stale, successor);
+      const denial = { ...decide(null, [], policy, subject, t0, {
+        denial: 'newer denial', request: current.controllerArtifact, pullRequest: 7,
+      }), generation: successor.generation + 1 };
+      await recordDecision(ctx, await update(id, canonicalBody(denial)), denial);
+      observations.push(['GET', successor.generation]);
+      return stale;
+    }
+    if (stale && observations.length === 2) {
+      observations.push(['GET', decisionOf(stale).generation]);
+      return stale;
+    }
+    return run;
+  };
+  checks.list = async (sha, name) => {
+    const runs = await list(sha, name);
+    if (name === canonicalName('develop') && observations.length === 1) {
+      observations.push(['LIST', decisionOf(runs[0]).generation]);
+    }
+    return runs;
+  };
+
+  await assert.rejects(pub(ctx, current), /Canonical check read-back does not match the write/);
+  assert.deepEqual(observations, [['GET', 3], ['LIST', 4], ['GET', 3]]);
+  assert.equal((await get(id)).conclusion, 'failure');
+  const done = (await readOps(ctx)).at(-1)?.op;
+  assert.ok(done?.type === 'done');
+  assert.equal(done.decision?.admit, false);
+});
 
 for (const scenario of ['older', 'older until deadline', 'reordered JSON', 'successor deny', 'successor success',
   'missing snapshot', 'snapshot for another ID', 'expired success'] as const) {

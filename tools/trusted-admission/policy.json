@@ -4,11 +4,18 @@
   "roster": [
     { "slot": "v2", "kind": "check", "script": "check" },
     {
-      "slot": "integration-postgres",
+      "slot": "integration-postgres-a",
       "kind": "tap",
-      "script": "test:it",
+      "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
       "minimum": 42
+    },
+    {
+      "slot": "integration-postgres-b",
+      "kind": "tap",
+      "script": "test:it:b",
+      "title": "PostgreSQL G5 cancellation and publication",
+      "minimum": 11
     },
     {
       "slot": "integration-temporal-lifecycle",

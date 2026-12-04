@@ -268,12 +268,17 @@ jobs:
           npm ci --no-audit --no-fund
       - name: PostgreSQL integration (${{ env.CANDIDATE_SHA }})
         if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
+        env:
+          POSTGRES_SCRIPT: ${{ matrix.script }}
         run: |
           set -o pipefail
-          npm run test:it 2>&1 | tee integration.log
+          npm run "$POSTGRES_SCRIPT" 2>&1 | tee integration.log
       - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
         id: postgres-gate
         if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
+        env:
+          POSTGRES_TITLE: ${{ matrix.title }}
+          POSTGRES_MINIMUM: ${{ matrix.minimum }}
         run: |
           grep -Eq '^# tests [1-9]' integration.log || { echo 'integration suite ran no tests'; exit 1; }
           grep -Eq '^# skipped 0$' integration.log || { echo 'integration suite skipped tests'; grep -E '^# (tests|pass|fail|skipped)' integration.log; exit 1; }
@@ -281,15 +286,15 @@ jobs:
           grep -Eq '^# fail 0$' integration.log || { echo 'integration failures'; exit 1; }
           # Count direct database cases inside the named suite. The container-builder unit test
           # and any other test files do not satisfy this minimum.
-          awk -v minimum=42 '
-            /^# Subtest: PostgreSQL [+] pgvector persistence and restore$/ { suites++; in_suite=1; next }
+          awk -v title="$POSTGRES_TITLE" -v minimum="$POSTGRES_MINIMUM" '
+            $0 == "# Subtest: " title { suites++; in_suite=1; next }
             in_suite && /^    ok [0-9]+ - / {
               if ($0 ~ / # (SKIP|TODO)( |$)/) invalid=1;
               passed++;
             }
             in_suite && /^    not ok [0-9]+ - / { invalid=1 }
             in_suite && /^(ok|not ok) [0-9]+ - / {
-              if ($0 ~ /^ok [0-9]+ - PostgreSQL [+] pgvector persistence and restore$/) completed++;
+              if ($0 ~ /^ok [0-9]+ - / && substr($0, index($0, " - ") + 3) == title) completed++;
               in_suite=0;
             }
             END {
@@ -423,7 +428,17 @@ jobs:
           const run = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
           if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
           const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
-          for (const { name, gate } of JSON.parse(process.env.INTEGRATION_MATRIX).include) {
+          const matrix = JSON.parse(process.env.INTEGRATION_MATRIX).include;
+          // A base predating #314 requires the original PostgreSQL gate. Its two
+          // replacement jobs must both complete that same gate on the candidate.
+          const postgresSlots = ['integration-postgres-a', 'integration-postgres-b'];
+          const legacyPostgresGate = expected.get('integration-postgres');
+          if (legacyPostgresGate && !matrix.some(({ name }) => name === 'integration-postgres') &&
+              postgresSlots.every(slot => matrix.some(({ name }) => name === slot))) {
+            expected.delete('integration-postgres');
+            for (const slot of postgresSlots) expected.set(slot, legacyPostgresGate);
+          }
+          for (const { name, gate } of matrix) {
             if (!expected.has(name)) {
               if (typeof gate !== 'string' || !gate.trim()) throw new Error(`Missing gate for shard: ${name}`);
               expected.set(name, gate);

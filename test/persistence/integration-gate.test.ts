@@ -76,14 +76,14 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 
 void test('#132 every integration shard runs on Blacksmith', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
-    'integration-postgres', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
   for (const shard of integrationShards) assert.equal(shard.runner, 'blacksmith', shard.name);
 });
 
-void test('E-07 CI requires a successful named PostgreSQL suite with every database case', async t => {
+void test('E-07 CI requires a successful named PostgreSQL suite for each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
   const step = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: postgres-gate\n';
@@ -94,27 +94,31 @@ void test('E-07 CI requires a successful named PostgreSQL suite with every datab
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
-  const suite = 'PostgreSQL + pgvector persistence and restore';
   const summary = '# tests 50\n# fail 0\n# skipped 0\n# todo 0\n';
   const helper = 'ok 1 - test/integration/e02-claims.test.ts\n';
-  const fixture = (count: number, outcome = `ok 2 - ${suite}`, caseSuffix = '') =>
-    `# Subtest: ${suite}\n${Array.from({ length: count }, (_, i) => `    ok ${i + 1} - database case ${i + 1}${caseSuffix}\n`).join('')}${outcome}\n`;
-  const cases = [
-    { label: 'helper only', log: helper + summary, passes: false },
-    { label: 'one missing database case', log: fixture(41) + summary, passes: false },
-    { label: 'skipped suite', log: fixture(0, `ok 2 - ${suite} # SKIP`) + summary, passes: false },
-    { label: 'skipped database cases', log: fixture(42, undefined, ' # SKIP') + summary, passes: false },
-    { label: 'TODO database cases', log: fixture(42, undefined, ' # TODO') + summary, passes: false },
-    { label: 'failed suite', log: fixture(42, `not ok 2 - ${suite}`) + summary, passes: false },
-    { label: 'full suite', log: fixture(42) + summary, passes: true },
-  ];
-  for (const { label, log, passes } of cases) {
-    await t.test(label, async () => {
-      await writeFile(join(directory, 'integration.log'), log);
-      const result = spawnSync('bash', ['-ec', gate], { cwd: directory, encoding: 'utf8' });
-      assert.ifError(result.error);
-      assert.equal(result.status === 0, passes, result.stdout + result.stderr);
-    });
+  for (const { name, title, minimum } of integrationShards.filter(shard => shard.kind === 'postgres')) {
+    const fixture = (count: number, outcome = `ok 2 - ${title}`, caseSuffix = '') =>
+      `# Subtest: ${title}\n${Array.from({ length: count }, (_, i) => `    ok ${i + 1} - database case ${i + 1}${caseSuffix}\n`).join('')}${outcome}\n`;
+    const cases = [
+      { label: 'helper only', log: helper + summary, passes: false },
+      { label: 'one missing database case', log: fixture(minimum - 1) + summary, passes: false },
+      { label: 'skipped suite', log: fixture(0, `ok 2 - ${title} # SKIP`) + summary, passes: false },
+      { label: 'skipped database cases', log: fixture(minimum, undefined, ' # SKIP') + summary, passes: false },
+      { label: 'TODO database cases', log: fixture(minimum, undefined, ' # TODO') + summary, passes: false },
+      { label: 'failed suite', log: fixture(minimum, `not ok 2 - ${title}`) + summary, passes: false },
+      { label: 'full suite', log: fixture(minimum) + summary, passes: true },
+    ];
+    for (const { label, log, passes } of cases) {
+      await t.test(`${name}: ${label}`, async () => {
+        await writeFile(join(directory, 'integration.log'), log);
+        const result = spawnSync('bash', ['-ec', gate], {
+          cwd: directory, encoding: 'utf8',
+          env: { ...process.env, POSTGRES_TITLE: title, POSTGRES_MINIMUM: String(minimum) },
+        });
+        assert.ifError(result.error);
+        assert.equal(result.status === 0, passes, result.stdout + result.stderr);
+      });
+    }
   }
 });
 
@@ -324,6 +328,23 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   pass(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }], [brain]]));
   fail(run(fullGate, [firstRun, [scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
 
+  await t.test('#314 both PostgreSQL replacements are required with the unsplit protected registry', () => {
+    const postgres = integrationShards.filter(shard => shard.kind === 'postgres');
+    const legacyPostgres = { name: 'integration-postgres', gate: postgres[0]!.gate };
+    const legacyShards = [legacyPostgres, ...integrationShards.filter(shard => shard.kind !== 'postgres')];
+    const legacyBase = fullGate.replace("import { integrationShards } from './tools/ci-shards.ts';",
+      `const integrationShards = ${JSON.stringify(legacyShards)};`);
+    pass(run(legacyBase, [firstRun]));
+    for (const { name } of postgres) {
+      fail(run(legacyBase, [firstRun.filter(job => job.name !== name)]), new RegExp(`Missing integration shards: ${name}`));
+    }
+    const brokenMatrix = { include: integrationShards.filter(({ name }) => name !== 'integration-postgres-b') };
+    fail(run(legacyBase, [firstRun.filter(job => job.name !== 'integration-postgres-b')], { matrix: brokenMatrix }),
+      /Missing integration shards: integration-postgres/);
+    const oldMatrix = { include: legacyShards };
+    pass(run(legacyBase, [[scope, ...legacyShards.map(shardJob)]], { matrix: oldMatrix }));
+  });
+
   await t.test('F-06 requires the exact completed gate or a receipt for that shard', () => {
     const gate = brain.steps[0] ?? assert.fail('missing Brain gate');
     const withSteps = (...steps: typeof brain.steps) => [[scope, ...missing, { ...brain, steps }]];
@@ -334,7 +355,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     fail(run(fullGate, withSteps({ ...gate, name: gate.name.replace(sha, 'b'.repeat(40)) })), noGate);
     fail(run(fullGate, withSteps({ ...gate, status: 'in_progress' })), noGate);
     fail(run(fullGate, withSteps(passed(`Other gate (${sha})`))), noGate);
-    fail(run(fullGate, skipped, { reused: { 'integration-postgres': true } }), noGate);
+    fail(run(fullGate, skipped, { reused: { 'integration-postgres-a': true } }), noGate);
     const receipt = { reused: { [brain.name]: true } };
     pass(run(fullGate, skipped, receipt));
     fail(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }]], receipt), /shard did not pass/);

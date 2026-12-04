@@ -57,7 +57,9 @@ async function custodyGrants(host: PilotCustodyHost) {
 
 function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): IngressPolicy['grant'] {
   return (context, { operation }) => {
-    const grant = grants[operation];
+    const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
+      : operation === 'evidence.export' ? grants.ownerEvidenceExport : undefined;
+    const grant = context.principal.role === 'owner' && reviewGrant ? reviewGrant : grants[operation];
     // PostgreSQL PolicyGate resolves this reference again with live authority.
     return Promise.resolve(grant && sameSubject(grant.grantee, context.principal.subject) ? GrantRefSchema.parse({
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
@@ -110,6 +112,8 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   const grant = grantLookup(grants);
   const planning = await pilotPlanningServices({ scope: host.scope, environmentId: host.environmentId, plan: host.plan,
     ...host.planning, grant,
+    plannerGrants: { 'effect.preplan_read': grants['effect.preplan_read'], 'evidence.read': grants['evidence.read'],
+      'evidence.export': grants['evidence.export'] },
     async briefCurrent() {
       await requireSandboxHost(host);
       return host.planning.briefCurrent();

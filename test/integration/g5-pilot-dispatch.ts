@@ -14,6 +14,7 @@ import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { acceptanceEvidence } from '../../src/context/assessment.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { Collected } from '../../src/context/collection.ts';
 import { ApprovalSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
@@ -21,7 +22,7 @@ import type { PlanTask } from '../../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../../src/contracts/execution.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config.ts';
-import type { PilotDispatchPorts, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
 import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
@@ -41,6 +42,7 @@ import { configurePilotDispatch, pilotPlanPath, pilotTarget } from '../../tools/
 import { evidence, hash, model, planningMetadata } from '../contracts/fixtures.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { bootId } from '../execution/fake-daemon.ts';
+import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
@@ -164,46 +166,73 @@ export async function setupChild(path: string) {
     validateCandidate: () => Promise.resolve(),
   } satisfies Pick<PilotDispatchPorts, 'grant' | 'intake' | 'authority' | 'planCandidate' | 'validateCandidate'>;
   if (process.env.G5_TEST_PRODUCTION_DISPATCH === '1') {
-    function collected(ref: Collected['ref']): Collected {
-      return { ref, bytes: Buffer.from('pilot'), provenance: {
+    const pilot = await pilotPlannerModuleAvailable() ? await import('../../src/entry/g5-pilot-planning.ts') : undefined;
+    const requirements = { acceptance: pilot ? [pilot.pilotProofAcceptance] : [], contracts: [] };
+    function collected(ref: Collected['ref'], artifact?: ReturnType<NonNullable<typeof pilot>['pilotBriefEvidence']>): Collected {
+      if (artifact) assert.deepEqual(ref, artifact.evidence.ref);
+      return { ref, bytes: artifact?.bytes ?? Buffer.from('pilot'), provenance: {
         ref, ownershipRoot: { version: 1, kind: 'organization', organizationId: config.scope.organizationId },
-        brain: 'pilot', origin: { kind: 'input', locator: 'fixture', sourceRevision: 'first' },
+        brain: artifact?.evidence.brain ?? 'pilot', origin: artifact?.origin ?? { kind: 'input', locator: 'fixture', sourceRevision: 'first' },
         collector: 'pilot', collectedAt: '2026-01-01T00:00:00Z', freshUntil: '2099-01-01T00:00:00Z',
         corpusRevision: 'first', brainAclRevision: hash, contentDigest: ref.digest, lineage: [],
       } };
     }
-    const planning = {
-      ...services,
-      planCandidate: async (context, request) => {
-        assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry rebuilt the plan');
-        const { plan } = await services.planCandidate(context, request);
-        plan.planning.provenance = provenanceManifest(plan.evidence.map(collected));
-        return { plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) };
-      },
-      critique: {
-        collector: { use: async (_context, _path, items, _stage, signal, consume) => consume(items.map(x => collected(x.ref)), signal) },
-        dispatch: { run: (_context, request) => {
-          assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry dispatched critique again');
-          return Promise.resolve(confirmedCritique(request));
+    const planning = (host: PilotPlanningHost): PilotPlanningServices => {
+      const artifact = pilot?.pilotBriefEvidence(host.plan, host.brief);
+      const collect = (ref: Collected['ref']) => collected(ref, artifact);
+      return {
+        ...services,
+        authority: {
+          ...services.authority,
+          async resolvePlanDigests() {
+            const authority = await services.authority.resolvePlanDigests();
+            if (!pilot || process.env.G5_TEST_MISSING_BRIEF_ACCEPTANCE === '1') return authority;
+            const readEvidence: PlanReviewAuthority['readEvidence'] = async (context, path, items, signal) => {
+              assert.ok(authority.review);
+              const observed = await authority.review.readEvidence(context, path, items, signal);
+              return { ...observed, acceptance: acceptanceEvidence(items.map(({ ref }) => collect(ref))) };
+            };
+            return { ...authority, review: {
+              requirements, ownerQuestions: authority.review?.ownerQuestions ?? [], readEvidence,
+            } };
+          },
         },
-          queueAndNotify: () => Promise.reject(new Error('critique queued')) },
-        async authority(_context, { plan }) {
-          await writeFile(fixture.candidateFile, JSON.stringify(plan), { mode: 0o600 });
-          return {
-            live: { ...bindings, version: 1, plan, owner: config.identities.owner.subject,
-              membershipEpoch: plan.scopeEpoch, scopeEpoch: plan.scopeEpoch, revision: plan.revision },
-            policy: { effectiveConfigDigest: bindings.effectiveConfigDigest,
-              ownerEnabledCompact: false, infrastructure: false, securitySensitive: false, skillDigest: hash },
-            requirements: { acceptance: [], contracts: [] },
-            evidence: plan.evidence.map(ref => ({ scope: config.scope, brain: 'pilot', ref })),
-            readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
-          };
+        planCandidate: async (context, request) => {
+          assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry rebuilt the plan');
+          const { plan } = await services.planCandidate(context, request);
+          if (pilot) {
+            plan.evidence = request.envelope.checks.flatMap(check => check.bindings.flatMap(binding =>
+              binding.acceptance.map(({ evidence }) => evidence)));
+            plan.planning.checks = request.envelope.checks;
+          }
+          plan.planning.provenance = provenanceManifest(plan.evidence.map(collect));
+          return { plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) };
         },
-      },
-    } satisfies PilotPlanningServices;
-    configurePilotPlanning(() => {
+        critique: {
+          collector: { use: async (_context, _path, items, _stage, signal, consume) => consume(items.map(x => collect(x.ref)), signal) },
+          dispatch: { run: (_context, request) => {
+            assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry dispatched critique again');
+            return Promise.resolve(confirmedCritique(request));
+          },
+            queueAndNotify: () => Promise.reject(new Error('critique queued')) },
+          async authority(_context, { plan }) {
+            await writeFile(fixture.candidateFile, JSON.stringify(plan), { mode: 0o600 });
+            return {
+              live: { ...bindings, version: 1, plan, owner: config.identities.owner.subject,
+                membershipEpoch: plan.scopeEpoch, scopeEpoch: plan.scopeEpoch, revision: plan.revision },
+              policy: { effectiveConfigDigest: bindings.effectiveConfigDigest,
+                ownerEnabledCompact: false, infrastructure: false, securitySensitive: false, skillDigest: hash },
+              requirements,
+              evidence: plan.evidence.map(ref => ({ scope: config.scope, brain: 'pilot', ref })),
+              readAuthor: () => Promise.resolve(fixtureAuthor(plan)),
+            };
+          },
+        },
+      };
+    };
+    configurePilotPlanning(host => {
       if (process.env.G5_TEST_PLANNING_OUTAGE === '1') return Promise.reject(new Error('fixture planning unavailable'));
-      return Promise.resolve(planning);
+      return Promise.resolve(planning(host));
     });
     return;
   }
@@ -341,6 +370,9 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         'evidence.read': makeGrant('pilot-brief-read', worker.subject, 'read', 'reason', brain),
         'evidence.export': makeGrant('pilot-brief-export', worker.subject, 'export', 'verify', brain),
       })) callerGrants[operation] = { ...grant, capability: { ...grant.capability, exportAllowed: operation !== 'evidence.read' } };
+      callerGrants.ownerEvidenceRead = makeGrant('pilot-owner-brief-read', owner.subject, 'read', 'reason', brain);
+      const ownerExport = makeGrant('pilot-owner-brief-export', owner.subject, 'export', 'verify', brain);
+      callerGrants.ownerEvidenceExport = { ...ownerExport, capability: { ...ownerExport.capability, exportAllowed: true } };
     }
     const approvalFile = await files.file('approval-grant.json', JSON.stringify(approval));
     const candidateFile = join(tenantRoot, 'attested-plan.json');
@@ -438,7 +470,10 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
               credentialRef: settings.credentialRef, allowedPaths: ['g5-proof.txt'] }).repositoryId, createdAt: settings.createdAt,
             expiresAt: settings.grantExpiresAt, owner: owner.subject });
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason','verify']::v2.id[],
-            privileges=privileges || ARRAY['read','export','finance']::v2.id[] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
+            privileges=privileges || ARRAY['read','export']::v2.id[] WHERE scope_id=$1 AND actor_id IN ($2,$3)`,
+          [key, worker.subject.actorId, owner.subject.actorId]);
+          await sql.query(`UPDATE v2.memberships SET privileges=privileges || ARRAY['finance']::v2.id[]
+            WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
           const brain = { version: 1, kind: 'product', scope: path.scope, brainId: plannerBrain,
             ownerPrincipalId: owner.subject.principalId, keyId: 'pilot-artifact-key' };
           const ref = artifact.evidence.ref;
@@ -452,10 +487,12 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           await sql.query(`INSERT INTO v2.documents (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,
             acl_revision,expires_at,body,document_revision) VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`,
           [key, plannerBrain, ref.evidenceId, baseSha, settings.grantExpiresAt, doc]);
-          await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
-            [key, plannerBrain, ref.evidenceId, worker.subject.principalId, worker.subject.actorId]);
-          await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
-            [key, plannerBrain, ref.evidenceId, worker.subject.principalId, worker.subject.actorId]);
+          for (const subject of [worker.subject, owner.subject]) {
+            await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
+              [key, plannerBrain, ref.evidenceId, subject.principalId, subject.actorId]);
+            await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
+              [key, plannerBrain, ref.evidenceId, subject.principalId, subject.actorId]);
+          }
           const capability = callerGrants['effect.preplan_read']!.capability;
           const manifest = { version: 1, manifestId: capability.capabilityId, manifestVersion: 'launcher-v1',
             workspace: path.scope, capability, enabled: true, destination: 'openrouter', argumentSchemaVersion: 'reasoning-args-v1',
@@ -486,6 +523,11 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         await assert.rejects(readFile(marker), { code: 'ENOENT' });
         await assert.rejects(invoke([], { G5_DISPATCH_SERVICES: '', G5_DISPATCH_SERVICES_SHA256: '' }, 'prepare'),
           /BLOCKED planning_services/u);
+        if (!planner && await pilotPlannerModuleAvailable()) {
+          await assert.rejects(invoke([], { G5_TEST_MISSING_BRIEF_ACCEPTANCE: '1' }, 'prepare'), /BLOCKED pilot_brief_acceptance/u);
+          await assert.rejects(readFile(join(tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId), 'candidate.json')),
+            { code: 'ENOENT' });
+        }
       }
       if (planner) {
         const requests: unknown[] = [];
@@ -677,6 +719,29 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         assert.match(String(await prepare()), /BLOCKED pilot_planner_author_mismatch/u);
         await query('UPDATE v2.pilot_planner_turns SET observation=$3 WHERE scope_id=$1 AND goal_id=$2',
           [...keys.slice(0, 2), encrypted]);
+        assert.equal(requests.length, 1);
+        assert.deepEqual(await readLedger(), ledger);
+
+        if (planner !== 'candidate') return;
+        const plannerCli = (verb: string, ...args: string[]) =>
+          invoke([], { ...settings, G5_TEST_PLANNER_CRITIQUE: '1' }, verb, ...args);
+        assert.equal(receipt.parse(await plannerCli('prepare')).planDigest, link.planDigest);
+        const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await plannerCli('review', path.goalId));
+        assert.equal(card.planDigest, link.planDigest);
+        const claims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: card.planDigest,
+          expiresAt: new Date(Date.now() + 120_000).toISOString() };
+        const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url');
+        const approve = () => plannerCli('approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, signature);
+        const plannerGrant = callerGrants['effect.preplan_read'];
+        assert.deepEqual(plannerGrant?.grantee, worker.subject);
+        await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2',
+          [key, plannerGrant.grantId]);
+        await assert.rejects(approve);
+        assert.equal((await counts())?.approvals, 0);
+        await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch-1 WHERE scope_id=$1 AND grant_id=$2',
+          [key, plannerGrant.grantId]);
+        await approve();
+        assert.equal((await counts())?.approvals, 1);
         assert.equal(requests.length, 1);
         assert.deepEqual(await readLedger(), ledger);
         return;

@@ -11,7 +11,7 @@ import type { SafeQuestion } from '../context/assessment.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
 import { GrantSchema } from '../contracts/expansion.ts';
-import { DomainDenial, sameGoal, samePlan, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
@@ -23,7 +23,8 @@ import { assembleCandidates, parsePilotDraft, revalidateCandidateEvidence } from
 import type { PlanningAuthority } from '../planning/candidates.ts';
 import { critiqueEvidenceReader } from '../planning/critique-ledger.ts';
 import { runPilotPlannerActivity } from '../reasoning/activity.ts';
-import { openRouterLoopbackTurn, openRouterTurn } from '../reasoning/api-turn.ts';
+import { openRouterTurn } from '../reasoning/api-turn.ts';
+import type { ApiTurn } from '../reasoning/api-turn.ts';
 import { launcherTool, MAX_PROMPT_BYTES, reasoningApiReserveMicros, ROUTES } from '../reasoning/routes.ts';
 import { PilotPlannerStore } from '../reasoning/store.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
@@ -112,6 +113,7 @@ const authorModel = { provider: route.provider, model: route.model, family: rout
 const criticModel = { provider: ROUTES.challenger.provider, model: ROUTES.challenger.model, family: ROUTES.challenger.family };
 const requirements = { acceptance: [pilotProofAcceptance], contracts: [] };
 const authRead = { purpose: 'reason', action: 'read' } as const;
+const ownerRead = { purpose: 'command', action: 'read' } as const;
 const plannerRefusals = new Set([
   'pilot_planning_deadline', 'pilot_planning_fence', 'pilot_planning_reconciliation_required',
   'pilot_planner_author_mismatch', 'pilot_planner_author_unavailable', 'pilot_planner_envelope_changed',
@@ -153,7 +155,6 @@ export type PilotPlanningOptions = {
   skillDigest: string;
   credentialFile: string;
   forbiddenCredentialRoots: readonly string[];
-  loopback?: URL;
   // These adapters read operator-owned state on every authority check.
   enabled(): Promise<boolean>;
   effectiveConfig(): Promise<unknown>;
@@ -162,6 +163,15 @@ export type PilotPlanningOptions = {
 };
 
 export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlanningOptions): PilotPlanningServices {
+  return composePilotPlanning(host, options, async () =>
+    openRouterTurn(await readPilotOpenRouterKey(options.credentialFile, [
+      fileURLToPath(new URL('../..', import.meta.url)), process.cwd(), ...options.forbiddenCredentialRoots,
+    ])));
+}
+
+export function composePilotPlanning(host: PilotPlanningHost,
+  options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
+  prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
   const { plan: path, brief } = host;
   requirePilot(brief.content === brief.runId + '\n', 'pilot_brief');
   const artifact = pilotBriefEvidence(path, brief);
@@ -183,19 +193,25 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
       FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2 AND lane='g3'`, [scopeKey(path.scope), options.window]);
     const window = rows[0];
     requirePilot(window, 'pilot_planning_budget');
-    const grantPins = await Promise.all(([
-      ['effect.preplan_read', 'tool', launcherTool(route.provider).manifestId, 'reason'],
-      ['evidence.read', 'brain', brain, 'reason'],
-      ['evidence.export', 'brain', brain, 'verify'],
-    ] as const).map(async ([operation, kind, resourceId, purpose]) => {
+    const grantPins = ([
+      ['effect.preplan_read', 'tool', launcherTool(route.provider).manifestId, 'reason', 'read'],
+      ['evidence.read', 'brain', brain, 'reason', 'read'],
+      ['evidence.export', 'brain', brain, 'verify', 'export'],
+    ] as const).map(([operation, kind, resourceId, purpose, action]) => {
       const resource = { scope: path.scope, kind, resourceId };
-      const grant = await host.grant(context, { version: 1, operation, purpose, resource, correlationId: path.goalId });
-      requirePilot(grant, 'pilot_planning_grant');
+      const grant = host.plannerGrants[operation];
+      const builder = host.builderGrants[0]?.grantee;
+      requirePilot(grant && builder && sameSubject(grant.grantee, builder)
+        && sameScope(grant.granteeScope, path.scope) && canonicalDigest(grant.capability.resource) === canonicalDigest(resource)
+        && grant.capability.action === action && grant.capability.purpose === purpose
+        && (operation === 'evidence.read' || grant.capability.exportAllowed), 'pilot_planning_grant');
       return { operation, resource, grant };
-    }));
+    });
     for (const grant of host.builderGrants) await assertControlGrant(sql, grant);
-    const grants = [];
     for (const { operation, resource, grant } of grantPins) {
+      // Review checks the pinned worker grant for liveness without using it as the Owner's caller grant.
+      await permitted('pilot_planning_grant', () => assertControlGrant(sql, grant));
+      if (sameSubject(context.principal.subject, brief.owner)) continue;
       const binding = operation === 'evidence.export' ? tenantBinding(sql) : undefined;
       if (operation === 'evidence.export') {
         requirePilot(binding, 'pilot_planning_principal');
@@ -204,8 +220,9 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
       try {
         const result = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
           [scopeKey(path.scope), grant.grantId, grant.revision, grant.revokeEpoch, resource.kind, resource.resourceId, operation]);
-        requirePilot(result.rows.length === 1, 'pilot_planning_grant');
-        grants.push(GrantSchema.parse(result.rows[0]?.body));
+        const stored = GrantSchema.safeParse(result.rows[0]?.body);
+        requirePilot(result.rows.length === 1 && stored.success && canonicalDigest(stored.data) === canonicalDigest(grant),
+          'pilot_planning_grant');
       } finally {
         if (binding) await bindTenantSettings(sql, context, binding.request, binding.head, binding.deployment);
       }
@@ -218,7 +235,7 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
     return {
       effectiveConfigDigest: canonicalDigest({ registered, config: await options.effectiveConfig(), environmentId: host.environmentId,
         brief, evidence: artifact.evidence, origin: artifact.origin, skillDigest: options.skillDigest, authorModel, criticModel }),
-      grantSnapshotDigest: canonicalDigest([...host.builderGrants, ...grants]),
+      grantSnapshotDigest: canonicalDigest([...host.builderGrants, ...grantPins.map(({ grant }) => grant)]),
       budgetPolicyDigest: canonicalDigest({ ...window, starts_at: z.date().parse(window.starts_at).toISOString(),
         ends_at: z.date().parse(window.ends_at).toISOString(), reserve: reasoningApiReserveMicros(route),
         account: options.billingAccountId, costCenter: options.costCenterId }),
@@ -230,7 +247,8 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
     const collector = collectorFor(context);
     const { broker } = host.principal(context);
     return {
-      ...await broker.run(context, authRead, sql => resolveDigests(context, sql)),
+      ...await broker.run(context, sameSubject(context.principal.subject, brief.owner) ? ownerRead : authRead,
+        sql => resolveDigests(context, sql)),
       review: { requirements, ownerQuestions, readEvidence: critiqueEvidenceReader(collector) },
     };
   };
@@ -363,9 +381,7 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
         await store.pinEnvelope();
         let settled = await store.settle();
         if (!settled) {
-          const credit = await readPilotOpenRouterKey(options.credentialFile, [
-            fileURLToPath(new URL('../..', import.meta.url)), process.cwd(), ...options.forbiddenCredentialRoots,
-          ]);
+          const api = await prepareTurn();
           const invocationId = canonicalDigest({ path, kind: 'pilot-planner' });
           const invocation: UsageInvocation = {
             version: 1, invocationId, scope: path.scope, costCenterId: options.costCenterId, brainId: null, issueId: '331',
@@ -375,7 +391,6 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
           };
           const text = prompt(authority, request, output.items);
           requirePilot(Buffer.byteLength(text) <= MAX_PROMPT_BYTES, 'context_prompt_too_large');
-          const api = options.loopback ? openRouterLoopbackTurn(credit, options.loopback) : openRouterTurn(credit);
           const result = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path,
             taskId: request.envelope.task.path.taskId, revision: request.revision, envelopeDigest, manifestDigest, invocation,
             window: options.window, signal: request.signal, recheck, check: async head => Boolean(head.workflow_key

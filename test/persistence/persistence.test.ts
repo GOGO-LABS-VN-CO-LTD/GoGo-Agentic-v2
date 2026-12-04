@@ -564,7 +564,10 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
   const ledger = await Promise.all(migrations.map(async (name, index) => ({
     ordinal: index + 1, name, digest: sha256(await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8')),
   })));
-  const cuts = [['035', 33], ['036', 34], ['037', 35], ['046', 44], ['052', 50], ['053', 51], ['054', 52], ['055', 53], ['056', 54], ['057', 55], ['058', 56], ['059', 57]] as const;
+  const cuts = [
+    ['035', 33], ['036', 34], ['037', 35], ['046', 44], ['052', 50], ['053', 51], ['054', 52],
+    ['055', 53], ['056', 54], ['057', 55], ['058', 56], ['059', 57], ['060', 58], ['061', 59],
+  ] as const;
   for (const [cut, length] of cuts) {
     const approved = ledger.slice(0, length);
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`);

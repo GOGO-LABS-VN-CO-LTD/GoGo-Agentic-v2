@@ -3,9 +3,14 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { planBytes, sha256 } from '../../src/contracts/digests.ts';
-import { parsePilotDraft, readPilotOpenRouterKey, requirePilotCandidate } from '../../src/entry/g5-pilot-planning.ts';
-import { planAuthority } from '../contracts/fixtures.ts';
+import { canonicalDigest, planBytes, sha256 } from '../../src/contracts/digests.ts';
+import type { Grant } from '../../src/contracts/expansion.ts';
+import type { PilotPlanningHost } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import { createPilotPlanning, parsePilotDraft, readPilotOpenRouterKey, requirePilotCandidate } from '../../src/entry/g5-pilot-planning.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
+import { launcherTool } from '../../src/reasoning/routes.ts';
+import { authenticate, gogo, grant, hash, owner, planAuthority, planPath, start, end, worker } from '../contracts/fixtures.ts';
 
 void test('pilot draft parser rejects additional properties and alternative plans', () => {
   const { plan } = planAuthority();
@@ -59,6 +64,59 @@ void test('pilot candidate requires the exact canonical bytes and their digest',
     envelope), /invalid_candidate_digest/u);
   assert.throws(() => requirePilotCandidate({ plan, canonicalBytes, digest: sha256('different output') }, envelope),
     /invalid_candidate_digest/u);
+});
+
+void test('Owner reviews the pinned planner grants without resolving a caller model grant', async () => {
+  const direct = (grantId: string, kind: 'brain' | 'tool' | 'agent', resourceId: string, purpose: string, action: string) => {
+    const pinned = grant(worker, { version: 1, capabilityId: resourceId, purpose, action,
+      resource: { scope: gogo, kind, resourceId }, exportAllowed: kind !== 'agent' }, grantId);
+    assert.equal(pinned.kind, 'direct');
+    return pinned satisfies Extract<Grant, { kind: 'direct' }>;
+  };
+  const modelGrant = direct('planner', 'tool', launcherTool('openrouter').manifestId, 'reason', 'read');
+  const evidenceRead = direct('brief-read', 'brain', 'g5-pilot-planning', 'reason', 'read');
+  const evidenceExport = direct('brief-export', 'brain', 'g5-pilot-planning', 'verify', 'export');
+  const builder = direct('builder', 'agent', 'agent', 'execution', 'use');
+  const checked: unknown[] = [];
+  const revoked = new Set<unknown>();
+  const sql: Sql = { query(statement, args) {
+    const rows = statement.includes('reasoning_windows')
+      ? [{ window_id: 'pilot', starts_at: new Date(start), ends_at: new Date(end), max_calls: 1, openrouter_cap_micros: 425984, lane: 'g3' }]
+      : statement.includes('control_grant') ? [{ allowed: !revoked.has(args?.[1]) }]
+      : statement.includes('tool_manifests') ? [{ digest: hash }] : assert.fail(statement);
+    if (statement.includes('control_grant')) checked.push(args?.[1]);
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } };
+  const context = authenticate('owner');
+  const host: PilotPlanningHost = {
+    scope: gogo, environmentId: 'dev', plan: planPath, builderGrants: [builder],
+    plannerGrants: { 'effect.preplan_read': modelGrant, 'evidence.read': evidenceRead, 'evidence.export': evidenceExport },
+    brief: { runId: 'pilot', content: 'pilot\n', file: 'g5-proof.txt', baseSha: 'b'.repeat(40), repositoryId: 'repo',
+      createdAt: start, expiresAt: end, owner },
+    briefCurrent: () => Promise.resolve(true), approvalCurrent: () => Promise.resolve(true),
+    grant: () => assert.fail('Owner review resolved a caller grant'),
+    principal(caller) {
+      assert.equal(caller, context);
+      return {
+        broker: { run: (_caller, request, work) => {
+          assert.deepEqual(request, { purpose: 'command', action: 'read' });
+          return work(sql);
+        } },
+        gate: {} as ReturnType<PilotPlanningHost['principal']>['gate'],
+      };
+    },
+  };
+  const { authority } = createPilotPlanning(host, {
+    artifactPool: { connect: () => assert.fail('artifact access'), end: () => Promise.resolve() },
+    encryption: new ArtifactEncryption(() => assert.fail('decryption')), keyId: 'pilot-key', window: 'pilot',
+    costCenterId: 'pilot', billingAccountId: 'pilot', skillDigest: hash, credentialFile: '/unused',
+    forbiddenCredentialRoots: [], enabled: () => Promise.resolve(true), effectiveConfig: () => Promise.resolve({}),
+  });
+  const binding = await authority.resolvePlanDigests(context, planPath);
+  assert.equal(binding.grantSnapshotDigest, canonicalDigest([builder, modelGrant, evidenceRead, evidenceExport]));
+  assert.deepEqual(checked, [builder.grantId, modelGrant.grantId, evidenceRead.grantId, evidenceExport.grantId]);
+  revoked.add(modelGrant.grantId);
+  await assert.rejects(authority.resolvePlanDigests(context, planPath), /pilot_planning_grant/u);
 });
 
 void test('planner credential requires private directory, private file and the same non-symlink path', async t => {

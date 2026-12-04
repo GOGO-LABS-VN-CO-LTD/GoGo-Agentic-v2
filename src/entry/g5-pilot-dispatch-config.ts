@@ -70,7 +70,7 @@ export type PilotDispatchHost = PilotCustodyHost & {
   observer: ConnectionPool;
   provision(): Promise<ConnectionPool>;
   critiqueLedger(): Promise<{ reader: Pick<ConnectionBroker, 'run'>; writer: Pick<ConnectionBroker, 'run'> }>;
-  planning: Omit<PilotPlanningHost, 'grant' | 'approvalCurrent' | 'scope' | 'environmentId' | 'plan'> & {
+  planning: Omit<PilotPlanningHost, 'grant' | 'plannerGrants' | 'approvalCurrent' | 'scope' | 'environmentId' | 'plan'> & {
     approvalCurrent(approval: Approval, grant: DirectGrant): Promise<boolean>;
   };
   issuerSignature: NonNullable<PilotAttemptPorts['sign']>;
@@ -79,6 +79,7 @@ export type PilotDispatchHost = PilotCustodyHost & {
 export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'> & {
   brief: PilotBrief;
   builderGrants: readonly DirectGrant[];
+  plannerGrants: Readonly<Record<'effect.preplan_read' | 'evidence.read' | 'evidence.export', DirectGrant | undefined>>;
   briefCurrent(): Promise<boolean>;
   grant: IngressPolicy['grant'];
   approvalCurrent(approval: Approval): Promise<boolean>;

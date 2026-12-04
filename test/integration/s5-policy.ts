@@ -179,7 +179,7 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
   'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'goal_evidence_origins', 'leases',
+  'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -220,7 +220,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
     else if (name === 'goal_id') row[name] = goalId;
     else if (key === 'telegram_bindings.binding_id') row[name] = `${goalId}-telegram-binding${suffix}`;
-    else if (table === 'telegram_bindings' && name === 'environment_id') row[name] = fixtureDeployment.environmentId;
+    else if (['telegram_bindings', 'g5_readback_attestations'].includes(table) && name === 'environment_id') row[name] = fixtureDeployment.environmentId;
     else if (table === 'telegram_bindings' && name === 'bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';
     else if (key === 'telegram_bindings.chat_id') row[name] = '-2001';
     else if (key === 'telegram_bindings.topic_id') row[name] = '301';
@@ -487,6 +487,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
   // These tables grant SELECT and INSERT, but both policies require execution purpose. The matrix binds command.
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
+  g5_readback_attestations: rule(schedulerRead),
   // The named pilot logins are outside the v2_app principal matrix.
   g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.

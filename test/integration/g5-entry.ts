@@ -177,6 +177,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const agentGrant = grant(worker, { version: 1, capabilityId: 'g5-codex', purpose: 'execution', action: 'use', exportAllowed: false,
     resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } },
   cliReadback ? canonicalDigest({ path: pilotPath, action: 'use', kind: 'agent' }) : 'g5-codex-grant');
+  if (cliReadback) {
+    // reconcile reconstructs the pilot's initial grant reference when it verifies the manifest.
+    agentGrant.revision = 1;
+    agentGrant.revokeEpoch = 0;
+  }
   const controlGrant = grant(owner, { version: 1, capabilityId: 'g5-goal-control', purpose: 'execution', action: 'control',
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
   const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',

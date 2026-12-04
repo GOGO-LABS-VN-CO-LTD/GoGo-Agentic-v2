@@ -18,6 +18,16 @@ void test('CI builds its integration matrix from the shard registry', async t =>
   assert.ok(workflow.includes("fromJSON(needs.receipts.outputs.reused || '{}')[matrix.name]"));
   assert.match(workflow, /fail-fast: false/);
 
+  const shardSteps = jobSteps(workflow, 'integration-suite-linux');
+  for (const shard of integrationShards) {
+    const expected = shard.gate + ' (${{ env.CANDIDATE_SHA }})';
+    const matches = shardSteps.filter(step => step.name
+      ?.replace("${{ matrix.kind == 'g5' && matrix.gate || 'G5 integration' }}", shard.kind === 'g5' ? shard.gate : 'G5 integration')
+      .replace('${{ matrix.gate }}', shard.gate) === expected);
+    assert.equal(matches.length, 1, shard.name + ' must publish one uniquely named gate');
+    assert.equal(matches[0]?.if, `matrix.kind == '${shard.kind}' && steps.receipt.outputs.reused != 'true'`);
+  }
+
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const output = join(directory, 'github-output');
@@ -86,7 +96,7 @@ void test('#132 every integration shard runs on Blacksmith', () => {
 void test('E-07 CI requires a successful named PostgreSQL suite for each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
-  const step = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: postgres-gate\n';
+  const step = '      - name: Reject a skipped or empty integration run (${{ env.CANDIDATE_SHA }})\n        id: postgres-gate\n';
   const postgres = matrix?.split(step)[1]?.split('\n      - name:')[0];
   assert.match(postgres ?? '', /if: matrix\.kind == 'postgres' && steps.receipt.outputs.reused != 'true'/);
   const gate = postgres?.split('        run: |\n')[1];
@@ -127,7 +137,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
   assert.ok(matrix);
   assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
-  const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
+  const heading = '      - name: Temporal integration (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');
   assert.match(step, /if: matrix\.kind == 'temporal' && steps.receipt.outputs.reused != 'true'/);
@@ -187,7 +197,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
 void test('G5 CI gate requires every named suite, minimum and required case', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
-  const heading = '      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})\n        id: g5-gate\n';
+  const heading = '      - name: ${{ matrix.kind == \'g5\' && matrix.gate || \'G5 integration\' }} (${{ env.CANDIDATE_SHA }})\n        id: g5-gate\n';
   const step = matrix?.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected G5 gate step');
   assert.match(step, /if: matrix\.kind == 'g5' && steps.receipt.outputs.reused != 'true'/);

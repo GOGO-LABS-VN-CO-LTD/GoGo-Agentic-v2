@@ -403,6 +403,8 @@ hoặc stop đã được ghi nhận trước khi nâng.
 reconcile xong. Giữ nguyên 0056 để xử lý và đối chiếu lại trước khi áp dụng
 0057, kể cả khi migration được chạy qua `commission`.
 
+Trên 0058, nếu approval được chèn qua đường import/provision với ngữ cảnh thiếu quyền `command`, trigger bỏ qua bước ghi `superseded` cho claim của plan tổ tiên. Lease gate vẫn chặn claim cũ, kể cả khi readback còn hiển thị `active`.
+
 ## 6. Reconcile lease
 
 Nếu cần recovery, retry chính execution entry với cùng request. Entry

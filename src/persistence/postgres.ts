@@ -329,7 +329,8 @@ const recovery054Migrations = [...recovery053Migrations, '0054_g5_worker_key_pin
 const recovery055Migrations = [...recovery054Migrations, '0055_g5_attempt_cancellation.sql'] as const;
 const recovery056Migrations = [...recovery055Migrations, '0056_scheduler_claim_expiry.sql'] as const;
 const recovery057Migrations = [...recovery056Migrations, '0057_scheduler_claim_lifecycle.sql'] as const;
-export const migrations = recovery057Migrations;
+const recovery058Migrations = [...recovery057Migrations, '0058_scheduler_claim_supersession.sql'] as const;
+export const migrations = recovery058Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -471,6 +472,11 @@ const recovery057Manifest: ReadonlyMap<string, string> = new Map([
   ['0057_scheduler_claim_lifecycle.sql', 'cf7c6d05683cd4e7b3e52d7ef3000c81f83f39d7b718a9b02865882cfbf05541'],
 ]);
 
+const recovery058Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery057Manifest,
+  ['0058_scheduler_claim_supersession.sql', 'a5f222aa2562b1f51da1f4cae2ba2f730855dafcb17799de613b7dcd1a98c564'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -493,6 +499,7 @@ const registryRecoveryCuts = {
   'recovery/055': { names: recovery055Migrations, manifest: recovery055Manifest, failure: 'recovery_055' },
   'recovery/056': { names: recovery056Migrations, manifest: recovery056Manifest, failure: 'recovery_056' },
   'recovery/057': { names: recovery057Migrations, manifest: recovery057Manifest, failure: 'recovery_057' },
+  'recovery/058': { names: recovery058Migrations, manifest: recovery058Manifest, failure: 'recovery_058' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

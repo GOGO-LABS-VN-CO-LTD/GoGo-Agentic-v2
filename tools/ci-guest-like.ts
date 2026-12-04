@@ -466,7 +466,11 @@ function main(protectedPath: string, candidatePath: string, head: string) {
         unsuccessful = true;
       }
     }
-    if (unsuccessful) process.exitCode = 1;
+    if (unsuccessful) {
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`guest-like ${roster.length}/${roster.length} slots PASS`);
   } catch (error) {
     for (const { slot } of roster) {
       console.error(`${slot} BLOCKED: preparation failed (${error instanceof Error ? error.message : String(error)})`);

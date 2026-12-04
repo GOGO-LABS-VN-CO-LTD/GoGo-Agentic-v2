@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
@@ -257,18 +258,29 @@ if (args[0] === 'stat') {
       },
     });
   };
+  const slotArgs = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] run argv (.+)$/gm)]
+    .map(([, slot, argv]) => {
+      assert.ok(slot && argv);
+      return { slot, args: JSON.parse(argv) as string[] };
+    });
   const full = run('full');
   await t.test('KVM unavailable blocks only VM slots without daemon fallback', () => {
     assert.deepEqual(guestEvents(), []);
     assert.equal(full.status, 1, full.stderr);
+    assert.doesNotMatch(full.stdout, /^guest-like \d+\/\d+ slots PASS$/m);
     assert.deepEqual([...full.stderr.matchAll(/^(\S+) BLOCKED: KVM preparation did not complete$/gm)]
       .map(([, slot]) => slot), guestSlots);
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('four offline VM callers use their pinned image, script and receipt at the candidate head', () => {
+  await t.test('guest-like runs the full ten-slot TA roster with four pinned offline VM callers', () => {
     const result = run('full', '', 'true');
     assert.equal(result.status, 0, result.stderr);
+    const { roster } = policySchema.parse(JSON.parse(readFileSync(
+      join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
+    )));
+    assert.equal(roster.length, 10);
+    assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
     assert.deepEqual([...result.stdout.matchAll(/^\[(integration-\S+)\] # script (\S+)$/gm)]
@@ -278,8 +290,13 @@ if (args[0] === 'stat') {
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
     ]);
-    assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot).sort(),
-      ['v2', ...guestSlots, ...daemonSlots].sort());
+    assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
+      roster.map(({ slot }) => slot));
+    assert.deepEqual(
+      slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
+      roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
+    );
+    assert.match(result.stdout, /^guest-like 10\/10 slots PASS$/m);
     for (const slot of guestSlots) {
       const markers = slot === 'integration-g5-stop' ? ' g5-fixture=ok g5-residue=ok' : '';
       assert.ok(result.stdout.includes(`${slot} qcow2_sha256=${guestDigest}\n`), slot);
@@ -357,11 +374,6 @@ if (args[0] === 'stat') {
   assert.doesNotMatch(symlink.stdout, /^\[integration-(?!temporal-lifecycle\])/m);
   for (const slot of daemonSlots) assert.ok(full.stdout.includes(`[${slot}] runtime directory mounted\n`), slot);
 
-  const slotArgs = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] run argv (.+)$/gm)]
-    .map(([, slot, argv]) => {
-      assert.ok(slot && argv);
-      return { slot, args: JSON.parse(argv) as string[] };
-    });
   const tmpfsMounts = (args: string[]) => args.filter((_, index) => args[index - 1] === '--tmpfs');
   await t.test('v2 uses one executable /tmp for the shim, SWC and check', () => {
     const { args } = slotArgs(full.stdout).find(({ slot }) => slot === 'v2') ?? assert.fail('missing v2');

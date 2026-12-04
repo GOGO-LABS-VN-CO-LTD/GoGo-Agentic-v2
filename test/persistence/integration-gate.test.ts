@@ -272,9 +272,12 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   const directory = await mkdtemp(join(tmpdir(), 'integration-roster-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const mock = join(directory, 'fetch.mjs');
-  await writeFile(mock, `const details = JSON.parse(process.env.DETAILS);
+  await writeFile(mock, `const details = JSON.parse(process.env.JOB_DETAILS);
+  const realTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) => realTimeout(callback, delay === 60_000 ? 0 : delay, ...args);
   globalThis.fetch = async url => {
-    if (url === 'https://ci.invalid/repos/test/repo/actions/jobs/321') {
+    if (url === 'https://ci.invalid/repos/test/repo/actions/jobs/77') {
+      if (!details.length) throw new Error('Unexpected job detail lookup');
       return Response.json(details.shift());
     }
     const match = /^https:\\/\\/ci\\.invalid\\/repos\\/test\\/repo\\/actions\\/runs\\/42\\/attempts\\/(\\d+)\\/jobs\\?per_page=100$/.exec(url);
@@ -299,8 +302,8 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   const missing = complete.filter(job => job !== brain);
   assert.equal(complete.length - missing.length, 1);
   const run = (script: string, attempts: (typeof complete)[], options: {
-    details?: object[];
     reused?: Record<string, boolean>;
+    details?: readonly object[];
     matrix?: { include: readonly { name: string; gate: string }[] };
   } = {}) => {
     const result = spawnSync('bash', ['-ec', script], {
@@ -312,7 +315,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
         REUSED: JSON.stringify(options.reused ?? {}),
         NODE_OPTIONS: `--import=${pathToFileURL(mock).href}`,
         FIXTURE: JSON.stringify(attempts),
-        DETAILS: JSON.stringify(options.details ?? []),
+        JOB_DETAILS: JSON.stringify(options.details ?? []),
       },
     });
     assert.ifError(result.error);
@@ -333,18 +336,6 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   fail(run(fullGate, [[scope, ...missing, shardJob(surplus)]]), /Unexpected integration shard: integration-surplus/);
   pass(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }], [brain]]));
   fail(run(fullGate, [firstRun, [scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
-
-  await t.test('#284 incomplete step metadata must resolve to the same job and candidate gate', () => {
-    const detail = { ...brain, id: 321, run_id: 42, run_attempt: 1 };
-    const attempts = [[scope, ...missing, { ...detail, steps: [] }]];
-    pass(run(fullGate, attempts, { details: [{ ...detail, steps: [] }, detail] }));
-    for (const invalid of [
-      { ...detail, id: 322 }, { ...detail, name: 'integration-postgres-a' },
-      { ...detail, run_id: 43 }, { ...detail, run_attempt: 2 }, { ...detail, conclusion: 'failure' },
-      { ...detail, steps: [] }, { ...detail, steps: [passed(`Temporal integration (${'b'.repeat(40)})`)] },
-      { ...detail, steps: [{ ...brain.steps[0], conclusion: 'skipped' }] },
-    ]) fail(run(fullGate, attempts, { details: [invalid, invalid] }), /Missing successful gate/);
-  });
 
   await t.test('#314 both PostgreSQL replacements are required with the unsplit protected registry', () => {
     const postgres = integrationShards.filter(shard => shard.kind === 'postgres');
@@ -368,6 +359,16 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     const withSteps = (...steps: typeof brain.steps) => [[scope, ...missing, { ...brain, steps }]];
     const skipped = withSteps({ ...gate, conclusion: 'skipped' });
     const noGate = /Missing successful gate for integration-temporal-brain/;
+    const summary = { ...brain, id: 77, steps: [passed('Check Docker on the runner')] };
+    const summaries = [[scope, ...missing, summary]];
+    const detail = { ...brain, id: 77, run_id: 42 };
+    const noSteps = { ...detail, status: 'in_progress', conclusion: null, steps: null };
+    const pending = { ...detail, steps: [{ ...gate, status: 'in_progress', conclusion: null }] };
+    pass(run(fullGate, summaries, { details: [noSteps, pending, detail] }));
+    const wrongGate = { ...detail, steps: [passed(`Other gate (${sha})`)] };
+    fail(run(fullGate, summaries, { details: Array.from({ length: 20 }, () => wrongGate) }), noGate);
+    fail(run(fullGate, summaries, { details: [{ ...detail, id: 78 }] }), /job identity/);
+    fail(run(fullGate, summaries, { details: [{ ...detail, conclusion: 'failure' }] }), /shard did not pass/);
     fail(run(fullGate, skipped), noGate);
     fail(run(fullGate, withSteps()), noGate);
     fail(run(fullGate, withSteps({ ...gate, name: gate.name.replace(sha, 'b'.repeat(40)) })), noGate);

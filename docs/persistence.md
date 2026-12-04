@@ -2,7 +2,14 @@
 
 ## Running the checks
 
-The `integration-postgres` job runs the PostgreSQL and pgvector suite on Blacksmith Linux for PR heads and pushes to `develop` or `master`. E-07 requires at least 42 passing database cases in the named suite and zero failures, skips or TODOs. Run the same suite from the repository root on DEV with Node 22.22.2 and npm 10.9.7.
+The CI integration matrix runs two PostgreSQL slots on Blacksmith Linux when integration is selected for PR heads or pushes to `develop` or `master`.
+
+| CI slot | Focused command | Minimum passing database cases in the named suite |
+| --- | --- | ---: |
+| `integration-postgres-a` | `npm run test:it:a` | 42 (PostgreSQL + pgvector persistence and restore, E-07) |
+| `integration-postgres-b` | `npm run test:it:b` | 11 (PostgreSQL G5 cancellation and publication) |
+
+Each slot requires zero failures, skips or TODOs. The aggregate command `npm run test:it` still runs both suites serially in CI or locally. Run it from the repository root on DEV with Node 22.22.2 and npm 10.9.7.
 
 ```sh
 npm run test:it

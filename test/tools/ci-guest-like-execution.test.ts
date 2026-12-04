@@ -152,14 +152,16 @@ if (args[0] === 'run' && gate) {
   console.log('TAP namespace ' + network.slice('--network=container:'.length));
   const checkout = mounts.find(mount => mount.endsWith(',dst=/checkout,readonly')).split(',')[1].slice(4);
   const runtime = join(dirname(checkout), 'docker-runtime');
-  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-postgres') {
+  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-postgres-a') {
     const socket = join(runtime, 'docker.sock');
     unlinkSync(socket);
     symlinkSync('missing-fixture', socket);
   }
   if (mounts.includes('type=bind,src=' + runtime + ',dst=/run/user/1000,readonly') &&
       !mounts.some(mount => mount.includes('dst=/run/user/1000/docker.sock'))) console.log('runtime directory mounted');
-  const count = gate.minimum - Number(process.env.GUEST_TEST_TAP === 'short' && gate.slot === 'integration-postgres');
+  const short = (process.env.GUEST_TEST_TAP === 'short' && gate.slot === 'integration-postgres-a') ||
+  (process.env.GUEST_TEST_TAP === 'short-b' && gate.slot === 'integration-postgres-b');
+  const count = gate.minimum - Number(short);
   const cases = Array.from({ length: count }, (_, i) =>
     'await t.test(' + JSON.stringify(i === 0 && process.env.GUEST_TEST_TAP !== 'missing' ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i) + ', () => {});').join('');
@@ -222,7 +224,7 @@ if (args[0] === 'stat') {
   assert.match(full.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
   assert.doesNotMatch(full.stdout, /^\[integration-g5-stop\] run argv/m);
   assert.equal(full.status, 1, full.stderr);
-  assert.equal(full.stdout.match(/^integration-.+ PASS$/gm)?.length, 7);
+  assert.equal(full.stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
   for (const [name, measurements] of [
     ['legacy receipt', ''],
     ['missing fixture marker', ' g5-residue=ok'],
@@ -243,22 +245,22 @@ if (args[0] === 'stat') {
       }
     });
   }
-  for (const [tap, slot] of [['short', 'integration-postgres'], ['missing', 'integration-launcher']] as const) {
+  for (const [tap, slot] of [['short', 'integration-postgres-a'], ['short-b', 'integration-postgres-b'], ['missing', 'integration-launcher']] as const) {
     const result = run(tap);
     assert.equal(result.status, 1, result.stderr);
     assert.ok(result.stderr.includes(`${slot} FAIL: Suite observation did not satisfy the policy`), result.stderr);
   }
   const online = run('online');
   assert.equal(online.status, 1, online.stderr);
-  assert.match(online.stderr, /integration-postgres BLOCKED: .*daemon disconnect failed/);
+  assert.match(online.stderr, /integration-postgres-a BLOCKED: .*daemon disconnect failed/);
   assert.match(online.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
   assert.doesNotMatch(online.stdout, /^\[integration-/m);
   const symlink = run('symlink');
   assert.equal(symlink.status, 1, symlink.stderr);
-  assert.match(symlink.stdout, /^integration-postgres PASS$/m);
-  assert.match(symlink.stderr, /^integration-temporal-lifecycle BLOCKED: .*socket/m);
-  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!postgres\])/m);
-  assert.match(full.stdout, /^\[integration-postgres\] runtime directory mounted$/m);
+  assert.match(symlink.stdout, /^integration-postgres-a PASS$/m);
+  assert.match(symlink.stderr, /^integration-postgres-b BLOCKED: .*socket/m);
+  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!postgres-a\])/m);
+  assert.match(full.stdout, /^\[integration-postgres-a\] runtime directory mounted$/m);
 
   const slotArgs = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] run argv (.+)$/gm)]
     .map(([, slot, argv]) => {
@@ -277,7 +279,7 @@ if (args[0] === 'stat') {
   await t.test('only the launcher slot mounts a private Docker CLI directory', () => {
     const assertDockerMounts = (stdout: string, home: string) => {
       const slots = slotArgs(stdout).filter(({ slot }) => slot.startsWith('integration-'));
-      assert.equal(slots.length, 7);
+      assert.equal(slots.length, 8);
       for (const { slot, args } of slots) {
         const mounts = ['/tmp:rw,nosuid,nodev,mode=1777'];
         if (slot === 'integration-launcher') {
@@ -293,13 +295,13 @@ if (args[0] === 'stat') {
     assertDockerMounts(override.stdout, '/home/runner');
   });
 
-  await t.test('only test:it traces the real Telegram caller without a wrapper', () => {
+  await t.test('only test:it:a traces the real Telegram caller without a wrapper', () => {
     const slots = slotArgs(full.stdout);
     assert.deepEqual(slots.filter(({ args }) => args.includes('V2_TELEGRAM_PROCESS_TRACE=1')).map(({ slot }) => slot),
-      ['integration-postgres']);
-    const postgres = slots.find(({ slot }) => slot === 'integration-postgres')?.args ?? assert.fail('missing postgres');
+      ['integration-postgres-a']);
+    const postgres = slots.find(({ slot }) => slot === 'integration-postgres-a')?.args ?? assert.fail('missing postgres');
     const command = postgres.slice(postgres.indexOf('-i') + 1).filter(arg => !/^[A-Z_][A-Z_0-9]*=/.test(arg));
-    assert.deepEqual(command, ['npm', '--ignore-scripts', 'run', '--silent', 'test:it']);
+    assert.deepEqual(command, ['npm', '--ignore-scripts', 'run', '--silent', 'test:it:a']);
   });
 
   for (const [scenario, diagnostic] of [
@@ -329,8 +331,8 @@ if (args[0] === 'stat') {
     const namespace = stdout.match(/^\[daemon offline\] probe namespace (\S+)$/m)?.[1];
     assert.ok(namespace);
     assert.deepEqual([...stdout.matchAll(/^\[integration-.+\] TAP namespace (\S+)$/gm)].map(match => match[1]),
-      Array(7).fill(namespace));
-    assert.equal(stdout.match(/^integration-.+ PASS$/gm)?.length, 7);
+      Array(8).fill(namespace));
+    assert.equal(stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
   };
   await t.test('daemon accepts loopback with addresses in the namespace shared by all TAP callers', () => {
     assertProbe(full.stdout);
@@ -371,7 +373,7 @@ if (args[0] === 'stat') {
       assertProbe(result.stdout);
       assert.ok(result.stdout.includes(`[daemon offline] ${measurement} ${diagnostic}`), result.stdout);
       assert.ok(result.stdout.includes(`[daemon offline] ${measurement} verdict=${verdict}\n`), result.stdout);
-      assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 7);
+      assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 8);
       assert.doesNotMatch(result.stdout, /^\[integration-/m);
     });
   }

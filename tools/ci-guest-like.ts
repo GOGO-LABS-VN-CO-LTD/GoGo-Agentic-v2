@@ -164,7 +164,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
     ...(v2 ? ['TMPDIR=/tmp'] : []),
-    ...(slot && script === 'test:it' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
+    ...(slot && script === 'test:it:a' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];

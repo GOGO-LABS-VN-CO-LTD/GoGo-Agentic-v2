@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # GOGO-82 PR 3: builds the trusted-admission guest qcow2 on the runner from inputs.lock.json.
-# Usage: build.sh <repo-root> <work-dir> <out-dir> [extra-lock-dir]
+# Usage: build.sh <repo-root> <work-dir> <out-dir> [extra-lock-dir] (DEFER_GUEST_IMAGE_REPORTS=1 runs reports separately)
 # Every input is verified (sha256 + signature) before use; nothing from a candidate PR is executed.
 # Output: <out-dir>/guest.qcow2 (never an Actions artifact) and <out-dir>/evidence/ (artifact).
 set -euo pipefail
@@ -19,7 +19,7 @@ evidence="$out/evidence"
 dl="$work/download"
 payload="$work/payload"
 bin="$work/bin"
-rm -rf "$dl" "$payload" "$bin" "$work/cidata" "$work/vmout" "$work/cache"
+rm -rf "$dl" "$payload" "$bin" "$work/cidata" "$work/vmout" "$work/cache" "$work/report-locks"
 mkdir -p "$out" "$evidence/sbom" "$dl" "$payload/debs" "$payload/npm/0" "$bin" "$work/cidata" "$work/vmout" "$work/cache"
 export XDG_CACHE_HOME="$work/cache" GRYPE_DB_CACHE_DIR="$work/cache/grype-db" SYFT_CHECK_FOR_APP_UPDATE=false GRYPE_CHECK_FOR_APP_UPDATE=false
 
@@ -126,21 +126,6 @@ for tool in syft grype; do
 done
 echo '::endgroup::'
 
-echo '::group::SBOMs of the four test images and the cached lockfiles'
-mkdir -p "$evidence/sbom/images" "$evidence/sbom/npm"
-while read -r ref; do
-  name=${ref%%:*}
-  "$bin/syft" scan "registry:$name@${ref##*@}" --platform linux/amd64 --source-name "$ref" -q \
-    -o "spdx-json=$evidence/sbom/images/${name//\//_}.spdx.json"
-done < <(lock '.images[].ref')
-for dir in "${lock_dirs[@]}"; do
-  lock_sha=$(sha256sum "$dir/package-lock.json" | cut -d' ' -f1)
-  "$bin/syft" scan "dir:$dir" --source-name "package-lock-${lock_sha:0:12}" -q \
-    -o "spdx-json=$evidence/sbom/npm/package-lock-${lock_sha:0:12}.spdx.json"
-done
-rm -rf "$work/cache/syft"
-echo '::endgroup::'
-
 echo '::group::Payload and NoCloud seed'
 install -m 0755 "$bin/syft" "$payload/syft"
 install -m 0644 "$here/provision.sh" "$here/admission-supervisor.service" "$here/99-admission-ttyS1.rules" \
@@ -214,6 +199,7 @@ echo '::group::Standalone compressed qcow2'
 rm -f "$out/guest.qcow2"
 qemu-img convert -c -O qcow2 "$work/work.qcow2" "$out/guest.qcow2"
 rm -f "$work/work.qcow2" "$work/out.raw" "$work/cidata.iso" "$work/payload.iso"
+mv "$payload/npm" "$work/report-locks"
 rm -rf "$payload"
 qemu-img check "$out/guest.qcow2"
 info=$(qemu-img info --output=json "$out/guest.qcow2")
@@ -224,19 +210,9 @@ bytes=$(stat -c %s "$out/guest.qcow2")
 image_sha=$(sha256sum "$out/guest.qcow2" | cut -d' ' -f1)
 echo '::endgroup::'
 
-echo '::group::grype (report only; the Owner applies the CVE threshold at step B)'
-"$bin/grype" db update -q
-"$bin/grype" db status -o json > "$evidence/grype-db.json"
-mkdir -p "$evidence/grype"
-while IFS= read -r -d '' sbom; do
-  "$bin/grype" "sbom:$sbom" -q -o json > "$evidence/grype/$(basename "$sbom" .spdx.json).json"
-done < <(find "$evidence/sbom" -name '*.spdx.json' -print0 | sort -z)
-for report in "$evidence"/grype/*.json; do
-  jq --arg name "$(basename "$report" .json)" \
-    '{ ($name): ([.matches[].vulnerability.severity] | group_by(.) | map({ (.[0]): length }) | add // {}) }' "$report"
-done | jq -s 'add' > "$evidence/grype-summary.json"
-rm -rf "$work/cache"
-echo '::endgroup::'
+if [[ ${DEFER_GUEST_IMAGE_REPORTS:-0} != 1 ]]; then
+  bash "$here/reports.sh" "$repo" "$work" "$out"
+fi
 
 built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 jq -n --arg builtAt "$built_at" --arg sha256 "$image_sha" --argjson bytes "$bytes" \

@@ -29,6 +29,7 @@ import { isDispatchableGoalHead, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
 import type { PilotConfig } from './g5-pilot.ts';
+import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
@@ -50,7 +51,7 @@ export const pilotDispatchSchema = z.strictObject({
 }, { path: ['grantExpiresAt'], message: 'Builder grant lifetime must be positive and at most 24 hours' });
 type DirectGrant = Extract<Grant, { kind: 'direct' }>;
 
-export function pilotPlanPath(config: PilotConfig, runId: string): PlanPath {
+export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string): PlanPath {
   const { scope } = config;
   const goalId = 'g5-' + canonicalDigest({ scope, runId });
   return { scope, goalId, planId: goalId + '-plan' };
@@ -64,6 +65,7 @@ type Identity = PilotIdentity;
 export type Host = {
   resolve(role: 'owner' | 'worker'): Promise<Identity>;
   control(): Promise<ConnectionPool>;
+  readRemote?: ControlReadback;
   recovery(): Promise<ConnectionPool>;
   journal: FileDenialJournal;
   observer: ConnectionPool;
@@ -292,13 +294,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           return readReceipt(settings, previous, pilotTarget, sql);
         }));
         if (verb === 'receipt') return receipt;
-        requirePilot(runtime.attempt?.readRemote, 'remote_readback_unavailable');
-        const readRemote = runtime.attempt.readRemote;
+        // Commissioned deployments keep their signed token authority.
+        const readRemote = usesDeployment ? runtime.attempt?.readRemote : host.readRemote ?? runtime.attempt?.readRemote;
+        requirePilot(readRemote, 'remote_readback_unavailable');
         if (stored.legacy) {
           const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
           return { ...receipt, ref };
         }
-        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, readRemote,
+        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, readRemote, config.environmentId,
           async work => new ConnectionBroker(await host.control(), host.journal, true, config).run(context, executionRead, work)));
       }
     }

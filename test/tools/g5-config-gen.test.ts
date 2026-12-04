@@ -45,6 +45,7 @@ function decisions(root: string) {
       control: path('control.dsn'), app: path('app.dsn'), recovery: path('recovery.dsn'), verifier: path('verifier.dsn'),
       doctor: path('doctor.dsn'),
     },
+    githubReadbackTokenFile: path('github-readback.token'),
     custody: { directory: path('journal'), witness: path('witness/head.json'), keyFile: path('journal.hmac') },
     inventory: { signature: path('inventory.sig') },
     temporal: {
@@ -99,6 +100,9 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
   const [commission, doctor, pilot] = await Promise.all(['commission.json', 'doctor.json', 'pilot.json']
     .map(async name => configSchema.parse(await readJson(name))));
   assert.ok(commission && doctor && pilot);
+  assert.equal(pilot.githubReadbackTokenFile, chosen.githubReadbackTokenFile);
+  assert.equal(commission.githubReadbackTokenFile, undefined);
+  assert.equal(doctor.githubReadbackTokenFile, undefined);
   const expectedPolicy = operations.map(([operationId, channel, role, purpose, resourceKinds]) => ({
     ...OPERATION_REGISTRY.find(row => row.operationId === operationId)!, channels: [channel], roles: [role],
     purposes: [purpose], resourceKinds,
@@ -127,10 +131,10 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
       });
     }
   }
-  const { app, doctor: doctorDsn, control, recovery } = chosen.database;
+  const { app, doctor: doctorDsn, control, recovery, provision } = chosen.database;
   assert.deepEqual(commission.database, chosen.database);
   assert.deepEqual(doctor.database, { app, doctor: doctorDsn });
-  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery });
+  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery, provision });
   for (const [store, version] of [['persistence', '1.19'], ['visibility', '1.14']] as const) {
     assert.deepEqual(commission.temporal[store], { version, passwordFile: chosen.temporal[store].passwordFile });
     assert.deepEqual(doctor.temporal[store], { version, probePasswordFile: chosen.temporal[store].probePasswordFile });

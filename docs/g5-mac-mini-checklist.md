@@ -78,6 +78,7 @@ toàn bộ giá trị trong dấu `<...>` bằng quyết định đã xác minh,
     "control": "<control-dsn-path>", "app": "<app-dsn-path>", "recovery": "<recovery-dsn-path>",
     "verifier": "<verifier-dsn-path>", "doctor": "<doctor-dsn-path>"
   },
+  "githubReadbackTokenFile": "<control-github-readback-token-path>",
   "custody": { "directory": "<journal-dir>", "witness": "<witness-path>", "keyFile": "<hmac-key-path>" },
   "inventory": { "signature": "<inventory-signature-path>" },
   "temporal": {
@@ -116,6 +117,14 @@ export COMMISSION_CONFIG="$G5_CONFIG_DIR/commission.json"
 export DOCTOR_CONFIG="$G5_CONFIG_DIR/doctor.json"
 export G5_PILOT_CONFIG="$G5_CONFIG_DIR/pilot.json"
 ```
+
+Generator ghi DSN `provision` vào `pilot.json` để production dispatch
+preload tạo execution binding. Với preload này, cấp bundle chỉ đọc qua
+`G5_GITHUB_READ_TOKEN_FILE` theo [runbook §5](g5-host-runbook.md#5-chạy-replay-và-lấy-receipt)
+và bỏ trường `githubReadbackTokenFile` khỏi decisions JSON. Với các port
+cấu hình trực tiếp, generator đưa đường dẫn đó vào `pilot.json`. Custodian
+đặt token chỉ đọc của sandbox trong file thuộc `gogo-runtime`, mode `0600`,
+ngoài worktree và vùng worker có thể đọc.
 
 ### Ký và bàn giao artifact
 

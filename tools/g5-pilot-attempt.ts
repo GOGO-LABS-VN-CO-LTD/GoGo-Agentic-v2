@@ -33,6 +33,7 @@ import { permitted, PilotBlocked, pilotTarget, requirePilot } from './g5-pilot-d
 
 export type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
+export type ControlReadback = NonNullable<PilotAttemptPorts['readRemote']>;
 
 type Settings = NonNullable<PilotConfig['dispatch']>;
 // The original v1 bytes are accepted only for receipt/reconcile readback.
@@ -499,7 +500,7 @@ export async function readReceipt(settings: { attempt?: ReceiptSettings | undefi
 }
 
 export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
-  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: NonNullable<PilotAttemptPorts['readRemote']>) {
+  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: ControlReadback) {
   const write = manifest.request.write!;
   const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
   const ref = 'refs/heads/g5/' + key;
@@ -513,13 +514,14 @@ export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, man
 }
 
 export async function reconcileAttempt(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
-  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: NonNullable<PilotAttemptPorts['readRemote']>,
+  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: ControlReadback, environmentId: string,
   writer: (work: (sql: Sql) => Promise<void>) => Promise<void>) {
   const { ref, key, readbackDigest } = await verifyRemoteReceipt(settings, manifest, target, receipt, readRemote);
   const { request } = manifest;
   await writer(async sql => {
-    const { rows } = await sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
-      [request, canonicalDigest(request), key, canonicalDigest(receipt.published), readbackDigest, manifest.approvalGrantPolicyVersion]);
+    const { rows } = await sql.query('SELECT v2.attest_g5_readback($1,$2,$3,$4,$5,$6,$7,$8) AS completed',
+      [1, environmentId, request, canonicalDigest(request), key, canonicalDigest(receipt.published),
+        readbackDigest, manifest.approvalGrantPolicyVersion]);
     requirePilot(rows[0]?.completed === true, 'claim_completion_denied');
   });
   return { ...receipt, ref };

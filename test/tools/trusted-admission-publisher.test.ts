@@ -2327,7 +2327,7 @@ void test('pubmm F-02 a newer LIST denial blocks confirmation by a stale GET suc
   assert.deepEqual(observations, [['GET', 3], ['LIST', 4], ['GET', 3]]);
   const canonical = await get(id);
   assert.equal(canonical.conclusion, 'failure');
-  assert.ok(decisionOf(canonical).generation >= 4);
+  assert.equal(decisionOf(canonical).generation, 5);
   const done = (await readOps(ctx)).at(-1)?.op;
   assert.ok(done?.type === 'done');
   assert.deepEqual(done.decision, decisionOf(canonical));

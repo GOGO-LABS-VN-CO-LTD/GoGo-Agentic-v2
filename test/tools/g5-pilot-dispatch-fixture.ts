@@ -119,7 +119,8 @@ const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests: () => assert.fail('unexpected plan construction') },
-  planInputs: () => assert.fail('unexpected plan construction'), attestPlan: () => assert.fail('unexpected plan write'),
+  planCandidate: () => assert.fail('unexpected plan construction'),
+  validateCandidate: () => assert.fail('unexpected plan validation'), attestPlan: () => assert.fail('unexpected plan write'),
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
   attempt: {
     provision: (binding: ExecutionIsolation) => { isolation = binding; return Promise.resolve(); },

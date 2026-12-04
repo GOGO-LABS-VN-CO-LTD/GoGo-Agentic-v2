@@ -45,7 +45,11 @@ function apiFailure(stage: FailureStage, httpStatus: number | null, exitCode: 0 
   return { ...launchFailure(exitCode, '', kind), openRouter: { httpStatus, stage } };
 }
 
-export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiTurn {
+export function openRouterTurn(key: string, fetcher: typeof fetch = fetch, loopback?: URL): ApiTurn {
+  const endpoint = loopback?.href ?? openRouterEndpoint;
+  if (loopback && (loopback.protocol !== 'http:' || loopback.hostname !== '127.0.0.1'
+      || !loopback.port || loopback.pathname !== '/api/v1/chat/completions' || loopback.search || loopback.hash
+      || loopback.username || loopback.password)) throw new Error('invalid_openrouter_test_route');
   if (!key.trim()) throw new Error('openrouter_key_required');
   return async (role, prompt, signal) => {
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('context_prompt_too_large');
@@ -57,7 +61,7 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
     });
     let response: Response;
     try {
-      response = await fetcher(openRouterEndpoint, {
+      response = await fetcher(endpoint, {
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify(openRouterRequestBody(route, {
@@ -123,4 +127,8 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
     receipt.failure = apiFailure('parse', httpStatus, 0);
     return { receipt, proposal: undefined, billedUsd };
   };
+}
+
+export function openRouterLoopbackTurn(key: string, endpoint: URL): ApiTurn {
+  return openRouterTurn(key, undefined, endpoint);
 }

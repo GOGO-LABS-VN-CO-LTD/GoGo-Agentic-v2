@@ -199,3 +199,19 @@ export async function scopedGoalCli<Credential>(ingress: Pick<GoalIngress, 'oper
   const context = await principals.resolve(credential, scope);
   return ingress.operatorCli(context, argv.slice(2), writeLine);
 }
+
+// Fresh-goal planning uses the committed create cursor as its Temporal fence.
+export function pilotPlanningFence(client: Client) {
+  const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection,
+    queryRejectCondition: 'NOT_OPEN' });
+  return async (goal: string, lineage: string, sequence: number, token: string) => {
+    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
+      workflows.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY)).catch(() => null);
+    const state = snapshotSchema.safeParse(result).data;
+    return state?.goal === goal && state.lineage === lineage && state.phase === 'intake'
+      && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
+      && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending
+      && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
+        && !state.recovery.readback && !state.recovery.through));
+  };
+}

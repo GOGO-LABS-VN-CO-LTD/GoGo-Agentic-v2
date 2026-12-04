@@ -4,8 +4,9 @@ import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writ
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { canonicalDigest } from '../src/contracts/digests.ts';
-import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema, type PlanVersion } from '../src/contracts/domain.ts';
+import type { PlanCandidate } from '../src/planning/candidates.ts';
+import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
+import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
@@ -61,13 +62,17 @@ function privateFile(stat: Awaited<ReturnType<typeof lstat>>) {
   return stat.isFile() && stat.uid === process.getuid?.() && (Number(stat.mode) & 0o7777) === 0o600 && stat.nlink === 1;
 }
 
-async function readJson(path: string): Promise<unknown> {
+async function readPrivateFile(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
     requirePilot(privateFile(stat) && stat.size <= 256 * 1024, 'attempt_file_custody');
-    return JSON.parse(await file.readFile('utf8'));
+    return file.readFile();
   } finally { await file.close(); }
+}
+
+async function readJson(path: string): Promise<unknown> {
+  return JSON.parse((await readPrivateFile(path)).toString('utf8'));
 }
 
 async function checkDirectory(path: string) {
@@ -110,12 +115,12 @@ async function withAttemptLock<T>(directory: string, work: () => Promise<T>) {
   } finally { lock.close(); }
 }
 
-async function writeOnce(directory: string, path: string, value: unknown) {
+async function writeOnce(directory: string, path: string, value: unknown, serialize = (input: unknown) => JSON.stringify(input) + '\n') {
   try { await lstat(path); return; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const temporary = path + '.' + randomUUID();
   try {
-    await writeFile(temporary, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+    await writeFile(temporary, serialize(value), { flag: 'wx', mode: 0o600, flush: true });
     await rename(temporary, path);
     const parent = await open(directory, constants.O_RDONLY);
     try { await parent.sync(); } finally { await parent.close(); }
@@ -323,15 +328,31 @@ async function checkHandoffDirectory(settings: Settings, file: string) {
 }
 
 // The caller holds the per-Goal advisory lock across prepare and publish.
-export async function preparedPilotCandidate(settings: Settings, goalId: string, build: () => Promise<PlanVersion>) {
+export async function preparedPilotCandidate(settings: Settings, goalId: string, build: () => Promise<PlanCandidate>,
+  validate: (candidate: PlanCandidate) => Promise<PlanCandidate>) {
   const directory = join(settings.tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(goalId));
   await checkPaths(settings, directory, true);
   const path = join(directory, 'candidate.json');
-  const saved = await readOptionalJson(path);
-  if (saved !== undefined) return PlanVersionSchema.parse(saved);
-  const plan = await build();
-  await writeOnce(directory, path, plan);
-  return plan;
+  const read = async () => {
+    const bytes = await privateCandidateBytes(path);
+    if (bytes === undefined) return undefined;
+    const plan = PlanVersionSchema.parse(JSON.parse(bytes));
+    return validate({ plan, canonicalBytes: bytes, digest: sha256(bytes) });
+  };
+  const saved = await read();
+  if (saved) return saved;
+  const candidate = await build();
+  await writeOnce(directory, path, candidate.canonicalBytes, bytes => String(bytes));
+  const recorded = await read();
+  requirePilot(recorded?.digest === candidate.digest, 'plan_candidate_custody');
+  return recorded;
+}
+
+async function privateCandidateBytes(path: string) {
+  return readPrivateFile(path).then(bytes => bytes.toString('utf8')).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
 }
 
 export async function exportAttestation(config: PilotConfig, settings: Settings, context: TenantContext,

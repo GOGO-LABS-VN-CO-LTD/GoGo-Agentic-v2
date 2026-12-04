@@ -272,7 +272,11 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   const directory = await mkdtemp(join(tmpdir(), 'integration-roster-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const mock = join(directory, 'fetch.mjs');
-  await writeFile(mock, `globalThis.fetch = async url => {
+  await writeFile(mock, `const details = JSON.parse(process.env.DETAILS);
+  globalThis.fetch = async url => {
+    if (url === 'https://ci.invalid/repos/test/repo/actions/jobs/321') {
+      return Response.json(details.shift());
+    }
     const match = /^https:\\/\\/ci\\.invalid\\/repos\\/test\\/repo\\/actions\\/runs\\/42\\/attempts\\/(\\d+)\\/jobs\\?per_page=100$/.exec(url);
     const jobs = match && JSON.parse(process.env.FIXTURE)[Number(match[1]) - 1];
     if (!jobs) throw new Error(url);
@@ -295,6 +299,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   const missing = complete.filter(job => job !== brain);
   assert.equal(complete.length - missing.length, 1);
   const run = (script: string, attempts: (typeof complete)[], options: {
+    details?: object[];
     reused?: Record<string, boolean>;
     matrix?: { include: readonly { name: string; gate: string }[] };
   } = {}) => {
@@ -307,6 +312,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
         REUSED: JSON.stringify(options.reused ?? {}),
         NODE_OPTIONS: `--import=${pathToFileURL(mock).href}`,
         FIXTURE: JSON.stringify(attempts),
+        DETAILS: JSON.stringify(options.details ?? []),
       },
     });
     assert.ifError(result.error);
@@ -327,6 +333,18 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   fail(run(fullGate, [[scope, ...missing, shardJob(surplus)]]), /Unexpected integration shard: integration-surplus/);
   pass(run(fullGate, [[scope, ...missing, { ...brain, conclusion: 'failure' }], [brain]]));
   fail(run(fullGate, [firstRun, [scope, ...missing]]), /Missing integration shards: integration-temporal-brain/);
+
+  await t.test('#284 incomplete step metadata must resolve to the same job and candidate gate', () => {
+    const detail = { ...brain, id: 321, run_id: 42, run_attempt: 1 };
+    const attempts = [[scope, ...missing, { ...detail, steps: [] }]];
+    pass(run(fullGate, attempts, { details: [{ ...detail, steps: [] }, detail] }));
+    for (const invalid of [
+      { ...detail, id: 322 }, { ...detail, name: 'integration-postgres-a' },
+      { ...detail, run_id: 43 }, { ...detail, run_attempt: 2 }, { ...detail, conclusion: 'failure' },
+      { ...detail, steps: [] }, { ...detail, steps: [passed(`Temporal integration (${'b'.repeat(40)})`)] },
+      { ...detail, steps: [{ ...brain.steps[0], conclusion: 'skipped' }] },
+    ]) fail(run(fullGate, attempts, { details: [invalid, invalid] }), /Missing successful gate/);
+  });
 
   await t.test('#314 both PostgreSQL replacements are required with the unsplit protected registry', () => {
     const postgres = integrationShards.filter(shard => shard.kind === 'postgres');

@@ -21,13 +21,9 @@ if [ -n "${G5_DISPATCH_SERVICES:-}${G5_DISPATCH_SERVICES_SHA256:-}" ]; then
     echo 'BLOCKED dispatch_services_pin' >&2
     exit 1
   fi
-  if [ "${1:-}" = cancel-attempt ]; then
-    set -- tools/g5-pilot.ts "$@"
-  else
-    set -- --import "$G5_DISPATCH_SERVICES" tools/g5-pilot.ts "$@"
-  fi
-else
-  set -- tools/g5-pilot.ts "$@"
+fi
+if [ "${1:-}" = cancel-attempt ]; then
+  unset G5_DISPATCH_SERVICES
 fi
 unset NODE_OPTIONS
-exec node --import tsx --import "$preload" "$@"
+exec node --import tsx --import ./tools/g5-pilot-preload.ts tools/g5-pilot.ts "$@"

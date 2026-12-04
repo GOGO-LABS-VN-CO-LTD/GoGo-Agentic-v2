@@ -341,16 +341,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         await mkdir(bin, { mode: 0o700 });
         await writeFile(join(bin, 'node'), `#!/bin/sh
 set -eu
-[ "$1" = --import ] && [ "$2" = tsx ] && [ "$3" = --import ] || exit 1
+[ "$1" = --import ] && [ "$2" = tsx ] && [ "$3" = --import ] && [ "$5" = tools/g5-pilot.ts ] || exit 1
 preload=$4
-if [ "$5" = --import ]; then
-  services=$6
-  [ "$7" = tools/g5-pilot.ts ] || exit 1
-  shift 7
-  exec "$G5_TEST_NODE" --import tsx --import "$preload" --import "$services" \\
-    test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"
-fi
-[ "$5" = tools/g5-pilot.ts ] || exit 1
 shift 5
 exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
   test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"

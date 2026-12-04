@@ -24,7 +24,7 @@ và lấy repository ID nội bộ bằng `workspaceEntry()`.
 đã duyệt qua kênh độc lập cho `gogo-runtime`, ứng với dispatch preload và
 preload cung cấp planning services. Giữ cả hai module cùng các import trong
 thư mục release đã xác minh, ngoài vùng ghi được của workload. Kit kiểm cả hai
-SHA trước khi truyền `--import`. Chạy từ thư mục gốc checkout đã xác minh.
+SHA trước khi nạp các module vào main thread của CLI. Chạy từ thư mục gốc checkout đã xác minh.
 `cancel-attempt` chỉ nạp dispatch preload. Nếu file planning services không
 truy cập được, đặt cả hai biến `G5_DISPATCH_SERVICES` và
 `G5_DISPATCH_SERVICES_SHA256` thành rỗng cho lệnh hủy.

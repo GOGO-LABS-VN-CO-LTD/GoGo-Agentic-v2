@@ -303,6 +303,16 @@ void test('blocks work started by V2 when both arms declare abstain', async () =
   });
 });
 
+void test('B6 scrubs the entire stateless GitHub token in a chat_id value', () => {
+  assert.equal(scrubGoal(`received chat_id=${fixtureToken} from GitHub`),
+    'received chat_id=[redacted] from GitHub');
+});
+
+void test('B6 scrubs a stateless GitHub token after an underscore', () => {
+  assert.equal(scrubGoal(`received prefix_${fixtureToken} from GitHub`),
+    'received prefix_[redacted] from GitHub');
+});
+
 void test('B6 secrets and PII are scrubbed before packet scoring or export', async () => {
   for (const prefix of ['ghs_', 'ghp_', 'github_pat_']) {
     assert.equal(scrubGoal(`received ${prefix}${fixtureToken.slice(4)}- from GitHub`),

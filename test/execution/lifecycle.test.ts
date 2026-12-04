@@ -275,6 +275,11 @@ void test('G5 unit: stored output drops bearer phrases and provider tokens', () 
   }
 });
 
+void test('G5 unit: stored output redacts a stateless GitHub token after an underscore', () => {
+  assert.equal(redactOutput(`received prefix_${fixtureToken} from GitHub`),
+    'received prefix_[redacted] from GitHub');
+});
+
 const running = async (h: ReturnType<typeof harness>, request = executionRequest()) => {
   const outcome = await h.lifecycle.start(fixtureAdmission(request), spec);
   assert.equal(outcome.kind, 'running', JSON.stringify(outcome));

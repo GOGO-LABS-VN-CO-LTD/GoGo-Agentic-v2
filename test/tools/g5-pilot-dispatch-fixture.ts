@@ -369,6 +369,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
 }
 
-export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signed, workerProofPublicKey, write };
 export const signatureCount = () => signatures;

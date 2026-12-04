@@ -13,6 +13,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { PlanVersionSchema } from '../../src/contracts/domain.ts';
+import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
@@ -24,7 +26,7 @@ import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
-import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
@@ -129,7 +131,12 @@ void test('G5 Owner cancels the exported attempt and replays the decision during
   assert.partialDeepStrictEqual(result, { status: 'cancelled', attemptId: manifestRequest.attemptId, correlationId: 'owner-cancel' });
   assert.deepEqual(await pilot.cancel(command), result);
   pilot.useWorkerProof();
+  const deployment = pilotDispatchBinding();
+  assert.ok(deployment && 'cancelGrant' in deployment);
+  const lookup = t.mock.method(deployment, 'cancelGrant', () => Promise.reject(new PilotBlocked('grant_lookup')));
   await assertDenial(command, 'cancel_owner_required');
+  await assertDenial(['cancel-attempt', 'foreign-goal', ...command.slice(2)], 'cancel_scope_binding');
+  assert.equal(lookup.mock.callCount(), 0);
   pilot.loseOwnerProof();
   const unresolved = await pilot.cancel(command);
   assert.ok('decisionId' in unresolved);
@@ -459,6 +466,20 @@ void test('F-03 prepare refuses a shorter configured expiry for the same run', a
   const pilot = fixture(t, 'retry');
   await assert.rejects(pilot.prepare(), pilot.create);
   await assert.rejects(pilot.prepare({ ...dispatch, grantExpiresAt: '2026-01-01T12:00:00Z' }), blocked('builder_grant_mismatch'));
+});
+
+void test('#327 review checks deployment repository binding after plan readback', async t => {
+  const pilot = fixture(t, 'review');
+  const parse = PlanVersionSchema.parse.bind(PlanVersionSchema);
+  let loaded: ReturnType<typeof parse> | undefined;
+  t.mock.method(PlanVersionSchema, 'parse', (value: unknown) => {
+    const parsed = parse(value);
+    // The schema binds task and planning repositories. Inject the mismatch after its readback.
+    if (loaded && value === loaded) loaded.planning.repositories[0]!.repositoryId = 'foreign-repository';
+    if (value === plan) loaded = parsed;
+    return parsed;
+  });
+  await assert.rejects(pilot.review(), blocked('pilot_plan_binding'));
 });
 
 void test('Fable F-01 requires an Owner signature bound to the goal, review, digest and expiry', async t => {

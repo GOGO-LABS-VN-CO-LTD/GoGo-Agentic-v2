@@ -192,7 +192,7 @@ export async function readAttempt(settings: Settings, scope: Scope, requestId: s
 }
 
 export async function cancelAttempt(config: PilotConfig, settings: Settings, path: PlanPath,
-  resolve: (role: 'owner') => Promise<PilotIdentity>, lookupGrant: IngressPolicy['grant'] | undefined,
+  resolve: (role: 'owner') => Promise<PilotIdentity>, resolveGrant: () => Promise<IngressPolicy['grant'] | undefined>,
   journal: Pick<FileDenialJournal, 'recordCancelDenial'>,
   input: { goalId: string | undefined; attemptId: string | undefined; requestDigest: string | undefined;
     correlationId: string | undefined }) {
@@ -228,6 +228,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
     return recordDenial('cancel_owner_required');
   }
   const { context, broker } = scoped;
+  const lookupGrant = await resolveGrant();
   const attempt = settings.attempt;
   requirePilot(attempt && lookupGrant, 'attempt_config');
   const taskPath = { ...path, taskId: 'g5-proof' };

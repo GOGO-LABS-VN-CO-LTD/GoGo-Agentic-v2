@@ -218,8 +218,10 @@ Khi cần thay key, provision environment mới hoặc dùng migration riêng đ
 
 `gogo-runtime` xuất manifest rồi tạo gói review. Chọn `EXPIRES_AT` UTC
 còn hiệu lực suốt lúc bàn giao, chạy và replay, tối đa 10 phút tính từ khi
-xuất. Giữ nguyên giá trị khi retry. Tạo `$G5_TENANT_ROOT/g5-attestation-handoff`
-với mode 0700, thuộc UID `gogo-runtime`, và đặt `G5_HANDOFF` tới thư mục này.
+xuất. Bản `issuer-review.json` cố định `expiresAt` cho claim ID hiện tại.
+Giữ nguyên giá trị khi retry. Nếu Owner ký không kịp, làm theo quy trình tạo
+claim ID mới ở bước 2. Tạo `$G5_TENANT_ROOT/g5-attestation-handoff` với mode
+0700, thuộc UID `gogo-runtime`, và đặt `G5_HANDOFF` tới thư mục này.
 
 ```sh
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"

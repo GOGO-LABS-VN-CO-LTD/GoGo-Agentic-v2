@@ -88,8 +88,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     repository: settings.repository, tenantRoot: settings.tenantRoot, worktreeRoot: settings.worktreeRoot };
   if (verb === 'cancel-attempt') {
     const { cancelAttempt } = await import('./g5-pilot-attempt.ts');
-    const grant = deployment && ('cancelGrant' in deployment ? await deployment.cancelGrant(custody) : deployment.grant);
-    return cancelAttempt(config, settings, path, role => host.resolve(role), grant, host.journal,
+    const resolveGrant = async () => deployment && ('cancelGrant' in deployment ? deployment.cancelGrant(custody) : deployment.grant);
+    return cancelAttempt(config, settings, path, role => host.resolve(role), resolveGrant, host.journal,
       { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: args[4] });
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
@@ -149,7 +149,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
   }
   requirePilot(deployment, 'deployment_adapters');
-  const runtime = 'dispatch' in deployment ? await deployment.dispatch({
+  const usesDeployment = 'dispatch' in deployment;
+  const runtime = usesDeployment ? await deployment.dispatch({
     ...custody, scope: path.scope, observer: host.observer,
     provision: () => {
       requirePilot(host.provision, 'execution_provision_unavailable');
@@ -243,7 +244,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && canonicalDigest(task.allowedActions) === canonicalDigest(actions)
       && plan.planning.repositories.length === 1
       && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId)
-      && (!(attemptVerb || typeof deployment === 'function') || plan.planning.repositories[0].repositoryId === repositoryId),
+      && (!(attemptVerb || usesDeployment) || plan.planning.repositories[0].repositoryId === repositoryId),
     'pilot_plan_binding');
     return plan;
   };
@@ -442,7 +443,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             revision: created.event.sequence + 1, scopeEpoch: builder.context.scopeEpoch, requestedBy: builder.context.principal.subject,
             risk: 'low', approvalCapabilityId: settings!.approvalCapabilityId, tasks: [task] }));
         };
-        const candidate = requirePlan(typeof deployment === 'function'
+        const candidate = requirePlan(usesDeployment
           ? await permitted('plan_candidate_custody', async () =>
             (await import('./g5-pilot-attempt.ts')).preparedPilotCandidate(settings!, path.goalId, build))
           : await build());

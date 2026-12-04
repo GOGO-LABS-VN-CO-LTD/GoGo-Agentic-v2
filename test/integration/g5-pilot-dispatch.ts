@@ -136,6 +136,8 @@ async function setupChild(path: string) {
           if (error.code !== 'ENOENT') throw error;
           return null;
         });
+        // Once critique has written the candidate, this lookup runs before the publish transaction commits.
+        if (candidate && process.env.G5_TEST_CRASH_BEFORE_PUBLISH === '1') process.kill(process.pid, 'SIGKILL');
         return { ...bindings, ...(candidate && { review: fixtureReviewFor(PlanVersionSchema.parse(JSON.parse(candidate))) }) };
       },
     },
@@ -153,12 +155,16 @@ async function setupChild(path: string) {
     const planning = {
       ...services,
       planInputs: async (context, task) => {
+        assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry rebuilt the plan');
         const inputs = await services.planInputs(context, task);
         return { ...inputs, planning: { ...inputs.planning, provenance: provenanceManifest(inputs.evidence.map(collected)) } };
       },
       critique: {
         collector: { use: async (_context, _path, items, _stage, signal, consume) => consume(items.map(x => collected(x.ref)), signal) },
-        dispatch: { run: (_context, request) => Promise.resolve(confirmedCritique(request)),
+        dispatch: { run: (_context, request) => {
+          assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry dispatched critique again');
+          return Promise.resolve(confirmedCritique(request));
+        },
           queueAndNotify: () => Promise.reject(new Error('critique queued')) },
         async authority(_context, plan) {
           await writeFile(fixture.candidateFile, JSON.stringify(plan), { mode: 0o600 });
@@ -414,7 +420,14 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         await assert.rejects(invoke([], { G5_DISPATCH_SERVICES: '', G5_DISPATCH_SERVICES_SHA256: '' }, 'prepare'),
           /BLOCKED planning_services/u);
       }
-      const prepared = receipt.parse(await cli('prepare'));
+      let critiquedDigest: string | undefined;
+      if (production) {
+        await assert.rejects(invoke([], { G5_TEST_CRASH_BEFORE_PUBLISH: '1' }, 'prepare'), { signal: 'SIGKILL' });
+        assert.partialDeepStrictEqual(await counts(), { goals: 1, plans: 0 });
+        critiquedDigest = planDigest(PlanVersionSchema.parse(await readJson(candidateFile)));
+      }
+      const prepared = receipt.parse(await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare'));
+      if (production) assert.equal(prepared.planDigest, critiquedDigest);
       await files.file('prepared.json', JSON.stringify(prepared));
       assert.deepEqual(receipt.parse(await cli('prepare')), prepared);
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 0, claims: 0, builder_grants: 2 });

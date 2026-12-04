@@ -310,6 +310,10 @@ read-only `g5rt-temporal-config`. Khi chạy lại, kit đối chiếu nội dun
 với bản đã chuyển vào volume. Lệnh chỉ báo thành công khi gRPC health của
 `WorkflowService` ở `127.0.0.1:7233` trả `SERVING` trong 60 giây.
 
+Nếu kit báo `remove g5-temporal and re-run` do thiếu hoặc sai `USER=temporal`,
+gỡ container đã dừng bằng `docker --context colima-g5rt rm g5-temporal`,
+giữ nguyên các volume rồi chạy lại lệnh bên dưới.
+
 ```sh
 deploy/g5/host/g5-host.sh start-temporal
 ```

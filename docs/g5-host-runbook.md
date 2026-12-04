@@ -542,6 +542,10 @@ chuyển cả hai file qua stdin vào volume và mount volume read-only ở
 `/etc/temporal/config`. Kit chạy `temporal-server --root /etc/temporal --env production start`
 bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
 
+Nếu kit báo `remove g5-temporal and re-run` do thiếu hoặc sai `USER=temporal`,
+dùng `docker --context colima-g5rt rm g5-temporal` để gỡ container đã dừng,
+giữ nguyên các volume rồi chạy lại `start-temporal`.
+
 Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, `dispatch.attempt.workerProofPublicKey` để đối chiếu issuer, hai `probePasswordFile` để đọc schema version và proof còn hạn.
 
 ```sh

@@ -372,13 +372,22 @@ void test('start-temporal checks readability with the server identity and rechec
 
   f.savePg();
   const container = join(f.root, 'g5-temporal.json');
-  const inspect = JSON.parse(readFileSync(container, 'utf8')) as [{ Config: { User: string } }];
+  const inspect = JSON.parse(readFileSync(container, 'utf8')) as [{ Config: { User: string; Env: string[] } }];
   inspect[0].Config.User = '1000';
   writeFileSync(container, JSON.stringify(inspect));
   const wrongUser = f.run('start-temporal');
   assert.equal(wrongUser.status, 1, wrongUser.output);
   assert.match(wrongUser.output, /g5-temporal image, network, port, mounts, user/u);
   assert.equal(wrongUser.docker.some(([verb]) => verb === 'start'), false);
+
+  inspect[0].Config.User = '505:20';
+  inspect[0].Config.Env = ['PATH=/usr/local/bin:/usr/bin:/bin'];
+  writeFileSync(container, JSON.stringify(inspect));
+  const oldContainer = f.run('start-temporal');
+  assert.equal(oldContainer.status, 1, oldContainer.output);
+  assert.match(oldContainer.output, /USER=temporal.*remove g5-temporal and re-run/u);
+  assert.equal(oldContainer.docker.some(([verb]) => ['run', 'create', 'start', 'rm'].includes(verb!)), false);
+  assert.equal(creation[creation.indexOf('--env') + 1], 'USER=temporal');
 });
 
 void test('start-temporal waits for SERVING and fails on bounded health timeouts', t => {

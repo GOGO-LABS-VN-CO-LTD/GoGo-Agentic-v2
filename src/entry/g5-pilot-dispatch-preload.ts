@@ -112,9 +112,9 @@ async function requireSandboxHost(host: PilotCustodyHost) {
 
 async function deliverNotice(host: PilotCustodyHost, path: Pick<PilotCustodyHost['plan'], 'scope' | 'goalId'>, eventId: string, contents: unknown) {
   const inbox = process.env.G5_OWNER_NOTICE_INBOX;
-  requirePilot(inbox && isAbsolute(inbox) && await realpath(inbox) === inbox && inside(host.tenantRoot, inbox)
+  requirePilot(inbox && isAbsolute(inbox) && await permitted('workflow_notice_inbox', () => realpath(inbox)) === inbox && inside(host.tenantRoot, inbox)
     && !inside(host.worktreeRoot, inbox) && !inside(inbox, host.worktreeRoot), 'workflow_notice_inbox');
-  const stat = await lstat(inbox);
+  const stat = await permitted('workflow_notice_inbox', () => lstat(inbox));
   requirePilot(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o700,
     'workflow_notice_inbox');
   requirePilot(path.goalId === host.plan.goalId && scopeKey(path.scope) === scopeKey(host.plan.scope), 'workflow_notice_binding');

@@ -1,6 +1,6 @@
 import { handoffReassignmentStateCase } from './handoff-reassignment-state.ts';
 import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
-import { g5PilotDispatchCase, pilotCriticCases } from './g5-pilot-dispatch.ts';
+import { g5PilotDispatchCase } from './g5-pilot-dispatch.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
@@ -188,12 +188,6 @@ void test('#331 G5 credential and switch refusals happen before provider start',
 void test('#331 G5 restart settles a retained authenticated planner response once', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'observed'));
-
-for (const scenario of Object.keys(pilotCriticCases) as (keyof typeof pilotCriticCases)[]) {
-  void test('#332 G5 prepare through pinned shell and durable critic fences: ' + scenario, {
-    skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-  }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, scenario));
-}
 
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },

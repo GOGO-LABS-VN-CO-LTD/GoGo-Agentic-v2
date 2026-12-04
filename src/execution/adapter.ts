@@ -411,3 +411,5 @@ export async function matchesExecutionDaemon(binary: string, socket: string, dae
   const info = await dockerClient(binary, socket)(['info', '--format', '{{.ID}}']);
   return !info.interrupted && info.code === 0 && info.output.trim() === daemonId;
 }
+
+export { sandboxGitHubReadback } from './internal/github-publish.ts';

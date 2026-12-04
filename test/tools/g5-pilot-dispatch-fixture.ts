@@ -10,6 +10,7 @@ import { Connection } from '@temporalio/client';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
+import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
@@ -21,6 +22,7 @@ import { Scheduler } from '../../src/scheduler/claim.ts';
 import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { readAttestationSignature } from '../../tools/g5-pilot-attempt.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { epoch, gogo, now, owner, planAuthority, planningMetadata, session, start, task, worker } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
@@ -45,7 +47,7 @@ const dispatch = { runId: 'pilot-fixture', createdAt: start, grantExpiresAt: now
 const rolePolicy = RolePolicySchema.parse({ version: 1, policyId: 'pilot-policy', operations: OPERATION_REGISTRY });
 const store = { version: '1.0', passwordFile: 'unused' };
 const config: PilotConfig = {
-  environmentId: 'pilot-fixture', scope: gogo, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy),
+  environmentId: g5PilotEnvironment, scope: gogo, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy),
   identities: { owner: identity(owner), worker: identity(worker) }, database: { app: 'unused', doctor: 'unused', recovery: 'unused' },
   custody: { directory: root, witness: 'unused', keyFile: 'unused' }, inventory: { artifact: 'unused', signature: 'unused' },
   temporal: { frontendAddress: '127.0.0.1:7233', configFile: 'unused', serverDbHost: 'pg', serverDbPort: 5432,
@@ -98,6 +100,7 @@ const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKe
   hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' };
 let isolation: ExecutionIsolation | undefined;
 let signatures = 0;
+let importedIssuer = false;
 const ownerKey = generateKeyPairSync('ed25519');
 const reviewId = randomUUID();
 const button = { kind: 'approve' as const, token: 'a'.repeat(22) };
@@ -118,7 +121,8 @@ configurePilotDispatch({
   notifyWorkflow: () => assert.fail('unexpected workflow notification'),
   attempt: {
     provision: (binding: ExecutionIsolation) => { isolation = binding; return Promise.resolve(); },
-    sign: (claims: unknown) => {
+    sign: (claims, manifest) => {
+      if (importedIssuer) return readAttestationSignature({ ...dispatch, attempt }, claims, manifest);
       signatures++;
       return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
     },
@@ -314,7 +318,12 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
-    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), 'pilot-dispatch-attempt']),
+    claim: (requestId = 'pilot-dispatch-attempt') =>
+      runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
+    useImportedIssuer: () => {
+      importedIssuer = true;
+      t.after(() => { importedIssuer = false; });
+    },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,
     expireClaim: () => { saved!.unexpired = false; },

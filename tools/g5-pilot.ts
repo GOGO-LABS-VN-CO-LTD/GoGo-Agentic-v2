@@ -54,7 +54,8 @@ const loginNames = {
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
-const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 6, revoke: 4, export: 6, attest: 7, receipt: 6, reconcile: 6, 'cancel-attempt': 6 };
+const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 6, revoke: 4, export: 6,
+  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -404,7 +405,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     if (command !== 'commission') {
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
-      const privilegedPool = (name: 'control' | 'recovery', max: number) => check(name + '_dsn', async () => {
+      const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
         return pool(url.href, max);
@@ -413,6 +414,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         resolve: identityResolver(config, app, journal, observer), journal, observer,
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
+        provision: () => privilegedPool('provision', 1),
       }, [command, ...args.slice(2)]);
     }
 

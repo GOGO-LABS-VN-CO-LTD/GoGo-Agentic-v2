@@ -18,12 +18,43 @@ retry. Owner đối chiếu checkout sandbox và `refs/heads/main` với GitHub
 repository `1476144936`, installation `187497840`. CLI kiểm SHA trên checkout
 và lấy repository ID nội bộ bằng `workspaceEntry()`.
 
-Trusted Node preload của deployment đăng ký ports qua
-[`configurePilotDispatch()`](../tools/g5-pilot-dispatch.ts). Cần grant lookup,
-Goal intake, plan inputs và critique đã xác thực, command authority cho
-approval và execution route, cùng notice adapter có ACK bền vững. Adapter
-critique phải dùng lại bằng chứng cho cùng digest khi retry. Dùng Temporal
-namespace đã đăng ký riêng cho pilot vì control queue được phân theo product.
+[`g5-pilot-dispatch-preload.ts`](../src/entry/g5-pilot-dispatch-preload.ts)
+đăng ký adapter cho `g5-macmini-pilot`, với remote `origin` là HTTPS của
+`GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox`. Custodian đưa hai SHA-256
+đã duyệt qua kênh độc lập cho `gogo-runtime`, ứng với dispatch preload và
+preload cung cấp planning services. Giữ cả hai module cùng các import trong
+thư mục release đã xác minh, ngoài vùng ghi được của workload. Kit kiểm cả hai
+SHA trước khi truyền `--import`. Chạy từ thư mục gốc checkout đã xác minh.
+
+```sh
+export G5_DISPATCH_PRELOAD="$PWD/src/entry/g5-pilot-dispatch-preload.ts"
+export G5_DISPATCH_PRELOAD_SHA256="$APPROVED_DISPATCH_SHA256"
+export G5_DISPATCH_SERVICES="$APPROVED_SERVICES_FILE"
+export G5_DISPATCH_SERVICES_SHA256="$APPROVED_SERVICES_SHA256"
+export G5_APPROVED_CUSTODY_PLAN="$G5_TENANT_ROOT/custody-plan.json"
+export G5_APPROVED_CUSTODY_DIGEST="$OWNER_APPROVED_CUSTODY_DIGEST"
+export G5_OWNER_NOTICE_INBOX="$G5_TENANT_ROOT/owner-notices"
+install -d -m 0700 "$G5_OWNER_NOTICE_INBOX"
+```
+
+`G5_TENANT_ROOT` là `dispatch.tenantRoot`, thư mục inbox thuộc `gogo-runtime`
+và nằm ngoài worktree root. Owner nhận notice qua kênh vận hành đọc inbox này.
+Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sync. Giữ file
+để đối chiếu nếu Temporal gửi lại cùng event.
+
+Module services đã duyệt gọi
+[`configurePilotPlanning()`](../src/entry/g5-pilot-dispatch-config.ts)
+với factory nhận `environmentId`, scope và plan path. Factory nối Goal
+artifact intake với bằng chứng đã xác thực, plan inputs và digests với
+authority của deployment, execution route với quyền hiện hành. File custody
+là đề xuất đã được Owner duyệt từ bước cấp quyền, thuộc UID `gogo-runtime`,
+mode 0400 hoặc 0600. Adapter lấy grant refs và approval grant từ đề xuất
+đúng digest, scope, plan và policy. PostgreSQL kiểm lại các quyền đã cấp. Cấp `critique.collector`, `critique.dispatch` và
+`critique.authority` từ deployment có provider receipts và evidence readback.
+Runtime dùng `PlanCritic` và `PostgresCritiqueLedger` qua `g5_control`.
+Lần retry dùng lại candidate đúng digest và các verdict đã được ghi bền vững.
+`BLOCKED planning_services` nếu deployment chưa cung cấp module. Dùng
+Temporal namespace đã đăng ký riêng cho pilot vì control queue phân theo product.
 `prepare` cần proof Owner và worker đã xác thực,
 DSN app, doctor, recovery và control. `approve` dùng DSN control để đọc pin.
 Commission pilot 1 cấp membership
@@ -33,7 +64,7 @@ trước lượt chạy. Owner cần sẵn grant riêng `approve/owner-review` c
 Dùng `pilotPlanPath(config, runId)` để xác định Goal và plan khi cấp quyền.
 
 ```sh
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts prepare "$G5_PILOT_CONFIG"
+/bin/sh deploy/g5/host/g5-pilot.sh prepare "$G5_PILOT_CONFIG"
 ```
 
 CLI báo `BLOCKED` kèm quyền hoặc adapter thiếu. Khi đủ quyền, CLI cấp hoặc
@@ -50,7 +81,7 @@ installation, hai repository ID, base SHA/ref, `g5-proof.txt` và hai grant refs
 trên card.
 
 ```sh
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts review "$G5_PILOT_CONFIG" "$GOAL_ID"
+/bin/sh deploy/g5/host/g5-pilot.sh review "$G5_PILOT_CONFIG" "$GOAL_ID"
 ```
 
 Trên máy riêng, từ checkout release đã duyệt, Owner nhập `GOAL_ID`, `REVIEW_ID`
@@ -81,7 +112,7 @@ Chuyển `expiresAt` và `signature` qua kênh riêng cho operator. Private key
 chỉ lưu trên máy Owner. Operator dùng cùng Goal, review và digest đã ký.
 
 ```sh
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts approve "$G5_PILOT_CONFIG" \
+/bin/sh deploy/g5/host/g5-pilot.sh approve "$G5_PILOT_CONFIG" \
   "$GOAL_ID" "$REVIEW_ID" "$PLAN_DIGEST" "$EXPIRES_AT" "$OWNER_SIGNATURE"
 ```
 
@@ -101,7 +132,7 @@ if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
   (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
 fi
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" \
+/bin/sh deploy/g5/host/g5-pilot.sh await-claim "$G5_PILOT_CONFIG" \
   "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```
 
@@ -149,9 +180,9 @@ Dùng home operator làm `tenantRoot` và đặt `worktreeRoot` dưới `~/work`
 Chọn lease epoch cao hơn các lease trước của worktree trong tenant.
 
 `export` kiểm claim đã lưu, approval và grant hiện hành. CLI dùng lại ID
-của run, attempt và lease khi retry. Trusted preload có thể cung cấp
-`attempt.provision(isolation)` để cấp binding qua provision role.
-CLI đọc lại binding qua app login trước khi trả đường dẫn. Manifest và
+của run, attempt và lease khi retry. Khi thiếu binding, adapter chỉ ghi
+isolation của manifest bằng DSN `database.provision` của login `g5_provision`.
+CLI đọc lại binding qua `g5_exec_app` trước khi trả đường dẫn. Manifest và
 request nằm trong `g5-attempts` ngoài `~/work`, với mode 0600. Workload chỉ
 được yêu cầu ghi run ID và một newline vào `g5-proof.txt`.
 
@@ -180,32 +211,68 @@ evidence. Provision role chỉ có `INSERT`, nên key không thể xoay tại ch
 Khi cần thay key, provision environment mới hoặc dùng migration riêng đã
 được Owner duyệt. Cấp key theo quy trình trên và kiểm tra lại trước khi chạy.
 
-`attest` xác thực worker và session qua broker trước khi gọi
-`attempt.sign(claims)` đã cấu hình trong trusted preload. Adapter gửi yêu cầu
-tới issuer chạy dưới identity riêng. Issuer xác thực worker và session trước
-khi ký chuỗi ASCII của `canonicalDigest(claims)` bằng Ed25519 và trả signature
-base64url. **BLOCKED** nếu thiếu issuer đã xác thực worker/session hoặc private
-key của issuer có thể được đọc bởi `gogo-exec`, kể cả qua preload trong tiến trình
-CLI. Trước khi gọi signer hoặc chấp nhận proof đã lưu, CLI dùng `g5_doctor`
-đối chiếu `workerProofPublicKey` với pin của deployment, rồi dùng chính key đó
-để kiểm signature. Preload đối chiếu `G5_WORKER_PUBLIC_KEY` với cùng pin qua
-`g5_exec_app` trước khi resolve principal. Pin thiếu, lệch hoặc không đọc được
-trả `policy_unavailable`. Chọn `EXPIRES_AT` UTC còn hiệu lực suốt lượt
-chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ nguyên giá trị
-đó khi retry lệnh attest.
+### Bàn giao chữ ký attempt cho Owner off-host
+
+`gogo-runtime` xuất manifest rồi tạo gói review. Chọn `EXPIRES_AT` UTC
+còn hiệu lực suốt lúc bàn giao, chạy và replay, tối đa 10 phút tính từ khi
+xuất. Giữ nguyên giá trị khi retry. Đặt `G5_HANDOFF` tới thư mục bàn giao
+mode 0700 dưới tenant root, ngoài `~/work`, thuộc UID `gogo-runtime`.
 
 ```sh
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
 run_pilot() {
   verb="$1"
   shift
-  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" \
+  /bin/sh deploy/g5/host/g5-pilot.sh "$verb" "$G5_PILOT_CONFIG" \
     "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}" "$@"
 }
 EXPORT_JSON="$(run_pilot export)"
-ATTEST_JSON="$(run_pilot attest "$EXPIRES_AT")"
 export G5_MANIFEST_PATH="$(printf '%s' "$EXPORT_JSON" | jq -er '.manifestFile')"
 REQ="$(printf '%s' "$EXPORT_JSON" | jq -er '.requestFile')"
+run_pilot attest-export "$EXPIRES_AT" --out "$G5_HANDOFF/attempt-review.json"
+```
+
+Operator gửi `attempt-review.json` sang máy Owner qua kênh riêng đã xác minh.
+Gói chứa nguyên request trong manifest và tham chiếu để tra cứu approval,
+claim, attempt, worker session và isolation. Tại máy riêng, Owner đối chiếu
+`claims.externalId`, `claims.subject` và `claims.sessionId` với identity
+proof và principal binding đã xác thực. Owner dùng nguồn đọc DB/evidence
+tin cậy để kiểm environment, policy digest, approval cho đúng plan digest,
+scheduler claim theo `request.claimRequestId` và isolation theo queue,
+credential, repository, worktree và lease. So sánh request độc lập với
+manifest export bằng `canonicalDigest(request)`, và so sánh
+`isolationDigest` với digest của `execution_bindings.body` đọc độc lập.
+Dựng file `trusted-attempt-evidence.json` từ các giá trị đã đối chiếu và
+deadline Owner chấp thuận, với cùng schema `claims`, `request`, `attemptId`,
+`scope`, `environmentId`, `policyDigest` và `isolationDigest`.
+Gói review chỉ là đầu vào đề nghị ký. **BLOCKED** nếu thiếu nguồn evidence
+độc lập, worker hoặc session lệch, hoặc deadline đã qua.
+
+Owner chạy từ release đã duyệt trên máy riêng. Dùng `issuer.pub` đã xác minh
+độc lập với file chuyển từ runtime. Tool so sánh toàn bộ evidence, kiểm
+request digest và TTL, rồi hiển thị claims cùng digest để Owner nhập xác
+nhận. `issuer.key` Ed25519 mode 0600 chỉ lưu trên máy Owner.
+
+```sh
+G5_ATTEMPT_EVIDENCE="$OWNER_DIR/trusted-attempt-evidence.json" \
+  node --import tsx tools/g5-owner-sign.ts attempt "$OWNER_DIR/issuer.key" "$OWNER_DIR/issuer.pub" \
+  "$OWNER_DIR/attempt-review.json" "$OWNER_DIR/attempt-signed.json"
+```
+
+Owner trả `attempt-signed.json` qua kênh riêng đã xác minh. Operator đặt
+file dưới UID `gogo-runtime`, mode 0600, ở thư mục bàn giao ngoài worktree.
+Import dựng lại expected claims theo manifest và deadline đã export. CLI
+dùng `g5_doctor` kiểm public key với DB pin theo environment trước khi kiểm
+Ed25519 và ghi `issuer-response.json` nguyên tử. Retry cùng artifact trả lại
+cùng đường dẫn. Artifact xung đột bị từ chối. `attest` đọc response của đúng
+attempt, kiểm lại DB pin, chữ ký, worker session, request digest và deadline
+rồi ghi `worker.json`. Replay kiểm lại pin và proof đã lưu. Thiếu pin hoặc
+pin lệch trả `BLOCKED policy_unavailable`. Execution preload kiểm cùng pin
+qua `g5_exec_app` trước khi resolve principal.
+
+```sh
+run_pilot attest-import --in "$G5_HANDOFF/attempt-signed.json"
+ATTEST_JSON="$(run_pilot attest "$EXPIRES_AT")"
 export G5_WORKER_PROOF="$(printf '%s' "$ATTEST_JSON" | jq -er '.proofFile')"
 ```
 
@@ -324,9 +391,17 @@ bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
 Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
 `reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
 đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
-và repository. Trusted preload cấp
-`attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
-với installation token chỉ đọc.
+và repository. Adapter dùng
+[`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts).
+Đặt `G5_GITHUB_READ_TOKEN_FILE` tới installation token bundle do Owner mint
+off-host, trong thư mục riêng dưới tenant root và ngoài worktree, mode
+0400 hoặc 0600, UID `gogo-runtime`. Receipt cùng định dạng #326
+`{token, receipt:{claims,signature}}`, với `contents: read` và
+`pull_requests: read`, đúng App `5992876`, installation `187497840` và
+repo `1476144936`. Chữ ký receipt dùng Owner key đã pin trong PostgreSQL.
+Adapter kiểm thời hạn, quyền, scope và token digest trước khi đọc GitHub.
+Khi #326 chỉ cấp bundle có quyền publish hoặc thiếu bundle chỉ đọc,
+`reconcile` trả `BLOCKED remote_readback_token`.
 
 Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
 `await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.

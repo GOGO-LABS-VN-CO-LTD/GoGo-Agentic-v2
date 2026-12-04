@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { G5AttemptReviewSchema, G5WorkerProofSchema, g5PilotEnvironment, verifyG5WorkerSignature } from '../../src/entry/g5-attempt-contracts.ts';
+import { executionRequest } from '../execution/fixtures.ts';
 import { readBrainInventoryPin } from '../../src/persistence/brain-inventory-pin.ts';
 import { encodeBrainInventory, verifyBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
 import { verifyG5OwnerApproval } from '../../src/persistence/g5-owner-key.ts';
@@ -167,4 +169,33 @@ void test('signer rejects unsafe key custody and preserves existing output', asy
   const result = run('approval', signer.key, signer.pub, input, output);
   assert.equal(result.status, 1);
   assert.equal(await readFile(output, 'utf8'), 'existing artifact');
+});
+
+void test('attempt signer requires independent evidence and confirmation before writing the signed artifact', async t => {
+  t.mock.method(Date, 'now', () => now);
+  const f = await fixture(t);
+  const issuer = await f.keys('issuer');
+  const request = executionRequest();
+  const claims = { channel: 'worker', externalId: 'worker-ext', sessionId: request.sessionId,
+    subject: { actorId: 'worker', principalId: 'worker-principal' }, requestDigest: canonicalDigest(request), expiresAt: expiry(60_000) };
+  const review = G5AttemptReviewSchema.parse({ claims, request, environmentId: g5PilotEnvironment, attemptId: request.attemptId,
+    scope: request.path.scope, policyDigest: 'a'.repeat(64), isolationDigest: 'b'.repeat(64) });
+  const source = await f.file('attempt-review.json', JSON.stringify(review));
+  const evidence = await f.file('trusted-attempt.json', JSON.stringify(review));
+  const output = f.path('signed-attempt.json');
+  const run = (confirmation: string) => spawnSync(process.execPath,
+    ['--import', 'tsx', '--import', clock, 'tools/g5-owner-sign.ts', 'attempt', issuer.key, issuer.pub, source, output],
+    { env: { ...process.env, G5_ATTEMPT_EVIDENCE: evidence }, input: confirmation + '\n', encoding: 'utf8' });
+  const digest = canonicalDigest(claims);
+  await f.file('trusted-attempt.json', JSON.stringify({ ...review, claims: { ...claims, sessionId: 'other-session' } }));
+  assert.equal(run(digest).status, 1);
+  await assert.rejects(stat(output), { code: 'ENOENT' });
+  await f.file('trusted-attempt.json', JSON.stringify(review));
+  assert.equal(run('wrong-digest').status, 1);
+  await assert.rejects(stat(output), { code: 'ENOENT' });
+  const result = run(digest);
+  assert.equal(result.status, 0, result.stderr);
+  const proof = G5WorkerProofSchema.parse(JSON.parse(await readFile(output, 'utf8')));
+  assert.deepEqual(proof.claims, claims);
+  assert.ok(verifyG5WorkerSignature(proof, issuer.publicKey));
 });

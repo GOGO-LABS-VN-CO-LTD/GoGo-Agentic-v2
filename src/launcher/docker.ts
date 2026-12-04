@@ -10,7 +10,7 @@ import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } fr
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
-import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile } from './claude-token.ts';
+import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile, requirePilotClaudePath } from './claude-token.ts';
 import { CredentialInventory } from './credential-inventory.ts';
 import type { CredentialInventoryRecord } from './credential-inventory.ts';
 import { exactPath } from './snapshot.ts';
@@ -461,13 +461,15 @@ export function dockerObjectAbsent(stderr: string | undefined, kind: 'container'
     + `|get\\s+${name}:\\s*no such ${object})$`, 'i').test((stderr ?? '').trim());
 }
 
-async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string) {
+async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string,
+  pilotForbiddenRoots?: readonly string[]) {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   const parents: { path: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
   try {
     const useToken = provider === 'claude' && claudeTokenFile !== undefined;
     const file = await exactPath(useToken ? claudeTokenFile
       : join(await exactPath(operatorHome), provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
+    const verify = pilotForbiddenRoots && requirePilotClaudePath(file, pilotForbiddenRoots);
     const paths: string[] = [];
     for (let parent = dirname(file); parent !== '/'; parent = dirname(parent)) paths.unshift(parent);
     for (const path of paths) {
@@ -478,6 +480,7 @@ async function providerLogin(operatorHome: string, provider: Turn['provider'], c
     const before = await lstat(file);
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const auth = await handle.stat();
+    verify?.(auth);
     const after = await lstat(file);
     const stableParents = (await Promise.all(parents.map(async parent => {
       const [held, current] = await Promise.all([parent.handle.stat(), lstat(parent.path)]);
@@ -518,6 +521,7 @@ export class DockerLauncher {
   constructor(private readonly docker: DockerClient, private readonly config: {
     image: string; egressImage: string; operatorHome: string; daemonId: string;
     egressPrefix: string; credentialState: string; claudeTokenFile?: string;
+    pilotCritic?: Readonly<{ tenant: string; tokenFile: string; forbiddenRoots: readonly string[] }>;
     g5Credential?: Readonly<{ tenant: string; credentialRef: string; operatorHome: string; claudeTokenFile?: never }>;
     credentialBindings?: Readonly<Record<string, Partial<Record<Turn['provider'], {
       operatorHome: string; claudeTokenFile?: string;
@@ -790,19 +794,24 @@ export class DockerLauncher {
     if (turn.provider !== provider || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_agent_input');
     const name = `v2-node-${z.uuid().parse(turn.nonce)}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
-    const tree = await exactPath(treeInput);
+    const critic = this.config.pilotCritic;
+    if (critic && (g5 || role !== 'challenger' || critic.tenant !== turn.tenant)) throw new Error('pilot_critic_binding');
+    const tree = critic ? undefined : await exactPath(treeInput);
     const configuredBinding = this.config.credentialBindings?.[turn.tenant]?.[provider];
     const g5Binding = this.config.g5Credential;
     const binding = g5 ? (g5Binding?.tenant === turn.tenant && g5Binding.credentialRef === g5.credentialRef
-      && process.getuid?.() === 502 ? g5Binding : undefined) : this.config.credentialBindings ? configuredBinding
+      && process.getuid?.() === 502 ? g5Binding : undefined) : critic
+      ? { operatorHome: this.config.operatorHome, claudeTokenFile: critic.tokenFile }
+      : this.config.credentialBindings ? configuredBinding
       : this.inventory.matchesLegacyBinding(provider, turn.tenant) ? this.config : undefined;
     if (!binding) throw new PreStartLauncherError('credential_tenant_binding_required', launchFailure(null, '', 'auth'));
-    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile);
+    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile, critic?.forbiddenRoots);
     if (g5 && login.auth.uid !== 502) {
       await login.handle.close();
       throw new PreStartLauncherError('credential_owner_required', launchFailure(null, '', 'auth'));
     }
-    const binds = ['--mount', `type=bind,src=${tree},dst=/repo,readonly`];
+    const binds = tree === undefined ? [] : ['--mount', `type=bind,src=${tree},dst=/repo,readonly`];
+    const workdir = critic ? '/scratch' : '/repo';
     const verify = async () => {
       await this.#daemon(signal);
       const [agentImage, proxyImage, proxy] = await Promise.all([this.#image(this.config.image), this.#image(this.config.egressImage),
@@ -817,7 +826,7 @@ export class DockerLauncher {
       if (proxyMismatches.length) throw failed(mismatchMessage('unverified_provider_egress', proxyMismatches), undefined, 'egress');
       successful(await this.docker(['exec', proxy.Id, 'node', '--experimental-strip-types', entry, 'probe'],
         signal ? { signal } : undefined));
-      await this.#probeBinds(agentImage.Id, binds, signal);
+      if (tree !== undefined) await this.#probeBinds(agentImage.Id, binds, signal);
       return { image: agentImage.Id, entrypoint: agentImage.Config.Entrypoint };
     };
     const verified = await verify().catch(async error => {
@@ -829,7 +838,7 @@ export class DockerLauncher {
     const temp = 'rw,nosuid,nodev,noexec,size=16m';
     const command = [provider, ...cliArgs(role)];
     const argv = ['create', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
-      ...controls, '--memory=512m', '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`, '--workdir=/repo',
+      ...controls, '--memory=512m', '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`, `--workdir=${workdir}`,
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', `/tmp:${temp}`,
       ...binds,
       '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
@@ -849,8 +858,8 @@ export class DockerLauncher {
       containerMismatches(observed, { ...(id ? { id } : {}), image, name,
         labels: { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attemptId }, user: `${AGENT_UID}:${AGENT_UID}`,
         entrypoint: agentEntrypoint, command, ...(running === undefined ? {} : { running }), networkMode: 'none',
-        memory: AGENT_MEMORY_BYTES, mounts: [
-          { type: 'bind', source: tree, destination: '/repo', rw: false },
+        memory: AGENT_MEMORY_BYTES, ...(critic && { workdir }), mounts: [
+          ...(tree === undefined ? [] : [{ type: 'bind' as const, source: tree, destination: '/repo', rw: false }]),
           { type: 'volume', name: sidecar, destination: '/run/egress', rw: false },
           { type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false },
         ], tmpfs: { '/scratch': scratch, '/tmp': temp } });

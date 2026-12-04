@@ -30,6 +30,14 @@ export function g5HostHome(): string {
   return operator.homedir;
 }
 
+export function g5PilotRuntimeHome(): string {
+  const operator = userInfo();
+  if (operator.username !== 'gogo-runtime' || operator.uid !== process.getuid?.() || !isAbsolute(operator.homedir)) {
+    throw new Error('pilot_critic_runtime');
+  }
+  return operator.homedir;
+}
+
 function within(root: string, path: string): boolean {
   const delta = relative(root, path);
   return delta === '' || !isAbsolute(delta) && delta !== '..' && !delta.startsWith('..' + sep);

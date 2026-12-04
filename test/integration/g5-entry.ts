@@ -215,11 +215,15 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(attested.slice(0, -1), current);
     assert.equal(attested.at(-1)?.name, '0060_g5_readback_authority.sql');
     await migrate(admin, undefined, 'recovery/060');
-    await migrate(admin);
-    const latest = (await history()).rows;
-    assert.deepEqual(latest.slice(0, -1), attested);
-    assert.equal(latest.at(-1)?.name, '0061_pilot_planner_turns.sql');
     await migrate(admin, undefined, 'recovery/061');
+    const planned = (await history()).rows;
+    assert.deepEqual(planned.slice(0, -1), attested);
+    assert.equal(planned.at(-1)?.name, '0061_pilot_planner_turns.sql');
+    await migrate(admin, undefined, 'recovery/062');
+    const latest = (await history()).rows;
+    assert.deepEqual(latest.slice(0, -1), planned);
+    assert.equal(latest.at(-1)?.name, '0062_pilot_critic_turns.sql');
+    await migrate(admin, undefined, 'recovery/062');
     await migrate(admin);
     assert.deepEqual((await history()).rows, latest);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
@@ -227,8 +231,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.deepEqual((await history()).rows.slice(-3).map(row => row.name),
-      ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql']);
+    assert.deepEqual((await history()).rows.slice(-4).map(row => row.name),
+      ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql']);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
@@ -622,11 +626,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -4), history057);
-    assert.equal(upgraded.at(-4)?.name, '0058_scheduler_claim_supersession.sql');
-    assert.equal(upgraded.at(-3)?.name, '0059_scheduler_claim_completion.sql');
-    assert.equal(upgraded.at(-2)?.name, '0060_g5_readback_authority.sql');
-    assert.equal(upgraded.at(-1)?.name, '0061_pilot_planner_turns.sql');
+    assert.deepEqual(upgraded.slice(0, -5), history057);
+    assert.deepEqual(upgraded.slice(-5).map(row => row.name), [
+      '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql',
+      '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql',
+    ]);
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
@@ -1407,8 +1411,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         await migrate(admin, undefined, 'recovery/060');
         await migrate(admin);
         const upgraded = (await history()).rows;
-        assert.deepEqual(upgraded.slice(0, -1), after);
-        assert.equal(upgraded.at(-1)?.name, '0061_pilot_planner_turns.sql');
+        assert.deepEqual(upgraded.slice(0, -2), after);
+        assert.deepEqual(upgraded.slice(-2).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql']);
         assert.deepEqual((await savedClaims()).rows, completed.rows);
         assert.deepEqual((await states()).rows, execution.rows);
         assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);

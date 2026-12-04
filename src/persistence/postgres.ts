@@ -333,7 +333,8 @@ const recovery058Migrations = [...recovery057Migrations, '0058_scheduler_claim_s
 const recovery059Migrations = [...recovery058Migrations, '0059_scheduler_claim_completion.sql'] as const;
 const recovery060Migrations = [...recovery059Migrations, '0060_g5_readback_authority.sql'] as const;
 const recovery061Migrations = [...recovery060Migrations, '0061_pilot_planner_turns.sql'] as const;
-export const migrations = recovery061Migrations;
+const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turns.sql'] as const;
+export const migrations = recovery062Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -494,6 +495,10 @@ const recovery061Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery060Manifest,
   ['0061_pilot_planner_turns.sql', '4e733205b6bf406067759704f046f6a982e330c8b2c889e94f2b9a4bf9148364'],
 ]);
+const recovery062Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery061Manifest,
+  ['0062_pilot_critic_turns.sql', 'e726e8c3b0e07676113f5abb37a3aa88c2a53d394f2bc7debe0aba8021219a38'],
+]);
 
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
@@ -521,6 +526,7 @@ const registryRecoveryCuts = {
   'recovery/059': { names: recovery059Migrations, manifest: recovery059Manifest, failure: 'recovery_059' },
   'recovery/060': { names: recovery060Migrations, manifest: recovery060Manifest, failure: 'recovery_060' },
   'recovery/061': { names: recovery061Migrations, manifest: recovery061Manifest, failure: 'recovery_061' },
+  'recovery/062': { names: recovery062Migrations, manifest: recovery062Manifest, failure: 'recovery_062' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

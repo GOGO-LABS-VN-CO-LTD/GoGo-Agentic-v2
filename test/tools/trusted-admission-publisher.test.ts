@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { fixtureToken, invalidInstallationTokens } from '../integration/fixtures/g5-token.ts';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
 import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
@@ -453,8 +454,8 @@ void test('S3 App JWT is RS256 from a throwaway key and the installation token i
     const body = url.endsWith('/installation') ? { id: 184311075, app_id: installationApp } : granted;
     return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
   };
-  const good = { token: 'ghs_throwaway', permissions: { checks: 'write', metadata: 'read' }, repositories: [{ id: 819 }] };
-  assert.equal(await installationToken(respond(good), appId, pem, 'example/repository', 819, t0), 'ghs_throwaway');
+  const good = { token: fixtureToken, permissions: { checks: 'write', metadata: 'read' }, repositories: [{ id: 819 }] };
+  assert.equal(await installationToken(respond(good), appId, pem, 'example/repository', 819, t0), fixtureToken);
   assert.deepEqual(calls[1], { url: 'https://api.github.com/app/installations/184311075/access_tokens',
     body: { repository_ids: [819], permissions: { checks: 'write' } } });
   const missing: string[] = [];
@@ -464,6 +465,9 @@ void test('S3 App JWT is RS256 from a throwaway key and the installation token i
   }, appId, pem, 'example/repository', 819, t0), /GitHub App request failed \(404\)/);
   assert.deepEqual(missing, [`${repoApi}/installation`]);
   await assert.rejects(installationToken(respond(good, 1), appId, pem, 'example/repository', 819, t0));
+  for (const token of Object.values(invalidInstallationTokens)) {
+    await assert.rejects(installationToken(respond({ ...good, token }), appId, pem, 'example/repository', 819, t0));
+  }
   await assert.rejects(installationToken(respond({ ...good, permissions: { checks: 'write', contents: 'write' } }),
     appId, pem, 'example/repository', 819, t0));
   await assert.rejects(installationToken(respond({ ...good, repositories: [{ id: 1 }] }),

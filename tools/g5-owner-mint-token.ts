@@ -4,8 +4,9 @@ import { link, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { sha256 } from '../src/contracts/digests.ts';
+import { githubToken } from '../src/contracts/github.ts';
 import { g5AppId, g5ReceiptBytes, g5ReceiptClaims, g5Repo, g5Target, g5TokenMaxLifetimeMs, g5TokenPermissions, g5TokenPurpose,
-  g5WritePermissions, githubRepository, githubToken, matchesGitHubRepository, validG5TokenLifetime } from '../src/execution/g5-installation.ts';
+  g5WritePermissions, githubRepository, matchesGitHubRepository, validG5TokenLifetime } from '../src/execution/g5-installation.ts';
 
 const ownerClockSkewMs = 60_000;
 const readPermissions = { contents: 'read', pull_requests: 'read' } as const;

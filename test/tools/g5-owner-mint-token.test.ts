@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { g5ReceiptBytes, g5TokenBundle } from '../../src/execution/g5-installation.ts';
-import { fixtureBasic, fixtureRepo, fixtureToken } from '../integration/fixtures/g5-token.ts';
+import { fixtureBasic, fixtureRepo, fixtureToken, invalidInstallationTokens } from '../integration/fixtures/g5-token.ts';
 
 void test('G5 Owner CLI mints one bound token into a new private file and redacts output', async t => {
   const root = mkdtempSync(join(tmpdir(), 'g5-owner-mint-'));
@@ -30,7 +30,7 @@ import { appendFileSync } from 'node:fs'
 const variant = process.env.G5_TEST_MINT
 const permission = process.env.G5_TEST_MINT_PERMISSION
 const repo = ${JSON.stringify(fixtureRepo)}
-const token = ${JSON.stringify(fixtureToken)}
+const token = ${JSON.stringify(invalidInstallationTokens)}[variant] ?? ${JSON.stringify(fixtureToken)}
 const appPublicKey = ${JSON.stringify(appKey.publicKey.export({ format: 'pem', type: 'spki' }))}
 const now = ${now}
 Date.now = () => now
@@ -89,7 +89,8 @@ globalThis.fetch = async (url, options) => {
   };
   for (const permission of ['write', 'read'] as const) {
     const rejected = ['wrong installation', 'extra repo', 'wrong repo', 'extra permission', 'missing permission',
-      'metadata write', 'expired', 'clock skew over limit', 'lifetime over one hour', 'missing date with skew', 'network error'];
+      'metadata write', 'expired', 'clock skew over limit', 'lifetime over one hour', 'missing date with skew', 'network error',
+      ...Object.keys(invalidInstallationTokens)];
     if (permission === 'read') rejected.push('contents write', 'pull requests write');
     for (const variant of rejected) {
       await t.test(permission + ': rejects ' + variant, () => {

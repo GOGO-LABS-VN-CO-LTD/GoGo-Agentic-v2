@@ -7,7 +7,15 @@ import { join } from 'node:path';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import { agentErrorFields, lastBuildStep, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from '../integration/agent-diagnostics.ts';
 
+import { fixtureToken } from '../integration/fixtures/g5-token.ts';
+
 const secret = '{"token":"real-credential-value"}';
+
+void test('Docker stderr redacts the entire GitHub token before truncating diagnostics', () => {
+  for (const prefix of ['ghs_', 'ghp_', 'github_pat_']) {
+    assert.equal(safeDockerStderr(`received ${prefix}${fixtureToken.slice(4)} from GitHub`), 'received [redacted] from GitHub');
+  }
+});
 
 void test('F-01 the Buildx banner does not count as a daemon vertex', () => {
   const banner = '#0 building with "default" instance using docker driver\n';

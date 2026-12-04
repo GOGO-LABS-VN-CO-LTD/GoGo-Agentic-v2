@@ -299,6 +299,12 @@ Owner mint trên máy riêng từ checkout release đã duyệt. Dùng RSA PEM c
 Owner, mode `0600`, ở máy Owner. Tiếp tục dùng `g5-owner-sign.ts` cho proof,
 inventory và approval.
 
+GitHub mặc định cấp installation token stateless dạng `ghs_APPID_JWT`,
+khoảng 520 ký tự và có dấu chấm. G5 xử lý token write và readback như chuỗi
+opaque dài tối đa 4096 ký tự, có prefix `ghs_` và ít nhất một ký tự trong
+`[A-Za-z0-9._-]` sau prefix. Token legacy hợp lệ theo cùng quy tắc.
+[GitHub Changelog 2026-10-02](https://github.blog/changelog/2026-10-02-stateless-github-app-installation-tokens-rolled-out/).
+
 ```sh
 umask 077
 node --import tsx tools/g5-owner-mint-token.ts "$APP_RSA_KEY" "$RECEIPT_ED25519_KEY" "$NEW_TOKEN_BUNDLE"

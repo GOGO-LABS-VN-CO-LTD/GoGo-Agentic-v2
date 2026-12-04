@@ -6,6 +6,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
+import { githubToken } from '../contracts/github.ts';
 import { digest, id, PlanPathSchema, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
 import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
@@ -19,8 +20,8 @@ import { configurePilotDispatch, permitted, pilotPlanningServices, pilotTarget, 
 
 const slug = pilotTarget.owner + '/' + pilotTarget.repo;
 const origin = 'https://github.com/' + slug;
-const readToken = z.strictObject({
-  token: z.string().regex(/^[A-Za-z0-9_-]+$/u),
+export const g5ReadTokenBundle = z.strictObject({
+  token: githubToken,
   receipt: z.strictObject({
     claims: z.strictObject({
       purpose: z.literal('g5-github-installation-token-v1'), appId: z.literal(5992876),
@@ -174,7 +175,7 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
             requirePilot(path && isAbsolute(path) && inside(host.tenantRoot, path)
               && await realpath(path) === path && !inside(host.worktreeRoot, path)
               && canonicalDigest(target) === canonicalDigest(pilotTarget), 'remote_readback_token');
-            const bundle = readToken.parse(JSON.parse((await privateBytes(path)).toString('utf8')));
+            const bundle = g5ReadTokenBundle.parse(JSON.parse((await privateBytes(path)).toString('utf8')));
             const { claims, signature } = bundle.receipt;
             const issued = Date.parse(claims.mintedAt);
             const expires = Date.parse(claims.expiresAt);

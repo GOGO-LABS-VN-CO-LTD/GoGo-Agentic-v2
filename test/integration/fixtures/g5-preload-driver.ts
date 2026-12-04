@@ -280,6 +280,11 @@ globalThis.fetch = (input, init) => {
     return Promise.resolve(Response.json({ token, repositories: [repo] }));
   }
   assert.equal(auth, 'Bearer ' + token);
+  if (url.pathname === '/installation/repositories') {
+    assert.equal(init?.method ?? 'GET', 'GET');
+    assert.equal(url.search, '?per_page=2');
+    return Promise.resolve(Response.json({ total_count: 1, repositories: [repo] }));
+  }
   const api = '/repos/' + repo.full_name;
   const { write: remote } = JSON.parse(fs.readFileSync(process.env.G5_TEST_REQUEST!, 'utf8')) as {
     write: { baseSha: string; baseRef: string };

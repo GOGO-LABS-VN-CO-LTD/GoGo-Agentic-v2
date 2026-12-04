@@ -99,10 +99,12 @@ export async function composeExecutionDeployment(): Promise<void> {
     const writable = [...directories, ...databases];
     const secrets = [env.G5_GITHUB_TOKEN_PATH, env.G5_GITHUB_RECEIPT_PUBLIC_KEY];
     const journalState = [process.env.G5_JOURNAL_ROOT, process.env.G5_JOURNAL_WITNESS];
+    const loginPath = home + '/.codex/auth.json';
     const overlaps = (path: string, other: string) => within(path, other) || within(other, path);
     if (writable.some((path, index) => writable.slice(index + 1).some(other => overlaps(path, other)))
         || secrets.some(path => [...directories, ...databases.flatMap(db => sidecars.map(suffix => db + suffix)),
           ...journalState].some(other => other !== undefined && overlaps(path, other)))
+        || overlaps(env.G5_GITHUB_TOKEN_PATH, loginPath)
         || overlaps(env.G5_GITHUB_TOKEN_PATH, env.G5_GITHUB_RECEIPT_PUBLIC_KEY)) return;
     for (const directory of directories) {
       const stat = await lstat(await privatePath(directory, home));
@@ -118,7 +120,7 @@ export async function composeExecutionDeployment(): Promise<void> {
         if (stat && (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1 || (stat.mode & 0o022) !== 0)) return;
       }
     }
-    const login = await lstat(await privatePath(home + '/.codex/auth.json', home));
+    const login = await lstat(await privatePath(loginPath, home));
     if (!login.isFile() || (login.mode & 0o7777) !== 0o600 || login.nlink !== 1 || login.size === 0) return;
     const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
     if (!await matchesExecutionDaemon(dockerBinary, socket, runtime.daemonId) || !probe.ready()) return;

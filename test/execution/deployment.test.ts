@@ -21,7 +21,8 @@ void test('G5 production entry composes only a fully configured trusted preload'
   for (const sub of ['work/trees', 'inventory', 'artifacts', 'credentials', '.codex']) {
     mkdirSync(join(directory, sub), { recursive: true, mode: 0o700 });
   }
-  writeFileSync(join(directory, '.codex', 'auth.json'), '{}', { mode: 0o600 });
+  const loginPath = join(directory, '.codex', 'auth.json');
+  writeFileSync(loginPath, '{}', { mode: 0o600 });
   const key = join(directory, 'app.pem');
   const preload = join(directory, 'deployment.mjs');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -115,6 +116,11 @@ config.configureExecutionDeployment(deployment)
   });
   await t.test('PEM plus token is refused before opening the PEM', () => {
     assert.deepEqual(invokeDeployment({ G5_GITHUB_PRIVATE_KEY_PATH: key }), unavailable);
+  });
+  await t.test('installation bundle at the Codex login path is refused', () => {
+    copyFileSync(tokenPath, loginPath);
+    try { assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: loginPath }), unavailable); }
+    finally { writeFileSync(loginPath, '{}'); }
   });
   for (const name of Object.keys(env).filter(name => name.startsWith('G5_GITHUB_') || name === 'G5_DOCKER_SOCKET')) {
     assert.deepEqual(invokeDeployment({ [name]: '' }), unavailable, name);

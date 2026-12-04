@@ -392,7 +392,7 @@ jobs:
     needs: [scope, receipts, integration-suite-linux]
     # The Actions API token stays on an ephemeral runner with the protected roster.
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    timeout-minutes: 2
+    timeout-minutes: 25
     permissions: *actions_read
     steps:
       - name: Verify integration result
@@ -425,7 +425,17 @@ jobs:
           import { integrationShards } from './tools/ci-shards.ts';
 
           const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GH_TOKEN, CANDIDATE_SHA } = process.env;
-          const run = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}`;
+          const actions = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions`;
+          const run = `${actions}/runs/${GITHUB_RUN_ID}`;
+          const readJobsApi = async url => {
+            const response = await fetch(url, {
+              headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${GH_TOKEN}` },
+              redirect: 'error',
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (!response.ok) throw new Error(`Cannot read integration jobs (${response.status})`);
+            return response.json();
+          };
           if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
           const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
           const matrix = JSON.parse(process.env.INTEGRATION_MATRIX).include;
@@ -450,13 +460,7 @@ jobs:
           // A partial rerun retains successful jobs. Stop at the scope job that produced this matrix
           // so a full rerun can never fill a missing slot from an older matrix.
           for (let attempt = Number(GITHUB_RUN_ATTEMPT); attempt >= 1; attempt--) {
-            const response = await fetch(`${run}/attempts/${attempt}/jobs?per_page=100`, {
-              headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${GH_TOKEN}` },
-              redirect: 'error',
-              signal: AbortSignal.timeout(15_000),
-            });
-            if (!response.ok) throw new Error(`Cannot read integration jobs (${response.status})`);
-            const { jobs, total_count } = await response.json();
+            const { jobs, total_count } = await readJobsApi(`${run}/attempts/${attempt}/jobs?per_page=100`);
             if (!Array.isArray(jobs) || jobs.length !== total_count) throw new Error('Incomplete integration jobs response');
             const seen = new Set();
             for (const job of jobs) {
@@ -471,14 +475,28 @@ jobs:
           const passed = job => job?.status === 'completed' && job.conclusion === 'success';
           if (!passed(latest.get('scope'))) throw new Error('Missing successful integration scope job');
           latest.delete('scope');
-          for (const [name, job] of latest) {
+          await Promise.all(Array.from(latest, async ([name, job]) => {
             if (!expected.has(name)) throw new Error(`Unexpected integration shard: ${name}`);
             if (!passed(job)) throw new Error(`Integration shard did not pass: ${name}`);
             const gate = `${expected.get(name)} (${CANDIDATE_SHA})`;
-            if (!job.steps?.some(step => step.name === gate && passed(step)) && reused[name] !== true) {
+            const hasGate = steps => steps?.some(step => step.name === gate && passed(step));
+            let verified = hasGate(job.steps) || reused[name] === true;
+            // Actions can publish step names and conclusions minutes after the job completes.
+            if (!verified && Number.isSafeInteger(job.id)) {
+              for (let poll = 0; poll < 20 && !verified; poll++) {
+                if (poll) await new Promise(resolve => setTimeout(resolve, 60_000));
+                const detail = await readJobsApi(`${actions}/jobs/${job.id}`);
+                if (detail.id !== job.id || detail.run_id !== Number(GITHUB_RUN_ID) || detail.name !== name) {
+                  throw new Error(`Invalid job identity: ${name}`);
+                }
+                if (detail.status === 'completed' && !passed(detail)) throw new Error(`Integration shard did not pass: ${name}`);
+                verified = passed(detail) && hasGate(detail.steps);
+              }
+            }
+            if (!verified) {
               throw new Error(`Missing successful gate for ${name}: ${gate}`);
             }
             expected.delete(name);
-          }
+          }));
           if (expected.size) throw new Error(`Missing integration shards: ${[...expected.keys()].join(', ')}`);
           NODE

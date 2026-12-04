@@ -446,6 +446,15 @@ request theo [§4](g5-host-runbook.md#4-đối-chiếu-claim-và-admission). Bà
 manifest, request và proof theo [§3](g5-host-runbook.md#3-operator-xuất-manifest-và-chuẩn-bị-host).
 **BLOCKED** nếu route thiếu, claim rỗng, admission đóng hoặc binding lệch.
 
+**Bước 80 BLOCKED** cho tới khi custodian cập nhật kit ngoài repo
+`g5-pilot-80-execution.sh` theo release. Kit hiện export PEM của GitHub App.
+
+**Owner và custodian.** Mint trên máy Owner, pin public key receipt qua kênh
+độc lập và bàn giao token bundle riêng cho UID 502 theo §3 host runbook.
+Kiểm file `0600`, một hard link, ngoài share và state có thể ghi. Entry
+kiểm scope sandbox, receipt và TTL `deployment.timeoutMs + 120_000 ms` trước
+launch. Sau publish/replay, thu hồi token hoặc chờ hết hạn rồi dọn bundle.
+
 **`gogo-exec` UID 502.** Hoàn tất khối host preload của §3, có `REQ`,
 `G5_MANIFEST_PATH`, `G5_WORKER_PROOF`, checkout ngoài `~/work`, daemon/boot
 khớp, image pin đúng, egress và observer đã sẵn sàng theo §5.

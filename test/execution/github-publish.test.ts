@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
+import { sha256 } from '../../src/contracts/digests.ts';
+import { g5ReadTokenBundle } from '../../src/entry/g5-pilot-dispatch-preload.ts';
 import { verifyG5Installation, sandboxGitHub } from '../../src/execution/internal/github-publish.ts';
 
-import { fixtureInstallation, fixtureRepo } from '../integration/fixtures/g5-token.ts';
+import { fixtureInstallation, fixtureRepo, fixtureToken, invalidInstallationTokens } from '../integration/fixtures/g5-token.ts';
 
 const target = { repositoryId: 1234, installationId: 5678, owner: 'goGo-fixture', repo: 'sandbox' };
 const slug = `${target.owner}/${target.repo}`;
 const repo = { id: target.repositoryId, full_name: slug.toLowerCase() };
-const token = 'fixture-installation-token';
+const token = fixtureToken;
 const installation = { forRepository: () => Promise.resolve(token) };
 const oid = 'a'.repeat(40);
 const head = 'g5/test-branch';
@@ -32,6 +34,12 @@ void test('G5 GitHub publisher rechecks the verified installation binding and TT
     assert.equal(url, api + '/repos/' + fixtureRepo.full_name);
     return Promise.resolve(Response.json(fixtureRepo));
   });
+  assert.equal(token.length, 520);
+  for (const invalid of Object.values(invalidInstallationTokens)) {
+    const bundle = fixture.bundle({ tokenDigest: sha256(invalid) }, invalid);
+    await assert.rejects(verifyG5Installation(Buffer.from(bundle), Buffer.from(fixture.pin), 60_000),
+      { message: 'g5_installation_token_unavailable' });
+  }
   const tokens = await verifyG5Installation(Buffer.from(fixture.bundle()), Buffer.from(fixture.pin), 60_000);
   const connect = sandboxGitHub(tokens);
   assert.ok(await connect(sandbox));
@@ -44,6 +52,19 @@ void test('G5 GitHub publisher rechecks the verified installation binding and TT
   now = Date.parse(fixture.claims.expiresAt);
   await assert.rejects(connect(sandbox), { message: 'g5_installation_token_unavailable' });
   assert.equal(fetch.mock.callCount(), 3);
+});
+
+void test('G5 pilot readback accepts opaque installation tokens and rejects malformed values', () => {
+  const fixture = fixtureInstallation();
+  const permissions = { contents: 'read', pull_requests: 'read' };
+  for (const candidate of [fixtureToken, 'ghs_' + 'a'.repeat(36), 'ghs_a', 'ghs_' + 'a'.repeat(4092)]) {
+    const bundle: unknown = JSON.parse(fixture.bundle({ permissions, tokenDigest: sha256(candidate) }, candidate));
+    assert.equal(g5ReadTokenBundle.parse(bundle).token, candidate);
+  }
+  for (const [label, invalid] of Object.entries(invalidInstallationTokens)) {
+    const bundle: unknown = JSON.parse(fixture.bundle({ permissions, tokenDigest: sha256(invalid) }, invalid));
+    assert.equal(g5ReadTokenBundle.safeParse(bundle).success, false, label);
+  }
 });
 
 void test('G5 GitHub connection verifies repository ID and slug before returning a writer', async t => {

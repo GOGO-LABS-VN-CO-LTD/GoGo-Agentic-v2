@@ -137,7 +137,11 @@ fi
 step=gate
 suite_status=0
 measurements=
-as_admission npm --ignore-scripts run --silent "$command" >/dev/ttyS2 2>/dev/null || suite_status=$?
+gate_args=(npm --ignore-scripts run --silent "$command")
+if [[ "$command" == test:it:a && -f "$seed/telegram-process-trace" ]]; then
+  gate_args=(V2_TELEGRAM_PROCESS_TRACE=1 "${gate_args[@]}")
+fi
+as_admission "${gate_args[@]}" >/dev/ttyS2 2>/dev/null || suite_status=$?
 if [[ -f "$seed/g5-fixture-image" ]]; then
   step=residue
   g5_clean || exit 1

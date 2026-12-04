@@ -104,7 +104,7 @@ void test('G5 KVM preparation uses the protected pin and leaves other slots runn
     assert.ok(setup.run?.includes(command), command);
   }
   assert.equal(job.steps.at(-1)?.env?.GUEST_LIKE_KVM_READY, '${{ steps.g5-kvm.outputs.ready }}');
-  assert.equal(job['timeout-minutes'], 90);
+  assert.equal(job['timeout-minutes'], 110);
 });
 
 void test('KVM is granted only to the host runner and masked from the TAP daemon', () => {
@@ -194,7 +194,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 8);
+  assert.equal(slots.length, 9);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {
@@ -236,7 +236,7 @@ void test('container commands enforce offline install and read-only guest slots'
       assert.ok(!args.some(arg => arg.includes('/v2-tmp')));
       const tapArgs = guestSlotArgs(config, gate.script, daemon);
       assert.deepEqual(tmpfs(tapArgs), [nonExecutableTmp], gate.slot);
-      assert.ok(!tapArgs.includes('V2_TELEGRAM_PROCESS_TRACE=1'), gate.slot);
+      assert.equal(tapArgs.includes('V2_TELEGRAM_PROCESS_TRACE=1'), gate.script === 'test:it:a', gate.slot);
       assert.equal(tapArgs[tapArgs.indexOf('--user') + 1], '1000:1000', gate.slot);
       assert.ok(!tapArgs.some(arg => /--privileged|--device|\/dev\/kvm/.test(arg)), gate.slot);
     }

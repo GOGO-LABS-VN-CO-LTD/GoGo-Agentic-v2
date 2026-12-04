@@ -599,7 +599,7 @@ void test('S4 aggregate evidence binds PR, target, base and every expected legac
   const jobs = slots.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   assert.equal(legacyGateEvidence(jobs, slots, slots).length, slots.length);
   assert.throws(() => legacyGateEvidence(jobs.slice(1), slots, slots), /v2/);
-  assert.throws(() => legacyGateEvidence(jobs, ['v2'], slots), /integration-postgres/);
+  assert.throws(() => legacyGateEvidence(jobs, ['v2'], slots), /integration-postgres-a/);
   assert.throws(() => legacyGateEvidence(jobs, ['not-a-gate'], slots), /protected roster/);
 });
 
@@ -1246,7 +1246,7 @@ void test('#132 F-04 a prior App snapshot is read only from a run of protected d
 
 void test('#132 S-01 a gate proof binds only the one suite job named for its slot', () => {
   const suite = (id: number, slot: string): Job => ({ ...job(id, 900 + id), name: `Admission / ${slot}`, steps: suiteSteps(blacksmithSuite) });
-  const jobs = [{ ...job(1, 901), name: 'plan' }, suite(2, 'v2'), suite(3, 'integration-postgres')];
+  const jobs = [{ ...job(1, 901), name: 'plan' }, suite(2, 'v2'), suite(3, 'integration-postgres-a')];
   assert.deepEqual(gateJob(jobs, jobs[1], 'v2'), { job: jobs[1], gateStep: 6 });
   const mismatch = /^Error: Executor gate artifact binding mismatch$/;
   // The artifact names v2 but its check run is the postgres job (or the coordinator).

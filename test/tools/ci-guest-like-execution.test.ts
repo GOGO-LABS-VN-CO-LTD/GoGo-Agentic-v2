@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
-const guestSlots = ['integration-postgres', 'integration-launcher', 'integration-g5-stop'];
+const guestSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-launcher', 'integration-g5-stop'];
 const daemonSlots = ['integration-temporal-lifecycle', 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
@@ -209,16 +209,18 @@ if (g5) {
   if (scenario !== 'no-fixture' && scenario !== 'legacy') measurements += ' g5-fixture=ok';
   if (scenario !== 'no-residue' && scenario !== 'legacy') measurements += ' g5-residue=ok';
 }
-const postgres = gate.slot === 'integration-postgres';
-if (postgres && scenario === 'disk-changed') {
+assert.equal(existsSync('seed/telegram-process-trace'), script === 'test:it:a');
+const postgresA = gate.slot === 'integration-postgres-a';
+if (postgresA && scenario === 'disk-changed') {
   chmodSync('guest.qcow2', 0o600);
   writeFileSync('guest.qcow2', 'changed between boots');
   chmodSync('guest.qcow2', 0o400);
 }
-const receiptHead = postgres && scenario === 'wrong-head' ? '0'.repeat(40) : head;
-const exit = postgres && scenario === 'nonzero-exit' ? 1 : 0;
+const receiptHead = postgresA && scenario === 'wrong-head' ? '0'.repeat(40) : head;
+const exit = postgresA && scenario === 'nonzero-exit' ? 1 : 0;
 writeFileSync('status', 'admission-v1 ' + receiptHead + ' ' + exit + measurements + '\\n');
-const short = (g5 && scenario === 'g5-short') || (postgres && scenario === 'short');
+const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'short') ||
+  (gate.slot === 'integration-postgres-b' && scenario === 'short-b');
 const count = (g5 ? 12 : gate.minimum) - Number(short);
 const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
 const cases = Array.from({ length: count }, (_, i) =>
@@ -264,18 +266,20 @@ if (args[0] === 'stat') {
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('three offline VM callers use their pinned image, script and receipt at the candidate head', () => {
+  await t.test('four offline VM callers use their pinned image, script and receipt at the candidate head', () => {
     const result = run('full', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
     assert.deepEqual([...result.stdout.matchAll(/^\[(integration-\S+)\] # script (\S+)$/gm)]
       .map(([, slot, script]) => [slot, script]), [
-      ['integration-postgres', 'test:it'],
+      ['integration-postgres-a', 'test:it:a'],
+      ['integration-postgres-b', 'test:it:b'],
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
     ]);
-    assert.equal(result.stdout.match(/^\S+ PASS$/gm)?.length, 9);
+    assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot).sort(),
+      ['v2', ...guestSlots, ...daemonSlots].sort());
     for (const slot of guestSlots) {
       const markers = slot === 'integration-g5-stop' ? ' g5-fixture=ok g5-residue=ok' : '';
       assert.ok(result.stdout.includes(`${slot} qcow2_sha256=${guestDigest}\n`), slot);
@@ -308,17 +312,18 @@ if (args[0] === 'stat') {
   await t.test('changing the shared qcow2 after one boot blocks the remaining boots', () => {
     const result = run('disk-changed', '', 'true');
     assert.equal(result.status, 1, result.stderr);
-    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres', 'sha256', 'sha256']);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres-a', 'sha256', 'sha256', 'sha256']);
     assert.deepEqual([...result.stderr.matchAll(/^(\S+) BLOCKED: Admission guest image digest mismatch$/gm)]
       .map(([, slot]) => slot), guestSlots.slice(1));
     assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
-      ['v2', 'integration-postgres', ...daemonSlots]);
+      ['v2', 'integration-postgres-a', ...daemonSlots]);
     assert.deepEqual(readdirSync(temp), []);
   });
   for (const [scenario, slot, diagnostic] of [
-    ['wrong-head', 'integration-postgres', 'Guest supervisor did not confirm successful execution'],
-    ['nonzero-exit', 'integration-postgres', 'Guest supervisor did not confirm successful execution'],
-    ['short', 'integration-postgres', 'Suite observation did not satisfy the policy'],
+    ['wrong-head', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
+    ['nonzero-exit', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
+    ['short', 'integration-postgres-a', 'Suite observation did not satisfy the policy'],
+    ['short-b', 'integration-postgres-b', 'Suite observation did not satisfy the policy'],
     ['missing', 'integration-launcher', 'Suite observation did not satisfy the policy'],
     ['legacy', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
     ['no-fixture', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
@@ -329,6 +334,9 @@ if (args[0] === 'stat') {
       const result = run(scenario, '', 'true');
       assert.equal(result.status, 1, result.stderr);
       assert.ok(result.stderr.includes(`${slot} FAIL: ${diagnostic}`), result.stderr);
+      if (slot === 'integration-g5-stop' && scenario !== 'g5-short') {
+        assert.match(result.stdout, /^\[integration-g5-stop\]     1\.\.12$/m);
+      }
       assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, passed]) => passed).sort(),
         ['v2', ...daemonSlots, ...guestSlots].filter(expected => expected !== slot).sort());
       assert.ok(!result.stdout.includes(`[${slot}] run argv`), slot);

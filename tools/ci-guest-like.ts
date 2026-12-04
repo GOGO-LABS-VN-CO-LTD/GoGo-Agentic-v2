@@ -145,6 +145,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
   const warm = stage === 'cache';
   const v2 = stage === 'v2';
   const slot = stage === 'slot' || v2;
+  const script = command.at(-1);
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
@@ -163,6 +164,7 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
     ...(v2 ? ['TMPDIR=/tmp'] : []),
+    ...(slot && script === 'test:it:a' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];
@@ -334,7 +336,8 @@ function runGuestSlot(gate: z.infer<typeof policySchema>['roster'][number], getG
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
     });
     const { tap, status } = runGuest(image, {
-      head, pack, script: gate.script, ...(g5 ? { g5FixtureImage: fixtureImage } : {}),
+      head, pack, script: gate.script, telegramProcessTrace: gate.script === 'test:it:a',
+      ...(g5 ? { g5FixtureImage: fixtureImage } : {}),
     }, {
       ...host,
       boot(directory) {
@@ -429,7 +432,8 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     let guest: ReturnType<typeof prepareVmGuest> | undefined;
     const getGuest = () => guest ??= prepareVmGuest(admission, work);
     for (const gate of roster) {
-      if (gate.slot === 'integration-postgres' || gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
+      if (gate.slot === 'integration-postgres-a' || gate.slot === 'integration-postgres-b' ||
+        gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
         if (!runGuestSlot(gate, getGuest, candidate, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }

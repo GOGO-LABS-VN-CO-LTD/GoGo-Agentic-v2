@@ -321,8 +321,12 @@ export async function checkExecutionBinding(sql: Sql, manifest: G5Manifest) {
   return rows.length === 1 && canonicalDigest(ExecutionIsolationSchema.parse(rows[0]?.body)) === canonicalDigest(expected);
 }
 
-export async function readReceipt(settings: Settings, manifest: G5Manifest, target: PublishTarget, sql: Sql) {
-  const attempt = settings.attempt!;
+type ReceiptSettings = Pick<NonNullable<Settings['attempt']>, 'inventoryRoot' | 'ledgerPath' | 'hostId' | 'bootId' | 'daemonId'>;
+
+export async function readReceipt(settings: { attempt?: ReceiptSettings | undefined },
+  manifest: G5Manifest, target: PublishTarget, sql: Sql) {
+  const attempt = settings.attempt;
+  requirePilot(attempt, 'attempt_config');
   const { request, subject, agentId } = manifest;
   const { path, sessionId, invocationId, attemptId, leaseId, leaseEpoch, write } = request;
   requirePilot(write, 'receipt_write_binding');
@@ -370,9 +374,11 @@ export async function readReceipt(settings: Settings, manifest: G5Manifest, targ
   const leases = await sql.query(`SELECT state, body, launch_intent, launch_started FROM v2.leases
     WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, runKey);
   const deliveries = await sql.query(`SELECT d.lease_id, d.lease_epoch, d.action_id, d.attempt_id, d.body, r.status, r.evidence_digest
-    FROM v2.delivery_attempts d LEFT JOIN v2.effect_receipts r
-      ON (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
-       = (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) AND r.status IN ('confirmed','absent')
+    FROM v2.delivery_attempts d LEFT JOIN LATERAL (
+      SELECT status,evidence_digest FROM v2.effect_receipts r
+      WHERE (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
+          = (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)
+      ORDER BY r.sequence DESC LIMIT 1) r ON true
     WHERE (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id)=($1,$2,$3,$4,$5)`, runKey);
   requirePilot(execution.rows.length === 1 && leases.rows.length === 1 && deliveries.rows.length === 1, 'receipt_row_count');
   const run = AgentExecutionSchema.parse(execution.rows[0]?.body);
@@ -396,7 +402,7 @@ export async function readReceipt(settings: Settings, manifest: G5Manifest, targ
     stop: stop.outcome, hostProcesses: stop.observation.hostProcesses, preparedSha: prepared.sha, published };
 }
 
-export async function reconcileAttempt(settings: Settings, manifest: G5Manifest, target: PublishTarget,
+export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
   receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: NonNullable<PilotAttemptPorts['readRemote']>) {
   const write = manifest.request.write!;
   const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
@@ -407,5 +413,18 @@ export async function reconcileAttempt(settings: Settings, manifest: G5Manifest,
       sha: receipt.preparedSha, number: receipt.published.number, url: receipt.published.url,
     }) && remote.parents.length === 1 && remote.parents[0] === write.baseSha
     && (remote.content === settings.runId || remote.content === settings.runId + '\n'), 'remote_receipt_binding');
+  return { ref, key, readbackDigest: canonicalDigest({ target, ref, file: write.file, baseRef: write.baseRef, remote }) };
+}
+
+export async function reconcileAttempt(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
+  receipt: Awaited<ReturnType<typeof readReceipt>>, readRemote: NonNullable<PilotAttemptPorts['readRemote']>,
+  writer: (work: (sql: Sql) => Promise<void>) => Promise<void>) {
+  const { ref, key, readbackDigest } = await verifyRemoteReceipt(settings, manifest, target, receipt, readRemote);
+  const { request } = manifest;
+  await writer(async sql => {
+    const { rows } = await sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
+      [request, canonicalDigest(request), key, canonicalDigest(receipt.published), readbackDigest, manifest.approvalGrantPolicyVersion]);
+    requirePilot(rows[0]?.completed === true, 'claim_completion_denied');
+  });
   return { ...receipt, ref };
 }

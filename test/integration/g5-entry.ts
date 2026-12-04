@@ -1,6 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
 import type { ExecutionRequest } from '../../src/contracts/execution.ts';
+import type { ReplanDecision } from '../../src/contracts/domain.ts';
+import type { ReplanEvidence } from '../../src/contracts/replan.ts';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -13,6 +15,7 @@ import type { TestContext } from 'node:test';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { AgentExecutionSchema, ApprovalSchema, EventSchema, LeaseSchema } from '../../src/contracts/domain.ts';
+import { transitionExecution } from '../../src/contracts/transitions.ts';
 import { configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
 import type { ExecutionDeployment } from '../../src/execution/adapter.ts';
 import { submitExecution } from '../../src/execution/index.ts';
@@ -25,25 +28,36 @@ import { InventoryStopAuthority } from '../../src/execution/internal/saved-work.
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
+import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
-import { authenticate, gogo, grant, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
+import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
 import { bootId, daemon, image, limits } from '../execution/fake-daemon.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
+import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
+import { readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
 import { fields } from './temporal-fixture.ts';
+
+const claimUpgradeDispositions = {
+  leased_claim_upgrade: 'leased', cancelled_claim_upgrade: 'cancelled', released_claim_upgrade: 'released',
+} as const;
+const claimUpgradeVariants = Object.keys(claimUpgradeDispositions) as (keyof typeof claimUpgradeDispositions)[];
 
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
-  'legacy_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch'] as const;
+  'completion_dependency', 'completion_cancelled', 'completion_released', 'completion_superseded',
+  'legacy_claim_upgrade', 'abandoned_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch',
+  'successor_approval_before_lease', 'lease_before_material_replan', ...claimUpgradeVariants] as const;
 
 export async function assertG5CancellationStop(inventory: string, request: ExecutionRequest, uncertain: boolean) {
   const files = (await readdir(inventory)).filter(file => file.endsWith('.json'));
@@ -69,15 +83,26 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
   ...schedulerGateVariants] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
+export function g5EntryMigrationCut(variant: G5EntryVariant) {
+  if (variant === 'legacy_claim_upgrade') return '0054_g5_worker_key_pin.sql';
+  if (variant === 'abandoned_claim_upgrade' || Object.hasOwn(claimUpgradeDispositions, variant)) {
+    return '0057_scheduler_claim_lifecycle.sql';
+  }
+}
+
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
-  variant: G5EntryVariant = 'publish', appUri?: string, adminUri?: string) {
+  variant: G5EntryVariant = 'publish', appUri?: string, adminUri?: string, controlUri?: string) {
   const subprocess = variant.startsWith('host_preload');
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const concurrentSubmissions = variant === 'concurrent_claim_submissions';
+  const replanBeforeLease = variant === 'successor_approval_before_lease';
+  const leaseBeforeReplan = variant === 'lease_before_material_replan';
+  const upgradeVariant = claimUpgradeVariants.find(candidate => candidate === variant);
   const stopAuthorityKey = randomBytes(32);
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
-  const reassignedDependency = variant === 'dependency_after_reassignment';
+  const terminalRace = variant.startsWith('completion_') && variant !== 'completion_dependency' ? variant.slice('completion_'.length) : null;
+  const reassignedDependency = variant === 'dependency_after_reassignment' || variant.startsWith('completion_');
   const usageBeforePublish = variant === 'usage_before_publish';
   const usageBeforeRelease = variant === 'usage_before_release';
   const usageLag = usageBeforePublish || usageBeforeRelease;
@@ -139,6 +164,33 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
+  const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+  const savedClaims = () => withConnection(admin, sql => sql.query(
+    'SELECT * FROM v2.scheduler_claims WHERE scope_id=$1 ORDER BY request_id', [scope]));
+  async function verifyClaimUpgrade(dispositions: string[]) {
+    const before = (await history()).rows;
+    const claims = (await savedClaims()).rows;
+    assert.equal(before.at(-1)?.name, '0057_scheduler_claim_lifecycle.sql');
+    assert.deepEqual(claims.map(row => row.disposition).sort(), dispositions);
+    await migrate(admin, undefined, 'recovery/058');
+    const upgraded = (await history()).rows;
+    assert.deepEqual(upgraded.slice(0, -1), before);
+    assert.equal(upgraded.at(-1)?.name, '0058_scheduler_claim_supersession.sql');
+    assert.deepEqual((await savedClaims()).rows, claims);
+    await migrate(admin, undefined, 'recovery/059');
+    const current = (await history()).rows;
+    assert.deepEqual(current.slice(0, -1), upgraded);
+    assert.equal(current.at(-1)?.name, '0059_scheduler_claim_completion.sql');
+    await migrate(admin, undefined, 'recovery/059');
+    await migrate(admin);
+    assert.deepEqual((await history()).rows, current);
+    assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
+    assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT is_open FROM v2.recovery_gate'))).rows,
+      [{ is_open: false }]);
+  }
+  if (leaseBeforeReplan) {
+    assert.equal((await history()).rows.at(-1)?.name, '0059_scheduler_claim_completion.sql');
+  }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
   const order = { lineage, sequence: 1, token: canonicalDigest('g5-executing') };
@@ -156,7 +208,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [worker, 'service', ['command', 'dispatch', 'execution']]] as const) {
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
-        usageLag && role === 'service' ? [...purposes, 'metering'] : purposes,
+        role === 'service' && (replanBeforeLease || leaseBeforeReplan) ? [...purposes, 'planning']
+          : usageLag && role === 'service' ? [...purposes, 'metering'] : purposes,
         usageLag && role === 'service' ? ['command', 'dispatch', 'finance'] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
@@ -445,8 +498,6 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const legacy = { ...queue, path: writeTask.path, approvalId: request.approvalId, requestId: request.claimRequestId };
     const dispatch = { purpose: 'dispatch', action: 'read' } as const;
     const fields = [...keys, legacy.path.taskId, legacy.planDigest, legacy.scopeEpoch, legacy.approvalId, legacy.requestId];
-    const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
-    const savedClaims = () => withConnection(admin, sql => sql.query('SELECT * FROM v2.scheduler_claims WHERE scope_id=$1', [scope]));
     const { rows: before } = await history();
     assert.equal(before.length, 52);
     assert.equal(before.at(-1)?.name, '0054_g5_worker_key_pin.sql');
@@ -509,13 +560,19 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       'SELECT * FROM v2.leases WHERE (scope_id,lease_id)=($1,$2)', [scope, legacyLeaseId]));
     const { rows: leaseBefore } = await storedLegacyLease();
     assert.equal(leaseBefore[0]?.state, 'released');
+    await applyHistoricalMigrations(admin, '0057_scheduler_claim_lifecycle.sql');
+    const { rows: history057 } = await history();
+    assert.deepEqual(history057.slice(0, -3), before);
+    assert.equal(history057.length, 55);
+    assert.equal(history057.at(-3)?.name, '0055_g5_attempt_cancellation.sql');
+    assert.equal(history057.at(-2)?.name, '0056_scheduler_claim_expiry.sql');
+    assert.equal(history057.at(-1)?.name, '0057_scheduler_claim_lifecycle.sql');
+    const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -3), before);
-    assert.equal(upgraded.at(-3)?.name, '0055_g5_attempt_cancellation.sql');
-    assert.equal(upgraded.length, 55);
-    assert.equal(upgraded.at(-2)?.name, '0056_scheduler_claim_expiry.sql');
-    assert.equal(upgraded.at(-1)?.name, '0057_scheduler_claim_lifecycle.sql');
+    assert.deepEqual(upgraded.slice(0, -2), history057);
+    assert.equal(upgraded.at(-1)?.name, '0059_scheduler_claim_completion.sql');
+    assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
 
@@ -537,7 +594,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual((await savedClaims()).rows.filter(row => row.request_id === legacy.requestId),
       original.map(row => ({ ...row, expires_at: null, disposition: 'active',
       run_id: null, attempt_id: null, session_id: null, lease_id: null, lease_epoch: null, worktree_id: null,
-      request_digest: null, verified_stop_digest: null })));
+      request_digest: null, verified_stop_digest: null, completion: null })));
     assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT * FROM v2.g5_attempt_cancellations'))).rows,
       cancellation.rows);
     await assert.rejects(insertClaim(otherTask, legacy.requestId), { code: '23505', constraint: 'scheduler_claims_scope_id_request_id_key' });
@@ -559,6 +616,64 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     return legacy;
   }
   const scheduled = await (variant === 'legacy_claim_upgrade' ? upgradeLegacyClaim() : schedule());
+  const claimDisposition = async () => (await withConnection(admin, sql => sql.query(
+    'SELECT disposition FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)', [scope, request.claimRequestId]))).rows;
+  async function prepareMaterialReplan() {
+    const path = { ...plan.path, planId: 'g5-material-successor' };
+    const ownerContext = await resolveFixtureIdentity(app, seedOwner, journal);
+    const planningGrant = (action: 'record' | 'apply_replan') => ({
+      ...grant(worker, { version: 1, capabilityId: 'g5-replan-' + action, purpose: 'planning', action,
+        exportAllowed: false, resource: { scope: gogo, kind: 'plan', resourceId: plan.path.planId } }, 'g5-replan-' + action),
+      kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z',
+    });
+    const recordGrant = planningGrant('record');
+    const replanGrant = planningGrant('apply_replan');
+    const approvalGrant = { ...ownerGrant, kind: 'direct' as const, grantId: 'g5-successor-approval-grant', expiresAt: recordGrant.expiresAt,
+      capability: { ...ownerGrant.capability, resource: { ...path, kind: 'approval' as const, resourceId: path.planId, taskId: null } } };
+    await provision(admin, async sql => {
+      for (const grant of [recordGrant, replanGrant, approvalGrant]) await storeGrant(sql, grant, ownerContext);
+    });
+    const trigger: ReplanEvidence = { kind: 'failed_verification', path: plan.path, planDigest: digest,
+      taskIds: [run.taskId], source: { evidenceId: 'g5-material-evidence', revision: 1, digest: canonicalDigest('g5 failed verification') } };
+    const decision: ReplanDecision = { version: 1, impact: 'material', reason: 'dod', path: plan.path,
+      beforeDigest: digest, scopeEpoch: plan.scopeEpoch, expectedRevision: 2, decisionId: 'g5-material-replan',
+      replacementPlanId: path.planId, affectedTaskIds: [run.taskId], evidence: [trigger.source],
+      previousApprovalId: approval.approvalId, findingIds: [] };
+    const policy: CommandAuthority = {
+      resolvePlanDigests: (_context, path) => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash,
+        budgetPolicyDigest: hash, review: fixtureReview(path)! }),
+      readReplanEvidence: () => Promise.resolve(trigger),
+      validateReplanEvidence: () => Promise.resolve(),
+      resolveReplan: (_context, _id, live) => Promise.resolve({ version: 1, live, trustedDecision: decision,
+        priorApproval: approval, findings: [], provenEquivalent: [], grants: grantAuthority([replanGrant]),
+        authorization: { capability: replanGrant.capability, grant: grantRef(replanGrant.grantId) } }),
+      resolveDecision: (_context, callbackId, live) => Promise.resolve({ version: 1, live,
+        expected: { version: 1, path, taskId: null, executionRunId: null, callbackId, subject: owner,
+          sessionId: ownerContext.sessionId, expiresAt: approvalGrant.expiresAt, action: 'approve',
+          planDigest: planDigest(live.plan), scopeEpoch: live.scopeEpoch, expectedRevision: live.revision },
+        approvalId: callbackId, commandId: callbackId, grants: grantAuthority([approvalGrant]),
+        authorization: { capability: approvalGrant.capability, grant: grantRef(approvalGrant.grantId) } }),
+      reviewExecution: () => Promise.resolve('eligible'),
+    };
+    const commands = new Commands(principals.transactions, { gate: new PolicyGate(principals),
+      grant: (_context, { operation }) => Promise.resolve(grantRef(operation === 'replan.record_evidence' ? recordGrant.grantId : replanGrant.grantId)),
+    }, emptyGoalIntake, policy);
+    await seedPlanCritique(admin, ownerContext, plan);
+    await commands.execute(context, { ...fields(event.path, trigger.source.evidenceId, 1), kind: 'record_replan_evidence', source: trigger.source });
+    const apply = { ...fields(event.path, decision.decisionId, 2), kind: 'apply_replan', decision,
+      replacement: { ...plan, path, revision: 3, scopeEpoch: plan.scopeEpoch + 1,
+        tasks: plan.tasks.map(task => ({ ...task, path: { ...path, taskId: task.path.taskId } })),
+        planning: { ...plan.planning, parent: { planId: plan.path.planId, revision: plan.revision, digest } } } };
+    const replacement = await commands.prepareReplan(context, apply);
+    await seedPlanCritique(admin, ownerContext, replacement);
+    const callbackId = 'g5-approve-material-successor';
+    return { apply: () => commands.execute(context, { ...apply, replacement }), approve: async () => {
+      const { expected } = await policy.resolveDecision(ownerContext, callbackId, { ...planAuthority(), plan: replacement,
+        scopeEpoch: replacement.scopeEpoch, revision: 3 });
+      await new LegacyCommandsFixture(principals.transactions, policy).execute(ownerContext,
+        { ...fields(event.path, callbackId, 3), kind: 'record_decision', callback: expected });
+    } };
+  }
   if (reassignedDependency) {
     assert.equal(await claim('g5-lost-worker'), null);
     assert.equal(await claim('g5-before-replacement-lease'), null);
@@ -611,6 +726,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     [scope, ownerGrant.grantId]));
   let revokedAfterAdmission = false;
   let verifiedAtLeaseBoundary = false;
+  let checkedReplanLease = false;
   let verifyCommittedBeforePublish = false;
   let verifyCommittedBeforeLaunch = false;
   let checkedReleaseApproval = false;
@@ -638,6 +754,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       let checkedOwnerApproval = false;
       let preparedDelivery = false;
       const query: typeof client.query = async (statement, params) => {
+        if (replanBeforeLease && statement.includes('SELECT COALESCE(MAX(epoch),0)')) checkedReplanLease = true;
         if (concurrentSubmissions && appUri && statement.includes('v2.bind_scheduler_claim(')) {
           const { rows: [session] } = await client.query('SELECT pg_backend_pid() AS pid');
           submittingRuns.set(params?.[6], session?.pid);
@@ -680,6 +797,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           return result;
         }
         if ((variant === 'revoked_at_claim' && !revokedAfterAdmission)
+            || (replanBeforeLease && !verifiedAtLeaseBoundary)
             || (variant === 'verify_at_lease_transaction' && !verifiedAtLeaseBoundary)) {
           const result = await client.query(statement, params);
           if (statement.includes('v2.control_grant') && params?.[1] === ownerGrant.grantId) {
@@ -688,8 +806,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           if (checkedOwnerApproval && statement === 'COMMIT') {
             // The admission client stays checked out after COMMIT. The Owner command
             // uses another connection and commits before G5 can enter the lease transaction.
-            if (variant === 'verify_at_lease_transaction') {
-              await commitVerify();
+            if (variant === 'verify_at_lease_transaction' || replanBeforeLease) {
+              if (replanBeforeLease) {
+                const replan = await prepareMaterialReplan();
+                await replan.apply();
+                assert.deepEqual(await claimDisposition(), [{ disposition: 'active' }]);
+                assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+                await replan.approve();
+              } else await commitVerify();
               verifiedAtLeaseBoundary = true;
             } else {
               await revoke();
@@ -734,7 +858,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       } });
       return {
         start: async (...args) => {
-          if (interruptedClaim || concurrentSubmissions) throw new Error('caller_interrupted_after_claim');
+          if (interruptedClaim || concurrentSubmissions || leaseBeforeReplan || upgradeVariant) {
+            throw new Error('caller_interrupted_after_claim');
+          }
           if (variant === 'verify_before_launch') {
             const lease = await withConnection(admin, sql => sql.query(
               'SELECT state,launch_started FROM v2.leases WHERE lease_id=$1', [request.leaseId]));
@@ -824,6 +950,46 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     { ...request, repositoryId: 'different-repository' }, { ...request, write: { ...request.write!, baseSha: 'b'.repeat(40) } }]) {
     assert.deepEqual(await submitExecution(invalid), { status: 'denied', reason: 'approval_required' });
   }
+  if (upgradeVariant) {
+    await assert.rejects(submitExecution(request), /caller_interrupted_after_claim/);
+    assert.deepEqual(await claimDisposition(), [{ disposition: 'leased' }]);
+    const disposition = claimUpgradeDispositions[upgradeVariant];
+    if (disposition !== 'leased') {
+      // Seed a pre-upgrade terminal snapshot using the actual 0057 lease binding.
+      await withConnection(admin, client => transaction(client, async sql => {
+        await sql.query(`UPDATE v2.leases SET state='released',body=jsonb_set(body,'{state}','"released"')
+          WHERE (scope_id,lease_id)=($1,$2)`, [scope, request.leaseId]);
+        await sql.query(`UPDATE v2.scheduler_claims SET disposition=$3,verified_stop_digest=$4
+          WHERE (scope_id,request_id)=($1,$2)`, [scope, request.claimRequestId, disposition, hash]);
+      }));
+    }
+    await verifyClaimUpgrade([disposition]);
+    assert.deepEqual(fake.calls, []);
+    return;
+  }
+  if (replanBeforeLease || leaseBeforeReplan) {
+    if (replanBeforeLease) {
+      assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+      assert.equal(verifiedAtLeaseBoundary, true);
+      assert.equal(checkedReplanLease, true);
+      assert.deepEqual(await claimDisposition(), [{ disposition: 'superseded' }]);
+      assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+      assert.deepEqual(await taskWrites(), { executions: 0, leases: 0, launch_intents: 0 });
+    } else {
+      await assert.rejects(submitExecution(request), /caller_interrupted_after_claim/);
+      const replan = await prepareMaterialReplan();
+      await assert.rejects(replan.apply(), /replan_effect_reconciliation_required/);
+      assert.deepEqual(await claimDisposition(), [{ disposition: 'leased' }]);
+      assert.deepEqual((await withConnection(admin, sql => sql.query(
+        'SELECT plan_id,admission_open FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', keys.slice(0, 2)))).rows,
+      [{ plan_id: plan.path.planId, admission_open: false }]);
+      assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    }
+    assert.deepEqual(fake.calls, []);
+    t.diagnostic(JSON.stringify({ disposition: (await claimDisposition())[0]?.disposition,
+      ...(await taskWrites()), launches: fake.calls.length }));
+    return;
+  }
   assert.equal(delivered, 0);
   assert.equal(fake.calls.length, 0);
   if (concurrentSubmissions) {
@@ -893,10 +1059,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(fake.calls, []);
     return;
   }
-  if (variant === 'abandoned_before_lease') {
+  if (variant === 'abandoned_before_lease' || variant === 'abandoned_claim_upgrade') {
     await expireClaim(scheduled.requestId);
     const replacement = await claim('g5-replacement');
     assert.deepEqual(replacement, { ...scheduled, requestId: 'g5-replacement' });
+    if (variant === 'abandoned_claim_upgrade') {
+      await verifyClaimUpgrade(['abandoned', 'active']);
+      return;
+    }
     const result = await submitExecution(request);
     const writes = await taskWrites();
     t.diagnostic(JSON.stringify({ original: scheduled.requestId, replacement: replacement?.requestId, result, writes }));
@@ -906,12 +1076,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     return;
   }
   if (variant === 'completed_before_lease') {
-    await principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
-      recordCompletedTask(sql, writeTask.path, queue));
-    assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.scheduler_claims'))).rowCount, 1);
-    assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
-    assert.deepEqual(await taskWrites(), { executions: 1, leases: 0, launch_intents: 0 });
-    assert.deepEqual(fake.calls, []);
+    await assert.rejects(principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
+      recordCompletedTask(sql, writeTask.path, queue)), { code: '42501' });
+    assert.deepEqual(await taskWrites(), { executions: 0, leases: 0, launch_intents: 0 });
+    assert.equal(await scheduler.admit(context, scheduled), true);
     return;
   }
   if (usageLag) {
@@ -952,15 +1120,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.equal(fake.calls.length, 0);
     if (!dependency) return;
 
-    await principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
-      recordCompletedTask(sql, prerequisite.path, queue));
-    const ready = await claim('g5-after-prerequisite-succeeds');
-    assert.deepEqual(ready, { ...queue, path: writeTask.path, approvalId: request.approvalId,
-      requestId: 'g5-after-prerequisite-succeeds' });
-    assert.ok(ready);
-    assert.equal(await scheduler.admit(context, ready), true);
-    assert.equal((await submitExecution(request)).status, 'published');
-    assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    await assert.rejects(principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
+      recordCompletedTask(sql, prerequisite.path, queue)), { code: '42501' });
+    assert.equal(await claim('g5-after-unverified-prerequisite'), null);
+    // A claim admitted before upgrade must pass the current dependency check at lease time.
+    await withConnection(admin, sql => sql.query(`INSERT INTO v2.scheduler_claims
+      (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [...keys, run.taskId, digest, request.scopeEpoch, request.approvalId, request.claimRequestId]));
+    assert.equal(await claim(request.claimRequestId), null);
+    assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+    assert.deepEqual(await taskWrites(), { executions: 0, leases: 0, launch_intents: 0 });
     return;
   }
   if (variant === 'verify_at_release') {
@@ -1131,28 +1300,194 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(rows, [{ state: 'released', run_id: request.path.executionRunId, launch_intent: request.attemptId }]);
     await expireClaim(scheduled.requestId);
     assert.equal(await claim('g5-after-release'), null, 'lease history still fences T and release does not complete T');
-    const complete = (completion: Parameters<typeof recordCompletedTask>[2]) =>
-      principals.transactions.run(context, { purpose: 'command', action: 'read' }, sql =>
-        recordCompletedTask(sql, writeTask.path, completion));
-    await complete({ ...queue, planDigest: hash });
-    await complete({ ...queue, scopeEpoch: queue.scopeEpoch - 1 });
-    assert.equal(await claim('g5-after-wrong-success'), null);
-    await complete(queue);
-    assert.equal(await claim('g5-after-unrelated-run-success'), null, 'another run cannot complete a consumed claim');
-    const readClaim = () => withConnection(admin, sql => sql.query(
-      'SELECT disposition,verified_stop_digest IS NOT NULL AS verified FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)',
-      [scope, request.claimRequestId]));
-    assert.deepEqual((await readClaim()).rows, [{ disposition: 'leased', verified: true }], 'publication is not task completion');
-    // Seed a completion for readback only. The G5 caller has no succeeded writer.
-    await withConnection(admin, sql => sql.query(`UPDATE v2.executions
-      SET body=jsonb_set(body,'{state}','"succeeded"') WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
-    [...keys, run.taskId, request.path.executionRunId]));
+    const service = { purpose: 'execution', action: 'read' } as const;
+    const attempt = { inventoryRoot, ledgerPath: executionDeployment.ledgerPath, hostId: 'g5-fixture', bootId, daemonId: 'daemon-1' };
+    const manifest = { ...executionDeployment, request };
+    const receipt = await principals.transactions.run(context, service, sql => readReceipt({ attempt }, manifest, target, sql));
+    const states = () => withConnection(admin, sql => sql.query(`SELECT c.disposition,e.body->>'state' AS state
+      FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id)
+      WHERE (c.scope_id,c.request_id)=($1,$2)`, [scope, request.claimRequestId]));
+    assert.deepEqual((await states()).rows, [{ disposition: 'leased', state: 'running' }]);
+    assert.equal(await claim('after-local-receipt'), null);
+    assert.ok(controlUri);
+    const control = postgresPool(controlUri, 2);
+    t.after(() => control.end());
+    const broker = new ConnectionBroker(control, journal, true, fixtureDeployment);
+    const readRemote = () => Promise.resolve({ refSha: branch, pulls: pull ? [pull] : [],
+      parents: [execFileSync('git', ['-C', tree, 'rev-parse', receipt.preparedSha + '^'], { encoding: 'utf8' }).trim()],
+      content: execFileSync('git', ['-C', tree, 'show', receipt.preparedSha + ':' + file], { encoding: 'utf8' }) });
+    const reconcile = (authority = broker, workerContext = context) => reconcileAttempt({ runId: 'Approved README change' }, manifest, target,
+      receipt, readRemote, work => authority.run(workerContext, service, work));
+    if (variant === 'completion_dependency') {
+      await reconcile();
+      const after = (await states()).rows;
+      const successor = await claim('g5-after-remote-receipt');
+      assert.deepEqual({ after, successor: successor?.path.taskId ?? null },
+        { after: [{ disposition: 'succeeded', state: 'succeeded' }], successor: 'successor' });
+      assert.ok(successor);
+      assert.equal(await scheduler.admit(context, successor), true);
+      assert.equal(await scheduler.admit(context, scheduled), false);
+      return;
+    }
+    await assert.rejects(reconcile(principals.transactions), { code: '42501' });
+    await assert.rejects(principals.transactions.run(context, service, sql =>
+      sql.query(`UPDATE v2.executions SET body=jsonb_set(body,'{state}','"succeeded"')`)), { code: '42501' });
+    const goalLock = 'SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE';
+    if (terminalRace) {
+      // Reproduce a persisted terminal snapshot becoming visible while the writer waits for the Goal.
+      let denied!: Promise<void>;
+      await withConnection(admin, client => transaction(client, async sql => {
+        await sql.query(goalLock, keys.slice(0, 2));
+        denied = assert.rejects(reconcile(), /claim_completion_denied/u);
+        await blockedSessions(sql, 1);
+        if (terminalRace === 'superseded') {
+          await sql.query(`UPDATE v2.scheduler_claims SET disposition='superseded',run_id=NULL,attempt_id=NULL,
+            session_id=NULL,lease_id=NULL,lease_epoch=NULL,worktree_id=NULL,request_digest=NULL,verified_stop_digest=NULL
+            WHERE (scope_id,request_id)=($1,$2)`, [scope, request.claimRequestId]);
+        } else {
+          await sql.query('UPDATE v2.scheduler_claims SET disposition=$3 WHERE (scope_id,request_id)=($1,$2)',
+            [scope, request.claimRequestId, terminalRace]);
+        }
+      }));
+      await denied;
+      assert.deepEqual((await states()).rows, [{ disposition: terminalRace, state: 'running' }]);
+      assert.equal(await claim('after-terminal-race'), null);
+      return;
+    }
+
+    const stillWaiting = async () => {
+      await assert.rejects(reconcile(), /claim_completion_denied/u);
+      assert.deepEqual((await states()).rows, [{ disposition: 'leased', state: 'running' }]);
+      assert.equal(await claim('after-rejected-proof'), null);
+    };
+    const otherSession = await principals.resolve({ ...credentials, sessionId: 'another-session' }, gogo);
+    await assert.rejects(reconcile(broker, otherSession), /claim_completion_denied/u);
+    const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+    const readback = await readRemote();
+    const observedDigest = canonicalDigest({ target, ref: 'refs/heads/g5/' + action, file, baseRef, remote: readback });
+    const publishedDigest = canonicalDigest(receipt.published);
+    const submitProof = (binding: ExecutionRequest, readbackDigest: string | null,
+      proofDigest = publishedDigest, policyVersion: string | null = ownerGrant.policyVersion) => broker.run(context, service,
+      sql => sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
+        [binding, canonicalDigest(request), action, proofDigest, readbackDigest, policyVersion]));
+    assert.deepEqual((await submitProof(request, null)).rows, [{ completed: false }]);
+    assert.deepEqual((await submitProof({ ...request, scopeEpoch: request.scopeEpoch - 1 }, observedDigest)).rows,
+      [{ completed: false }]);
+    await assert.rejects(submitProof({ ...request, path: { ...request.path, scope: productB } }, observedDigest), { code: '42501' });
+    const delivery = [...keys, run.taskId, run.executionRunId, action, request.attemptId];
+    const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)';
+    const match = deliveryKey + '=($1,$2,$3,$4,$5,$6,$7)';
+    const completionRows = () => withConnection(admin, async sql => (await sql.query(`SELECT
+      c.xmin::text AS claim_version, e.xmin::text AS execution_version, c.completion, e.exit_receipt
+      FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+      WHERE (c.scope_id,c.request_id)=($1,$2)`, [scope, request.claimRequestId])).rows);
+    const countPublishes = () => withConnection(admin, async sql => (await sql.query(`SELECT count(*)::int AS count
+      FROM v2.g5_publish_dispatches WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`, delivery.slice(0, 4))).rows);
+    const beforeCompletion = await completionRows();
+    const assertNoCompletion = async () => {
+      assert.deepEqual((await states()).rows, [{ disposition: 'leased', state: 'running' }]);
+      assert.deepEqual(await completionRows(), beforeCompletion);
+      assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+      assert.deepEqual(await countPublishes(), [{ count: 1 }]);
+    };
+    assert.deepEqual((await submitProof(request, observedDigest, canonicalDigest('wrong-receipt'))).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    assert.deepEqual((await submitProof(request, observedDigest, publishedDigest, 'wrong-policy')).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    assert.deepEqual((await submitProof(request, observedDigest, publishedDigest, null)).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query(`INSERT INTO v2.replan_decisions (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body)
+        VALUES ($1,$2,$3,$4,'completion-fence','{}')`, [...keys, request.approvalId]);
+      await sql.query("INSERT INTO v2.task_fences VALUES ($1,$2,$3,$4,'completion-fence')", delivery.slice(0, 4));
+    }));
+    assert.deepEqual((await submitProof(request, observedDigest)).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query("DELETE FROM v2.task_fences WHERE decision_id='completion-fence'");
+      await sql.query("DELETE FROM v2.replan_decisions WHERE decision_id='completion-fence'");
+      await sql.query(`INSERT INTO v2.g5_attempt_cancellations
+        (scope_id,goal_id,plan_id,task_id,run_id,attempt_id,claim_request_id,request_digest,
+         session_id,lease_id,lease_epoch,command_id,disposition,grant_id,grant_revision,grant_epoch)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completion-cancel','cancelled',$12,$13,$14)`,
+      [...delivery.slice(0, 5), request.attemptId, request.claimRequestId, canonicalDigest(request), request.sessionId,
+        request.leaseId, request.leaseEpoch, controlGrant.grantId, controlGrant.revision, controlGrant.revokeEpoch]);
+    }));
+    assert.deepEqual((await submitProof(request, observedDigest)).rows, [{ completed: false }]);
+    await assertNoCompletion();
+    await withConnection(admin, sql => sql.query("DELETE FROM v2.g5_attempt_cancellations WHERE command_id='completion-cancel'"));
+    await withConnection(admin, sql => sql.query('DELETE FROM v2.g5_publish_dispatches WHERE ' + match, delivery));
+    await stillWaiting();
+    await withConnection(admin, sql => sql.query('INSERT INTO v2.g5_publish_dispatches ' + deliveryKey
+      + ' VALUES ($1,$2,$3,$4,$5,$6,$7)', delivery));
+    for (const status of ['unknown','absent']) {
+      await withConnection(admin, sql => sql.query(`INSERT INTO v2.effect_receipts
+        SELECT scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence+1,$8,evidence_id,
+          evidence_revision,evidence_digest,recorded_at FROM v2.effect_receipts WHERE ` + match
+          + ' ORDER BY sequence DESC LIMIT 1', [...delivery, status]));
+      await stillWaiting();
+      await withConnection(admin, sql => sql.query('DELETE FROM v2.effect_receipts WHERE ' + match
+        + ' AND sequence=(SELECT max(sequence) FROM v2.effect_receipts WHERE ' + match + ')', delivery));
+    }
+    await withConnection(admin, sql => sql.query(`CREATE TABLE public.completion_steps (
+      ordinal integer GENERATED ALWAYS AS IDENTITY, prior text, next text, receipt jsonb);
+      CREATE FUNCTION public.record_completion_step() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+      BEGIN
+        INSERT INTO public.completion_steps(prior,next,receipt)
+          VALUES (OLD.body->>'state',NEW.body->>'state',NEW.exit_receipt);
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER record_completion_step AFTER UPDATE ON v2.executions
+        FOR EACH ROW EXECUTE FUNCTION public.record_completion_step()`));
+    const executionSteps = () => withConnection(admin, async sql => (await sql.query(
+      'SELECT prior,next,receipt FROM public.completion_steps ORDER BY ordinal')).rows);
+    let attempts!: Promise<Awaited<ReturnType<typeof reconcile>>[]>;
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query(goalLock, keys.slice(0, 2));
+      attempts = Promise.all([reconcile(), reconcile()]);
+      await blockedSessions(sql, 2);
+    }));
+    const [first, raced] = await attempts;
+    assert.deepEqual(raced, first);
+    assert.deepEqual((await states()).rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
+    const { rows: [exitReceipt] } = await withConnection(admin, sql => sql.query(`SELECT evidence_id AS "evidenceId",
+      evidence_revision::int AS revision,evidence_digest AS digest FROM v2.effect_receipts WHERE ` + match
+      + ' ORDER BY sequence DESC LIMIT 1', delivery));
+    assert.ok(exitReceipt);
+    assert.equal(exitReceipt.digest, publishedDigest);
+    const steps = [
+      { prior: 'running', next: 'verifying', receipt: null },
+      { prior: 'verifying', next: 'succeeded', receipt: exitReceipt },
+    ];
+    assert.deepEqual(await executionSteps(), steps);
+    for (const { prior, next, receipt: evidence } of steps) {
+      assert.equal(transitionExecution(prior, next, evidence), next);
+    }
+    const completed = await completionRows();
+    assert.deepEqual(completed[0]?.exit_receipt, exitReceipt);
+    assert.deepEqual(await reconcile(), first);
     assert.deepEqual(await submitExecution(request), published);
-    assert.deepEqual((await readClaim()).rows, [{ disposition: 'released', verified: true }]);
+    assert.deepEqual((await states()).rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
+    assert.deepEqual((await submitProof(request, canonicalDigest('different-readback'))).rows, [{ completed: false }]);
+    assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    assert.deepEqual(await countPublishes(), [{ count: 1 }]);
+    assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 1, creates: 1 });
     const ready = await claim('g5-after-exact-success');
     assert.equal(ready?.path.taskId, 'successor');
     assert.deepEqual(await claim('g5-after-exact-success'), ready);
     assert.equal(await claim('g5-different-success-request'), null);
+    const setWorkflowPhase = (phase: 'paused' | 'executing') => withConnection(admin, sql => sql.query(
+      'UPDATE v2.goal_heads SET workflow_phase=$3 WHERE (scope_id,goal_id)=($1,$2)', [...keys.slice(0, 2), phase]));
+    await setWorkflowPhase('paused');
+    assert.deepEqual(await reconcile(), first);
+    await setWorkflowPhase('executing');
+    await revoke();
+    assert.deepEqual(await reconcile(), first);
+    assert.deepEqual(await completionRows(), completed);
+    assert.deepEqual(await executionSteps(), steps);
+    assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    assert.deepEqual(await countPublishes(), [{ count: 1 }]);
     return;
   }
   const first = submitExecution(request);

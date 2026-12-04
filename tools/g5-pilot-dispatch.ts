@@ -23,8 +23,8 @@ import { Recovery } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
-import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
-import type { ConnectionPool } from '../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey, withConnection } from '../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { isDispatchableGoalHead, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress } from '../src/temporal/ingress.ts';
@@ -267,7 +267,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   if (attemptVerb) {
     const attempt = settings.attempt;
     requirePilot(attempt, 'attempt_config');
-    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, isolationFor, readAttempt, readReceipt, reconcileAttempt },
+    const [{ attemptIds, attestAttempt, checkExecutionBinding, exportAttempt, isolationFor, readAttempt, readReceipt, reconcileAttempt, verifyRemoteReceipt },
       { G5ManifestSchema, G5WorkerProofSchema }] = await Promise.all([
       import('./g5-pilot-attempt.ts'), import('../src/entry/g5-attempt-contracts.ts'),
     ]);
@@ -307,7 +307,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         }));
         if (verb === 'receipt') return receipt;
         requirePilot(runtime.attempt?.readRemote, 'remote_readback_unavailable');
-        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, runtime.attempt!.readRemote!));
+        const readRemote = runtime.attempt.readRemote;
+        if (stored.legacy) {
+          const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
+          return { ...receipt, ref };
+        }
+        return permitted('remote_readback', () => reconcileAttempt(settings, previous, pilotTarget, receipt, readRemote,
+          async work => new ConnectionBroker(await host.control(), host.journal, true, config).run(context, executionRead, work)));
       }
     }
 
@@ -489,15 +495,18 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     requirePilot(exactDigest === planDigest(plan) && String(plan.scopeEpoch) === confirmation, 'pilot_queue_binding');
     const queue = { path, planDigest: exactDigest, scopeEpoch: plan.scopeEpoch };
     const context = worker!.context;
+    const checkRepository = (sql: Sql) => permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant));
     await ingress.wake(context, goalPath);
     const dispatchable = () => db.run(context, dispatchRead, async sql => {
       const head = await readGoalHead(sql, goalPath, config.environmentId);
       requirePilot(head.plan_id === path.planId && head.scope_epoch === queue.scopeEpoch, 'pilot_queue_binding');
       requirePilot(!head.workflow_fenced && !head.recovery_readback, 'workflow_fenced');
-      return isDispatchableGoalHead(head, path.planId, queue.scopeEpoch) ? true : null;
+      if (!isDispatchableGoalHead(head, path.planId, queue.scopeEpoch)) return null;
+      await checkRepository(sql);
+      return true;
     });
     if (!await dispatchable()) await control(() => waitFor(dispatchable, 'ordered_admission_pending'));
-    const scheduler = new Scheduler(db, sql => permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant)));
+    const scheduler = new Scheduler(db, checkRepository);
     const { rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
     const requestId = await permitted('claim_request_custody', () => rememberClaimRequest(settings, queue, claimRequestId!));
     const claim = await scheduler.claim(context, { queues: [queue] }, requestId);

@@ -205,6 +205,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
   for (const column of columns) {
     const key = `${table}.${column.name}`;
     const { name, type } = column;
+    // Pre-lease claims use database defaults and have no lifecycle binding.
+    if (table === 'scheduler_claims' && !column.notnull) continue;
     if (name === 'scope_id') row[name] = scopeKey(scope);
     else if (name === 'body' || name === 'canonical_bytes') continue;
     // usage_ledger allows one record per kind and invocation: the probe row is the settlement.
@@ -486,7 +488,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // These tables grant SELECT and INSERT, but both policies require execution purpose. The matrix binds command.
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
   // The named pilot logins are outside the v2_app principal matrix.
-  g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none),
+  g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
   goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
@@ -2438,10 +2440,17 @@ export async function schedulerClaimCatalogCase(admin: ConnectionPool) {
       has_column_privilege('v2_app',$1,'disposition','INSERT') AS insert_disposition,
       has_column_privilege('v2_app',$1,'disposition','UPDATE') AS update_disposition,
       has_column_privilege('v2_app',$1,'expires_at','INSERT') AS insert_deadline,
-      has_column_privilege('v2_app',$1,'request_id','INSERT') AS insert_request
+      has_column_privilege('v2_app',$1,'request_id','INSERT') AS insert_request,
+      has_column_privilege('v2_app',$1,'verified_stop_digest','UPDATE') AS update_stop,
+      has_column_privilege('v2_app',$1,'run_id','INSERT') AS insert_run
       FROM pg_class WHERE oid=$1::regclass`, [table])).rows,
     [{ relrowsecurity: true, relforcerowsecurity: true, insert_disposition: false, update_disposition: false,
-      insert_deadline: false, insert_request: true }]);
+      insert_deadline: false, insert_request: true, update_stop: false, insert_run: false }]);
+    assert.deepEqual((await client.query(`SELECT
+      has_table_privilege('v2_app','v2.g5_stop_authority','SELECT,INSERT,UPDATE,DELETE') AS app_access,
+      has_table_privilege('v2_provision','v2.g5_stop_authority','SELECT,UPDATE,DELETE') AS provision_read_or_change,
+      has_table_privilege('v2_provision','v2.g5_stop_authority','INSERT') AS provision_insert`)).rows,
+    [{ app_access: false, provision_read_or_change: false, provision_insert: true }]);
     await client.query('SET LOCAL ROLE v2_app');
     await client.query('SAVEPOINT claim_write');
     await assert.rejects(client.query("INSERT INTO v2.scheduler_claims (disposition) VALUES ('abandoned')"),

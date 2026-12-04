@@ -82,7 +82,7 @@ function contains(root: string, path: string) {
   return fromRoot !== '..' && !fromRoot.startsWith('..' + sep) && !isAbsolute(fromRoot);
 }
 
-async function custodyPaths(custody: PilotConfig['custody'], pgdata: string[] | undefined, account: UserInfo<string>) {
+async function custodyPaths(custody: PilotConfig['custody'], diskRoots: readonly string[], account: UserInfo<string>) {
   const denials = join(custody.directory, 'denials.jsonl');
   await requirePilotCustody(custody, account);
   await requirePilotCustody({ ...custody, witness: denials }, account);
@@ -90,8 +90,8 @@ async function custodyPaths(custody: PilotConfig['custody'], pgdata: string[] | 
   for (const path of [...Object.values(custody), denials]) {
     const parent = await realpath(dirname(path));
     const target = await entry(path) ? await realpath(path) : join(parent, basename(path));
-    requireValid(pgdata?.every(root => [resolve(path), dirname(resolve(path)), parent, target]
-      .every(location => !contains(root, location))) ?? true);
+    requireValid(diskRoots.every(root => [resolve(path), dirname(resolve(path)), parent, target]
+      .every(location => !contains(root, location))));
     locations.set(path, target);
   }
   requireValid(!contains(resolve(custody.directory), resolve(custody.witness))
@@ -199,15 +199,24 @@ export async function probePostgres(url: URL,
   } catch { return blocked(name, 'evidence_unavailable'); }
 }
 
-async function pgdataRoots(path: string) {
+async function vmDiskRoots(path: string) {
   requireAbsolute(path);
   const target = await realpath(path);
   requireValid((await stat(target)).isDirectory());
-  return [resolve(path), target];
+  return [resolve(path), target] as const;
+}
+
+async function workRootTarget(path: string): Promise<string> {
+  try { return await realpath(path); }
+  catch (error) {
+    const parent = dirname(path);
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === path) throw error;
+    return join(await workRootTarget(parent), basename(path));
+  }
 }
 
 export async function preflight(args: string[], probe = probePostgres): Promise<Result[]> {
-  const [commissionPath, doctorPath, pgdataPath] = args;
+  const [commissionPath, doctorPath, vmDiskPath] = args;
   if (!commissionPath || !doctorPath || args.length > 3) return [fail('usage', 'expected_commission_doctor_host_pgdata')];
 
   const account = userInfo();
@@ -257,8 +266,41 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
       && resolve(a.configFile) === resolve(b.configFile) && stores.every(store => a[store].version === b[store].version));
   });
 
-  const pgdata = pgdataPath ? await pgdataRoots(pgdataPath).catch(() => undefined) : undefined;
-  results.push(pgdata ? pass('host_pgdata') : blocked('host_pgdata', 'host_mapping_unavailable'));
+  // Colima keeps Docker volumes on the attached data disk, alongside the separate OS disk.
+  const colimaHome = join(account.homedir, '.colima');
+  const lima = join(colimaHome, '_lima');
+  const disks = join(lima, '_disks');
+  const instance = join(lima, 'colima-g5rt');
+  const dataDisk = join(disks, 'colima-g5rt');
+  const expectedDisk = await vmDiskRoots(dataDisk).catch(() => undefined);
+  const instanceDisk = await vmDiskRoots(instance).catch(() => undefined);
+  const verifiedDisk = await (async () => {
+    requireValid(expectedDisk?.[1] === dataDisk && instanceDisk?.[1] === instance);
+    for (const path of [colimaHome, lima, disks, instance, dataDisk]) await privateDirectory(path, account.uid);
+    requireValid((await lstat(join(dataDisk, 'datadisk'))).isFile());
+    const attachment = join(dataDisk, 'in_use_by');
+    requireValid((await lstat(attachment)).isSymbolicLink() && await realpath(attachment) === instance);
+    return expectedDisk;
+  })().catch(() => undefined);
+  const suppliedDisk = vmDiskPath ? await vmDiskRoots(vmDiskPath).catch(() => undefined) : undefined;
+  const matchedDisk = verifiedDisk && suppliedDisk?.[1] === verifiedDisk[1] ? suppliedDisk : undefined;
+  const diskRoots = [...(matchedDisk ?? expectedDisk ?? [dataDisk]), ...(instanceDisk ?? [instance]), dataDisk];
+  if (matchedDisk) {
+    await check('host_pgdata', 'vm_disk_overlaps_work_or_invalid_work_root', async () => {
+      const work = [join(account.homedir, 'work'), '/Users/gogo-exec/work'];
+      for (const config of configs) {
+        if (config.dispatch) work.push(config.dispatch.worktreeRoot);
+      }
+      for (const path of work) requireAbsolute(path);
+      const roots = [...work.map(path => resolve(path)), ...await Promise.all(work.map(workRootTarget))];
+      requireValid(diskRoots.every(disk => roots.every(workRoot =>
+        !contains(workRoot, disk) && !contains(disk, workRoot))));
+    });
+  } else if (verifiedDisk && suppliedDisk) {
+    results.push(fail('host_pgdata', 'vm_disk_profile_mismatch'));
+  } else {
+    results.push(blocked('host_pgdata', 'host_vm_disk_unavailable'));
+  }
   await check('custody', 'unsafe_or_initialized_custody', async () => {
     const { custody } = commission;
     for (const path of Object.values(custody)) requireAbsolute(path);
@@ -267,7 +309,7 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
     await privateDirectory(dirname(custody.witness), account.uid);
     requireValid(await entry(custody.witness) === undefined && (await readdir(custody.directory)).length === 0);
     requireValid((await checkFile(custody.keyFile, account.uid)).size >= 32);
-    await custodyPaths(custody, pgdata, account);
+    await custodyPaths(custody, diskRoots, account);
   });
 
   const inputs = await check('input_paths', 'invalid_path_or_permissions', async () => {

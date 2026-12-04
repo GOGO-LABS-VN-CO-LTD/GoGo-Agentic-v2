@@ -1,4 +1,3 @@
-import { ExecutionRequestSchema } from '../contracts/execution.ts';
 import type { ExecutionDenialReason } from '../contracts/execution.ts';
 import { executionBinding } from './adapter.ts';
 
@@ -14,13 +13,6 @@ export type ExecutionOutcome = ExecutionSuccess
   | { status: 'busy'; holder: string; epoch: number }
   | { status: 'blocked'; reason: string };
 
-export async function submitExecution(input: unknown): Promise<ExecutionOutcome> {
-  const parsed = ExecutionRequestSchema.safeParse(input);
-  if (!parsed.success) return { status: 'rejected', reason: 'invalid_request' };
-  const { policy, execute } = executionBinding();
-  const decision = await policy.authorize(parsed.data, execute);
-  if (decision.admitted) return decision.value;
-  return decision.reason === 'workflow_projection_lag'
-    ? { status: 'blocked', reason: decision.reason }
-    : { status: 'denied', reason: decision.reason };
+export function submitExecution(input: unknown): Promise<ExecutionOutcome> {
+  return executionBinding().submitExecution(input);
 }

@@ -455,9 +455,10 @@ quyền `SELECT` trên các cột `ordinal`, `name` và `digest` của
    từ bản restore 0059 có history đã pin, dùng release `recovery/060` và
    thực hiện quy trình recovery gate và reconcile workflow của Goal trước
    khi mở lại admission.
-2. Chạy pilot và preload đã duyệt dưới OS account `gogo-runtime`. Đặt file
-   control DSN và `githubReadbackTokenFile` mode `0400` hoặc `0600`, bên
-   ngoài worktree, thư mục share vào VM và artifact do worker tạo. Kiểm tra
+2. Chạy pilot và preload đã duyệt dưới OS account `gogo-runtime`. Đặt mode
+   `0400` hoặc `0600` cho file control DSN và bắt buộc mode `0600` cho file
+   `githubReadbackTokenFile`. Đặt cả hai file bên ngoài worktree, thư mục
+   share vào VM và artifact do worker tạo. Kiểm tra
    owner, quyền thư mục cha, ACL và mount từ tài khoản `gogo-exec` và môi
    trường candidate. Hai môi trường này phải bị từ chối đọc hai secret và
    bị từ chối sửa config, checkout, preload và các thư mục chứa chúng. Chạy

@@ -120,7 +120,7 @@ export G5_PILOT_CONFIG="$G5_CONFIG_DIR/pilot.json"
 
 Generator ghi `githubReadbackTokenFile` vào `pilot.json`. Custodian đặt
 installation token riêng của control trong file thuộc `gogo-runtime`,
-mode `0400` hoặc `0600`, ngoài worktree và vùng worker có thể đọc. Cấp
+bắt buộc mode `0600`, ngoài worktree và vùng worker có thể đọc. Cấp
 quyền đọc `Contents` và `Pull requests` trên đúng sandbox repository.
 
 ### Ký và bàn giao artifact

@@ -696,7 +696,7 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         const temporalClient = Connection.lazy({ address: temporal.frontendAddress });
         try {
           const client = new Client({ connection: temporalClient, namespace });
-          const history = await client.workflow.getHandle(opaqueWorkflowId(workflowKey(config.environmentId, path))).fetchHistory();
+          const history = await client.workflow.getHandle(opaqueWorkflowId(workflowKey(config.environmentId, goalPath))).fetchHistory();
           const serialized = JSON.stringify(history, (_key, value: unknown) => value instanceof Uint8Array ? Buffer.from(value).toString() : value);
           assert.ok(!serialized.includes(canary));
           assert.ok(!serialized.includes('Propose a pilot plan'));

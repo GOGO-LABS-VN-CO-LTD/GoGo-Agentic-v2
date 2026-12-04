@@ -219,12 +219,16 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const latest = (await history()).rows;
     assert.deepEqual(latest.slice(0, -1), attested);
     assert.equal(latest.at(-1)?.name, '0061_pilot_planner_turns.sql');
+    await migrate(admin, undefined, 'recovery/061');
+    await migrate(admin);
+    assert.deepEqual((await history()).rows, latest);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
     assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT is_open FROM v2.recovery_gate'))).rows,
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.deepEqual((await history()).rows.slice(-2).map(row => row.name), ['0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql']);
+    assert.deepEqual((await history()).rows.slice(-3).map(row => row.name),
+      ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql']);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';

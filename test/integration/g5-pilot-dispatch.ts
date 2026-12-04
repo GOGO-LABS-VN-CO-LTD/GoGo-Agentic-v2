@@ -282,7 +282,7 @@ export async function setupChild(path: string) {
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | false = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | false = false) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -409,6 +409,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
 set -eu
 [ "$1" = --import ] && [ "$2" = tsx ] && [ "$3" = --import ] && [ "$5" = tools/g5-pilot.ts ] || exit 1
 preload=$4
+[ "$preload" = ./tools/g5-pilot-host-preload.ts ] || exit 1
 shift 5
 exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
   test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"
@@ -722,7 +723,7 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         assert.equal(requests.length, 1);
         assert.deepEqual(await readLedger(), ledger);
 
-        if (planner !== 'candidate') return;
+        if (planner !== 'candidate' && planner !== 'revoked') return;
         const plannerCli = (verb: string, ...args: string[]) =>
           invoke([], { ...settings, G5_TEST_PLANNER_CRITIQUE: '1' }, verb, ...args);
         assert.equal(receipt.parse(await plannerCli('prepare')).planDigest, link.planDigest);
@@ -734,14 +735,15 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         const approve = () => plannerCli('approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, signature);
         const plannerGrant = callerGrants['effect.preplan_read'];
         assert.deepEqual(plannerGrant?.grantee, worker.subject);
-        await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2',
-          [key, plannerGrant.grantId]);
-        await assert.rejects(approve);
-        assert.equal((await counts())?.approvals, 0);
-        await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch-1 WHERE scope_id=$1 AND grant_id=$2',
-          [key, plannerGrant.grantId]);
-        await approve();
-        assert.equal((await counts())?.approvals, 1);
+        if (planner === 'revoked') {
+          await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2',
+            [key, plannerGrant.grantId]);
+          await assert.rejects(approve);
+          assert.equal((await counts())?.approvals, 0);
+        } else {
+          await approve();
+          assert.equal((await counts())?.approvals, 1);
+        }
         assert.equal(requests.length, 1);
         assert.deepEqual(await readLedger(), ledger);
         return;

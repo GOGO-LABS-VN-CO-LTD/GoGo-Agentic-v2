@@ -181,7 +181,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
   'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
-  'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
+  'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
@@ -307,7 +307,9 @@ async function seedTables(admin: ConnectionPool, owners: readonly { scope: Scope
         UNION SELECT a.attname FROM pg_constraint k JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum = ANY(k.conkey)
         WHERE k.conrelid=('v2.' || $1)::regclass AND k.contype='f'`, [table])).rows.map(row => String(row.attname)));
       for (const { scope, goalId, owner } of owners) {
-        const row = seedRow(table, columns, scope, goalId, owner, '', keys);
+        const plannerTable = table === 'pilot_planner_turns' || table === 'pilot_planning_envelopes';
+        const subject = plannerTable && scopeKey(scope) === scopeKey(gogo) ? principalId('service') : owner;
+        const row = seedRow(table, columns, scope, goalId, subject, '', keys);
         await insertRow(sql, table, row);
         if (table === 'delivery_attempts') {
           // Give the dispatch probe a G5 publish parent in addition to the metered attempt.
@@ -451,7 +453,7 @@ type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; 
 type Cell = ({ readonly kind: 'none' } | Rows
   | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
   | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
-  & { readonly serviceWorker?: true };
+  & { readonly serviceWorker?: true; readonly actor?: true };
 type TableRule = Readonly<Record<Op, Cell>>;
 const none: Cell = { kind: 'none' };
 const rows = (privileges: readonly Privilege[], extra: Omit<Rows, 'kind' | 'privileges'> = {}): Rows => ({ kind: 'rows', privileges, ...extra });
@@ -501,6 +503,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   owner_question_answers: rule(rows(['command'])), owner_replan_requests: rule(rows(['command']), ownerOnly),
   owner_review_responses: rule(rows(['command']), ownerOnly), owner_reviews: rule(rows(['command']), ownerOnly),
   owner_run_requirements: rule(rows(['command']), ownerOnly), plan_critique_drafts: rule(workers), plan_critique_entries: rule(workers),
+  pilot_planning_envelopes: rule({ ...schedulerRead, actor: true }, schedulerInsert),
+  pilot_planner_turns: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
   plan_tasks: rule(goalReaders, command), plan_versions: rule(goalReaders, command),
   policy_decisions: rule(rows(['goal_read'], { roles: ['owner', 'admin'] })),
   // reasoning_content is readable only under a non-control purpose; the matrix binds purpose 'command'.
@@ -596,7 +600,7 @@ async function probeCell(sql: Sql, table: Table, op: Op, own: Target, foreign: T
       const mineCode = await attempt(sql, table.name, mine.row);
       const codes = [`own:${mine.keyBound && mineCode === '23505' ? 'duplicate' : mineCode}`,
         `foreign:${await attempt(sql, table.name, theirs)}`];
-      if (['inbox', 'audit'].includes(table.name)) {
+      if (['inbox', 'audit', 'pilot_planning_envelopes', 'pilot_planner_turns'].includes(table.name)) {
         codes.push(`actor:${await attempt(sql, table.name, { ...mine.row, actor_id: 's5-someone-else' })}`,
           `principal:${await attempt(sql, table.name, { ...mine.row, principal_id: 's5-someone-else' })}`);
       }
@@ -645,19 +649,19 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     && (!cell.serviceWorker || (seat.role === 'service' && seat.channel === 'worker'));
   if (cell.kind === 'none') {
     if (op !== 'insert' || !table.scoped) return { code: 'privilege' };
-    const extra = ['inbox', 'audit', 'approvals'].includes(table.name) ? ' actor:privilege principal:privilege' : '';
+    const extra = ['inbox', 'audit', 'approvals', 'pilot_planning_envelopes', 'pilot_planner_turns'].includes(table.name) ? ' actor:privilege principal:privilege' : '';
     return { code: 'own:privilege foreign:privilege' + extra };
   }
   if (cell.kind === 'insert') {
     const allowed = holds(cell.privileges) && (!cell.goalOwner || GOAL_OWNERS.includes(name));
     const seeded = SEEDED_SCOPES.includes(scopeKey(seat.scope));
     const mine = !allowed ? 'rls' : seeded ? (payload(table, own).keyBound ? 'duplicate' : 'ok') : 'admitted';
-    const extra = ['inbox', 'audit', 'approvals'].includes(table.name) ? ' actor:rls principal:rls' : '';
+    const extra = ['inbox', 'audit', 'approvals', 'pilot_planning_envelopes', 'pilot_planner_turns'].includes(table.name) ? ' actor:rls principal:rls' : '';
     return { code: `own:${mine} foreign:rls${extra}` };
   }
   if (cell.kind === 'update') {
     if (!holds(cell.using) || (cell.goalOwner && !GOAL_OWNERS.includes(name))) return { code: 'ok', own: 0, foreign: 0 };
-    return holds(cell.check) ? { code: 'ok', own: ownRows, foreign: 0 } : { code: ownRows ? 'rls' : 'ok', ...(ownRows ? {} : { own: 0, foreign: 0 }) };
+    return holds(cell.check) ? { code: 'ok', own: cell.actor ? actorRows : ownRows, foreign: 0 } : { code: ownRows ? 'rls' : 'ok', ...(ownRows ? {} : { own: 0, foreign: 0 }) };
   }
   const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl);
   if (cell.referenced && allowed && ownRows) return { code: '23503' };

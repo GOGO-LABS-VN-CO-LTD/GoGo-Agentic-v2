@@ -169,6 +169,10 @@ void test('#331 G5 prepare binds a loopback planner settlement before critique',
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'candidate'));
 
+void test('#331 G5 Owner approval rejects a revoked planner grant snapshot', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'revoked'));
+
 void test('#331 G5 restart retains an ambiguous planner reservation without a second call', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'lost'));

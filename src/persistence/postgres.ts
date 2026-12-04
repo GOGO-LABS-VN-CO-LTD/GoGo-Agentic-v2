@@ -326,7 +326,10 @@ const recovery052Migrations = [...recovery051Migrations, '0052_telegram_open_rec
 const recovery053Migrations = [...recovery052Migrations, '0053_telegram_binding.sql'] as const;
 // Append to recovery/053 so the existing ledger ordinals are preserved.
 const recovery054Migrations = [...recovery053Migrations, '0054_g5_worker_key_pin.sql'] as const;
-export const migrations = recovery054Migrations;
+const recovery055Migrations = [...recovery054Migrations, '0055_g5_attempt_cancellation.sql'] as const;
+const recovery056Migrations = [...recovery055Migrations, '0056_scheduler_claim_expiry.sql'] as const;
+const recovery057Migrations = [...recovery056Migrations, '0057_scheduler_claim_lifecycle.sql'] as const;
+export const migrations = recovery057Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -453,6 +456,21 @@ const recovery054Manifest: ReadonlyMap<string, string> = new Map([
   ['0054_g5_worker_key_pin.sql', '473568e2b4a7a2bef617ef221d1304fbd04760b2dcac5dbea82eb9c423296b57'],
 ]);
 
+const recovery055Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery054Manifest,
+  ['0055_g5_attempt_cancellation.sql', '4d4f5ee11bb2aa3713a72b020a74c726d9e7266af0d8906690566753a0b4af48'],
+]);
+
+const recovery056Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery055Manifest,
+  ['0056_scheduler_claim_expiry.sql', '6f1b83b12f31a9b5973599c0f72dbe9f50f3242bbd096fa6231dd50c08407193'],
+]);
+
+const recovery057Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery056Manifest,
+  ['0057_scheduler_claim_lifecycle.sql', 'cf7c6d05683cd4e7b3e52d7ef3000c81f83f39d7b718a9b02865882cfbf05541'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -472,6 +490,9 @@ const registryRecoveryCuts = {
   'recovery/052': { names: recovery052Migrations, manifest: recovery052Manifest, failure: 'recovery_052' },
   'recovery/053': { names: recovery053Migrations, manifest: recovery053Manifest, failure: 'recovery_053' },
   'recovery/054': { names: recovery054Migrations, manifest: recovery054Manifest, failure: 'recovery_054' },
+  'recovery/055': { names: recovery055Migrations, manifest: recovery055Manifest, failure: 'recovery_055' },
+  'recovery/056': { names: recovery056Migrations, manifest: recovery056Manifest, failure: 'recovery_056' },
+  'recovery/057': { names: recovery057Migrations, manifest: recovery057Manifest, failure: 'recovery_057' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

@@ -2481,7 +2481,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
             [phase.handle, 'd2-worker-workload', { ...phase.binding, head }, nonce, xid]));
         const claimId = (await openClaim(claimed, restoreNonce, await proof())).rows[0]?.claim_id;
         assert.ok(typeof claimId === 'string');
-        await migrate(db.admin, undefined, 'recovery/054');
+        await migrate(db.admin, undefined, 'recovery/057');
         assert.equal((await consume('d2-worker-workload', issued.hash, issued.ticket)).rowCount, 0, 'closed restore gate');
         const replayed = { kind: 'revoke_grant' as const, scope: organization,
           targetId: 'd2-unrelated-restore-grant', commandId: 'd2-restore-journal-suffix' };

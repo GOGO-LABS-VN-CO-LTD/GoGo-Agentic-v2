@@ -552,8 +552,25 @@ export class SavedWorkStore {
     }
     for (const entryObject of manifest.indexEntries) {
       const bytes = Buffer.from(entryObject.bytes, 'base64');
-      const restored = gitBuffer(root, ['hash-object', '-w', '--stdin'], bytes).toString('utf8').trim();
-      if (restored !== entryObject.oid) throw new Error('saved_work_object_oid_mismatch');
+      let restored: string;
+      if (bytes.length > 1024 * 1024) {
+        // Send large blobs through a file instead of the synchronous stdin pipe.
+        const temporary = this.#contained(`.${randomUUID()}.blob.tmp`);
+        const fd = openSync(temporary, 'wx', 0o600);
+        try {
+          try {
+            writeFileSync(fd, bytes);
+          } finally {
+            closeSync(fd);
+          }
+          restored = git(root, 'hash-object', '-w', '--no-filters', '--', temporary);
+        } finally {
+          unlinkSync(temporary);
+        }
+      } else {
+        restored = gitBuffer(root, ['hash-object', '-w', '--stdin'], bytes).toString('utf8');
+      }
+      if (restored.trim() !== entryObject.oid) throw new Error('saved_work_object_oid_mismatch');
     }
     const originalGitDir = git(root, 'rev-parse', '--absolute-git-dir').trim();
     const suffix = randomUUID();

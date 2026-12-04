@@ -90,14 +90,39 @@ mất phản hồi, đối chiếu receipt đã ghi trước khi mở review m�
 ID từ `event.reference.evidenceId` và policy version của approval grant từ
 deployment. Worker dùng proof worker, cùng run, digest và epoch từ card.
 
+Đặt `G5_CLAIM_REQUEST_FILE` thành đường dẫn riêng cho lượt claim trong thư
+mục operator đã bảo vệ ngoài `~/work`. Lệnh lưu ID trước khi gọi CLI lần đầu.
+Khi retry, trỏ lại cùng file. Khi reassignment, chọn đường dẫn file mới để
+tạo ID mới và giữ lại file của lượt cũ.
+
 ```sh
-node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH"
+: "${G5_CLAIM_REQUEST_FILE:?claim ID file for this turn}"
+if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
+  (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
+fi
+CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
+node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts await-claim "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```
 
 Control worker xử lý approval theo thứ tự. CLI đợi có giới hạn tới
 `executing`, `admission_open` và `sequence === workflow_sequence`. Receipt
 gồm `path`, `planDigest`, `scopeEpoch`, `approvalId`, `requestId` và
 `admitted: true`. Retry cùng binding trả cùng receipt khi claim còn hợp lệ.
+TTL để lấy lease là **10 phút** tính từ lúc `await-claim` ghi claim vào
+PostgreSQL lần đầu. Retry cùng ID giữ nguyên deadline. Nếu claim hết hạn
+trước khi lấy lease, execution trả `approval_required`. Sau khi xác minh
+chưa có lease và approval vẫn hiệu lực, tạo file `G5_CLAIM_REQUEST_FILE` mới,
+chạy lại `await-claim` với ID mới rồi chạy `export` và `attest` cho ID đó.
+Giữ file ID và receipt cũ để đối chiếu. Nếu đã có lease, xử lý theo bước 5–6.
+
+`request_id` là bearer ID trong scope vì service worker cùng scope có thể
+đọc claim qua RLS. Trusted caller chỉ dùng ID của chính lượt claim mình đã
+lưu và giữ file ID trong thư mục operator được bảo vệ. Temporal Scheduler
+Activity hiện chỉ chạy trong fixture integration. Khi nối execution
+production, caller Temporal phải giữ nguyên `requestId` do Activity trả về
+trong `ExecutionRequest.claimRequestId` qua mọi retry.
+
 Mốc pilot 2 dừng tại dispatchability. Bước 3 bắt đầu lượt pilot 3.
 
 Khi Owner từ chối hoặc pilot kết thúc, dừng nhận việc mới và thu hồi cả hai
@@ -111,7 +136,7 @@ node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOS
 
 Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
 Kiểm tra hai dòng `revoke_grant` tương ứng trong denial ledger. Retry
-`await-claim` cùng binding phải trả `BLOCKED dispatch/repository`.
+`await-claim` với cùng binding và ID khi claim còn hạn phải trả `BLOCKED dispatch/repository`.
 Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
 
 ## 3. Operator xuất manifest và chuẩn bị host
@@ -129,6 +154,31 @@ CLI đọc lại binding qua app login trước khi trả đường dẫn. Manif
 request nằm trong `g5-attempts` ngoài `~/work`, với mode 0600. Workload chỉ
 được yêu cầu ghi run ID và một newline vào `g5-proof.txt`.
 
+Sau migration 0057, custodian do Owner chỉ định cấp key ngẫu nhiên 32 byte
+riêng cho stop authority. Ghi tên người cấp, `environmentId` và thời điểm
+bàn giao vào hồ sơ vận hành. Dùng kết nối provision với tham số bind để ghi
+`INSERT INTO v2.g5_stop_authority(environment_id,secret) VALUES ($1,$2)`
+với `environmentId` và key dạng `bytea`. Đặt cùng key dạng binary tại
+`$C/stop-authority.key`, owner `gogo-exec`, mode 0600, ngoài `~/work`.
+
+Trước lượt chạy đầu, `gogo-exec` tính SHA-256 từ đúng file được cấu hình qua
+`G5_STOP_AUTHORITY_KEY`. Custodian dùng kết nối quản trị đã được Owner cấp
+quyền đọc (`v2_owner`, với `v2.environment` đặt thành `environmentId` đã
+provision). Bind `$1` là `environmentId` và `$2` là trường hex đầu tiên trong
+output của `shasum -a 256 < "$G5_STOP_AUTHORITY_KEY"`.
+
+```sql
+SELECT encode(sha256(secret), 'hex') = $2 AS key_matches
+FROM v2.g5_stop_authority
+WHERE environment_id = $1;
+```
+
+Chỉ chạy khi truy vấn trả đúng một dòng `key_matches = true`. **BLOCKED**
+nếu thiếu quyền đọc, thiếu dòng hoặc key lệch. Chỉ lưu kết quả đối chiếu vào
+evidence. Provision role chỉ có `INSERT`, nên key không thể xoay tại chỗ.
+Khi cần thay key, provision environment mới hoặc dùng migration riêng đã
+được Owner duyệt. Cấp key theo quy trình trên và kiểm tra lại trước khi chạy.
+
 `attest` xác thực worker và session qua broker trước khi gọi
 `attempt.sign(claims)` đã cấu hình trong trusted preload. Adapter gửi yêu cầu
 tới issuer chạy dưới identity riêng. Issuer xác thực worker và session trước
@@ -144,10 +194,12 @@ chạy và replay, tối đa 10 phút tính từ lúc chạy `attest`. Giữ ngu
 đó khi retry lệnh attest.
 
 ```sh
+CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
 run_pilot() {
   verb="$1"
   shift
-  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$@"
+  node --import tsx --import "$G5_DISPATCH_PRELOAD" tools/g5-pilot.ts "$verb" "$G5_PILOT_CONFIG" \
+    "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}" "$@"
 }
 EXPORT_JSON="$(run_pilot export)"
 ATTEST_JSON="$(run_pilot attest "$EXPIRES_AT")"
@@ -192,6 +244,8 @@ export G5_LEDGER_PATH="$S/publish.sqlite" G5_SLOT_PATH="$S/slots.sqlite"
 : "${G5_WORKLOAD_IMAGE:?approved workload image ID}" "${G5_EGRESS_IMAGE:?approved egress image ID}" "${G5_EGRESS_PREFIX:?egress name prefix}"
 : "${G5_HOST_ID:?deployment host ID}" "${G5_CREDENTIAL_REF:?credentialRef}" "${G5_CREDENTIAL_TENANT:?canonicalDigest(scope)}"
 export G5_JOURNAL_ROOT G5_JOURNAL_WITNESS G5_JOURNAL_KEY G5_WORKLOAD_IMAGE G5_EGRESS_IMAGE G5_EGRESS_PREFIX
+export G5_STOP_AUTHORITY_KEY="$C/stop-authority.key"
+test "$(stat -f '%u:%Lp:%z' "$G5_STOP_AUTHORITY_KEY")" = 502:600:32
 export G5_HOST_ID G5_CREDENTIAL_REF G5_CREDENTIAL_TENANT
 test "$(stat -f '%u:%Lp' "$G5_GITHUB_PRIVATE_KEY_PATH")" = 502:600
 test "$(stat -f '%u:%Lp' "$HOME/.codex/auth.json")" = 502:600
@@ -222,6 +276,7 @@ giữ nguyên `requestId` khi retry cùng lượt claim.
 
 Đối chiếu claim với request đã duyệt trong `$REQ`. Kiểm đủ `path` của task
 (`scope`, `goalId`, `planId`, `taskId`), `planDigest`, `scopeEpoch` và `approvalId`.
+Kiểm `requestId` trong claim khớp `claimRequestId` trong `$REQ` và ID đã lưu.
 `export` kiểm lại `Scheduler.admit(context, claim)` và chỉ thành công khi trả `true`.
 Lưu bốn giá trị đã đối chiếu và `requestId` vào evidence của lượt chạy (`$E`).
 
@@ -262,18 +317,30 @@ SHA="$(jq -er '.sha' "$E/publish.json")"
 ```
 
 `receipt` đối chiếu inventory và publish ledger với một execution, một
-delivery đã xác nhận và một lease released qua tenant RLS. `reconcile` đọc
-thêm ref, PR theo head/base, sole parent, danh sách file thay đổi và nội dung
-`g5-proof.txt` tại prepared SHA
-trên đúng GitHub installation và repository. Trusted preload cấp
+delivery đã xác nhận và một lease released qua tenant RLS. Sau stop và replay,
+bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
+[checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
+Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
+`reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
+đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
+và repository. Trusted preload cấp
 `attempt.readRemote` bằng [`sandboxGitHubReadback`](../src/execution/internal/github-publish.ts)
 với installation token chỉ đọc.
+
+Với attempt đã publish trước migration 0056, dùng `requestId` từ receipt
+`await-claim` gốc hoặc `request_id` của claim tương ứng trong PostgreSQL.
+Gán ID đó cho `CLAIM_REQUEST_ID` khi gọi `receipt` và `reconcile`.
 
 ```sh
 run_pilot receipt >"$E/local-receipt.json"
 run_pilot reconcile >"$E/reconciled.json"
 jq -e --arg sha "$SHA" '.stop == "verified_stopped" and .hostProcesses == 0 and .preparedSha == $sha' "$E/reconciled.json"
 ```
+
+Sau publish thật, lease có thể đã `released` trong khi claim vẫn ở `leased`.
+Hiện chưa có writer production ghi execution `succeeded`, nên task kế tiếp
+chưa tự tiến. Giữ [#290](https://github.com/GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2/issues/290)
+mở cho phần còn thiếu này.
 
 Chuyển `request.json` và `publish.json` sang thư mục evidence trên máy Owner.
 Owner chạy readback độc lập với lượt `reconcile` trên host. Đặt `E` trỏ tới
@@ -303,6 +370,38 @@ test "$(gh api "repos/$REPO/git/ref/heads/$BR" --jq '.object.sha')" = "$SHA"
 gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
+
+### Nâng cấp 0055 → 0056
+
+Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**
+Trên 0055, hoàn tất publish hoặc xác minh stop, release lease và reconcile
+effect theo bước 5–6. Lưu receipt kết thúc cho Owner đối chiếu trước khi nâng.
+Giữ nguyên manifest, request và worker proof đã ký. `ExecutionRequest` v2
+yêu cầu `claimRequestId` để bind đúng lượt claim tại lease gate. Đổi version
+giúp nhận diện rõ request cũ. Đường đọc receipt/reconcile vẫn đọc manifest
+v1, còn replay execution của attempt v1 phải hoàn tất trên 0055.
+
+Với claim legacy chưa tới lease, operator dừng caller cũ, xác minh binding
+đó chưa tạo lease và chưa phát sinh effect, rồi lưu readback cùng scope,
+Goal, plan ID, task, digest, epoch, approval và claim ID trong receipt riêng.
+Owner xác nhận đóng lượt pilot cũ, chạy `revoke` theo bước 2 và đối chiếu
+hai receipt thu hồi builder grant với denial ledger. Sau 0056, dùng
+`dispatch.runId` mới và chạy lại `prepare`, `review`, `approve` để có
+Goal, plan và approval mới. Operator dùng digest và epoch của lượt mới,
+tạo claim ID mới và lưu receipt `await-claim` cùng approval receipt. Dòng
+legacy `expires_at IS NULL` được giữ để audit và fence plan cũ. Nếu thiếu
+quyền hoặc receipt, giữ lượt chạy ở trạng thái **BLOCKED**.
+
+### Nâng cấp 0056 → 0057
+
+Operator dừng nhận claim và launch mới trước cutover. Trên 0056, hoàn tất và
+reconcile mọi attempt đã launch theo bước 5–6. Đối chiếu inventory, lease và
+evidence của từng attempt; xác nhận lease đã `released` và kết quả publish
+hoặc stop đã được ghi nhận trước khi nâng.
+
+**BLOCKED** nếu còn bất kỳ lease `held` từ 0056 hoặc attempt đã launch chưa
+reconcile xong. Giữ nguyên 0056 để xử lý và đối chiếu lại trước khi áp dụng
+0057, kể cả khi migration được chạy qua `commission`.
 
 ## 6. Reconcile lease
 
@@ -367,21 +466,14 @@ Trước commission, Owner gửi public key Ed25519 PEM SPKI qua kênh đã xác
 
 Dùng đúng cặp image `1.32.2` với digest từ release. [Temporal pins](../src/temporal/topology.ts)
 
-Build image chạy schema từ thư mục repo. Dockerfile dùng hai image đã preload và pin digest trong [guest lockfile](../tools/trusted-admission/guest-image/inputs.lock.json). PG17 cung cấp `psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema PostgreSQL.
-
-```sh
-docker build --network=none \
-  -f deploy/g5/temporal/schema-tools.Dockerfile -t g5-temporal-schema deploy/g5/temporal
-```
-
-Đặt `TEMPORAL_SECRETS_DIR` bằng đường dẫn tuyệt đối tới thư mục chứa `temporal_persistence.password` và `temporal_visibility.password`. Kiểm UID của schema tool đọc được hai file. Đặt `PG_NETWORK` bằng tên private network có PostgreSQL tại `pg:5432`.
-
-```sh
-docker run --rm --network "$PG_NETWORK" -e G5_TEMPORAL_DB_HOST=pg \
-  -v "$PWD/deploy/g5/temporal-schema.sh:/tmp/temporal-schema.sh:ro" \
-  -v "$TEMPORAL_SECRETS_DIR:/run/secrets/temporal:ro" \
-  g5-temporal-schema sh /tmp/temporal-schema.sh /run/secrets/temporal
-```
+Trên Mac mini, chạy `deploy/g5/host/g5-host.sh prepare` theo
+[checklist §2](g5-mac-mini-checklist.md#2-postgresql-17-và-schema-temporal).
+Kit build schema image từ hai image đã preload và pin digest trong
+[Dockerfile schema](../deploy/g5/temporal/schema-tools.Dockerfile). PG17 cung cấp
+`psql`, còn Temporal admin-tools cung cấp `temporal-sql-tool` và cây schema.
+Kit chuyển schema script và hai file password trong `TEMPORAL_SECRETS_DIR` qua
+stdin vào một Docker volume tạm trong VM `g5rt`. Schema tool đọc volume qua
+mount read-only rồi kết nối PostgreSQL tại `pg:5432` trên private network.
 
 Script in version hiện có của từng database, chạy setup ở version `0.0` cho database trống và update từ cây `versioned` tương ứng. Nếu persistence đã xong mà visibility còn trắng, chạy lại cùng script và hai secret file. Script đọc version từng DB trước khi quyết định bước tiếp theo. Nếu metadata dở dang hoặc version lệch pin, dừng và giữ output cùng PGDATA để đối chiếu.
 
@@ -393,9 +485,17 @@ Sau khi tạo schema, bootstrap operator tạo hai login `temporal_persistence_p
 node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 ```
 
+Với deployment đang ở 0056, hoàn tất [gate 0056 → 0057](#nâng-cấp-0056--0057)
+trước khi chạy `commission` có 0057 trong migration registry.
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
 
-File `production.yaml` chứa credential của hai datastore. Mount file read-only ở `/etc/temporal/config/production.yaml`. Tạo file `production-dynamic.yaml` với nội dung `{}` trong cùng thư mục config. Chạy `temporal-server --root /etc/temporal --env production start` bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
+File `production.yaml` chứa credential của hai datastore. Chạy
+`deploy/g5/host/g5-host.sh start-temporal` theo
+[checklist §3](g5-mac-mini-checklist.md#3-preflight-commission-temporal-doctor).
+Kit tạo `production-dynamic.yaml` với nội dung `{}` nếu file chưa tồn tại,
+chuyển cả hai file qua stdin vào volume và mount volume read-only ở
+`/etc/temporal/config`. Kit chạy `temporal-server --root /etc/temporal --env production start`
+bằng image server đã pin. Frontend nghe trên interface container. Publish duy nhất `127.0.0.1:7233:7233` trên host và để các port membership, history, matching và worker trong private network.
 
 Tạo config doctor riêng với DSN `app` để kiểm tra receipt qua tenant RLS, DSN `doctor` để đọc gate và pin, `dispatch.attempt.workerProofPublicKey` để đối chiếu issuer, hai `probePasswordFile` để đọc schema version và proof còn hạn.
 
@@ -407,4 +507,4 @@ Output thành công chứa deployment, hai subject, signed head, số receipt th
 
 Khi dừng, quiesce worker rồi stop Temporal frontend và PostgreSQL. Giữ PGDATA của cả ba database, rendered config, denial log, witness và HMAC key. Khi resume, dùng cùng release pin, chạy lại schema script và `doctor`. Nghiệm thu host thật thuộc Owner.
 
-Suite PostgreSQL + pgvector giữ timeout tổng 15 phút. Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.
+Suite PostgreSQL + pgvector của `integration-postgres-a` (`npm run test:it:a`) giữ timeout 15 phút. Suite G5 cancellation và publication chạy ở `integration-postgres-b` (`npm run test:it:b`). Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.

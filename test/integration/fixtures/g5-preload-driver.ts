@@ -7,6 +7,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runGuestScan } from './g5-guest.ts';
 const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 const image = `sha256:${'a'.repeat(64)}`;
@@ -26,6 +27,30 @@ const effects = { launches: 0, pushes: 0, pulls: 0, postgresConnections: 0, ref:
   workload: [] as string[], workloadMounts: [] as object[] };
 if (fs.existsSync(state)) Object.assign(effects, JSON.parse(fs.readFileSync(state, 'utf8')));
 process.on('exit', () => fs.writeFileSync(state, JSON.stringify(effects)));
+
+const remoteLog = process.env.G5_TEST_REMOTE_LOG;
+const barrierStage = process.env.G5_TEST_PUBLISH_STAGE;
+const barrierPath = process.env.G5_TEST_PUBLISH_BARRIER;
+const hidden = process.env.G5_TEST_HIDE_READBACK;
+let entered = false;
+async function publishBarrier(stage: string) {
+  if (stage !== barrierStage || !barrierPath || entered) return;
+  entered = true;
+  if (hidden) fs.writeFileSync(hidden, '');
+  fs.writeFileSync(barrierPath + '.entered', stage);
+  while (!fs.existsSync(barrierPath + '.release')) await delay(15, undefined, { ref: false });
+}
+type RemoteCall = { kind: 'push'; sha: string; ref: string } | { kind: 'pull'; head: string; base: string };
+function recordRemote(call: RemoteCall) {
+  if (remoteLog) fs.appendFileSync(remoteLog, JSON.stringify(call) + '\n');
+}
+function remoteState() {
+  if (!remoteLog || !fs.existsSync(remoteLog)) return { ref: effects.ref, sha: effects.sha, head: effects.head, pulls: effects.pulls };
+  const calls = fs.readFileSync(remoteLog, 'utf8').trim().split('\n').map(line => JSON.parse(line) as RemoteCall);
+  const push = calls.find(call => call.kind === 'push');
+  const pull = calls.find(call => call.kind === 'pull');
+  return { ref: push?.ref ?? '', sha: push?.sha ?? '', head: pull?.head ?? '', pulls: pull ? 1 : 0 };
+}
 
 if (process.env.G5_TEST_OFFLINE_POSTGRES === '1') {
   const pg = createRequire(import.meta.url)('pg') as typeof import('pg');
@@ -88,6 +113,7 @@ function container(args: string[], running: boolean) {
     State: { Running: running, Pid: running ? 710 : 0, StartedAt: running ? new Date().toISOString() : '0001-01-01T00:00:00Z',
       ExitCode: 0, OOMKilled: false },
     attach: undefined as FakeChild | undefined,
+    workloadReleased: false,
   };
   if (workload) {
     effects.launches++;
@@ -170,12 +196,23 @@ function dockerCall(args: string[], child: FakeChild) {
   }
   assert.equal(command, 'exec');
   if (args.includes('state')) return child.finish(JSON.stringify({ identity: { pid: 7, pgid: 7, processStart: '123', bootId,
-    supervisorPid: 6 }, gated: true, supervisor: { pid: 6, heartbeat: 1, state: 'S' }, workloadReady: false }));
+    supervisorPid: 6 }, gated: !item.workloadReleased,
+    // The supervisor advances its sequence every 50 ms, independently of wall-clock adjustments.
+    supervisor: { pid: 6, heartbeat: item.workloadReleased ? 1 + Math.floor(performance.now() / 50) : 1, state: 'S' },
+    workloadReady: item.workloadReleased }));
   if (args.includes('release')) {
     fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
     if (process.env.G5_TEST_UNSAFE_DIFF === '1') fs.writeFileSync(join(tree, 'package.json'), '{}\n');
+    item.workloadReleased = true;
+    if (process.env.G5_TEST_RELEASE_FILE) {
+      fs.writeFileSync(process.env.G5_TEST_RELEASE_FILE, item.Id);
+      return child.finish();
+    }
     item.State = { ...item.State, Running: false, Pid: 0 };
     item.attach?.finish('{"type":"fixture"}');
+  } else if (args.includes('signal') && item.workloadReleased) {
+    item.State = { ...item.State, Running: false, Pid: 0, ExitCode: 143 };
+    item.attach?.finish('', '', 143);
   } else assert.ok(args.includes('probe') || args.includes('inventory'), args.join(' '));
   return child.finish(args.includes('inventory') ? '[]' : '');
 }
@@ -224,7 +261,8 @@ childProcess.execFile = ((binary: string, args: string[], options: childProcess.
   effects.sha = sha!;
   effects.ref = ref!;
   effects.pushes++;
-  setImmediate(() => done(null));
+  recordRemote({ kind: 'push', sha: sha!, ref: ref! });
+  void publishBarrier('push').then(() => done(null), done);
   return new EventEmitter();
 }) as typeof childProcess.execFile;
 syncBuiltinESMExports();
@@ -249,8 +287,17 @@ globalThis.fetch = (input, init) => {
   if (url.pathname === api) return Promise.resolve(Response.json(repo));
   if (url.pathname.startsWith(api + '/git/ref/')) {
     const ref = 'refs/' + url.pathname.slice((api + '/git/ref/').length);
-    const sha = ref === remote.baseRef ? remote.baseSha : ref === effects.ref ? effects.sha : undefined;
-    return Promise.resolve(sha ? Response.json({ ref, object: { type: 'commit', sha } }) : new Response('', { status: 404 }));
+    if (ref === effects.ref && process.env.G5_TEST_PUSH_READBACK_LOST === '1') {
+      return Promise.reject(new Error('fixture lost publish readback'));
+    }
+    const snapshot = remoteState();
+    const stage = ref === remote.baseRef ? snapshot.ref ? 'before-pull' : 'before-push' : snapshot.ref ? 'read-after-push' : 'read';
+    return publishBarrier(stage).then(() => {
+      const current = remoteState();
+      const sha = ref === remote.baseRef ? remote.baseSha
+        : ref === current.ref && !(hidden && fs.existsSync(hidden)) ? current.sha : undefined;
+      return sha ? Response.json({ ref, object: { type: 'commit', sha } }) : new Response('', { status: 404 });
+    });
   }
   if (url.pathname === api + '/commits/' + effects.sha) {
     const parents = execFileSync('git', ['-C', tree, 'show', '--no-patch', '--format=%P', effects.sha], { encoding: 'utf8' })
@@ -266,17 +313,21 @@ globalThis.fetch = (input, init) => {
       encoding: 'base64', content: content.toString('base64') }));
   }
   assert.equal(url.pathname, api + '/pulls');
+  const snapshot = remoteState();
   if (init?.method === 'POST') {
     assert.equal(typeof init.body, 'string');
     const { head, base } = JSON.parse(init.body as string) as { head: string; base: string };
-    assert.equal(head, effects.ref.slice(11));
+    assert.equal(head, snapshot.ref.slice(11));
     assert.equal(base, remote.baseRef.slice(11));
     effects.head = head;
     effects.pulls++;
+    recordRemote({ kind: 'pull', head, base });
   }
   if (init?.method !== 'POST') assert.equal(url.searchParams.get('state'), 'all');
+  const current = remoteState();
   const pull = { number: 7, html_url: `https://github.com/${repo.full_name}/pull/7`,
-    head: { ref: effects.head, sha: effects.sha, repo },
+    head: { ref: current.head, sha: current.sha, repo },
     base: { ref: remote.baseRef.slice(11), sha: remote.baseSha, repo } };
-  return Promise.resolve(Response.json(init?.method === 'POST' ? pull : effects.pulls ? [pull] : []));
+  if (init?.method === 'POST') return publishBarrier('pull').then(() => Response.json(pull));
+  return Promise.resolve(Response.json(current.pulls && !(hidden && fs.existsSync(hidden)) ? [pull] : []));
 };

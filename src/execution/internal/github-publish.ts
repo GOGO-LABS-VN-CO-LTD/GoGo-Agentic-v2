@@ -1,9 +1,12 @@
 import { execFile } from 'node:child_process';
 import { sign } from 'node:crypto';
 import { z } from 'zod';
+import { withTimeout } from '../../persistence/postgres.ts';
 import type { PublishTarget } from './publisher.ts';
 
 const api = 'https://api.github.com';
+const httpTimeoutMs = 4_000;
+const pushTimeoutMs = 8_000;
 const sha = z.string().regex(/^[a-f0-9]{40}$/u);
 const repository = z.object({ id: z.int().positive(), full_name: z.string() });
 const remoteBranch = z.object({ ref: z.string(), sha, repo: repository });
@@ -14,8 +17,14 @@ export interface InstallationTokens {
   forRepository(target: PublishTarget): Promise<string>;
 }
 
+export function githubPublishDeadline<T>(work: () => Promise<T>, operation: 'connect' | 'http' | 'push') {
+  // Connect can make two HTTP calls. The outer deadline also covers injected adapters.
+  const timeoutMs = operation === 'connect' ? 2 * httpTimeoutMs : operation === 'push' ? pushTimeoutMs : httpTimeoutMs;
+  return withTimeout(work, timeoutMs, 'github_publish_timeout');
+}
+
 async function request(path: string, token: string, body?: object) {
-  return fetch(api + path, { redirect: 'error', signal: AbortSignal.timeout(4_000), headers: {
+  return fetch(api + path, { redirect: 'error', signal: AbortSignal.timeout(httpTimeoutMs), headers: {
     Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json',
     'X-GitHub-Api-Version': '2022-11-28',
   }, ...(body && { method: 'POST', body: JSON.stringify(body) }) });
@@ -91,7 +100,7 @@ export function sandboxGitHub(tokens: InstallationTokens) {
         const args = ['-C', root, 'push', '--no-verify', `--force-with-lease=${ref}:${expectedOld ?? ''}`, '--',
           `https://github.com/${slug}.git`, `${sha.parse(oid)}:${ref}`];
         await new Promise<void>((resolve, reject) => {
-          execFile('git', args, { timeout: 8_000, killSignal: 'SIGKILL', env: { PATH: '/usr/bin:/bin',
+          execFile('git', args, { timeout: pushTimeoutMs, killSignal: 'SIGKILL', env: { PATH: '/usr/bin:/bin',
             GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
             GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: `http.https://github.com/${slug}.git.extraHeader`,
             GIT_CONFIG_VALUE_0: 'Authorization: Basic ' + auth, GIT_CONFIG_KEY_1: 'http.followRedirects',

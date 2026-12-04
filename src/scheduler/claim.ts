@@ -48,9 +48,18 @@ async function currentPlan(sql: Sql, context: TenantContext, queue: Queue) {
 }
 
 export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest: string, taskId?: string) {
-  const executions = await sql.query(`SELECT body FROM v2.executions WHERE
-    (scope_id,goal_id,plan_id)=($1,$2,$3) AND body->>'state'='succeeded'
-    AND ($4::text IS NULL OR task_id=$4)`, [...goalKey(plan.path), plan.path.planId, taskId ?? null]);
+  const executions = await sql.query(`SELECT e.body FROM v2.executions e
+    LEFT JOIN v2.scheduler_claims c ON
+      (e.scope_id,e.goal_id,e.plan_id,e.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
+      AND c.disposition<>'abandoned'
+    WHERE (e.scope_id,e.goal_id,e.plan_id)=($1,$2,$3) AND e.body->>'state'='succeeded'
+      AND ($4::text IS NULL OR e.task_id=$4)
+      AND (c.request_id IS NULL OR (c.disposition='active' AND NOT EXISTS (
+        SELECT 1 FROM v2.leases legacy
+        WHERE (legacy.scope_id,legacy.goal_id,legacy.plan_id,legacy.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
+      )) OR (c.disposition IN ('leased','released') AND
+        (e.run_id,e.body->>'sessionId',e.body->>'leaseEpoch',e.body#>>'{isolation,leaseId}',e.body#>>'{isolation,worktreeId}') =
+        (c.run_id,c.session_id,c.lease_epoch::text,c.lease_id,c.worktree_id)))`, [...goalKey(plan.path), plan.path.planId, taskId ?? null]);
   const completed = new Set(plan.planning.replan?.carried.map(item => item.path.taskId));
   for (const row of executions.rows) {
     const run = AgentExecutionSchema.parse(row.body);
@@ -62,21 +71,32 @@ export async function completedTasks(sql: Sql, plan: PlanVersion, expectedDigest
 }
 
 async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
-  const claims = await sql.query('SELECT task_id FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)',
+  const claims = await sql.query(`SELECT c.task_id, c.request_id,
+    c.disposition='active' AND c.expires_at <= clock_timestamp() AND NOT EXISTS (
+      SELECT 1 FROM v2.leases l WHERE (l.scope_id,l.goal_id,l.plan_id,l.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
+    ) AS reclaimable
+    FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id,c.plan_id)=($1,$2,$3) AND c.disposition<>'abandoned'`,
     [...goalKey(plan.path), plan.path.planId]);
-  const claimed = new Set(claims.rows.map(row => row.task_id));
+  const claimed = new Map(claims.rows.map(row => [id.parse(row.task_id), {
+    requestId: id.parse(row.request_id), reclaimable: row.reclaimable === true,
+  }]));
   const completed = await completedTasks(sql, plan, expectedDigest);
-  return plan.tasks.find(({ path, dependencies }) =>
-    !claimed.has(path.taskId) && !completed.has(path.taskId) && dependencies.every(dep => completed.has(dep)));
+  const task = plan.tasks.find(({ path, dependencies }) =>
+    (!claimed.has(path.taskId) || claimed.get(path.taskId)?.reclaimable === true)
+    && !completed.has(path.taskId) && dependencies.every(dep => completed.has(dep)));
+  return task && { task, priorRequestId: claimed.get(task.path.taskId)?.requestId };
 }
 
 async function findClaim(sql: Sql, scope: Queue['path']['scope'], requestId: string) {
-  const { rows: [row] } = await sql.query(`SELECT goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id
-    FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)`, [scopeKey(scope), requestId]);
-  return row ? ClaimSchema.parse({
+  const { rows: [row] } = await sql.query(`SELECT goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,
+    c.disposition='active' AND expires_at > clock_timestamp() AND NOT EXISTS (
+      SELECT 1 FROM v2.leases l WHERE (l.scope_id,l.goal_id,l.plan_id,l.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
+    ) AS pre_lease
+    FROM v2.scheduler_claims c WHERE (scope_id,request_id)=($1,$2)`, [scopeKey(scope), requestId]);
+  return row ? { preLease: row.pre_lease === true, claim: ClaimSchema.parse({
     path: { scope, goalId: row.goal_id, planId: row.plan_id, taskId: row.task_id },
     requestId, planDigest: row.plan_digest, scopeEpoch: Number(row.scope_epoch), approvalId: row.approval_id,
-  }) : null;
+  }) } : null;
 }
 
 export class Scheduler {
@@ -97,13 +117,14 @@ export class Scheduler {
       const turn = await sql.query('SELECT last_goal_id FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [key]);
       if (turn.rows.length !== 1) return deny('scheduler_turn_unavailable');
 
-      const prior = await findClaim(sql, scope, requestId);
-      if (prior) {
+      const found = await findClaim(sql, scope, requestId);
+      if (found) {
+        const { claim: prior } = found;
         const queue = queues.find(queue => samePlan(queue.path, prior.path)
           && queue.planDigest === prior.planDigest && queue.scopeEpoch === prior.scopeEpoch);
         if (!queue || (await currentPlan(sql, context, queue))?.approvalId !== prior.approvalId) return null;
         await this.checkClaim?.(sql);
-        return prior;
+        return found.preLease ? prior : null;
       }
 
       const ordered = queues.toSorted((a, b) => a.path.goalId < b.path.goalId ? -1 : 1);
@@ -118,13 +139,21 @@ export class Scheduler {
       for (const { path, planDigest, scopeEpoch } of [...ordered.slice(start), ...ordered.slice(0, start)]) {
         const candidate = candidates.get(path.goalId);
         if (!candidate) continue;
-        const task = await nextTask(sql, candidate.plan, planDigest);
-        if (!task) continue;
+        const next = await nextTask(sql, candidate.plan, planDigest);
+        if (!next) continue;
+        const { task, priorRequestId } = next;
         await this.checkClaim?.(sql);
-        await sql.query(`INSERT INTO v2.scheduler_claims
-          (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...goalKey(path), path.planId, task.path.taskId,
-          planDigest, scopeEpoch, candidate.approvalId, requestId]);
+        const fields = [...goalKey(path), path.planId, task.path.taskId, planDigest, scopeEpoch, candidate.approvalId];
+        if (priorRequestId) {
+          const { rows: [result] } = await sql.query(
+            'SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced',
+            [...fields, priorRequestId, requestId]);
+          if (result?.replaced !== true) continue;
+        } else {
+          await sql.query(`INSERT INTO v2.scheduler_claims
+            (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...fields, requestId]);
+        }
         await sql.query('UPDATE v2.scheduler_turns SET last_goal_id=$2 WHERE scope_id=$1', [key, path.goalId]);
         return { path: task.path, planDigest, scopeEpoch, approvalId: candidate.approvalId, requestId };
       }
@@ -139,8 +168,10 @@ export class Scheduler {
     return this.broker.run(context, dispatch, async sql => {
       const current = await currentPlan(sql, context, claim);
       if (current?.approvalId !== claim.approvalId) return false;
-      const saved = await findClaim(sql, claim.path.scope, claim.requestId);
-      if (!saved || !sameTask(saved.path, claim.path) || saved.planDigest !== claim.planDigest
+      const found = await findClaim(sql, claim.path.scope, claim.requestId);
+      if (!found?.preLease) return false;
+      const { claim: saved } = found;
+      if (!sameTask(saved.path, claim.path) || saved.planDigest !== claim.planDigest
           || saved.scopeEpoch !== claim.scopeEpoch || saved.approvalId !== claim.approvalId) return false;
       const completed = await completedTasks(sql, current.plan, claim.planDigest, claim.path.taskId);
       if (completed.has(claim.path.taskId)) return false;

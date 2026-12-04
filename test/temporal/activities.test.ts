@@ -5,13 +5,34 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { Client, Connection } from '@temporalio/client';
 import { Metadata } from '@grpc/grpc-js';
 import { MockActivityEnvironment } from '@temporalio/testing';
+import type { NativeConnection } from '@temporalio/worker';
 import { z } from 'zod';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import type { RunReasoning } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
+import { goalWorkerOptions } from '../../src/temporal/worker.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
+
+void test('production Goal workers do not register the scheduler claim fixture activities', async () => {
+  const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },
+    { head: () => assert.fail('unexpected journal read') });
+  const connection = Connection.lazy();
+  try {
+    // Only inspect registrations. No worker is created and no client RPC runs.
+    const config = { connection: connection as unknown as NativeConnection, namespace: 'default', environmentId: 'test',
+      scope: gogo, buildId: 'test', order: new GoalOrder(broker, workerContext, gogo, new Commands(broker)),
+      notifyWorkflow: () => Promise.resolve() };
+    const control = goalWorkerOptions(config);
+    const reasoning = goalWorkerOptions(config, () => assert.fail('unexpected reasoning call'));
+    for (const options of [control, reasoning]) {
+      assert.ok(options.activities);
+      assert.equal(Object.hasOwn(options.activities, 'claimScheduledTask'), false);
+      assert.equal(Object.hasOwn(options.activities, 'admitScheduledTask'), false);
+    }
+  } finally { await connection.close(); }
+});
 
 void test('V2-R01 Activity failures classify permanent causes and redact diagnostics', async () => {
   const anchor = { ref: { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' },

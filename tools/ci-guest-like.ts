@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { observeSuite } from './trusted-admission/gate.ts';
+import { guestResult, observeSuite, parseGuestFailure, requireGuestImage, runGuest } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 
 const checkout = '/checkout';
@@ -18,6 +18,108 @@ const daemonHost = `unix://${daemonSocketDir}/docker.sock`;
 const dockerCli = '/usr/local/bin/docker';
 const buildx = '/usr/local/libexec/docker/cli-plugins/docker-buildx';
 const scratch = '/scratch';
+const preflightExit = 42;
+class V2PreflightError extends Error {}
+
+const v2Preflight = String.raw`
+if ! (
+  shim=$(mktemp "$TMPDIR/guest-like-shim.XXXXXX") || exit 1
+  trap 'rm -f "$shim"' 0
+  printf '%s\n' '#!/bin/sh' 'printf "guest-like-shim\n"' > "$shim" &&
+    chmod 0700 "$shim" && output=$("$shim") && test "$output" = guest-like-shim
+); then
+  printf 'shim failed TMPDIR=%s\n' "$TMPDIR" >&2
+  exit ${preflightExit}
+fi
+printf 'shim PASS\n'
+node --input-type=commonjs - <<'SWC_PREFLIGHT' || exit ${preflightExit}
+const assert = require('node:assert/strict');
+const binding = '@swc/core-linux-x64-gnu';
+let stage = 'resolve';
+let path = binding;
+try {
+  path = require.resolve(binding);
+  console.log('swc resolve path=' + path);
+  stage = 'load';
+  require(path);
+  console.log('swc load PASS');
+  stage = 'transform';
+  const { code } = require('@swc/core').transformSync('const guestLike: number = 42;', {
+    swcrc: false, configFile: false, jsc: { parser: { syntax: 'typescript' } },
+  });
+  assert.match(code, /\bguestLike\s*=\s*42\b/);
+  assert.doesNotMatch(code, /:\s*number\b/);
+  console.log('swc transform PASS');
+} catch (error) {
+  console.error('swc ' + stage + ' failed path=' + path + ' code=' + (error?.code ?? 'none'), error);
+  process.exitCode = 1;
+}
+SWC_PREFLIGHT
+"$@" || exit 1`;
+
+const offlineProbe = String.raw`
+failed=0
+measure() {
+  label=$1
+  shift
+  status=0
+  output=$("$@" 2>&1) || status=$?
+  printf '%s exit=%s output=%s\n' "$label" "$status" "$output"
+}
+check() {
+  if [ "$status" -ne 0 ]; then verdict=UNAVAILABLE
+  elif "$@"; then verdict=PASS
+  else verdict=FAIL
+  fi
+  printf '%s verdict=%s\n' "$label" "$verdict"
+  if [ "$verdict" != PASS ]; then failed=1; fi
+}
+link_is_down() {
+  printf '%s\n' "$output" | awk -v device="$1" '
+    $1 ~ /^[0-9]+:$/ && $2 ~ /:$/ {
+      name = $2
+      sub(/(@[^:]+)?:$/, "", name)
+      if (name == device && $3 ~ /^<([[:alnum:]_]+(,[[:alnum:]_]+)*)?>$/ &&
+          $3 !~ /[<,](UP|LOWER_UP)[,>]/) down = 1
+    }
+    END { exit !(NR == 1 && down) }
+  '
+}
+no_ip_addresses() {
+  printf '%s\n' "$output" | awk '$3 == "inet" || $3 == "inet6" { found = 1 } END { exit found }'
+}
+measure 'command -v ip' command -v ip
+check true
+measure 'readlink /proc/self/ns/net' readlink /proc/self/ns/net
+check true
+measure 'ls /sys/class/net' ls /sys/class/net
+has_loopback=0
+has_unknown=0
+tunnels=
+if [ "$status" -eq 0 ]; then
+  while IFS= read -r interface; do
+    case "$interface" in
+      lo) has_loopback=1 ;;
+      erspan0|gre0|gretap0|ip6gre0|ip6tnl0|sit0|tunl0) tunnels="$tunnels $interface" ;;
+      *) has_unknown=1 ;;
+    esac
+  done <<EOF
+$output
+EOF
+fi
+check test "$has_loopback:$has_unknown" = 1:0
+for interface in $tunnels; do
+  measure "ip -o link show dev $interface" ip -o link show dev "$interface"
+  check link_is_down "$interface"
+  measure "ip -o addr show dev $interface" ip -o addr show dev "$interface"
+  check no_ip_addresses
+done
+measure 'ip -4 route show' ip -4 route show
+check test -z "$output"
+measure 'ip -6 route show default' ip -6 route show default
+check test -z "$output"
+test "$failed" -eq 0`;
+
 const admissionEnv = [
   'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/home/admission',
   'GIT_CONFIG_NOSYSTEM=1', 'GIT_CONFIG_GLOBAL=/dev/null',
@@ -31,19 +133,23 @@ const installEnv = ['NPM_CONFIG_CACHE=/cache', 'NPM_CONFIG_LOGS_MAX=0', 'NPM_CON
 const installOptions = ['--ignore-scripts', '--no-audit', '--no-fund'];
 
 type Container = { image: string; source: string; modules: string; dist: string; cache: string; home: string };
-type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string };
+type IsolatedDaemon = { name: string; runtime: string; cli: string; buildx: string; scratch: string; dockerHome: string };
 
 function bind(source: string, target: string, readOnly: boolean) {
   return ['--mount', `type=bind,src=${source},dst=${target}${readOnly ? ',readonly' : ''}`];
 }
 
-function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot', command: string[], daemon?: IsolatedDaemon) {
+function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot' | 'v2', command: string[], daemon?: IsolatedDaemon) {
   const warm = stage === 'cache';
-  const slot = stage === 'slot';
+  const v2 = stage === 'v2';
+  const slot = stage === 'slot' || v2;
+  const script = command.at(-1);
+  const dockerBuild = script === 'test:launcher:it';
   return [
     'run', '--rm', `--platform=${platform}`, `--network=${daemon ? `container:${daemon.name}` : warm ? 'bridge' : 'none'}`, '--pull=never',
     '--read-only', '--user', '1000:1000', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-    '--ipc=none', '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777',
+    '--ipc=none', '--tmpfs', v2 ? '/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700' : '/tmp:rw,nosuid,nodev,mode=1777',
+    ...(daemon && dockerBuild ? ['--tmpfs', `${daemon.dockerHome}/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700`] : []),
     '--workdir', checkout, '--entrypoint', '/usr/bin/env',
     ...bind(config.source, checkout, true),
     ...bind(config.home, '/home/admission', true),
@@ -57,6 +163,8 @@ function containerArgs(config: Container, stage: 'cache' | 'install' | 'slot', c
       ...bind(daemon.scratch, scratch, false),
     ] : []),
     config.image, '-i', ...admissionEnv, ...(slot ? [] : installEnv),
+    ...(v2 ? ['TMPDIR=/tmp'] : []),
+    ...(slot && script === 'test:it:a' ? ['V2_TELEGRAM_PROCESS_TRACE=1'] : []),
     ...(daemon ? [`TMPDIR=${scratch}`, `V2_DOCKER=${dockerCli}`, 'TESTCONTAINERS_HOST_OVERRIDE=127.0.0.1'] : []),
     ...command,
   ];
@@ -67,7 +175,9 @@ export function guestInstallArgs(config: Container) {
 }
 
 export function guestSlotArgs(config: Container, script: string, daemon?: IsolatedDaemon) {
-  return containerArgs(config, 'slot', ['npm', '--ignore-scripts', 'run', '--silent', script], daemon);
+  const npm = ['npm', '--ignore-scripts', 'run', '--silent', script];
+  if (script === 'check') return containerArgs(config, 'v2', ['sh', '-ec', v2Preflight, '--', ...npm]);
+  return containerArgs(config, 'slot', npm, daemon);
 }
 
 function run(tool: string, args: string[]) {
@@ -101,6 +211,9 @@ function docker(stage: string, args: string[]) {
   for (const output of [result.stdout, result.stderr]) {
     if (output) console.log(output.trimEnd().replace(/^/gm, `[${stage}] `));
   }
+  if (stage === 'v2' && result.status === preflightExit) {
+    throw new V2PreflightError('shim or SWC preflight failed');
+  }
   if (result.error || result.status !== 0) {
     throw new Error(`${stage} failed (${result.error?.message ?? result.signal ?? `exit=${result.status}`})`);
   }
@@ -109,14 +222,14 @@ function docker(stage: string, args: string[]) {
 
 const imageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:\-]*@sha256:[a-f0-9]{64}$/);
 
-function startIsolatedDaemon(work: string, name: string, refs: string[]): IsolatedDaemon {
+function startIsolatedDaemon(work: string, name: string, refs: string[], dockerHome: string): IsolatedDaemon {
   if (!process.env.GUEST_LIKE_DAEMON_IMAGE) {
     throw new Error('CI_GUEST_LIKE_DAEMON_IMAGE requires an approved rootless DinD image digest');
   }
   const image = imageRef.parse(process.env.GUEST_LIKE_DAEMON_IMAGE);
   const runtime = join(work, 'docker-runtime');
   const daemon = { name, runtime, cli: join(work, 'docker-cli'),
-    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch') };
+    buildx: join(work, 'docker-buildx'), scratch: join(work, 'scratch'), dockerHome };
   mkdirSync(runtime, { mode: 0o700 });
   mkdirSync(daemon.scratch, { mode: 0o700 });
   run('sudo', ['-n', 'chown', '1000:1000', runtime, daemon.scratch]);
@@ -124,13 +237,19 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
 
   // Only the protected bootstrap image has privileges. The candidate gets the nested
   // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
+  // Privileged mode supplies host devices implicitly, so mask KVM from the rootless daemon.
   docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
     '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
     '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
+    ...bind('/dev/null', '/dev/kvm', true),
     ...bind(runtime, daemonSocketDir, false),
     ...bind(daemon.scratch, scratch, false), image, 'dockerd', '--host', daemonHost]);
   const client = `docker -H ${daemonHost}`;
   const security = docker('daemon health', ['exec', name, 'sh', '-ec', [
+    'if ! test -c /dev/kvm || [ "$(stat -c %t:%T /dev/kvm)" != 1:3 ]; then',
+    '  echo "Expected /dev/kvm to be masked by /dev/null" >&2',
+    '  exit 1',
+    'fi',
     `for i in $(seq 1 30); do if ${client} info >/dev/null 2>&1; then break; fi; sleep 1; done`,
     `${client} info --format '{{range .SecurityOptions}}{{println .}}{{end}}'`,
   ].join('\n')]);
@@ -145,12 +264,7 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   docker('daemon disconnect', ['network', 'disconnect', 'bridge', name]);
   // Slots share the disconnected namespace so published fixture ports remain reachable
   // on loopback. Even a nested host-network build/container can only reach this namespace.
-  docker('daemon offline', ['exec', name, 'sh', '-ec', [
-    'links=$(ls /sys/class/net)',
-    'ipv4=$(ip -4 route show)',
-    'ipv6=$(ip -6 route show default)',
-    'test "$links" = lo && test -z "$ipv4" && test -z "$ipv6"',
-  ].join('\n')]);
+  docker('daemon offline', ['exec', name, 'sh', '-ec', offlineProbe]);
   for (const ref of refs) {
     docker('daemon pinned image', ['exec', name, 'docker', '-H', daemonHost, 'image', 'inspect',
       '--format', '{{.Id}}', ref]);
@@ -184,6 +298,41 @@ const inputsSchema = z.object({
 
 function readJson(directory: string, path: string): unknown {
   return JSON.parse(readFileSync(join(directory, path), 'utf8'));
+}
+
+function runG5Guest(gate: z.infer<typeof policySchema>['roster'][number], admission: string,
+  candidate: string, head: string, fixtureImage: string) {
+  let image;
+  try {
+    image = requireGuestImage(readJson(admission, 'guest-image.json'));
+    if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
+  } catch (error) {
+    console.error(`${gate.slot} BLOCKED: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+
+  try {
+    // The Actions checkout is shallow and its HEAD was checked before dispatch. Pack only that exact revision.
+    const pack = execFileSync('git', ['pack-objects', '--stdout', '--revs'], {
+      cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    const { tap, status } = runGuest(image, { head, pack, script: gate.script, g5FixtureImage: fixtureImage });
+    console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
+    if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
+    const failure = parseGuestFailure(status);
+    if (failure?.head === head) throw new Error(`guest supervisor step=${failure.step} exit=${failure.exit}`);
+    const observation = guestResult(head, gate, status, tap, { requireG5Measurements: true });
+    if (observation.kind !== 'tap' || observation.directPassed < 12) {
+      throw new Error('G5 requires all 12 supervised stop subtests');
+    }
+    console.log(`${gate.slot} PASS`);
+    return true;
+  } catch (error) {
+    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
+    console.error(`${gate.slot} FAIL: ${message.replace(/[\r\n]/g, ' ').slice(0, 512)}`);
+    return false;
+  }
 }
 
 function main(protectedPath: string, candidatePath: string, head: string) {
@@ -237,19 +386,29 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const runtime = docker('runtime', containerArgs(config, 'slot', ['sh', '-ec', [
       'for tool in git bash openssl; do command -v "$tool" >/dev/null || { printf "missing %s\\n" "$tool"; exit 1; }; done',
       'node -v', 'npm -v',
+      // The child Docker CLI derives its home from passwd because it runs without HOME.
+      "awk -F: '$3 == 1000 { print $6 }' /etc/passwd",
     ].join('\n')]));
-    if (runtime.trim() !== `${lock.node.version}\n${lock.node.npm}`) {
+    const [nodeVersion, npmVersion, dockerHome, ...extra] = runtime.trimEnd().split('\n');
+    if (nodeVersion !== lock.node.version || npmVersion !== lock.node.npm) {
       throw new Error('pinned runtime does not match the Node/npm toolchain');
+    }
+    if (!dockerHome || extra.length || !/^(\/[\w.-]+)+$/.test(dockerHome) || resolve(dockerHome) !== dockerHome) {
+      throw new Error('pinned runtime must provide one absolute home directory for UID 1000');
     }
 
     let unsuccessful = false;
     let daemon: IsolatedDaemon | undefined;
     let daemonError: unknown;
     for (const gate of roster) {
+      if (gate.slot === 'integration-g5-stop') {
+        if (!runG5Guest(gate, admission, candidate, head, nodeImage.ref)) unsuccessful = true;
+        continue;
+      }
       if (gate.kind === 'tap' && !daemonAttempted) {
         daemonAttempted = true;
         try {
-          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref));
+          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), dockerHome);
         } catch (error) {
           daemonError = error;
         }
@@ -270,7 +429,8 @@ function main(protectedPath: string, candidatePath: string, head: string) {
         requireObservation(observeSuite(gate, tap), gate);
         console.log(`${gate.slot} PASS`);
       } catch (error) {
-        console.error(`${gate.slot} FAIL: ${error instanceof Error ? error.message : String(error)}`);
+        const verdict = error instanceof V2PreflightError ? 'BLOCKED' : 'FAIL';
+        console.error(`${gate.slot} ${verdict}: ${error instanceof Error ? error.message : String(error)}`);
         unsuccessful = true;
       }
     }

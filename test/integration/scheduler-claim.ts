@@ -207,13 +207,13 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
   const rows = () => broker.run(workerContext, dispatch, async sql => (await sql.query(`SELECT goal_id,plan_id,task_id,request_id
     FROM v2.scheduler_claims WHERE scope_id=$1 ORDER BY goal_id,plan_id,task_id`, [scopeKey(scope)])).rows);
   assert.equal(workerContext.scopeEpoch, epoch);
-  return { scheduler, workerContext, queue, claim, rows };
+  return { scheduler, ownerContext, workerContext, queue, claim, rows };
 }
 
 type Fixture = Awaited<ReturnType<typeof schedulerFixture>>;
 
 // Observe the server's lock graph so the test releases the barrier only after both sessions arrive.
-async function blockedSessions(sql: Sql, expected: number) {
+export async function blockedSessions(sql: Sql, expected: number) {
   const deadline = Date.now() + 5_000;
   let count: number;
   do {
@@ -288,6 +288,77 @@ async function raceCases(t: TestContext, admin: ConnectionPool, f: Fixture) {
   });
 }
 
+export async function schedulerExpiryCase(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
+  independentSessions: boolean) {
+  const f = await schedulerFixture(admin, app, journal, 'scheduler-expiry');
+  const queue = await f.queue('lost-before-lease', [[]]);
+  await queue.approve();
+  const original = await f.claim([queue.planBinding], 'lost-worker');
+  assert.ok(original);
+  await withConnection(admin, sql => sql.query(
+    "UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second' WHERE (scope_id,request_id)=($1,$2)",
+    [scopeKey(original.path.scope), original.requestId]));
+
+  const claim = (requestId: string) => f.claim([queue.planBinding], requestId);
+  assert.equal(await f.scheduler.admit(f.workerContext, original), false);
+  assert.equal(await claim(original.requestId), null);
+  const contenders: ReturnType<typeof claim>[] = [];
+  if (independentSessions) {
+    const barrier = await admin.connect();
+    try {
+      await transaction(barrier, async sql => {
+        await lockGoal(sql, queue.planBinding.path);
+        contenders.push(claim('contender-b'), claim('contender-c'));
+        await blockedSessions(sql, 2);
+      });
+    } finally {
+      barrier.release(true);
+      await Promise.allSettled(contenders);
+    }
+  } else {
+    const first = await claim('contender-b');
+    contenders.push(Promise.resolve(first), claim('contender-c'));
+  }
+  const winners = (await Promise.all(contenders)).filter(result => result !== null);
+  assert.equal(winners.length, 1, 'expired pre-lease claim left the task unavailable');
+  const winner = winners[0]!;
+  assert.deepEqual(winner.path, original.path);
+  assert.deepEqual(await claim(winner.requestId), winner);
+  const other = await f.queue('available-on-replay', [[]]);
+  await other.approve();
+  const both = [queue.planBinding, other.planBinding];
+  assert.equal(await f.claim(both, original.requestId), null);
+  assert.equal((await f.claim(both, 'fresh-request'))?.path.goalId, other.planBinding.path.goalId);
+  assert.equal(await f.scheduler.admit(f.workerContext, original), false);
+  const { rows } = await withConnection(admin, sql => sql.query(
+    "SELECT disposition FROM v2.scheduler_claims WHERE scope_id=$1 AND request_id=$2",
+    [scopeKey(original.path.scope), original.requestId]));
+  assert.deepEqual(rows, [{ disposition: 'abandoned' }]);
+}
+
+async function schedulerReclaimAuthorityCase(admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority) {
+  const target = await schedulerFixture(admin, app, journal, 'scheduler-reclaim-target');
+  const outsider = await schedulerFixture(admin, app, journal, 'scheduler-reclaim-outsider');
+  const queue = await target.queue('reclaim-authority', [[]]);
+  await queue.approve();
+  const claim = await target.claim([queue.planBinding], 'authority-original');
+  assert.ok(claim);
+  const key = goalKey(claim.path);
+  await withConnection(admin, sql => sql.query(
+    "UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second' WHERE (scope_id,request_id)=($1,$2)",
+    [key[0], claim.requestId]));
+  const broker = fixtureBroker(app, journal);
+  const reassign = (sql: Sql) => sql.query('SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+    [...key, claim.path.planId, claim.path.taskId, claim.planDigest, claim.scopeEpoch, claim.approvalId, claim.requestId, 'authority-next']);
+  await assert.rejects(broker.run(outsider.workerContext, dispatch, reassign), { code: '42501' });
+  await assert.rejects(broker.run(target.ownerContext, dispatch, reassign), { code: '42501' });
+  await assert.rejects(broker.run(target.workerContext, dispatch, async sql => {
+    await sql.query("SELECT set_config('v2.channel','cli',true)");
+    return reassign(sql);
+  }), { code: '42501' });
+  assert.deepEqual(await target.claim([queue.planBinding], 'authority-next'), { ...claim, requestId: 'authority-next' });
+}
+
 export async function schedulerClaimCases(t: TestContext, admin: ConnectionPool, app: ConnectionPool, journal: DenialAuthority,
   independentSessions = true) {
   const f = await schedulerFixture(admin, app, journal, 'scheduler-pg');
@@ -346,5 +417,9 @@ export async function schedulerClaimCases(t: TestContext, admin: ConnectionPool,
     sub.diagnostic(JSON.stringify(trace));
     assert.deepEqual(trace, ['queue-a', 'queue-b', 'queue-a', 'queue-b', 'queue-a', 'queue-b']);
   });
+  await t.test('#290 expired pre-lease claim yields exactly one replacement', () =>
+    schedulerExpiryCase(admin, app, journal, independentSessions));
+  await t.test('#290 the reclaim function requires same-tenant worker service authority', () =>
+    schedulerReclaimAuthorityCase(admin, app, journal));
   if (independentSessions) await raceCases(t, admin, f);
 }

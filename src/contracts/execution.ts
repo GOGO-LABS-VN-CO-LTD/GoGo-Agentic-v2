@@ -24,7 +24,9 @@ export function sandboxPublishArguments(write: ExecutionWrite, repositoryId: num
 }
 
 export const ExecutionRequestSchema = z.strictObject({
-  version, path: RunPathSchema, planDigest: digest, scopeEpoch: revision, approvalId: id, invocationId: id,
+  version: z.literal(2), path: RunPathSchema, planDigest: digest, scopeEpoch: revision, approvalId: id,
+  // Claim IDs are bearer credentials within the worker's scope. The caller must use its own claim ID.
+  claimRequestId: id, invocationId: id,
   attemptId: id, reservationId: id, provider: ExecutionProviderSchema, role: ExecutionRoleSchema, sessionId: id,
   repositoryId: id, worktreeId: id, leaseId: id, leaseEpoch: revision, operation: ExecutionOperationSchema, write: ExecutionWriteSchema.optional(),
 });

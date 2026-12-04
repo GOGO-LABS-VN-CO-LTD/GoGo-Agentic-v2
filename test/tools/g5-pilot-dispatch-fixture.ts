@@ -1,0 +1,352 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHmac, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after } from 'node:test';
+import type { TestContext } from 'node:test';
+import { Connection } from '@temporalio/client';
+import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
+import type { Grant } from '../../src/contracts/expansion.ts';
+import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
+import type { PolicyAuthority } from '../../src/contracts/policy.ts';
+import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
+import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
+import { PolicyGate } from '../../src/persistence/policy.ts';
+import { receipt } from '../../src/persistence/principal-broker.ts';
+import { Scheduler } from '../../src/scheduler/claim.ts';
+import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
+import { GoalIngress } from '../../src/temporal/ingress.ts';
+import type { PilotConfig } from '../../tools/g5-pilot.ts';
+import { epoch, gogo, now, owner, planAuthority, planningMetadata, session, start, task, worker } from '../contracts/fixtures.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
+import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
+import { configurePilotDispatch, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-dispatch-')));
+after(() => rmSync(root, { recursive: true, force: true }));
+const repository = join(root, 'repo');
+execFileSync('git', ['init', '--quiet', '--initial-branch=main', '--object-format=sha1', repository]);
+execFileSync('git', ['-C', repository, '-c', 'user.name=Pilot fixture', '-c', 'user.email=fixture@example.invalid',
+  'commit', '--quiet', '--allow-empty', '--no-gpg-sign', '-m', 'Fixture sandbox base']);
+const baseSha = execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+function identity(subject: typeof owner) {
+  return { subject, externalId: subject.actorId, epoch, proofFile: 'unused', publicKeyFile: 'unused' };
+}
+const dispatch = { runId: 'pilot-fixture', createdAt: start, grantExpiresAt: now, namespace: 'pilot',
+  agentId: 'pilot-agent', approvalCapabilityId: 'pilot-approval', repository, tenantRoot: root,
+  worktreeRoot: join(root, 'worktrees'), credentialRef: 'pilot-credential', baseSha };
+const rolePolicy = RolePolicySchema.parse({ version: 1, policyId: 'pilot-policy', operations: OPERATION_REGISTRY });
+const store = { version: '1.0', passwordFile: 'unused' };
+const config: PilotConfig = {
+  environmentId: 'pilot-fixture', scope: gogo, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy),
+  identities: { owner: identity(owner), worker: identity(worker) }, database: { app: 'unused', doctor: 'unused', recovery: 'unused' },
+  custody: { directory: root, witness: 'unused', keyFile: 'unused' }, inventory: { artifact: 'unused', signature: 'unused' },
+  temporal: { frontendAddress: '127.0.0.1:7233', configFile: 'unused', serverDbHost: 'pg', serverDbPort: 5432,
+    probeDbHost: '127.0.0.1', probeDbPort: 5432, persistence: store, visibility: store },
+  dispatch,
+};
+const path = pilotPlanPath(config, dispatch.runId);
+const taskPath = { ...path, taskId: 'g5-proof' };
+const write = { key: path.goalId, baseSha, baseRef: 'refs/heads/main', file: 'g5-proof.txt' };
+const { repositoryId } = workspaceEntry({ ...dispatch, scope: gogo, ref: write.baseRef, allowedPaths: [write.file] });
+function direct(action: string, kind: 'repository' | 'agent', resourceId: string): Extract<Grant, { kind: 'direct' }> {
+  return { version: 1, kind: 'direct', grantId: canonicalDigest({ path, action, kind }), revision: 1, revokeEpoch: 0,
+    policyVersion: rolePolicy.policyId, grantor: owner, grantee: worker, granteeScope: gogo, issuedAt: start,
+    expiresAt: dispatch.grantExpiresAt, delegationAllowed: false,
+    capability: { version: 1, capabilityId: 'g5-' + action + '-' + kind, purpose: 'execution', action,
+      exportAllowed: false, resource: { scope: gogo, kind, resourceId } } };
+}
+const agent = direct('use', 'agent', dispatch.agentId);
+const repo = direct('dispatch', 'repository', repositoryId);
+const approvalGrant = { ...repo, grantId: 'pilot-approval-grant', grantee: owner,
+  capability: { ...repo.capability, capabilityId: dispatch.approvalCapabilityId, action: 'approve', purpose: 'owner-review',
+    resource: { ...path, kind: 'approval' as const, taskId: null, resourceId: path.planId } } };
+const controlGrant = { ...approvalGrant, grantId: 'pilot-control', capability: {
+  ...approvalGrant.capability, capabilityId: 'pilot-control', purpose: 'execution', action: 'control',
+  resource: { scope: gogo, kind: 'goal' as const, resourceId: path.goalId },
+} };
+const ref = ({ grantId, revision, revokeEpoch }: Grant) => ({ grantId, revision, revokeEpoch });
+const proofTask = { ...task, path: taskPath, baseRevision: baseSha, repositoryId, allowedPaths: [write.file],
+  allowedActions: [agent, repo].map(grant => ({ capability: grant.capability, grant: ref(grant), tool: null,
+    argumentsDigest: grant === repo ? sandboxPublishArguments(write, pilotTarget.repositoryId)
+      : canonicalDigest({ write, agentId: dispatch.agentId }) })) };
+const basePlan = { ...planAuthority().plan, path, requestedBy: worker, tasks: [proofTask],
+  approvalCapabilityId: dispatch.approvalCapabilityId };
+const plan = { ...basePlan, planning: { ...planningMetadata(basePlan),
+  repositories: [{ repositoryId, installationId: String(pilotTarget.installationId) }] } };
+const goal = { version: 1, path: { scope: gogo, goalId: path.goalId }, owner, environmentId: config.environmentId,
+  phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt: start };
+const approval = { version: 1, canonicalizationVersion: 1, path, taskId: null, approvalId: 'pilot-approved',
+  commandId: 'pilot-approve', decidedAt: now, authorization: ref(approvalGrant), owner, decision: 'approve',
+  planDigest: planDigest(plan), planRevision: plan.revision, scopeEpoch: epoch,
+  effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest };
+const queue = { path, planDigest: approval.planDigest, scopeEpoch: epoch };
+const legacyRequestId = canonicalDigest({ queue, taskPath });
+const issuer = generateKeyPairSync('ed25519');
+export const stopAuthorityKey = Buffer.alloc(32, 1);
+const workerProofPublicKey = join(root, 'worker.pub');
+writeFileSync(workerProofPublicKey, issuer.publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o600 });
+const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
+  inventoryRoot: join(root, 'inventory'), ledgerPath: join(root, 'publish.sqlite'),
+  hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' };
+let isolation: ExecutionIsolation | undefined;
+let signatures = 0;
+const ownerKey = generateKeyPairSync('ed25519');
+const reviewId = randomUUID();
+const button = { kind: 'approve' as const, token: 'a'.repeat(22) };
+const decision = { goalId: path.goalId, reviewId, planDigest: approval.planDigest,
+  expiresAt: new Date(Date.now() + 60_000).toISOString() };
+const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipEpoch: epoch,
+  scopeEpoch: epoch, commandRevision: 3, telegram: null, expiresAt: decision.expiresAt, question: null, runApprovalId: null,
+  plan: { path, digest: approval.planDigest, confirmationDigest: approval.planDigest, taskId: null,
+    manifestDigest: canonicalDigest('manifest'), revision: plan.revision }, buttons: [button] };
+const signed = (claims = decision, key = ownerKey.privateKey) =>
+  sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
+
+configurePilotDispatch({
+  grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
+  authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
+    resolvePlanDigests: () => assert.fail('unexpected plan construction') },
+  planInputs: () => assert.fail('unexpected plan construction'), attestPlan: () => assert.fail('unexpected plan write'),
+  notifyWorkflow: () => assert.fail('unexpected workflow notification'),
+  attempt: {
+    provision: (binding: ExecutionIsolation) => { isolation = binding; return Promise.resolve(); },
+    sign: (claims: unknown) => {
+      signatures++;
+      return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
+    },
+    readRemote: (_target, _ref, _file, sha) => Promise.resolve({
+      refSha: sha, pulls: [{ number: 1, url: 'https://example.invalid/pull/1', sha }],
+      parents: [baseSha], content: dispatch.runId + '\n',
+    }),
+  },
+});
+
+function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review', policy = rolePolicy, pinKey = ownerKey.publicKey) {
+  let revoked = false;
+  let revokeAfterClaim = false;
+  let goals = setup === 'empty' ? 0 : 1;
+  let saved: Record<string, unknown> | undefined;
+  const receiptRows = new Map<string, Record<string, unknown>>();
+  let workerSession = workerContext;
+  let ownerSession = ownerContext;
+  let ownerUnavailable = false;
+  let missingCancelBinding: 'goal' | 'claim' | 'execution' | undefined;
+  const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
+  let responses = 0;
+  let cancellation: Record<string, unknown> | undefined;
+  let publishDisposition: 'unknown' | 'confirmed' | undefined;
+  let lease: Record<string, unknown> | undefined;
+  let execution: Record<string, unknown> | undefined;
+  const create = new Error('Goal creation reached');
+  const sql: Sql = {
+    query(statement, parameters) {
+      const rows = (): Record<string, unknown>[] => {
+        for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
+        if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
+          cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
+          return [cancellation];
+        }
+        if (statement.includes('FROM v2.g5_attempt_cancellations')) return cancellation ? [cancellation] : [];
+        if (statement.includes('FROM v2.effect_receipts')) return [];
+        if (statement.includes('SELECT clock_timestamp()')) return [{ now: new Date().toISOString() }];
+        if (statement.includes('pg_advisory_xact_lock')) return [];
+        if (statement.includes('MAX(epoch)')) return [{ epoch: lease?.epoch ?? 0 }];
+        if (statement.includes('NOT launch_started AND')) {
+          const body = lease?.body as { leaseId: string; worktreeId: string; epoch: number } | undefined;
+          return lease && body && parameters?.[5] === body.worktreeId && parameters[6] === body.leaseId
+            && parameters[7] === body.epoch && parameters[8] === lease.launch_intent && lease.launch_started === false
+            && (lease.state === 'released' || lease.state === 'held' && lease.expired) ? [lease] : [];
+        }
+        if (statement.includes("UPDATE v2.leases SET state='released'")) {
+          assert.ok(lease);
+          Object.assign(lease, { state: 'released', body: parameters?.[3] });
+          return [lease];
+        }
+        if (statement.includes('INSERT INTO v2.leases')) {
+          lease = { body: parameters?.[11], state: 'held', epoch: parameters?.[7], launch_intent: parameters?.[12], launch_started: false };
+          return [];
+        }
+        if (statement.includes('UPDATE v2.leases SET launch_started')) {
+          assert.ok(lease);
+          lease.launch_started = true;
+          return [lease];
+        }
+        if (statement.includes('UPDATE v2.leases SET state=$5')) {
+          assert.ok(lease);
+          Object.assign(lease, { state: parameters?.[4], body: parameters?.[5] });
+          return [lease];
+        }
+        if (statement.includes('v2.bind_scheduler_claim(')) {
+          if (!saved || saved.request_id !== parameters?.[4] || saved.disposition !== 'active' || !lease) return [{ bound: false }];
+          saved.disposition = 'leased';
+          return [{ bound: true }];
+        }
+        if (statement.includes('v2.reconcile_scheduler_claim(')) {
+          if (parameters?.[11] == null) return [{ reconciled: false }];
+          const message = ['g5-scheduler-stop-v1', config.environmentId, parameters[5], parameters[11]].join(':');
+          assert.equal(parameters[12], createHmac('sha256', stopAuthorityKey).update(message).digest('hex'));
+          return [{ reconciled: true }];
+        }
+        if (statement.includes('AS pre_lease')) return saved?.request_id === parameters?.[1] && saved
+          ? [{ ...saved, pre_lease: saved.disposition === 'active' && saved.unexpired === true && !lease }] : [];
+        if (statement.includes('FROM v2.leases')) return lease ? [lease] : [];
+        if (statement.includes('INSERT INTO v2.executions')) {
+          execution = { body: parameters?.[5] };
+          return [];
+        }
+        if (statement.includes('FROM v2.executions') && execution) return [execution];
+        if (statement.includes('INSERT INTO v2.action_intents') || statement.includes('INSERT INTO v2.delivery_attempts')) return [];
+        if (statement.includes('FROM v2.delivery_attempts')) {
+          return publishDisposition && statement.includes('v2.g5_publish_dispatches')
+            ? [{ status: publishDisposition, g5_publish_fenced: true, dispatched: true }] : [];
+        }
+        if (statement.includes('v2.g5_owner_key_pin')) {
+          assert.deepEqual(parameters, [config.environmentId]);
+          const spki = pinKey.export({ format: 'der', type: 'spki' });
+          return [{ spki, spki_digest: sha256(spki) }];
+        }
+        if (statement.includes('v2.g5_worker_key_pin')) {
+          assert.deepEqual(parameters, [config.environmentId]);
+          return [{ spki_digest: sha256(issuer.publicKey.export({ format: 'der', type: 'spki' })) }];
+        }
+        if (statement.includes('pg_try_advisory_lock')) return [{ locked: true }];
+        if (statement.includes('pg_advisory_unlock')) return [];
+        if (statement.includes('v2.control_grant')) return [{ allowed: !revoked || parameters?.[1] !== repo.grantId }];
+        if (statement.includes('v2.policy_caller_grants')) {
+          const grant = [agent, repo].find(grant => grant.grantId === parameters?.[1]);
+          return grant && !(revoked && grant === repo) ? [{ body: grant }] : [];
+        }
+        if (statement.includes('v2.owner_reviews')) return parameters?.[2] === reviewId
+          ? [{ body: ticket, consumed: responses > 0 ? reviewId : null }] : [];
+        if (statement.includes('v2.goal_heads')) return setup === 'empty'
+          || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
+          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered', workflow_sequence: 3,
+          workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval' }];
+        if (statement.includes('v2.plan_versions')) return [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
+        if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
+        if (statement.includes('INSERT INTO v2.scheduler_claims')) {
+          const [, goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id] = parameters!;
+          saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id, disposition: 'active', unexpired: true };
+          return [];
+        }
+        if (statement.includes('SELECT 1 FROM v2.scheduler_claims')) {
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId,
+            approval.planDigest, epoch, approval.approvalId, saved?.request_id]);
+          return saved && missingCancelBinding !== 'claim' ? [saved] : [];
+        }
+        if (statement.includes('FROM v2.scheduler_claims')) return saved?.request_id === parameters?.[1] && saved ? [saved] : [];
+        if (statement.includes('FROM v2.task_fences')) return [];
+        if (statement.includes('FROM v2.execution_bindings')) {
+          return missingCancelBinding !== 'execution' && isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
+        }
+        if (statement.includes('SELECT last_goal_id')) return [{ last_goal_id: null }];
+        if (statement.includes('v2.scheduler_turns') || statement.includes('FROM v2.executions')) return [];
+        return assert.fail('Unexpected SQL: ' + statement);
+      };
+      const result = rows();
+      return Promise.resolve({ rows: result, rowCount: result.length });
+    },
+  };
+  const pool: ConnectionPool = { connect: () => Promise.resolve({ ...sql, release() {} }), end: () => Promise.resolve() };
+  const head = genesis;
+  const journal = new FileDenialJournal(root, 'unused', Buffer.alloc(32));
+  const transactions = new ConnectionBroker(pool, { head: () => Promise.resolve(head) });
+  t.mock.method(transactions, 'run', async (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+    const prior = saved;
+    const result = await work(sql);
+    if (revokeAfterClaim && !prior && saved) revoked = true;
+    return result;
+  });
+  t.mock.method(Connection.prototype, 'ensureConnected', () => Promise.resolve());
+  t.mock.method(GoalIngress.prototype, 'wake', () => Promise.resolve('sent'));
+  t.mock.method(GoalIngress.prototype, 'submit', (_context: unknown, command: unknown) => {
+    if (setup === 'review') {
+      assert.ok(command && typeof command === 'object');
+      assert.partialDeepStrictEqual(command, { kind: 'respond_owner_review', reviewId,
+        planDigest: approval.planDigest, response: { kind: 'approve' } });
+      responses++;
+      return Promise.resolve({ event: { kind: 'approval' } });
+    }
+    goals++;
+    throw create;
+  });
+  t.mock.method(PolicyGate.prototype, 'checkIn', () => Promise.resolve());
+  t.mock.method(PolicyGate.prototype, 'authorizeIn', () => Promise.resolve());
+  const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
+  const host: Parameters<typeof runPilotDispatch>[1] = {
+    recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
+    resolve(role) {
+      if (role === 'owner' && ownerUnavailable) return Promise.reject(new Error('credential unavailable'));
+      const context = role === 'owner' ? ownerSession : workerSession;
+      return Promise.resolve({ context, broker: { transactions, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
+        head: () => Promise.resolve(head), join: () => assert.fail('unexpected policy transaction'),
+        bind: () => assert.fail('unexpected settings bind'),
+        recordDenial(caller, journalHead, decision, correlationId) {
+          assert.equal(caller, context);
+          assert.deepEqual(journalHead, head);
+          assert.equal(decision.outcome, 'deny');
+          assert.equal(decision.operation, 'goal.control.owner', 'unexpected policy receipt');
+          denials.push({ ...receipt(decision, correlationId), code: decision.code, operation: decision.operation });
+          return Promise.resolve();
+        },
+        authority(_sql, _context, _head, registryRow): Promise<PolicyAuthority> {
+          return Promise.resolve({ version: 1, now, channel: context.channel, environmentId: config.environmentId,
+            epoch: { version: 1, scopeEpoch: epoch, denyWatermark: 0, denyHead: head.hash,
+              environmentId: config.environmentId, rolePolicyDigest: deployment.policyDigest },
+            membership: { principal: context.principal, active: true, scopeEpoch: epoch, purposes: [
+              'access-control', 'command', 'planning', 'owner-review', 'execution', 'dispatch', 'jobs',
+            ], privileges: ['command', 'goal_read', 'dispatch', 'jobs'] },
+            rolePolicy: policy, registryRow, grants: { version: 1, now, policyVersion: policy.policyId, denyWatermark: 0,
+              replayedDenyWatermark: 0, grants: [], revokedGrantIds: [] } });
+        } } });
+    },
+  };
+  const attemptFor = (requestId: string, verb: string, ...args: string[]) =>
+    runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+      [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
+  return {
+    prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
+    claim: () => runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), 'pilot-dispatch-attempt']),
+    attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
+    attemptFor, scheduler: new Scheduler(transactions), receiptRows,
+    expireClaim: () => { saved!.unexpired = false; },
+    restoreLegacyClaim: () => {
+      saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
+        scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };
+    },
+    refreshOwner: () => {
+      ownerSession = createTrustedAdapter(() => ({ ...session(owner, gogo, 'owner'),
+        scopeEpoch: epoch + 1, sessionId: 'refreshed-owner' }))(null);
+    },
+    expireLease: () => {
+      assert.ok(lease);
+      lease.expired = true;
+    },
+    useWorkerProof: () => { ownerSession = workerContext; },
+    loseOwnerProof: () => { ownerUnavailable = true; },
+    setMissingCancelBinding: (binding?: typeof missingCancelBinding) => { missingCancelBinding = binding; },
+    denials,
+    observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
+    sql, pool, journal, leaseState: () => lease?.state,
+    cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
+    changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
+    review: () => runPilotDispatch(deployment, host, ['review', path.goalId]),
+    approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
+      ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),
+    endPilot: () => runPilotDispatch(deployment, host, ['revoke', path.goalId, repositoryId]),
+    revoke: () => { revoked = true; }, revokeOnClaim: () => { revokeAfterClaim = true; },
+    goals: () => goals, claimCount: () => Number(Boolean(saved)), responses: () => responses, create,
+  };
+}
+
+export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+  repositoryId, reviewId, rolePolicy, root, signed, workerProofPublicKey, write };
+export const signatureCount = () => signatures;

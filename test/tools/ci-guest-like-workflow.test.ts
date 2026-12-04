@@ -13,8 +13,10 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 type Job = {
   if: string;
   'runs-on': string;
+  'timeout-minutes': number;
   env: { CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
-  steps: { uses?: string; with?: Record<string, unknown>; run?: string }[];
+  steps: { uses?: string; with?: Record<string, unknown>; run?: string; id?: string;
+    env?: Record<string, string>; 'continue-on-error'?: boolean }[];
   needs?: string | string[];
 };
 type Workflow = {
@@ -92,6 +94,34 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
+void test('G5 KVM preparation uses the protected pin and leaves other slots runnable on failure', () => {
+  const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
+  const setup = job.steps.at(-2) ?? assert.fail('missing KVM preparation');
+  assert.equal(setup.id, 'g5-kvm');
+  assert.equal(setup['continue-on-error'], true);
+  for (const command of ['protected/tools/trusted-admission/guest-image.json', 'test -w /dev/kvm',
+    'qemu-system-x86 qemu-utils xorriso', 'echo "ready=true" >> "$GITHUB_OUTPUT"']) {
+    assert.ok(setup.run?.includes(command), command);
+  }
+  assert.equal(job.steps.at(-1)?.env?.GUEST_LIKE_KVM_READY, '${{ steps.g5-kvm.outputs.ready }}');
+  assert.equal(job['timeout-minutes'], 30);
+});
+
+void test('KVM is granted only to the host runner and masked from the TAP daemon', () => {
+  const setup = workflow('ci-guest-like').jobs['guest-like']?.steps.find(step => step.id === 'g5-kvm')?.run
+    ?? assert.fail('missing KVM preparation');
+  assert.doesNotMatch(setup, /0666|kvm4all/);
+  assert.match(setup, /sudo chown root:root \/dev\/kvm/);
+  assert.ok(setup.includes('sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm'));
+
+  const harness = readFileSync(new URL('tools/ci-guest-like.ts', root), 'utf8');
+  const daemonStart = /docker\('daemon start', \[([\s\S]+?)\]\);/.exec(harness)?.[1]
+    ?? assert.fail('missing daemon start');
+  assert.ok(daemonStart.includes("'--user=1000:1000'"));
+  assert.ok(daemonStart.includes("...bind('/dev/null', '/dev/kvm', true)"));
+  assert.doesNotMatch(daemonStart, /--device|bind\('\/dev\/kvm'/);
+});
+
 void test('F-01 dispatch selects only first-parent develop history', t => {
   const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
   const select = job.steps.find(step => step.run?.includes('checkout --detach'))?.run ?? assert.fail('missing selection');
@@ -152,18 +182,25 @@ void test('container commands enforce offline install and read-only guest slots'
     dist: '/stage/dist', cache: '/stage/cache', home: '/stage/home',
   };
   const mounts = (args: string[]) => args.flatMap((arg, index) => arg === '--mount' ? [args[index + 1]] : []);
+  const tmpfs = (args: string[]) => args.flatMap((arg, index) => arg === '--tmpfs' ? [args[index + 1]] : []);
+  const nonExecutableTmp = '/tmp:rw,nosuid,nodev,mode=1777';
+  const daemon = {
+    name: 'guest-like-daemon', runtime: '/stage/docker-runtime', cli: '/stage/docker-cli',
+    buildx: '/stage/docker-buildx', scratch: '/stage/scratch', dockerHome: '/home/node',
+  };
   const install = guestInstallArgs(config);
-  const { roster } = policySchema.parse(JSON.parse(
+  const policy = policySchema.parse(JSON.parse(
     readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8'),
   ));
+  const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
   assert.equal(slots.length, 9);
   for (const args of [install, ...slots]) {
-    for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64']) {
+    for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
+      '--cap-drop=ALL', '--security-opt=no-new-privileges']) {
       assert.ok(args.includes(flag), flag);
     }
     assert.equal(args[args.indexOf('--user') + 1], '1000:1000');
-    assert.equal(args[args.indexOf('--tmpfs') + 1], '/tmp:rw,nosuid,nodev,mode=1777');
     assert.equal(args[args.indexOf('--entrypoint') + 1], '/usr/bin/env');
     assert.equal(args[args.indexOf(config.image) + 1], '-i');
     assert.ok(args.includes('HOME=/home/admission'));
@@ -179,8 +216,10 @@ void test('container commands enforce offline install and read-only guest slots'
     'type=bind,src=/stage/dist,dst=/checkout/dist', 'type=bind,src=/stage/cache,dst=/cache,readonly',
   ]);
   assert.deepEqual(install.slice(-6), ['npm', 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund']);
+  assert.deepEqual(tmpfs(install), [nonExecutableTmp]);
   assert.ok(install.includes('NPM_CONFIG_GLOBALCONFIG=/dev/null'));
   assert.ok(!install.some(arg => arg.startsWith('NPM_CONFIG_USERCONFIG=')));
+  assert.ok(!install.some(arg => arg.includes('/v2-tmp')));
   for (const [index, gate] of roster.entries()) {
     const args = slots[index] ?? assert.fail(gate.slot);
     assert.deepEqual(mounts(args), [
@@ -188,5 +227,21 @@ void test('container commands enforce offline install and read-only guest slots'
       'type=bind,src=/stage/dist,dst=/checkout/dist',
     ]);
     assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gate.script]);
+    if (gate.slot === 'v2') {
+      assert.deepEqual(tmpfs(args), ['/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700']);
+      assert.ok(args.indexOf('TMPDIR=/tmp') > args.indexOf('-i'));
+      assert.deepEqual(args.slice(-9, -7), ['sh', '-ec']);
+    } else {
+      assert.deepEqual(tmpfs(args), [nonExecutableTmp]);
+      assert.ok(!args.some(arg => arg.includes('/v2-tmp')));
+      const expectedTmpfs = [nonExecutableTmp];
+      if (gate.slot === 'integration-launcher') {
+        expectedTmpfs.push('/home/node/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700');
+      }
+      const tapArgs = guestSlotArgs(config, gate.script, daemon);
+      assert.deepEqual(tmpfs(tapArgs), expectedTmpfs, gate.slot);
+      assert.equal(tapArgs[tapArgs.indexOf('--user') + 1], '1000:1000', gate.slot);
+      assert.ok(!tapArgs.some(arg => /--privileged|--device|\/dev\/kvm/.test(arg)), gate.slot);
+    }
   }
 });

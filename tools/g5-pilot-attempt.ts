@@ -1,25 +1,34 @@
 import { randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema } from '../src/contracts/domain.ts';
-import { ExecutionRequestSchema, StopResultSchema } from '../src/contracts/execution.ts';
-import { ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
-import type { TaskPath } from '../src/contracts/scope.ts';
+import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
+import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
+import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
+import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
+import type { PolicyDecision } from '../src/contracts/policy.ts';
 import { G5ManifestSchema, G5WorkerProofSchema } from '../src/entry/g5-attempt-contracts.ts';
 import type { G5Manifest, G5WorkerClaims } from '../src/entry/g5-attempt-contracts.ts';
+import { attemptCancellation } from '../src/execution/internal/attempt-cancellation.ts';
+import { readGoalOwner } from '../src/persistence/commands.ts';
+import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
+import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
+import type { FileDenialJournal } from '../src/persistence/journal.ts';
+import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import type { PublishTarget, Pull } from '../src/execution/internal/publisher.ts';
+import { PreparedPublishSchema, PublishReceiptSchema, type PublishTarget, type Pull } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import type { PilotConfig } from './g5-pilot.ts';
-import { permitted, PilotBlocked, requirePilot } from './g5-pilot-dispatch.ts';
+import type { PilotIdentity } from './g5-pilot-dispatch.ts';
+import { permitted, PilotBlocked, pilotTarget, requirePilot } from './g5-pilot-dispatch.ts';
 
 export type PilotAttemptPorts = {
   provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;
@@ -30,22 +39,23 @@ export type PilotAttemptPorts = {
 };
 
 type Settings = NonNullable<PilotConfig['dispatch']>;
-const sha = z.string().regex(/^[a-f0-9]{40}$/u);
-const publishedSchema = z.strictObject({ status: z.literal('published'), number: z.int().positive(), url: z.url(), sha });
 const workerProofMaxTtlMs = 10 * 60_000;
+// The original v1 bytes are accepted only for receipt/reconcile readback.
+const legacyRequestSchema = ExecutionRequestSchema.omit({ claimRequestId: true }).extend({ version: z.literal(1) });
+const legacyManifestSchema = G5ManifestSchema.extend({ request: legacyRequestSchema });
 
-export function attemptIds(task: TaskPath) {
+export function attemptIds(binding: { scope: Scope; requestId: string } | { task: TaskPath }) {
   return {
-    executionRunId: canonicalDigest({ task, kind: 'g5-pilot-run' }),
-    invocationId: canonicalDigest({ task, kind: 'g5-pilot-invocation' }),
-    attemptId: canonicalDigest({ task, kind: 'g5-pilot-attempt' }),
-    reservationId: canonicalDigest({ task, kind: 'g5-pilot-reservation' }),
-    leaseId: canonicalDigest({ task, kind: 'g5-pilot-lease' }),
+    executionRunId: canonicalDigest({ ...binding, kind: 'g5-pilot-run' }),
+    invocationId: canonicalDigest({ ...binding, kind: 'g5-pilot-invocation' }),
+    attemptId: canonicalDigest({ ...binding, kind: 'g5-pilot-attempt' }),
+    reservationId: canonicalDigest({ ...binding, kind: 'g5-pilot-reservation' }),
+    leaseId: canonicalDigest({ ...binding, kind: 'g5-pilot-lease' }),
   };
 }
 
-function paths(settings: Settings, goalId: string) {
-  const directory = join(settings.tenantRoot, 'g5-attempts', goalId);
+function paths(settings: Settings, scope: Scope, requestId: string) {
+  const directory = join(settings.tenantRoot, 'g5-attempts', attemptIds({ scope, requestId }).attemptId);
   return { directory, manifestFile: join(directory, 'manifest.json'), requestFile: join(directory, 'request.json'),
     proofFile: join(directory, 'worker.json') };
 }
@@ -78,9 +88,13 @@ async function checkPaths(settings: Settings, directory: string, create: boolean
   };
   requirePilot(!inside(settings.worktreeRoot, top) && !inside(top, settings.worktreeRoot), 'attempt_directory_custody');
   for (const path of [top, directory]) {
-    if (create) await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
+    if (create) {
+      await mkdir(path, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      const parent = await open(dirname(path), constants.O_RDONLY | constants.O_NOFOLLOW);
+      try { await parent.sync(); } finally { await parent.close(); }
+    }
     await checkDirectory(path);
   }
 }
@@ -110,6 +124,18 @@ async function writeOnce(directory: string, path: string, value: unknown) {
   } finally { await rm(temporary, { force: true }); }
 }
 
+export async function rememberClaimRequest(settings: Settings, queue: SchedulerRequest['queues'][number], requestId: string) {
+  const { directory } = paths(settings, queue.path.scope, requestId);
+  await checkPaths(settings, directory, true);
+  return withAttemptLock(directory, async () => {
+    const file = join(directory, 'claim.json');
+    const expected = { queue, requestId };
+    await writeOnce(directory, file, expected);
+    requirePilot(canonicalDigest(await readJson(file)) === canonicalDigest(expected), 'claim_request_binding');
+    return requestId;
+  });
+}
+
 export function isolationFor({ request, workspace, queueId }: G5Manifest) {
   return ExecutionIsolationSchema.parse({
     version: 1, scope: request.path.scope, queueId, credentialId: workspace.credentialRef,
@@ -128,7 +154,8 @@ function bindingFor(manifest: G5Manifest) {
 }
 
 export async function exportAttempt(settings: Settings, manifest: G5Manifest, ensureBinding: () => Promise<void>) {
-  const { directory, manifestFile, requestFile } = paths(settings, manifest.request.path.goalId);
+  const { path, claimRequestId } = manifest.request;
+  const { directory, manifestFile, requestFile } = paths(settings, path.scope, claimRequestId);
   await checkPaths(settings, directory, true);
   return withAttemptLock(directory, async () => {
     await writeOnce(directory, manifestFile, manifest);
@@ -142,18 +169,120 @@ export async function exportAttempt(settings: Settings, manifest: G5Manifest, en
   });
 }
 
-export async function readAttempt(settings: Settings, goalId: string) {
-  const { directory, manifestFile, requestFile } = paths(settings, goalId);
-  await checkPaths(settings, directory, false);
-  const manifest = G5ManifestSchema.parse(await readJson(manifestFile));
-  requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(requestFile))) === canonicalDigest(manifest.request),
+async function readManifest(directory: string, rawManifest?: unknown) {
+  const manifest = G5ManifestSchema.parse(rawManifest ?? await readJson(join(directory, 'manifest.json')));
+  requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(join(directory, 'request.json')))) === canonicalDigest(manifest.request),
     'attempt_request_binding');
   return manifest;
 }
 
+export async function readAttempt(settings: Settings, scope: Scope, requestId: string, legacyReceiptGoalId?: string) {
+  const { directory, manifestFile } = paths(settings, scope, requestId);
+  let rawManifest: unknown;
+  try {
+    await checkPaths(settings, directory, false);
+    rawManifest = await readJson(manifestFile);
+  } catch (error) {
+    if (!legacyReceiptGoalId || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const legacyDirectory = join(settings.tenantRoot, 'g5-attempts', legacyReceiptGoalId);
+    await checkPaths(settings, legacyDirectory, false);
+    const legacy = legacyManifestSchema.parse(await readJson(join(legacyDirectory, 'manifest.json')));
+    const request = legacyRequestSchema.parse(await readJson(join(legacyDirectory, 'request.json')));
+    requirePilot(canonicalDigest(request) === canonicalDigest(legacy.request), 'attempt_request_binding');
+    return { manifest: G5ManifestSchema.parse({ ...legacy, request: { ...request, version: 2, claimRequestId: requestId } }), legacy: true };
+  }
+  return { manifest: await readManifest(directory, rawManifest), legacy: false };
+}
+
+export async function cancelAttempt(config: PilotConfig, settings: Settings, path: PlanPath,
+  resolve: (role: 'owner') => Promise<PilotIdentity>, lookupGrant: IngressPolicy['grant'] | undefined,
+  journal: Pick<FileDenialJournal, 'recordCancelDenial'>,
+  input: { goalId: string | undefined; attemptId: string | undefined; requestDigest: string | undefined;
+    correlationId: string | undefined }) {
+  const correlation = id.safeParse(input.correlationId);
+  const correlationId = correlation.data ?? randomUUID();
+  const denied = (reason: string, decisionId: string) =>
+    ({ status: 'denied' as const, reason, decisionId, correlationId });
+  const identity = await resolve('owner').catch(() => undefined);
+  const scoped = identity && scopeKey(identity.context.principal.scope) === scopeKey(path.scope) ? identity : undefined;
+  const receiptUnavailable = () => { throw new PilotBlocked('policy_receipt_unavailable'); };
+  const recordDenial = async (code: string) => {
+    const operation = 'goal.control.owner';
+    const requestDigest = canonicalDigest({ operation, goalId: input.goalId ?? null, attemptId: input.attemptId ?? null,
+      requestDigest: input.requestDigest ?? null, correlationId });
+    const targetDigest = canonicalDigest(goalResource(path));
+    const subject = scoped?.context.principal.subject ?? null;
+    const decisionId = canonicalDigest({ environmentId: config.environmentId, requestDigest, targetDigest,
+      subject, sessionId: scoped?.context.sessionId ?? null, code });
+    if (scoped) {
+      const { broker, context } = scoped;
+      const decision: PolicyDecision = { version: 1, outcome: 'deny', decisionId, operation, code, subject,
+        scope: path.scope, role: context.principal.role, channel: context.channel, environmentId: broker.environmentId,
+        policyDigest: broker.policyDigest, requestDigest, targetDigest, grant: null, epoch: null, decidedAt: null, binding: null };
+      await permitted('policy_receipt_unavailable', async () =>
+        broker.recordDenial(context, await broker.head(), decision, correlationId, receiptUnavailable));
+    } else {
+      await permitted('policy_receipt_unavailable', () => journal.recordCancelDenial({ decisionId, requestDigest, targetDigest, code }));
+    }
+    return denied(code, decisionId);
+  };
+  if (!correlation.success || input.goalId !== path.goalId) return recordDenial('cancel_scope_binding');
+  if (!scoped || scoped.context.channel !== 'cli' || scoped.context.principal.role !== 'owner') {
+    return recordDenial('cancel_owner_required');
+  }
+  const { context, broker } = scoped;
+  const attempt = settings.attempt;
+  requirePilot(attempt && lookupGrant, 'attempt_config');
+  const taskPath = { ...path, taskId: 'g5-proof' };
+  try {
+    const parsedId = digest.safeParse(input.attemptId);
+    requirePilot(parsedId.success, 'cancel_attempt_binding');
+    const directory = join(settings.tenantRoot, 'g5-attempts', parsedId.data);
+    const manifest = await permitted('attempt_export_required', async () => {
+      await checkPaths(settings, directory, false);
+      return readManifest(directory);
+    });
+    const request = manifest.request;
+    const ids = attemptIds({ scope: path.scope, requestId: request.claimRequestId });
+    const requestDigest = canonicalDigest(request);
+    requirePilot(id.safeParse(input.attemptId).success && digest.safeParse(input.requestDigest).success
+      && input.attemptId === ids.attemptId && input.requestDigest === requestDigest
+      && sameRun(request.path, { ...taskPath, executionRunId: ids.executionRunId })
+      && request.attemptId === ids.attemptId && request.leaseId === ids.leaseId
+      && request.invocationId === ids.invocationId && request.reservationId === ids.reservationId
+      && request.leaseEpoch === attempt.leaseEpoch
+      && manifest.queueId === attempt.queueId && sameSubject(manifest.subject, config.identities.worker.subject),
+    'cancel_attempt_binding');
+
+    const cancellation = attemptCancellation(request, pilotTarget, bindingFor(manifest));
+    const claimRequestId = request.claimRequestId;
+    const policy = await ingressRequest({ grant: lookupGrant }, context, 'goal.control.owner', goalResource(path),
+      'execution', { correlationId });
+    const gate = new PolicyGate(broker, receiptUnavailable);
+    return await broker.transactions.run(context, { purpose: 'execution', action: 'read' }, async sql => {
+      await gate.checkIn(sql, context, policy, { kind: 'explain' }, {
+        load: async () => ({ goalOwner: (await readGoalOwner(sql, path)).owner }),
+      });
+      requirePilot(policy.grant, 'cancel_control_grant');
+      requirePilot((await cancellation.lockGoal(sql, true)).rowCount === 1, 'cancel_goal_binding');
+      const claim = await sql.query(`SELECT 1 FROM v2.scheduler_claims WHERE
+        (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)=($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId, request.planDigest, request.scopeEpoch,
+        request.approvalId, claimRequestId]);
+      requirePilot(claim.rowCount === 1 && await checkExecutionBinding(sql, manifest), 'cancel_claim_binding');
+      return cancellation.record(sql, claimRequestId, correlationId, policy.grant);
+    });
+  } catch (error) {
+    if (error instanceof PolicyDenied) return denied(error.code ?? 'cancel_denied', error.decisionId);
+    if (error instanceof PilotBlocked && error.message !== 'policy_receipt_unavailable') return recordDenial(error.message);
+    throw error;
+  }
+}
+
 export async function attestAttempt(config: PilotConfig, settings: Settings, context: TenantContext, manifest: G5Manifest,
   expiresAt: string, signer: NonNullable<PilotAttemptPorts['sign']>, observer: ConnectionPool) {
-  const { directory, proofFile } = paths(settings, manifest.request.path.goalId);
+  const { path, claimRequestId } = manifest.request;
+  const { directory, proofFile } = paths(settings, path.scope, claimRequestId);
   const { externalId } = config.identities.worker;
   requirePilot(context.sessionId === manifest.request.sessionId && sameSubject(context.principal.subject, manifest.subject),
     'attempt_worker_binding');
@@ -231,10 +360,10 @@ export async function readReceipt(settings: Settings, manifest: G5Manifest, targ
   try { row = ledger.prepare('SELECT prepared, receipt FROM g5_publish WHERE key = ?').get(key); }
   finally { ledger.close(); }
   requirePilot(row?.prepared && row.receipt, 'publish_ledger_receipt');
-  const prepared = z.strictObject({ intent: z.literal(intent), root: z.literal(root), sha, stop: StopResultSchema })
-    .parse(JSON.parse(String(row.prepared)));
-  const published = publishedSchema.parse(JSON.parse(String(row.receipt)));
-  requirePilot(prepared.sha === published.sha && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
+  const prepared = PreparedPublishSchema.parse(JSON.parse(String(row.prepared)));
+  const published = PublishReceiptSchema.parse(JSON.parse(String(row.receipt)));
+  requirePilot(prepared.intent === intent && prepared.root === root && prepared.sha === published.sha
+    && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
 
   const runKey = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId];
   const execution = await sql.query('SELECT body FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)', runKey);

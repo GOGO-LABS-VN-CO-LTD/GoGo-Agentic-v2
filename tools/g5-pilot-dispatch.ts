@@ -181,7 +181,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       },
       async approvalCurrent(approval, grant) {
         return db.run(principal.context, commandRead, async sql => {
-          const head = await readGoalHead(sql, path, config.environmentId);
+          const head = await readGoalHead(sql, goalPath, config.environmentId);
           if (head.plan_id !== path.planId || head.scope_epoch !== approval.scopeEpoch || head.workflow_fenced
               || head.recovery_readback || head.workflow_terminal_pending) return false;
           const current = await latestPlanDecision(sql, path);

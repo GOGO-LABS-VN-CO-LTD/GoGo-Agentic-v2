@@ -173,6 +173,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
   options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
   prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
   const { plan: path, brief } = host;
+  const goalPath: GoalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(brief.content === brief.runId + '\n', 'pilot_brief');
   const artifact = pilotBriefEvidence(path, brief);
   const evidence = [artifact.evidence];
@@ -284,7 +285,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
       && task.repositoryId === brief.repositoryId && task.allowedPaths.length === 1 && task.allowedPaths[0] === brief.file
       && task.dod.length === 1 && task.commands.length === 1, 'pilot_brief');
     return {
-      path, scopeEpoch: plan.scopeEpoch, membershipEpoch: plan.scopeEpoch, revision: plan.revision,
+      path: goalPath, scopeEpoch: plan.scopeEpoch, membershipEpoch: plan.scopeEpoch, revision: plan.revision,
       effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest, budgetPolicyDigest: plan.budgetPolicyDigest,
       approvalCapabilityId: plan.approvalCapabilityId, runtimeDigestVersion: 2, planIds: [path.planId], parent: null,
       author: { subject: plan.requestedBy, servedModel: authorModel }, pinnedModels: [authorModel, criticModel],
@@ -344,7 +345,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     requirePilotCandidate(candidate, request.envelope);
     const { broker, store, recheck } = await prepare(context, request);
     const head = await broker.run(context, authRead, async sql => {
-      const head = await readGoalHead(sql, path, host.environmentId);
+      const head = await readGoalHead(sql, goalPath, host.environmentId);
       requirePilot(head.revision === request.revision && head.scope_epoch === context.scopeEpoch
         && head.plan_id === null && !head.admission_open && !head.workflow_fenced && !head.recovery_readback
         && head.workflow_lineage && head.workflow_key && head.workflow_token && head.workflow_sequence === request.revision,

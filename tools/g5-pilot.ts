@@ -3,6 +3,7 @@ import type { KeyObject } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readFile, realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
+import type { UserInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
@@ -10,6 +11,7 @@ import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
+import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5OwnerKey,
@@ -22,7 +24,7 @@ import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool,
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
-import { pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
+import { permitted, pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
 
 const bindingSchema = z.strictObject({
   subject: SubjectSchema, externalId: z.string().min(1).max(512), epoch: revision,
@@ -47,6 +49,8 @@ export const configSchema = z.strictObject({
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
   temporal: temporalSchema,
   dispatch: pilotDispatchSchema.optional(),
+  githubReadbackApiOrigin: z.url().optional(),
+  githubReadbackTokenFile: z.string().refine(isAbsolute).optional(),
 });
 export type PilotConfig = z.infer<typeof configSchema>;
 const loginNames = {
@@ -200,11 +204,11 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
   }));
 }
 
-export async function requirePilotCustody(custody: PilotConfig['custody'], account = userInfo(),
-  resolveRealPath: (path: string) => Promise<string> = realpath) {
+export async function requirePilotCustody(custody: PilotConfig['custody'] | { controlSecret: string }, account = userInfo(),
+  resolveRealPath: (path: string) => Promise<string> = realpath, extraRoots: readonly string[] = []) {
   const executionWork = '/Users/gogo-exec/work';
   const home = await resolveRealPath(account.homedir);
-  const workRoots = [join(account.homedir, 'work'), join(home, 'work'), executionWork];
+  const workRoots = [join(account.homedir, 'work'), join(home, 'work'), executionWork, ...extraRoots];
   const workTargets = await Promise.all(workRoots.map(work => resolvePath(work)));
   async function resolvePath(path: string): Promise<string> {
     try { return await resolveRealPath(path); }
@@ -221,12 +225,62 @@ export async function requirePilotCustody(custody: PilotConfig['custody'], accou
     requireCheck(isAbsolute(path) && workRoots.every(root => !insideWork(resolve(path), root)), 'custody_path');
     const parent = await resolveRealPath(dirname(path));
     const target = await resolveRealPath(path).catch((error: NodeJS.ErrnoException) => {
-      if (path === custody.witness && error.code === 'ENOENT') return join(parent, basename(path));
+      if ('witness' in custody && path === custody.witness && error.code === 'ENOENT') return join(parent, basename(path));
       throw error;
     });
     requireCheck([parent, target].every(location => [...workRoots, ...workTargets].every(root => !insideWork(location, root))),
       'custody_path');
   }
+}
+
+async function readGitHubReadbackToken(path: string, account: UserInfo<string>, roots: readonly string[]) {
+  requireCheck(isAbsolute(path) && resolve(path) === path, 'custody_path');
+  const parents: string[] = [];
+  for (let parent = dirname(path); parent !== sep; parent = dirname(parent)) parents.unshift(parent);
+  requireCheck(parents.every(parent => !['g5-attempts', 'handoff', 'handoffs'].includes(basename(parent).toLowerCase())),
+    'custody_path');
+  await requirePilotCustody({ controlSecret: path }, account, realpath, roots);
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const directories: { path: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
+  try {
+    for (const parent of parents) {
+      requireCheck(await realpath(parent) === parent, 'custody_path');
+      directories.push({ path: parent, handle: await open(parent, flags | constants.O_DIRECTORY) });
+    }
+    const file = await open(path, flags);
+    try {
+      async function validate() {
+        const [held, current] = await Promise.all([file.stat(), lstat(path)]);
+        requireCheck(await realpath(path) === path && current.isFile() && current.dev === held.dev && current.ino === held.ino
+          && held.isFile() && held.uid === process.getuid?.() && (held.mode & 0o7777) === 0o600 && held.nlink === 1,
+        'private_file');
+        for (const directory of directories) {
+          const [opened, named, git] = await Promise.all([directory.handle.stat(), lstat(directory.path),
+            lstat(join(directory.path, '.git')).catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error;
+            })]);
+          requireCheck(!git && named.isDirectory() && named.dev === opened.dev && named.ino === opened.ino
+            && await realpath(directory.path) === directory.path, 'custody_path');
+        }
+      }
+      await validate();
+      const token = (await file.readFile()).toString('utf8').trim();
+      await validate();
+      requireCheck(/^\S+$/u.test(token), 'remote_readback_unavailable');
+      return token;
+    } finally { await file.close(); }
+  } finally { await Promise.all(directories.map(directory => directory.handle.close())); }
+}
+
+export function pilotGitHubReadback(config: Pick<PilotConfig, 'githubReadbackTokenFile' | 'dispatch'>,
+  account: UserInfo<string>, transport?: Parameters<typeof sandboxGitHubReadback>[1]) {
+  const readRemote = sandboxGitHubReadback({ forRepository: async () => {
+    const path = config.githubReadbackTokenFile;
+    requireCheck(path, 'remote_readback_unavailable');
+    const roots = config.dispatch ? [config.dispatch.repository, config.dispatch.worktreeRoot] : [];
+    return readGitHubReadbackToken(path, account, roots);
+  } }, transport);
+  return (...args: Parameters<typeof readRemote>) => permitted('remote_readback', () => readRemote(...args));
 }
 
 async function gateState(pool: ConnectionPool) {
@@ -368,14 +422,21 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
 }
 
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
+  const loopbackReadback = args[0] === '--test-loopback-readback';
+  if (loopbackReadback) args = args.slice(1);
   const [command, configPath] = args;
   const lengths: Readonly<Record<string, number>> = {
     commission: 2, doctor: 2, ...dispatchLengths,
   };
   requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
   const account = userInfo();
-  requireCheck(testInventoryPinPath !== undefined || account.username === 'gogo-runtime', 'runtime_user');
+  const productionUser = account.username === 'gogo-runtime';
+  if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
+  else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
+  const readbackOrigin = config.githubReadbackApiOrigin ?? 'https://api.github.com';
+  requireCheck(loopbackReadback ? /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u.test(readbackOrigin)
+    : readbackOrigin === 'https://api.github.com', 'github_readback_api_origin');
   await check('custody', () => requirePilotCustody(config.custody, account));
   requireCheck(rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
   requireCheck(config.identities.owner.subject.actorId !== config.identities.worker.subject.actorId
@@ -406,6 +467,10 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
       const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
+        if (name === 'control') {
+          requireCheck(config.database.control, 'control_dsn');
+          await requirePilotCustody({ controlSecret: config.database.control }, account);
+        }
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
         return pool(url.href, max);
@@ -415,6 +480,10 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
         provision: () => privilegedPool('provision', 1),
+        ...(loopbackReadback || config.githubReadbackTokenFile ? {
+          readRemote: pilotGitHubReadback(config, account,
+            loopbackReadback ? (path, options) => fetch(readbackOrigin + path, options) : undefined),
+        } : {}),
       }, [command, ...args.slice(2)]);
     }
 
@@ -488,7 +557,7 @@ export async function pilotMain(args: string[], testInventoryPinPath?: string) {
     if ('status' in result && result.status === 'denied') process.exitCode = 1;
   }
   catch (error) {
-    const dispatch = Object.hasOwn(dispatchLengths, args[0] ?? '');
+    const dispatch = Object.hasOwn(dispatchLengths, (args[0] === '--test-loopback-readback' ? args[1] : args[0]) ?? '');
     process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
       : error instanceof PolicyDenied ? 'denied ' + error.decisionId
       : error instanceof PilotFailure ? (dispatch && error.message !== 'usage' ? 'BLOCKED ' : '') + error.message

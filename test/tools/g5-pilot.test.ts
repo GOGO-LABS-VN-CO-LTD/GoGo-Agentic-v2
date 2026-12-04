@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, pbkdf2Sync, sign } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { tmpdir, userInfo } from 'node:os';
@@ -15,8 +15,9 @@ import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { PERSISTENCE_DB } from '../../src/temporal/topology.ts';
 import { parsePilotDsn } from '../../tools/g5-loopback.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
-import { bootstrapPilot, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
+import { bootstrapPilot, pilotGitHubReadback, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
   verifiedIdentity } from '../../tools/g5-pilot.ts';
+import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
 
@@ -207,6 +208,29 @@ void test('Fable F-04 rejects the wrong account before reading pilot files', asy
   }
 });
 
+void test('GitHub readback origin is restricted to production or an explicit loopback test', async t => {
+  const { config, file } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const loopback = await file('loopback.json', JSON.stringify({ ...config, temporal,
+    githubReadbackApiOrigin: 'http://127.0.0.1:8080' }));
+  const external = await file('external.json', JSON.stringify({ ...config, temporal,
+    githubReadbackApiOrigin: 'https://example.test' }));
+  const reconcile = (path: string) => ['reconcile', path, 'goal', 'a'.repeat(64), '1', 'request'];
+  const account = userInfo();
+  let username = 'gogo-runtime';
+  t.mock.method(os, 'userInfo', () => ({ ...account, username }));
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(runPilotCli(reconcile(loopback)), /github_readback_api_origin/u);
+    await assert.rejects(runPilotCli(reconcile(external)), /github_readback_api_origin/u);
+    await assert.rejects(runPilotCli(['--test-loopback-readback', ...reconcile(loopback)]), /test_loopback_readback/u);
+    username = 'fixture-control';
+    await assert.rejects(runPilotCli(['--test-loopback-readback', ...reconcile(external)]), /github_readback_api_origin/u);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 void test('Fable F-04 rejects every custody path under ~/work and symlink aliases', async t => {
   const { directory: homedir, config } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
   const work = join(homedir, 'work');
@@ -246,6 +270,107 @@ void test('custody rejects the VM shared work root and a symlink to its resolved
   }
   await assert.rejects(requirePilotCustody({ ...config.custody, directory: executionWork }, account, resolvePath),
     /custody_path/u);
+});
+
+const readbackSha = 'a'.repeat(40);
+const readbackArgs = [pilotTarget, 'refs/heads/g5/fixture', 'g5-proof.txt', readbackSha, 'main'] as const;
+const readbackToken = 'fixture-installation-token';
+const readbackBlocked = (error: unknown) => error instanceof PilotBlocked && error.message === 'remote_readback';
+
+void test('control readback blocks unsafe token custody before any HTTP request', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'g5-readback-custody-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const account = { ...userInfo(), homedir: root };
+  const save = async (directory: string, mode = 0o600) => {
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, 'token');
+    await writeFile(path, readbackToken, { mode, flag: 'wx' });
+    return path;
+  };
+  const valid = await save(join(root, 'control'));
+  const hardlink = await save(join(root, 'linked'));
+  await link(hardlink, join(root, 'hardlink'));
+  const leafAlias = join(root, 'leaf-alias');
+  const parentAlias = join(root, 'parent-alias');
+  await symlink(valid, leafAlias);
+  await symlink(join(root, 'control'), parentAlias);
+  const repository = join(root, 'checkout');
+  const worktreeRoot = join(root, 'worktree-alias');
+  const shared = join(root, 'shared');
+  await mkdir(shared);
+  await symlink(shared, worktreeRoot);
+  const dispatch = { runId: 'fixture', createdAt: '2026-01-01T00:00:00Z', grantExpiresAt: '2026-01-02T00:00:00Z',
+    namespace: 'fixture', agentId: 'fixture', approvalCapabilityId: 'fixture', repository, tenantRoot: root, worktreeRoot,
+    credentialRef: 'fixture', baseSha: readbackSha };
+  const linkedCheckout = join(root, 'linked-checkout');
+  await mkdir(linkedCheckout);
+  await writeFile(join(linkedCheckout, '.git'), 'gitdir: fixture');
+  let requests = 0;
+  const deny = async (githubReadbackTokenFile: string) => {
+    const readRemote = pilotGitHubReadback({ githubReadbackTokenFile, dispatch }, account, () => {
+      requests++;
+      return Promise.reject(new Error('unexpected_http'));
+    });
+    await assert.rejects(readRemote(...readbackArgs), readbackBlocked);
+    assert.equal(requests, 0);
+  };
+  for (const path of [await save(join(root, 'read-only'), 0o400), await save(join(root, 'group-readable'), 0o640),
+    hardlink, leafAlias, join(parentAlias, 'token'), await save(join(root, 'work')),
+    await save(repository), await save(shared), await save(linkedCheckout),
+    await save(join(root, 'g5-attempts', 'fixture')), await save(join(root, 'handoff')),
+    await save(join(root, 'dev', 'handoffs', 'fixture'))]) {
+    await deny(path);
+  }
+  const { uid } = await stat(valid);
+  assert.ok(process.getuid);
+  const uidMock = t.mock.method(process as { getuid(): number }, 'getuid', () => uid + 1);
+  try { await deny(valid); }
+  finally { uidMock.mock.restore(); }
+});
+
+void test('control readback requires exactly the sandbox ID and slug before repository HTTP', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'g5-readback-scope-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const githubReadbackTokenFile = join(root, 'token');
+  await writeFile(githubReadbackTokenFile, readbackToken + '\n', { mode: 0o600 });
+  const repo = { id: pilotTarget.repositoryId, full_name: pilotTarget.owner + '/' + pilotTarget.repo };
+  const repoPath = '/repos/' + repo.full_name;
+  const scopePath = '/installation/repositories?per_page=2';
+  const account = userInfo();
+  for (const [total_count, repositories, headers] of [
+    [0, [], {}],
+    [1, [{ ...repo, id: repo.id + 1 }], {}],
+    [1, [{ ...repo, full_name: repo.full_name + '-other' }], {}],
+    [2, [repo], {}],
+    [1, [repo, { ...repo, id: repo.id + 1 }], {}],
+    [1, [repo], { link: '<https://api.github.com/installation/repositories?page=2>; rel="next"' }],
+  ] as const) {
+    const requests: string[] = [];
+    const readRemote = pilotGitHubReadback({ githubReadbackTokenFile }, account, (path) => {
+      requests.push(path);
+      return Promise.resolve(Response.json({ total_count, repositories }, { headers }));
+    });
+    await assert.rejects(readRemote(...readbackArgs), readbackBlocked);
+    assert.deepEqual(requests, [scopePath]);
+  }
+
+  const requests: string[] = [];
+  const readRemote = pilotGitHubReadback({ githubReadbackTokenFile }, account, (path, options) => {
+    requests.push(path);
+    assert.ok(new Headers(options.headers).get('authorization') === 'Bearer ' + readbackToken);
+    if (path === scopePath) return Promise.resolve(Response.json({ total_count: 1, repositories: [repo] }));
+    if (path === repoPath) return Promise.resolve(Response.json(repo));
+    if (path.includes('/git/ref/')) return Promise.resolve(new Response(null, { status: 404 }));
+    if (path.includes('/pulls?')) return Promise.resolve(Response.json([]));
+    if (path.includes('/commits/')) {
+      return Promise.resolve(Response.json({ sha: readbackSha, parents: [], files: [{ filename: readbackArgs[2] }] }));
+    }
+    assert.equal(path, repoPath + '/contents/g5-proof.txt?ref=' + readbackSha);
+    return Promise.resolve(Response.json({ type: 'file', path: readbackArgs[2], encoding: 'base64',
+      content: 'b2s=', size: 2 }));
+  });
+  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: 'ok' });
+  assert.deepEqual(requests.slice(0, 2), [scopePath, repoPath]);
 });
 
 void test('Fable P3 the runbook signs the exact canonical bytes checked by CLI approval', async t => {

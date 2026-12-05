@@ -9,7 +9,8 @@ import type { LaunchFailure } from '../contracts/cli.ts';
 import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } from '../reasoning/routes.ts';
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
-import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
+import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_MAX_MS, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY,
+  PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
 import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile, requirePilotClaudePath } from './claude-token.ts';
 import { CredentialInventory } from './credential-inventory.ts';
 import type { CredentialInventoryRecord } from './credential-inventory.ts';
@@ -18,7 +19,7 @@ import type { Turn } from './slots.ts';
 
 type Result = { code: number | null; output: string; interrupted: boolean; stderr?: string; timedOut?: boolean };
 export type DockerClient = (argv: readonly string[], options?: {
-  input?: string | NodeJS.ReadableStream; signal?: AbortSignal; timeout?: number;
+  input?: string | NodeJS.ReadableStream; signal?: AbortSignal; timeout?: number; onStdout?: (chunk: Buffer) => void;
 }) => Promise<Result>;
 
 export function dockerClient(binary: string, socket: string): DockerClient {
@@ -52,7 +53,10 @@ export function dockerClient(binary: string, socket: string): DockerClient {
     });
     child.stdout.on('data', (chunk: Buffer) => {
       read(chunk);
-      if (!interrupted) chunks.push(chunk);
+      if (!interrupted) {
+        chunks.push(chunk);
+        options.onStdout?.(chunk);
+      }
     });
     child.once('close', code => {
       signal.removeEventListener('abort', stop);
@@ -71,6 +75,8 @@ const configuredImage = z.union([imageId, z.string().regex(/^[\w./:-]+:[\w.-]+@s
 export const controls = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges:true', '--cpus=1',
   '--pids-limit=64', '--ulimit=nofile=256:256', '--log-driver=none', '--pull=never'];
 const entry = '/opt/agent/container-entry.ts';
+const agentEntrypointCommand = ['/sbin/tini', '--', 'node', '--disable-warning=ExperimentalWarning',
+  '--experimental-strip-types', entry, 'agent'];
 const AGENT_UID = 10001;
 const CPU_NANOS = 1_000_000_000;
 const PIDS_LIMIT = 64;
@@ -113,6 +119,13 @@ type InspectMismatch = { field: string; observed: string; expected: string };
 
 function exactStrings(observed: readonly string[] | null, expected: readonly string[]) {
   return observed !== null && observed.length === expected.length && observed.every((value, index) => value === expected[index]);
+}
+
+type PilotCriticMode = 'provider' | 'canary';
+
+function matchesCriticMode(env: readonly string[] | undefined, mode: PilotCriticMode) {
+  const bindings = env?.filter(value => value === CUSTODY_CANARY_ENV || value.startsWith(CUSTODY_CANARY_ENV + '='));
+  return bindings !== undefined && exactStrings(bindings, mode === 'canary' ? [CUSTODY_CANARY_ENV + '=canary'] : []);
 }
 
 function normalizedCapability(value: string) {
@@ -502,7 +515,9 @@ async function providerLogin(operatorHome: string, provider: Turn['provider'], c
 }
 
 export type PreparedLaunch = {
-  start(token: EffectFenceToken & { checkLease: (signal: AbortSignal) => Promise<void> }, signal: AbortSignal): Promise<{ code: number; output: string; model: string; stderr: string; preTurnRefusal?: 'auth' }>;
+  start(token: EffectFenceToken & { checkLease: (signal: AbortSignal) => Promise<void> }, signal: AbortSignal,
+    onCanaryReady?: () => void): Promise<{ code: number; output: string; model: string; stderr: string;
+      preTurnRefusal?: 'auth'; canaryAttachStopped?: true }>;
   cleanup(): Promise<boolean>;
   didStart(): boolean;
 };
@@ -521,7 +536,7 @@ export class DockerLauncher {
   constructor(private readonly docker: DockerClient, private readonly config: {
     image: string; egressImage: string; operatorHome: string; daemonId: string;
     egressPrefix: string; credentialState: string; claudeTokenFile?: string;
-    pilotCritic?: Readonly<{ tenant: string; tokenFile: string; forbiddenRoots: readonly string[] }>;
+    pilotCritic?: Readonly<{ tenant: string; tokenFile: string; forbiddenRoots: readonly string[]; mode?: PilotCriticMode }>;
     g5Credential?: Readonly<{ tenant: string; credentialRef: string; operatorHome: string; claudeTokenFile?: never }>;
     credentialBindings?: Readonly<Record<string, Partial<Record<Turn['provider'], {
       operatorHome: string; claudeTokenFile?: string;
@@ -639,6 +654,8 @@ export class DockerLauncher {
       : base && observed?.Config.User === `${AGENT_UID}:${AGENT_UID}` && credentialMount[0]?.RW === false
         && (kind === 'agent' || exactStrings(observed.Config.Entrypoint, ['node']))
         && (kind === 'agent' ? record.agentIdentityVerified && exactStrings(observed.Config.Cmd, record.agentCommand)
+            && (record.pilotCriticMode === undefined || (matchesCriticMode(observed.Config.Env, record.pilotCriticMode)
+              && exactStrings(observed.Config.Entrypoint, agentEntrypointCommand)))
           : exactStrings(observed.Config.Cmd, ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', entry, 'credential-hold']))
         && isolated && (kind === 'agent' || mounts.length === 1) && noCapabilities(observed.HostConfig.CapAdd);
     return Boolean(owned) && this.#removeContainer(found, name);
@@ -796,6 +813,8 @@ export class DockerLauncher {
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
     const critic = this.config.pilotCritic;
     if (critic && (g5 || role !== 'challenger' || critic.tenant !== turn.tenant)) throw new Error('pilot_critic_binding');
+    const criticMode = critic ? critic.mode ?? 'provider' : undefined;
+    const canary = criticMode === 'canary';
     const tree = critic ? undefined : await exactPath(treeInput);
     const configuredBinding = this.config.credentialBindings?.[turn.tenant]?.[provider];
     const g5Binding = this.config.g5Credential;
@@ -818,6 +837,9 @@ export class DockerLauncher {
         this.#inspect(sidecar)]);
       if (!agentImage.Config.Entrypoint || !proxyImage.Config.Entrypoint) {
         throw failed('unverified_image_entrypoint', undefined, 'identity_unverified');
+      }
+      if (canary && !exactStrings(agentImage.Config.Entrypoint, agentEntrypointCommand)) {
+        throw failed('unverified_canary_entrypoint', undefined, 'identity_unverified');
       }
       const proxyMismatches = containerMismatches(proxy, { image: proxyImage.Id, name: sidecar,
         labels: { 'gogo.v2.egress': provider }, entrypoint: proxyImage.Config.Entrypoint, command: ['proxy', provider],
@@ -842,6 +864,7 @@ export class DockerLauncher {
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', `/tmp:${temp}`,
       ...binds,
       '--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
+      ...(canary ? ['--env', CUSTODY_CANARY_ENV + '=canary'] : []),
       image, ...command];
     let started = false;
     let identity: string | undefined;
@@ -854,8 +877,8 @@ export class DockerLauncher {
     const volumeName = `v2-login-${turn.nonce}`;
     const holderName = `v2-login-holder-${turn.nonce}`;
     const helperName = `v2-login-helper-${turn.nonce}`;
-    const agentInspectionMismatches = (observed: InspectedContainer, attemptId: string, running?: boolean, id?: string) =>
-      containerMismatches(observed, { ...(id ? { id } : {}), image, name,
+    const agentInspectionMismatches = (observed: InspectedContainer, attemptId: string, running?: boolean, id?: string) => {
+      const mismatches = containerMismatches(observed, { ...(id ? { id } : {}), image, name,
         labels: { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attemptId }, user: `${AGENT_UID}:${AGENT_UID}`,
         entrypoint: agentEntrypoint, command, ...(running === undefined ? {} : { running }), networkMode: 'none',
         memory: AGENT_MEMORY_BYTES, ...(critic && { workdir }), mounts: [
@@ -863,6 +886,10 @@ export class DockerLauncher {
           { type: 'volume', name: sidecar, destination: '/run/egress', rw: false },
           { type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false },
         ], tmpfs: { '/scratch': scratch, '/tmp': temp } });
+      if (criticMode) addMismatch(mismatches, matchesCriticMode(observed.Config.Env, criticMode),
+        `Config.Env.${CUSTODY_CANARY_ENV}`, 'binding_mismatch', criticMode);
+      return mismatches;
+    };
     const update = (change: Partial<CredentialInventoryRecord>) => {
       if (!delivery) throw new Error('credential_inventory_missing');
       delivery = this.inventory.write({ ...delivery, ...change, revision: delivery.revision + 1, updatedAt: new Date().toISOString() });
@@ -882,6 +909,7 @@ export class DockerLauncher {
         leaseId: token.leaseId, leaseEpoch: token.leaseEpoch, tenant: turn.tenant, request: turn.request,
         daemonId: this.config.daemonId, provider, source: login.source, sourceBytes: login.auth.size, imageId: image,
         volumeName, holderName, helperName, holderId: null, helperId: null, agentId: null, agentCommand: command, phase: 'intent',
+        ...(canary && { pilotCriticMode: 'canary' }),
         dispatched: { volume: false, holder: false, helper: false, agent: false },
         verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
       if (await this.#volume(volumeName)) throw failed('credential_volume_exists', undefined, 'identity_unverified');
@@ -912,6 +940,12 @@ export class DockerLauncher {
         mounts: [{ type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: false }] });
       if (holderChecks.length) throw failed(mismatchMessage('credential_holder_unverified', holderChecks), undefined, 'identity_unverified');
       update({ holderId, phase: 'holder_started' });
+      if (canary) {
+        const version = await this.docker(['exec', holderId, ...runtime, 'custody-canary-version'], { signal });
+        if (version.interrupted || version.code !== 0 || version.output !== CUSTODY_CANARY_PROTOCOL) {
+          throw failed('unsupported_canary_image', undefined, 'identity_unverified');
+        }
+      }
       await dispatchFence(signal, checkLease);
       update({ phase: 'helper_create_dispatched', dispatched: { ...delivery.dispatched, helper: true } });
       const helperCreate = await this.docker(['create', '--interactive', '--name', helperName, ...labels, ...controls,
@@ -960,7 +994,7 @@ export class DockerLauncher {
       if (!delivery || !observed || agentInspectionMismatches(observed, delivery.attemptId, undefined, id).length) return false;
       return this.#removeContainer(id, name);
     };
-    const start: PreparedLaunch['start'] = async (token, signal) => {
+    const start: PreparedLaunch['start'] = async (token, signal, onCanaryReady) => {
       const { checkLease } = token;
       signal.throwIfAborted();
       if (this.#recovering) await this.#recovering;
@@ -1008,7 +1042,23 @@ export class DockerLauncher {
       identityVerified = true;
       await dispatchFence(signal, checkLease);
       update({ phase: 'agent_start_dispatched', agentIdentityVerified: true });
-      result = await this.docker(['start', '--attach', '--interactive', identity], { input: prompt, signal, timeout: LAUNCH_MS });
+      let ready = false;
+      let readyOutput = '';
+      result = await this.docker(['start', '--attach', '--interactive', identity], {
+        input: prompt, signal, timeout: canary ? CUSTODY_CANARY_MAX_MS + LAUNCH_MS : LAUNCH_MS,
+        ...(canary && { onStdout: (chunk: Buffer) => {
+          if (ready || readyOutput.length > CUSTODY_CANARY_READY.length) return;
+          readyOutput += chunk.toString('latin1');
+          if (readyOutput === CUSTODY_CANARY_READY) {
+            ready = true;
+            onCanaryReady?.();
+          }
+        } }),
+      });
+      // The attach client has exited. Cleanup still has to remove and verify the container.
+      if (canary && ready && signal.aborted && result.interrupted && !result.timedOut && result.output === CUSTODY_CANARY_READY) {
+        return { code: 0, output: '', stderr: '', model: CLI_ROUTES[role].model, canaryAttachStopped: true };
+      }
       if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
         uncertain = true;
         throw failed('docker_client_lost', result);
@@ -1052,7 +1102,7 @@ export class DockerLauncher {
         identity = observed.Id;
         update({ agentId: identity, agentIdentityVerified: true, phase: 'agent_started' });
       }
-      if (!clean && identity) clean = await confirmRemoval(identity);
+      if (!clean && identity) clean = await confirmRemoval(identity).catch(() => false);
       if (!clean && identity) return quarantine();
       if (identity && !delivery.verifiedRemoval.agent) {
         update({ phase: 'agent_removed', verifiedRemoval: { ...delivery.verifiedRemoval, agent: true } });

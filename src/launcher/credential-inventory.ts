@@ -34,6 +34,7 @@ export const CredentialInventoryRecordSchema = z.strictObject({
   helperId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentCommand: z.array(z.string().max(200)).min(1).max(32),
+  pilotCriticMode: z.literal('canary').optional(),
   dispatched: z.strictObject({ volume: z.boolean(), holder: z.boolean(), helper: z.boolean(), agent: z.boolean() }),
   volumeRemovalWitness: z.literal(true).optional(),
   agentIdentityVerified: z.literal(true).optional(),

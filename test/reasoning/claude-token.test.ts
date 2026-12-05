@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { readClaudeToken, runClaudeWithToken } from '../../src/launcher/claude-token.ts';
+import { readClaudeToken, readPilotClaudeToken, runClaudeWithToken } from '../../src/launcher/claude-token.ts';
 import { DockerLauncher, LauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
+import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL } from '../../src/launcher/pins.ts';
 import { readCli } from '../../src/reasoning/receipt.ts';
 import { cliArgs } from '../../src/reasoning/routes.ts';
 
@@ -68,6 +69,16 @@ void test('Claude token preflight rejects unsafe files before Docker and never f
   await refused(file);
 });
 
+void test('Pilot provider token reader refuses a custody marker', async t => {
+  const { file, fakeToken } = await fixture(t);
+  assert.equal(readPilotClaudeToken(file, []), fakeToken);
+  const marker = 'g5-custody-canary-' + 'a'.repeat(64);
+  for (const suffix of ['', '\n', '\r\n']) {
+    await writeFile(file, marker + suffix);
+    assert.throws(() => readPilotClaudeToken(file, []), { message: 'unsafe_provider_login' });
+  }
+});
+
 void test('Claude token content is checked in the container reader', async t => {
   const { file, fakeToken } = await fixture(t);
   assert.ok(readClaudeToken(file) === fakeToken);
@@ -76,6 +87,17 @@ void test('Claude token content is checked in the container reader', async t => 
   for (const invalid of [fakeToken + '\n\n', fakeToken + '\nmore', fakeToken + ' ', fakeToken + '\0', 'x'.repeat(31) + '\n']) {
     await writeFile(file, invalid);
     assert.throws(() => readClaudeToken(file), { message: 'unsafe_provider_login' });
+  }
+});
+
+void test('Canary token reader requires the exact marker bytes', async t => {
+  const { file, fakeToken } = await fixture(t);
+  const marker = 'g5-custody-canary-' + 'aB'.repeat(32);
+  await writeFile(file, marker);
+  assert.equal(readClaudeToken(file, undefined, 'canary'), marker);
+  for (const invalid of [fakeToken, marker.slice(0, -1), marker + '0', marker + '\n', marker + '\r\n', marker + ' ']) {
+    await writeFile(file, invalid);
+    assert.throws(() => readClaudeToken(file, undefined, 'canary'), { message: 'unsafe_provider_login' });
   }
 });
 
@@ -94,13 +116,17 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
   let helperCommand: readonly string[] = [];
   let holderCreated = false;
   let helperCreated = false;
+  let criticMode: 'provider' | 'canary' | undefined;
+  let inspectedEnv: string[] = [];
+  const realAgentEntrypoint = ['/sbin/tini', '--', ...fixtureEntrypoint, 'agent'];
   const holderId = 'c'.repeat(64);
   const helperId = 'd'.repeat(64);
   const docker: DockerClient = async (args, options) => {
     calls.push(args);
     let output = '';
     if (args[0] === 'info') output = 'fixture-daemon';
-    if (args[0] === 'image') output = JSON.stringify([{ Id: image, Config: { Entrypoint: fixtureEntrypoint } }]);
+    if (args[0] === 'image') output = JSON.stringify([{ Id: image, Config: { Entrypoint: criticMode ? realAgentEntrypoint : fixtureEntrypoint } }]);
+    if (args[0] === 'exec' && args.at(-1) === 'custody-canary-version') output = CUSTODY_CANARY_PROTOCOL;
     if (args[0] === 'volume' && args[1] === 'inspect') {
       if (!volumeCreated) return { code: 1, output: '[]',
         stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false };
@@ -123,16 +149,17 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       const containerName = holder ? `v2-login-holder-${turn.nonce}` : helper ? `v2-login-helper-${turn.nonce}`
         : name === id ? `v2-node-${turn.nonce}` : name;
       output = JSON.stringify([{ Id: holder ? holderId : helper ? helperId : id, Image: image, Name: '/' + containerName,
-        Config: { Entrypoint: holder || helper ? ['node'] : fixtureEntrypoint,
+        Config: { Entrypoint: holder || helper ? ['node'] : criticMode ? realAgentEntrypoint : fixtureEntrypoint,
           Cmd: egress ? ['proxy', 'claude'] : holder ? holderCommand : helper ? helperCommand : command,
-          Env: [], User: helper ? '0:0' : egress ? undefined : '10001:10001',
+          Env: egress || holder || helper ? [] : inspectedEnv, WorkingDir: criticMode ? '/scratch' : '/repo',
+          User: helper ? '0:0' : egress ? undefined : '10001:10001',
           Labels: egress ? { 'gogo.v2.egress': 'claude' }
             : { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId } },
         Mounts: egress ? [{ Type: 'volume', Source: `/volumes/${name}/_data`, Destination: '/run/egress', Name: name,
           Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
           : holder || helper ? [{ Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
             Driver: 'local', Mode: 'z', RW: helper, Propagation: '' }]
-          : [{ Type: 'bind', Source: root, Destination: '/repo', Mode: '', RW: false, Propagation: 'rprivate' },
+          : [...(!criticMode ? [{ Type: 'bind', Source: root, Destination: '/repo', Mode: '', RW: false, Propagation: 'rprivate' }] : []),
             { Type: 'volume', Source: '/volumes/fixture-claude/_data', Destination: '/run/egress', Name: 'fixture-claude',
               Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
             { Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
@@ -169,6 +196,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     }
     if (args[0] === 'create' && !args.includes('credential-write')) output = id;
     if (args[0] === 'start' && args.at(-1) === id) {
+      assert.equal(options?.timeout, 45_000, 'provider watchdog');
       if (deliveredName === 'provider-token') {
         const childScript = `
           const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;
@@ -227,4 +255,33 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     assert.equal(result.stderr, useToken ? 'authentication rejected: [redacted]' : '');
     assert.equal(await prepared.cleanup(), true);
   }
+
+  await t.test('pilot mode mismatches prevent agent start and preserve quarantine', async () => {
+    const binding = CUSTODY_CANARY_ENV + '=canary';
+    for (const context of [
+      { mode: 'canary', env: [] },
+      { mode: 'canary', env: [CUSTODY_CANARY_ENV + '=provider'] },
+      { mode: 'canary', env: [binding, binding] },
+      { mode: 'provider', env: [binding] },
+    ] as const) {
+      criticMode = context.mode;
+      inspectedEnv = [...context.env];
+      turn.nonce = randomUUID();
+      calls.length = 0;
+      volumeCreated = false;
+      holderCreated = false;
+      helperCreated = false;
+      const critic = new DockerLauncher(docker, { ...config, credentialState: join(root, turn.nonce),
+        pilotCritic: { tenant: turn.tenant, tokenFile: file, forbiddenRoots: [], mode: criticMode } });
+      const prepared = await critic.prepare(turn, 'challenger', '', 'sample');
+      await assert.rejects(prepared.start(attempt, t.signal), /unverified_container_identity:inspect_mismatch:.*Config\.Env/);
+      const agentCreate = calls.find(args => args[0] === 'create' && !args.includes('credential-write'));
+      assert.ok(agentCreate);
+      assert.deepEqual(agentCreate.slice(agentCreate.indexOf(image) + 1), command);
+      assert.equal(agentCreate.includes(binding), criticMode === 'canary');
+      assert.equal(calls.some(args => args[0] === 'start' && args.at(-1) === id), false);
+      assert.equal(await prepared.cleanup(), false);
+      assert.equal(critic.inventory.read(turn.nonce)?.phase, 'quarantined');
+    }
+  });
 });

@@ -443,12 +443,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
     }
     let activePlannerProcess: ReturnType<typeof exec>['child'] | undefined;
-    const invoke = async (extraPreload: string[], extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) => {
+    const invokeWithSignal = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
+      verb: string, ...args: string[]) => {
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
       const callerConfig = workerProof ? await files.file('worker-cancel-config.json', JSON.stringify({
         ...config, identities: { ...config.identities, owner: { ...config.identities.owner, proofFile: workerProof } },
       })) : configPath;
-      const options = { env: { ...env, ...wrapperEnv, ...extraEnv }, signal: t.signal };
+      const options = { env: { ...env, ...wrapperEnv, ...extraEnv }, signal };
       if (production) {
         assert.deepEqual(extraPreload, []);
         const child = exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, callerConfig, ...args], options);
@@ -460,6 +461,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, callerConfig, ...args], options);
       return JSON.parse(result.stdout) as unknown;
     };
+    const invoke = invokeWithSignal.bind(null, t.signal);
     const cli = (verb: string, ...args: string[]) => invoke([], {}, verb, ...args);
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
     const counts = async () => (await query(`SELECT
@@ -1130,11 +1132,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const assertRedacted = (output: string) => {
           assert.equal(output.includes(fixtureToken) || output.includes(fixtureBasic), false, 'installation credential leaked');
         };
-        const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest) => {
+        const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest, signal = subtest.signal) => {
           const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
             '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
             'src/entry/execution.ts', requestPath],
-          { env: { ...process.env, ...hostEnv, ...overrides }, signal: subtest.signal })
+          { env: { ...process.env, ...hostEnv, ...overrides }, signal })
             .catch((error: Error & { stdout?: string; stderr?: string }) => {
               assertRedacted((error.stdout ?? '') + (error.stderr ?? '') + error.message);
               throw error;
@@ -1363,19 +1365,33 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const running = cancellation !== 'before_launch';
           const uncertain = cancellation === 'probe_lost';
           const reason = uncertain ? 'stop_unconfirmed' : 'execution_attempt_cancelled';
-          const execution = running ? assert.rejects(runEntry({ G5_TEST_RELEASE_FILE: releaseFile,
-            ...(uncertain && { G5_TEST_PROBE_LOST: '1' }) }), blocked(reason)) : undefined;
-          void execution?.catch(() => undefined);
-          // The independent Owner process commits only after the entry actually opens the workload gate.
+          const gate = join(tenantRoot, 'cancel-contender');
+          const children = new AbortController();
+          const signal = AbortSignal.any([subtest.signal, children.signal]);
+          const ownerCancel = running ? invokeWithSignal(signal, ['--import', contenderPreload],
+            { G5_TEST_CONTENDER_GATE: gate }, 'cancel-attempt', ...command) : undefined;
+          let execution: Promise<void> | undefined;
           try {
-            if (execution) await waitForMarker(subtest.signal, releaseFile, value => value.length > 0, execution);
-            const decision = await cli('cancel-attempt', ...command);
+            if (ownerCancel) {
+              // Warm up the Owner CLI before the workload starts consuming its run budget.
+              await waitForMarker(signal, gate + '.ready', value => value === '', ownerCancel);
+              execution = assert.rejects(runEntry({ G5_TEST_RELEASE_FILE: releaseFile,
+                ...(uncertain && { G5_TEST_PROBE_LOST: '1' }) }, exportedRequest, signal), blocked(reason));
+              await waitForMarker(signal, releaseFile, value => value.length > 0, Promise.race([ownerCancel, execution]));
+              await writeFile(gate + '.go', '', { signal });
+            }
+            const decision = await (ownerCancel ?? cli('cancel-attempt', ...command));
             assert.partialDeepStrictEqual(decision, { status: 'cancelled', path: exported.path, attemptId: exported.attemptId,
               leaseId: exported.leaseId, leaseEpoch: exported.leaseEpoch, sessionId: exported.sessionId,
               correlationId: command[3], claimRequestId: requestId });
             assert.deepEqual(await cli('cancel-attempt', ...command), decision);
             assert.equal((await cancelRows()).rowCount, 1);
-          } finally { await execution; }
+            // Worker exit follows stop verification and durable recording of the outcome.
+            await execution;
+          } finally {
+            children.abort();
+            await Promise.allSettled([ownerCancel, execution]);
+          }
           if (!running) await assert.rejects(runEntry(), blocked(reason));
           await assert.rejects(runEntry(), blocked(reason));
           assert.partialDeepStrictEqual(await readJson(effects), { launches: Number(running), pushes: 0, pulls: 0 });
@@ -1625,6 +1641,7 @@ async function waitForCondition(signal: AbortSignal, check: () => Promise<boolea
   const observe = async () => {
     pollSignal.throwIfAborted();
     while (!await check()) await delay(interval, undefined, { signal: pollSignal });
+    pollSignal.throwIfAborted();
   };
   try {
     await Promise.race([observe(), earlyExit]);

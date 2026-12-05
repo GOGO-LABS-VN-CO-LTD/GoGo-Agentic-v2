@@ -7,7 +7,7 @@ bước 3 bằng `gogo-exec` (UID 502), từ checkout candidate nằm ngoài `~/
 Dùng Node 22 theo `package.json`. Dừng ở bước có
 **BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
 
-## Lượt kiểm AC 1.02 · #339
+## Lượt kiểm hai task · #339 và #358
 
 Lượt 1 giữ config mặc định, một task `g5-proof`. Chạy bước 1–6 và giữ
 receipt. Lượt 2 dùng config riêng với `dispatch.runId` mới và
@@ -21,54 +21,58 @@ execution entry cấp lease cho B. Cả hai task dùng `g5-proof.txt`.
 /bin/sh deploy/g5/host/g5-pilot.sh review "$G5_PILOT_CONFIG" "$GOAL_ID"
 ```
 
-Ở lượt 2, Owner đối chiếu `tasks` trong card. Task A (`g5-proof`) có
-`dependencies: []`, task B (`g5-proof-b`) có `dependencies: ["g5-proof"]`.
-Ký đúng digest của cùng một `PlanVersion` theo bước 2. Dùng hai file lưu
-claim request ID riêng, đặt `REQ_A` và `REQ_B` từ hai file đó. Với A, chạy
-`await-claim → export → attest → execution entry → receipt` theo bước 2–6.
+Trên MacBook, lấy `prepare.json` và `review.json` đầy đủ từ thư mục receipt
+của cùng run. Dùng Mac mini và file `known_hosts` đã pin riêng cho route G5.
+Owner chuẩn bị `selection.json` từ quyết định đã duyệt trên máy mình, gồm
+`profile: "two-task"`, `runId`, `scope`, `baseSha`, `agentId`,
+`repositoryId` (digest repository Mac mini đã provision), và `target`
+(repository ID, installation ID, owner, repo). Giữ file lựa chọn trong custody
+của Owner. Chạy entry ký trực tiếp từ checkout release đã xác minh.
 
-Dừng trước `reconcile A`. Khi receipt của A đã published và lease A đã
-`released`, lần gọi đầu dưới đây phải trả `BLOCKED scheduler_claim`.
-Observer đối chiếu evidence bên dưới và xác nhận chưa có claim hoặc lease
-của B, chưa có attestation 0060 của A. Sau đó mới chạy `reconcile A`.
-Lặp lại `await-claim` với chính `REQ_B`, cùng Goal, digest và epoch.
+```sh
+scp -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$G5_PINNED_KNOWN_HOSTS" \
+  -o ForwardAgent=no "$G5_RUNTIME_HOST:$G5_RUN_EVIDENCE/prepare.json" "$OWNER_DIR/prepare.json"
+scp -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$G5_PINNED_KNOWN_HOSTS" \
+  -o ForwardAgent=no "$G5_RUNTIME_HOST:$G5_RUN_EVIDENCE/review.json" "$OWNER_DIR/review.json"
+node --import tsx tools/g5-owner-sign.ts approval-two-task \
+  "$OWNER_PRIVATE_KEY" "$OWNER_PUBLIC_KEY" "$OWNER_DIR/prepare.json" "$OWNER_DIR/approval.json" \
+  "$OWNER_DIR/review.json" "$OWNER_DIR/selection.json"
+```
+
+Helper tính lại digest của `PlanVersion` đã persist. Đối chiếu A, B, cạnh
+`g5-proof → g5-proof-b`, action, grant refs, review ID, digest đầy đủ và TTL
+trên màn hình. Owner nhập đúng digest để ký. Gửi proof bốn claims qua route
+approval bước 2. Dùng hai file claim ID riêng để đặt `REQ_A` và `REQ_B`.
+Với A, chạy `await-claim → export → attest → execution entry → receipt`
+theo bước 2–6.
+
+Dừng trước `reconcile A`. Sau khi receipt A đã published và lease A đã
+released, `await-claim` với `REQ_B` phải trả `BLOCKED scheduler_claim`.
+Gọi witness trước reconcile. Nó lưu snapshot của run khi attestation A,
+claim B và lease B đều bằng 0. Lượt sau dùng cùng hai request ID, plan
+digest và epoch. Lượt sau commit cần GitHub read token theo bước 6.
 
 ```sh
 pilot=deploy/g5/host/g5-pilot.sh
 /bin/sh "$pilot" await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_B"
-# Continue only after the observer has recorded the pre-commit evidence.
+/bin/sh "$pilot" witness "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_A" "$REQ_B"
 /bin/sh "$pilot" reconcile "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_A"
+/bin/sh "$pilot" witness "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_A" "$REQ_B"
 /bin/sh "$pilot" await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_B"
+# Run export, attest and the execution entry for REQ_B, then witness again.
+/bin/sh "$pilot" witness "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_A" "$REQ_B"
 ```
 
-Sau commit, observer xác nhận claim và execution của A đều `succeeded`,
-attestation khớp environment, request digest, attempt và published receipt.
-Claim mới phải trả path của B. Chạy `export`, `attest` và execution entry cho
-`REQ_B` theo bước 3, với manifest và proof riêng của B. Dừng nghiệm thu khi
-observer thấy đúng một lease của B. B không cần publish. Ghi
-`planDigest`, task ID, request ID, attempt ID và lease ID của cả hai task.
-
-Observer dùng kết nối PostgreSQL chỉ đọc riêng, với các biến `psql`
-`scope_id`, `goal_id`, `plan_id`, `req_a`, `req_b` lấy từ receipt.
-Chụp kết quả trước reconcile, sau commit và khi execution entry đã cấp lease B.
-
-```sql
-SELECT c.task_id, c.request_id, c.plan_digest, c.request_digest, c.attempt_id,
-       c.disposition, e.body->>'state' AS execution_state, e.exit_receipt,
-       a.environment_id, a.receipt_digest, a.readback_digest
-FROM v2.scheduler_claims c
-LEFT JOIN v2.executions e USING (scope_id, goal_id, plan_id, task_id, run_id)
-LEFT JOIN v2.g5_readback_attestations a USING (scope_id, request_id)
-WHERE (c.scope_id, c.goal_id, c.plan_id) = (:'scope_id', :'goal_id', :'plan_id')
-  AND c.request_id IN (:'req_a', :'req_b');
-SELECT task_id, run_id, lease_id, launch_intent AS attempt_id, state
-FROM v2.leases
-WHERE (scope_id, goal_id, plan_id) = (:'scope_id', :'goal_id', :'plan_id')
-  AND task_id IN ('g5-proof', 'g5-proof-b');
-SELECT environment_id, request_id, request_digest, attempt_id, receipt_digest
-FROM v2.g5_readback_attestations
-WHERE scope_id = :'scope_id' AND request_id = :'req_a';
-```
+Witness dùng transaction PostgreSQL chỉ đọc trên kết nối riêng. Sau commit,
+witness đối chiếu claim và execution A ở trạng thái `succeeded` với
+attestation 0060, published receipt và GitHub readback repo/PR/SHA. Khi B chưa
+có lease, witness trả `awaiting_b_lease`. Sau execution entry của B, witness
+đếm toàn bộ lease B trong scope/Goal/plan. Đúng một lease khớp request và
+attempt B thì lưu một `pilot_completed` trong thư mục evidence của plan
+(`g5-attempts/plan-<digest-goalId>/pilot-completed.json` dưới tenant root).
+Replay cùng evidence trả cùng checkpoint. Thiếu snapshot thì dừng. B mới
+leased, Goal vẫn đang thực thi. **BLOCKED delivery** cho tới khi track delivery
+có outbox nhận checkpoint và route Telegram tương ứng.
 
 Mất response của `reconcile A` thì chạy lại cùng `REQ_A`. Với B, đọc evidence
 theo `REQ_B` trước khi retry. Khi claim còn ở trước lease, dùng lại `REQ_B`
@@ -239,6 +243,7 @@ trên card.
 /bin/sh deploy/g5/host/g5-pilot.sh review "$G5_PILOT_CONFIG" "$GOAL_ID"
 ```
 
+Lượt 1 dùng lệnh ký dưới đây. Lượt 2 dùng `approval-two-task` ở đầu runbook.
 Trên máy riêng, từ checkout release đã duyệt, Owner nhập `GOAL_ID`, `REVIEW_ID`
 và `PLAN_DIGEST` từ card đã kiểm tra. Đặt `OWNER_KEY_FILE` thành đường dẫn tới
 Ed25519 private key tương ứng với public key đã pin lúc commission. Đặt

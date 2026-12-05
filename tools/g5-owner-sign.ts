@@ -4,11 +4,16 @@ import { link, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/prom
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
-import { canonicalDigest } from '../src/contracts/digests.ts';
+import { canonicalDigest, planDigest } from '../src/contracts/digests.ts';
 import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
-import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope.ts';
+import { digest, id, PlanPathSchema, ProductSchema, revision, SubjectSchema, TaskPathSchema } from '../src/contracts/scope.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
+
+import { PlanTaskSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
+import { GrantRefSchema } from '../src/contracts/expansion.ts';
+import { pilotTaskGraph, pilotTarget } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotPlanPath, pilotReviewBindings } from './g5-pilot-dispatch.ts';
 
 const proofClaims = z.strictObject({
   channel: z.enum(['cli', 'worker']), externalId: z.string().min(1).max(512),
@@ -76,18 +81,79 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
   await publish(outputPath, JSON.stringify(proof) + '\n');
 }
 
+const reviewBindings = z.object({
+  path: PlanPathSchema, taskPath: TaskPathSchema, repositoryId: digest, scopeEpoch: revision, planDigest: digest,
+  target: z.object({ repositoryId: z.number(), installationId: z.number(), owner: id, repo: id }),
+  builderGrants: z.array(GrantRefSchema).length(2),
+  write: z.strictObject({ key: id, baseSha: z.string(), baseRef: z.literal('refs/heads/main'), file: z.literal('g5-proof.txt') }),
+});
+const signingSelection = z.strictObject({
+  profile: z.literal('two-task'), runId: id, scope: ProductSchema, agentId: id, repositoryId: digest,
+  baseSha: z.string().regex(/^[0-9a-f]{40}$/u), target: reviewBindings.shape.target,
+});
+
+async function reviewApproval(preparePath: string, reviewPath: string, selectionPath: string) {
+  const [rawPrepare, rawReview, rawSelection] = await Promise.all([preparePath, reviewPath, selectionPath].map(async path =>
+    JSON.parse(await readFile(path, 'utf8')) as unknown));
+  const selected = signingSelection.parse(rawSelection);
+  const prepared = reviewBindings.parse(rawPrepare);
+  const review = reviewBindings.extend({
+    profile: z.literal('two-task'), task: PlanTaskSchema, tasks: z.array(PlanTaskSchema).length(2),
+    plan: PlanVersionSchema, reviewId: z.uuid(), expiresAt: z.iso.datetime(), confirmationDigest: digest,
+  }).parse(rawReview);
+  const path = pilotPlanPath(selected, selected.runId);
+  const graph = pilotTaskGraph(selected.profile);
+  const taskPath = { ...path, taskId: graph[0]!.taskId };
+  const { builderGrants, writeFor, actionsFor } = pilotReviewBindings(path, selected.repositoryId, selected.agentId, selected.baseSha);
+  const exactDigest = planDigest(review.plan);
+  const expected = { path, taskPath, repositoryId: selected.repositoryId, scopeEpoch: review.plan.scopeEpoch,
+    planDigest: exactDigest, target: pilotTarget, builderGrants, write: writeFor(taskPath.taskId) };
+  const equal = (left: unknown, right: unknown) => canonicalDigest(left) === canonicalDigest(right);
+  const tasks = graph.map(({ taskId }) => review.plan.tasks.find(task => task.path.taskId === taskId));
+  if (!equal(selected.target, pilotTarget) || !equal(prepared, expected) || !equal(reviewBindings.parse(review), expected)
+    || !equal(review.plan.path, path) || review.confirmationDigest !== exactDigest
+    || review.plan.tasks.length !== 2 || !equal(review.tasks, review.plan.tasks) || !equal(review.task, tasks[0])
+    || !equal(review.plan.planning.repositories, [{ repositoryId: selected.repositoryId, installationId: String(pilotTarget.installationId) }])
+    || !graph.every(({ taskId, dependencies }, index) => {
+      const task = tasks[index];
+      return task && equal(task.path, { ...path, taskId }) && task.repositoryId === selected.repositoryId
+        && task.baseRevision === selected.baseSha && equal(task.allowedPaths, [expected.write.file])
+        && equal(task.dependencies, dependencies)
+        && equal(task.allowedActions.map(canonicalDigest).sort(), actionsFor(writeFor(taskId)).map(canonicalDigest).sort());
+    })) throw new Error('approval_review_binding');
+
+  const now = Date.now();
+  const deadline = Math.min(Date.parse(review.expiresAt), now + 240_000);
+  if (deadline <= now) throw new Error('approval_review_expired');
+  const claims = approvalClaims.parse({ goalId: path.goalId, reviewId: review.reviewId, planDigest: exactDigest,
+    expiresAt: new Date(deadline).toISOString() });
+  process.stderr.write(JSON.stringify({
+    profile: selected.profile, runId: selected.runId, ...expected, tasks, reviewId: review.reviewId,
+    reviewExpiresAt: review.expiresAt, expiresAt: claims.expiresAt, ttlMs: deadline - now,
+  }, null, 2) + '\n');
+  const confirmation = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    if (await confirmation.question('Confirm the reviewed plan digest ' + exactDigest + '\n') !== exactDigest) {
+      throw new Error('approval_not_confirmed');
+    }
+  } finally { confirmation.close(); }
+  return claims;
+}
+
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
-  if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'attempt'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|attempt> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+  const reviewed = command === 'approval-two-task';
+  if (args.length !== (reviewed ? 7 : 5) || !command || !privatePath || !verificationPath || !inputPath || !outputPath
+    || !['proof', 'inventory', 'approval', 'attempt', 'approval-two-task'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|attempt> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n       g5-owner-sign approval-two-task PRIVATE_KEY PUBLIC_KEY PREPARE OUTPUT REVIEW LOCAL_SELECTION\n');
     process.exitCode = 1;
     return;
   }
   if (command === 'attempt') return signAttempt(privatePath, verificationPath, inputPath, outputPath);
+  const reviewedClaims = reviewed ? await reviewApproval(inputPath, args[5]!, args[6]!) : undefined;
   const key = await readPrivateKey(privatePath);
-  const input = await readFile(inputPath);
   if (command === 'inventory') {
+    const input = await readFile(inputPath);
     const pin = await readBrainInventoryPin(verificationPath);
     const signature = sign(null, input, key);
     verifyBrainInventory(input, signature, pin);
@@ -98,7 +164,7 @@ async function main(args: string[]) {
   const publicPem = await readFile(verificationPath, 'utf8');
   if (!publicPem.startsWith('-----BEGIN PUBLIC KEY-----')) throw new Error('public_key_format');
   const publicKey = createPublicKey(publicPem);
-  const claims = (command === 'proof' ? proofClaims : approvalClaims).parse(JSON.parse(input.toString('utf8')));
+  const claims = reviewedClaims ?? (command === 'proof' ? proofClaims : approvalClaims).parse(JSON.parse(await readFile(inputPath, 'utf8')));
   const ttl = Date.parse(claims.expiresAt) - Date.now();
   const maxTtl = (command === 'proof' ? 30 : 5) * 60_000;
   if (ttl <= 0 || ttl > maxTtl || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');

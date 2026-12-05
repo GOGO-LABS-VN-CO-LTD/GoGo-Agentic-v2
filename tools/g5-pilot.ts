@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
+import type { TenantContext } from '../src/contracts/identity.ts';
 import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
@@ -19,9 +20,9 @@ import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5Ow
 import { FileDenialJournal, genesis, Recovery } from '../src/persistence/journal.ts';
 import { PolicyDenied } from '../src/persistence/policy.ts';
 import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/principal-broker.ts';
-import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
+import { bindTenantSettings, checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
-import type { ConnectionPool } from '../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
 import { permitted, pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
@@ -59,7 +60,7 @@ const loginNames = {
 } as const;
 const purpose = 'g5-readiness';
 const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 6, revoke: 4, export: 6,
-  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6, 'relay-notices': 2 };
+  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, witness: 7, 'cancel-attempt': 6, 'relay-notices': 2 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -475,8 +476,19 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
         return pool(url.href, max);
       });
+      const witnessPool = command === 'witness' ? pool(appUrl.href) : undefined;
       return await runPilotDispatch(config, {
         resolve: identityResolver(config, app, journal, observer), journal, observer,
+        ...(witnessPool && {
+          witness: <T>(context: TenantContext, work: (sql: Sql) => Promise<T>) =>
+            withConnection(witnessPool, client => transaction(client, async sql => {
+              await sql.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+              await bindTenantSettings(sql, context, { purpose: 'dispatch', action: 'read' }, await journal.head(), config);
+              const { rows } = await sql.query("SELECT v2.binding('dispatch') AS ready");
+              requireCheck(rows[0]?.ready === true, 'witness_authority');
+              return work(sql);
+            })),
+        }),
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
         provision: () => privilegedPool('provision', 1),

@@ -4,8 +4,8 @@ import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
-import { digest, id } from '../contracts/scope.ts';
+import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { digest, id, samePlan } from '../contracts/scope.ts';
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { exactPath } from '../launcher/snapshot.ts';
 import { ArtifactEncryption } from '../persistence/brain.ts';
@@ -98,6 +98,14 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
     forbiddenCredentialRoots: forbidden, enabled,
+    async executionReady(plan) {
+      const route = await host.readExecutionRoute?.(plan);
+      if (!route || route.environmentId !== host.environmentId || route.daemonId !== config.G5_DAEMON_ID
+          || !samePlan(route.path, host.plan)
+          || route.planDigest !== planDigest(plan) || route.scopeEpoch !== plan.scopeEpoch
+          || plan.tasks.length !== 1 || route.taskId !== plan.tasks[0]?.path.taskId) return 'blocked';
+      return route.busy ? 'queued' : 'eligible';
+    },
     effectiveConfig: () => Promise.resolve({ config, profile }),
     critic: {
       enabled,

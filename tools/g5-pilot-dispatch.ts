@@ -13,7 +13,7 @@ import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
-import { assertControlGrant, Commands, latestPlanDecision, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
+import { assertControlGrant, Commands, goalKey, latestPlanDecision, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
@@ -26,7 +26,9 @@ import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { isDispatchableGoalHead, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress, pilotPlanningFence } from '../src/temporal/ingress.ts';
+import { opaqueWorkflowId, workflowQueues } from '../src/temporal/wire.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
+import { WORKFLOW_TYPE } from '../src/temporal/workflows/protocol.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
@@ -183,6 +185,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     planning: {
       brief: brief!,
       builderGrants: [agentGrant, makeGrant('dispatch', 'repository', brief!.repositoryId)],
+      readExecutionRoute,
       briefCurrent: () => {
         const current = inspectRepository(settings.repository, 'refs/heads/main');
         return Promise.resolve(current.repositoryId === brief!.repositoryId && current.baseOid === brief!.baseSha);
@@ -190,7 +193,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       async approvalCurrent(approval, grant) {
         return db.run(principal.context, commandRead, async sql => {
           const head = await readGoalHead(sql, goalPath, config.environmentId);
-          if (head.plan_id !== path.planId || head.scope_epoch !== approval.scopeEpoch || head.workflow_fenced
+          if (head.plan_id !== path.planId || head.scope_epoch !== approval.scopeEpoch
+              || principal.context.scopeEpoch !== approval.scopeEpoch || head.workflow_fenced
               || head.recovery_readback || head.workflow_terminal_pending) return false;
           const current = await latestPlanDecision(sql, path);
           if (!current || canonicalDigest(approval) !== canonicalDigest(current)
@@ -231,6 +235,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const authority: CommandAuthority = {
     resolvePlanDigests: runtime.authority.resolvePlanDigests,
     reviewExecution: runtime.authority.reviewExecution,
+    ...(runtime.authority.reviewExecutionAtDecision && {
+      reviewExecutionAtDecision: runtime.authority.reviewExecutionAtDecision,
+    }),
     resolveDecision: () => Promise.reject(new PilotBlocked('owner_review_required')),
     resolveReplan: () => Promise.reject(new PilotBlocked('pilot_replan_requires_new_run')),
     async authorizeReviewDecision(context, callback) {
@@ -392,6 +399,44 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   const connection = Connection.lazy({ address: config.temporal.frontendAddress, connectTimeout: '4 seconds' });
   const client = new Client({ connection, namespace: settings.namespace });
+  let routeIdentity: Promise<Identity> | undefined;
+  async function readExecutionRoute(expected: PlanVersion) {
+    const attempt = settings?.attempt;
+    if (!attempt) return;
+    const identity = worker ?? await (routeIdentity ??= host.resolve('worker'));
+    if (identity.context.channel !== 'worker' || identity.context.principal.role !== 'service'
+        || identity.context.scopeEpoch !== expected.scopeEpoch) return;
+    const route = await identity.broker.transactions.run(identity.context, dispatchRead, async sql => {
+      const head = await readGoalHead(sql, goalPath, config.environmentId);
+      if (!head.workflow_key || !head.workflow_lineage || head.plan_id !== path.planId || head.scope_epoch !== expected.scopeEpoch
+          || head.workflow_fenced || head.workflow_needs_reconciliation || head.workflow_terminal_pending
+          || head.recovery_readback || !['awaiting_approval', 'executing'].includes(head.workflow_phase ?? '')) return;
+      const { plan } = await loadPlan(sql, identity.context, goalPath, head);
+      const task = requirePlan(plan).tasks[0]!;
+      const exactDigest = planDigest(plan);
+      if (exactDigest !== planDigest(expected)) return;
+      await assertControlGrant(sql, agentGrant);
+      await assertControlGrant(sql, repositoryGrant);
+      // One commissioned pilot route per environment and product. A leased claim still
+      // occupies that route until reconciliation, even after its pre-lease deadline.
+      const { rows: [state] } = await sql.query(`SELECT EXISTS (
+        SELECT 1 FROM v2.scheduler_claims c JOIN v2.goals g USING (scope_id, goal_id)
+        WHERE c.scope_id=$1 AND c.goal_id<>$2 AND g.body->>'environmentId'=$3
+          AND (c.disposition='leased' OR
+            (c.disposition='active' AND c.expires_at > clock_timestamp()))
+      ) AS busy WHERE v2.binding('dispatch')`, [...goalKey(path), config.environmentId]);
+      if (typeof state?.busy !== 'boolean') return;
+      return { workflowKey: head.workflow_key, environmentId: config.environmentId, path: plan.path, planDigest: exactDigest,
+        scopeEpoch: plan.scopeEpoch, taskId: task.path.taskId, daemonId: attempt.daemonId, busy: state.busy };
+    });
+    if (!route) return;
+    const workflow = await connection.withDeadline(Date.now() + 2_000,
+      () => client.workflow.getHandle(opaqueWorkflowId(route.workflowKey)).describe());
+    if (workflow.status.name !== 'RUNNING' || workflow.type !== WORKFLOW_TYPE
+        || workflow.taskQueue !== workflowQueues(config.environmentId, path.scope).control) return;
+    return route;
+  }
+
   const commands = new Commands(db, policy, runtime.intake, authority);
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
   async function control<T>(run: () => Promise<T>) {
@@ -574,21 +619,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const buttons = card.buttons.map(({ kind, label, optionId }) => ({ kind, label, ...(optionId && { optionId }) }));
       return { ...card, buttons, ...info, planDigest: card.confirmationDigest, scopeEpoch: plan.scopeEpoch, task: plan.tasks[0] };
     }
-    if (verb === 'approve') {
+    if (verb === 'approve' || verb === 'run') {
       const [, , , , expiresAt, signature] = args;
       try {
         requirePilot(owner!.context.channel === 'cli', 'cli_owner_approval');
-        const claims = { goalId, reviewId, planDigest: confirmation, expiresAt };
-        return await reviews.respond(owner!.context, goalPath, z.uuid().parse(reviewId), { kind: 'approve' }, {
+        const claims = { goalId, reviewId, planDigest: confirmation, expiresAt, ...(verb === 'run' && { action: 'run' }) };
+        return await reviews.respond(owner!.context, goalPath, z.uuid().parse(reviewId), { kind: verb }, {
           kind: 'cli', digest: digest.parse(confirmation), task: false,
           async verify(currentReviewId) {
             const expected = { goalId: path.goalId, reviewId: currentReviewId, planDigest: planDigest(plan) };
             const control = await host.control();
             await permitted('owner_approval_signature', () => withConnection(control, async sql => {
               const key = await readG5OwnerKey(sql, config.environmentId);
-              await verifyG5OwnerApproval(sql, config.environmentId, key, expected, { claims, signature });
+              await verifyG5OwnerApproval(sql, config.environmentId, key, expected, { claims, signature }, verb);
             }));
-            signedApproval = { ...expected, expiresAt: expiresAt! };
+            if (verb === 'approve') signedApproval = { ...expected, expiresAt: expiresAt! };
           },
         });
       } catch (error) {

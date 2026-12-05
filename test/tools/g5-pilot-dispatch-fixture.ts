@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
 import type { TestContext } from 'node:test';
 import { Connection } from '@temporalio/client';
+import pg from 'pg';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
@@ -25,9 +28,11 @@ import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { readAttestationSignature } from '../../tools/g5-pilot-attempt.ts';
+import { runPilotCli } from '../../tools/g5-pilot.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { epoch, gogo, now, owner, planAuthority, planningMetadata, session, start, task, worker } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { pilotFiles } from '../integration/g5-pilot.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
@@ -120,7 +125,7 @@ const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipE
   scopeEpoch: epoch, commandRevision: 3, telegram: null, expiresAt: decision.expiresAt, question: null, runApprovalId: null,
   plan: { path, digest: approval.planDigest, confirmationDigest: approval.planDigest, taskId: null,
     manifestDigest: canonicalDigest('manifest'), revision: plan.revision }, buttons: [button] };
-const signed = (claims = decision, key = ownerKey.privateKey) =>
+const signed = (claims: typeof decision & { action?: 'run' } = decision, key = ownerKey.privateKey) =>
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 let planningAvailable = true;
@@ -152,7 +157,7 @@ configurePilotDispatch({
   cancelGrant: () => Promise.resolve(ports.grant),
 });
 
-function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'missing-acceptance',
+function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance',
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
   let revoked = false;
   let revokeAfterClaim = false;
@@ -166,6 +171,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let missingCancelBinding: 'goal' | 'claim' | 'execution' | undefined;
   const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
   let responses = 0;
+  const runDecision = { ...decision, reviewId: randomUUID() };
+  const runTicket = { ...ticket, reviewId: runDecision.reviewId, runApprovalId: approval.approvalId,
+    buttons: [{ ...button, kind: 'run' }] };
   let cancellation: Record<string, unknown> | undefined;
   let publishDisposition: 'unknown' | 'confirmed' | undefined;
   let lease: Record<string, unknown> | undefined;
@@ -249,8 +257,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           const grant = [agent, repo].find(grant => grant.grantId === parameters?.[1]);
           return grant && !(revoked && grant === repo) ? [{ body: grant }] : [];
         }
-        if (statement.includes('v2.owner_reviews')) return parameters?.[2] === reviewId
-          ? [{ body: ticket, consumed: responses > 0 ? reviewId : null }] : [];
+        if (statement.includes('v2.owner_reviews')) {
+          const current = setup === 'run' ? runTicket : ticket;
+          return parameters?.[2] === current.reviewId ? [{ body: current, consumed: responses > 0 ? current.reviewId : null }] : [];
+        }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
           scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered', workflow_sequence: 3,
@@ -294,10 +304,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   t.mock.method(Connection.prototype, 'ensureConnected', () => Promise.resolve());
   t.mock.method(GoalIngress.prototype, 'wake', () => Promise.resolve('sent'));
   t.mock.method(GoalIngress.prototype, 'submit', (_context: unknown, command: unknown) => {
-    if (setup === 'review') {
+    if (setup === 'review' || setup === 'run') {
       assert.ok(command && typeof command === 'object');
-      assert.partialDeepStrictEqual(command, { kind: 'respond_owner_review', reviewId,
-        planDigest: approval.planDigest, response: { kind: 'approve' } });
+      assert.partialDeepStrictEqual(command, { kind: 'respond_owner_review', reviewId: setup === 'run' ? runDecision.reviewId : reviewId,
+        planDigest: approval.planDigest, response: { kind: setup === 'run' ? 'run' : 'approve' } });
       responses++;
       return Promise.resolve({ event: { kind: 'approval' } });
     }
@@ -385,6 +395,37 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     review: () => runPilotDispatch(deployment, host, ['review', path.goalId]),
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
       ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),
+    runDecision,
+    async runCli() {
+      const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
+      const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
+        scope: gogo, environmentId: config.environmentId, policyDigest: deployment.policyDigest,
+        sessionId: ownerContext.sessionId, expiresAt: runDecision.expiresAt };
+      const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), ownerKey.privateKey).toString('base64url');
+      const proofFile = await files.file('dispatch-owner.json', JSON.stringify({ claims, signature }));
+      const { database, custody, inventory } = files.config;
+      const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
+        identities: { ...deployment.identities, owner: { ...deployment.identities.owner, proofFile } } }));
+      await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
+      t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(Object.assign(new EventEmitter(), {
+        release() {},
+        query(statement: string, args?: unknown[]) {
+          const member = { scope_id: scopeKey(gogo), actor_id: owner.actorId, principal_id: owner.principalId,
+            role: 'owner', epoch, active: true, purposes: ['command', 'owner-review'], privileges: ['command', 'goal_read'],
+            environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
+          const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
+            : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
+              pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
+            : statement.includes('v2.lock_open_gate(') ? [{ ready: true }]
+            : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
+            : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
+          return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
+        },
+      })));
+      return (signature: string) => runPilotCli(
+        ['run', file, runDecision.goalId, runDecision.reviewId, runDecision.planDigest, runDecision.expiresAt, signature],
+        files.testPinPath);
+    },
     endPilot: () => runPilotDispatch(deployment, host, ['revoke', path.goalId, repositoryId]),
     revoke: () => { revoked = true; }, revokeOnClaim: () => { revokeAfterClaim = true; },
     goals: () => goals, claimCount: () => Number(Boolean(saved)), responses: () => responses, create,

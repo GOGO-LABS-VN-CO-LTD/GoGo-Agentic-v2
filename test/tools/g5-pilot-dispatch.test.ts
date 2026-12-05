@@ -555,3 +555,19 @@ void test('Fable F-03 review output strips callback data', async t => {
   });
   assert.deepEqual((card as { buttons: unknown }).buttons, [{ kind: 'approve', label: 'Approve' }]);
 });
+
+void test('#365 pilot dispatch accepts a separately signed Owner Run once', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  const signature = signed({ ...pilot.runDecision, action: 'run' });
+  assert.deepEqual(await run(signature), { event: { kind: 'approval' } });
+  assert.equal(pilot.responses(), 1);
+  await assert.rejects(run(signature), { message: 'owner_review_unavailable_or_consumed' });
+});
+
+void test('#365 pilot dispatch rejects an Approve signature for a Run card', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
+  assert.equal(pilot.responses(), 0);
+});

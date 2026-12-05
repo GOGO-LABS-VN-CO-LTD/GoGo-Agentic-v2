@@ -5,7 +5,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
@@ -190,10 +190,11 @@ void test('GOGO-82 a supervisor step that cannot start reports its name and exit
   assert.throws(() => guestResult(fixture.sha, checkGate, fixture.status(), ''), /did not confirm/);
 });
 
-function gateFixtureInput(head: string): ReturnType<typeof gateInput> {
+function gateFixtureInput(head: string, slot = 'v2'): ReturnType<typeof gateInput> {
   const policyText = readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8');
   const policy = policySchema.parse(JSON.parse(policyText));
-  const roster = selectRoster(policy, 'v2');
+  const scope = slot === 'v2' ? 'v2' : 'full';
+  const roster = selectRoster(policy, scope);
   const policyDigest = hash(policyText);
   const revision = 'a'.repeat(40);
   const request: ReturnType<typeof gateInput>['request'] = {
@@ -201,29 +202,29 @@ function gateFixtureInput(head: string): ReturnType<typeof gateInput> {
     binding: {
       repositoryId: 1, pullRequest: 230, target: 'develop', baseSha: revision, mergeBaseSha: revision,
       candidateSha: head, policySha: revision, policyVersion: policy.version, policyDigest,
-      targetDigest: policyDigest, proposedDigest: policyDigest, policyChanged: false, scope: 'v2',
+      targetDigest: policyDigest, proposedDigest: policyDigest, policyChanged: false, scope,
       rosterDigest: rosterDigest(roster),
     },
   };
   return {
-    request, slot: 'v2', record: {
+    request, slot, record: {
       executor: { runId: 2, attempt: 1 }, requestArtifact: {
         ...request.controller, artifactId: 1, contentDigest: hash(JSON.stringify(request)),
-      }, nonce: request.nonce, checkRunId: 1, slot: 'v2',
+      }, nonce: request.nonce, checkRunId: 1, slot,
     },
   };
 }
 
-function runGateFixture(dir: string, destination: string, head: string, fixture: object, readGuest: string) {
+function runGateFixture(dir: string, destination: string, head: string, fixture: object, readGuest: string, slot = 'v2') {
   return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', [
     'import assert from "node:assert/strict";',
     'import { readFileSync } from "node:fs";',
-    `import { runGate, captureGuestTap } from ${JSON.stringify(gate.href)};`,
+    `import { runGate, captureGuestTap, systemHost } from ${JSON.stringify(gate.href)};`,
     'const { input, fixture } = JSON.parse(readFileSync(0, "utf8"));',
     `runGate(process.argv[1], () => input, request => ${readGuest});`,
   ].join('\n'), destination], {
     cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}` },
-    input: JSON.stringify({ input: gateFixtureInput(head), fixture }), encoding: 'utf8', timeout: 15_000,
+    input: JSON.stringify({ input: gateFixtureInput(head, slot), fixture }), encoding: 'utf8', timeout: 15_000,
   });
 }
 
@@ -258,9 +259,111 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
       '({ head: request.binding.candidateSha, status: fixture.status, tap: fixture.tap })');
     assert.ifError(executor.error);
     assert.equal(executor.status, 1, entry.name);
-    assert.equal(existsSync(destination), false, entry.name);
+    assert.equal(existsSync(join(destination, 'manifest.json')), false, entry.name);
+    assert.equal(existsSync(join(destination, 'failure', 'manifest.json')), entry.expected === diagnostic, entry.name);
     assert.equal(executor.stdout, '', entry.name);
     assert.equal(executor.stderr, `${entry.expected}\n`, entry.name);
+  }
+});
+
+const pgSlot = 'integration-postgres-b';
+const pgTitle = 'PostgreSQL G5 cancellation and publication';
+const pgCase = '#288 G5 publication via worker entry and Owner CLI: two-workers';
+
+void test('#320 failed TAP reaches a separate exact-head receipt through runGate', t => {
+  const dir = scratch(t);
+  const head = 'b'.repeat(40);
+  const destination = join(dir, 'record');
+  const tap = [
+    'TAP version 13',
+    '# Subtest: another suite',
+    '    not ok 1 - OtherPrivateCase42',
+    '    1..1',
+    'not ok 1 - another suite',
+    `# Subtest: ${pgTitle}`,
+    '    not ok 1 - expected failure # TODO pending fix',
+    '      ---',
+    "      failureType: 'hookFailed'",
+    '      ...',
+    '    # Subtest: nested suite',
+    '        not ok 1 - nested case',
+    '        1..1',
+    `    not ok 2 - ${pgCase}`,
+    '      ---',
+    "      failureType: 'testCodeFailure'",
+    '      error: PrivateError42',
+    '      ...',
+    '    not ok 3 - AnotherPrivateCase42',
+    '    1..3',
+    `not ok 2 - ${pgTitle}`,
+    '# tests 7',
+    '# pass 0',
+    '# fail 6',
+    '# skipped 0',
+    '# todo 1',
+    '',
+  ].join('\n');
+  const result = runGateFixture(dir, destination, head, { tap },
+    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: Buffer.from(fixture.tap) })', pgSlot);
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(existsSync(join(destination, 'manifest.json')), false);
+  assert.equal(existsSync(join(destination, 'failure', 'manifest.json')), true, result.stderr);
+  const text = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
+  assert.deepEqual(failureReceiptSchema.parse(JSON.parse(text)).diagnostic, {
+    slot: pgSlot, step: 'gate', exit: 1, ordinal: 2, name: pgCase, failureType: 'testCodeFailure',
+    pass: 0, fail: 6, skip: 0, tapBytes: Buffer.byteLength(tap),
+  });
+  assert.match(result.stderr, /"ordinal":2.*"failureType":"testCodeFailure"/);
+  assert.doesNotMatch(result.stdout + result.stderr + text, /PrivateError42|AnotherPrivateCase42|OtherPrivateCase42|nested case/);
+});
+
+void test('#320 QEMU exit 0 preserves supervisor failure and bounded TAP evidence', t => {
+  const dir = scratch(t);
+  const head = 'b'.repeat(40);
+  const header = `TAP version 13\n# Subtest: ${pgTitle}\n`;
+  const unknown = {
+    ordinal: 'unknown', name: 'unknown', failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown',
+  };
+  const green = Buffer.from(header + Array.from({ length: 11 }, (_, index) => `    ok ${index + 1} - case ${index + 1}\n`).join('') +
+    `    1..11\nok 1 - ${pgTitle}\n# tests 12\n# pass 12\n# fail 0\n# skipped 0\n# todo 0\n`);
+  const truncated = Buffer.from(header + `    not ok 1 - ${pgCase}\n      ---\n      failureTy`);
+  const unsafe = Buffer.concat([
+    Buffer.from(header + '    not ok 1 - SecretAlpha739\x1b'),
+    Buffer.from([255]),
+    Buffer.from('\n      ---\n      failureType: SecretType531\n      error: |-\n' +
+      "          failureType: 'hookFailed'\n          not ok 1 - SecretYaml918\n      ...\n" +
+      `    1..1\nnot ok 1 - ${pgTitle}\n# pass 0\n# fail 2\n# skipped 0\n# fail 3\n`),
+  ]);
+  const cases = [
+    { tap: green, status: '0', measured: head },
+    { tap: green, status: 'fail:gate:1', measured: head, details: { ...unknown, pass: 12, fail: 0, skip: 0 } },
+    { tap: truncated, status: 'fail:gate:1', measured: head, details: { ...unknown, ordinal: 1, name: pgCase } },
+    { tap: unsafe, status: 'fail:gate:1', measured: head, details: { ...unknown, ordinal: 1 } },
+    { tap: unsafe, status: 'fail:gate:1', measured: 'c'.repeat(40) },
+  ];
+  for (const [index, scenario] of cases.entries()) {
+    const destination = join(dir, `record-${index}`);
+    installCommand(dir, 'qemu-system-x86_64', [
+      `#!${process.execPath}`, 'const fs = require("node:fs");',
+      `fs.writeFileSync(1, Buffer.from(${JSON.stringify(scenario.tap.toString('base64'))}, 'base64'));`,
+      'fs.writeFileSync(2, "SecretStderr135");',
+      `fs.writeFileSync('status', ${JSON.stringify(`admission-v1 ${scenario.measured} ${scenario.status}\n`)});`,
+    ].join('\n'));
+    const result = runGateFixture(dir, destination, head, {}, `({
+      head: request.binding.candidateSha, tap: systemHost.boot(process.cwd()), status: readFileSync('status', 'utf8')
+    })`, pgSlot);
+    assert.ifError(result.error);
+    assert.match(result.stderr, /outcome=success .* exitStatus=0/);
+    assert.equal(result.status, scenario.status === '0' ? 0 : 1, result.stderr);
+    assert.equal(existsSync(join(destination, 'manifest.json')), scenario.status === '0');
+    const path = join(destination, 'failure', 'manifest.json');
+    assert.equal(existsSync(path), !!scenario.details, result.stderr);
+    const receipt = scenario.details ? readFileSync(path, 'utf8') : '';
+    if (scenario.details) assert.deepEqual(failureReceiptSchema.parse(JSON.parse(receipt)).diagnostic, {
+      slot: pgSlot, step: 'gate', exit: 1, ...scenario.details, tapBytes: scenario.tap.length,
+    });
+    assert.doesNotMatch(result.stdout + result.stderr + receipt, /Secret(?:Alpha|Type|Yaml|Stderr)\d+/);
   }
 });
 

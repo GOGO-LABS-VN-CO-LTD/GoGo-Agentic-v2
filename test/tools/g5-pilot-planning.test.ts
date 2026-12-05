@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
+import { syncBuiltinESMExports } from 'node:module';
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { canonicalDigest, planBytes, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
+import '../../src/entry/g5-pilot-planning-services.ts';
+import { pilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotPlanningHost } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { createPilotPlanning, parsePilotDraft, readPilotOpenRouterKey, requirePilotCandidate } from '../../src/entry/g5-pilot-planning.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { launcherTool } from '../../src/reasoning/routes.ts';
+import { pilotAdmissionKeys, pilotExecutionProbeIO, pilotPlanningHostIO } from '../fixtures/g5-planning-host.ts';
 import { authenticate, gogo, grant, hash, owner, planAuthority, planPath, start, end, worker } from '../contracts/fixtures.ts';
 
 void test('pilot draft parser rejects additional properties and alternative plans', () => {
@@ -138,4 +142,96 @@ void test('planner credential requires private directory, private file and the s
   const publicKey = join(publicDirectory, 'key');
   await writeFile(publicKey, canary, { mode: 0o600 });
   await assert.rejects(readPilotOpenRouterKey(publicKey, []), /planner_credential/u);
+});
+
+void test('#365 F-03 admission fixture credentials survive the root-owned gate ancestors', async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'g5-admission-keys-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const gateDirectory = join(home, 'gate');
+  await mkdir(gateDirectory, { mode: 0o700 });
+  const keys = await pilotAdmissionKeys(home);
+  pilotPlanningHostIO(t.mock, join(gateDirectory, 'switch'), home);
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(await readPilotOpenRouterKey(keys.openrouter, []), 'pilot_credential');
+  assert.equal(await readPilotOpenRouterKey(keys.artifact, []), Buffer.alloc(32, 71).toString('base64url'));
+});
+
+void test('#365 F-01 production planning requires live execution daemon readback before ordered admission', async t => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-route-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const gateDirectory = join(directory, 'operator');
+  await mkdir(gateDirectory);
+  const gate = join(gateDirectory, 'gate');
+  await writeFile(gate, 'open');
+  pilotPlanningHostIO(t.mock, gate);
+  let liveDaemon: string | undefined = 'execution';
+  pilotExecutionProbeIO(t.mock, () => liveDaemon);
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const env = {
+    G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: gate, G5_PILOT_CLAUDE_TOKEN: gate,
+    G5_PILOT_ARTIFACT_KEY: gate, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-key', G5_PILOT_WINDOW: 'pilot',
+    G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
+    G5_PILOT_COLIMA_BINARY: process.execPath, G5_PILOT_DOCKER_BINARY: process.execPath,
+    G5_PILOT_CRITIC_DAEMON: 'critic', G5_DAEMON_ID: 'execution',
+    G5_PILOT_CRITIC_IMAGE: 'sha256:' + hash, G5_PILOT_EGRESS_IMAGE: 'sha256:' + hash,
+    G5_PILOT_EGRESS_PREFIX: 'pilot',
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const workspace = join(directory, 'workspace');
+  await mkdir(workspace);
+  const { plan } = planAuthority();
+  const approval = { version: 1, canonicalizationVersion: 1, path: plan.path, taskId: null, approvalId: 'pilot-approval',
+    commandId: 'approve', decidedAt: start, authorization: { grantId: 'approval', revision: 1, revokeEpoch: 0 },
+    owner, decision: 'approve', planDigest: planDigest(plan), scopeEpoch: plan.scopeEpoch, planRevision: plan.revision,
+    effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest } as const;
+  const route = { environmentId: 'dev', path: plan.path, planDigest: approval.planDigest,
+    scopeEpoch: plan.scopeEpoch, taskId: plan.tasks[0]!.path.taskId, daemonId: 'execution', busy: false };
+  let snapshot: typeof route | undefined = route;
+  let committed = true;
+  let routeError = false;
+  const host = {
+    scope: gogo, environmentId: 'dev', plan: plan.path, builderGrants: [],
+    plannerGrants: { 'effect.preplan_read': undefined, 'evidence.read': undefined, 'evidence.export': undefined },
+    brief: { runId: 'pilot', content: 'pilot\n', file: 'g5-proof.txt', baseSha: 'b'.repeat(40),
+      repositoryId: plan.tasks[0]!.repositoryId, createdAt: start, expiresAt: end, owner: approval.owner },
+    briefCurrent: () => Promise.resolve(true), approvalCurrent: () => Promise.resolve(committed),
+    grant: () => assert.fail('unexpected grant lookup'), principal: () => assert.fail('unexpected principal lookup'),
+    custody: { tenantRoot: workspace, worktreeRoot: workspace, repository: workspace,
+      provision: () => Promise.resolve({ connect: () => assert.fail('artifact access'), end: () => Promise.resolve() }),
+      notify: () => assert.fail('unexpected notice') },
+    readExecutionRoute: () => routeError ? Promise.reject(new Error('scheduler readback unavailable')) : Promise.resolve(snapshot),
+  } satisfies PilotPlanningHost & { readExecutionRoute(): Promise<typeof snapshot> };
+  const { authority } = await pilotPlanningServices(host);
+  const read = () => authority.reviewExecution(plan.path, plan, approval);
+  assert.equal(await read(), 'eligible');
+  liveDaemon = undefined;
+  assert.equal(await read(), 'blocked');
+  assert.equal(await authority.reviewExecutionAtDecision?.(plan.path, plan, approval), 'blocked');
+  liveDaemon = 'other-daemon';
+  assert.equal(await read(), 'blocked');
+  liveDaemon = 'execution';
+  snapshot = { ...route, busy: true };
+  assert.equal(await read(), 'queued');
+  snapshot = undefined;
+  assert.equal(await read(), 'blocked');
+  for (const mismatch of [{ planDigest: hash }, { daemonId: 'critic' }]) {
+    snapshot = { ...route, ...mismatch };
+    assert.equal(await read(), 'blocked');
+  }
+  snapshot = route;
+  routeError = true;
+  assert.equal(await read(), 'blocked');
+  routeError = false;
+  committed = false;
+  assert.equal(await read(), 'blocked');
+  assert.equal(await authority.reviewExecutionAtDecision?.(plan.path, plan, approval), 'eligible');
 });

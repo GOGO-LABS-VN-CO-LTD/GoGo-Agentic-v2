@@ -1,5 +1,5 @@
 import type { z } from 'zod';
-import type { Approval } from '../contracts/domain.ts';
+import type { Approval, PlanVersion } from '../contracts/domain.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { ExecutionIsolationSchema, PlanPath, Product } from '../contracts/scope.ts';
@@ -36,7 +36,8 @@ export type PilotAttemptPorts = {
 type PilotAuthorities = {
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;
-  authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>> & {
+  authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>>
+    & Pick<CommandAuthority, 'reviewExecutionAtDecision'> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
   };
   planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;
@@ -80,6 +81,16 @@ export type PilotDispatchHost = PilotCustodyHost & {
   issuerSignature: NonNullable<PilotAttemptPorts['sign']>;
 };
 
+export type PilotExecutionRoute = {
+  environmentId: string;
+  path: PlanPath;
+  planDigest: string;
+  scopeEpoch: number;
+  taskId: string;
+  daemonId: string;
+  busy: boolean;
+};
+
 export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'> & {
   brief: PilotBrief;
   builderGrants: readonly DirectGrant[];
@@ -92,6 +103,7 @@ export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId
   briefCurrent(): Promise<boolean>;
   grant: IngressPolicy['grant'];
   approvalCurrent(approval: Approval): Promise<boolean>;
+  readExecutionRoute?(plan: PlanVersion): Promise<PilotExecutionRoute | undefined>;
   principal(context: TenantContext): { broker: Pick<ConnectionBroker, 'run'>; gate: EffectsPolicy['gate'] & IngressPolicy['gate'] };
 };
 

@@ -45,6 +45,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
@@ -298,9 +299,157 @@ export const pilotCriticCases = {
   'critic-relay': ['relay', 'workflow_notice_inbox', 0, 0, 0, 1],
 } as const;
 
+export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
+type AdmissionCase = (typeof pilotAdmissionCases)[number];
+type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
+
+async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
+  beforeInsert?: (tx: Sql) => Promise<void>) {
+  const scope = scopeKey(config.scope);
+  const path = pilotPlanPath(config, 'earlier-pilot');
+  const competing = PlanVersionSchema.parse({ ...plan, path,
+    tasks: plan.tasks.map(task => ({ ...task, path: { ...path, taskId: task.path.taskId } })) });
+  const digest = planDigest(competing);
+  const { subject } = config.identities.owner;
+  const goal = { path: { scope: path.scope, goalId: path.goalId }, owner: subject, environmentId: config.environmentId };
+  const keys = [scope, path.goalId, path.planId];
+  const taskId = competing.tasks[0]!.path.taskId;
+  await withConnection(admin, sql => transaction(sql, async tx => {
+    await beforeInsert?.(tx);
+    await tx.query(`INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)`,
+      [scope, path.goalId, subject.principalId, subject.actorId, goal]);
+    await tx.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, competing.revision, digest, competing, planBytes(competing)]);
+    await tx.query('INSERT INTO v2.plan_tasks VALUES ($1,$2,$3,$4)', [...keys, taskId]);
+    const event = { path: goal.path, commandId: 'earlier-approve', eventId: 'earlier-approve-event', sequence: 1 };
+    await tx.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [scope, path.goalId, event.commandId, event.eventId, subject.actorId, subject.principalId, canonicalDigest(event), event]);
+    await tx.query(`INSERT INTO v2.outbox (scope_id,goal_id,sequence,command_id,event_id,body)
+      VALUES ($1,$2,1,$3,$4,$5)`, [scope, path.goalId, event.commandId, event.eventId, event]);
+    await tx.query(`INSERT INTO v2.approvals
+      (scope_id,goal_id,plan_id,task_id,approval_id,callback_id,command_id,plan_digest,decision_sequence,body)
+      VALUES ($1,$2,$3,NULL,$4,$4,$5,$6,1,$7)`, [...keys, 'earlier-approval', event.commandId, digest,
+      { path, approvalId: 'earlier-approval', commandId: event.commandId, planDigest: digest, decision: 'approve' }]);
+    await tx.query(`INSERT INTO v2.scheduler_claims
+      (scope_id,goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,request_id)
+      VALUES ($1,$2,$3,$4,$5,$6,'earlier-approval','earlier-request')`, [...keys, taskId, digest, plan.scopeEpoch]);
+  }));
+  return () => withConnection(admin, sql => sql.query("UPDATE v2.scheduler_claims SET disposition='abandoned' WHERE scope_id=$1 AND request_id='earlier-request'", [scope]));
+}
+
+async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config: PilotConfig, admin: ConnectionPool,
+  query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>, ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
+  grantId: string) {
+  const prepared = receipt.parse(await cli('prepare'));
+  const path = prepared.taskPath;
+  const keys = [scopeKey(path.scope), path.goalId];
+  const state = async () => (await query(`SELECT h.admission_open,h.workflow_phase,
+    (SELECT count(*)::int FROM v2.approvals a WHERE (a.scope_id,a.goal_id)=(h.scope_id,h.goal_id)) AS approvals,
+    (SELECT count(*)::int FROM v2.owner_run_requirements r WHERE (r.scope_id,r.goal_id)=(h.scope_id,h.goal_id)) AS runs,
+    (SELECT count(*)::int FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id)=(h.scope_id,h.goal_id)) AS claims
+    FROM v2.goal_heads h WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0];
+  const cardSchema = z.object({ reviewId: z.uuid(), planDigest: digest, buttons: z.array(z.object({ kind: z.string() })) });
+  const review = async () => cardSchema.parse(await cli('review', path.goalId));
+  const signCard = (card: z.infer<typeof cardSchema>, run = false) => {
+    const claims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: card.planDigest,
+      expiresAt: new Date(Date.now() + 120_000).toISOString(), ...(run && { action: 'run' }) };
+    return [claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt,
+      sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), ownerKey).toString('base64url')];
+  };
+  const queued = mode === 'queued';
+  const release = queued ? await occupyPilotRoute(admin, config,
+    PlanVersionSchema.parse((await query('SELECT body FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', keys)).rows[0]?.body))
+    : undefined;
+  const card = await review();
+  assert.equal(card.planDigest, prepared.planDigest);
+  const eventSchema = z.object({ event: z.object({ sequence: revision, reference: z.object({ evidenceId: id }) }) });
+  const approved = eventSchema.parse(await cli('approve', ...signCard(card)));
+  const approvalId = approved.event.reference.evidenceId;
+  assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: queued ? 1 : 0, claims: 0, admission_open: false });
+  const committed = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2)', keys)).rows[0]?.body);
+  assert.partialDeepStrictEqual(committed, { approvalId, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch });
+  const requestId = 'pilot-admission-claim';
+  const claim = () => cli('await-claim', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId);
+  const runCard = () => cli('run-card', path.goalId, approvalId);
+  let authorizedAt = approved.event.sequence;
+  if (release) {
+    await release();
+    await assert.rejects(claim, /BLOCKED ordered_admission_pending/u);
+    const { card: fresh } = z.object({
+      status: z.literal('signature_required'), approvalId: z.literal(approvalId), card: cardSchema,
+    }).parse(await runCard());
+    assert.notEqual(fresh.reviewId, card.reviewId);
+    assert.equal(fresh.planDigest, prepared.planDigest);
+    assert.ok(fresh.buttons.some(button => button.kind === 'run'));
+    assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
+    await assert.rejects(cli('run', ...signCard(fresh)), /BLOCKED owner_approval_signature/u);
+    const signed = signCard(fresh, true);
+    authorizedAt = eventSchema.parse(await cli('run', ...signed)).event.sequence;
+    assert.ok(authorizedAt > approved.event.sequence);
+    await assert.rejects(cli('run', ...signed), /denied [a-f0-9]{64}|owner_review_unavailable_or_consumed/u);
+    assert.deepEqual(await runCard(), { status: 'confirmed', approvalId });
+    assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
+  }
+  if (mode === 'revoked' || mode === 'fenced') {
+    if (mode === 'revoked') {
+      await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2', [keys[0], grantId]);
+      await assert.rejects(claim, /BLOCKED workflow_fenced/u);
+      const { rows: [head] } = await query(`SELECT workflow_fenced, workflow_block->>'reason' AS reason
+        FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys);
+      assert.deepEqual(head, { workflow_fenced: true, reason: 'GOAL_AUTHORITY_REVOKED' });
+    } else {
+      await query('UPDATE v2.goal_heads SET workflow_fenced=true WHERE (scope_id,goal_id)=($1,$2)', keys);
+      await assert.rejects(claim, /BLOCKED workflow_fenced/u);
+    }
+    assert.partialDeepStrictEqual(await state(), { approvals: 1, claims: 0, admission_open: false });
+    t.diagnostic(`approve → ${mode} → 0 claims`);
+    return;
+  }
+  const expected = { path, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, requestId, admitted: true };
+  if (mode === 'ready') {
+    assert.deepEqual(await runCard(), { status: 'not_required', approvalId });
+    // Let ordered admission open while the scheduler cannot take its turn.
+    let pending: Promise<unknown> | undefined;
+    const releaseLateClaim = await occupyPilotRoute(admin, config,
+      PlanVersionSchema.parse((await query('SELECT body FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', keys)).rows[0]?.body),
+      async tx => {
+        await tx.query('INSERT INTO v2.scheduler_turns(scope_id) VALUES ($1) ON CONFLICT DO NOTHING', [keys[0]]);
+        await tx.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [keys[0]]);
+        const started = claim();
+        pending = started;
+        await waitForCondition(t.signal, async () => {
+          const { rows: [head] } = await tx.query(`SELECT admission_open AND workflow_sequence=sequence AS ready
+            FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys);
+          return head?.ready === true;
+        }, 100, started.then(() => assert.fail('claim finished while the scheduler turn was locked')));
+      });
+    assert.ok(pending);
+    await assert.rejects(pending, /BLOCKED scheduler_claim/u);
+    assert.partialDeepStrictEqual(await state(), { admission_open: true, claims: 0 });
+    await releaseLateClaim();
+  }
+  assert.deepEqual(await claim(), expected);
+  assert.deepEqual(await claim(), expected);
+  assert.partialDeepStrictEqual(await state(), { workflow_phase: 'executing', admission_open: true, claims: 1 });
+  const admission = (await query(`SELECT sequence::int FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+    AND workflow_control->>'kind'='admitted' AND workflow_control->>'approvalId'=$3`, [...keys, approvalId])).rows;
+  assert.equal(admission.length, 1);
+  assert.ok(revision.parse(admission[0]?.sequence) > authorizedAt);
+  assert.deepEqual((await query(`SELECT task_id,approval_id,plan_digest,scope_epoch::int,request_id FROM v2.scheduler_claims
+    WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows,
+  [{ task_id: path.taskId, approval_id: approvalId, plan_digest: prepared.planDigest,
+    scope_epoch: prepared.scopeEpoch, request_id: requestId }]);
+  t.diagnostic(`approve → ${queued ? 'Run → ' : ''}ordered admission → 1 claim (same requestId replay)`);
+}
+
+export function g5PilotAdmissionCase(t: TestContext, mode: AdmissionCase) {
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, mode);
+}
+
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -381,7 +530,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     };
     const critic = planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
-    if (planner) {
+    if (planner || admission) {
       const tool = { kind: 'tool', scope: config.scope, resourceId: 'reasoning-launcher-openrouter' } as const;
       const brain = { kind: 'brain', scope: config.scope, resourceId: plannerBrain } as const;
       for (const [operation, grant] of Object.entries({
@@ -389,7 +538,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         'evidence.read': makeGrant('pilot-brief-read', worker.subject, 'read', 'reason', brain),
         'evidence.export': makeGrant('pilot-brief-export', worker.subject, 'export', 'verify', brain),
       })) callerGrants[operation] = { ...grant, capability: { ...grant.capability, exportAllowed: operation !== 'evidence.read' } };
-      if (critic) {
+      if (critic || admission) {
         const resource = { ...tool, resourceId: 'reasoning-launcher-claude' };
         const grant = makeGrant('pilot-critic', worker.subject, 'read', 'reason', resource, resource.resourceId);
         callerGrants.criticPreplanRead = { ...grant, capability: { ...grant.capability, exportAllowed: true } };
@@ -420,7 +569,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const wrapperEnv: NodeJS.ProcessEnv = {};
     if (production) {
       const entry = await realpath(productionPreload);
-      const services = await realpath(preload);
+      const services = await realpath(admission ? 'test/integration/fixtures/g5-admission-planning-preload.ts' : preload);
       Object.assign(wrapperEnv, {
         G5_DISPATCH_PRELOAD: entry, G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)),
         G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)),
@@ -441,6 +590,29 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         Object.assign(wrapperEnv, { PATH: bin + ':' + process.env.PATH, G5_TEST_NODE: process.execPath,
           G5_TEST_INVENTORY_PIN: files.testPinPath });
       }
+    }
+    if (admission) {
+      const runtimeHome = await realpath(ownerDirectory);
+      const profile = join(runtimeHome, '.colima', 'g5rt');
+      const gateDirectory = join(runtimeHome, 'gate');
+      await mkdir(profile, { recursive: true, mode: 0o700 });
+      await mkdir(gateDirectory, { mode: 0o700 });
+      const gate = join(gateDirectory, 'switch');
+      const { openrouter, artifact } = await pilotAdmissionKeys(runtimeHome);
+      const colima = join(runtimeHome, 'mountinfo');
+      await writeFile(gate, 'open', { mode: 0o644 });
+      await writeFile(join(profile, 'docker.sock'), '', { mode: 0o600 });
+      await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
+      Object.assign(env, {
+        G5_TEST_ADMISSION_HOME: runtimeHome,
+        G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
+        G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: 'pilot',
+        G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
+        G5_PILOT_COLIMA_BINARY: colima, G5_PILOT_DOCKER_BINARY: colima,
+        G5_PILOT_CRITIC_DAEMON: 'critic', G5_DAEMON_ID: attempt.daemonId,
+        G5_PILOT_CRITIC_IMAGE: 'sha256:' + hash, G5_PILOT_EGRESS_IMAGE: 'sha256:' + hash,
+        G5_PILOT_EGRESS_PREFIX: 'pilot',
+      });
     }
     let activePlannerProcess: ReturnType<typeof exec>['child'] | undefined;
     const invokeWithSignal = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
@@ -490,7 +662,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs']::v2.id[],
           privileges=ARRAY['command','dispatch','jobs'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
         for (const grant of [approval, ...Object.values(callerGrants)]) await storeGrant(sql, grant, reviewer.context);
-        if (planner && await pilotPlannerModuleAvailable()) {
+        if (admission || (planner && await pilotPlannerModuleAvailable())) {
           const { pilotBriefEvidence } = await import('../../src/entry/g5-pilot-planning.ts');
           const artifact = pilotBriefEvidence(path, { runId, content: runId + '\n', file: 'g5-proof.txt', baseSha,
             repositoryId: workspaceEntry({ scope: path.scope, repository, ref: 'refs/heads/main', tenantRoot, worktreeRoot,
@@ -527,7 +699,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)',
             [key, manifest.manifestId, manifest.manifestVersion, canonicalDigest(manifest), manifest]);
           await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', [key, manifest.manifestId, manifest.manifestVersion]);
-          if (critic) {
+          if (critic || admission) {
             const criticCapability = callerGrants.criticPreplanRead!.capability;
             const criticManifest = { ...manifest, capability: criticCapability,
               manifestId: criticCapability.capabilityId, destination: 'claude' };
@@ -537,11 +709,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               [key, criticManifest.manifestId, criticManifest.manifestVersion]);
           }
           await sql.query(`INSERT INTO v2.reasoning_windows (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
-            VALUES ($1,'pilot',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',$2,425984,'g3')`, [key, critic ? 5 : 1]);
+            VALUES ($1,'pilot',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',$2,425984,'g3')`, [key, critic || admission ? 5 : 1]);
         }
 
       });
 
+      if (admission) {
+        await verifyPilotAdmission(t, admission, config, admin, query, cli, files.ownerKey.privateKey, approval.grantId);
+        return;
+      }
       if (production) {
         await assert.rejects(exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
           files.testPinPath, 'prepare', configPath], { signal: t.signal }), /BLOCKED deployment_adapters/u);

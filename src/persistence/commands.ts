@@ -113,6 +113,8 @@ export type CommandAuthority = {
   resolveAdmissionAncestors?(context: TenantContext, grant: Extract<Grant, { kind: 'delegated' }>, live: PlanAuthority): Promise<readonly Grant[]>;
   // Trusted scheduler/readback owns the headless cap, slot and Goal-topic facts.
   reviewExecution?(path: GoalPath, plan: PlanVersion, approval: Approval): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
+  // Approval and its live grant were checked inside the decision transaction.
+  reviewExecutionAtDecision?: NonNullable<CommandAuthority['reviewExecution']>;
   resolveCheckpoint?(context: TenantContext, checkpointId: string, live: PlanAuthority): Promise<{
     state: z.infer<typeof ReasoningAuthoritySchema>;
     artifactBrainId: string;
@@ -367,7 +369,7 @@ export async function latestPlanDecision(sql: Sql, path: PlanPath) {
   return row ? ApprovalSchema.parse(row.body) : null;
 }
 
-async function runConfirmation(sql: Sql, approval: Approval) {
+export async function runConfirmation(sql: Sql, approval: Approval) {
   const { rows } = await sql.query(`SELECT body->>'kind' AS kind, body->>'runRequired' AS required
     FROM v2.owner_review_responses WHERE (scope_id,goal_id)=($1,$2) AND body->>'approvalId'=$3
     UNION ALL SELECT 'approval', 'true' FROM v2.owner_run_requirements WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,
@@ -426,8 +428,10 @@ export class Commands {
     return product && sameScope(product, path.scope) ? { deliveryChannel: 'owner-review' } : {};
   }
 
-  async #reviewExecution(path: GoalPath, plan: PlanVersion, approval: Approval) {
-    const policy = this.authority?.reviewExecution?.bind(this.authority);
+  async #reviewExecution(path: GoalPath, plan: PlanVersion, approval: Approval, atDecision = false) {
+    const authority = this.authority;
+    const atWrite = atDecision ? authority?.reviewExecutionAtDecision?.bind(authority) : undefined;
+    const policy = atWrite ?? authority?.reviewExecution?.bind(authority);
     return policy ? transactionIO(() => policy(path, plan, approval)) : 'blocked';
   }
 
@@ -463,7 +467,7 @@ export class Commands {
       approval.commandId, approval.planDigest, head.sequence + 1, approval]);
     if (result.rowCount !== 1) return deny('decision_callback_replayed');
     if (approval.decision === 'approve' && approval.taskId === null) {
-      const execution = await this.#reviewExecution(command.path, live.plan, approval);
+      const execution = await this.#reviewExecution(command.path, live.plan, approval, true);
       if (execution !== 'eligible') {
         await sql.query('INSERT INTO v2.owner_run_requirements VALUES ($1,$2,$3)', [...keys, approval.approvalId]);
       }

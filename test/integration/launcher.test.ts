@@ -85,7 +85,7 @@ if (canaryLane) void test('Pilot custody canary through the production tool and 
     return record;
   };
   if (canaryLane === 'provider') {
-    await t.test('provider mode refuses the marker before bridge and CLI', async () => {
+    await t.test('provider mode returns a pre-turn auth refusal and drains', async () => {
       const receipt = await launch(() => assert.fail('unexpected canary readiness'));
       assert.equal(receipt.outcome, 'auth');
       assert.equal(receipt.ready, false);

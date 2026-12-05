@@ -34,7 +34,7 @@ export const CredentialInventoryRecordSchema = z.strictObject({
   helperId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentCommand: z.array(z.string().max(200)).min(1).max(32),
-  pilotCriticMode: z.literal('canary').optional(),
+  pilotCriticMode: z.literal('canary').optional(), // Recovery of records from the initial canary implementation.
   dispatched: z.strictObject({ volume: z.boolean(), holder: z.boolean(), helper: z.boolean(), agent: z.boolean() }),
   volumeRemovalWitness: z.literal(true).optional(),
   agentIdentityVerified: z.literal(true).optional(),
@@ -154,6 +154,8 @@ export class CredentialInventory {
 
   write(input: CredentialInventoryRecord, first = false) {
     const record = CredentialInventoryRecordSchema.parse(input);
+    // Keep new records and completed recoveries readable by the original strict v1 reader.
+    if (first || record.phase === 'released') delete record.pilotCriticMode;
     const temporary = join(this.directory, `.${record.slotNonce}.${randomUUID()}.tmp`);
     const descriptor = openSync(temporary, 'wx', 0o600);
     try {

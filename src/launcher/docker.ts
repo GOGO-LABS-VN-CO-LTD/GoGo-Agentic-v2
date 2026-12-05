@@ -653,7 +653,9 @@ export class DockerLauncher {
         && isolated && mounts.length === 1 && exactCapabilities(observed.HostConfig.CapAdd, ['CHOWN'])
       : base && observed?.Config.User === `${AGENT_UID}:${AGENT_UID}` && credentialMount[0]?.RW === false
         && (kind === 'agent' || exactStrings(observed.Config.Entrypoint, ['node']))
-        && (kind === 'agent' ? record.agentIdentityVerified && exactStrings(observed.Config.Cmd, record.agentCommand)
+        // The verified ID binds the immutable command, entrypoint and environment checked before start.
+        && (kind === 'agent' ? record.agentIdentityVerified && record.agentId === found
+            && exactStrings(observed.Config.Cmd, record.agentCommand)
             && (record.pilotCriticMode === undefined || (matchesCriticMode(observed.Config.Env, record.pilotCriticMode)
               && exactStrings(observed.Config.Entrypoint, agentEntrypointCommand)))
           : exactStrings(observed.Config.Cmd, ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', entry, 'credential-hold']))
@@ -909,7 +911,6 @@ export class DockerLauncher {
         leaseId: token.leaseId, leaseEpoch: token.leaseEpoch, tenant: turn.tenant, request: turn.request,
         daemonId: this.config.daemonId, provider, source: login.source, sourceBytes: login.auth.size, imageId: image,
         volumeName, holderName, helperName, holderId: null, helperId: null, agentId: null, agentCommand: command, phase: 'intent',
-        ...(canary && { pilotCriticMode: 'canary' }),
         dispatched: { volume: false, holder: false, helper: false, agent: false },
         verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
       if (await this.#volume(volumeName)) throw failed('credential_volume_exists', undefined, 'identity_unverified');

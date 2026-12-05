@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { readClaudeToken, readPilotClaudeToken, runClaudeWithToken } from '../../src/launcher/claude-token.ts';
 import { DockerLauncher, LauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
-import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL } from '../../src/launcher/pins.ts';
+import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY } from '../../src/launcher/pins.ts';
 import { readCli } from '../../src/reasoning/receipt.ts';
 import { cliArgs } from '../../src/reasoning/routes.ts';
 
@@ -116,6 +116,8 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
   let helperCommand: readonly string[] = [];
   let holderCreated = false;
   let helperCreated = false;
+  let agentCreated = false;
+  let agentRunning = false;
   let criticMode: 'provider' | 'canary' | undefined;
   let inspectedEnv: string[] = [];
   const realAgentEntrypoint = ['/sbin/tini', '--', ...fixtureEntrypoint, 'agent'];
@@ -143,6 +145,9 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     if (args[0] === 'volume' && args[1] === 'rm') volumeCreated = false;
     if (args[0] === 'container' && args[1] === 'inspect') {
       const name = args[2];
+      if (!agentCreated && (name === id || name === `v2-node-${turn.nonce}`)) {
+        return { code: 1, output: '[]', stderr: `Error: No such container: ${name}`, interrupted: false };
+      }
       const egress = name === 'fixture-claude';
       const holder = name === holderId;
       const helper = name === helperId || String(name).startsWith('v2-login-helper-');
@@ -164,7 +169,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
               Driver: 'local', Mode: 'z', RW: false, Propagation: '' },
             { Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
               Driver: 'local', Mode: 'z', RW: false, Propagation: '' }],
-        State: { Running: egress || holder, ExitCode: helper ? 0 : 1, OOMKilled: false },
+        State: { Running: egress || holder || (!helper && agentRunning), ExitCode: helper ? 0 : 1, OOMKilled: false },
         HostConfig: { ReadonlyRootfs: true, NetworkMode: egress ? 'bridge' : 'none', CapDrop: ['ALL'],
           CapAdd: helper ? ['CAP_CHOWN'] : null, SecurityOpt: ['no-new-privileges:true'],
           Memory: egress || (!holder && !helper) ? 536870912 : 0, NanoCpus: 1_000_000_000, PidsLimit: 64,
@@ -194,8 +199,16 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       }
       await writeFile(delivered, Buffer.concat(chunks), { mode: 0o600 });
     }
-    if (args[0] === 'create' && !args.includes('credential-write')) output = id;
+    if (args[0] === 'create' && !args.includes('credential-write')) {
+      agentCreated = true;
+      output = id;
+    }
     if (args[0] === 'start' && args.at(-1) === id) {
+      if (criticMode === 'canary') {
+        agentRunning = true;
+        options?.onStdout?.(Buffer.from(CUSTODY_CANARY_READY));
+        return { code: null, output: CUSTODY_CANARY_READY, interrupted: true };
+      }
       assert.equal(options?.timeout, 45_000, 'provider watchdog');
       if (deliveredName === 'provider-token') {
         const childScript = `
@@ -216,11 +229,16 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     if (args[0] === 'container' && args[1] === 'ls') {
       const filter = args.find(value => value.startsWith('name=')) ?? '';
       output = filter.includes(`v2-login-holder-${turn.nonce}`) && holderCreated ? holderId
-        : filter.includes(`v2-login-helper-${turn.nonce}`) && helperCreated ? helperId : '';
+        : filter.includes(`v2-login-helper-${turn.nonce}`) && helperCreated ? helperId
+        : filter.includes(`v2-node-${turn.nonce}`) && agentCreated ? id : '';
     }
     if (args[0] === 'container' && args[1] === 'rm') {
       if (args[3] === holderId) holderCreated = false;
       if (args[3] === helperId) helperCreated = false;
+      if (args[3] === id) {
+        agentCreated = false;
+        agentRunning = false;
+      }
     }
     return { code: 0, output, interrupted: false };
   };
@@ -283,5 +301,46 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       assert.equal(await prepared.cleanup(), false);
       assert.equal(critic.inventory.read(turn.nonce)?.phase, 'quarantined');
     }
+  });
+
+  await t.test('a ready canary leaves a replayable v1 record if the launcher dies', async () => {
+    criticMode = 'canary';
+    inspectedEnv = [CUSTODY_CANARY_ENV + '=canary'];
+    turn.nonce = randomUUID();
+    volumeCreated = false;
+    holderCreated = false;
+    helperCreated = false;
+    agentCreated = false;
+    await writeFile(file, 'g5-custody-canary-' + 'a'.repeat(64));
+    const credentialState = join(root, turn.nonce);
+    const critic = new DockerLauncher(docker, { ...config, credentialState,
+      pilotCritic: { tenant: turn.tenant, tokenFile: file, forbiddenRoots: [], mode: criticMode } });
+    const prepared = await critic.prepare(turn, 'challenger', '', 'sample');
+    const stop = new AbortController();
+    const result = await prepared.start(attempt, stop.signal, () => stop.abort());
+    assert.equal(result.canaryAttachStopped, true);
+    assert.ok(agentRunning && volumeCreated);
+    const recordFile = turn.nonce + '.json';
+    const saved = await readFile(join(credentialState, recordFile), 'utf8');
+    const record = JSON.parse(saved) as Record<string, unknown>;
+    assert.equal(record.phase, 'agent_start_dispatched');
+    assert.equal(record.agentId, id);
+    assert.equal(record.agentIdentityVerified, true);
+    // Give the recovery launcher only the durable record. The daemon still owns the live objects.
+    const recoveryState = join(root, 'rollback');
+    await mkdir(recoveryState, { mode: 0o700 });
+    await writeFile(join(recoveryState, recordFile), saved, { mode: 0o600 });
+    const rollback = new DockerLauncher(docker, { ...config, credentialState: recoveryState });
+    assert.deepEqual(await rollback.reconcile(), [
+      { provider: 'claude', tenant: turn.tenant, request: turn.request, slotNonce: turn.nonce, released: true },
+    ]);
+    assert.deepEqual(rollback.inventory.read(turn.nonce)?.verifiedRemoval,
+      { agent: true, helper: true, holder: true, volume: true });
+    assert.equal(agentCreated || holderCreated || helperCreated || volumeCreated, false);
+    assert.deepEqual(Object.keys(record).sort(), [
+      'agentCommand', 'agentId', 'agentIdentityVerified', 'attemptId', 'daemonId', 'dispatched', 'helperId', 'helperName',
+      'holderId', 'holderName', 'imageId', 'leaseEpoch', 'leaseId', 'phase', 'provider', 'request', 'revision', 'slotNonce',
+      'source', 'sourceBytes', 'tenant', 'updatedAt', 'verifiedRemoval', 'version', 'volumeName',
+    ], 'the rollback reader accepts only known v1 keys');
   });
 });

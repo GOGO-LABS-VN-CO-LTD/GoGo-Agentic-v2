@@ -33,7 +33,7 @@ const environmentId = 'g5-macmini-pilot';
 const scope = {
   version: 1, kind: 'organization', organizationId: 'gogo-labs', workspaceId: 'agentic-v2', productId: 'g5-sandbox',
 } as const;
-type Restriction = Pick<Operation, 'channels' | 'roles' | 'resourceKinds' | 'purposes'>;
+type Restriction = Pick<Operation, 'channels' | 'roles' | 'resourceKinds' | 'purposes'> & Pick<Partial<Operation>, 'sharedRead'>;
 
 function owner(resourceKinds: Restriction['resourceKinds'], purpose: string): Restriction {
   return { channels: ['cli'], roles: ['owner'], resourceKinds, purposes: [purpose] };
@@ -41,6 +41,10 @@ function owner(resourceKinds: Restriction['resourceKinds'], purpose: string): Re
 
 function worker(resourceKinds: Restriction['resourceKinds'], purpose: string): Restriction {
   return { channels: ['worker'], roles: ['service'], resourceKinds, purposes: [purpose] };
+}
+
+function planningEvidence(purpose: string): Restriction {
+  return { channels: ['cli', 'worker'], roles: ['owner', 'service'], resourceKinds: ['brain'], purposes: [purpose], sharedRead: false };
 }
 
 const allowlist: Partial<Record<OperationId, Restriction>> = {
@@ -52,6 +56,9 @@ const allowlist: Partial<Record<OperationId, Restriction>> = {
   'owner_review.open': owner(['approval'], 'owner-review'),
   'owner_review.respond': owner(['approval'], 'owner-review'),
   'effect.dispatch': worker(['repository'], 'execution'),
+  'effect.preplan_read': worker(['tool'], 'reason'),
+  'evidence.read': planningEvidence('reason'),
+  'evidence.export': planningEvidence('verify'),
   'agent.use': worker(['agent'], 'execution'),
   'grant.issue_root': owner(['agent', 'repository'], 'access-control'),
   'grant.revoke': owner(['agent', 'repository'], 'access-control'),

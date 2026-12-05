@@ -1,5 +1,6 @@
+import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { access, lstat, open, realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { dirname, isAbsolute, normalize, relative, sep } from 'node:path';
 import { z } from 'zod';
@@ -43,12 +44,57 @@ function within(root: string, path: string): boolean {
   return delta === '' || !isAbsolute(delta) && delta !== '..' && !delta.startsWith('..' + sep);
 }
 
+const readOnlyAclRights = new Set([
+  'list', 'search', 'read', 'execute', 'readattr', 'readextattr', 'readsecurity', 'synchronize',
+  'file_inherit', 'directory_inherit', 'limit_inherit', 'only_inherit',
+]);
+
+async function requireCustodyAcl(path: string): Promise<void> {
+  const listing = await new Promise<string>((resolve, reject) => {
+    execFile('/bin/ls', ['-dlenq', path], { env: { LC_ALL: 'C' }, timeout: 2_000 }, (error, stdout, stderr) => {
+      if (error || stderr) reject(new Error('g5_path_custody_required'));
+      else resolve(stdout);
+    });
+  });
+  const [header, ...entries] = listing.trimEnd().split('\n');
+  const mode = /^d[rwxstST-]{9}([ +@]) +\d+ +0 +\d+ +/u.exec(header ?? '');
+  // An xattr marker can hide the ACL marker. Require ACL rows whenever the header is ambiguous.
+  if (!mode || (mode[1] === ' ') !== (entries.length === 0)) throw new Error('g5_path_custody_required');
+  for (const [index, entry] of entries.entries()) {
+    const acl = /^ +(\d+): \S+(?: inherited)? (allow|deny) ([a-z_,]+)$/u.exec(entry);
+    if (!acl || Number(acl[1]) !== index
+        || (acl[2] === 'allow' && !acl[3]!.split(',').every(right => readOnlyAclRights.has(right)))) {
+      throw new Error('g5_path_custody_required');
+    }
+  }
+}
+
+async function requireHomeCustody(home: string): Promise<void> {
+  if (await realpath(home) !== home) throw new Error('g5_path_custody_required');
+  const chain = [home];
+  for (let current = home; current !== sep;) {
+    current = dirname(current);
+    chain.unshift(current);
+  }
+  for (const path of chain) {
+    const stat = await lstat(path);
+    if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) throw new Error('g5_path_custody_required');
+    const writable = await access(path, constants.W_OK).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EACCES') throw error;
+      return false;
+    });
+    if (writable) throw new Error('g5_path_custody_required');
+    await requireCustodyAcl(path);
+  }
+}
+
 // All private state lives under the operator home, outside its sole Colima share.
 export async function privatePath(path: string, home: string, mayCreate = false): Promise<string> {
   if (!isAbsolute(path) || normalize(path) !== path || path === home
       || !within(home, path) || within(home + '/work', path)) throw new Error('g5_private_path_required');
+  await requireHomeCustody(home);
   let current = path;
-  for (;;) {
+  while (current !== home) {
     try {
       const stat = await lstat(current);
       if (await realpath(current) !== current || stat.uid !== uid || (stat.mode & 0o022) !== 0
@@ -56,9 +102,9 @@ export async function privatePath(path: string, home: string, mayCreate = false)
     } catch (error) {
       if (!mayCreate || current !== path || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    if (current === home) return path;
     current = dirname(current);
   }
+  return path;
 }
 
 export async function readPrivateFile(path: string, home: string): Promise<Buffer> {

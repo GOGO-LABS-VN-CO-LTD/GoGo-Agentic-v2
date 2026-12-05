@@ -687,11 +687,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
     if (!await dispatchable()) await control(() => waitFor(dispatchable, 'ordered_admission_pending'));
     const scheduler = new Scheduler(db, checkRepository);
-    const { rememberBlockedPilotClaim, rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
+    const { readReleasedPilotPredecessor, rememberBlockedPilotClaim, rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
     const requestId = await permitted('claim_request_custody', () => rememberClaimRequest(settings, queue, claimRequestId!));
+    // Observe the predecessor first so a release during claim cannot qualify that call.
+    const predecessor = dependentTask && await db.run(context, dispatchRead, sql => readReleasedPilotPredecessor(sql, queue));
     const claim = await scheduler.claim(context, { queues: [queue] }, requestId);
-    if (!claim && settings.profile === 'two-task') {
-      await permitted('claim_request_custody', () => rememberBlockedPilotClaim(settings, queue, requestId));
+    if (!claim && predecessor) {
+      await permitted('claim_request_custody', () => rememberBlockedPilotClaim(settings, queue, requestId, predecessor));
     }
     requirePilot(claim && plan.tasks.some(task => sameTask(claim.path, task.path)) && claim.planDigest === exactDigest
       && claim.scopeEpoch === queue.scopeEpoch && claim.requestId === requestId, 'scheduler_claim');

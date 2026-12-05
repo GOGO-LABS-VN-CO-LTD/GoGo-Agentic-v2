@@ -1254,6 +1254,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         if (twoTask) {
           const bRequestId = 'pilot-dispatch-dependent-attempt';
           const argsB = [...args.slice(0, 3), bRequestId];
+          await assert.rejects(awaitClaim(bRequestId), /BLOCKED scheduler_claim/u);
           const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number(), url: z.url() })
             .parse(await runEntry());
           assert.partialDeepStrictEqual(await cli('receipt', ...args), {
@@ -1267,7 +1268,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$5)) AS leases_b`,
           [...keys, requestId, dependentPath.taskId])).rows;
           const waiting = [{ proof_a: 0, claims_b: 0, leases_b: 0 }];
-          await assert.rejects(awaitClaim(bRequestId), /BLOCKED scheduler_claim/u);
           assert.deepEqual(await withConnection(admin, boundary), waiting);
 
           // Hold the real completion transaction at COMMIT, after 0060 has written its rows.
@@ -1288,8 +1288,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             : invoke(['--import', driver], hostEnv, verb, ...bindings);
           const reconcileA = () => readbackCli('reconcile', ...args);
           const witness = () => readbackCli('witness', ...args, bRequestId);
-          const beforeFile = join(tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId), 'witness-before.json');
+          const beforeFile = join(tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId), 'witness-before-v2.json');
           const completedFile = join(dirname(beforeFile), 'pilot-completed.json');
+          await assert.rejects(witness(), /BLOCKED witness_scheduler_blocked/u);
+          await assert.rejects(awaitClaim(bRequestId), /BLOCKED scheduler_claim/u);
           const before = await witness();
           assert.partialDeepStrictEqual(before, {
             status: 'before_commit', runId: pilotRunId, planDigest: card.planDigest,

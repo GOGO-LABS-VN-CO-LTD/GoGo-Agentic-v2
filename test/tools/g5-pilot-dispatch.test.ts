@@ -12,17 +12,20 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
+import type { G5Manifest } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
-import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
-import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
+import { attemptIds, isolationFor, readReleasedPilotPredecessor, rememberBlockedPilotClaim, rememberClaimRequest,
+  witnessPilot } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
@@ -272,7 +275,20 @@ void test('0056 reads back an attempt published under 0055 using the original cl
   assert.equal(ExecutionRequestSchema.safeParse(request).success, false);
   pilot.restoreLegacyClaim();
 
-  const { invocationId, attemptId, sessionId, leaseId, leaseEpoch, worktreeId, provider } = request;
+  const { published, publishKey } = seedPublishedAttempt(t, { ...manifest, request }, pilot.receiptRows);
+  const { attemptId, leaseId } = request;
+  const receipt = await pilot.attemptFor(legacyRequestId, 'receipt') as Record<string, unknown>;
+  assert.partialDeepStrictEqual(receipt, { path: request.path, attemptId, leaseId, preparedSha: published.sha, published });
+  assert.deepEqual(await pilot.attemptFor(legacyRequestId, 'reconcile'), { ...receipt, ref: 'refs/heads/g5/' + publishKey });
+  await assert.rejects(pilot.attemptFor('wrong-claim-id', 'receipt'), blocked('attempt_export_required'));
+  await assert.rejects(pilot.attemptFor(legacyRequestId, 'attest', now), blocked('attempt_export_required'));
+});
+
+function seedPublishedAttempt(t: TestContext, manifest: { request: Omit<G5Manifest['request'], 'claimRequestId' | 'version'>;
+  workspace: G5Manifest['workspace']; agentId: string }, rows: Map<string, Record<string, unknown>>) {
+  const { request } = manifest;
+  const { invocationId, attemptId, sessionId, leaseId, leaseEpoch, worktreeId, provider, write } = request;
+  assert.ok(write);
   const { credentialRef, canonicalRef, baseOid, allowedPathsDigest } = manifest.workspace;
   const { queueId, hostId, bootId, daemonId } = attempt;
   const slotNonce = randomUUID();
@@ -306,22 +322,112 @@ void test('0056 reads back an attempt published under 0055 using the original cl
   } finally { ledger.close(); }
   t.after(() => rmSync(attempt.ledgerPath, { force: true }));
 
-  pilot.receiptRows.set('executions', { body: { version: 1, path: request.path, agentId: manifest.agentId,
+  rows.set('executions', { body: { version: 1, path: request.path, agentId: manifest.agentId,
     planDigest: request.planDigest, scopeEpoch: epoch, leaseEpoch, state: 'succeeded', sessionId,
     isolation: { version: 1, scope: gogo, queueId, credentialId: credentialRef, repositoryId, worktreeId, leaseId },
     invocationId, fixRoundId: null, requestedModel: model, servedModel: model } });
-  pilot.receiptRows.set('leases', { state: 'released', launch_intent: attemptId, launch_started: true,
+  rows.set('leases', { state: 'released', launch_intent: attemptId, launch_started: true,
     body: { version: 1, path: request.path, leaseId, holder: worker, worktreeId, epoch: leaseEpoch, scopeEpoch: epoch,
       state: 'released', acquiredAt: start, expiresAt: now } });
-  pilot.receiptRows.set('delivery_attempts', { lease_id: leaseId, lease_epoch: leaseEpoch, action_id: publishKey,
+  rows.set('delivery_attempts', { lease_id: leaseId, lease_epoch: leaseEpoch, action_id: publishKey,
     attempt_id: attemptId, status: 'confirmed', evidence_digest: canonicalDigest(published),
     body: { version: 1, kind: 'g5_publish', intent, sha } });
 
-  const receipt = await pilot.attemptFor(legacyRequestId, 'receipt') as Record<string, unknown>;
-  assert.partialDeepStrictEqual(receipt, { path: request.path, attemptId, leaseId, preparedSha: sha, published });
-  assert.deepEqual(await pilot.attemptFor(legacyRequestId, 'reconcile'), { ...receipt, ref: 'refs/heads/g5/' + publishKey });
-  await assert.rejects(pilot.attemptFor('wrong-claim-id', 'receipt'), blocked('attempt_export_required'));
-  await assert.rejects(pilot.attemptFor(legacyRequestId, 'attest', now), blocked('attempt_export_required'));
+  return { published, publishKey };
+}
+
+async function witnessFixture(t: TestContext, requestA: string, requestB: string) {
+  const pilot = fixture(t, 'ordered');
+  const settings = { ...dispatch, attempt, profile: 'two-task' as const };
+  await pilot.claim(requestA);
+  const { manifestFile } = await pilot.attemptFor(requestA, 'export') as { manifestFile: string };
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const a = manifest.request;
+  const directory = join(root, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const bDirectory = join(root, 'g5-attempts', attemptIds({ scope: gogo, requestId: requestB }).attemptId);
+  await rememberClaimRequest(settings, queue, requestB);
+  const claim = { request_digest: canonicalDigest(a), attempt_id: a.attemptId, plan_digest: queue.planDigest,
+    scope_epoch: String(epoch), approval_id: a.approvalId, disposition: 'leased', execution_state: 'running', proof_version: null };
+  const leasesB: Record<string, unknown>[] = [];
+  const sql: Sql = { query(statement, parameters) {
+    const rows = (() => {
+      if (statement.includes('AS "receiptDigest"')) {
+        const delivery = pilot.receiptRows.get('delivery_attempts');
+        assert.deepEqual(parameters?.slice(0, 6), [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId, queue.planDigest, epoch]);
+        if (pilot.receiptRows.get('leases')?.state !== 'released' || delivery?.status !== 'confirmed') return [];
+        assert.equal(parameters?.[6], delivery.action_id);
+        return [{ requestId: requestA, requestDigest: claim.request_digest, attemptId: a.attemptId, leaseId: a.leaseId,
+          leaseEpoch: String(a.leaseEpoch), receiptDigest: delivery.evidence_digest }];
+      }
+      if (statement.includes('g5_readback_attestations')) return [claim];
+      if (statement.includes('l LEFT JOIN v2.scheduler_claims')) return leasesB;
+      if (statement.includes('count(*)')) return [{ claims: leasesB.length }];
+      const table = statement.match(/FROM v2\.(\w+)/u)?.[1];
+      const row = table && pilot.receiptRows.get(table);
+      assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId, a.path.executionRunId]);
+      return row ? [row] : [];
+    })();
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } };
+  const releaseA = () => seedPublishedAttempt(t, manifest, pilot.receiptRows);
+  return { manifest, claim, bDirectory, leasesB, releaseA,
+    async recordBlockedClaim() {
+      const predecessor = await readReleasedPilotPredecessor(sql, queue);
+      if (predecessor) await rememberBlockedPilotClaim(settings, queue, requestB, predecessor);
+      return predecessor;
+    },
+    witness: () => witnessPilot(settings, config.environmentId, queue, requestA, requestB, work => work(sql),
+      (_target, _ref, _file, sha) => Promise.resolve({ refSha: sha, parents: [baseSha], content: dispatch.runId + '\n',
+        pulls: [{ sha, number: 1, url: 'https://example.invalid/pull/1' }] })),
+  };
+}
+
+void test('TG10 F-01 rejects a scheduler block recorded before A releases', async t => {
+  const requestB = 'stale-block-b';
+  const pilot = await witnessFixture(t, 'stale-block-a', requestB);
+  assert.equal(await pilot.recordBlockedClaim(), undefined);
+  const legacyMarker = join(pilot.bDirectory, 'scheduler-blocked.json');
+  writeFileSync(legacyMarker, JSON.stringify({ queue, requestId: requestB, outcome: 'BLOCKED scheduler_claim' }), { mode: 0o600 });
+  const { published } = pilot.releaseA();
+  await assert.rejects(pilot.witness(), blocked('witness_scheduler_blocked'));
+  assert.partialDeepStrictEqual(await pilot.recordBlockedClaim(), { requestId: 'stale-block-a', receiptDigest: canonicalDigest(published) });
+  const before = await pilot.witness();
+  assert.partialDeepStrictEqual(before, { status: 'before_commit', a: { receiptDigest: canonicalDigest(published) } });
+  await pilot.recordBlockedClaim();
+  assert.deepEqual(await pilot.witness(), before);
+});
+
+void test('TG10 F-02 writes the first checkpoint after B releases', async t => {
+  const requestA = 'released-lease-a';
+  const requestB = 'released-lease-b';
+  const pilot = await witnessFixture(t, requestA, requestB);
+  const { published, publishKey } = pilot.releaseA();
+  assert.ok(await pilot.recordBlockedClaim());
+  assert.partialDeepStrictEqual(await pilot.witness(), { status: 'before_commit' });
+  const { request: a } = pilot.manifest;
+  const receiptDigest = canonicalDigest(published);
+  const ref = 'refs/heads/g5/' + publishKey;
+  const requestDigest = canonicalDigest(a);
+  const readbackDigest = canonicalDigest({ target: pilotTarget, ref, file: a.write!.file, baseRef: a.write!.baseRef,
+    remote: { refSha: published.sha, pulls: [{ sha: published.sha, number: published.number, url: published.url }],
+      parents: [baseSha], content: dispatch.runId + '\n' } });
+  Object.assign(pilot.claim, { proof_version: 1, disposition: 'succeeded', execution_state: 'succeeded', exit_digest: receiptDigest,
+    attested_request: requestDigest, attested_attempt: a.attemptId, action_id: publishKey, receipt_digest: receiptDigest,
+    readback_digest: readbackDigest, completion: { environment: config.environmentId, request: requestDigest,
+      attempt: a.attemptId, action: publishKey, receipt: receiptDigest, readback: readbackDigest } });
+  assert.partialDeepStrictEqual(await pilot.witness(), { status: 'awaiting_b_lease' });
+  const { executionRunId, ...ids } = attemptIds({ scope: gogo, requestId: requestB });
+  const b = ExecutionRequestSchema.parse({ ...a, ...ids, claimRequestId: requestB, leaseEpoch: a.leaseEpoch + 1,
+    path: { ...a.path, taskId: 'g5-proof-b', executionRunId } });
+  writeFileSync(join(pilot.bDirectory, 'manifest.json'), JSON.stringify({ ...pilot.manifest, request: b }), { mode: 0o600 });
+  writeFileSync(join(pilot.bDirectory, 'request.json'), JSON.stringify(b), { mode: 0o600 });
+  pilot.leasesB.push({ request_id: requestB, request_digest: canonicalDigest(b), approval_id: a.approvalId,
+    plan_digest: queue.planDigest, scope_epoch: String(epoch), run_id: executionRunId, lease_id: b.leaseId,
+    launch_intent: b.attemptId, epoch: String(b.leaseEpoch), worktree_id: b.worktreeId, disposition: 'leased', state: 'released' });
+  const checkpoint = await pilot.witness();
+  assert.partialDeepStrictEqual(checkpoint, { kind: 'pilot_completed', bLeaseObserved: { requestId: requestB, leaseId: b.leaseId } });
+  assert.deepEqual(await pilot.witness(), checkpoint);
 });
 
 void test('an expired active claim cannot replay before reassignment', async t => {

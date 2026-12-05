@@ -140,12 +140,47 @@ export async function rememberClaimRequest(settings: Settings, queue: SchedulerR
   });
 }
 
-export async function rememberBlockedPilotClaim(settings: Settings, queue: SchedulerRequest['queues'][number], requestId: string) {
+const releasedPredecessor = z.object({
+  requestId: id, requestDigest: digest, attemptId: id, leaseId: id, leaseEpoch: z.string(), receiptDigest: digest,
+});
+type ReleasedPredecessor = z.infer<typeof releasedPredecessor>;
+
+export async function readReleasedPilotPredecessor(sql: Sql, queue: SchedulerRequest['queues'][number]) {
+  const { path, planDigest, scopeEpoch } = queue;
+  const taskA = pilotTaskGraph('two-task')[0]!.taskId;
+  const actionId = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: pilotWriteKey(path, taskA) });
+  const { rows } = await sql.query(`SELECT c.request_id AS "requestId", c.request_digest AS "requestDigest",
+    c.attempt_id AS "attemptId", l.lease_id AS "leaseId", l.epoch::text AS "leaseEpoch", r.evidence_digest AS "receiptDigest"
+    FROM v2.scheduler_claims c JOIN v2.leases l ON
+      (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.launch_intent,l.epoch,l.scope_epoch,l.worktree_id)=
+      (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,c.lease_id,c.attempt_id,c.lease_epoch,c.scope_epoch,c.worktree_id)
+    JOIN v2.delivery_attempts d ON (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.lease_id,d.lease_epoch,d.attempt_id)=
+      (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch,l.launch_intent)
+    JOIN LATERAL (
+      SELECT status,evidence_digest FROM v2.effect_receipts r
+      WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
+        (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
+      ORDER BY r.sequence DESC LIMIT 1
+    ) r ON r.status='confirmed'
+    WHERE (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.plan_digest,c.scope_epoch)=($1,$2,$3,$4,$5,$6)
+      AND c.disposition='leased' AND l.state='released' AND l.launch_started
+      AND d.action_id=$7 AND d.body->>'kind'='g5_publish'`,
+  [scopeKey(path.scope), path.goalId, path.planId, taskA, planDigest, scopeEpoch, actionId]);
+  return rows.length === 1 ? releasedPredecessor.parse(rows[0]) : undefined;
+}
+
+const blockedAfterReleaseFile = 'scheduler-blocked-after-release.json';
+function blockedAfterRelease(queue: SchedulerRequest['queues'][number], requestId: string, predecessor: ReleasedPredecessor) {
+  return { queue, requestId, outcome: 'BLOCKED scheduler_claim' as const, predecessor };
+}
+
+export async function rememberBlockedPilotClaim(settings: Settings, queue: SchedulerRequest['queues'][number], requestId: string,
+  predecessor: ReleasedPredecessor) {
   const { directory } = paths(settings, queue.path.scope, requestId);
   await checkPaths(settings, directory, false);
   await withAttemptLock(directory, async () => {
-    const file = join(directory, 'scheduler-blocked.json');
-    const evidence = { queue, requestId, outcome: 'BLOCKED scheduler_claim' };
+    const file = join(directory, blockedAfterReleaseFile);
+    const evidence = blockedAfterRelease(queue, requestId, predecessor);
     await writeOnce(directory, file, evidence);
     requirePilot(canonicalDigest(await readJson(file)) === canonicalDigest(evidence), 'claim_request_binding');
   });
@@ -577,7 +612,7 @@ export async function witnessPilot(settings: Settings, environmentId: string, qu
   const taskB = graph[1]!.taskId;
   const keys = [scopeKey(path.scope), path.goalId, path.planId];
   const directory = join(settings.tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId));
-  const beforeFile = join(directory, 'witness-before.json');
+  const beforeFile = join(directory, 'witness-before-v2.json');
   const checkpointFile = join(directory, 'pilot-completed.json');
   requirePilot(reqA !== reqB, 'witness_requests');
 
@@ -609,8 +644,8 @@ export async function witnessPilot(settings: Settings, environmentId: string, qu
     const { rows: leasesB } = await sql.query(`SELECT l.run_id,l.lease_id,l.launch_intent,l.epoch::text,l.worktree_id,l.state,
       c.request_id,c.request_digest,c.approval_id,c.plan_digest,c.scope_epoch::text,c.disposition
       FROM v2.leases l LEFT JOIN v2.scheduler_claims c
-        ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,c.lease_id,c.attempt_id)=
-           (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.launch_intent)
+        ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,c.lease_id,c.attempt_id,c.lease_epoch,c.scope_epoch,c.worktree_id)=
+           (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.launch_intent,l.epoch,l.scope_epoch,l.worktree_id)
       WHERE (l.scope_id,l.goal_id,l.plan_id,l.task_id)=($1,$2,$3,$4)`, [...keys, taskB]);
     if (claim.proof_version === null) {
       const { rows: [counts] } = await sql.query(`SELECT count(*)::int AS claims FROM v2.scheduler_claims
@@ -622,11 +657,13 @@ export async function witnessPilot(settings: Settings, environmentId: string, qu
   });
   const { claim, receipt, leasesB } = readback;
   const receiptDigest = canonicalDigest(receipt.published);
+  const predecessor = { requestId: reqA, requestDigest: canonicalDigest(requestA), attemptId: requestA.attemptId,
+    leaseId: requestA.leaseId, leaseEpoch: String(requestA.leaseEpoch), receiptDigest };
+  const blockedEvidence = blockedAfterRelease(queue, reqB, predecessor);
   const before = {
     environmentId, runId: settings.runId, path, planDigest, scopeEpoch,
-    a: { requestId: reqA, requestDigest: canonicalDigest(requestA), attemptId: requestA.attemptId,
-      leaseId: requestA.leaseId, receiptDigest, receipt: 'published', lease: 'released' },
-    b: { requestId: reqB, outcome: 'BLOCKED scheduler_claim' },
+    a: { ...predecessor, receipt: 'published', lease: 'released' },
+    b: { requestId: reqB, outcome: blockedEvidence.outcome },
     attestationCountA: 0, claimCountB: 0, leaseCountB: 0,
   };
   const uncommitted = claim.proof_version === null;
@@ -634,8 +671,8 @@ export async function witnessPilot(settings: Settings, environmentId: string, qu
   if (uncommitted) {
     const claimDirectory = paths(settings, path.scope, reqB).directory;
     await checkPaths(settings, claimDirectory, false);
-    const blocked = await readOptionalJson(join(claimDirectory, 'scheduler-blocked.json'));
-    requirePilot(blocked && canonicalDigest(blocked) === canonicalDigest({ queue, requestId: reqB, outcome: before.b.outcome }),
+    const blocked = await readOptionalJson(join(claimDirectory, blockedAfterReleaseFile));
+    requirePilot(blocked && canonicalDigest(blocked) === canonicalDigest(blockedEvidence),
       'witness_scheduler_blocked');
     await withAttemptLock(directory, () => writeOnce(directory, beforeFile, before));
   }
@@ -676,7 +713,7 @@ export async function witnessPilot(settings: Settings, environmentId: string, qu
     if (saved !== undefined) {
       requirePilot(canonicalDigest(saved) === canonicalDigest(checkpoint), 'witness_checkpoint_binding');
     } else {
-      requirePilot(lease.disposition === 'leased' && lease.state === 'held', 'witness_live_lease_b');
+      requirePilot(lease.state === 'released' || (lease.state === 'held' && lease.disposition === 'leased'), 'witness_lease_state_b');
       await writeOnce(directory, checkpointFile, checkpoint);
     }
     return checkpoint;

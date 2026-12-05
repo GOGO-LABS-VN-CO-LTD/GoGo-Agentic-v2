@@ -195,11 +195,11 @@ void test('two-task approval CLI refuses a review that removes B or its dependen
     confirmationDigest: prepare.planDigest, expiresAt: expiry(10 * 60_000) };
   const preparePath = await f.file('prepare.json', JSON.stringify(prepare));
   const selectionPath = await f.file('selection.json', JSON.stringify(selection));
-  const invoke = async (name: string, card: unknown) => {
+  const invoke = async (name: string, card: unknown, bindings = preparePath, confirmation = prepare.planDigest) => {
     const cardPath = await f.file(name + '-review.json', JSON.stringify(card));
     const output = f.path(name + '.json');
-    const result = runWithInput(prepare.planDigest + '\n', 'approval-two-task', signer.key, signer.pub,
-      preparePath, output, cardPath, selectionPath);
+    const result = runWithInput(confirmation + '\n', 'approval-two-task', signer.key, signer.pub,
+      bindings, output, cardPath, selectionPath);
     return { result, output };
   };
   for (const [name, changed] of [
@@ -207,6 +207,20 @@ void test('two-task approval CLI refuses a review that removes B or its dependen
     ['missing A-to-B dependency', [tasks[0]!, { ...tasks[1]!, dependencies: [] }]],
   ] as const) await t.test(name, async () => {
     const { result, output } = await invoke(name, { ...review, tasks: changed, plan: { ...plan, tasks: changed } });
+    assert.equal(result.status, 1, result.stderr);
+    assert.doesNotMatch(result.stderr, /Confirm the reviewed plan digest/u);
+    await assert.rejects(stat(output), { code: 'ENOENT' });
+  });
+  await t.test('missing A-to-B dependency with a consistent digest', async () => {
+    const changed = [tasks[0]!, { ...tasks[1]!, dependencies: [] }];
+    const changedPlan = { ...plan, tasks: changed };
+    const changedDigest = planDigest(changedPlan);
+    assert.notEqual(changedDigest, prepare.planDigest);
+    const changedPrepare = { ...prepare, planDigest: changedDigest };
+    const changedPreparePath = await f.file('changed-prepare.json', JSON.stringify(changedPrepare));
+    const { result, output } = await invoke('consistent-missing-edge', {
+      ...review, ...changedPrepare, tasks: changed, plan: changedPlan, confirmationDigest: changedDigest,
+    }, changedPreparePath, changedDigest);
     assert.equal(result.status, 1, result.stderr);
     assert.doesNotMatch(result.stderr, /Confirm the reviewed plan digest/u);
     await assert.rejects(stat(output), { code: 'ENOENT' });

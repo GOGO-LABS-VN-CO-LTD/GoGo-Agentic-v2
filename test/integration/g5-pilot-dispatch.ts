@@ -394,7 +394,10 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   if (mode === 'revoked' || mode === 'fenced') {
     if (mode === 'revoked') {
       await query('UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1 WHERE scope_id=$1 AND grant_id=$2', [keys[0], grantId]);
-      await assert.rejects(claim, /BLOCKED ordered_admission_pending/u);
+      await assert.rejects(claim, /BLOCKED workflow_fenced/u);
+      const { rows: [head] } = await query(`SELECT workflow_fenced, workflow_block->>'reason' AS reason
+        FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys);
+      assert.deepEqual(head, { workflow_fenced: true, reason: 'GOAL_AUTHORITY_REVOKED' });
     } else {
       await query('UPDATE v2.goal_heads SET workflow_fenced=true WHERE (scope_id,goal_id)=($1,$2)', keys);
       await assert.rejects(claim, /BLOCKED workflow_fenced/u);

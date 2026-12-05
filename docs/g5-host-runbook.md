@@ -733,6 +733,8 @@ dùng `worker` với role `service`.
 | `grant.revoke` | `cli` / `owner` | `agent`, `repository` | `access-control` | [revoke thu hồi hai builder grant](../tools/g5-pilot-dispatch.ts#L175) |
 
 Owner đối chiếu từng row với [OPERATION_REGISTRY](../src/contracts/policy.ts#L68).
+Ba operation cho planning và trình tự recommission nằm trong
+[checklist chuyển policy digest](g5-mac-mini-checklist.md#chuyển-policy-digest-cho-planning-pilot).
 Custodian cấp membership nghiệp vụ và grant `approve/owner-review` riêng.
 Owner ký theo §2. Lượt revoke chạy riêng theo [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 

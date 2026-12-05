@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -232,8 +232,11 @@ config.configureExecutionDeployment(deployment)
   await new FileDenialJournal(journalRoot, journalWitness, journalKey).initialize();
   const manifest = { request: expected, workspace, subject: worker, queueId: spec.queueId, agentId: spec.agentId,
     agentGrant: spec.agentGrant, approvalGrantPolicyVersion: spec.approvalGrantPolicyVersion, prompt: spec.prompt, timeoutMs: spec.timeoutMs };
+  const privateParent = join(directory, 'private');
+  mkdirSync(privateParent, { mode: 0o700 });
+  const manifestPath = save('private/approved.json', JSON.stringify(manifest));
   const proofEnv = { ...env, G5_TEST_OFFLINE_POSTGRES: '1', G5_WORKER_PROOF: proofPath, G5_WORKER_PUBLIC_KEY: publicKeyPath,
-    G5_MANIFEST_PATH: save('approved.json', JSON.stringify(manifest)), G5_POLICY_PATH: save('policy.json', JSON.stringify(spec.policy)),
+    G5_MANIFEST_PATH: manifestPath, G5_POLICY_PATH: save('policy.json', JSON.stringify(spec.policy)),
     G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: 'postgresql://fixture.invalid/g5' })),
     G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
     G5_STOP_AUTHORITY_KEY: save('stop-authority.key', Buffer.alloc(32, 1)),
@@ -244,6 +247,92 @@ config.configureExecutionDeployment(deployment)
     G5_WORKLOAD_IMAGE: image, G5_EGRESS_IMAGE: spec.launcher.egressImage };
   const signature = workerSignature(claims);
   const badSignature = (signature[0] === 'A' ? 'B' : 'A') + signature.slice(1);
+  await t.test('exec-home custody', async t => {
+    writeFileSync(proofPath, JSON.stringify({ claims, signature }));
+    writeFileSync(publicKeyPath, ed25519.publicKey.export({ type: 'spki', format: 'pem' }));
+    const alias = join(directory, 'private-alias');
+    symlinkSync(privateParent, alias);
+    const aliasedManifest = join(alias, 'approved.json');
+    const allowDeleteChild = '1 64\n';
+    for (const [name, nodes, path, expected] of [
+      ['root-owned home', {}, manifestPath, 1],
+      ['read-only filesystem root', { '/': { accessError: 'EROFS' } }, manifestPath, 1],
+      ['read-only root ACL grants delete_child', { '/': { accessError: 'EROFS', acl: allowDeleteChild } }, manifestPath, 0],
+      ['home with xattr and no ACL', { [directory]: { readNativeAcl: true } }, manifestPath, 1],
+      ['home ACL permits listing and denies delete_child', { [directory]: { acl: '1 2\n2 64\n' } }, manifestPath, 1],
+      ['home ACL read fails', { [directory]: { aclReadError: true } }, manifestPath, 0],
+      ['home owned by UID 502', { [directory]: { uid: 502 } }, manifestPath, 0],
+      ['writable home parent', { [dirname(directory)]: { writable: true } }, manifestPath, 0],
+      ['home ACL grants delete_child', { [directory]: { acl: allowDeleteChild } }, manifestPath, 0],
+      ['symlink ancestor to the same manifest', {}, aliasedManifest, 0],
+      ['private parent owned by root', { [privateParent]: { uid: 0 } }, manifestPath, 0],
+    ] as const) {
+      await t.test(name, t => {
+        if (name === 'home with xattr and no ACL' && process.platform === 'darwin') {
+          const xattr = spawnSync('/usr/bin/xattr', ['-w', 'com.gogo.test-custody', 'fixture', directory], { encoding: 'utf8' });
+          assert.ifError(xattr.error);
+          assert.equal(xattr.status, 0, xattr.stderr);
+        }
+        rmSync(env.G5_TEST_EFFECTS, { force: true });
+        const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+          'src/entry/g5-host-preload.ts'], { encoding: 'utf8', timeout: 10_000,
+          env: { ...proofEnv, G5_TEST_CUSTODY: JSON.stringify(nodes), G5_MANIFEST_PATH: path } });
+        assert.ifError(child.error);
+        assert.equal(child.status, 0, child.stderr);
+        const { postgresConnections, manifestOpens } = JSON.parse(readFileSync(env.G5_TEST_EFFECTS, 'utf8')) as {
+          postgresConnections: number; manifestOpens: number;
+        };
+        t.diagnostic(`expected checkouts/manifest opens ${expected}/${expected}, actual ${postgresConnections}/${manifestOpens}`);
+        assert.deepEqual([postgresConnections, manifestOpens], [expected, expected]);
+      });
+    }
+    const stageScript = `
+      import assert from 'node:assert/strict';
+      import { DockerLauncher, dockerClient } from './src/launcher/docker.ts';
+      const { launcher: config, dockerBinary, workspace } = ${JSON.stringify(spec)};
+      const launcher = new DockerLauncher(dockerClient(dockerBinary, process.env.G5_DOCKER_SOCKET),
+        { ...config, egressImage: 'sha256:' + 'b'.repeat(64) });
+      const turn = { provider: 'codex', tenant: config.g5Credential.tenant, request: 'g5-stage-fixture',
+        nonce: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e' };
+      const stage = () => launcher.stageG5(turn, workspace.worktreeRoot, workspace.credentialRef,
+        { attemptId: 'g5-stage-attempt', leaseId: 'g5-stage-lease', leaseEpoch: 1 },
+        () => Promise.resolve(), AbortSignal.timeout(5000));
+      if (process.env.G5_TEST_STAGE_REFUSED === '1') {
+        await assert.rejects(stage, { message: 'unsafe_provider_login' });
+        assert.equal(launcher.inventory.read(turn.nonce), null);
+      } else {
+        const mount = await stage();
+        try {
+          assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'helper_removed');
+          assert.equal(launcher.inventory.read(turn.nonce)?.sourceBytes, 2);
+          assert.ok(mount.mounts.some(value => value.name === 'v2-login-' + turn.nonce && !value.rw));
+        } finally {
+          assert.equal(await mount.cleanup(), true);
+        }
+        assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'released');
+      }
+    `;
+    const traverseOnly = { mode: 0o711, directoryOpenDenied: true };
+    for (const [name, nodes, refused] of [
+      ['refuses a writable home parent', { [dirname(directory)]: { ...traverseOnly, writable: true } }, true],
+      ['refuses an ancestor ACL that grants delete_child', { [directory]: { ...traverseOnly, acl: allowDeleteChild } }, true],
+      ['refuses a replaced home inode', { [directory]: { ...traverseOnly, inodeChangesAfterLoginOpen: true } }, true],
+      ['requires an open directory FD for .codex', { [dirname(loginPath)]: { directoryOpenDenied: true } }, true],
+      ['refuses .codex when its path inode differs from the FD', { [dirname(loginPath)]: { inodeChangesAfterLoginOpen: true } }, true],
+      ['stages Codex credentials through a traverse-only root-owned home and parent', {}, false],
+    ] as const) {
+      await t.test('stageG5 ' + name, () => {
+        rmSync(env.G5_TEST_EFFECTS, { force: true });
+        const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+          '--input-type=module', '--eval', stageScript], { encoding: 'utf8', timeout: 10_000,
+          env: { ...env, G5_TEST_STAGE_REFUSED: refused ? '1' : '0', G5_TEST_CUSTODY: JSON.stringify({
+            [directory]: traverseOnly, [dirname(directory)]: traverseOnly, ...nodes,
+          }) } });
+        assert.ifError(child.error);
+        assert.equal(child.status, 0, child.stderr);
+      });
+    }
+  });
   for (const [name, payload, signed, keyPair, checkouts] of [
     ['valid worker proof reaches PostgreSQL', claims, signature, ed25519, 1],
     ['bad worker signature', claims, badSignature, ed25519, 0],

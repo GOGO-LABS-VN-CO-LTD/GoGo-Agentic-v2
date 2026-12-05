@@ -7,6 +7,7 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import { daemonIdSchema, imageIdSchema } from '../contracts/execution.ts';
 import { configureSandboxExecution, matchesExecutionDaemon, verifyG5Installation } from '../execution/adapter.ts';
 import { g5AppId, g5CredentialRef, g5Target } from '../execution/g5-installation.ts';
+import { requireHomeCustody } from '../launcher/g5-home-custody.ts';
 
 type SandboxDeployment = Parameters<typeof configureSandboxExecution>[0];
 export type ExecutionHostDeployment = Omit<SandboxDeployment, 'docker' | 'github' | 'target'> & {
@@ -48,8 +49,9 @@ function within(root: string, path: string): boolean {
 export async function privatePath(path: string, home: string, mayCreate = false): Promise<string> {
   if (!isAbsolute(path) || normalize(path) !== path || path === home
       || !within(home, path) || within(home + '/work', path)) throw new Error('g5_private_path_required');
+  await requireHomeCustody(home);
   let current = path;
-  for (;;) {
+  while (current !== home) {
     try {
       const stat = await lstat(current);
       if (await realpath(current) !== current || stat.uid !== uid || (stat.mode & 0o022) !== 0
@@ -57,9 +59,9 @@ export async function privatePath(path: string, home: string, mayCreate = false)
     } catch (error) {
       if (!mayCreate || current !== path || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    if (current === home) return path;
     current = dirname(current);
   }
+  return path;
 }
 
 export async function readPrivateFile(path: string, home: string): Promise<Buffer> {

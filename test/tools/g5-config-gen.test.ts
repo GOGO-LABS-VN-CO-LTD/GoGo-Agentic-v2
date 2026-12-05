@@ -8,8 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { decide, OPERATION_REGISTRY, OperationSchema, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
-import type { PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
+import type { OperationId, PolicyAuthority, PolicyDecision, PolicyRequest } from '../../src/contracts/policy.ts';
 import { decodeBrainInventory, encodeBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
+import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
+import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
+import type { Connection } from '../../src/persistence/postgres.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import { checkStaticConfigPair } from '../../tools/g5-preflight.ts';
 import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
@@ -167,6 +170,146 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
     await writeFile(path('doctor.json'), JSON.stringify(tampered));
     assert.deepEqual(await checkPair(), expected, label);
   }
+});
+
+void test('the explicit Telegram policy profile changes only Goal status and question authorization', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-telegram-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const chosen = decisions(root);
+  const input = join(root, 'decisions.json');
+  const readArtifact = async (directory: string, name: string): Promise<unknown> =>
+    JSON.parse(await readFile(join(directory, name), 'utf8'));
+  async function generateProfile(name: string, profile?: string) {
+    await writeFile(input, JSON.stringify(profile === undefined ? chosen : { ...chosen, policyProfile: profile }));
+    const destination = join(root, name);
+    const result = generate(input, destination);
+    t.diagnostic(`node ${generatorArgs(input, destination).join(' ')} => exit=${result.status}${result.stderr ? ` ${result.stderr.trim()}` : ''}`);
+    return { destination, result };
+  }
+
+  const purpose = 'owner-review';
+  const goalId = 'g5-pilot-goal';
+  const status = 'telegram.command.goal-status';
+  const question = 'telegram.command.goal-question';
+  async function authorize(pilot: ReturnType<typeof configSchema.parse>, operation: OperationId, expected: string,
+    { channel = 'gogo_telegram', role = 'owner', hasGrant = true }: {
+      channel?: 'gogo_telegram' | 'cli'; role?: 'owner' | 'employee'; hasGrant?: boolean;
+    } = {}) {
+    const { environmentId, policyDigest, rolePolicy, scope } = pilot;
+    const { subject: goalOwner, epoch: scopeEpoch } = pilot.identities.owner;
+    const subject = role === 'owner' ? goalOwner : { principalId: 'g5-employee', actorId: 'g5-employee' };
+    const context = createTrustedAdapter(() => ({
+      ...session(subject, scope, role), channel, scopeEpoch,
+      ...(channel === 'gogo_telegram' && { telegram: { botId: '100', chatId: '-200', topicId: '300', userId: '400' } }),
+    }), scope)(null);
+    const row = OperationSchema.parse(OPERATION_REGISTRY.find(row => row.operationId === operation));
+    const resource = { kind: 'goal', scope, resourceId: goalId } as const;
+    const now = chosen.dispatch.createdAt;
+    const permission = {
+      ...grant(subject, { version: 1, capabilityId: operation, resource, action: row.action, purpose, exportAllowed: false },
+        'goal-caller-grant', scope),
+      grantor: goalOwner, issuedAt: now, expiresAt: chosen.dispatch.grantExpiresAt, policyVersion: rolePolicy.policyId,
+    };
+    const request: PolicyRequest = {
+      version: 1, operation, resource, purpose, grant: grantRef(permission.grantId), correlationId: operation,
+    };
+    const head = { sequence: 0, hash };
+    const authority: PolicyAuthority = {
+      version: 1, now, channel, environmentId, rolePolicy, registryRow: row, goalOwner,
+      epoch: { version: 1, scopeEpoch, denyWatermark: head.sequence, denyHead: head.hash, environmentId, rolePolicyDigest: policyDigest },
+      membership: { principal: context.principal, active: true, scopeEpoch, purposes: [purpose], privileges: [row.privilege] },
+      grants: { version: 1, now, policyVersion: rolePolicy.policyId, denyWatermark: head.sequence,
+        replayedDenyWatermark: head.sequence, grants: [], revokedGrantIds: [] },
+    };
+    const unused = () => assert.fail('unexpected checkout');
+    let denial: PolicyDecision | undefined;
+    const gate = new PolicyGate({
+      environmentId, policyDigest, join: () => Promise.resolve(head), head: () => Promise.resolve(head),
+      bind: () => Promise.resolve(), authority: () => Promise.resolve(authority),
+      recordDenial: (_context, _head, decision) => { denial = decision; return Promise.resolve(); },
+      transactions: new ConnectionBroker({ connect: unused, end: unused }, { head: () => Promise.resolve(head) }),
+    });
+    const client: Connection = {
+      query: (statement, parameters) => {
+        if (statement.startsWith('SELECT body FROM v2.policy_caller_grants')) {
+          assert.deepEqual(parameters, [scopeKey(scope), permission.grantId, permission.revision, permission.revokeEpoch,
+            'goal', goalId, operation]);
+          return Promise.resolve({ rows: hasGrant ? [{ body: permission }] : [], rowCount: hasGrant ? 1 : 0 });
+        }
+        assert.ok(['BEGIN', 'COMMIT', 'ROLLBACK'].includes(statement) || statement.startsWith('SELECT v2.record_policy_allow'));
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      },
+      release() {},
+    };
+
+    let worked = false;
+    const run = transaction(client, async sql => {
+      const decision = await gate.authorizeIn(sql, context, request, { kind: 'read' });
+      await gate.withAuthorizedIn(sql, operation, decision, () => { worked = true; return Promise.resolve(); });
+      return decision;
+    });
+    let result: Readonly<PolicyDecision>;
+    if (expected === 'allow') {
+      result = await run;
+    } else {
+      await assert.rejects(run, (error: unknown) => error instanceof PolicyDenied && error.code === expected);
+      assert.ok(denial);
+      result = denial;
+    }
+    t.diagnostic(`PolicyGate.authorizeIn ${policyDigest} ${channel}/${role} ${operation} grant=${hasGrant}` +
+      ` => ${result.outcome}/${result.code}, work=${worked}`);
+    const allowed = expected === 'allow';
+    assert.deepEqual([result.outcome, result.code, worked], [allowed ? 'allow' : 'deny', expected, allowed]);
+  }
+
+  const defaultProfile = await generateProfile('v2');
+  assert.equal(defaultProfile.result.status, 0, defaultProfile.result.stderr);
+  const v2 = configSchema.parse(await readArtifact(defaultProfile.destination, 'pilot.json'));
+  for (const operation of [status, 'goal.read', question] as const) await authorize(v2, operation, 'role_not_allowed');
+  await authorize(v2, 'goal.read', 'allow', { channel: 'cli' });
+
+  const unknown = await generateProfile('unknown', 'telegram-v4');
+  assert.equal(unknown.result.status, 1);
+  assert.match(unknown.result.stderr, /policyProfile/);
+  await assert.rejects(lstat(unknown.destination), { code: 'ENOENT' });
+
+  const telegramProfile = await generateProfile('v3', 'telegram-v3');
+  assert.equal(telegramProfile.result.status, 0, telegramProfile.result.stderr);
+  const v3 = configSchema.parse(await readArtifact(telegramProfile.destination, 'pilot.json'));
+  const telegramRows = new Map(v3.rolePolicy.operations.map(row => [row.operationId, row]));
+  const common = { version: 1, roles: ['owner'], resourceKinds: ['goal'], purposes: [purpose],
+    grantSubject: 'caller', order: 'none', sharedRead: false };
+  for (const [operationId, channels, action, privilege, approvalClass] of [
+    ['goal.read', ['cli', 'gogo_telegram'], 'read', 'goal_read', 'read_only'],
+    [status, ['gogo_telegram'], 'read', 'goal_read', 'read_only'],
+    [question, ['gogo_telegram'], 'question', 'command', 'none'],
+  ] as const) {
+    assert.deepEqual(telegramRows.get(operationId), { ...common, operationId, channels, action, privilege, approvalClass });
+  }
+  assert.equal(v3.rolePolicy.operations.length, 16);
+  assert.deepEqual(v3.rolePolicy.operations.map(row => row.operationId),
+    OPERATION_REGISTRY.map(row => row.operationId).filter(operation => telegramRows.has(operation)));
+  assert.deepEqual(v3.rolePolicy.operations.filter(row => !['goal.read', status, question].includes(row.operationId)),
+    v2.rolePolicy.operations.filter(row => row.operationId !== 'goal.read'));
+  const policyDigest = rolePolicyDigest(v3.rolePolicy);
+  assert.equal(v3.rolePolicy.version, v2.rolePolicy.version);
+  assert.equal(v3.rolePolicy.policyId, v2.rolePolicy.policyId);
+  assert.notEqual(policyDigest, v2.policyDigest);
+  for (const name of ['commission.json', 'doctor.json', 'pilot.json']) {
+    const config = configSchema.parse(await readArtifact(telegramProfile.destination, name));
+    assert.deepEqual(config.rolePolicy, v3.rolePolicy, name);
+    assert.equal(config.policyDigest, policyDigest, name);
+  }
+  for (const name of ['owner-claims.json', 'worker-claims.json']) {
+    assert.partialDeepStrictEqual(await readArtifact(telegramProfile.destination, name), { policyDigest });
+  }
+  t.diagnostic(`commission.json, doctor.json, pilot.json, owner-claims.json, worker-claims.json policyDigest=${policyDigest}`);
+  for (const operation of [status, 'goal.read', question] as const) await authorize(v3, operation, 'allow');
+  await authorize(v3, 'goal.read', 'allow', { channel: 'cli' });
+  for (const operation of ['telegram.command.goal-approve', 'telegram.command.goal-run',
+    'telegram.command.goal-request-changes'] as const) await authorize(v3, operation, 'role_not_allowed');
+  await authorize(v3, status, 'role_not_allowed', { role: 'employee' });
+  await authorize(v3, status, 'grant_invalid_or_expired', { hasGrant: false });
 });
 
 void test('the generated pilot policy authorizes Owner revocation of both builder grants', async t => {

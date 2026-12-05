@@ -69,6 +69,19 @@ reserve 425.984 micro-USD và bốn lượt Claude dùng quota của login riên
 | `G5_PILOT_CRITIC_DAEMON`, `G5_DAEMON_ID` | Docker daemon ID đã xác minh của runtime và của execution. Hai ID phải khác nhau. |
 | `G5_PILOT_CRITIC_IMAGE`, `G5_PILOT_EGRESS_IMAGE`, `G5_PILOT_EGRESS_PREFIX` | Agent image, egress image ghim digest và prefix của Claude egress sidecar. Preload image và chạy egress sidecar trên daemon runtime. |
 
+Custodian dùng `visudo` để cấp cho `gogo-runtime` đúng lệnh đọc ID daemon
+dưới tài khoản `gogo-exec`. Thay `/path/to/docker` bằng đường dẫn vật lý của
+`G5_PILOT_DOCKER_BINARY` trong cây thư mục do custodian quản lý.
+
+```sudoers
+gogo-runtime ALL=(gogo-exec) NOPASSWD: NOSETENV: /path/to/docker --host unix\:///Users/gogo-exec/.colima/g5/docker.sock info --format {{.ID}}
+```
+
+Giữ `env_reset` và loại các biến `DOCKER_*` khỏi môi trường qua sudo.
+Runtime chỉ cần quyền chạy đúng lệnh trên. Giữ socket execution riêng cho
+`gogo-exec`. Khi probe lỗi, hết hạn hoặc ID khác route đã bind, readiness
+trả `blocked`.
+
 Cất credential trong thư mục runtime `0700`, file `0600`, ngoài checkout,
 tenant handoff, backup và mọi VM share. Dùng đường dẫn thật, với từng thành
 phần là thư mục thật. Runtime đọc credential qua file descriptor đã kiểm

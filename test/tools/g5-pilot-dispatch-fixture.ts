@@ -161,6 +161,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
   let revoked = false;
   let revokeAfterClaim = false;
+  let competingClaim = false;
+  let turnLocked = false;
   const noGoal = setup === 'empty' || setup === 'missing-acceptance';
   let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
@@ -272,6 +274,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id, disposition: 'active', unexpired: true };
           return [];
         }
+        if (statement.includes('AS busy WHERE v2.binding')) {
+          assert.equal(turnLocked, true);
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, config.environmentId]);
+          return [{ busy: competingClaim }];
+        }
         if (statement.includes('SELECT 1 FROM v2.scheduler_claims')) {
           assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId,
             approval.planDigest, epoch, approval.approvalId, saved?.request_id]);
@@ -282,7 +289,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('FROM v2.execution_bindings')) {
           return missingCancelBinding !== 'execution' && isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
         }
-        if (statement.includes('SELECT last_goal_id')) return [{ last_goal_id: null }];
+        if (statement.includes('SELECT last_goal_id')) {
+          assert.match(statement, /FOR UPDATE/u);
+          turnLocked = true;
+          return [{ last_goal_id: null }];
+        }
         if (statement === "SELECT to_regclass('v2.g5_readback_attestations') IS NOT NULL AS ready") return [{ ready: true }];
         if (statement.includes('v2.scheduler_turns') || statement.includes('FROM v2.executions')) return [];
         return assert.fail('Unexpected SQL: ' + statement);
@@ -297,9 +308,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const transactions = new ConnectionBroker(pool, { head: () => Promise.resolve(head) });
   t.mock.method(transactions, 'run', async (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) => {
     const prior = saved;
-    const result = await work(sql);
-    if (revokeAfterClaim && !prior && saved) revoked = true;
-    return result;
+    try {
+      const result = await work(sql);
+      if (revokeAfterClaim && !prior && saved) revoked = true;
+      return result;
+    } finally {
+      turnLocked = false;
+    }
   });
   t.mock.method(Connection.prototype, 'ensureConnected', () => Promise.resolve());
   t.mock.method(GoalIngress.prototype, 'wake', () => Promise.resolve('sent'));
@@ -361,6 +376,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
     claim: (requestId = 'pilot-dispatch-attempt') =>
       runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
+    setCompetingClaim: (busy: boolean) => { competingClaim = busy; },
     useImportedIssuer: () => {
       importedIssuer = true;
       t.after(() => { importedIssuer = false; });

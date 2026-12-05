@@ -399,6 +399,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   const connection = Connection.lazy({ address: config.temporal.frontendAddress, connectTimeout: '4 seconds' });
   const client = new Client({ connection, namespace: settings.namespace });
+  async function executionRouteBusy(sql: Sql, goal: PlanPath) {
+    // A leased claim occupies the product's route until reconciliation, even after its pre-lease deadline.
+    const { rows: [state] } = await sql.query(`SELECT EXISTS (
+      SELECT 1 FROM v2.scheduler_claims c JOIN v2.goals g USING (scope_id, goal_id)
+      WHERE c.scope_id=$1 AND c.goal_id<>$2 AND g.body->>'environmentId'=$3
+        AND (c.disposition='leased' OR
+          (c.disposition='active' AND c.expires_at > clock_timestamp()))
+    ) AS busy WHERE v2.binding('dispatch')`, [...goalKey(goal), config.environmentId]);
+    return typeof state?.busy === 'boolean' ? state.busy : undefined;
+  }
   let routeIdentity: Promise<Identity> | undefined;
   async function readExecutionRoute(expected: PlanVersion) {
     const attempt = settings?.attempt;
@@ -417,17 +427,10 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       if (exactDigest !== planDigest(expected)) return;
       await assertControlGrant(sql, agentGrant);
       await assertControlGrant(sql, repositoryGrant);
-      // One commissioned pilot route per environment and product. A leased claim still
-      // occupies that route until reconciliation, even after its pre-lease deadline.
-      const { rows: [state] } = await sql.query(`SELECT EXISTS (
-        SELECT 1 FROM v2.scheduler_claims c JOIN v2.goals g USING (scope_id, goal_id)
-        WHERE c.scope_id=$1 AND c.goal_id<>$2 AND g.body->>'environmentId'=$3
-          AND (c.disposition='leased' OR
-            (c.disposition='active' AND c.expires_at > clock_timestamp()))
-      ) AS busy WHERE v2.binding('dispatch')`, [...goalKey(path), config.environmentId]);
-      if (typeof state?.busy !== 'boolean') return;
+      const busy = await executionRouteBusy(sql, path);
+      if (busy === undefined) return;
       return { workflowKey: head.workflow_key, environmentId: config.environmentId, path: plan.path, planDigest: exactDigest,
-        scopeEpoch: plan.scopeEpoch, taskId: task.path.taskId, daemonId: attempt.daemonId, busy: state.busy };
+        scopeEpoch: plan.scopeEpoch, taskId: task.path.taskId, daemonId: attempt.daemonId, busy };
     });
     if (!route) return;
     const workflow = await connection.withDeadline(Date.now() + 2_000,
@@ -658,7 +661,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       return true;
     });
     if (!await dispatchable()) await control(() => waitFor(dispatchable, 'ordered_admission_pending'));
-    const scheduler = new Scheduler(db, checkRepository);
+    const scheduler = new Scheduler(db, checkRepository,
+      async (sql, goal) => await executionRouteBusy(sql, goal) === false);
     const { rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
     const requestId = await permitted('claim_request_custody', () => rememberClaimRequest(settings, queue, claimRequestId!));
     const claim = await scheduler.claim(context, { queues: [queue] }, requestId);

@@ -5,12 +5,13 @@ import { EvidenceRefSchema } from '../../../src/contracts/scope.ts';
 import { DockerLauncher } from '../../../src/launcher/docker.ts';
 import type { PreparedLaunch } from '../../../src/launcher/docker.ts';
 import { openRouterEndpoint } from '../../../src/reasoning/api-turn.ts';
-import { pilotPlanningHostIO } from '../../fixtures/g5-planning-host.ts';
+import { pilotExecutionProbeIO, pilotPlanningHostIO } from '../../fixtures/g5-planning-host.ts';
 
 const home = process.env.G5_TEST_ADMISSION_HOME;
 const gate = process.env.G5_PILOT_GATE_FILE;
 if (!home || !gate) throw new Error('missing_admission_fixture');
 pilotPlanningHostIO(mock, gate, home, join(home, '.colima', 'g5rt', 'docker.sock'));
+pilotExecutionProbeIO(mock, () => process.env.G5_DAEMON_ID);
 
 // Exercise the production planner and critic up to their external I/O.
 mock.method(globalThis, 'fetch', (url: string, init: RequestInit) => {

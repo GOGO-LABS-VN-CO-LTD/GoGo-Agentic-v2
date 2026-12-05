@@ -14,7 +14,7 @@ export type ExecutionHostDeployment = Omit<SandboxDeployment, 'docker' | 'github
 };
 
 const uid = 502;
-const socket = 'unix:///Users/gogo-exec/.colima/g5/docker.sock';
+export const g5ExecutionSocket = 'unix:///Users/gogo-exec/.colima/g5/docker.sock';
 
 let host: ExecutionHostDeployment | undefined;
 
@@ -78,7 +78,7 @@ const hostConfig = z.object({
   G5_GITHUB_REPOSITORY_ID: z.literal(String(g5Target.repositoryId)),
   G5_GITHUB_TOKEN_PATH: z.string().refine(isAbsolute),
   G5_GITHUB_RECEIPT_PUBLIC_KEY: z.string().refine(isAbsolute),
-  G5_DOCKER_SOCKET: z.literal(socket),
+  G5_DOCKER_SOCKET: z.literal(g5ExecutionSocket),
 });
 
 export async function composeExecutionDeployment(): Promise<void> {
@@ -131,13 +131,13 @@ export async function composeExecutionDeployment(): Promise<void> {
     const login = await lstat(await privatePath(loginPath, home));
     if (!login.isFile() || (login.mode & 0o7777) !== 0o600 || login.nlink !== 1 || login.size === 0) return;
     const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
-    if (!await matchesExecutionDaemon(dockerBinary, socket, runtime.daemonId) || !probe.ready()) return;
+    if (!await matchesExecutionDaemon(dockerBinary, g5ExecutionSocket, runtime.daemonId) || !probe.ready()) return;
     const pin = await readPrivateFile(env.G5_GITHUB_RECEIPT_PUBLIC_KEY, home);
     const tokenFile = await readPrivateFile(env.G5_GITHUB_TOKEN_PATH, home);
     const github = await verifyG5Installation(tokenFile, pin, timeoutMs).finally(() => tokenFile.fill(0));
     configureSandboxExecution({
       ...deployment,
-      docker: { binary: dockerBinary, socket },
+      docker: { binary: dockerBinary, socket: g5ExecutionSocket },
       github,
       target: g5Target,
     });

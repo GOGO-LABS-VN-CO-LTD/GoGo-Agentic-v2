@@ -45,6 +45,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
@@ -302,7 +303,8 @@ export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as c
 type AdmissionCase = (typeof pilotAdmissionCases)[number];
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
-async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>) {
+async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
+  beforeInsert?: (tx: Sql) => Promise<void>) {
   const scope = scopeKey(config.scope);
   const path = pilotPlanPath(config, 'earlier-pilot');
   const competing = PlanVersionSchema.parse({ ...plan, path,
@@ -313,6 +315,7 @@ async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan
   const keys = [scope, path.goalId, path.planId];
   const taskId = competing.tasks[0]!.path.taskId;
   await withConnection(admin, sql => transaction(sql, async tx => {
+    await beforeInsert?.(tx);
     await tx.query(`INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)`,
       [scope, path.goalId, subject.principalId, subject.actorId, goal]);
     await tx.query(`INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body,canonical_bytes)
@@ -397,6 +400,27 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     return;
   }
   const expected = { path, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, requestId, admitted: true };
+  if (mode === 'ready') {
+    // Let ordered admission open while the scheduler cannot take its turn.
+    let pending: Promise<unknown> | undefined;
+    const releaseLateClaim = await occupyPilotRoute(admin, config,
+      PlanVersionSchema.parse((await query('SELECT body FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', keys)).rows[0]?.body),
+      async tx => {
+        await tx.query('INSERT INTO v2.scheduler_turns(scope_id) VALUES ($1) ON CONFLICT DO NOTHING', [keys[0]]);
+        await tx.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [keys[0]]);
+        const started = claim();
+        pending = started;
+        await waitForCondition(t.signal, async () => {
+          const { rows: [head] } = await tx.query(`SELECT admission_open AND workflow_sequence=sequence AS ready
+            FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys);
+          return head?.ready === true;
+        }, 100, started.then(() => assert.fail('claim finished while the scheduler turn was locked')));
+      });
+    assert.ok(pending);
+    await assert.rejects(pending, /BLOCKED scheduler_claim/u);
+    assert.partialDeepStrictEqual(await state(), { admission_open: true, claims: 0 });
+    await releaseLateClaim();
+  }
   assert.deepEqual(await claim(), expected);
   assert.deepEqual(await claim(), expected);
   assert.partialDeepStrictEqual(await state(), { workflow_phase: 'executing', admission_open: true, claims: 1 });
@@ -566,12 +590,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await mkdir(profile, { recursive: true, mode: 0o700 });
       await mkdir(gateDirectory, { mode: 0o700 });
       const gate = join(gateDirectory, 'switch');
-      const openrouter = join(runtimeHome, 'openrouter.key');
-      const artifact = join(runtimeHome, 'artifact.key');
+      const { openrouter, artifact } = await pilotAdmissionKeys(runtimeHome);
       const colima = join(runtimeHome, 'mountinfo');
       await writeFile(gate, 'open', { mode: 0o644 });
-      await writeFile(openrouter, 'pilot_credential', { mode: 0o600 });
-      await writeFile(artifact, Buffer.alloc(32, 71).toString('base64url'), { mode: 0o600 });
       await writeFile(join(profile, 'docker.sock'), '', { mode: 0o600 });
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {

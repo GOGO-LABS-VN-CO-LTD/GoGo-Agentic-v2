@@ -13,7 +13,7 @@ import { createPilotPlanning, parsePilotDraft, readPilotOpenRouterKey, requirePi
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { launcherTool } from '../../src/reasoning/routes.ts';
-import { pilotPlanningHostIO } from '../fixtures/g5-planning-host.ts';
+import { pilotAdmissionKeys, pilotExecutionProbeIO, pilotPlanningHostIO } from '../fixtures/g5-planning-host.ts';
 import { authenticate, gogo, grant, hash, owner, planAuthority, planPath, start, end, worker } from '../contracts/fixtures.ts';
 
 void test('pilot draft parser rejects additional properties and alternative plans', () => {
@@ -144,7 +144,19 @@ void test('planner credential requires private directory, private file and the s
   await assert.rejects(readPilotOpenRouterKey(publicKey, []), /planner_credential/u);
 });
 
-void test('#365 production planning reads the current execution route before ordered admission', async t => {
+void test('#365 F-03 admission fixture credentials survive the root-owned gate ancestors', async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'g5-admission-keys-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const gateDirectory = join(home, 'gate');
+  await mkdir(gateDirectory, { mode: 0o700 });
+  const keys = await pilotAdmissionKeys(home);
+  pilotPlanningHostIO(t.mock, join(gateDirectory, 'switch'), home);
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(await readPilotOpenRouterKey(keys.openrouter, []), 'pilot_credential');
+  assert.equal(await readPilotOpenRouterKey(keys.artifact, []), Buffer.alloc(32, 71).toString('base64url'));
+});
+
+void test('#365 F-01 production planning requires live execution daemon readback before ordered admission', async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-route-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const gateDirectory = join(directory, 'operator');
@@ -152,6 +164,8 @@ void test('#365 production planning reads the current execution route before ord
   const gate = join(gateDirectory, 'gate');
   await writeFile(gate, 'open');
   pilotPlanningHostIO(t.mock, gate);
+  let liveDaemon: string | undefined = 'execution';
+  pilotExecutionProbeIO(t.mock, () => liveDaemon);
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 
   const env = {
@@ -199,6 +213,12 @@ void test('#365 production planning reads the current execution route before ord
   const { authority } = await pilotPlanningServices(host);
   const read = () => authority.reviewExecution(plan.path, plan, approval);
   assert.equal(await read(), 'eligible');
+  liveDaemon = undefined;
+  assert.equal(await read(), 'blocked');
+  assert.equal(await authority.reviewExecutionAtDecision?.(plan.path, plan, approval), 'blocked');
+  liveDaemon = 'other-daemon';
+  assert.equal(await read(), 'blocked');
+  liveDaemon = 'execution';
   snapshot = { ...route, busy: true };
   assert.equal(await read(), 'queued');
   snapshot = undefined;

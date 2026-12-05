@@ -44,6 +44,18 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   assert.equal(pilot.claimCount(), 1);
 });
 
+void test('#365 F-02 await-claim checks cross-Goal capacity under the turn lock and preserves replay', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.setCompetingClaim(true);
+  await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
+  assert.equal(pilot.claimCount(), 0);
+  pilot.setCompetingClaim(false);
+  const claim = await pilot.claim();
+  pilot.setCompetingClaim(true);
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.equal(pilot.claimCount(), 1);
+});
+
 void test('off-host attempt imports a signed response and rechecks it before creating the proof', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.useImportedIssuer();

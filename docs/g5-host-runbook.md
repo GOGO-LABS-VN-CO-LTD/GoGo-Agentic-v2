@@ -82,6 +82,19 @@ Runtime chỉ cần quyền chạy đúng lệnh trên. Giữ socket execution r
 `gogo-exec`. Khi probe lỗi, hết hạn hoặc ID khác route đã bind, readiness
 trả `blocked`.
 
+Trước khi mở planning gate, chạy từ release đã pin dưới tài khoản
+`gogo-runtime`, với cùng runtime env dùng cho `prepare`.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh execution-preflight
+```
+
+Chỉ mở gate sau khi lệnh trả receipt `daemonId` khớp deployment.
+`BLOCKED pilot_execution_runtime` báo UID không hợp lệ,
+`pilot_execution_binary` báo không đọc được đường dẫn binary vật lý,
+`pilot_execution_probe` báo lệnh sudo thất bại hoặc không đọc được ID,
+và `pilot_execution_daemon` báo sai ID.
+
 Cất credential trong thư mục runtime `0700`, file `0600`, ngoài checkout,
 tenant handoff, backup và mọi VM share. Dùng đường dẫn thật, với từng thành
 phần là thư mục thật. Runtime đọc credential qua file descriptor đã kiểm
@@ -220,6 +233,30 @@ if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
   (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
 fi
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
+```
+
+Trước `await-claim`, đọc trạng thái Run theo approval ID đã lưu.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh run-card "$G5_PILOT_CONFIG" "$GOAL_ID" "$APPROVAL_ID"
+```
+
+Nếu CLI trả `signature_required`, chuyển `card` mới cho Owner để đối chiếu.
+Owner tạo claims gồm `goalId`, `reviewId` và `planDigest` từ card mới,
+`action: "run"` và `expiresAt` còn hiệu lực trong cửa sổ card. Chạy
+`tools/g5-owner-sign.ts run` theo cách ký approval ở trên. Operator
+nạp chữ ký riêng và gửi qua CLI bằng review ID mới.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh run "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$RUN_REVIEW_ID" "$PLAN_DIGEST" "$RUN_EXPIRES_AT" "$RUN_SIGNATURE"
+```
+
+Nếu mất phản hồi khi gửi `run`, gọi lại `run-card` để đọc xác nhận đã
+commit. Tiếp tục khi receipt `run` thành công hoặc `run-card` trả
+`confirmed` hay `not_required`. Dùng lại file claim ID đã lưu.
+
+```sh
 /bin/sh deploy/g5/host/g5-pilot.sh await-claim "$G5_PILOT_CONFIG" \
   "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```

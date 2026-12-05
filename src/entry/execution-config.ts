@@ -32,7 +32,8 @@ export function g5HostHome(): string {
 
 export function g5PilotRuntimeHome(): string {
   const operator = userInfo();
-  if (operator.username !== 'gogo-runtime' || operator.uid !== process.getuid?.() || !isAbsolute(operator.homedir)) {
+  if (operator.username !== 'gogo-runtime' || operator.uid !== process.getuid?.()
+      || operator.uid !== process.geteuid?.() || !isAbsolute(operator.homedir)) {
     throw new Error('pilot_critic_runtime');
   }
   return operator.homedir;

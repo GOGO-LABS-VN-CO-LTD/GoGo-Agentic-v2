@@ -13,7 +13,7 @@ import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
-import { assertControlGrant, Commands, goalKey, latestPlanDecision, loadPlan, readGoalHead } from '../src/persistence/commands.ts';
+import { assertControlGrant, Commands, goalKey, latestPlanDecision, loadPlan, readGoalHead, runConfirmation } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
@@ -616,11 +616,26 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
     const plan = requirePlan((await read(principal)).plan);
     const reviews = new OwnerReview(db, ingress, policy);
-    if (verb === 'review') {
+    let runApprovalId: string | undefined;
+    if (verb === 'run-card') {
+      const approvalId = id.parse(reviewId);
+      const run = await db.run(owner!.context, commandRead, async sql => {
+        const approval = await latestPlanDecision(sql, path);
+        requirePilot(approval?.decision === 'approve' && approval.approvalId === approvalId
+          && approval.planDigest === planDigest(plan) && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
+        return runConfirmation(sql, approval);
+      });
+      if (!run.required || run.confirmed) return { status: run.confirmed ? 'confirmed' : 'not_required', approvalId };
+      runApprovalId = approvalId;
+    }
+    if (verb === 'review' || verb === 'run-card') {
       const card = await gogoGoal(reviews, owner!.context, ['review', path.goalId]);
       requirePilot('confirmationDigest' in card && card.confirmationDigest === planDigest(plan), 'pilot_review_binding');
       const buttons = card.buttons.map(({ kind, label, optionId }) => ({ kind, label, ...(optionId && { optionId }) }));
-      return { ...card, buttons, ...info, planDigest: card.confirmationDigest, scopeEpoch: plan.scopeEpoch, task: plan.tasks[0] };
+      const review = { ...card, buttons, ...info, planDigest: card.confirmationDigest, scopeEpoch: plan.scopeEpoch, task: plan.tasks[0] };
+      if (!runApprovalId) return review;
+      requirePilot(buttons.some(({ kind }) => kind === 'run'), 'pilot_run_card_unavailable');
+      return { status: 'signature_required', approvalId: runApprovalId, card: review };
     }
     if (verb === 'approve' || verb === 'run') {
       const [, , , , expiresAt, signature] = args;

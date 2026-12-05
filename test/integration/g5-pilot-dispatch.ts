@@ -371,11 +371,14 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   assert.partialDeepStrictEqual(committed, { approvalId, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch });
   const requestId = 'pilot-admission-claim';
   const claim = () => cli('await-claim', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId);
+  const runCard = () => cli('run-card', path.goalId, approvalId);
   let authorizedAt = approved.event.sequence;
   if (release) {
     await release();
     await assert.rejects(claim, /BLOCKED ordered_admission_pending/u);
-    const fresh = await review();
+    const { card: fresh } = z.object({
+      status: z.literal('signature_required'), approvalId: z.literal(approvalId), card: cardSchema,
+    }).parse(await runCard());
     assert.notEqual(fresh.reviewId, card.reviewId);
     assert.equal(fresh.planDigest, prepared.planDigest);
     assert.ok(fresh.buttons.some(button => button.kind === 'run'));
@@ -385,6 +388,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     authorizedAt = eventSchema.parse(await cli('run', ...signed)).event.sequence;
     assert.ok(authorizedAt > approved.event.sequence);
     await assert.rejects(cli('run', ...signed), /denied [a-f0-9]{64}|owner_review_unavailable_or_consumed/u);
+    assert.deepEqual(await runCard(), { status: 'confirmed', approvalId });
     assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
   }
   if (mode === 'revoked' || mode === 'fenced') {
@@ -401,6 +405,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   }
   const expected = { path, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, requestId, admitted: true };
   if (mode === 'ready') {
+    assert.deepEqual(await runCard(), { status: 'not_required', approvalId });
     // Let ordered admission open while the scheduler cannot take its turn.
     let pending: Promise<unknown> | undefined;
     const releaseLateClaim = await occupyPilotRoute(admin, config,

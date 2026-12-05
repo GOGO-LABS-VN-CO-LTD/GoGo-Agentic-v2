@@ -565,7 +565,8 @@ void test('Fable F-03 review output strips callback data', async t => {
   assert.partialDeepStrictEqual(card, {
     reviewId, planDigest: approval.planDigest,
   });
-  assert.deepEqual((card as { buttons: unknown }).buttons, [{ kind: 'approve', label: 'Approve' }]);
+  assert.ok('buttons' in card);
+  assert.deepEqual(card.buttons, [{ kind: 'approve', label: 'Approve' }]);
 });
 
 void test('#365 pilot dispatch accepts a separately signed Owner Run once', async t => {
@@ -582,4 +583,23 @@ void test('#365 pilot dispatch rejects an Approve signature for a Run card', asy
   const run = await pilot.runCli();
   await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
   assert.equal(pilot.responses(), 0);
+});
+
+void test('F-04 pilot CLI retrieves a Run card for the committed approval and reports confirmation', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  const open = t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
+    reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
+    buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+  }));
+  await assert.rejects(run.card('other-approval'), blocked('pilot_run_approval_binding'));
+  assert.partialDeepStrictEqual(await run.card(), {
+    status: 'signature_required', approvalId: approval.approvalId,
+    card: { reviewId: pilot.runDecision.reviewId, planDigest: approval.planDigest, buttons: [{ kind: 'run', label: 'Run' }] },
+  });
+  await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
+  await run(signed({ ...pilot.runDecision, action: 'run' }));
+  assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(pilot.claimCount(), 0);
 });

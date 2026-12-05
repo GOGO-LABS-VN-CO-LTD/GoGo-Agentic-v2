@@ -269,6 +269,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval' }];
         if (statement.includes('v2.plan_versions')) return [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
         if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
+        if (statement.includes('FROM v2.owner_run_requirements')) {
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, approval.approvalId]);
+          return [{ kind: 'approval', required: 'true' }, ...(responses ? [{ kind: 'run' }] : [])];
+        }
         if (statement.includes('INSERT INTO v2.scheduler_claims')) {
           const [, goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id] = parameters!;
           saved = { goal_id, plan_id, task_id, plan_digest, scope_epoch, approval_id, request_id, disposition: 'active', unexpired: true };
@@ -438,9 +442,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
         },
       })));
-      return (signature: string) => runPilotCli(
+      return Object.assign((signature: string) => runPilotCli(
         ['run', file, runDecision.goalId, runDecision.reviewId, runDecision.planDigest, runDecision.expiresAt, signature],
-        files.testPinPath);
+        files.testPinPath), {
+        card: (approvalId = approval.approvalId) => runPilotCli(['run-card', file, path.goalId, approvalId], files.testPinPath),
+      });
     },
     endPilot: () => runPilotDispatch(deployment, host, ['revoke', path.goalId, repositoryId]),
     revoke: () => { revoked = true; }, revokeOnClaim: () => { revokeAfterClaim = true; },

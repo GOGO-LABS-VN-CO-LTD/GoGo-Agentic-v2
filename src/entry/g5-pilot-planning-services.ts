@@ -11,7 +11,8 @@ import { exactPath } from '../launcher/snapshot.ts';
 import { ArtifactEncryption } from '../persistence/brain.ts';
 import { configurePilotPlanning, permitted, requirePilot } from './g5-pilot-dispatch-config.ts';
 import { PilotCriticUnavailable } from './g5-pilot-critique.ts';
-import { g5ExecutionSocket, g5PilotRuntimeHome } from './execution-config.ts';
+import { g5PilotRuntimeHome } from './execution-config.ts';
+import { readPilotExecutionDaemon } from './g5-pilot-execution-probe.ts';
 import { createPilotPlanning, pilotOwnerGateOpen, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
 
 const image = z.string().regex(/^(?:sha256:[a-f0-9]{64}|[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64})$/u);
@@ -64,13 +65,6 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
   };
   const dockerBinary = await realpath(config.G5_PILOT_DOCKER_BINARY);
   const docker = dockerClient(dockerBinary, 'unix://' + socket);
-  const readExecutionDaemon = () => new Promise<string | undefined>(resolve => {
-    // The host permits only this fixed readback as gogo-exec.
-    execFile('/usr/bin/sudo', ['-n', '-H', '-u', 'gogo-exec', '--', dockerBinary,
-      '--host', g5ExecutionSocket, 'info', '--format', '{{.ID}}'], {
-      env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 1_000, maxBuffer: 4_096,
-    }, (error, output) => resolve(error ? undefined : output.trim()));
-  });
   let launcher: DockerLauncher | undefined;
   const launcherFor = () => {
     try {
@@ -112,7 +106,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
           || !samePlan(route.path, host.plan)
           || route.planDigest !== planDigest(plan) || route.scopeEpoch !== plan.scopeEpoch
           || plan.tasks.length !== 1 || route.taskId !== plan.tasks[0]?.path.taskId) return 'blocked';
-      if (await readExecutionDaemon() !== route.daemonId) return 'blocked';
+      if (await readPilotExecutionDaemon(dockerBinary) !== route.daemonId) return 'blocked';
       return route.busy ? 'queued' : 'eligible';
     },
     effectiveConfig: () => Promise.resolve({ config, profile }),

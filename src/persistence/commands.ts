@@ -369,7 +369,7 @@ export async function latestPlanDecision(sql: Sql, path: PlanPath) {
   return row ? ApprovalSchema.parse(row.body) : null;
 }
 
-async function runConfirmation(sql: Sql, approval: Approval) {
+export async function runConfirmation(sql: Sql, approval: Approval) {
   const { rows } = await sql.query(`SELECT body->>'kind' AS kind, body->>'runRequired' AS required
     FROM v2.owner_review_responses WHERE (scope_id,goal_id)=($1,$2) AND body->>'approvalId'=$3
     UNION ALL SELECT 'approval', 'true' FROM v2.owner_run_requirements WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`,

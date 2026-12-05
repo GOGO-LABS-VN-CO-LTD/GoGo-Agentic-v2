@@ -59,6 +59,27 @@ export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string)
   return { scope, goalId, planId: goalId + '-plan' };
 }
 
+export function pilotReviewBindings(path: PlanPath, repositoryId: string, agentId: string, baseSha: string) {
+  const grants = [
+    { action: 'use', kind: 'agent', resourceId: agentId },
+    { action: 'dispatch', kind: 'repository', resourceId: repositoryId },
+  ] as const;
+  const builderGrants = grants.map(({ action, kind }) => ({
+    grantId: canonicalDigest({ path, action, kind }), revision: 1, revokeEpoch: 0,
+  }));
+  const writeFor = (taskId: string) => ({
+    key: pilotWriteKey(path, taskId), baseSha, baseRef: 'refs/heads/main', file: 'g5-proof.txt',
+  });
+  const actionsFor = (write: ReturnType<typeof writeFor>) => grants.map(({ action, kind, resourceId }, index) => ({
+    capability: { version: 1 as const, capabilityId: 'g5-' + action + '-' + kind, purpose: 'execution',
+      action, exportAllowed: false, resource: { kind, scope: path.scope, resourceId } },
+    grant: builderGrants[index]!, tool: null,
+    argumentsDigest: action === 'dispatch' ? sandboxPublishArguments(write, pilotTarget.repositoryId)
+      : canonicalDigest({ write, agentId }),
+  }));
+  return { builderGrants, writeFor, actionsFor };
+}
+
 export type PilotIdentity = {
   broker: Pick<PrincipalBroker<unknown>, 'transactions' | 'head' | 'authority' | 'join' | 'bind' | 'recordDenial' | 'environmentId' | 'policyDigest'>;
   context: TenantContext;
@@ -67,6 +88,7 @@ type Identity = PilotIdentity;
 export type Host = {
   resolve(role: 'owner' | 'worker'): Promise<Identity>;
   control(): Promise<ConnectionPool>;
+  witness?<T>(this: void, context: TenantContext, work: (sql: Sql) => Promise<T>): Promise<T>;
   readRemote?: ControlReadback;
   recovery(): Promise<ConnectionPool>;
   journal: FileDenialJournal;
@@ -106,7 +128,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
-  const readback = verb === 'receipt' || verb === 'reconcile';
+  const readback = verb === 'receipt' || verb === 'reconcile' || verb === 'witness';
   const attemptVerb = ['export', 'attest', 'attest-export', 'attest-import'].includes(verb ?? '') || readback;
   const workerOnly = attemptVerb || verb === 'await-claim';
   // The caller retains this ID across retries and supplies a new ID for reassignment.
@@ -255,25 +277,18 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   };
 
   const file = 'g5-proof.txt';
-  const writeFor = (taskId: string) => ({
-    key: pilotWriteKey(path, taskId), baseSha: settings.baseSha, baseRef: 'refs/heads/main', file,
-  });
   const graph = pilotTaskGraph(settings.profile);
-  const write = writeFor(graph[0]!.taskId);
   const workspace = await permitted('sandbox_workspace', () => Promise.resolve(workspaceEntry({
-    scope: config.scope, repository: settings.repository, ref: write.baseRef, tenantRoot: settings.tenantRoot,
+    scope: config.scope, repository: settings.repository, ref: 'refs/heads/main', tenantRoot: settings.tenantRoot,
     worktreeRoot: settings.worktreeRoot, credentialRef: settings.credentialRef, allowedPaths: [file],
   })));
-  if (!readback) requirePilot(workspace.baseOid === write.baseSha, 'sandbox_base_moved');
+  if (!readback) requirePilot(workspace.baseOid === settings.baseSha, 'sandbox_base_moved');
   const repositoryId = workspace.repositoryId;
   const taskPath = { ...path, taskId: graph[0]!.taskId };
   const repositoryGrant = makeGrant('dispatch', 'repository', repositoryId);
   const builderGrants = [agentGrant, repositoryGrant];
-  const actionsFor = (taskWrite: typeof write) => builderGrants.map(grant => ({
-    capability: grant.capability, grant: grantRef(grant), tool: null,
-    argumentsDigest: grant.capability.action === 'dispatch' ? sandboxPublishArguments(taskWrite, pilotTarget.repositoryId)
-      : canonicalDigest({ write: taskWrite, agentId: settings.agentId }),
-  }));
+  const { writeFor, actionsFor } = pilotReviewBindings(path, repositoryId, settings.agentId, settings.baseSha);
+  const write = writeFor(taskPath.taskId);
   const commandId = 'verify-file';
   const dodId = 'proof-file';
   const tasks: PlanTask[] = graph.map(({ taskId, dependencies }, index) => ({
@@ -321,6 +336,17 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     'pilot_plan_binding');
     return plan;
   };
+
+  if (verb === 'witness') {
+    const observe = host.witness;
+    const context = principal.context;
+    requirePilot(settings.profile === 'two-task' && String(context.scopeEpoch) === confirmation && observe, 'witness_binding');
+    const { witnessPilot } = await import('./g5-pilot-attempt.ts');
+    const queue = { path, planDigest: digest.parse(reviewId), scopeEpoch: context.scopeEpoch };
+    const readRemote = usesDeployment ? runtime.attempt?.readRemote : host.readRemote ?? runtime.attempt?.readRemote;
+    return permitted('pilot_witness', () => witnessPilot(settings, config.environmentId, queue,
+      claimRequestId!, id.parse(args[5]), work => observe(context, work), readRemote));
+  }
 
   if (attemptVerb) {
     const attempt = settings.attempt;
@@ -619,7 +645,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       requirePilot('confirmationDigest' in card && card.confirmationDigest === planDigest(plan), 'pilot_review_binding');
       const buttons = card.buttons.map(({ kind, label, optionId }) => ({ kind, label, ...(optionId && { optionId }) }));
       return { ...card, buttons, ...info, planDigest: card.confirmationDigest, scopeEpoch: plan.scopeEpoch, task: plan.tasks.find(item => sameTask(item.path, taskPath)),
-        ...(dependentTask && { tasks: plan.tasks }) };
+        ...(dependentTask && { profile: settings.profile, tasks: plan.tasks, plan }) };
     }
     if (verb === 'approve') {
       const [, , , , expiresAt, signature] = args;
@@ -661,9 +687,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
     if (!await dispatchable()) await control(() => waitFor(dispatchable, 'ordered_admission_pending'));
     const scheduler = new Scheduler(db, checkRepository);
-    const { rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
+    const { rememberBlockedPilotClaim, rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
     const requestId = await permitted('claim_request_custody', () => rememberClaimRequest(settings, queue, claimRequestId!));
     const claim = await scheduler.claim(context, { queues: [queue] }, requestId);
+    if (!claim && settings.profile === 'two-task') {
+      await permitted('claim_request_custody', () => rememberBlockedPilotClaim(settings, queue, requestId));
+    }
     requirePilot(claim && plan.tasks.some(task => sameTask(claim.path, task.path)) && claim.planDigest === exactDigest
       && claim.scopeEpoch === queue.scopeEpoch && claim.requestId === requestId, 'scheduler_claim');
     requirePilot(await scheduler.admit(context, claim), 'scheduler_admit');

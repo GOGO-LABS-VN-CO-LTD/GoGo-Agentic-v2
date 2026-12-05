@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -942,9 +942,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         WHERE scope_id=$1 AND operation='grant.issue_root' AND outcome='allow'`, [key])).rows, [{ n: 2 }]);
 
       const taskSummary = z.object({ path: TaskPathSchema, dependencies: z.array(id) });
+      const reviewCard = await cli('review', path.goalId);
       const card = z.object({ reviewId: z.uuid(), planDigest: digest, task: z.object({ path: TaskPathSchema }),
-        tasks: z.array(taskSummary).optional() })
-        .parse(await cli('review', path.goalId));
+        tasks: z.array(taskSummary).optional() }).parse(reviewCard);
       const approvalArgs = (digest: string, key = files.ownerKey.privateKey) => {
         const expiresAt = new Date(Date.now() + 4 * 60_000).toISOString();
         const claims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: digest, expiresAt };
@@ -981,7 +981,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await provision(admin, sql => storeGrant(sql, restored, reviewer.context));
       await files.file('approval-grant.json', JSON.stringify(restored));
       if (production) await approveCustody(restored);
-      const signedApproval = approvalArgs(card.planDigest);
+      let signedApproval = approvalArgs(card.planDigest);
+      if (twoTask) {
+        const ownerKeyFile = await files.file('owner-signing.key', files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+        const ownerPublicFile = await files.file('owner-signing.pub', files.ownerKey.publicKey.export({ type: 'spki', format: 'pem' }));
+        const prepareFile = await files.file('prepare-transfer.json', JSON.stringify(await cli('prepare')));
+        const reviewFile = await files.file('review-transfer.json', JSON.stringify(reviewCard));
+        const selectionFile = await files.file('owner-selection.json', JSON.stringify({
+          profile: 'two-task', runId: pilotRunId, scope: config.scope, agentId: settings.agentId,
+          repositoryId: prepared.repositoryId, baseSha, target: pilotTarget,
+        }));
+        const proofFile = join(dirname(prepareFile), 'owner-signed.json');
+        const signer = exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', 'approval-two-task',
+          ownerKeyFile, ownerPublicFile, prepareFile, proofFile, reviewFile, selectionFile], { signal: t.signal });
+        signer.child.stdin!.end(card.planDigest + '\n');
+        await signer;
+        const proof = z.object({ claims: z.object({ goalId: id, reviewId: z.uuid(), planDigest: digest, expiresAt: z.iso.datetime() }),
+          signature: z.string() }).parse(await readJson(proofFile));
+        signedApproval = [proof.claims.goalId, proof.claims.reviewId, proof.claims.planDigest, proof.claims.expiresAt, proof.signature];
+      }
       const approved = z.object({ event: z.object({ sequence: revision, reference: z.object({ evidenceId: id }) }) })
         .parse(await cli('approve', ...signedApproval));
       await assert.rejects(cli('approve', ...signedApproval), /denied [a-f0-9]{64}|owner_review_unavailable_or_consumed/u);
@@ -1265,8 +1283,21 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             claims: readClaims, signature: sign(null, Buffer.from(canonicalDigest(readClaims), 'ascii'),
               files.ownerKey.privateKey).toString('base64url'),
           } })) : undefined;
-          const reconcileA = () => production ? invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: readToken,
-            G5_TEST_DISPATCH_READBACK: '1' }, 'reconcile', ...args) : invoke(['--import', driver], hostEnv, 'reconcile', ...args);
+          const readbackCli = (verb: string, ...bindings: string[]) => production
+            ? invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: readToken, G5_TEST_DISPATCH_READBACK: '1' }, verb, ...bindings)
+            : invoke(['--import', driver], hostEnv, verb, ...bindings);
+          const reconcileA = () => readbackCli('reconcile', ...args);
+          const witness = () => readbackCli('witness', ...args, bRequestId);
+          const beforeFile = join(tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId), 'witness-before.json');
+          const completedFile = join(dirname(beforeFile), 'pilot-completed.json');
+          const before = await witness();
+          assert.partialDeepStrictEqual(before, {
+            status: 'before_commit', runId: pilotRunId, planDigest: card.planDigest,
+            a: { requestId, attemptId: exported.attemptId, receipt: 'published', lease: 'released' },
+            b: { requestId: bRequestId, outcome: 'BLOCKED scheduler_claim' },
+            attestationCountA: 0, claimCountB: 0, leaseCountB: 0,
+          });
+          await assert.rejects(access(completedFile), { code: 'ENOENT' });
           let completion: Promise<unknown> | undefined;
           let pendingClaim: Promise<unknown> | undefined;
           try {
@@ -1288,6 +1319,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                     AND $1=ANY(pg_blocking_pids(pid))`, [writerPid])).rowCount === 1,
                 50, pendingClaim.then(() => assert.fail('B returned before A committed')));
                 assert.deepEqual(await boundary(sql), waiting);
+                assert.deepEqual(await witness(), before);
+                await assert.rejects(access(completedFile), { code: 'ENOENT' });
                 subtest.diagnostic(JSON.stringify({ planDigest: card.planDigest, beforeCommit: waiting[0],
                   a: { taskId: exported.path.taskId, requestId, attemptId: exported.attemptId, leaseId: exported.leaseId },
                   b: { taskId: dependentPath.taskId, requestId: bRequestId }, claimBlockedOnWriter: true }));
@@ -1324,6 +1357,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await Promise.allSettled([completion, pendingClaim]);
           }
 
+          assert.partialDeepStrictEqual(await witness(), {
+            status: 'awaiting_b_lease', runId: pilotRunId, planDigest: card.planDigest,
+            aReadback: { requestId, attemptId: exported.attemptId, repository: pilotTarget, sha: published.sha, number: published.number, url: published.url },
+          });
+          await assert.rejects(access(completedFile), { code: 'ENOENT' });
+          await assert.rejects(readbackCli('witness', 'wrong-pilot-run', ...args.slice(1), bRequestId), /BLOCKED pilot_goal/u);
+          await assert.rejects(readbackCli('witness', args[0]!, '0'.repeat(64), ...args.slice(2), bRequestId),
+            /BLOCKED witness_request_binding/u);
+          await rename(beforeFile, beforeFile + '.saved');
+          try { await assert.rejects(witness(), /BLOCKED witness_snapshot/u); }
+          finally { await rename(beforeFile + '.saved', beforeFile); }
+
           const outputB = z.object({ requestFile: z.string(), manifestFile: z.string(), worktree: z.string() })
             .parse(await cli('export', ...argsB));
           assert.deepEqual(await cli('export', ...argsB), outputB);
@@ -1349,6 +1394,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_attempt_cancelled' });
             return true;
           };
+          let checkpoint: unknown;
           const executionB = runB();
           void executionB.catch(() => undefined);
           try {
@@ -1356,8 +1402,19 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.deepEqual(await leasesB(), [{
               run_id: requestB.path.executionRunId, lease_id: requestB.leaseId, launch_intent: requestB.attemptId, epoch: requestB.leaseEpoch,
             }]);
-            subtest.diagnostic(JSON.stringify({ sha, planDigest: requestB.planDigest, taskId: requestB.path.taskId,
-              requestId: bRequestId, attemptId: requestB.attemptId, leaseId: requestB.leaseId }));
+            checkpoint = await witness();
+            assert.partialDeepStrictEqual(checkpoint, {
+              kind: 'pilot_completed', runId: pilotRunId, planDigest: card.planDigest,
+              aReadback: { requestId, attemptId: exported.attemptId, repository: pilotTarget,
+                sha: published.sha, number: published.number, url: published.url },
+              bLeaseObserved: { taskId: dependentPath.taskId, requestId: bRequestId, attemptId: requestB.attemptId,
+                leaseId: requestB.leaseId, leaseEpoch: requestB.leaseEpoch },
+            });
+            assert.deepEqual(await readJson(completedFile), checkpoint);
+            assert.deepEqual(await witness(), checkpoint);
+            assert.deepEqual((await query('SELECT workflow_phase FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)',
+              keys.slice(0, 2))).rows, [{ workflow_phase: 'executing' }]);
+            subtest.diagnostic(JSON.stringify({ sha, before, checkpoint }));
           } finally {
             // Stop at the first B lease. The fixture must never publish B.
             assert.partialDeepStrictEqual(await cli('cancel-attempt', path.goalId, requestB.attemptId,
@@ -1368,6 +1425,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await assert.rejects(executionB, cancelledB);
           await assert.rejects(runB(), cancelledB);
           assert.equal((await leasesB()).length, 1);
+          assert.deepEqual(await witness(), checkpoint);
+          assert.deepEqual(await readJson(completedFile), checkpoint);
           assert.partialDeepStrictEqual(await readJson(effects), { launches: 2, pushes: 1, pulls: 1 });
           return;
         }

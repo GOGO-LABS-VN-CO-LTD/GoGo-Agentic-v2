@@ -905,6 +905,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           files.file(name + '.json', JSON.stringify({ ...config, dispatch: { ...dispatch, telegram },
             identities: { ...config.identities, owner: ownerOverride },
           }));
+        const telegramCustody = async (name: string, dispatch: typeof settings, telegram: typeof route) => {
+          const proposal = { environmentId: config.environmentId, policyDigest: config.policyDigest,
+            path: pilotPlanPath(config, dispatch.runId), memberships: [], grants: {},
+            telegram: { ...telegram, createdAt: dispatch.createdAt, grantExpiresAt: dispatch.grantExpiresAt } };
+          const checksum = canonicalDigest(proposal);
+          return { G5_APPROVED_CUSTODY_PLAN: await files.file(name + '-custody.json',
+            JSON.stringify({ ...proposal, planDigest: checksum })), G5_APPROVED_CUSTODY_DIGEST: checksum };
+        };
         const call = async (file: string, verb: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) => {
           const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload,
             'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, file, ...args],
@@ -916,7 +924,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const otherSettings = { ...settings, runId: 'second-dispatch-rehearsal' };
         const otherPath = pilotPlanPath(config, otherSettings.runId);
         const secondRoute = telegramRace === 'run' ? { ...route, botId: '1002', topicId: '302', ownerUserId: '4002' } : route;
-        const second = await configFor('telegram-second', telegramRace === 'run' ? settings : otherSettings, secondRoute);
+        const secondSettings = telegramRace === 'run' ? settings : otherSettings;
+        const second = await configFor('telegram-second', secondSettings, secondRoute);
+        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
+        const secondCustody = await telegramCustody('telegram-second', secondSettings, secondRoute);
         const broker = new PrincipalBroker(app, journal, config, (credential: {
           channel: 'gogo_telegram' | 'worker'; externalId: string;
           telegram?: { botId: string; chatId: string; topicId: string; userId: string };
@@ -930,11 +941,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const pollAt = (botId: string) => broker.resolve({ channel: 'worker', externalId: pollExternalIdFor(botId) }, path.scope);
         await assert.rejects(ownerAt(addressFor(route)), PrincipalBindingMissing);
         await assert.rejects(pollAt(route.botId), PrincipalBindingMissing);
-        await assert.rejects(call(primary, 'bind-telegram', [otherPath.goalId, ...preparedArgs.slice(1)]), /BLOCKED pilot_goal/u);
+        await assert.rejects(call(primary, 'bind-telegram', [otherPath.goalId, ...preparedArgs.slice(1)], primaryCustody),
+          /BLOCKED pilot_goal/u);
         const wrongOwner = await configFor('telegram-wrong-owner', settings, route, {
           ...owner, subject: { actorId: 'another-owner', principalId: 'another-owner' },
         });
-        await assert.rejects(call(wrongOwner, 'bind-telegram', preparedArgs), /BLOCKED owner_credential/u);
+        await assert.rejects(call(wrongOwner, 'bind-telegram', preparedArgs, primaryCustody), /BLOCKED owner_credential/u);
 
         let secondArgs = preparedArgs;
         if (telegramRace === 'topic') {
@@ -972,8 +984,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             (SELECT count(*)::int FROM v2.grants) AS grants,
             (SELECT count(*)::int FROM v2.grant_epochs) AS epochs`)).rows[0]));
           const before = await observed();
+          for (const [field, wrongId] of Object.entries({ botId: '1003', chatId: '-2003', topicId: '303', ownerUserId: '4003' })) {
+            const mismatch = await configFor('telegram-wrong-' + field, settings, { ...route, [field]: wrongId });
+            await assert.rejects(call(mismatch, 'bind-telegram', preparedArgs, primaryCustody), /BLOCKED telegram_custody/u);
+          }
+          await assert.rejects(call(primary, 'bind-telegram', preparedArgs,
+            { ...primaryCustody, G5_APPROVED_CUSTODY_DIGEST: '0'.repeat(64) }), /BLOCKED telegram_custody/u);
+          assert.deepEqual(await observed(), before);
           const outcomes = await Promise.allSettled([
-            call(primary, 'bind-telegram', preparedArgs), call(second, 'bind-telegram', secondArgs),
+            call(primary, 'bind-telegram', preparedArgs, primaryCustody),
+            call(second, 'bind-telegram', secondArgs, secondCustody),
           ]);
           const winner = outcomes.findIndex(outcome => outcome.status === 'fulfilled');
           assert.ok(winner >= 0, outcomes.map(outcome => outcome.status === 'rejected' ? String(outcome.reason) : '').join('\n'));
@@ -988,6 +1008,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const winningRoute = winner === 0 ? route : secondRoute;
           const winningArgs = winner === 0 ? preparedArgs : secondArgs;
           const winningConfig = winner === 0 ? primary : second;
+          const winningSettings = winner === 0 ? settings : secondSettings;
+          const winningCustody = winner === 0 ? primaryCustody : secondCustody;
           const target = { scope: path.scope, goalId: winningArgs[0]! };
           const address = addressFor(winningRoute);
           assert.equal(bound.reviewRef, winningArgs[1]);
@@ -997,7 +1019,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             members: before.members + 1, grants: before.grants + 1, epochs: before.epochs + 1 });
           assert.equal(bound.grants.find(grant => grant.action === 'read')?.grantId, winner === 1 && telegramRace === 'topic'
             ? 'pilot-read-second' : 'pilot-read');
-          assert.deepEqual(await call(winningConfig, 'bind-telegram', winningArgs), picked.value);
+          assert.deepEqual(await call(winningConfig, 'bind-telegram', winningArgs, winningCustody), picked.value);
+          for (const field of ['createdAt', 'grantExpiresAt'] as const) {
+            const amended = { ...winningSettings, [field]: new Date(Date.parse(winningSettings[field])
+              + (field === 'createdAt' ? 30_000 : -60_000)).toISOString() };
+            const name = 'telegram-amended-' + field;
+            const amendedConfig = await configFor(name, amended, winningRoute);
+            const amendedCustody = await telegramCustody(name, amended, winningRoute);
+            await assert.rejects(call(amendedConfig, 'bind-telegram', winningArgs, amendedCustody),
+              /BLOCKED telegram_grant_mismatch/u);
+          }
           assert.deepEqual(await observed(), committed);
           const principal = await ownerAt(address);
           assert.deepEqual(principal.principal.subject, owner.subject);
@@ -1034,12 +1065,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           }
           await assert.rejects(authorizeRead(operator), PolicyDenied);
           if (telegramRace === 'run') {
-            // Advance the actual review revision via the CLI. The prior ticket must no longer provision.
-            await cli('review', path.goalId);
-            await assert.rejects(call(winningConfig, 'bind-telegram', winningArgs), /BLOCKED telegram_review_stale/u);
+            // Prepare restarts the worker and waits for the first review event to be projected.
+            assert.deepEqual(receipt.parse(await cli('prepare')), prepared);
+            const next = z.object({ reviewId: z.uuid() }).parse(await cli('review', path.goalId));
+            assert.notEqual(next.reviewId, card.reviewId);
+            await assert.rejects(call(winningConfig, 'bind-telegram', winningArgs, winningCustody), /BLOCKED telegram_review_stale/u);
             assert.deepEqual(await observed(), committed);
             await query('UPDATE v2.telegram_bindings SET active=false WHERE binding_id=$1', [bound.bindingId]);
-            await assert.rejects(call(winningConfig, 'bind-telegram', winningArgs), /BLOCKED telegram_binding_conflict/u);
+            await assert.rejects(call(winningConfig, 'bind-telegram', winningArgs, winningCustody), /BLOCKED telegram_binding_conflict/u);
             assert.equal(await lookup(address), null);
           }
         } finally { await readback.end(); }

@@ -47,6 +47,12 @@ và nằm ngoài worktree root. Owner nhận notice qua kênh vận hành đọc
 Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sync. Giữ file
 để đối chiếu nếu Temporal gửi lại cùng event.
 
+Khi dùng `bind-telegram`, Owner duyệt trường `telegram` trong custody plan
+trước khi pin digest. Trường này chứa `botId`, `chatId`, `topicId`, `ownerUserId`,
+`createdAt` và `grantExpiresAt`. CLI đối chiếu bốn ID với `dispatch.telegram`
+và hai mốc thời gian với `dispatch` trước khi mở provision DSN.
+Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duyệt.
+
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Provision hai tool manifest read-only
 `reasoning-launcher-openrouter` và `reasoning-launcher-claude` với đúng

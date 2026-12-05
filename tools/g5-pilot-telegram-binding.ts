@@ -7,7 +7,8 @@ import { goalResource } from '../src/persistence/ingress-policy.ts';
 import { scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, JournalHead, Sql } from '../src/persistence/postgres.ts';
 import { ReviewTicket } from '../src/planning/owner-review.ts';
-import { requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { readPilotCustodyPlan } from '../src/entry/g5-pilot-custody.ts';
+import { permitted, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotPlanPath } from './g5-pilot-dispatch.ts';
 import type { PilotIdentity } from './g5-pilot-dispatch.ts';
 import type { PilotConfig } from './g5-pilot.ts';
@@ -38,8 +39,13 @@ export async function bindPilotTelegram(config: PilotConfig, journalHead: Journa
   requirePilot(goalId === path.goalId, 'pilot_goal');
   const reviewId = z.uuid().parse(rawReviewId);
   const planDigest = digest.parse(rawDigest);
-  const { botId, chatId, topicId, ownerUserId } = route;
   const { environmentId, policyDigest } = config;
+  const { tenantRoot, worktreeRoot, createdAt, grantExpiresAt } = settings;
+  const { telegram } = await permitted('telegram_custody', () =>
+    readPilotCustodyPlan({ environmentId, policyDigest, plan: path, tenantRoot, worktreeRoot }, 'telegram_custody'));
+  requirePilot(telegram && canonicalDigest(telegram) === canonicalDigest({ ...route, createdAt, grantExpiresAt }),
+    'telegram_custody');
+  const { botId, chatId, topicId, ownerUserId } = telegram;
   const scope = scopeKey(path.scope);
   const { context } = owner;
   const { actorId, principalId } = context.principal.subject;
@@ -121,11 +127,11 @@ export async function bindPilotTelegram(config: PilotConfig, journalHead: Journa
         WHERE (g.scope_id,g.grantee_scope,g.grantee_actor,g.grantee_principal,g.resource_kind,g.resource_id,g.action,g.purpose,g.policy_version)
           = ($1,$1,$2,$3,'goal',$4,$5,'owner-review',$6)
           AND ($5='read' OR g.grant_id=$7)
+          AND (g.grant_id<>$7 OR (g.issued_at,g.expires_at)=($8::timestamptz,$9::timestamptz))
           AND v2.live_grant($1,g.grant_id,g.revision,g.revoke_epoch,$2,$3,$1,'goal',$4,$5,'owner-review',NULL,$6)
-        ORDER BY g.grant_id LIMIT 1`, [scope, actorId, principalId, goalId, action, policyVersion, grantId]);
+        ORDER BY g.grant_id LIMIT 1`, [scope, actorId, principalId, goalId, action, policyVersion, grantId, createdAt, grantExpiresAt]);
       let currentGrant = (await find()).rows[0];
       if (!currentGrant && !retry) {
-        const { createdAt, grantExpiresAt } = settings;
         const grant = GrantSchema.parse({
           version: 1, kind: 'direct', grantId, revision: 1, revokeEpoch: 0, policyVersion,
           grantor: context.principal.subject, grantee: context.principal.subject, granteeScope: path.scope,

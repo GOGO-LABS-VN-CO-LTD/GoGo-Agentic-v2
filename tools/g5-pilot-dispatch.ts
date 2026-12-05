@@ -7,7 +7,6 @@ import type { PlanTask, PlanVersion } from '../src/contracts/domain.ts';
 import { daemonIdSchema, sandboxPublishArguments } from '../src/contracts/execution.ts';
 import { GrantRefSchema, GrantSchema, matchesApprovalResource } from '../src/contracts/expansion.ts';
 import type { Grant, Resource } from '../src/contracts/expansion.ts';
-import { TelegramAddressSchema } from '../src/contracts/identity.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
@@ -30,6 +29,7 @@ import { GoalIngress, pilotPlanningFence } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
+import { pilotTelegramRoute } from '../src/entry/g5-pilot-custody.ts';
 import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
@@ -47,9 +47,7 @@ export const pilotDispatchSchema = z.strictObject({
   runId: id, createdAt: timestamp, grantExpiresAt: timestamp, namespace: id, agentId: id,
   approvalCapabilityId: id, repository: z.string().min(1), tenantRoot: z.string().min(1), worktreeRoot: z.string().min(1),
   credentialRef: id, baseSha: z.string().regex(/^[0-9a-f]{40}$/u), attempt: pilotAttemptSchema.optional(),
-  telegram: TelegramAddressSchema.omit({ userId: true }).extend({
-    ownerUserId: TelegramAddressSchema.shape.userId,
-  }).optional(),
+  telegram: pilotTelegramRoute.optional(),
 }).refine(({ createdAt, grantExpiresAt }) => {
   const lifetime = Date.parse(grantExpiresAt) - Date.parse(createdAt);
   return lifetime > 0 && lifetime <= maxBuilderGrantLifetimeMs;

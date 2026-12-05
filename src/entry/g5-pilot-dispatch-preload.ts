@@ -2,18 +2,19 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
-import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
+import { GrantRefSchema } from '../contracts/expansion.ts';
 import { githubToken } from '../contracts/github.ts';
-import { digest, id, PlanPathSchema, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
+import { digest, samePlan, sameSubject } from '../contracts/scope.ts';
 import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
+import { inside, privateBytes, readPilotCustodyPlan } from './g5-pilot-custody.ts';
 import { relayPilotCritiqueNotices } from './g5-pilot-critique.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
 import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
@@ -37,24 +38,8 @@ export const g5ReadTokenBundle = z.strictObject({
   }),
 });
 
-const custodyPlan = z.strictObject({
-  environmentId: id, policyDigest: digest, path: PlanPathSchema, planDigest: digest,
-  memberships: z.array(z.strictObject({
-    name: z.enum(['owner', 'worker']), role: z.enum(['owner', 'service']), subject: SubjectSchema,
-    epoch: revision, purposes: z.array(id), privileges: z.array(id),
-  })),
-  grants: z.record(z.string(), GrantSchema.refine(grant => grant.kind === 'direct')),
-});
-
 async function custodyGrants(host: PilotCustodyHost) {
-  const file = process.env.G5_APPROVED_CUSTODY_PLAN;
-  requirePilot(file && isAbsolute(file) && await realpath(file) === file && inside(host.tenantRoot, file)
-    && !inside(host.worktreeRoot, file), 'grant_lookup');
-  const { planDigest: checksum, ...proposal } = custodyPlan.parse(JSON.parse((await privateBytes(file)).toString('utf8')));
-  requirePilot(checksum === process.env.G5_APPROVED_CUSTODY_DIGEST && checksum === canonicalDigest(proposal)
-    && proposal.environmentId === host.environmentId && proposal.policyDigest === host.policyDigest
-    && samePlan(proposal.path, host.plan), 'grant_lookup');
-  return proposal.grants;
+  return (await readPilotCustodyPlan(host, 'grant_lookup')).grants;
 }
 
 function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): IngressPolicy['grant'] {
@@ -69,21 +54,6 @@ function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): Ingress
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
     }) : undefined);
   };
-}
-
-async function privateBytes(path: string, requireSingleLink = true) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await file.stat();
-    requirePilot(stat.isFile() && stat.uid === process.getuid?.() && (!requireSingleLink || stat.nlink === 1)
-      && [0o400, 0o600].includes(stat.mode & 0o7777) && stat.size <= 256 * 1024, 'dispatch_file_custody');
-    return file.readFile();
-  } finally { await file.close(); }
-}
-
-function inside(root: string, path: string) {
-  const delta = relative(root, path);
-  return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
 }
 
 async function acknowledgeNotice(inbox: string, name: string, contents: Buffer) {

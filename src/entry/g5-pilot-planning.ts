@@ -111,7 +111,7 @@ export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly 
   requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
     && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
   const runtimeCannotWrite = (target: string) => access(target, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EACCES' || error.code === 'EPERM') return true;
+    if (error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'EROFS') return true;
     throw error;
   });
   const directory = dirname(path);

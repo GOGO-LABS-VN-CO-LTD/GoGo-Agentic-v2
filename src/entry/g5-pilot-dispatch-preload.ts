@@ -134,8 +134,8 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
       await requireSandboxHost(host);
       return host.planning.briefCurrent();
     },
-    approvalCurrent: approval => grants.approvalGrant
-      ? host.planning.approvalCurrent(approval, grants.approvalGrant)
+    approvalCurrent: (sql, approval) => grants.approvalGrant
+      ? host.planning.approvalCurrent(sql, approval, grants.approvalGrant)
       : Promise.resolve(false),
   });
   return {

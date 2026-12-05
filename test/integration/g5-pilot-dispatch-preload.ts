@@ -96,6 +96,7 @@ if (isMainThread) {
         keyId: 'pilot-artifact-key', window: 'pilot', costCenterId: 'pilot', billingAccountId: 'pilot',
         skillDigest: canonicalDigest('pilot-critique-skill'),
         enabled: () => Promise.resolve(process.env.G5_TEST_PLANNER_CLOSED !== '1'),
+        executionReady: async () => await host.briefCurrent() ? 'eligible' : 'blocked',
         ...(critic && { critic }),
         effectiveConfig: () => Promise.resolve({ policy: config.policyDigest, route: loopback.href }),
       }, async () => openRouterTurn(await readPilotOpenRouterKey(credentialFile, [

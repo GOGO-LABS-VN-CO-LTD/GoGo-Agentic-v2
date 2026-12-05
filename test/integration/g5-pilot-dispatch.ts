@@ -986,6 +986,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         .parse(await cli('approve', ...signedApproval));
       await assert.rejects(cli('approve', ...signedApproval), /denied [a-f0-9]{64}|owner_review_unavailable_or_consumed/u);
       const approvalId = approved.event.reference.evidenceId;
+      if (production && twoTask) {
+        assert.equal((await query(`SELECT 1 FROM v2.owner_run_requirements
+          WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`, [key, path.goalId, approvalId])).rowCount, 0,
+        'The signed pilot approval already authorizes ordered admission');
+      }
       const decision = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id,plan_id) = ($1,$2,$3)', keys)).rows[0]?.body);
       assert.deepEqual([decision.approvalId, decision.planDigest, decision.authorization.grantId],
         [approvalId, card.planDigest, restored.grantId]);

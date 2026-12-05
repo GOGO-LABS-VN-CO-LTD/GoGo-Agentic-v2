@@ -12,7 +12,7 @@ import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotCriticNotice } from './g5-pilot-critique.ts';
 import type { PilotEnvelope } from './g5-pilot-planning.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
-import type { ConnectionBroker, ConnectionPool } from '../persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool, Sql } from '../persistence/postgres.ts';
 import type { CritiqueAuthority, CritiqueDispatch } from '../planning/critique.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { G5Manifest, G5WorkerClaims } from './g5-attempt-contracts.ts';
@@ -91,7 +91,7 @@ export type PilotDispatchHost = PilotCustodyHost & {
   provision(): Promise<ConnectionPool>;
   critiqueLedger(): Promise<{ reader: Pick<ConnectionBroker, 'run'>; writer: Pick<ConnectionBroker, 'run'> }>;
   planning: Omit<PilotPlanningHost, 'grant' | 'plannerGrants' | 'approvalCurrent' | 'scope' | 'environmentId' | 'plan'> & {
-    approvalCurrent(approval: Approval, grant: DirectGrant): Promise<boolean>;
+    approvalCurrent(sql: Sql, approval: Approval, grant: DirectGrant): Promise<boolean>;
   };
   issuerSignature: NonNullable<PilotAttemptPorts['sign']>;
 };
@@ -107,7 +107,7 @@ export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId
   };
   briefCurrent(): Promise<boolean>;
   grant: IngressPolicy['grant'];
-  approvalCurrent(approval: Approval): Promise<boolean>;
+  approvalCurrent(sql: Sql, approval: Approval): Promise<boolean>;
   principal(context: TenantContext): { broker: Pick<ConnectionBroker, 'run'>; gate: EffectsPolicy['gate'] & IngressPolicy['gate'] };
 };
 

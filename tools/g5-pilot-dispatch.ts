@@ -189,17 +189,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         const current = inspectRepository(settings.repository, 'refs/heads/main');
         return Promise.resolve(current.repositoryId === brief!.repositoryId && current.baseOid === brief!.baseSha);
       },
-      async approvalCurrent(approval, grant) {
-        return db.run(principal.context, commandRead, async sql => {
-          const head = await readGoalHead(sql, goalPath, config.environmentId);
-          if (head.plan_id !== path.planId || head.scope_epoch !== approval.scopeEpoch || head.workflow_fenced
-              || head.recovery_readback || head.workflow_terminal_pending) return false;
-          const current = await latestPlanDecision(sql, path);
-          if (!current || canonicalDigest(approval) !== canonicalDigest(current)
-              || canonicalDigest(grantRef(grant)) !== canonicalDigest(approval.authorization)) return false;
+      async approvalCurrent(sql, approval, grant) {
+        // Owner review checks eligibility before its approval insert commits.
+        const head = await readGoalHead(sql, goalPath, config.environmentId);
+        if (head.plan_id !== path.planId || head.scope_epoch !== approval.scopeEpoch || head.workflow_fenced
+            || head.recovery_readback || head.workflow_terminal_pending) return false;
+        const current = await latestPlanDecision(sql, path);
+        if (!current || canonicalDigest(approval) !== canonicalDigest(current)
+            || canonicalDigest(grantRef(grant)) !== canonicalDigest(approval.authorization)) return false;
+        try {
           await assertControlGrant(sql, grant, { path, taskId: null });
           return true;
-        }).catch(() => false);
+        } catch (error) {
+          if (error instanceof Error && error.message === 'grant_unavailable') return false;
+          throw error;
+        }
       },
       principal(context) {
         const identity = [owner, worker].find(value => value?.context === context);

@@ -111,8 +111,9 @@ export type CommandAuthority = {
   }): Promise<EvidenceRef>;
   authorizeAdmission?(context: TenantContext, approvalId: string, live: PlanAuthority): Promise<Grant>;
   resolveAdmissionAncestors?(context: TenantContext, grant: Extract<Grant, { kind: 'delegated' }>, live: PlanAuthority): Promise<readonly Grant[]>;
+  // Use the command transaction for approval readback, including a just-inserted decision.
   // Trusted scheduler/readback owns the headless cap, slot and Goal-topic facts.
-  reviewExecution?(path: GoalPath, plan: PlanVersion, approval: Approval): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
+  reviewExecution?(path: GoalPath, plan: PlanVersion, approval: Approval, sql: Sql): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
   resolveCheckpoint?(context: TenantContext, checkpointId: string, live: PlanAuthority): Promise<{
     state: z.infer<typeof ReasoningAuthoritySchema>;
     artifactBrainId: string;
@@ -426,13 +427,13 @@ export class Commands {
     return product && sameScope(product, path.scope) ? { deliveryChannel: 'owner-review' } : {};
   }
 
-  async #reviewExecution(path: GoalPath, plan: PlanVersion, approval: Approval) {
+  async #reviewExecution(sql: Sql, path: GoalPath, plan: PlanVersion, approval: Approval) {
     const policy = this.authority?.reviewExecution?.bind(this.authority);
-    return policy ? transactionIO(() => policy(path, plan, approval)) : 'blocked';
+    return policy ? transactionIO(() => policy(path, plan, approval, sql)) : 'blocked';
   }
 
   async #canConfirmRun(sql: Sql, path: GoalPath, plan: PlanVersion, approval: Approval) {
-    const execution = await this.#reviewExecution(path, plan, approval);
+    const execution = await this.#reviewExecution(sql, path, plan, approval);
     const run = await runConfirmation(sql, approval);
     return !run.confirmed && (execution === 'confirm_run' || (execution === 'eligible' && run.required));
   }
@@ -463,7 +464,7 @@ export class Commands {
       approval.commandId, approval.planDigest, head.sequence + 1, approval]);
     if (result.rowCount !== 1) return deny('decision_callback_replayed');
     if (approval.decision === 'approve' && approval.taskId === null) {
-      const execution = await this.#reviewExecution(command.path, live.plan, approval);
+      const execution = await this.#reviewExecution(sql, command.path, live.plan, approval);
       if (execution !== 'eligible') {
         await sql.query('INSERT INTO v2.owner_run_requirements VALUES ($1,$2,$3)', [...keys, approval.approvalId]);
       }
@@ -1275,7 +1276,7 @@ export class Commands {
         }
         if (!head.workflow_approval_requested) return deny('workflow_order_required');
         const run = await runConfirmation(sql, approval);
-        const execution = await this.#reviewExecution(command.path, plan, approval);
+        const execution = await this.#reviewExecution(sql, command.path, plan, approval);
         if ((execution !== 'eligible' && execution !== 'confirm_run')
             || ((run.required || execution === 'confirm_run') && !run.confirmed)) return deny('review_execution_blocked');
         if (head.workflow_needs_reconciliation) {

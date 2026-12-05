@@ -449,13 +449,13 @@ export function composePilotPlanning(host: PilotPlanningHost,
     intake,
     authority: {
       resolvePlanDigests,
-      async reviewExecution(goal, plan, approval) {
+      async reviewExecution(goal, plan, approval, sql) {
         if (!sameGoal(path, goal) || !samePlan(path, plan.path) || !samePlan(path, approval.path)
             || approval.decision !== 'approve' || approval.planDigest !== planDigest(plan)
             || approval.scopeEpoch !== plan.scopeEpoch || approval.planRevision !== plan.revision
             || approval.taskId !== null || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
             || approval.grantSnapshotDigest !== plan.grantSnapshotDigest || !sameSubject(approval.owner, brief.owner)
-            || !await options.enabled() || !await host.approvalCurrent(approval)) return 'blocked';
+            || !await options.enabled() || !await host.approvalCurrent(sql, approval)) return 'blocked';
         return options.executionReady?.(goal) ?? 'blocked';
       },
     },

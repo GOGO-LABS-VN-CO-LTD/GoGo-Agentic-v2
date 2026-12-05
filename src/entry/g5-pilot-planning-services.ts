@@ -98,6 +98,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
     forbiddenCredentialRoots: forbidden, enabled,
+    executionReady: async () => await host.briefCurrent() ? 'eligible' : 'blocked',
     effectiveConfig: () => Promise.resolve({ config, profile }),
     critic: {
       enabled,

@@ -63,7 +63,8 @@ if (process.env.G5_TEST_OFFLINE_POSTGRES === '1') {
 const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: root };
 Object.defineProperty(os, 'userInfo', { value: () => operator });
 Object.defineProperty(process, 'getuid', { value: () => 502 });
-type CustodyNode = { uid: number; mode: number; writable: boolean; acl?: string };
+type CustodyNode = { uid: number; mode: number; writable: boolean; accessError?: string; aclReadError?: boolean;
+  acl?: string; readNativeAcl?: boolean };
 const custody = new Map<string, CustodyNode>();
 for (let node = root; ; node = dirname(node)) {
   custody.set(node, { uid: 0, mode: node === root ? 0o711 : 0o755, writable: false });
@@ -97,7 +98,7 @@ const access = fs.promises.access;
 fs.promises.access = async (path, mode) => {
   const node = metadata(String(path));
   if (!node || mode !== fs.constants.W_OK) return access(path, mode);
-  if (!node.writable) throw Object.assign(new Error('fixture access denied'), { code: 'EACCES' });
+  if (!node.writable) throw Object.assign(new Error('fixture access denied'), { code: node.accessError ?? 'EACCES' });
 };
 const originalOpen = fs.promises.open;
 fs.promises.open = async (path, ...args) => {
@@ -279,16 +280,15 @@ childProcess.execFileSync = ((binary: string, args: string[], options: childProc
 
 const execFile = childProcess.execFile;
 childProcess.execFile = ((binary: string, args: string[], options: childProcess.ExecFileOptions, done: (err: Error | null) => void) => {
-  if (binary === '/bin/ls') {
-    assert.deepEqual(args.slice(0, -1), ['-dlenq']);
+  if (binary === '/usr/bin/ruby') {
+    assert.deepEqual(args.slice(0, 3), ['--disable-gems', '-rfiddle/import', '-e']);
+    assert.equal(args.at(-2), '--');
     const path = args.at(-1)!;
     const node = metadata(path);
     assert.ok(node);
-    const permissions = [6, 3, 0].map(shift => 'rwx'.split('').map((bit, index) =>
-      (node.mode >> shift) & (4 >> index) ? bit : '-').join('')).join('');
-    const output = `d${permissions}${node.acl ? '+' : ' '} 2 ${node.uid} 20 64 Dec  5 12:00 ${path}\n`
-      + (node.acl ? ` 0: ${node.acl}\n` : '');
-    setImmediate(() => (done as (error: null, stdout: string, stderr: string) => void)(null, output, ''));
+    if (node.readNativeAcl && process.platform === 'darwin') return execFile(binary, args, options, done);
+    const finish = done as (error: Error | null, stdout: string, stderr: string) => void;
+    setImmediate(() => finish(node.aclReadError ? new Error('fixture ACL read failed') : null, node.acl ?? '', ''));
     return new EventEmitter();
   }
   if (binary !== 'git' || !args.includes('push')) return execFile(binary, args, options, done);

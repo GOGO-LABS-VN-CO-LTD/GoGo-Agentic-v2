@@ -253,15 +253,26 @@ config.configureExecutionDeployment(deployment)
     const alias = join(directory, 'private-alias');
     symlinkSync(privateParent, alias);
     const aliasedManifest = join(alias, 'approved.json');
+    const allowDeleteChild = '1 64\n';
     for (const [name, nodes, path, expected] of [
       ['root-owned home', {}, manifestPath, 1],
+      ['read-only filesystem root', { '/': { accessError: 'EROFS' } }, manifestPath, 1],
+      ['read-only root ACL grants delete_child', { '/': { accessError: 'EROFS', acl: allowDeleteChild } }, manifestPath, 0],
+      ['home with xattr and no ACL', { [directory]: { readNativeAcl: true } }, manifestPath, 1],
+      ['home ACL permits listing and denies delete_child', { [directory]: { acl: '1 2\n2 64\n' } }, manifestPath, 1],
+      ['home ACL read fails', { [directory]: { aclReadError: true } }, manifestPath, 0],
       ['home owned by UID 502', { [directory]: { uid: 502 } }, manifestPath, 0],
-      ['writable home parent', { [dirname(directory)]: { mode: 0o775, writable: true } }, manifestPath, 0],
-      ['home ACL grants delete_child', { [directory]: { acl: 'user:502 allow delete_child' } }, manifestPath, 0],
+      ['writable home parent', { [dirname(directory)]: { writable: true } }, manifestPath, 0],
+      ['home ACL grants delete_child', { [directory]: { acl: allowDeleteChild } }, manifestPath, 0],
       ['symlink ancestor to the same manifest', {}, aliasedManifest, 0],
       ['private parent owned by root', { [privateParent]: { uid: 0 } }, manifestPath, 0],
     ] as const) {
       await t.test(name, t => {
+        if (name === 'home with xattr and no ACL' && process.platform === 'darwin') {
+          const xattr = spawnSync('/usr/bin/xattr', ['-w', 'com.gogo.test-custody', 'fixture', directory], { encoding: 'utf8' });
+          assert.ifError(xattr.error);
+          assert.equal(xattr.status, 0, xattr.stderr);
+        }
         rmSync(env.G5_TEST_EFFECTS, { force: true });
         const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
           'src/entry/g5-host-preload.ts'], { encoding: 'utf8', timeout: 10_000,

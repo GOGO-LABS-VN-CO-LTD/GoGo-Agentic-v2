@@ -392,6 +392,54 @@ void test('#344 reports Node file timeout and cancellation from the direct diagn
   }
 });
 
+void test('#344 F-01 reports a protected file result without location and rejects conflicts', t => {
+  const tap = `TAP version 13\nnot ok 1 - ${plannerFile}\n`;
+  const { diagnostic } = lifecycleFailure(t, tap);
+  assert.deepEqual(diagnostic, {
+    slot: lifecycleSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
+    failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown', tapBytes: Buffer.byteLength(tap),
+  });
+
+  for (const location of ['/guest/temporal.test.ts:1:1', '/guest/unprotected.test.ts:1:1', 'malformed']) {
+    const conflict = lifecycleFailure(t, tap + `  ---\n  location: '${location}'\n  ...\n`);
+    assert.equal(conflict.diagnostic.file, 'unknown', location);
+    assert.equal(conflict.diagnostic.name, 'unknown', location);
+  }
+});
+
+void test('#344 F-02 reports Node cancellation when the first failure is a child of a timed-out suite', t => {
+  const child = 'owner cancellation immediately after the first workflow projection reaches cancelled';
+  const error = 'test did not finish before its parent and was cancelled';
+  const tap = [
+    'TAP version 13',
+    `# Subtest: ${lifecycleTitle}`,
+    `    not ok 1 - ${child}`,
+    '      ---',
+    "      location: '/guest/checkout/test/integration/temporal.test.ts:286:5'",
+    "      failureType: 'cancelledByParent'",
+    `      error: '${error}'`,
+    "      code: 'ERR_TEST_FAILURE'",
+    '      ...',
+    '    1..1',
+    `not ok 1 - ${lifecycleTitle}`,
+    '  ---',
+    "  failureType: 'testTimeoutFailure'",
+    "  error: 'test timed out after 540000ms'",
+    '  ...',
+    '1..1', '# pass 0', '# fail 0', '# cancelled 2', '# skipped 0', '',
+  ].join('\n');
+  const { diagnostic, output } = lifecycleFailure(t, tap);
+  assert.deepEqual(diagnostic, {
+    slot: lifecycleSlot, step: 'gate', exit: 1, file: 'temporal.test.ts', ordinal: 1, name: child,
+    failureType: 'cancelledByParent', pass: 0, fail: 0, skip: 0, tapBytes: Buffer.byteLength(tap),
+  });
+  assert.doesNotMatch(output, /\/guest\/checkout|ERR_TEST_FAILURE|did not finish|test timed out after/);
+
+  const ambiguous = lifecycleFailure(t, tap.replace(error, `Guest message: ${error}`));
+  assert.equal(ambiguous.diagnostic.failureType, 'unknown');
+  assert.doesNotMatch(ambiguous.output, /Guest message/);
+});
+
 void test('#344 withholds ambiguous, unprotected and partial diagnostic fields', t => {
   const cases = [
     {

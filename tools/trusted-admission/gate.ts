@@ -101,7 +101,10 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   const locatedFile = valid ? fileLabel(location) : unknown;
   const reportedFile = valid?.indent === '' ? fileLabel(valid.name) : unknown;
   const fileResult = reportedFile !== unknown;
-  const file = fileResult && reportedFile !== locatedFile ? unknown : locatedFile;
+  let file = locatedFile;
+  if (fileResult) {
+    file = !diagnostic?.has('location') || reportedFile === locatedFile ? reportedFile : unknown;
+  }
   const name = fileResult ? file : valid ? protectedCaseLabel(gate.slot, valid.name) : unknown;
   const type = testFailureType.safeParse(scalar('failureType'));
   let failureType: GuestFailure['diagnostic']['failureType'] =
@@ -110,7 +113,7 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
     failureType = unknown;
   }
   if (failureType === 'cancelledByParent' &&
-      (!fileResult || scalar('error') !== 'test did not finish before its parent and was cancelled')) {
+      scalar('error') !== 'test did not finish before its parent and was cancelled') {
     failureType = unknown;
   }
   const count = (key: string) => {

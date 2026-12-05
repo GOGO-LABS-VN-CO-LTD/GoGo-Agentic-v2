@@ -76,6 +76,10 @@ if (canaryLane) void test('Pilot custody canary through the production tool and 
     assert.equal(record.tenant, canonicalDigest(gogo));
     assert.deepEqual(record.verifiedRemoval, { agent: true, helper: true, holder: true, volume: true });
     assert.deepEqual(receipt.verifiedRemoval, record.verifiedRemoval);
+    assert.equal(receipt.volumeName, record.volumeName);
+    assert.equal(receipt.agentId, record.agentId);
+    assert.equal(receipt.helperId, record.helperId);
+    assert.equal(receipt.holderId, record.holderId);
     await absentObject('container', 'v2-node-' + receipt.nonce);
     await absentObject('container', record.helperName);
     await absentObject('container', record.holderName);
@@ -142,13 +146,12 @@ if (canaryLane) void test('Pilot custody canary through the production tool and 
     assert.equal(receipt.ready, true);
     await verifyDrain(receipt);
   });
-  await t.test('non-marker and malformed marker bytes refuse before readiness', async () => {
+  await t.test('non-marker and malformed marker bytes refuse before provisioning', async () => {
     for (const value of ['fixture-' + 'b'.repeat(64), marker.slice(0, -1), marker + 'a', marker + '\n', marker + '\r\n']) {
+      const before = launcher.inventory.records();
       await writeFile(tokenFile, value);
-      const receipt = await launch(() => assert.fail('invalid marker reported readiness'));
-      assert.equal(receipt.outcome, 'auth');
-      assert.equal(receipt.ready, false);
-      await verifyDrain(receipt);
+      await assert.rejects(launch(() => assert.fail('invalid marker reported readiness')), /unsafe_provider_login/);
+      assert.deepEqual(launcher.inventory.records(), before);
     }
     await rm(tokenFile);
     await assert.rejects(launch(() => assert.fail('missing marker reported readiness')), /unsafe_provider_login/);

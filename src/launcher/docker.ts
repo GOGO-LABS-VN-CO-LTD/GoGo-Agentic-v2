@@ -11,7 +11,8 @@ import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_MAX_MS, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY,
   PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
-import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile, requirePilotClaudePath } from './claude-token.ts';
+import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile, isCustodyCanaryMarker,
+  requirePilotClaudePath } from './claude-token.ts';
 import { CredentialInventory } from './credential-inventory.ts';
 import type { CredentialInventoryRecord } from './credential-inventory.ts';
 import { exactPath } from './snapshot.ts';
@@ -19,7 +20,7 @@ import type { Turn } from './slots.ts';
 
 type Result = { code: number | null; output: string; interrupted: boolean; stderr?: string; timedOut?: boolean };
 export type DockerClient = (argv: readonly string[], options?: {
-  input?: string | NodeJS.ReadableStream; signal?: AbortSignal; timeout?: number; onStdout?: (chunk: Buffer) => void;
+  input?: string | Buffer | NodeJS.ReadableStream; signal?: AbortSignal; timeout?: number; onStdout?: (chunk: Buffer) => void;
 }) => Promise<Result>;
 
 export function dockerClient(binary: string, socket: string): DockerClient {
@@ -64,8 +65,9 @@ export function dockerClient(binary: string, socket: string): DockerClient {
         timedOut: timer.aborted || (signal.reason instanceof Error && signal.reason.message === 'effect_invoke_timeout'),
         output: Buffer.concat(chunks).toString('utf8') });
     });
-    if (typeof options.input === 'string' || options.input === undefined) child.stdin.end(options.input);
-    else options.input.pipe(child.stdin);
+    if (typeof options.input === 'string' || options.input === undefined || Buffer.isBuffer(options.input)) {
+      child.stdin.end(options.input);
+    } else options.input.pipe(child.stdin);
   });
 }
 
@@ -475,7 +477,7 @@ export function dockerObjectAbsent(stderr: string | undefined, kind: 'container'
 }
 
 async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string,
-  pilotForbiddenRoots?: readonly string[]) {
+  pilotForbiddenRoots?: readonly string[], canary = false) {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   const parents: { path: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
   try {
@@ -503,8 +505,24 @@ async function providerLogin(operatorHome: string, provider: Turn['provider'], c
       && after.dev === auth.dev && after.ino === auth.ino && stableParents;
     if (stable && auth.size <= CREDENTIAL_VOLUME_BYTES && (useToken ? isClaudeTokenFile(auth, process.getuid?.())
       : auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0)) {
+      let marker: Buffer | undefined;
+      if (canary) {
+        // Read through the verified FD and retain the exact bytes to send to the helper.
+        const bytes = Buffer.alloc(auth.size + 1);
+        let size = 0;
+        while (size < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+          if (bytesRead === 0) break;
+          size += bytesRead;
+        }
+        if (size !== auth.size || !isCustodyCanaryMarker(bytes.toString('latin1', 0, size))) {
+          bytes.fill(0);
+          throw new Error('unsafe_provider_login');
+        }
+        marker = bytes.subarray(0, size);
+      }
       await Promise.all(parents.map(parent => parent.handle.close()));
-      return { handle, auth, source: useToken ? 'claude_token' as const : 'provider_login' as const,
+      return { handle, auth, marker, source: useToken ? 'claude_token' as const : 'provider_login' as const,
         name: useToken ? 'provider-token' as const : 'provider-auth' as const,
         destination: useToken ? CLAUDE_TOKEN_MOUNT : PROVIDER_AUTH_MOUNT };
     }
@@ -826,7 +844,7 @@ export class DockerLauncher {
       : this.config.credentialBindings ? configuredBinding
       : this.inventory.matchesLegacyBinding(provider, turn.tenant) ? this.config : undefined;
     if (!binding) throw new PreStartLauncherError('credential_tenant_binding_required', launchFailure(null, '', 'auth'));
-    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile, critic?.forbiddenRoots);
+    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile, critic?.forbiddenRoots, canary);
     if (g5 && login.auth.uid !== 502) {
       await login.handle.close();
       throw new PreStartLauncherError('credential_owner_required', launchFailure(null, '', 'auth'));
@@ -967,13 +985,14 @@ export class DockerLauncher {
         throw failed('provider_login_changed', undefined, 'auth');
       }
       await dispatchFence(signal, checkLease);
-      const source = login.handle.createReadStream({ autoClose: false, start: 0, end: login.auth.size - 1 });
+      const source = login.marker ?? login.handle.createReadStream({ autoClose: false, start: 0, end: login.auth.size - 1 });
       update({ phase: 'helper_start_dispatched' });
       const helperResult = await this.docker(['start', '--attach', '--interactive', helperId],
         { input: source, signal, timeout: DOCKER_START_MS });
       const sourceAfter = await login.handle.stat();
       await closeSource();
-      if (source.bytesRead !== login.auth.size || sourceAfter.dev !== login.auth.dev || sourceAfter.ino !== login.auth.ino
+      const sourceBytes = Buffer.isBuffer(source) ? source.length : source.bytesRead;
+      if (sourceBytes !== login.auth.size || sourceAfter.dev !== login.auth.dev || sourceAfter.ino !== login.auth.ino
           || sourceAfter.size !== login.auth.size) throw failed('provider_login_changed', undefined, 'auth');
       if (helperResult.code !== 0 || helperResult.interrupted || helperResult.output !== '') {
         throw failed('credential_helper_failed', { ...helperResult, stderr: '' });

@@ -1,16 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { readClaudeToken, readPilotClaudeToken, runClaudeWithToken } from '../../src/launcher/claude-token.ts';
 import { DockerLauncher, LauncherError } from '../../src/launcher/docker.ts';
-import type { DockerClient } from '../../src/launcher/docker.ts';
+import type { DockerClient, PreparedLaunch } from '../../src/launcher/docker.ts';
 import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY } from '../../src/launcher/pins.ts';
+import type { Turn } from '../../src/launcher/slots.ts';
 import { readCli } from '../../src/reasoning/receipt.ts';
 import { cliArgs } from '../../src/reasoning/routes.ts';
+import { runG5Canary } from '../../tools/g5-canary-launch.ts';
 
 const image = 'sha256:' + 'a'.repeat(64);
 const id = 'b'.repeat(64);
@@ -27,7 +30,7 @@ async function fixture(t: TestContext) {
   await mkdir(join(root, '.claude'));
   await writeFile(legacy, '{}', { mode: 0o600 });
   await writeFile(file, fakeToken + '\n', { mode: 0o600 });
-  const turn = { provider: 'claude' as const, tenant: 'tenant', request: 'run', nonce: randomUUID() };
+  const turn: Turn = { provider: 'claude', tenant: 'tenant', request: 'run', nonce: randomUUID() };
   return { root, file, legacy, fakeToken, turn };
 }
 
@@ -120,6 +123,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
   let agentRunning = false;
   let criticMode: 'provider' | 'canary' | undefined;
   let inspectedEnv: string[] = [];
+  let toolAttempt: string | undefined;
   const realAgentEntrypoint = ['/sbin/tini', '--', ...fixtureEntrypoint, 'agent'];
   const holderId = 'c'.repeat(64);
   const helperId = 'd'.repeat(64);
@@ -133,12 +137,16 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       if (!volumeCreated) return { code: 1, output: '[]',
         stderr: `Error response from daemon: get ${args[2]}: no such volume`, interrupted: false };
       output = JSON.stringify([{ Name: volumeName, Driver: 'local', Mountpoint: `/volumes/${volumeName}/_data`, Labels: {
-        'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId,
+        'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': toolAttempt ?? attempt.attemptId,
       }, Options: { type: 'tmpfs', device: 'tmpfs', o: 'nosuid,nodev,noexec,size=1048576' } }]);
     }
     if (args[0] === 'volume' && args[1] === 'ls') output = volumeCreated ? volumeName : '';
     if (args[0] === 'volume' && args[1] === 'create') {
       volumeName = args.at(-1)!;
+      if (toolAttempt !== undefined) {
+        turn.nonce = volumeName.slice('v2-login-'.length);
+        toolAttempt = turn.nonce;
+      }
       volumeCreated = true;
       output = volumeName;
     }
@@ -159,7 +167,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
           Env: egress || holder || helper ? [] : inspectedEnv, WorkingDir: criticMode ? '/scratch' : '/repo',
           User: helper ? '0:0' : egress ? undefined : '10001:10001',
           Labels: egress ? { 'gogo.v2.egress': 'claude' }
-            : { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': attempt.attemptId } },
+            : { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': toolAttempt ?? attempt.attemptId } },
         Mounts: egress ? [{ Type: 'volume', Source: `/volumes/${name}/_data`, Destination: '/run/egress', Name: name,
           Driver: 'local', Mode: 'z', RW: true, Propagation: '' }]
           : holder || helper ? [{ Type: 'volume', Source: `/volumes/${volumeName}/_data`, Destination: '/run/turn-login', Name: volumeName,
@@ -193,7 +201,8 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       const input = options?.input;
       assert.ok(input && typeof input !== 'string');
       const chunks: Buffer[] = [];
-      for await (const value of input as AsyncIterable<unknown>) {
+      const stream = Buffer.isBuffer(input) ? [input] : input as AsyncIterable<unknown>;
+      for await (const value of stream) {
         if (!Buffer.isBuffer(value)) return assert.fail('helper input must be bytes');
         chunks.push(value);
       }
@@ -207,6 +216,11 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       if (criticMode === 'canary') {
         agentRunning = true;
         options?.onStdout?.(Buffer.from(CUSTODY_CANARY_READY));
+        const signal = options?.signal;
+        assert.ok(signal);
+        if (!signal.aborted) {
+          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+        }
         return { code: null, output: CUSTODY_CANARY_READY, interrupted: true };
       }
       assert.equal(options?.timeout, 45_000, 'provider watchdog');
@@ -274,6 +288,66 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     assert.equal(await prepared.cleanup(), true);
   }
 
+  await t.test('F-02: rejects unsafe marker bytes before Docker receives any input', async () => {
+    criticMode = 'canary';
+    inspectedEnv = [CUSTODY_CANARY_ENV + '=canary'];
+    const marker = 'g5-custody-canary-' + 'aB'.repeat(32);
+    const oauth = 'sk-ant-oat01-' + 'f'.repeat(marker.length - 'sk-ant-oat01-'.length);
+    for (const invalid of [oauth, marker.slice(0, -1), marker + 'a', marker + '\n', marker + '\r\n',
+      Buffer.concat([Buffer.from(marker.slice(0, -1)), Buffer.from([0xe2])])]) {
+      await writeFile(file, invalid);
+      turn.nonce = randomUUID();
+      calls.length = 0;
+      const critic: DockerLauncher = new DockerLauncher(docker, { ...config, credentialState: join(root, turn.nonce),
+        pilotCritic: { tenant: turn.tenant, tokenFile: file, forbiddenRoots: [], mode: criticMode } });
+      let prepared: PreparedLaunch | undefined;
+      try {
+        prepared = await critic.prepare(turn, 'challenger', '', 'sample');
+      } catch (error) {
+        assert.ok(error instanceof LauncherError);
+        assert.equal(error.message, 'unsafe_provider_login');
+        assert.equal(error.failure.class, 'auth');
+      }
+      if (prepared) {
+        const stop = new AbortController();
+        try { await prepared.start(attempt, stop.signal, () => stop.abort()); }
+        finally { assert.equal(await prepared.cleanup(), true); }
+      }
+      assert.equal(calls.some(args => args[0] === 'start' && args.at(-1) === helperId), false,
+        'invalid marker reached credential helper stdin');
+      assert.deepEqual(calls, []);
+      assert.equal(critic.inventory.read(turn.nonce), null);
+    }
+  });
+
+  await t.test('F-01: the doneFile handshake returns the verified cleanup receipt and resource IDs', async () => {
+    criticMode = 'canary';
+    inspectedEnv = [CUSTODY_CANARY_ENV + '=canary'];
+    const marker = 'g5-custody-canary-' + 'aB'.repeat(32);
+    await writeFile(file, marker);
+    const scope = { version: 1, kind: 'organization', organizationId: 'org', workspaceId: 'ws', productId: 'product' } as const;
+    const critic = new DockerLauncher(docker, { ...config, credentialState: join(root, randomUUID()),
+      pilotCritic: { tenant: canonicalDigest(scope), tokenFile: file, forbiddenRoots: [], mode: criticMode } });
+    toolAttempt = '';
+    let readyNonce: string | undefined;
+    let acknowledge: Promise<void> | undefined;
+    const receipt = await runG5Canary(scope, { reconcile: () => Promise.resolve(critic), forbidden: [], profile: root }, {
+      doneDirectory: root, timeoutMs: 3_000, signal: t.signal,
+      onReady: ({ nonce, doneFile }) => {
+        readyNonce = nonce;
+        acknowledge = writeFile(doneFile + '.tmp', nonce, { mode: 0o600, flag: 'wx' })
+          .then(() => rename(doneFile + '.tmp', doneFile));
+      },
+    }).finally(() => { toolAttempt = undefined; });
+    await acknowledge;
+    assert.equal(agentCreated || holderCreated || helperCreated || volumeCreated, false);
+    assert.deepEqual(receipt, {
+      nonce: readyNonce, outcome: 'done', ready: true,
+      verifiedRemoval: { agent: true, helper: true, holder: true, volume: true },
+      volumeName: 'v2-login-' + readyNonce, agentId: id, helperId, holderId,
+    });
+  });
+
   await t.test('pilot mode mismatches prevent agent start and preserve quarantine', async () => {
     const binding = CUSTODY_CANARY_ENV + '=canary';
     for (const context of [
@@ -289,6 +363,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
       volumeCreated = false;
       holderCreated = false;
       helperCreated = false;
+      await writeFile(file, criticMode === 'canary' ? 'g5-custody-canary-' + 'a'.repeat(64) : fakeToken + '\n');
       const critic = new DockerLauncher(docker, { ...config, credentialState: join(root, turn.nonce),
         pilotCritic: { tenant: turn.tenant, tokenFile: file, forbiddenRoots: [], mode: criticMode } });
       const prepared = await critic.prepare(turn, 'challenger', '', 'sample');
@@ -311,13 +386,17 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     holderCreated = false;
     helperCreated = false;
     agentCreated = false;
-    await writeFile(file, 'g5-custody-canary-' + 'a'.repeat(64));
+    const marker = 'g5-custody-canary-' + 'aB'.repeat(32);
+    await writeFile(file, marker);
     const credentialState = join(root, turn.nonce);
     const critic = new DockerLauncher(docker, { ...config, credentialState,
       pilotCritic: { tenant: turn.tenant, tokenFile: file, forbiddenRoots: [], mode: criticMode } });
     const prepared = await critic.prepare(turn, 'challenger', '', 'sample');
+    // A same-size in-place rewrite keeps the FD and its metadata valid.
+    await writeFile(file, 'fixture-'.padEnd(marker.length, 'f'));
     const stop = new AbortController();
     const result = await prepared.start(attempt, stop.signal, () => stop.abort());
+    assert.deepEqual(await readFile(delivered), Buffer.from(marker), 'only the verified FD snapshot reached helper stdin');
     assert.equal(result.canaryAttachStopped, true);
     assert.ok(agentRunning && volumeCreated);
     const recordFile = turn.nonce + '.json';

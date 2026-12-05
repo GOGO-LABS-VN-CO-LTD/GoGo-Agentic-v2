@@ -105,7 +105,11 @@ export async function runG5Canary(scope: Product, runtime: Awaited<ReturnType<ty
     outcome = options.signal.aborted ? 'interrupted' : 'done';
   } else if (event.kind === 'exit' && event.result.preTurnRefusal === 'auth') outcome = 'auth';
   else outcome = interrupted();
-  return { nonce, outcome, ready: announced, verifiedRemoval: verified ? record.verifiedRemoval : null };
+  return {
+    nonce, outcome, ready: announced, verifiedRemoval: verified ? record.verifiedRemoval : null,
+    volumeName: record?.volumeName ?? null, agentId: record?.agentId ?? null,
+    helperId: record?.helperId ?? null, holderId: record?.holderId ?? null,
+  };
 }
 
 async function main() {

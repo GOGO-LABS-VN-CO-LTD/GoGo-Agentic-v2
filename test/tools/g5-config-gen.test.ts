@@ -230,8 +230,9 @@ async function pilotPlanningScenarios(t: TestContext) {
   function scenario(grantName: string, caller: keyof typeof accounts,
     operation: 'effect.preplan_read' | 'evidence.read' | 'evidence.export',
     resource: PolicyRequest['resource'], purpose: 'reason' | 'verify',
-    phase?: { phase: 'plan'; role: 'synthesis' } | { phase: 'critique'; role: 'challenger' }) {
-    const { role, channel, claims } = accounts[caller];
+    phase?: { phase: 'plan'; role: 'synthesis' } | { phase: 'critique'; role: 'challenger' },
+    channel = accounts[caller].channel) {
+    const { role, claims } = accounts[caller];
     assert.ok(claims && typeof claims === 'object' && 'sessionId' in claims && typeof claims.sessionId === 'string');
     const { sessionId } = claims;
     const { subject, epoch: scopeEpoch } = pilot.identities[caller];
@@ -250,7 +251,7 @@ async function pilotPlanningScenarios(t: TestContext) {
       version: 1, now: createdAt, channel, environmentId, rolePolicy, registryRow,
       epoch: { version: 1, scopeEpoch, denyWatermark: 0, denyHead: hash, environmentId, rolePolicyDigest: policyDigest },
       membership: { principal: context.principal, active: true, scopeEpoch, purposes: ['reason', 'verify'],
-        privileges: role === 'owner' ? ['read', 'export'] : ['dispatch', 'read', 'export'] },
+        privileges: channel === 'worker' ? ['dispatch', 'read', 'export'] : ['read', 'export'] },
       grants: { version: 1, now: createdAt, policyVersion: rolePolicy.policyId, denyWatermark: 0,
         replayedDenyWatermark: 0, grants: [permission], revokedGrantIds: [] },
       ...(phase && { approval: { kind: 'pilot_preplan', path, taskId, scopeEpoch, revision: 1, envelopeDigest: hash, ...phase } }),
@@ -276,7 +277,8 @@ async function pilotPlanningScenarios(t: TestContext) {
     ownerRead: scenario('ownerEvidenceRead', 'owner', 'evidence.read', brain, 'reason'),
     workerExport: scenario('evidence.export', 'worker', 'evidence.export', brain, 'verify'),
     ownerExport: scenario('ownerEvidenceExport', 'owner', 'evidence.export', brain, 'verify'),
-    ownerLauncher: () => scenario('effect.preplan_read', 'owner', 'effect.preplan_read', plannerTool, 'reason', plan),
+    ownerLauncher: (channel: 'cli' | 'worker') =>
+      scenario('effect.preplan_read', 'owner', 'effect.preplan_read', plannerTool, 'reason', plan, channel),
   };
 }
 
@@ -294,10 +296,29 @@ void test('the generated pilot policy allows the six planning grants', async t =
 
 void test('the generated pilot policy denies planning requests outside their grants', async t => {
   const { scope, planner, critic, workerRead, ownerRead, workerExport, ownerLauncher } = await pilotPlanningScenarios(t);
+  const preplanRead = planner.request;
+  const preplanRegistryRow = planner.authority.registryRow;
+  assert.ok(preplanRegistryRow);
   const read = workerRead.request;
+  const exportRequest = workerExport.request;
   const exported = workerExport.permission;
   for (const [label, code, evaluate] of [
-    ['Owner calls launcher', 'channel_not_allowed', () => ownerLauncher().evaluate()],
+    ['Owner calls launcher on CLI', 'channel_not_allowed', () => ownerLauncher('cli').evaluate()],
+    ['pilot preplan read excludes Owner on the registry-allowed worker channel', 'role_not_allowed', () => {
+      assert.ok(preplanRegistryRow.roles.includes('owner'));
+      assert.ok(preplanRegistryRow.channels.includes('worker'));
+      return ownerLauncher('worker').evaluate();
+    }],
+    ['pilot preplan read excludes repository resources', 'cross_scope_resource', () => {
+      assert.ok(preplanRegistryRow.resourceKinds.includes('repository'));
+      return planner.evaluate({
+        ...preplanRead, resource: { ...preplanRead.resource, kind: 'repository', resourceId: hash },
+      });
+    }],
+    ['pilot preplan read excludes the verify purpose', 'role_not_allowed', () => {
+      assert.ok(preplanRegistryRow.purposes.includes('verify'));
+      return planner.evaluate({ ...preplanRead, purpose: 'verify' });
+    }],
     ['wrong read purpose', 'role_not_allowed', () => workerRead.evaluate({ ...read, purpose: 'verify' })],
     ['wrong resource kind', 'cross_scope_resource',
       () => workerRead.evaluate({ ...read, resource: { ...read.resource, kind: 'source' } })],
@@ -306,6 +327,12 @@ void test('the generated pilot policy denies planning requests outside their gra
     ['another Product scope', 'cross_scope_resource', () => workerRead.evaluate({
       ...read, resource: { ...read.resource, scope: { ...scope, productId: 'another-product' } },
     })],
+    ['pilot evidence export excludes another Product scope', 'cross_scope_resource', () => {
+      assert.equal(workerExport.authority.registryRow?.sharedRead, true);
+      return workerExport.evaluate({
+        ...exportRequest, resource: { ...exportRequest.resource, scope: { ...scope, productId: 'another-product' } },
+      });
+    }],
     ['Owner presents worker grant', 'grant_subject_action_resource_mismatch', () => ownerRead.evaluate(
       { ...ownerRead.request, grant: read.grant },
       { ...ownerRead.authority, grants: { ...ownerRead.authority.grants, grants: [workerRead.permission] } })],

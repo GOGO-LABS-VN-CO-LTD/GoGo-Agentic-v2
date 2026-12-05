@@ -112,7 +112,8 @@ async function findClaim(sql: Sql, scope: Queue['path']['scope'], requestId: str
 
 export class Scheduler {
   constructor(private readonly broker: ConnectionBroker,
-    private readonly checkClaim?: (sql: Sql) => Promise<void>) {}
+    private readonly checkClaim?: (sql: Sql) => Promise<void>,
+    private readonly canAllocate?: (sql: Sql, path: PlanVersion['path']) => Promise<boolean>) {}
 
   claim(context: TenantContext, input: SchedulerRequest, requestId: string): Promise<SchedulerClaim | null> {
     requireWorker(context);
@@ -156,6 +157,7 @@ export class Scheduler {
         if (!next) continue;
         const { task, priorRequestId } = next;
         await this.checkClaim?.(sql);
+        if (this.canAllocate && !await this.canAllocate(sql, path)) continue;
         const fields = [...goalKey(path), path.planId, task.path.taskId, planDigest, scopeEpoch, candidate.approvalId];
         if (priorRequestId) {
           const { rows: [result] } = await sql.query(

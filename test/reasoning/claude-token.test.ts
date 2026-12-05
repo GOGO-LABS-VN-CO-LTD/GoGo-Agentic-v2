@@ -331,7 +331,7 @@ void test('Claude token goes only into child env and stays out of Docker argv, i
     toolAttempt = '';
     let readyNonce: string | undefined;
     let acknowledge: Promise<void> | undefined;
-    const receipt = await runG5Canary(scope, { reconcile: () => Promise.resolve(critic), forbidden: [], profile: root }, {
+    const receipt = await runG5Canary(scope, { reconcile: () => Promise.resolve(critic) }, {
       doneDirectory: root, timeoutMs: 3_000, signal: t.signal,
       onReady: ({ nonce, doneFile }) => {
         readyNonce = nonce;

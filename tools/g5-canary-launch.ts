@@ -27,7 +27,7 @@ function absent(error: unknown) {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
-export async function runG5Canary(scope: Product, runtime: Awaited<ReturnType<typeof createPilotCriticRuntime>>,
+export async function runG5Canary(scope: Product, runtime: Pick<Awaited<ReturnType<typeof createPilotCriticRuntime>>, 'reconcile'>,
   options: { doneDirectory: string; timeoutMs: number; signal: AbortSignal;
     onReady: (ready: { nonce: string; doneFile: string }) => void }) {
   const nonce = randomUUID();

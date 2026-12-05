@@ -6,8 +6,10 @@ import { digest, id } from '../contracts/scope.ts';
 import type { Sql } from './postgres.ts';
 
 const approvalTarget = z.strictObject({ goalId: id, reviewId: id, planDigest: digest });
+export const g5OwnerApprovalClaims = approvalTarget.extend({ expiresAt: z.iso.datetime() });
+export const g5OwnerRunClaims = g5OwnerApprovalClaims.extend({ action: z.literal('run') });
 const approvalProof = z.strictObject({
-  claims: approvalTarget.extend({ expiresAt: z.iso.datetime() }),
+  claims: z.union([g5OwnerApprovalClaims, g5OwnerRunClaims]),
   signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u),
 });
 
@@ -59,11 +61,12 @@ export async function readG5OwnerKey(sql: Sql, environmentId: string): Promise<K
 
 // Call at admission with the current goal, review and plan loaded by the caller.
 export async function verifyG5OwnerApproval(sql: Sql, environmentId: string, key: KeyObject,
-  expected: z.infer<typeof approvalTarget>, input: unknown): Promise<void> {
+  expected: z.infer<typeof approvalTarget>, input: unknown, action: 'approve' | 'run' = 'approve'): Promise<void> {
   const { claims, signature } = approvalProof.parse(input);
   await requireG5OwnerKeyPin(sql, environmentId, key);
   const ttl = Date.parse(claims.expiresAt) - Date.now();
   if (claims.goalId !== expected.goalId || claims.reviewId !== expected.reviewId || claims.planDigest !== expected.planDigest
+    || ('action' in claims ? claims.action : 'approve') !== action
     || ttl <= 0 || ttl > 5 * 60_000
     || !verify(null, Buffer.from(canonicalDigest(claims), 'ascii'), key, Buffer.from(signature, 'base64url'))) {
     throw new Error('g5_owner_approval');

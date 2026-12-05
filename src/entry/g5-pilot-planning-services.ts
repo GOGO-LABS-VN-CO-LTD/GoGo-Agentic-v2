@@ -4,8 +4,8 @@ import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
-import { digest, id } from '../contracts/scope.ts';
+import { canonicalDigest, planDigest } from '../contracts/digests.ts';
+import { digest, id, samePlan } from '../contracts/scope.ts';
 import type { Product } from '../contracts/scope.ts';
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { exactPath } from '../launcher/snapshot.ts';
@@ -14,6 +14,7 @@ import { configurePilotPlanning, permitted, requirePilot } from './g5-pilot-disp
 import type { PilotCustodyHost } from './g5-pilot-dispatch-config.ts';
 import { PilotCriticUnavailable } from './g5-pilot-critique.ts';
 import { g5PilotRuntimeHome } from './execution-config.ts';
+import { readPilotExecutionDaemon } from './g5-pilot-execution-probe.ts';
 import { createPilotPlanning, pilotOwnerGateOpen, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
 
 const image = z.string().regex(/^(?:sha256:[a-f0-9]{64}|[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64})$/u);
@@ -68,7 +69,8 @@ export async function createPilotCriticRuntime(scope: Product, custody: CriticCu
     requirePilot(mounts.length > 1 && mounts.every(type => type && !/^(?:virtiofs|9p|fuse(?:\.|$))/u.test(type)),
       'pilot_critic_runtime');
   };
-  const docker = dockerClient(await realpath(config.G5_PILOT_DOCKER_BINARY), 'unix://' + socket);
+  const dockerBinary = await realpath(config.G5_PILOT_DOCKER_BINARY);
+  const docker = dockerClient(dockerBinary, 'unix://' + socket);
   let launcher: DockerLauncher | undefined;
   const launcherFor = () => {
     try {
@@ -91,14 +93,14 @@ export async function createPilotCriticRuntime(scope: Product, custody: CriticCu
     if (!pending.every(record => record.released)) throw new PilotCriticUnavailable('provider_quarantined');
     return runtime;
   };
-  return { forbidden, profile, reconcile };
+  return { dockerBinary, forbidden, profile, reconcile };
 }
 
 configurePilotPlanning(host => permitted('planning_services', async () => {
   const config = settings.parse(process.env);
   const custody = host.custody;
   requirePilot(custody, 'pilot_critic_runtime');
-  const { forbidden, profile, reconcile } = await createPilotCriticRuntime(host.scope, custody,
+  const { dockerBinary, forbidden, profile, reconcile } = await createPilotCriticRuntime(host.scope, custody,
     { tokenFile: config.G5_PILOT_CLAUDE_TOKEN });
   const gate = config.G5_PILOT_GATE_FILE;
   const enabled = async () => Boolean(gate && await pilotOwnerGateOpen(gate, forbidden).catch(() => false));
@@ -114,6 +116,15 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
     forbiddenCredentialRoots: forbidden, enabled,
+    async executionReady(plan) {
+      const route = await host.readExecutionRoute?.(plan);
+      if (!route || route.environmentId !== host.environmentId || route.daemonId !== config.G5_DAEMON_ID
+          || !samePlan(route.path, host.plan)
+          || route.planDigest !== planDigest(plan) || route.scopeEpoch !== plan.scopeEpoch
+          || plan.tasks.length !== 1 || route.taskId !== plan.tasks[0]?.path.taskId) return 'blocked';
+      if (await readPilotExecutionDaemon(dockerBinary) !== route.daemonId) return 'blocked';
+      return route.busy ? 'queued' : 'eligible';
+    },
     effectiveConfig: () => Promise.resolve({ config, profile }),
     critic: {
       enabled,

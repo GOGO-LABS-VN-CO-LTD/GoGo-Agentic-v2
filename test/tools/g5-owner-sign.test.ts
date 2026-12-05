@@ -151,6 +151,24 @@ void test('approval CLI artifact passes real approval verifier with independent 
   }
 });
 
+void test('#365 Owner signer binds Run to its own action and review', async t => {
+  t.mock.method(Date, 'now', () => now);
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const pin = sha256(signer.publicKey.export({ type: 'spki', format: 'der' }));
+  const sql: Sql = { query: () => Promise.resolve({ rows: [{ spki_digest: pin }], rowCount: 1 }) };
+  const input = await f.file('claims.json', JSON.stringify({ ...target, action: 'run', expiresAt: expiry(60_000) }));
+  const output = f.path('run.json');
+  success('run', signer.key, signer.pub, input, output);
+  const proof: unknown = JSON.parse(await readFile(output, 'utf8'));
+  const verify = (action: 'approve' | 'run', expected = target) =>
+    verifyG5OwnerApproval(sql, deployment.environmentId, signer.publicKey, expected, proof, action);
+  await verify('run');
+  await assert.rejects(verify('approve'), /g5_owner_approval/u);
+  await assert.rejects(verify('run', { ...target, reviewId: 'other-review' }), /g5_owner_approval/u);
+  await denied(f.path('invalid-approval'), signer.pem, 'approval', signer.key, signer.pub, input);
+});
+
 void test('signer rejects unsafe key custody and preserves existing output', async t => {
   const f = await fixture(t);
   const signer = await f.keys('owner');

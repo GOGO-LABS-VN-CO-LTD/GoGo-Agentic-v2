@@ -64,7 +64,7 @@ const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: r
 Object.defineProperty(os, 'userInfo', { value: () => operator });
 Object.defineProperty(process, 'getuid', { value: () => 502 });
 type CustodyNode = { uid: number; mode: number; writable: boolean; accessError?: string; aclReadError?: boolean;
-  acl?: string; readNativeAcl?: boolean };
+  acl?: string; readNativeAcl?: boolean; directoryOpenDenied?: boolean; inodeChangesAfterLoginOpen?: boolean };
 const custody = new Map<string, CustodyNode>();
 for (let node = root; ; node = dirname(node)) {
   custody.set(node, { uid: 0, mode: node === root ? 0o711 : 0o755, writable: false });
@@ -92,8 +92,14 @@ Object.defineProperty(fs, 'lstatSync', { value: (path: fs.PathLike, options?: Pa
   return stat && owner(path, stat);
 } });
 const originalAsyncStat = fs.promises.lstat;
-fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) =>
-  owner(path, await originalAsyncStat(path, options))) as typeof fs.promises.lstat;
+let loginOpened = false;
+fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) => {
+  const stat = owner(path, await originalAsyncStat(path, options));
+  if (loginOpened && overrides[String(path)]?.inodeChangesAfterLoginOpen) {
+    Object.assign(stat, { ino: typeof stat.ino === 'bigint' ? stat.ino + 1n : stat.ino + 1 });
+  }
+  return stat;
+}) as typeof fs.promises.lstat;
 const access = fs.promises.access;
 fs.promises.access = async (path, mode) => {
   const node = metadata(String(path));
@@ -102,9 +108,15 @@ fs.promises.access = async (path, mode) => {
 };
 const originalOpen = fs.promises.open;
 fs.promises.open = async (path, ...args) => {
+  const flags = args[0];
+  if (typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)
+      && overrides[String(path)]?.directoryOpenDenied) {
+    throw Object.assign(new Error('fixture directory open denied'), { code: 'EACCES' });
+  }
   if (path === process.env.G5_GITHUB_PRIVATE_KEY_PATH) effects.pemOpens++;
   if (path === process.env.G5_MANIFEST_PATH) effects.manifestOpens++;
   const handle = await originalOpen(path, ...args);
+  if (path === join(root, '.codex', 'auth.json')) loginOpened = true;
   const stat = handle.stat.bind(handle);
   handle.stat = (async (options?: Parameters<typeof handle.stat>[0]) => owner(path, await stat(options))) as typeof handle.stat;
   return handle;

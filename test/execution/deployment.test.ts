@@ -286,6 +286,52 @@ config.configureExecutionDeployment(deployment)
         assert.deepEqual([postgresConnections, manifestOpens], [expected, expected]);
       });
     }
+    const stageScript = `
+      import assert from 'node:assert/strict';
+      import { DockerLauncher, dockerClient } from './src/launcher/docker.ts';
+      const { launcher: config, dockerBinary, workspace } = ${JSON.stringify(spec)};
+      const launcher = new DockerLauncher(dockerClient(dockerBinary, process.env.G5_DOCKER_SOCKET),
+        { ...config, egressImage: 'sha256:' + 'b'.repeat(64) });
+      const turn = { provider: 'codex', tenant: config.g5Credential.tenant, request: 'g5-stage-fixture',
+        nonce: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e' };
+      const stage = () => launcher.stageG5(turn, workspace.worktreeRoot, workspace.credentialRef,
+        { attemptId: 'g5-stage-attempt', leaseId: 'g5-stage-lease', leaseEpoch: 1 },
+        () => Promise.resolve(), AbortSignal.timeout(5000));
+      if (process.env.G5_TEST_STAGE_REFUSED === '1') {
+        await assert.rejects(stage, { message: 'unsafe_provider_login' });
+        assert.equal(launcher.inventory.read(turn.nonce), null);
+      } else {
+        const mount = await stage();
+        try {
+          assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'helper_removed');
+          assert.equal(launcher.inventory.read(turn.nonce)?.sourceBytes, 2);
+          assert.ok(mount.mounts.some(value => value.name === 'v2-login-' + turn.nonce && !value.rw));
+        } finally {
+          assert.equal(await mount.cleanup(), true);
+        }
+        assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'released');
+      }
+    `;
+    const traverseOnly = { mode: 0o711, directoryOpenDenied: true };
+    for (const [name, nodes, refused] of [
+      ['refuses a writable home parent', { [dirname(directory)]: { ...traverseOnly, writable: true } }, true],
+      ['refuses an ancestor ACL that grants delete_child', { [directory]: { ...traverseOnly, acl: allowDeleteChild } }, true],
+      ['refuses a replaced home inode', { [directory]: { ...traverseOnly, inodeChangesAfterLoginOpen: true } }, true],
+      ['requires an open directory FD for .codex', { [dirname(loginPath)]: { directoryOpenDenied: true } }, true],
+      ['refuses .codex when its path inode differs from the FD', { [dirname(loginPath)]: { inodeChangesAfterLoginOpen: true } }, true],
+      ['stages Codex credentials through a traverse-only root-owned home and parent', {}, false],
+    ] as const) {
+      await t.test('stageG5 ' + name, () => {
+        rmSync(env.G5_TEST_EFFECTS, { force: true });
+        const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+          '--input-type=module', '--eval', stageScript], { encoding: 'utf8', timeout: 10_000,
+          env: { ...env, G5_TEST_STAGE_REFUSED: refused ? '1' : '0', G5_TEST_CUSTODY: JSON.stringify({
+            [directory]: traverseOnly, [dirname(directory)]: traverseOnly, ...nodes,
+          }) } });
+        assert.ifError(child.error);
+        assert.equal(child.status, 0, child.stderr);
+      });
+    }
   });
   for (const [name, payload, signed, keyPair, checkouts] of [
     ['valid worker proof reaches PostgreSQL', claims, signature, ed25519, 1],

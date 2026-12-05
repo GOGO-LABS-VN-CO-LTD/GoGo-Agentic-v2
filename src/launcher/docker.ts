@@ -13,6 +13,7 @@ import { PRE_TURN_AUTH_EXIT, PRE_TURN_AUTH_LABEL } from './pins.ts';
 import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, isClaudeTokenFile, requirePilotClaudePath } from './claude-token.ts';
 import { CredentialInventory } from './credential-inventory.ts';
 import type { CredentialInventoryRecord } from './credential-inventory.ts';
+import { requireHomeCustody } from './g5-home-custody.ts';
 import { exactPath } from './snapshot.ts';
 import type { Turn } from './slots.ts';
 
@@ -462,7 +463,7 @@ export function dockerObjectAbsent(stderr: string | undefined, kind: 'container'
 }
 
 async function providerLogin(operatorHome: string, provider: Turn['provider'], claudeTokenFile?: string,
-  pilotForbiddenRoots?: readonly string[]) {
+  pilotForbiddenRoots?: readonly string[], g5 = false) {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   const parents: { path: string; handle: Awaited<ReturnType<typeof open>> }[] = [];
   try {
@@ -470,24 +471,35 @@ async function providerLogin(operatorHome: string, provider: Turn['provider'], c
     const file = await exactPath(useToken ? claudeTokenFile
       : join(await exactPath(operatorHome), provider === 'codex' ? '.codex/auth.json' : '.claude/.credentials.json'));
     const verify = pilotForbiddenRoots && requirePilotClaudePath(file, pilotForbiddenRoots);
+    // Root-controlled G5 ancestors can be searchable without permitting directory reads.
+    const homeBefore = g5 ? await requireHomeCustody(operatorHome) : undefined;
     const paths: string[] = [];
-    for (let parent = dirname(file); parent !== '/'; parent = dirname(parent)) paths.unshift(parent);
+    for (let parent = dirname(file); parent !== '/' && !homeBefore?.has(parent); parent = dirname(parent)) {
+      paths.unshift(parent);
+    }
     for (const path of paths) {
       const parent = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      if (!(await parent.stat()).isDirectory()) throw new Error('unsafe_provider_parent');
       parents.push({ path, handle: parent });
+      if (!(await parent.stat()).isDirectory()) throw new Error('unsafe_provider_parent');
     }
     const before = await lstat(file);
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const auth = await handle.stat();
     verify?.(auth);
+    const homeAfter = homeBefore && await requireHomeCustody(operatorHome);
+    const stableHome = !homeBefore || [...homeBefore].every(([path, before]) => {
+      const after = homeAfter?.get(path);
+      return after && before.dev === after.dev && before.ino === after.ino
+        && before.mode === after.mode && before.gid === after.gid;
+    });
     const after = await lstat(file);
     const stableParents = (await Promise.all(parents.map(async parent => {
       const [held, current] = await Promise.all([parent.handle.stat(), lstat(parent.path)]);
-      return held.isDirectory() && current.isDirectory() && held.dev === current.dev && held.ino === current.ino;
+      return held.isDirectory() && current.isDirectory() && held.dev === current.dev && held.ino === current.ino
+        && (!g5 || (held.uid === 502 && current.uid === 502 && !((held.mode | current.mode) & 0o022)));
     }))).every(Boolean);
     const stable = before.isFile() && after.isFile() && before.dev === auth.dev && before.ino === auth.ino
-      && after.dev === auth.dev && after.ino === auth.ino && stableParents;
+      && after.dev === auth.dev && after.ino === auth.ino && stableParents && stableHome;
     if (stable && auth.size <= CREDENTIAL_VOLUME_BYTES && (useToken ? isClaudeTokenFile(auth, process.getuid?.())
       : auth.isFile() && auth.uid !== 0 && !(auth.mode & 0o077) && auth.size > 0)) {
       await Promise.all(parents.map(parent => parent.handle.close()));
@@ -805,7 +817,7 @@ export class DockerLauncher {
       : this.config.credentialBindings ? configuredBinding
       : this.inventory.matchesLegacyBinding(provider, turn.tenant) ? this.config : undefined;
     if (!binding) throw new PreStartLauncherError('credential_tenant_binding_required', launchFailure(null, '', 'auth'));
-    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile, critic?.forbiddenRoots);
+    const login = await providerLogin(binding.operatorHome, provider, binding.claudeTokenFile, critic?.forbiddenRoots, Boolean(g5));
     if (g5 && login.auth.uid !== 502) {
       await login.handle.close();
       throw new PreStartLauncherError('credential_owner_required', launchFailure(null, '', 'auth'));

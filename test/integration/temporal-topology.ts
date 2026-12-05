@@ -197,7 +197,7 @@ export function buildTemporalServer(tls?: FrontendTLS, production?: string, onWa
     .withWaitStrategy(withStartupLogTail(Wait.forListeningPorts(), onWaitStart)).withStartupTimeout(serverStartupTimeout);
 }
 
-type Close = () => Promise<unknown>;
+type Close = [resource: string, close: () => Promise<unknown>];
 export type TemporalTopology = Awaited<ReturnType<typeof startTopology>>;
 
 export function withTopology(use: (topology: TemporalTopology) => Promise<void>, tls?: FrontendTLS) {
@@ -206,25 +206,36 @@ export function withTopology(use: (topology: TemporalTopology) => Promise<void>,
 
 async function withShutdown(use: (shutdown: Close[]) => Promise<void>) {
   const shutdown: Close[] = [];
+  const primary: unknown[] = [];
   try {
     await use(shutdown);
-  } finally {
-    const failures: unknown[] = [];
-    for (const close of shutdown.reverse()) {
-      try { await close(); }
-      catch (error) { failures.push(error); }
-    }
-    if (failures.length) throw new AggregateError(failures, 'Temporal test topology teardown failed');
+  } catch (error) {
+    primary.push(error);
   }
+  const failures: unknown[] = [];
+  const details: string[] = [];
+  for (const [resource, close] of shutdown.reverse()) {
+    try { await close(); }
+    catch (error) {
+      failures.push(error);
+      details.push(resource + ': ' + String(error));
+    }
+  }
+  if (failures.length) {
+    const heading = primary.length ? 'Temporal test topology failed: ' + String(primary[0]) + '\n' : '';
+    throw new AggregateError([...primary, ...failures],
+      heading + 'Temporal test topology teardown failed\n' + details.join('\n'), { cause: primary[0] });
+  }
+  if (primary.length) throw primary[0];
 }
 
 async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
   const network = await new Network().start();
-  shutdown.push(() => network.stop());
+  shutdown.push(['Docker network', () => network.stop()]);
   const pg = await buildTopologyPostgres().withNetwork(network).start();
-  shutdown.push(() => pg.stop());
+  shutdown.push(['PostgreSQL container', () => pg.stop()]);
   const admin = postgresPool(pg.getConnectionUri(), 1);
-  shutdown.push(() => admin.end());
+  shutdown.push(['PostgreSQL admin pool', () => admin.end()]);
   await bootstrap(admin);
   await withConnection(admin, async sql => {
     await sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton');
@@ -257,15 +268,15 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
     }
   } finally { await tools.stop(); }
 
-  let stopServer: Close | undefined;
+  let stopServer: (() => Promise<unknown>) | undefined;
   async function startServer() {
     const server = await buildTemporalServer(tls).withNetwork(network).start();
     // Testcontainers makes repeated calls to this container's stop idempotent.
     stopServer = () => server.stop();
-    shutdown.push(stopServer);
+    shutdown.push(['Temporal server container', stopServer]);
     const address = `${server.getHost()}:${server.getMappedPort(7233)}`;
     const connection = Connection.lazy({ address, ...(tls && { tls: tls.control }), connectTimeout: '20 seconds' });
-    shutdown.push(() => connection.close());
+    shutdown.push(['Temporal client connection', () => connection.close()]);
     await connection.ensureConnected();
     return { address, connection };
   }
@@ -319,12 +330,12 @@ export async function waitForPilotFrontend(
 
 async function startPilotTopology(t: TestContext, shutdown: Close[], environmentId?: string) {
   const network = await new Network().start();
-  shutdown.push(() => network.stop());
+  shutdown.push(['Docker network', () => network.stop()]);
   const pg = await buildTopologyPostgres().withNetwork(network).start();
-  shutdown.push(() => pg.stop());
+  shutdown.push(['PostgreSQL container', () => pg.stop()]);
   const url = pg.getConnectionUri();
   const admin = postgresPool(url, 1);
-  shutdown.push(() => admin.end());
+  shutdown.push(['PostgreSQL admin pool', () => admin.end()]);
 
   const passwords = {
     [PERSISTENCE_DB]: 'persistence-fixture',
@@ -403,7 +414,7 @@ async function startPilotTopology(t: TestContext, shutdown: Close[], environment
     startupDeadline = Date.now() + serverStartupTimeout;
   }).withNetwork(network).start();
   const stopServer = () => server.stop();
-  shutdown.push(stopServer);
+  shutdown.push(['Temporal server container', stopServer]);
   temporal.frontendAddress = server.getHost() + ':' + server.getMappedPort(7233);
   const connection = Connection.lazy({ address: temporal.frontendAddress, interceptors: [] });
   try { await waitForPilotFrontend(connection, startupDeadline, t.signal); }

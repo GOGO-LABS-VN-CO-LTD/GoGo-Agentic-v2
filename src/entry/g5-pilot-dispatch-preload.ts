@@ -14,6 +14,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
+import { relayPilotCritiqueNotices } from './g5-pilot-critique.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
 import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
 import { configurePilotDispatch, permitted, pilotPlanningServices, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
@@ -57,10 +58,12 @@ async function custodyGrants(host: PilotCustodyHost) {
 }
 
 function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): IngressPolicy['grant'] {
-  return (context, { operation }) => {
+  return (context, { operation, resource }) => {
     const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
       : operation === 'evidence.export' ? grants.ownerEvidenceExport : undefined;
-    const grant = context.principal.role === 'owner' && reviewGrant ? reviewGrant : grants[operation];
+    const grant = context.principal.role === 'owner' && reviewGrant ? reviewGrant
+      : operation === 'effect.preplan_read' && resource.resourceId === 'reasoning-launcher-claude'
+        ? grants.criticPreplanRead : grants[operation];
     // PostgreSQL PolicyGate resolves this reference again with live authority.
     return Promise.resolve(grant && sameSubject(grant.grantee, context.principal.subject) ? GrantRefSchema.parse({
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
@@ -107,14 +110,26 @@ async function requireSandboxHost(host: PilotCustodyHost) {
   }));
 }
 
+async function deliverNotice(host: PilotCustodyHost, path: Pick<PilotCustodyHost['plan'], 'scope' | 'goalId'>, eventId: string, contents: unknown) {
+  const inbox = process.env.G5_OWNER_NOTICE_INBOX;
+  requirePilot(inbox && isAbsolute(inbox) && await permitted('workflow_notice_inbox', () => realpath(inbox)) === inbox && inside(host.tenantRoot, inbox)
+    && !inside(host.worktreeRoot, inbox) && !inside(inbox, host.worktreeRoot), 'workflow_notice_inbox');
+  const stat = await permitted('workflow_notice_inbox', () => lstat(inbox));
+  requirePilot(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o700,
+    'workflow_notice_inbox');
+  requirePilot(path.goalId === host.plan.goalId && scopeKey(path.scope) === scopeKey(host.plan.scope), 'workflow_notice_binding');
+  await acknowledgeNotice(inbox, canonicalDigest(eventId), Buffer.from(JSON.stringify(contents) + '\n'));
+}
+
 async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   await requireSandboxHost(host);
   const grants = await permitted('grant_lookup', () => custodyGrants(host));
   const grant = grantLookup(grants);
   const planning = await pilotPlanningServices({ scope: host.scope, environmentId: host.environmentId, plan: host.plan,
     ...host.planning, grant,
+    custody: { ...host, notify: event => deliverNotice(host, event.path, event.eventId, event) },
     plannerGrants: { 'effect.preplan_read': grants['effect.preplan_read'], 'evidence.read': grants['evidence.read'],
-      'evidence.export': grants['evidence.export'] },
+      'evidence.export': grants['evidence.export'], critic: grants.criticPreplanRead },
     async briefCurrent() {
       await requireSandboxHost(host);
       return host.planning.briefCurrent();
@@ -132,6 +147,7 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
     },
     planCandidate: planning.planCandidate,
     validateCandidate: planning.validateCandidate,
+    ...(planning.beforePublish && { beforePublish: planning.beforePublish }),
     async attestPlan(context, candidate, request) {
       const critique = planning.critique;
       requirePilot(critique?.collector && typeof critique.authority === 'function', 'plan_critique');
@@ -144,17 +160,7 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
       const result = await critic.review(context, candidate, authority, AbortSignal.any([request.signal, AbortSignal.timeout(120_000)]));
       requirePilot(result.kind === 'reviewed' && result.ready, 'plan_critique');
     },
-    async notifyWorkflow(notice) {
-      const inbox = process.env.G5_OWNER_NOTICE_INBOX;
-      requirePilot(inbox && isAbsolute(inbox) && await realpath(inbox) === inbox && inside(host.tenantRoot, inbox)
-        && !inside(host.worktreeRoot, inbox) && !inside(inbox, host.worktreeRoot), 'workflow_notice_inbox');
-      const stat = await lstat(inbox);
-      requirePilot(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o700,
-        'workflow_notice_inbox');
-      requirePilot(notice.path.goalId === host.plan.goalId
-        && scopeKey(notice.path.scope) === scopeKey(host.scope), 'workflow_notice_binding');
-      await acknowledgeNotice(inbox, canonicalDigest(notice.eventId), Buffer.from(JSON.stringify(notice) + '\n'));
-    },
+    notifyWorkflow: event => deliverNotice(host, event.path, event.eventId, event),
     attempt: {
       sign: host.issuerSignature,
       async provision(isolation) {
@@ -195,6 +201,10 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
 
 configurePilotDispatch({
   dispatch,
+  relayNotices(host, broker, context) {
+    requirePilot(host.environmentId === g5PilotEnvironment, 'pilot_environment');
+    return relayPilotCritiqueNotices(broker, context, host.plan, event => deliverNotice(host, event.path, event.eventId, event));
+  },
   async cancelGrant(host) {
     await requireSandboxHost(host);
     return grantLookup(await permitted('grant_lookup', () => custodyGrants(host)));

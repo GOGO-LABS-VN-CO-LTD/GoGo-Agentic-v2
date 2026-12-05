@@ -174,6 +174,10 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
     WHERE ${where} ORDER BY operation,outcome,command_id`, params))).rows;
 }
 
+const criticTables = ['pilot_critic_turns', 'pilot_critique_outbox', 'pilot_critique_runs'] as const;
+const pilotSubjectTables = ['pilot_planner_turns', 'pilot_planning_envelopes', ...criticTables];
+const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
+
 // I-MTX-1 seed (G4S5-F-02): one structurally valid row per RLS table in GoGo and in Product B, so every isolation cell is
 // observed against a real own row and a real foreign row. The superuser writes them with replication-role triggers off;
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
@@ -181,7 +185,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
   'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
-  'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
+  ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
@@ -192,7 +196,7 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
   'reasoning_windows.lane': 'g2', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
-  'telegram_updates.disposition': 'rejected', 'workflow_steps.phase': 'planning' };
+  'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected', 'workflow_steps.phase': 'planning' };
 const NULLS = new Set(['delivery_attempts.started_at', 'usage_ledger.goal_id', 'usage_ledger.plan_id', 'usage_ledger.task_id',
   'usage_ledger.adjusts_id', 'usage_ledger.provider_request_id', 'usage_reservations.plan_id', 'usage_reservations.task_id',
   'usage_reservations.run_id', 'reasoning_notices.event_id', 'replan_decisions.previous_approval_id']);
@@ -229,7 +233,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // Each product has its own bot; its ledger rows reference the same poll.
     else if (name === 'bot_id') row[name] = `s5-bot-${goalId}${suffix}`;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
-    else if (name === 'command_id' || name === 'event_id') row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
+    else if (name === 'command_id' || (name === 'event_id' && type !== 'v2.digest')) row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
     else if (['actor_id', 'principal_id', 'owner_id', 'owner_actor'].includes(name)) row[name] = owner;
     else if (column.hasdefault && !keyColumns.has(name)) continue;
     else if (name === 'verified') row[name] = true;
@@ -307,8 +311,7 @@ async function seedTables(admin: ConnectionPool, owners: readonly { scope: Scope
         UNION SELECT a.attname FROM pg_constraint k JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum = ANY(k.conkey)
         WHERE k.conrelid=('v2.' || $1)::regclass AND k.contype='f'`, [table])).rows.map(row => String(row.attname)));
       for (const { scope, goalId, owner } of owners) {
-        const plannerTable = table === 'pilot_planner_turns' || table === 'pilot_planning_envelopes';
-        const subject = plannerTable && scopeKey(scope) === scopeKey(gogo) ? principalId('service') : owner;
+        const subject = pilotSubjectTables.includes(table) && scopeKey(scope) === scopeKey(gogo) ? principalId('service') : owner;
         const row = seedRow(table, columns, scope, goalId, subject, '', keys);
         await insertRow(sql, table, row);
         if (table === 'delivery_attempts') {
@@ -503,6 +506,9 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   owner_question_answers: rule(rows(['command'])), owner_replan_requests: rule(rows(['command']), ownerOnly),
   owner_review_responses: rule(rows(['command']), ownerOnly), owner_reviews: rule(rows(['command']), ownerOnly),
   owner_run_requirements: rule(rows(['command']), ownerOnly), plan_critique_drafts: rule(workers), plan_critique_entries: rule(workers),
+  pilot_critique_runs: rule({ ...schedulerRead, actor: true }, schedulerInsert),
+  pilot_critic_turns: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
+  pilot_critique_outbox: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
   pilot_planning_envelopes: rule({ ...schedulerRead, actor: true }, schedulerInsert),
   pilot_planner_turns: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
   plan_tasks: rule(goalReaders, command), plan_versions: rule(goalReaders, command),
@@ -562,6 +568,13 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
   }
   const values = Object.fromEntries(table.columns.filter(column => column.name !== 'body' && column.name !== 'canonical_bytes'
     && fresh[column.name] !== undefined).map(column => [column.name, fresh[column.name]]));
+  // Readback and ACK are separate writes after the initial reservation or notice.
+  if (table.name === 'pilot_critic_turns') {
+    delete values.lease_closed;
+    delete values.observation;
+    delete values.session_id;
+  }
+  if (table.name === 'pilot_critique_outbox') delete values.delivered_at;
   return { row: withBody(table.name, table.columns, target.scope, target.goalId, target.caller, values), keyBound };
 }
 
@@ -600,7 +613,7 @@ async function probeCell(sql: Sql, table: Table, op: Op, own: Target, foreign: T
       const mineCode = await attempt(sql, table.name, mine.row);
       const codes = [`own:${mine.keyBound && mineCode === '23505' ? 'duplicate' : mineCode}`,
         `foreign:${await attempt(sql, table.name, theirs)}`];
-      if (['inbox', 'audit', 'pilot_planning_envelopes', 'pilot_planner_turns'].includes(table.name)) {
+      if (actorInsertTables.includes(table.name)) {
         codes.push(`actor:${await attempt(sql, table.name, { ...mine.row, actor_id: 's5-someone-else' })}`,
           `principal:${await attempt(sql, table.name, { ...mine.row, principal_id: 's5-someone-else' })}`);
       }
@@ -649,14 +662,14 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     && (!cell.serviceWorker || (seat.role === 'service' && seat.channel === 'worker'));
   if (cell.kind === 'none') {
     if (op !== 'insert' || !table.scoped) return { code: 'privilege' };
-    const extra = ['inbox', 'audit', 'approvals', 'pilot_planning_envelopes', 'pilot_planner_turns'].includes(table.name) ? ' actor:privilege principal:privilege' : '';
+    const extra = (actorInsertTables.includes(table.name) || table.name === 'approvals') ? ' actor:privilege principal:privilege' : '';
     return { code: 'own:privilege foreign:privilege' + extra };
   }
   if (cell.kind === 'insert') {
     const allowed = holds(cell.privileges) && (!cell.goalOwner || GOAL_OWNERS.includes(name));
     const seeded = SEEDED_SCOPES.includes(scopeKey(seat.scope));
     const mine = !allowed ? 'rls' : seeded ? (payload(table, own).keyBound ? 'duplicate' : 'ok') : 'admitted';
-    const extra = ['inbox', 'audit', 'approvals', 'pilot_planning_envelopes', 'pilot_planner_turns'].includes(table.name) ? ' actor:rls principal:rls' : '';
+    const extra = (actorInsertTables.includes(table.name) || table.name === 'approvals') ? ' actor:rls principal:rls' : '';
     return { code: `own:${mine} foreign:rls${extra}` };
   }
   if (cell.kind === 'update') {
@@ -728,6 +741,23 @@ async function matrixCase(f: Fixture, t: TestContext) {
     'v2 tables with no I-MTX-1 expectation');
   assert.deepEqual(Object.keys(S5_TABLE_RULES).filter(name => !tables.some(table => table.name === name)), [],
     'I-MTX-1 expectations for missing tables');
+  // Assert the complete column grants, including columns omitted by the normal INSERT probe.
+  const grants = await withConnection(db.admin, sql => sql.query(`SELECT table_name, privilege_type,
+      array_agg(column_name::text ORDER BY ordinal_position) AS columns
+    FROM information_schema.column_privileges JOIN information_schema.columns
+      USING (table_schema,table_name,column_name)
+    WHERE table_schema='v2' AND table_name=ANY($1::text[]) AND grantee='v2_app'
+      AND privilege_type IN ('INSERT','UPDATE')
+    GROUP BY table_name,privilege_type ORDER BY table_name,privilege_type`, [criticTables]));
+  const subject = ['scope_id', 'goal_id', 'actor_id', 'principal_id'];
+  assert.deepEqual(grants.rows, [
+    { table_name: 'pilot_critic_turns', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'slot',
+      'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at'] },
+    { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id'] },
+    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'] },
+    { table_name: 'pilot_critique_outbox', privilege_type: 'UPDATE', columns: ['delivered_at'] },
+    { table_name: 'pilot_critique_runs', privilege_type: 'INSERT', columns: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
+  ]);
   const counts = await withConnection(db.admin, async sql => {
     const result: Record<string, { scope: string; principal: string | null; n: number }[]> = {};
     for (const table of tables) {

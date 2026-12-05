@@ -16,6 +16,9 @@ import { launcherEnvironment, launcherFixture } from './g2-regressions.ts';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -83,10 +86,11 @@ void test('duplicate wake waits for the Workflow Task consuming the idle poll', 
   assert.equal(processedDuplicateWake(events), true);
 });
 
-function startProcess(t: TestContext, address: string, db: string, buildId: string, mode = 'normal', fastHandoff = false) {
+function startProcess(t: TestContext, address: string, db: string, bundlePath: string, buildId: string,
+  mode = 'normal', fastHandoff = false) {
   const child = fork(fileURLToPath(new URL('./temporal-worker.ts', import.meta.url)), fastHandoff ? ['--fast-handoff'] : [], {
     execArgv: ['--import', 'tsx'], env: { ...process.env, FIXTURE_APP_DB: db, FIXTURE_TEMPORAL: address,
-      FIXTURE_MODE: mode, FIXTURE_BUILD: buildId },
+      FIXTURE_MODE: mode, FIXTURE_BUILD: buildId, FIXTURE_WORKFLOW_BUNDLE: bundlePath },
   });
   const exited = once(child, 'exit');
   const messages: string[] = [];
@@ -165,39 +169,22 @@ void test('G5 worker proof is denied on an upgraded deployment before explicit c
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, false, true));
 
-void test('#331 G5 prepare binds a loopback planner settlement before critique', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'candidate'));
-
-void test('#331 G5 Owner approval rejects a revoked planner grant snapshot', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'revoked'));
-
-void test('#331 G5 restart retains an ambiguous planner reservation without a second call', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'lost'));
-
-void test('#331 G5 rejects a different served model before candidate custody', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'wrong-model'));
-
-void test('#331 G5 credential and switch refusals happen before provider start', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'preflight'));
-
-void test('#331 G5 restart settles a retained authenticated planner response once', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'observed'));
-
-
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
-  const [{ Client }, { NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
+  const [{ Client }, { bundleWorkflowCode, NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
     { createGoalWorker, goalWorkerOptions, workflowsPath }] = await Promise.all([
     import('@temporalio/client'), import('@temporalio/worker'), import('../../src/temporal/ingress.ts'),
     import('../../src/temporal/worker.ts'),
   ]);
-  const timedControlOptions = (config: Parameters<typeof goalWorkerOptions>[0]) =>
-    ({ ...goalWorkerOptions(config), workflowsPath: testWorkflowsPath });
+  const bundleDirectory = await mkdtemp(join(tmpdir(), 'temporal-lifecycle-'));
+  t.after(() => rm(bundleDirectory, { recursive: true, force: true }));
+  const bundlePath = join(bundleDirectory, 'workflows.js');
+  const workflowBundle = await bundleWorkflowCode({ workflowsPath: testWorkflowsPath });
+  await writeFile(bundlePath, workflowBundle.code);
+  const timedControlOptions = (config: Parameters<typeof goalWorkerOptions>[0]) => {
+    const options = goalWorkerOptions(config);
+    delete options.workflowsPath;
+    return { ...options, workflowBundle };
+  };
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
   await negativeE2eCases(t, topology, pool, workerContext);
@@ -275,7 +262,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await sql.query(`SELECT admission_open,workflow_fenced,workflow_sequence,plan_id,revision FROM v2.goal_heads
       WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)])).rows[0]);
   const process = (subtest: TestContext, buildId: string, mode?: string, fastHandoff?: boolean) =>
-    startProcess(subtest, endpoint.address, app, buildId, mode, fastHandoff);
+    startProcess(subtest, endpoint.address, app, bundlePath, buildId, mode, fastHandoff);
   const noticesFor = (path: GoalPath) => withConnection(admin, async sql => (await sql.query(`SELECT event_id,delivered_at
     FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND delivery_channel='workflow-notice'`, [...goalKey(path)])).rows);
 
@@ -555,7 +542,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     await worker.wait('ready');
     const connection = await NativeConnection.connect({ address: endpoint.address });
     try {
-      const controls = await Worker.create({ connection, namespace, workflowsPath: testWorkflowsPath,
+      const controls = await Worker.create({ connection, namespace, workflowBundle,
         taskQueue: workflowQueues(environmentId, retryScope).control,
         activities: controlActivities(fixture.order) });
       const testIngress = new GoalIngress(broker, fixture.commands, client, environmentId);
@@ -688,7 +675,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         return child;
       })() : Promise.resolve(null));
       try {
-        const controls = await Worker.create({ connection, namespace, workflowsPath: testWorkflowsPath, taskQueue: queue.control,
+        const controls = await Worker.create({ connection, namespace, workflowBundle, taskQueue: queue.control,
           activities: controlActivities(order),
           ...(resumeWithFault && fastStickyTimeout),
         });

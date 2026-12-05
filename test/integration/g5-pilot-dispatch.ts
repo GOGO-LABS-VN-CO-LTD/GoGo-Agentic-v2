@@ -280,9 +280,27 @@ export async function setupChild(path: string) {
   });
 }
 
+export const pilotCriticCases = {
+  'critic-closed': ['closed', 'pilot_planning_disabled', 0, 0, 0, 0],
+  'critic-pass': ['pass', '', 4, 4, 4, 0],
+  'critic-wrong-model': ['wrong-model', 'plan_critique', 1, 1, 0, 1],
+  'critic-lost': ['lost', 'plan_critique', 1, 0, 0, 0],
+  'critic-busy': ['busy', 'plan_critique', 0, 0, 0, 1],
+  'critic-grant': ['grant', 'pilot_planning_grant|plan_critique', 1, 1, 1, 0],
+  'critic-evidence': ['evidence', 'plan_critique', 1, 1, 1, 0],
+  'critic-kill': ['kill', 'pilot_planning_disabled', 1, 1, 1, 0],
+  'critic-objection': ['objection', 'plan_critique', 4, 4, 4, 0],
+  'critic-publish': ['publish', 'pilot_planning_disabled', 4, 4, 4, 0],
+  'critic-deadline': ['deadline', 'pilot_planning_deadline', 1, 1, 1, 0],
+  'critic-final-grant': ['final-grant', 'pilot_planning_grant', 1, 2, 1, 0],
+  'critic-final-evidence': ['final-evidence', 'plan_critique', 1, 2, 1, 0],
+  'critic-cleanup-pending': ['cleanup-pending', 'plan_critique', 1, 0, 0, 0],
+  'critic-relay': ['relay', 'workflow_notice_inbox', 0, 0, 0, 1],
+} as const;
+
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | false = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false) {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -361,6 +379,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       'owner_review.open': makeGrant('pilot-review-open', owner.subject, 'open', 'owner-review', target),
       'owner_review.respond': makeGrant('pilot-review-respond', owner.subject, 'respond', 'owner-review', target),
     };
+    const critic = planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
     if (planner) {
       const tool = { kind: 'tool', scope: config.scope, resourceId: 'reasoning-launcher-openrouter' } as const;
@@ -370,6 +389,11 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         'evidence.read': makeGrant('pilot-brief-read', worker.subject, 'read', 'reason', brain),
         'evidence.export': makeGrant('pilot-brief-export', worker.subject, 'export', 'verify', brain),
       })) callerGrants[operation] = { ...grant, capability: { ...grant.capability, exportAllowed: operation !== 'evidence.read' } };
+      if (critic) {
+        const resource = { ...tool, resourceId: 'reasoning-launcher-claude' };
+        const grant = makeGrant('pilot-critic', worker.subject, 'read', 'reason', resource, resource.resourceId);
+        callerGrants.criticPreplanRead = { ...grant, capability: { ...grant.capability, exportAllowed: true } };
+      }
       callerGrants.ownerEvidenceRead = makeGrant('pilot-owner-brief-read', owner.subject, 'read', 'reason', brain);
       const ownerExport = makeGrant('pilot-owner-brief-export', owner.subject, 'export', 'verify', brain);
       callerGrants.ownerEvidenceExport = { ...ownerExport, capability: { ...ownerExport.capability, exportAllowed: true } };
@@ -407,11 +431,11 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         await mkdir(bin, { mode: 0o700 });
         await writeFile(join(bin, 'node'), `#!/bin/sh
 set -eu
-[ "$1" = --import ] && [ "$2" = tsx ] && [ "$3" = --import ] && [ "$5" = tools/g5-pilot.ts ] || exit 1
-preload=$4
+[ "$1" = --import ] && [ "$3" = tools/g5-pilot.ts ] || exit 1
+preload=$2
 [ "$preload" = ./tools/g5-pilot-host-preload.ts ] || exit 1
-shift 5
-exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
+shift 3
+exec "$G5_TEST_NODE" --import "$preload" \\
   test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"
 `, { mode: 0o700 });
         Object.assign(wrapperEnv, { PATH: bin + ':' + process.env.PATH, G5_TEST_NODE: process.execPath,
@@ -501,8 +525,17 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)',
             [key, manifest.manifestId, manifest.manifestVersion, canonicalDigest(manifest), manifest]);
           await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', [key, manifest.manifestId, manifest.manifestVersion]);
+          if (critic) {
+            const criticCapability = callerGrants.criticPreplanRead!.capability;
+            const criticManifest = { ...manifest, capability: criticCapability,
+              manifestId: criticCapability.capabilityId, destination: 'claude' };
+            await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)',
+              [key, criticManifest.manifestId, criticManifest.manifestVersion, canonicalDigest(criticManifest), criticManifest]);
+            await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)',
+              [key, criticManifest.manifestId, criticManifest.manifestVersion]);
+          }
           await sql.query(`INSERT INTO v2.reasoning_windows (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
-            VALUES ($1,'pilot',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',1,425984,'g3')`, [key]);
+            VALUES ($1,'pilot',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',$2,425984,'g3')`, [key, critic ? 5 : 1]);
         }
 
       });
@@ -569,7 +602,9 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         assert.ok(address && typeof address !== 'string');
         const keyFile = await files.file('openrouter.key', canary);
         const settings = { G5_TEST_PLANNER_ROUTE: 'http://127.0.0.1:' + address.port + '/api/v1/chat/completions',
-          G5_TEST_PLANNER_KEY_FILE: keyFile, G5_TEST_PLANNER_CONFIG: configPath };
+          G5_TEST_PLANNER_KEY_FILE: keyFile, G5_TEST_PLANNER_CONFIG: configPath,
+          ...(critic && { G5_TEST_PILOT_CRITIC: critic[0], G5_TEST_PILOT_CRITIC_DSN: await dsn(config.database.bootstrap!),
+            G5_TEST_PILOT_CRITIC_TRACE: join(tenantRoot, 'critic-starts.jsonl') }) };
         const prepare = (override: NodeJS.ProcessEnv = {}) => invoke([], { ...settings, ...override }, 'prepare').catch((error: unknown) => error);
         if (planner === 'preflight') {
           const badKey = join(dirname(keyFile), 'openrouter-link');
@@ -611,7 +646,13 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           await query(`CREATE TRIGGER test_fail_planner_settlement BEFORE INSERT ON v2.usage_ledger
             FOR EACH ROW WHEN (NEW.kind='settlement') EXECUTE FUNCTION public.test_fail_planner_settlement()`, []);
         }
-        let result = await prepare();
+        if (critic?.[0] === 'lost') {
+          await query(`CREATE FUNCTION public.test_fail_critic_readback() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'fixture readback interruption'; END $$`, []);
+          await query(`CREATE TRIGGER test_fail_critic_readback BEFORE UPDATE ON v2.pilot_critic_turns
+            FOR EACH ROW WHEN (NEW.observation IS NOT NULL) EXECUTE FUNCTION public.test_fail_critic_readback()`, []);
+        }
+        let result = await prepare(critic?.[0] === 'relay' ? { G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'missing-inbox') } : {});
         assert.equal(requests.length, 1, 'First prepare result: ' + String(result));
         if (planner === 'observed') {
           assert.match(String(result), /BLOCKED pilot_planner/u);
@@ -624,7 +665,8 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           assert.equal(requests.length, 1);
         }
         assert.ok(!String(result).includes(canary));
-        assert.deepEqual(await counts(), { goals: 1, plans: 0, approvals: 0, claims: 0, builder_grants: 2 });
+        assert.deepEqual(await counts(), { goals: 1, plans: critic?.[0] === 'pass' ? 1 : 0, approvals: 0, claims: 0, builder_grants: 2 },
+          String(result));
         assert.deepEqual((await query(`SELECT h.admission_open,
           (SELECT count(*)::int FROM v2.executions e WHERE (e.scope_id,e.goal_id)=(h.scope_id,h.goal_id)) AS executions
           FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id)=($1,$2)`, keys.slice(0, 2))).rows,
@@ -667,7 +709,85 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
           assert.deepEqual(await readLedger(), ledger);
           return;
         }
+        assert.equal(charge.outcome, 'succeeded');
 
+        if (critic) {
+          const [mode, reason, starts, charges, verdicts, notices] = critic;
+          if (reason) assert.match(String(result), new RegExp('BLOCKED (?:' + reason + ')', 'u'));
+          else assert.equal(receipt.parse(result).planDigest, z.object({ planDigest: digest }).parse(turn.author).planDigest);
+          const readEffects = async () => {
+            const rows = (await query(`SELECT
+              (SELECT count(*)::int FROM v2.pilot_critic_turns WHERE scope_id=$1) AS turns,
+              (SELECT count(*)::int FROM v2.usage_ledger WHERE scope_id=$1 AND kind='settlement'
+                AND body->'invocation'->>'phase'='critique') AS charges,
+              (SELECT count(*)::int FROM v2.plan_critique_entries WHERE scope_id=$1 AND body->>'kind'='verdict') AS verdicts,
+              (SELECT count(*)::int FROM v2.pilot_critique_outbox WHERE scope_id=$1) AS notices,
+              (SELECT count(*)::int FROM v2.usage_ledger WHERE scope_id=$1 AND kind='reservation'
+                AND body->'invocation'->>'phase'='critique') AS reservations`, [key])).rows;
+            const trace = await readFile(settings.G5_TEST_PILOT_CRITIC_TRACE!, 'utf8').catch((error: NodeJS.ErrnoException) => {
+              if (error.code !== 'ENOENT') throw error;
+              return '';
+            });
+            return { rows, trace };
+          };
+          const effects = await readEffects();
+          const turns = mode === 'final-grant' || mode === 'final-evidence' ? 2 : starts;
+          assert.deepEqual(effects.rows, [{ turns, charges, verdicts, notices, reservations: turns }], String(result));
+          assert.deepEqual(effects.trace.trim().split('\n').filter(Boolean), ['ba', 'architecture', 'qa', 'security'].slice(0, starts));
+          if (mode === 'pass') {
+            assert.deepEqual(await prepare(), result);
+            const head = (await query('SELECT workflow_phase,admission_open FROM v2.goal_heads WHERE scope_id=$1', [key])).rows;
+            assert.deepEqual(head, [{ workflow_phase: 'awaiting_approval', admission_open: false }]);
+            const turns = (await query(`SELECT slot,invocation_id,session_id,request_digest,observation FROM v2.pilot_critic_turns
+              WHERE scope_id=$1 ORDER BY started_at`, [key])).rows;
+            assert.equal(new Set(turns.map(item => item.invocation_id)).size, 4);
+            assert.equal(new Set(turns.map(item => item.session_id)).size, 4);
+            for (const item of turns) z.strictObject({ keyId: id, digest, ciphertext: z.base64() }).parse(item.observation);
+          } else if (mode === 'busy') {
+            const retries = await Promise.all([prepare(), prepare()]);
+            assert.ok(retries.every(value => /BLOCKED (plan_critique|prepare_in_progress)/u.test(String(value))));
+          } else if (mode === 'lost') {
+            await query('DROP TRIGGER test_fail_critic_readback ON v2.pilot_critic_turns', []);
+            assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'wrong-model') {
+            assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'final-evidence') {
+            const denied = await query(`SELECT u.body->>'outcome' AS outcome FROM v2.pilot_critic_turns c
+              JOIN v2.usage_ledger u USING (scope_id,invocation_id)
+              WHERE c.scope_id=$1 AND c.slot='architecture' AND u.kind='settlement'`, [key]);
+            assert.deepEqual(denied.rows, [{ outcome: 'failed' }]);
+            await query(`UPDATE v2.source_acl SET export_allowed=true
+              WHERE scope_id=$1 AND brain_id='g5-pilot-planning'`, [key]);
+            assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'cleanup-pending') {
+            const pending = await query('SELECT lease_closed,observation FROM v2.pilot_critic_turns WHERE scope_id=$1', [key]);
+            assert.deepEqual(pending.rows, [{ lease_closed: false, observation: null }]);
+            assert.match(String(await prepare()), /BLOCKED plan_critique/u);
+          } else if (mode === 'relay') {
+            const pending = await query('SELECT event_id,delivered_at FROM v2.pilot_critique_outbox WHERE scope_id=$1', [key]);
+            assert.equal(pending.rows.length, 1);
+            assert.equal(pending.rows[0]?.delivered_at, null);
+            await query("UPDATE v2.pilot_critique_runs SET deadline=clock_timestamp()-interval '1 second' WHERE scope_id=$1", [key]);
+            await mkdir(join(tenantRoot, 'notices'), { mode: 0o700, recursive: true });
+            assert.deepEqual(await cli('relay-notices'), { path, delivered: 1 });
+            assert.deepEqual(await cli('relay-notices'), { path, delivered: 0 });
+            const delivered = await query('SELECT event_id,delivered_at FROM v2.pilot_critique_outbox WHERE scope_id=$1', [key]);
+            assert.equal(delivered.rows[0]?.event_id, pending.rows[0]?.event_id);
+            assert.ok(delivered.rows[0]?.delivered_at instanceof Date);
+          }
+          if (notices) {
+            const events = (await query('SELECT event_id,reason FROM v2.pilot_critique_outbox WHERE scope_id=$1', [key])).rows;
+            assert.equal(events.length, notices);
+            for (const { event_id, reason } of events) {
+              const notice = await readFile(join(tenantRoot, 'notices', canonicalDigest(event_id) + '.json'), 'utf8');
+              assert.partialDeepStrictEqual(z.object({ eventId: digest, reason: id }).parse(JSON.parse(notice)),
+                { eventId: event_id, reason });
+            }
+          }
+          assert.deepEqual(await readEffects(), effects);
+          assert.equal(requests.length, 1);
+          return;
+        }
         assert.match(String(result), /BLOCKED plan_critique/u);
         const candidateFile = join(tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId), 'candidate.json');
         const contents = await readFile(candidateFile, 'utf8');
@@ -823,9 +943,11 @@ exec "$G5_TEST_NODE" --import tsx --import "$preload" \\
         const outage = { G5_TEST_PLANNING_OUTAGE: '1' };
         await assert.rejects(invoke([], outage, 'prepare'), /BLOCKED planning_services/u);
         const cancelArgs = [path.goalId, manifest.request.attemptId, canonicalDigest(manifest.request), 'cancel-during-planning-outage'];
-        const brokenServices = await files.file('broken-planning.mjs', 'throw new Error("planning startup unavailable");');
+        const brokenServices = join(hostRoot, 'missing-planning.mjs');
+        await assert.rejects(invoke([], { G5_DISPATCH_PRELOAD_SHA256: '0'.repeat(64) },
+          'cancel-attempt', ...cancelArgs), /BLOCKED dispatch_preload_pin/u);
         const cancelled = await invoke([], { G5_DISPATCH_SERVICES: brokenServices,
-          G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(brokenServices)) }, 'cancel-attempt', ...cancelArgs);
+          G5_DISPATCH_SERVICES_SHA256: 'broken-pin' }, 'cancel-attempt', ...cancelArgs);
         assert.partialDeepStrictEqual(cancelled, { status: 'cancelled', attemptId: manifest.request.attemptId,
           correlationId: cancelArgs[3], claimRequestId: requestId });
         assert.deepEqual(await invoke([], { G5_DISPATCH_SERVICES: '', G5_DISPATCH_SERVICES_SHA256: '' },

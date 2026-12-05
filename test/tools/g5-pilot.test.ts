@@ -5,7 +5,7 @@ import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, wri
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { tmpdir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import { parse } from 'yaml';
@@ -27,7 +27,8 @@ const temporal = {
 };
 
 void test('#331 host wrapper starts a workflow thread without reloading CLI services', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'g5-host-worker-'));
+  await mkdir('dist', { recursive: true });
+  const dir = await mkdtemp(resolve('dist', 'g5-host-worker-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dispatch = await realpath('src/entry/g5-pilot-dispatch-preload.ts');
   const services = join(dir, 'services.mjs');
@@ -48,6 +49,32 @@ void test('#331 host wrapper starts a workflow thread without reloading CLI serv
   assert.equal(result.stdout.trim(), 'worker ready', result.stderr);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /^usage$/mu);
+});
+
+void test('#332 host wrapper refuses an exact-hash preload and a symlinked dependency outside the release', async t => {
+  await mkdir('dist', { recursive: true });
+  const internal = await mkdtemp(resolve('dist', 'g5-host-dependency-'));
+  t.after(() => rm(internal, { recursive: true, force: true }));
+  const external = await mkdtemp(join(tmpdir(), 'g5-host-external-'));
+  t.after(() => rm(external, { recursive: true, force: true }));
+  const dispatch = await realpath('src/entry/g5-pilot-dispatch-preload.ts');
+  const copied = join(external, 'dispatch.mjs');
+  await writeFile(copied, await readFile(dispatch));
+  const services = join(internal, 'services.mjs');
+  const dependency = join(external, 'dependency.mjs');
+  await writeFile(dependency, "throw new Error('escaped release');\n");
+  await symlink(dependency, join(internal, 'dependency.mjs'));
+  await writeFile(services, "import './dependency.mjs';\n");
+  const env = { ...process.env, G5_DISPATCH_PRELOAD: dispatch, G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(dispatch)),
+    G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) };
+  const wrapper = (override: NodeJS.ProcessEnv = {}) => spawnSync('/bin/sh', ['deploy/g5/host/g5-pilot.sh'], {
+    env: { ...env, ...override }, encoding: 'utf8', timeout: 15_000,
+  });
+  assert.match(wrapper({ G5_DISPATCH_PRELOAD: copied }).stderr, /BLOCKED dispatch_preload_pin/u);
+  const result = wrapper();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /BLOCKED dispatch_release_dependency/u);
+  assert.doesNotMatch(result.stderr, /escaped release/u);
 });
 
 void test('Fable F-01 rejects external DSNs, parser overrides and external Temporal probes', () => {

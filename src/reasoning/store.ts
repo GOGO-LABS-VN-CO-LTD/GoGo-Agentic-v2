@@ -704,3 +704,121 @@ export class PilotPlannerStore {
     return { planDigest, usage };
   }
 }
+
+const PilotCriticObservation = PilotObservation.omit({ billedUsd: true }).extend({
+  neverStarted: z.literal(true).optional(),
+  startFenceDenied: z.literal(true).optional(),
+}).refine(value => !value.startFenceDenied || value.neverStarted)
+  .refine(value => !value.neverStarted || (value.output === null && value.receipt.raw.source === 'unavailable'
+  && value.receipt.raw.reason === 'not_reported' && value.receipt.served === null));
+type PilotCriticObservation = z.infer<typeof PilotCriticObservation>;
+
+export class PilotCriticStore {
+  constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
+    private readonly path: GoalPath, private readonly sequence: number, private readonly planDigest: string,
+    private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
+
+  #run<T>(work: (sql: Sql) => Promise<T>) {
+    return this.broker.run(this.context, { purpose: 'reason', action: 'read' }, work);
+  }
+
+  pin(envelopeDigest: string, manifestDigest: string) {
+    const { actorId, principalId } = this.context.principal.subject;
+    return this.#run(async sql => {
+      const keys = goalKey(this.path);
+      await sql.query(`INSERT INTO v2.pilot_critique_runs
+        (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest,plan_digest)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id) DO NOTHING`,
+      [...keys, actorId, principalId, this.sequence, envelopeDigest, manifestDigest, this.planDigest]);
+      const row = (await sql.query(`SELECT deadline FROM v2.pilot_critique_runs WHERE
+        (scope_id,goal_id,revision,envelope_digest,manifest_digest,plan_digest)=($1,$2,$3,$4,$5,$6)`,
+      [...keys, this.sequence, envelopeDigest, manifestDigest, this.planDigest])).rows[0];
+      return z.date().parse(row?.deadline).getTime();
+    });
+  }
+
+  queue(turnId: string, reason: string, eventId: string) {
+    const { actorId, principalId } = this.context.principal.subject;
+    return this.#run(async sql => {
+      const keys = goalKey(this.path);
+      await sql.query(`INSERT INTO v2.pilot_critique_outbox
+        (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,reason,event_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id,turn_id,reason) DO NOTHING`,
+      [...keys, actorId, principalId, this.planDigest, turnId, reason, eventId]);
+      const saved = (await sql.query(`SELECT event_id FROM v2.pilot_critique_outbox
+        WHERE (scope_id,goal_id,plan_digest,turn_id,reason)=($1,$2,$3,$4,$5)`,
+      [...keys, this.planDigest, turnId, reason])).rows[0];
+      if (saved?.event_id !== eventId) return deny('pilot_critique_notice_conflict');
+    });
+  }
+
+  async close(invocationId: string, leaseId: string, observation?: PilotCriticObservation) {
+    const input = observation && PilotCriticObservation.parse(observation);
+    const bytes = input && Buffer.from(canonicalize(1, input));
+    const digest = bytes && sha256(bytes);
+    const ciphertext = bytes && digest && await this.encryption.seal(this.keyId, bytes,
+      receiptBinding(this.path, this.sequence, invocationId, digest));
+    const encrypted = ciphertext && { keyId: this.keyId, digest, ciphertext: ciphertext.toString('base64') };
+    const session = input?.receipt.raw.source === 'claude_result' ? input.receipt.raw.eventId : null;
+    await this.#run(async sql => {
+      const result = await sql.query(`UPDATE v2.pilot_critic_turns SET lease_closed=true,observation=$6,session_id=$7
+        WHERE (scope_id,goal_id,plan_digest,invocation_id,lease_id)=($1,$2,$3,$4,$5) AND NOT lease_closed`,
+      [...goalKey(this.path), this.planDigest, invocationId, leaseId, encrypted ?? null, session]);
+      if (result.rowCount !== 1) return deny('pilot_critique_lease_conflict');
+    });
+  }
+
+  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string }) {
+    return this.#run(async sql => {
+      const row = (await sql.query(`SELECT c.*,r.body AS invocation,u.body AS settlement
+        FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
+        LEFT JOIN v2.usage_ledger u ON (u.scope_id,u.invocation_id,u.kind)=(c.scope_id,c.invocation_id,'settlement')
+        WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3) FOR UPDATE OF c`,
+      [...goalKey(this.path), binding.slot])).rows[0];
+      if (!row) return { kind: 'missing' as const };
+      if (row.plan_digest !== this.planDigest || row.turn_id !== binding.turnId || row.request_digest !== binding.requestDigest
+          || row.invocation_id !== binding.invocationId || row.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
+      if (!row.lease_closed || row.observation === null) return { kind: 'unconfirmed' as const };
+      const stored = Envelope.parse(row.observation);
+      const invocation = UsageInvocationSchema.parse(row.invocation);
+      const route = ROUTES.challenger;
+      if (invocation.invocationId !== binding.invocationId || invocation.phase !== 'critique'
+          || invocation.agentRole !== 'challenger' || invocation.route !== route.ledger
+          || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
+          || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)
+          || canonicalDigest(invocation.requested) !== canonicalDigest({ provider: route.provider, model: route.model, family: route.family })) {
+        return deny('critique_readback_mismatch');
+      }
+      const bytes = await transactionIO(() => this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
+        receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest)));
+      if (sha256(bytes) !== stored.digest) return deny('critique_readback_mismatch');
+      const { receipt, output, neverStarted, startFenceDenied } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+      if (receipt.raw.source === 'claude_result' ? receipt.raw.eventId !== row.session_id : row.session_id !== null) {
+        return deny('critique_readback_mismatch');
+      }
+      const served = providerVerifiedModel(receipt);
+      const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
+      const expected = settlement(invocation, receipt, exact && output !== null);
+      if (neverStarted || (receipt.raw.source === 'claude_result' && expected.outcome === 'lost_response')) {
+        expected.outcome = 'failed';
+      }
+      if (row.settlement === null) await appendUsage(sql, expected, this.path);
+      const record = UsageLedgerRecordSchema.parse((await sql.query(`SELECT body FROM v2.usage_ledger
+        WHERE (scope_id,invocation_id,kind)=($1,$2,'settlement')`,
+      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body);
+      if (record.kind !== 'settlement' || canonicalDigest(record) !== canonicalDigest({
+        ...expected, recordedAt: record.recordedAt, cost: 'billingPeriod' in expected.cost
+          ? { ...expected.cost, billingPeriod: record.recordedAt.slice(0, 7) } : expected.cost,
+      })) return deny('critique_readback_mismatch');
+      if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
+      if (!exact) return { kind: 'unavailable' as const, reason: receipt.raw.source === 'claude_result'
+        ? 'independent_family_unverified' as const : 'provider_unavailable' as const };
+      if (record.outcome !== 'succeeded' || receipt.raw.source !== 'claude_result') {
+        return { kind: 'invalid_input' as const, code: 'malformed_plan_critique' };
+      }
+      return { kind: 'confirmed' as const, output, receipt: { requestDigest: binding.requestDigest,
+        sessionId: receipt.raw.eventId, invocationId: invocation.invocationId, outputDigest: canonicalDigest(output),
+        receipt: { evidenceId: invocation.invocationId, revision: this.sequence, digest: stored.digest }, usage: receipt } };
+    });
+  }
+}

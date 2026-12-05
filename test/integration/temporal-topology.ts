@@ -5,10 +5,12 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { PassThrough, Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
+import { setTimeout as delay } from 'node:timers/promises';
+import { status as grpcStatus } from '@grpc/grpc-js';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { GenericContainer, getContainerRuntimeClient, Network, Wait } from 'testcontainers';
 import type { WaitStrategy } from 'testcontainers';
-import { Connection } from '@temporalio/client';
+import { Connection, isGrpcServiceError } from '@temporalio/client';
 import type { TLSConfig } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
@@ -21,9 +23,10 @@ import { readPilotSecret } from '../../tools/g5-pilot.ts';
 import { renderTemporalConfig } from '../../tools/g5-pilot-temporal.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 
-function withStartupLogTail(wait: WaitStrategy): WaitStrategy {
+function withStartupLogTail(wait: WaitStrategy, onWaitStart?: () => void): WaitStrategy {
   const waitUntilReady = wait.waitUntilReady.bind(wait);
   wait.waitUntilReady = async (container, ports, startTime) => {
+    onWaitStart?.();
     try {
       await waitUntilReady(container, ports, startTime);
     } catch (cause) {
@@ -64,6 +67,7 @@ class LoopbackTemporal extends GenericContainer {
 }
 
 const dbHost = 'v2-pg';
+const serverStartupTimeout = 120_000;
 const credentials = [
   { database: PERSISTENCE_DB, user: 'temporal_data', password: 'data-fixture', schema: 'temporal' },
   { database: VISIBILITY_DB, user: 'temporal_vis', password: 'visibility-fixture', schema: 'visibility' },
@@ -181,7 +185,7 @@ export function buildSchemaTools(container = new GenericContainer(TEMPORAL_SCHEM
     .withWaitStrategy(withStartupLogTail(Wait.forLogMessage('schema-tool-ready')));
 }
 
-export function buildTemporalServer(tls?: FrontendTLS, production?: string) {
+export function buildTemporalServer(tls?: FrontendTLS, production?: string, onWaitStart?: () => void) {
   const environment = production ? 'production' : 'v2';
   return new LoopbackTemporal().withResourcesQuota(CONTAINER_QUOTA)
     .withEnvironment({ GOMEMLIMIT: '750MiB', GOMAXPROCS: '1' })
@@ -190,7 +194,7 @@ export function buildTemporalServer(tls?: FrontendTLS, production?: string) {
       { target: '/etc/temporal/config/' + environment + '-dynamic.yaml', content: '{}\n' },
     ])
     .withEntrypoint(['temporal-server']).withCommand(['--root', '/etc/temporal', '--env', environment, 'start'])
-    .withWaitStrategy(withStartupLogTail(Wait.forListeningPorts())).withStartupTimeout(120_000);
+    .withWaitStrategy(withStartupLogTail(Wait.forListeningPorts(), onWaitStart)).withStartupTimeout(serverStartupTimeout);
 }
 
 type Close = () => Promise<unknown>;
@@ -288,6 +292,31 @@ export function withPilotTopology(t: TestContext, use: (topology: PilotTopology)
   return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown, environmentId)));
 }
 
+export async function waitForPilotFrontend(
+  connection: Pick<Connection, 'healthService' | 'withAbortSignal' | 'withDeadline'>,
+  deadline: number, signal: AbortSignal,
+) {
+  let lastError: unknown;
+  while (Date.now() < deadline) {
+    signal.throwIfAborted();
+    try {
+      const health = await connection.withAbortSignal(signal, () =>
+        connection.withDeadline(Math.min(deadline, Date.now() + 4_000), () => connection.healthService.check({})));
+      signal.throwIfAborted();
+      // gRPC health ServingStatus.SERVING.
+      if (Number(health.status) === 1) return;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!isGrpcServiceError(error)
+        || (error.code !== grpcStatus.UNAVAILABLE && error.code !== grpcStatus.DEADLINE_EXCEEDED)) throw error;
+      lastError = error;
+    }
+    await delay(Math.min(100, Math.max(0, deadline - Date.now())), undefined, { signal });
+  }
+  signal.throwIfAborted();
+  throw new Error('Timed out waiting for Temporal pilot frontend to report SERVING', { cause: lastError });
+}
+
 async function startPilotTopology(t: TestContext, shutdown: Close[], environmentId?: string) {
   const network = await new Network().start();
   shutdown.push(() => network.stop());
@@ -367,9 +396,17 @@ async function startPilotTopology(t: TestContext, shutdown: Close[], environment
     persistence: await storeConfig(PERSISTENCE_DB), visibility: await storeConfig(VISIBILITY_DB),
   };
   await renderTemporalConfig(temporal, readPilotSecret);
-  const server = await buildTemporalServer(undefined, await readFile(temporal.configFile, 'utf8')).withNetwork(network).start();
+  const config = await readFile(temporal.configFile, 'utf8');
+  // The TCP and gRPC checks share the startup budget, starting at the port wait.
+  let startupDeadline = 0;
+  const server = await buildTemporalServer(undefined, config, () => {
+    startupDeadline = Date.now() + serverStartupTimeout;
+  }).withNetwork(network).start();
   const stopServer = () => server.stop();
   shutdown.push(stopServer);
   temporal.frontendAddress = server.getHost() + ':' + server.getMappedPort(7233);
+  const connection = Connection.lazy({ address: temporal.frontendAddress, interceptors: [] });
+  try { await waitForPilotFrontend(connection, startupDeadline, t.signal); }
+  finally { await connection.close(); }
   return { admin, files, temporal, stopServer };
 }

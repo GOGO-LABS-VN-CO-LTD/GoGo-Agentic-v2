@@ -8,6 +8,7 @@ import type { sandboxGitHubReadback } from '../execution/adapter.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { EffectsPolicy } from '../persistence/effects.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
+import type { PilotCriticNotice } from './g5-pilot-critique.ts';
 import type { PilotEnvelope } from './g5-pilot-planning.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ConnectionBroker, ConnectionPool } from '../persistence/postgres.ts';
@@ -20,6 +21,7 @@ export type PilotPlanRequest = {
   envelope: PilotEnvelope;
   revision: number;
   signal: AbortSignal;
+  deadline?: number;
   workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
 };
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;
@@ -42,6 +44,7 @@ type PilotAuthorities = {
 };
 
 export type PilotDispatchPorts = PilotAuthorities & {
+  beforePublish?: (request: PilotPlanRequest) => Promise<void>;
   attestPlan: (context: TenantContext, candidate: PlanCandidate, request: PilotPlanRequest) => Promise<void>;
   notifyWorkflow: OwnerNoticeReceiver;
   attempt?: PilotAttemptPorts;
@@ -49,6 +52,7 @@ export type PilotDispatchPorts = PilotAuthorities & {
 
 export type PilotPlanningServices = Pick<PilotAuthorities, 'intake' | 'planCandidate' | 'validateCandidate'> & {
   authority: Omit<PilotAuthorities['authority'], 'approvalGrant'>;
+  beforePublish?: (request: PilotPlanRequest) => Promise<void>;
   critique?: {
     collector: Pick<ContextCollector, 'use'>;
     dispatch?: CritiqueDispatch;
@@ -79,7 +83,12 @@ export type PilotDispatchHost = PilotCustodyHost & {
 export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'> & {
   brief: PilotBrief;
   builderGrants: readonly DirectGrant[];
-  plannerGrants: Readonly<Record<'effect.preplan_read' | 'evidence.read' | 'evidence.export', DirectGrant | undefined>>;
+  plannerGrants: Readonly<Record<'effect.preplan_read' | 'evidence.read' | 'evidence.export', DirectGrant | undefined>>
+    & Readonly<{ critic?: DirectGrant | undefined }>;
+  custody?: Pick<PilotCustodyHost, 'tenantRoot' | 'worktreeRoot' | 'repository'> & {
+    provision(): Promise<ConnectionPool>;
+    notify(notice: PilotCriticNotice): Promise<void>;
+  };
   briefCurrent(): Promise<boolean>;
   grant: IngressPolicy['grant'];
   approvalCurrent(approval: Approval): Promise<boolean>;
@@ -106,6 +115,7 @@ export const pilotTarget = {
 type Deployment = {
   dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts>;
   cancelGrant(host: PilotCustodyHost): Promise<IngressPolicy['grant']>;
+  relayNotices?: (host: PilotCustodyHost, broker: Pick<ConnectionBroker, 'run'>, context: TenantContext) => Promise<number>;
 };
 let deployment: PilotDispatchPorts | Deployment | undefined;
 let planning: ((host: PilotPlanningHost) => Promise<PilotPlanningServices>) | undefined;

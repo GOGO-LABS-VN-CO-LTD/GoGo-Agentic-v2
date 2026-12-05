@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, realpathSync, openSync, readSync } from 'node:fs';
 import type { Stats } from 'node:fs';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { MAX_OUTPUT_BYTES, PRE_TURN_AUTH_EXIT } from './pins.ts';
 
 const MIN_TOKEN_BYTES = 32;
@@ -15,11 +16,41 @@ export function isClaudeTokenFile(stat: Stats, uid: number | undefined) {
     && stat.size >= MIN_TOKEN_BYTES && stat.size <= MAX_TOKEN_FILE_BYTES;
 }
 
-export function readClaudeToken(file: string) {
+export function requirePilotClaudePath(file: string, forbiddenRoots: readonly string[]) {
+  if (!isAbsolute(file) || resolve(file) !== file || realpathSync(file) !== file
+      || forbiddenRoots.some(root => {
+        const path = relative(root, file);
+        return !isAbsolute(path) && path !== '..' && !path.startsWith('../');
+      })) throw new Error('unsafe_provider_login');
+  const directory = dirname(file);
+  for (let path = directory; path !== dirname(path); path = dirname(path)) {
+    if (!lstatSync(path).isDirectory()) throw new Error('unsafe_provider_login');
+  }
+  const parent = lstatSync(directory);
+  const expected = lstatSync(file);
+  if (parent.uid !== process.getuid?.() || (parent.mode & 0o7777) !== 0o700
+      || !expected.isFile() || expected.nlink !== 1) throw new Error('unsafe_provider_login');
+  return (actual: Stats) => {
+    const current = lstatSync(directory);
+    if (expected.dev !== actual.dev || expected.ino !== actual.ino || actual.nlink !== 1
+        || current.dev !== parent.dev || current.ino !== parent.ino || current.mode !== parent.mode
+        || current.uid !== parent.uid || realpathSync(file) !== file) throw new Error('unsafe_provider_login');
+  };
+}
+
+export function readPilotClaudeToken(file: string, forbiddenRoots: readonly string[]) {
+  try {
+    return readClaudeToken(file, requirePilotClaudePath(file, forbiddenRoots));
+  } catch { throw new Error('unsafe_provider_login'); }
+}
+
+export function readClaudeToken(file: string, verify?: (stat: Stats) => void) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const buffer = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
   try {
-    if (!isClaudeTokenFile(fstatSync(fd), process.getuid?.())) throw new Error('unsafe_provider_login');
+    const stat = fstatSync(fd);
+    verify?.(stat);
+    if (!isClaudeTokenFile(stat, process.getuid?.())) throw new Error('unsafe_provider_login');
     let size = 0;
     while (size < buffer.length) {
       const count = readSync(fd, buffer, size, buffer.length - size, null);

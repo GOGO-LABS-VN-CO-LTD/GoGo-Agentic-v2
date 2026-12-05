@@ -487,27 +487,41 @@ export class Effects {
 
 // Fresh-goal planning has no executable plan, scheduler claim or workload
 // lease. Its durable single-use planner lease is consumed by this transaction.
-export async function startPilotPlanner(input: {
+type PilotStart = {
   broker: Pick<ConnectionBroker, 'run'>; policy: EffectsPolicy; context: TenantContext;
   path: import('../contracts/scope.ts').PlanPath; taskId: string; revision: number; envelopeDigest: string;
   manifestDigest: string; invocation: UsageInvocation; window: string; signal: AbortSignal;
   check: (head: EffectReadout['head']) => Promise<boolean>;
-  recheck: (sql: Sql) => Promise<void>;
-}) {
+  recheck: (sql: Sql, signal: AbortSignal) => Promise<void>;
+  beforeStart?: () => Promise<void>;
+};
+type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
+
+export async function startPilotPlanner(input: PilotStart) {
+  return (await startPilotRead(input)).deadline;
+}
+
+export function startPilotCritic(input: PilotStart, critic: PilotCriticBinding) {
+  return startPilotRead(input, critic);
+}
+
+async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const { broker, policy, context, path, taskId, revision, envelopeDigest, manifestDigest, invocation, signal } = input;
   requireEffectsPolicy(policy);
   requireContext(context, path.scope, context.scopeEpoch);
   const { launcherTool, ROUTES, LAUNCH_MS } = await import('../reasoning/routes.ts');
   const { reserveG3 } = await import('./benchmark.ts');
-  const route = ROUTES.synthesis;
+  const route = critic ? ROUTES.challenger : ROUTES.synthesis;
+  const phase = critic ? 'critique' : 'plan';
+  const role = critic ? 'challenger' : 'synthesis';
   const tool = launcherTool(route.provider);
   const requested = { provider: route.provider, model: route.model, family: route.family };
-  if (invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis' || invocation.work.kind !== 'planning'
+  if (invocation.phase !== phase || invocation.agentRole !== role || invocation.work.kind !== 'planning'
       || invocation.work.goalId !== path.goalId || canonicalDigest(invocation.requested) !== canonicalDigest(requested)
       || invocation.route !== route.ledger || canonicalDigest(invocation.scope) !== canonicalDigest(path.scope)) {
     return deny('pilot_planner_turn_mismatch');
   }
-  const reserve = apiReserveMicros(invocation) ?? deny('budget_reservation_unavailable');
+  const reserve = critic ? 0 : apiReserveMicros(invocation) ?? deny('budget_reservation_unavailable');
   const keys = goalKey(path);
   const leaseId = canonicalDigest({ invocation: invocation.invocationId, envelopeDigest, manifestDigest });
   const operation = 'effect.preplan_read';
@@ -534,8 +548,33 @@ export async function startPilotPlanner(input: {
       WHERE (scope_id,goal_id,revision,envelope_digest,manifest_digest)=($1,$2,$3,$4,$5)`,
     [...keys, revision, envelopeDigest, manifestDigest]);
     if (pinned.rowCount !== 1) return deny('pilot_planner_envelope_changed');
-    const existing = await sql.query('SELECT 1 FROM v2.pilot_planner_turns WHERE scope_id=$1 AND goal_id=$2', [...keys]);
-    if (existing.rowCount) return deny('pilot_planning_reconciliation_required');
+    let expires = planningDeadline;
+    if (critic) {
+      const row = (await sql.query(`SELECT c.deadline FROM v2.pilot_critique_runs c
+        JOIN v2.pilot_planner_turns p USING (scope_id,goal_id)
+        JOIN v2.usage_ledger u ON (u.scope_id,u.invocation_id,u.kind)=(p.scope_id,p.invocation_id,'settlement')
+        WHERE (c.scope_id,c.goal_id,c.revision,c.envelope_digest,c.manifest_digest,c.plan_digest)=($1,$2,$3,$4,$5,$6)
+          AND p.author->>'planDigest'=c.plan_digest AND p.observation IS NOT NULL
+          AND u.body->>'outcome'='succeeded' AND u.body->'invocation'->>'phase'='plan'
+          AND u.body->'invocation'->>'agentRole'='synthesis'`,
+      [...keys, revision, envelopeDigest, manifestDigest, critic.planDigest])).rows[0];
+      const critiqueDeadline = z.date().safeParse(row?.deadline).data;
+      if (!critiqueDeadline) return deny('pilot_planner_author_mismatch');
+      expires = new Date(Math.min(expires.getTime(), critiqueDeadline.getTime()));
+      if (expires.getTime() <= Date.parse(await databaseTime(sql))) return deny('pilot_planning_deadline');
+      const previous = await sql.query(`SELECT c.slot, c.lease_closed, c.session_id, u.body->>'outcome' AS outcome
+        FROM v2.pilot_critic_turns c LEFT JOIN v2.usage_ledger u
+          ON (u.scope_id,u.invocation_id,u.kind)=(c.scope_id,c.invocation_id,'settlement')
+        WHERE (c.scope_id,c.goal_id)=($1,$2) ORDER BY c.started_at`, [...keys]);
+      const slots = ['ba', 'architecture', 'qa', 'security'];
+      if (slots[previous.rows.length] !== critic.slot || previous.rows.some((turn, index) =>
+        turn.slot !== slots[index] || !turn.lease_closed || !turn.session_id || turn.outcome !== 'succeeded')) {
+        return deny('pilot_planning_reconciliation_required');
+      }
+    } else {
+      const existing = await sql.query('SELECT 1 FROM v2.pilot_planner_turns WHERE scope_id=$1 AND goal_id=$2', [...keys]);
+      if (existing.rowCount) return deny('pilot_planning_reconciliation_required');
+    }
     const manifest = await sql.query(`SELECT t.body, t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
       USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled`,
     [keys[0], tool.manifestId, tool.manifestVersion]);
@@ -546,7 +585,7 @@ export async function startPilotPlanner(input: {
         || registered.capability.action !== 'read' || !registered.capability.exportAllowed
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
-    await input.recheck(sql);
+    await input.recheck(sql, signal);
     await reserveG3(sql, input.window, invocation, reserve);
     const grant = request.grant;
     const readGrant = async () => {
@@ -566,7 +605,7 @@ export async function startPilotPlanner(input: {
         load: async () => {
           await readGrant();
           return { approval: { kind: 'pilot_preplan', path, taskId, revision, scopeEpoch: context.scopeEpoch,
-            envelopeDigest, phase: 'plan', role: 'synthesis' } };
+            envelopeDigest, phase, role } };
         },
       });
     if (!decision.epoch) return deny('operation_not_authorized');
@@ -575,6 +614,7 @@ export async function startPilotPlanner(input: {
       gate.requireAuthorizedOperation(token, operation, resource, epoch);
       if (!await transactionIO(() => input.check(head))) return deny('pilot_planning_fence');
       const live = await readGrant();
+      await input.beforeStart?.();
       signal.throwIfAborted();
       const fenceDigest = canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
         sequence: head.workflow_sequence, token: head.workflow_token });
@@ -585,14 +625,19 @@ export async function startPilotPlanner(input: {
             clock_timestamp() + $12::integer * interval '1 millisecond') AS expires
         WHERE v2.lock_g2_window($10) IS NOT NULL
       )
-      INSERT INTO v2.pilot_planner_turns (scope_id,goal_id,invocation_id,actor_id,principal_id,revision,envelope_digest,
+      ${critic ? `INSERT INTO v2.pilot_critic_turns (scope_id,goal_id,invocation_id,actor_id,principal_id,
+        plan_digest,turn_id,slot,fence_digest,lease_id,started_at,lease_expires_at,request_digest)
+      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$13,started,expires,$15 FROM timing WHERE expires > started` :
+      `INSERT INTO v2.pilot_planner_turns (scope_id,goal_id,invocation_id,actor_id,principal_id,revision,envelope_digest,
         manifest_digest,fence_digest,lease_id,started_at,lease_expires_at)
-      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$13,started,expires FROM timing WHERE expires > started
+      SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$13,started,expires FROM timing WHERE expires > started`}
       RETURNING (extract(epoch FROM (lease_expires_at - started_at)) * 1000)::double precision AS remaining`,
       [...keys, invocation.invocationId, context.principal.subject.actorId, context.principal.subject.principalId,
-        revision, envelopeDigest, manifestDigest, fenceDigest, input.window, live.expiresAt, LAUNCH_MS, leaseId, planningDeadline]);
+        ...(critic ? [critic.planDigest, critic.turnId, critic.slot] : [revision, envelopeDigest, manifestDigest]),
+        fenceDigest, input.window, live.expiresAt, LAUNCH_MS, leaseId, expires, ...(critic ? [critic.requestDigest] : [])]);
       if (result.rowCount !== 1) return deny('stale_lease_or_execution');
-      return before + z.number().parse(result.rows[0]?.remaining);
+      return { deadline: before + z.number().parse(result.rows[0]?.remaining), leaseId, leaseEpoch: 1,
+        attemptId: invocation.invocationId, fenceDigest };
     });
   }, signal);
 }

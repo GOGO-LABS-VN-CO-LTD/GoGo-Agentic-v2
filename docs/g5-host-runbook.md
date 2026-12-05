@@ -23,16 +23,18 @@ và lấy repository ID nội bộ bằng `workspaceEntry()`.
 `GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox`. Custodian đưa hai SHA-256
 đã duyệt qua kênh độc lập cho `gogo-runtime`, ứng với dispatch preload và
 preload cung cấp planning services. Giữ cả hai module cùng các import trong
-thư mục release đã xác minh, ngoài vùng ghi được của workload. Kit kiểm cả hai
-SHA trước khi nạp các module vào main thread của CLI. Chạy từ thư mục gốc checkout đã xác minh.
-`cancel-attempt` chỉ nạp dispatch preload. Nếu file planning services không
-truy cập được, đặt cả hai biến `G5_DISPATCH_SERVICES` và
-`G5_DISPATCH_SERVICES_SHA256` thành rỗng cho lệnh hủy.
+thư mục release đã xác minh, do host custodian quản lý. Đặt thư mục release,
+thư mục cha và dependency tree ở chế độ chỉ đọc đối với `gogo-runtime`,
+`gogo-exec`, `gogo-admission` và workload. Chạy từ thư mục gốc của
+release đã xác minh. Wrapper kiểm SHA-256 và đường dẫn vật lý của preload.
+Node kiểm đường dẫn vật lý của các dependency khi resolve.
+`cancel-attempt` và `relay-notices` chỉ nạp dispatch preload. Hai lệnh
+này bỏ qua file và pin của planning services.
 
 ```sh
 export G5_DISPATCH_PRELOAD="$PWD/src/entry/g5-pilot-dispatch-preload.ts"
 export G5_DISPATCH_PRELOAD_SHA256="$APPROVED_DISPATCH_SHA256"
-export G5_DISPATCH_SERVICES="$APPROVED_SERVICES_FILE"
+export G5_DISPATCH_SERVICES="$PWD/src/entry/g5-pilot-planning-services.ts"
 export G5_DISPATCH_SERVICES_SHA256="$APPROVED_SERVICES_SHA256"
 export G5_APPROVED_CUSTODY_PLAN="$G5_TENANT_ROOT/custody-plan.json"
 export G5_APPROVED_CUSTODY_DIGEST="$OWNER_APPROVED_CUSTODY_DIGEST"
@@ -45,37 +47,107 @@ và nằm ngoài worktree root. Owner nhận notice qua kênh vận hành đọc
 Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sync. Giữ file
 để đối chiếu nếu Temporal gửi lại cùng event.
 
-Module services đã duyệt gọi
-[`configurePilotPlanning()`](../src/entry/g5-pilot-dispatch-config.ts)
-với factory nhận `environmentId`, scope và plan path. Factory nối Goal
-artifact intake với bằng chứng đã xác thực, plan inputs và digests với
-authority của deployment, execution route với quyền hiện hành. File custody
-là đề xuất đã được Owner duyệt từ bước cấp quyền, thuộc UID `gogo-runtime`,
-mode 0400 hoặc 0600. Adapter lấy grant refs và approval grant từ đề xuất
-đúng digest, scope, plan và policy. PostgreSQL kiểm lại các quyền đã cấp. Cấp `critique.collector`, `critique.dispatch` và
-`critique.authority` từ deployment có provider receipts và evidence readback.
-Runtime dùng `PlanCritic` và `PostgresCritiqueLedger` qua `g5_control`.
-Lần retry dùng lại candidate đúng digest và các verdict đã được ghi bền vững.
-`BLOCKED planning_services` nếu deployment chưa cung cấp module. Dùng
-Temporal namespace đã đăng ký riêng cho pilot vì control queue phân theo product.
-`prepare` cần proof Owner và worker đã xác thực,
-DSN app, doctor, recovery và control. `approve` dùng DSN control để đọc pin.
-Commission pilot 1 cấp membership
-`g5-readiness`. Deployment phải cấp quyền nghiệp vụ cho Goal create/read,
-plan publish, review open/respond, root grant issuance và ordered admission
-trước lượt chạy. Owner cần sẵn grant riêng `approve/owner-review` cho plan.
-Dùng `pilotPlanPath(config, runId)` để xác định Goal và plan khi cấp quyền.
+Module services đã duyệt nối OpenRouter planner với Claude critic qua
+`configurePilotPlanning()`. Provision hai tool manifest read-only
+`reasoning-launcher-openrouter` và `reasoning-launcher-claude` với đúng
+`launcher-v1`, argument schema `reasoning-args-v1`, destination tương ứng và
+budget scope của `G5_PILOT_WINDOW`. Trong custody plan đã được Owner duyệt, cấp
+`effect.preplan_read` cho planner, `criticPreplanRead` cho critic và grant
+`evidence.read` / `evidence.export` cho đúng principal. Cả hai launcher grant
+dùng purpose `reason`, action `read` và export consent. Worker cần các
+purpose `reason` và `verify`. PostgreSQL kiểm lại grant, tool manifest và
+reasoning window trên từng lượt. Window G3 phải đủ năm call, trong đó planner
+reserve 425.984 micro-USD và bốn lượt Claude dùng quota của login riêng.
+
+| Cấu hình services | Giá trị |
+|---|---|
+| `G5_PILOT_GATE_FILE` | Đường dẫn vật lý tuyệt đối tới gate `root:wheel` mode `0644` trong thư mục `root:wheel` mode `0755`. |
+| `G5_PILOT_OPENROUTER_KEY`, `G5_PILOT_CLAUDE_TOKEN` | Đường dẫn tuyệt đối tới OpenRouter key và Claude OAuth token file riêng. |
+| `G5_PILOT_ARTIFACT_KEY`, `G5_PILOT_ARTIFACT_KEY_ID` | File chứa 32 byte mã hóa base64url và key ID đã provision cho evidence/readback. |
+| `G5_PILOT_WINDOW`, `G5_PILOT_COST_CENTER`, `G5_PILOT_BILLING_ACCOUNT`, `G5_PILOT_CRITIC_SKILL` | Window, cost center, billing account và SHA-256 của critic skill đã duyệt. |
+| `G5_PILOT_DOCKER_BINARY`, `G5_PILOT_COLIMA_BINARY` | Đường dẫn tuyệt đối tới binary do operator quản lý. |
+| `G5_PILOT_CRITIC_DAEMON`, `G5_DAEMON_ID` | Docker daemon ID đã xác minh của runtime và của execution. Hai ID phải khác nhau. |
+| `G5_PILOT_CRITIC_IMAGE`, `G5_PILOT_EGRESS_IMAGE`, `G5_PILOT_EGRESS_PREFIX` | Agent image, egress image ghim digest và prefix của Claude egress sidecar. Preload image và chạy egress sidecar trên daemon runtime. |
+
+Cất credential trong thư mục runtime `0700`, file `0600`, ngoài checkout,
+tenant handoff, backup và mọi VM share. Dùng đường dẫn thật, với từng thành
+phần là thư mục thật. Runtime đọc credential qua file descriptor đã kiểm
+UID, mode và inode. Colima chạy dưới `gogo-runtime` với profile `g5rt`
+và `--mount none`. Kiểm mount thực tế trong guest và giữ socket
+`~/.colima/g5rt/docker.sock` trong thư mục profile `0700`. Claude chỉ nhận
+token trong credential volume tạm của lượt. Turn dùng container read-only,
+không tool/MCP, tắt session persistence và Docker logging. Launcher kiểm
+container và volume vắng mặt trước khi xác nhận readback.
+
+Owner dùng tài khoản quản trị để tạo thư mục và thay gate nguyên tử. Chạy
+với `closed` khi provision và khi dừng pilot. Dùng `open` khi Owner
+cho phép chạy. Runtime cần quyền đọc file và traverse thư mục. Giữ
+các thư mục cha thuộc root, cấm ghi qua group, other và ACL của runtime.
+`gogo-runtime` chỉ đọc gate và không có quyền sudo để đổi gate.
+
+```sh
+sudo install -d -o root -g wheel -m 0755 /private/etc/g5-pilot
+sudo /bin/sh -eu -c '
+  case "$1" in open|closed) ;; *) exit 1 ;; esac
+  gate=/private/etc/g5-pilot/planning-gate
+  tmp=$(mktemp "${gate}.XXXXXX")
+  trap "rm -f \"\$tmp\"" EXIT
+  printf "%s\n" "$1" > "$tmp"
+  chown root:wheel "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$gate"
+' sh closed
+export G5_PILOT_GATE_FILE=/private/etc/g5-pilot/planning-gate
+```
+
+File thiếu, sai custody, lỗi đọc hoặc nội dung khác `open` đều đóng gate.
+
+Commission membership `g5-readiness`, grant tạo/đọc Goal, publish, Owner
+review, issue root grant và ordered admission qua deployment policy.
+`prepare` cần proof Owner/worker và DSN app, doctor, recovery, control,
+provision. Dùng `pilotPlanPath(config, runId)` để lấy đúng Goal/plan path.
+Temporal namespace dành riêng cho pilot. File custody mode `0400` hoặc
+`0600` thuộc `gogo-runtime`, với digest được Owner xác minh.
 
 ```sh
 /bin/sh deploy/g5/host/g5-pilot.sh prepare "$G5_PILOT_CONFIG"
 ```
 
-CLI báo `BLOCKED` kèm quyền hoặc adapter thiếu. Khi đủ quyền, CLI cấp hoặc
-dùng lại hai direct grant cho builder qua `PolicyAdmin.issueRootGrant()`.
-`use/agent` gắn agent đã cấu hình. `dispatch/repository` gắn ID nội bộ.
-Một Goal và một PlanVersion chứa đúng một task low-risk cho
-`g5-proof.txt`. Output có task path, scope epoch, plan digest, write key,
-base SHA/ref và grant refs. Giữ `runId` để dùng lại Goal, plan và hai grant.
+CLI dùng một lượt planner và bốn slot `ba`, `architecture`, `qa`,
+`security` theo thứ tự. Giới hạn là 45 giây mỗi lượt, 120 giây cho
+critique và 180 giây cho planning, tính cả retry. `prepare` thành công
+khi Temporal ở `awaiting_approval` với admission đóng. Giữ `runId` để
+đối chiếu cùng plan digest, scope epoch, verdict và số call/charge khi
+replay. Chạy relay độc lập theo lịch vận hành cho config từng run, kể cả
+khi `prepare` hết 180 giây hoặc gate đã đóng. Dùng worker proof hiện hành
+cho cùng principal của run. Relay phát lại các event có `delivered_at IS NULL`
+vào Owner inbox với event ID ban đầu và ghi ACK sau khi inbox đã sync.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh relay-notices "$G5_PILOT_CONFIG"
+```
+
+Lượt có outcome chưa rõ giữ reservation để reconciliation. Nếu launcher
+chưa xác minh container và credential volume đã biến mất, lease trong
+PostgreSQL vẫn mở.
+
+Khi cần đóng gate, thay file gate nguyên tử thành `closed` với cùng owner
+và mode, rồi chờ CLI và launcher drain. Đối chiếu lease, usage, inventory
+credential và xác minh container/volume đã biến mất. Kiểm tra lại
+inventory trên daemon runtime khi CLI bị mất trước khi có terminal receipt,
+giữ reservation đang chờ đối soát. Xoay credential bằng file mới đúng
+custody, revoke token cũ ở provider và kiểm pin/profile trước khi chạy
+run canary mới. Đường `cancel-attempt` vẫn dùng dispatch preload và grant
+hủy của execution.
+
+Trước khi dùng credential thật, ghi kết quả chín phép thử từ
+`gogo-exec`, `gogo-admission` và workload container với token file,
+runtime socket và critic volume khi từng tài nguyên đang tồn tại. Mỗi
+phép thử phải bị từ chối. Kiểm mount, env, argv và log bằng canary và
+đối chiếu volume đã bị xóa sau lượt. Bằng chứng host gồm hai model pin
+được provider báo, một planner settlement, bốn session/invocation
+Claude riêng, đúng request/output digest, replay counts và Temporal
+`awaiting_approval` với zero workload.
 
 ## 2. Owner duyệt và worker claim
 

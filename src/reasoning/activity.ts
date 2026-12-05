@@ -517,13 +517,74 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
 
 // The API call starts only after the fresh-goal effect and its reservation commit.
 export async function runPilotPlannerActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotPlanner>[0],
-  api: ApiTurn, prompt: string) {
+  api: ApiTurn, prompt: string, checkStart?: (signal: AbortSignal) => Promise<void>) {
   if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
   const { startPilotPlanner } = await import('../persistence/effects.ts');
   const deadline = await startPilotPlanner(input);
   const remaining = Math.floor(deadline - performance.now());
   if (remaining <= 0) return deny('pilot_planning_deadline');
-  const signal = AbortSignal.any([input.signal, AbortSignal.timeout(remaining)]);
+  const stopped = new AbortController();
+  const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
+  await checkStart?.(signal);
   signal.throwIfAborted();
-  return api('synthesis', prompt, signal);
+  let checking = false;
+  const monitor = setInterval(() => {
+    if (!checkStart || checking || signal.aborted) return;
+    checking = true;
+    void checkStart(signal).catch(error => stopped.abort(error)).finally(() => { checking = false; });
+  }, 250);
+  try { return await api('synthesis', prompt, signal); }
+  finally { clearInterval(monitor); }
+}
+
+export async function runPilotCriticActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[0],
+  binding: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[1], launch: PreparedLaunch,
+  checkStart: (signal: AbortSignal, dispatch: boolean) => Promise<void>) {
+  const { startPilotCritic } = await import('../persistence/effects.ts');
+  const lease = await startPilotCritic(input, binding).catch(async (error: unknown) => {
+    await launch.cleanup().catch(() => false);
+    throw error;
+  });
+  const stopped = new AbortController();
+  const remaining = Math.max(0, Math.floor(lease.deadline - performance.now()));
+  const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
+  let startFenceDenied = false;
+  const checkLease = async (signal: AbortSignal, dispatch = false) => {
+    signal.throwIfAborted();
+    if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
+    try { await checkStart(signal, dispatch); }
+    catch (error) {
+      startFenceDenied = true;
+      throw error;
+    }
+    signal.throwIfAborted();
+  };
+  let checking = false;
+  const monitor = setInterval(() => {
+    if (checking || signal.aborted) return;
+    checking = true;
+    void checkLease(signal).catch(error => stopped.abort(error)).finally(() => { checking = false; });
+  }, 250);
+  try {
+    await checkLease(signal);
+    const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal, true) }, signal);
+    const parsed = readCli('challenger', response.output, lease.attemptId, response);
+    const output = CritiqueReply.safeParse(parsed.proposal);
+    const observation = hasTerminalReceipt(parsed.receipt) || parsed.receipt.raw.source === 'claude_result'
+      ? { receipt: parsed.receipt, output: output.success && response.code === 0 ? output.data : null } : undefined;
+    const error: unknown = signal.aborted ? signal.reason : undefined;
+    return { lease, observation, error, stopped: await launch.cleanup() };
+  } catch (error) {
+    const clean = await launch.cleanup().catch(() => false);
+    const reason: unknown = signal.aborted ? signal.reason : error;
+    const observation = clean && !launch.didStart() ? {
+      output: null,
+      receipt: { ...lost, raw: { source: 'unavailable' as const, reason: 'not_reported' as const } },
+      neverStarted: true as const,
+      ...(startFenceDenied ? { startFenceDenied: true as const } : {}),
+    } : undefined;
+    return { lease, observation, stopped: clean, error: reason };
+  } finally {
+    clearInterval(monitor);
+  }
 }

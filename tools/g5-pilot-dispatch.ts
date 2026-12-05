@@ -95,6 +95,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     return cancelAttempt(config, settings, path, role => host.resolve(role), resolveGrant, host.journal,
       { goalId, attemptId: reviewId, requestDigest: confirmation, correlationId: args[4] });
   }
+  if (verb === 'relay-notices') {
+    const relay = deployment && 'dispatch' in deployment ? deployment.relayNotices : undefined;
+    requirePilot(relay, 'deployment_adapters');
+    const worker = await host.resolve('worker');
+    const delivered = await permitted('pilot_critique_notice_relay', () =>
+      relay(custody, worker.broker.transactions, worker.context));
+    return { path, delivered };
+  }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   const readback = verb === 'receipt' || verb === 'reconcile';
@@ -495,7 +503,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         const remaining = Date.parse(created.event.occurredAt) + 180_000 - Date.now();
         if (usesDeployment) requirePilot(remaining > 0, 'pilot_planning_deadline');
         const request: PilotPlanRequest = {
-          revision, signal: usesDeployment ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal,
+          revision, deadline: Date.parse(created.event.occurredAt) + 180_000, signal: usesDeployment ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal,
           workflowFence: pilotPlanningFence(client, created.event, config.environmentId),
           envelope: {
             task, installationId: String(pilotTarget.installationId),
@@ -513,6 +521,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           return requirePilotCandidate(candidate, expectedEnvelope);
         };
         const build = () => permitted('plan_candidate', async () => validate(await runtime.planCandidate(builder.context, request)));
+        const publish = async (candidate: Awaited<ReturnType<typeof runtime.planCandidate>>) => {
+          requirePilot(!request.signal.aborted, 'pilot_planning_deadline');
+          requirePilotCandidate(candidate, expectedEnvelope);
+          await ingress.submit(builder.context, { ...fields('publish', revision), kind: 'publish_plan', plan: candidate.plan });
+        };
         const candidate = usesDeployment
           ? await permitted('plan_candidate_custody', async () => control(async () => {
             await waitFor(async () => {
@@ -524,13 +537,18 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             }, 'planning_projection_pending');
             const candidate = await (await import('./g5-pilot-attempt.ts')).preparedPilotCandidate(settings!, path.goalId, build, validate);
             await permitted('plan_critique', () => runtime.attestPlan(builder.context, candidate, request));
+            if (runtime.beforePublish) {
+              await validate(candidate);
+              await runtime.beforePublish(request);
+            }
+            await publish(candidate);
             return candidate;
           }))
           : await build();
-        if (!usesDeployment) await permitted('plan_critique', () => runtime.attestPlan(builder.context, candidate, request));
-        requirePilot(!request.signal.aborted, 'pilot_planning_deadline');
-        requirePilotCandidate(candidate, expectedEnvelope);
-        await ingress.submit(builder.context, { ...fields('publish', created.event.sequence), kind: 'publish_plan', plan: candidate.plan });
+        if (!usesDeployment) {
+          await permitted('plan_critique', () => runtime.attestPlan(builder.context, candidate, request));
+          await publish(candidate);
+        }
         plan = candidate.plan;
       }
       requirePreparePlan(plan);

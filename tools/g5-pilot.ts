@@ -59,7 +59,8 @@ const loginNames = {
 } as const;
 const purpose = 'g5-readiness';
 const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 6, revoke: 4, export: 6,
-  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6, 'relay-notices': 2 };
+  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6, 'relay-notices': 2,
+  'bind-telegram': 5 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -465,7 +466,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     }
     if (command !== 'commission') {
       const observer = pool(doctorUrl.href);
-      const { journal } = await readyCustody(config, app, observer);
+      const { journal, head } = await readyCustody(config, app, observer);
       const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
         if (name === 'control') {
           requireCheck(config.database.control, 'control_dsn');
@@ -475,8 +476,15 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
         return pool(url.href, max);
       });
+      const resolveIdentity = identityResolver(config, app, journal, observer);
+      if (command === 'bind-telegram') {
+        const { bindPilotTelegram } = await import('./g5-pilot-telegram-binding.ts');
+        const owner = await resolveIdentity('owner');
+        return await permitted('telegram_provision', () =>
+          bindPilotTelegram(config, head, owner, args.slice(2), () => privilegedPool('provision', 1)));
+      }
       return await runPilotDispatch(config, {
-        resolve: identityResolver(config, app, journal, observer), journal, observer,
+        resolve: resolveIdentity, journal, observer,
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
         provision: () => privilegedPool('provision', 1),

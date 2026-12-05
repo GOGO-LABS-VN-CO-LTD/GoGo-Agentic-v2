@@ -8,7 +8,7 @@ const { scripts } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8
   scripts: Record<string, string>;
 };
 
-// The original top-level TAP names from the unsplit PostgreSQL suite.
+// Expected TAP case names across PostgreSQL slots A and B.
 const originalNames = [
   '#244 PG17 blank runtime commission and read-only doctor',
   '#270 Goal executable requires host binding and explicit scope',
@@ -30,6 +30,8 @@ const originalNames = [
   '#289 G5 attempt cancellation via Owner CLI and worker entry: publish_dispatched',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: running',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: stop_before_cancel',
+  '#351 G5 CLI Telegram binding and concurrent run conflict',
+  '#351 G5 CLI Telegram binding and concurrent topic conflict',
 ];
 
 function listCases(script: string) {

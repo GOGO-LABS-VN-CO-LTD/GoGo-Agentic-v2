@@ -19,4 +19,10 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
       skip: !optedIn, timeout: 240_000,
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
+
+  for (const conflict of ['run', 'topic'] as const) {
+    await t.test('#351 G5 CLI Telegram binding and concurrent ' + conflict + ' conflict', {
+      skip: !optedIn, timeout: 240_000,
+    }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, conflict));
+  }
 });

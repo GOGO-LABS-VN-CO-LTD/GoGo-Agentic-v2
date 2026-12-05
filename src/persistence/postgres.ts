@@ -334,7 +334,8 @@ const recovery059Migrations = [...recovery058Migrations, '0059_scheduler_claim_c
 const recovery060Migrations = [...recovery059Migrations, '0060_g5_readback_authority.sql'] as const;
 const recovery061Migrations = [...recovery060Migrations, '0061_pilot_planner_turns.sql'] as const;
 const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turns.sql'] as const;
-export const migrations = recovery062Migrations;
+const recovery063Migrations = [...recovery062Migrations, '0063_pilot_telegram_binding.sql'] as const;
+export const migrations = recovery063Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -500,6 +501,11 @@ const recovery062Manifest: ReadonlyMap<string, string> = new Map([
   ['0062_pilot_critic_turns.sql', 'b9035f6cee35503078b457e1cab87ff7f16f13f0d9ca62c71ccda41b57ca9af0'],
 ]);
 
+const recovery063Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery062Manifest,
+  ['0063_pilot_telegram_binding.sql', '08105eb51d685a12fc83bea7b3181a508274c0de4f64e049e2ce5ccc90aeb805'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -527,6 +533,7 @@ const registryRecoveryCuts = {
   'recovery/060': { names: recovery060Migrations, manifest: recovery060Manifest, failure: 'recovery_060' },
   'recovery/061': { names: recovery061Migrations, manifest: recovery061Manifest, failure: 'recovery_061' },
   'recovery/062': { names: recovery062Migrations, manifest: recovery062Manifest, failure: 'recovery_062' },
+  'recovery/063': { names: recovery063Migrations, manifest: recovery063Manifest, failure: 'recovery_063' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

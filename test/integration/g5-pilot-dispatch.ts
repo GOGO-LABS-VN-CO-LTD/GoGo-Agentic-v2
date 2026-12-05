@@ -25,21 +25,25 @@ import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config
 import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
-import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
+import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import { configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
-import { goalResource } from '../../src/persistence/ingress-policy.ts';
+import { goalResource, ingressRequest } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
+import { PrincipalBindingMissing, PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
+import { resolveTelegramBinding } from '../../src/persistence/telegram-binding.ts';
+import { TelegramPoll } from '../../src/persistence/telegram-poll.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { configurePilotDispatch, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
-import { evidence, hash, model, planningMetadata } from '../contracts/fixtures.ts';
+import { evidence, hash, model, planningMetadata, productB } from '../contracts/fixtures.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
@@ -300,7 +304,8 @@ export const pilotCriticCases = {
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false,
+  telegramRace?: 'run' | 'topic') {
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -894,6 +899,152 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
+      if (telegramRace) {
+        const route = { botId: '1001', chatId: '-2001', topicId: '301', ownerUserId: '4001' };
+        const configFor = (name: string, dispatch: typeof settings, telegram: typeof route, ownerOverride = owner) =>
+          files.file(name + '.json', JSON.stringify({ ...config, dispatch: { ...dispatch, telegram },
+            identities: { ...config.identities, owner: ownerOverride },
+          }));
+        const call = async (file: string, verb: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) => {
+          const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload,
+            'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, file, ...args],
+          { env: { ...env, ...extraEnv }, signal: t.signal });
+          return JSON.parse(result.stdout) as unknown;
+        };
+        const preparedArgs = [path.goalId, card.reviewId, prepared.planDigest];
+        const primary = await configFor('telegram-primary', settings, route);
+        const otherSettings = { ...settings, runId: 'second-dispatch-rehearsal' };
+        const otherPath = pilotPlanPath(config, otherSettings.runId);
+        const secondRoute = telegramRace === 'run' ? { ...route, botId: '1002', topicId: '302', ownerUserId: '4002' } : route;
+        const second = await configFor('telegram-second', telegramRace === 'run' ? settings : otherSettings, secondRoute);
+        const broker = new PrincipalBroker(app, journal, config, (credential: {
+          channel: 'gogo_telegram' | 'worker'; externalId: string;
+          telegram?: { botId: string; chatId: string; topicId: string; userId: string };
+        }) => Promise.resolve({ ...credential, sessionId: 'telegram-binding-fixture' }), path.scope);
+        const addressFor = ({ botId, chatId, topicId, ownerUserId }: typeof route) => ({ botId, chatId, topicId, userId: ownerUserId });
+        const ownerAt = (telegram: ReturnType<typeof addressFor>, scope = path.scope) =>
+          broker.resolve({ channel: 'gogo_telegram', externalId: telegram.userId, telegram }, scope);
+        const pollExternalIdFor = (botId: string) => 'telegram-poll-' + canonicalDigest({
+          environmentId: config.environmentId, scope: key, botId,
+        });
+        const pollAt = (botId: string) => broker.resolve({ channel: 'worker', externalId: pollExternalIdFor(botId) }, path.scope);
+        await assert.rejects(ownerAt(addressFor(route)), PrincipalBindingMissing);
+        await assert.rejects(pollAt(route.botId), PrincipalBindingMissing);
+        await assert.rejects(call(primary, 'bind-telegram', [otherPath.goalId, ...preparedArgs.slice(1)]), /BLOCKED pilot_goal/u);
+        const wrongOwner = await configFor('telegram-wrong-owner', settings, route, {
+          ...owner, subject: { actorId: 'another-owner', principalId: 'another-owner' },
+        });
+        await assert.rejects(call(wrongOwner, 'bind-telegram', preparedArgs), /BLOCKED owner_credential/u);
+
+        let secondArgs = preparedArgs;
+        if (telegramRace === 'topic') {
+          const retarget = (grant: DirectGrant): DirectGrant => {
+            const resource = grant.capability.resource;
+            const next = resource.kind === 'approval' ? { ...resource, ...otherPath, resourceId: otherPath.planId }
+              : { ...resource, resourceId: resource.kind === 'plan' ? otherPath.planId : otherPath.goalId };
+            return { ...grant, grantId: grant.grantId + '-second', capability: { ...grant.capability, resource: next } };
+          };
+          const secondGrants = Object.fromEntries(Object.entries(callerGrants).map(([op, grant]) => [op, retarget(grant)]));
+          const secondApproval = retarget(approval);
+          await provision(admin, async sql => {
+            for (const grant of [secondApproval, ...Object.values(secondGrants)]) await storeGrant(sql, grant, reviewer.context);
+          });
+          const secondFixture = await files.file('telegram-second-ports.json', JSON.stringify({
+            ...fixtureFiles.parse(await readJson(fixture)), configPath: second, callerGrants: secondGrants,
+            approvalFile: await files.file('telegram-second-approval.json', JSON.stringify(secondApproval)),
+            candidateFile: join(tenantRoot, 'telegram-second-plan.json'),
+          }));
+          const secondEnv = { G5_TEST_DISPATCH_FIXTURE: secondFixture };
+          const secondPrepared = receipt.parse(await call(second, 'prepare', [], secondEnv));
+          const secondReview = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(
+            await call(second, 'review', [otherPath.goalId], secondEnv));
+          assert.equal(secondReview.planDigest, secondPrepared.planDigest);
+          secondArgs = [otherPath.goalId, secondReview.reviewId, secondPrepared.planDigest];
+        }
+        const readback = postgresPool(await dsn(config.database.bootstrap!), 1);
+        try {
+          const provisionCounts = z.object({ bindings: z.number(), identities: z.number(), members: z.number(),
+            grants: z.number(), epochs: z.number() });
+          const observed = () => withConnection(readback, async sql => provisionCounts.parse((await sql.query(`SELECT
+            (SELECT count(*)::int FROM v2.telegram_bindings) AS bindings,
+            (SELECT count(*)::int FROM v2.identity_bindings) AS identities,
+            (SELECT count(*)::int FROM v2.memberships) AS members,
+            (SELECT count(*)::int FROM v2.grants) AS grants,
+            (SELECT count(*)::int FROM v2.grant_epochs) AS epochs`)).rows[0]));
+          const before = await observed();
+          const outcomes = await Promise.allSettled([
+            call(primary, 'bind-telegram', preparedArgs), call(second, 'bind-telegram', secondArgs),
+          ]);
+          const winner = outcomes.findIndex(outcome => outcome.status === 'fulfilled');
+          assert.ok(winner >= 0, outcomes.map(outcome => outcome.status === 'rejected' ? String(outcome.reason) : '').join('\n'));
+          assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 1);
+          const loser = outcomes[1 - winner];
+          assert.ok(loser?.status === 'rejected' && /BLOCKED telegram_binding_conflict/u.test(String(loser.reason)));
+          const picked = outcomes[winner];
+          assert.ok(picked?.status === 'fulfilled');
+          const bound = z.object({ bindingId: id, reviewRef: z.uuid(), pollExternalId: id,
+            grants: z.array(z.object({ action: z.enum(['read', 'question']), grantId: id, revision, revokeEpoch: revision })),
+          }).parse(picked.value);
+          const winningRoute = winner === 0 ? route : secondRoute;
+          const winningArgs = winner === 0 ? preparedArgs : secondArgs;
+          const winningConfig = winner === 0 ? primary : second;
+          const target = { scope: path.scope, goalId: winningArgs[0]! };
+          const address = addressFor(winningRoute);
+          assert.equal(bound.reviewRef, winningArgs[1]);
+          assert.equal(bound.pollExternalId, pollExternalIdFor(address.botId));
+          const committed = await observed();
+          assert.deepEqual(committed, { bindings: before.bindings + 1, identities: before.identities + 2,
+            members: before.members + 1, grants: before.grants + 1, epochs: before.epochs + 1 });
+          assert.equal(bound.grants.find(grant => grant.action === 'read')?.grantId, winner === 1 && telegramRace === 'topic'
+            ? 'pilot-read-second' : 'pilot-read');
+          assert.deepEqual(await call(winningConfig, 'bind-telegram', winningArgs), picked.value);
+          assert.deepEqual(await observed(), committed);
+          const principal = await ownerAt(address);
+          assert.deepEqual(principal.principal.subject, owner.subject);
+          assert.equal(principal.scopeEpoch, owner.epoch);
+          const operator = await pollAt(address.botId);
+          const poll = new TelegramPoll(app, broker.transactions, operator, address.botId);
+          const lookup = (requested: typeof address, scope = path.scope) =>
+            poll.withBot(sql => resolveTelegramBinding(sql, config.environmentId, scope, requested));
+          assert.deepEqual(await lookup(address), { bindingId: bound.bindingId, path: target, reviewRef: bound.reviewRef });
+          const wrongSender = { ...address, userId: '4999' };
+          await assert.rejects(ownerAt(wrongSender), PrincipalBindingMissing);
+          await assert.rejects(ownerAt(address, productB), PrincipalBindingMissing);
+          assert.equal(await lookup(wrongSender), null);
+          assert.equal(await lookup({ ...address, topicId: '399' }), null);
+          assert.equal(await lookup(address, productB), null);
+          const gate = new PolicyGate(broker);
+          const policy = { gate, grant: (_context: unknown, request: { operation: string }) => {
+            const grant = bound.grants.find(grant => grant.action === (request.operation.endsWith('goal-question') ? 'question' : 'read'));
+            return Promise.resolve(grant && { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch });
+          } };
+          const authorizeRead = async (context: typeof principal) => gate.authorize(context,
+            await ingressRequest(policy, context, 'goal.read', goalResource(target), 'owner-review'),
+            { kind: 'read' }, () => Promise.resolve(true));
+          assert.equal(await authorizeRead(principal), true);
+          for (const operation of ['telegram.command.goal-status', 'telegram.command.goal-question'] as const) {
+            await gate.authorize(principal, await ingressRequest(policy, principal, operation, goalResource(target), 'owner-review'),
+              { kind: 'read' }, () => Promise.resolve(true), {
+                load: async sql => {
+                  const { rows } = await sql.query('SELECT owner_actor,owner_id FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)',
+                    [key, target.goalId]);
+                  return { goalOwner: SubjectSchema.parse({ actorId: rows[0]?.owner_actor, principalId: rows[0]?.owner_id }) };
+                },
+              });
+          }
+          await assert.rejects(authorizeRead(operator), PolicyDenied);
+          if (telegramRace === 'run') {
+            // Advance the actual review revision via the CLI. The prior ticket must no longer provision.
+            await cli('review', path.goalId);
+            await assert.rejects(call(winningConfig, 'bind-telegram', winningArgs), /BLOCKED telegram_review_stale/u);
+            assert.deepEqual(await observed(), committed);
+            await query('UPDATE v2.telegram_bindings SET active=false WHERE binding_id=$1', [bound.bindingId]);
+            await assert.rejects(call(winningConfig, 'bind-telegram', winningArgs), /BLOCKED telegram_binding_conflict/u);
+            assert.equal(await lookup(address), null);
+          }
+        } finally { await readback.end(); }
+        return;
+      }
       await assert.rejects(cli('approve', ...approvalArgs(card.planDigest, signing.privateKey)), /BLOCKED owner_approval_signature/u);
       assert.equal((await counts())?.approvals, 0);
       const candidate = PlanVersionSchema.parse(await readJson(candidateFile));

@@ -17,9 +17,9 @@ import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contra
 import { acceptanceEvidence } from '../../src/context/assessment.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { Collected } from '../../src/context/collection.ts';
-import { ApprovalSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
+import { ApprovalSchema, PlanTaskSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { PlanTask } from '../../src/contracts/domain.ts';
-import { ExecutionRequestSchema } from '../../src/contracts/execution.ts';
+import { ExecutionRequestSchema, sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
@@ -78,13 +78,13 @@ export const slotAPublicationCases = ['push', 'pull', 'cancel-during-pull', 'rev
 export const slotBPublicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull',
   'revoke-before-push', 'revoke-before-pull', 'read-after-push'] as const;
 
-function metadata(config: PilotConfig, task: PlanTask) {
+function metadata(config: PilotConfig, tasks: PlanTask[]) {
   const { scope, environmentId } = config;
   const subject = config.identities.worker.subject;
   const refs = [{ ...evidence, evidenceId: 'fixture-g5-proof' }];
-  const planning = planningMetadata({ requestedBy: subject, tasks: [task], evidence: refs }, environmentId);
+  const planning = planningMetadata({ requestedBy: subject, tasks, evidence: refs }, environmentId);
   return { evidence: refs, pinnedModels: [model, challenger], skillDigests: [hash], planning: {
-    ...planning, repositories: [{ repositoryId: task.repositoryId, installationId: String(pilotTarget.installationId) }],
+    ...planning, repositories: [{ repositoryId: tasks[0]!.repositoryId, installationId: String(pilotTarget.installationId) }],
     provenance: planning.provenance.map(item => ({ ...item, provenanceDigest: canonicalDigest({ scope, ref: item.ref }) })),
   } };
 }
@@ -159,8 +159,28 @@ export async function setupChild(path: string) {
       },
     },
     planCandidate: (_context, { envelope }) => {
-      const plan = PlanVersionSchema.parse({ ...metadata(config, envelope.task), ...envelope.plan,
-        version: 1, canonicalizationVersion: 1, tasks: [envelope.task] });
+      const tasks = [envelope.task];
+      // Read the opt-in envelope when testing the patch, and build the same candidate on the pinned base.
+      if ('dependentTask' in envelope && envelope.dependentTask) tasks.push(PlanTaskSchema.parse(envelope.dependentTask));
+      if (process.env.G5_TEST_AB339_RED === '1') {
+        const a = envelope.task;
+        const taskId = 'g5-proof-b';
+        const settings = config.dispatch!;
+        const write = { key: canonicalDigest({ path: envelope.plan.path, taskId }), baseSha: settings.baseSha,
+          baseRef: 'refs/heads/main', file: 'g5-proof.txt' };
+        tasks.push({ ...a, path: { ...a.path, taskId }, title: 'Write g5-proof.txt after A',
+          dependencies: [a.path.taskId], allowedActions: a.allowedActions.map(action => ({
+            ...action, argumentsDigest: action.capability.action === 'dispatch' ? sandboxPublishArguments(write, pilotTarget.repositoryId)
+              : canonicalDigest({ write, agentId: settings.agentId }),
+          })) });
+      }
+      if (process.env.G5_TEST_AB339_INDEPENDENT === '1') {
+        const dependent = tasks[1];
+        assert.ok(dependent);
+        dependent.dependencies = [];
+      }
+      const plan = PlanVersionSchema.parse({ ...metadata(config, tasks), ...envelope.plan,
+        version: 1, canonicalizationVersion: 1, tasks });
       return Promise.resolve({ plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) });
     },
     validateCandidate: () => Promise.resolve(),
@@ -300,7 +320,15 @@ export const pilotCriticCases = {
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false, twoTask = false) {
+  const red = twoTask && process.env.G5_AB339_RED === '1';
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  if (red) {
+    assert.ok(sha.startsWith('592fc5a'), 'FAIL-before requires the pinned base');
+    execFileSync('git', ['diff', '--quiet', 'HEAD', '--', 'src/entry/g5-pilot-dispatch-config.ts',
+      'src/entry/g5-pilot-planning.ts', 'tools/g5-pilot-dispatch.ts', 'tools/g5-pilot-attempt.ts']);
+  }
+  const pilotRunId = twoTask ? runId + '-ab' : runId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -341,7 +369,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(tenantRoot, 'inventory'),
       ledgerPath: join(tenantRoot, 'publish.sqlite') };
     const createdAt = Date.now();
-    const settings = { runId, createdAt: new Date(createdAt).toISOString(),
+    const settings = { runId: pilotRunId, ...(twoTask && !red && { profile: 'two-task' as const }), createdAt: new Date(createdAt).toISOString(),
       grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(), attempt,
       namespace, agentId: 'g5-codex', approvalCapabilityId: 'pilot-approval', repository, tenantRoot, worktreeRoot,
       credentialRef: 'g5-sandbox-app', baseSha };
@@ -356,7 +384,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       await assert.rejects(files.run('doctor', temporal, { dispatch: settings }), /worker_key_pin/u);
     } else await files.run('commission', temporal, { dispatch: settings });
     const configPath = await files.file('g5-dispatch.json', JSON.stringify(config));
-    const path = pilotPlanPath(config, runId);
+    const path = pilotPlanPath(config, pilotRunId);
     const key = scopeKey(config.scope);
     const keys = [key, path.goalId, path.planId];
     const goalPath = { scope: config.scope, goalId: path.goalId };
@@ -408,7 +436,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       candidateFile, preparedFile, gateTrace, appDsn,
       ...(!production && { signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }) }));
     const env: NodeJS.ProcessEnv = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture, G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'notices'),
-      ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }) };
+      ...(red && { G5_TEST_AB339_RED: '1' }), ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }) };
     async function approveCustody(approvalGrant: DirectGrant) {
       const proposal = { environmentId: config.environmentId, policyDigest: config.policyDigest, path,
         memberships: [], grants: { ...callerGrants, approvalGrant } };
@@ -868,6 +896,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.deepEqual(await readLedger(), ledger);
         return;
       }
+      if (red) {
+        await assert.rejects(cli('prepare'), /BLOCKED pilot_plan_binding/u);
+        assert.partialDeepStrictEqual(await counts(), { plans: 0, approvals: 0, claims: 0 });
+        t.diagnostic(JSON.stringify({ sha, caller: 'prepare', verdict: 'FAIL-before', reason: 'pilot_plan_binding' }));
+        return;
+      }
+      if (twoTask) {
+        await assert.rejects(invoke([], { G5_TEST_AB339_INDEPENDENT: '1' }, 'prepare'), /BLOCKED pilot_plan_binding/u);
+        assert.partialDeepStrictEqual(await counts(), { plans: 0, approvals: 0, claims: 0 });
+      }
       let critiquedDigest: string | undefined;
       if (production) {
         await assert.rejects(invoke([], { G5_TEST_CRASH_BEFORE_PUBLISH: '1' }, 'prepare'), { signal: 'SIGKILL' });
@@ -882,7 +920,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       assert.deepEqual((await query(`SELECT count(*)::int AS n FROM v2.policy_decisions
         WHERE scope_id=$1 AND operation='grant.issue_root' AND outcome='allow'`, [key])).rows, [{ n: 2 }]);
 
-      const card = z.object({ reviewId: z.uuid(), planDigest: digest, task: z.object({ path: TaskPathSchema }) })
+      const taskSummary = z.object({ path: TaskPathSchema, dependencies: z.array(id) });
+      const card = z.object({ reviewId: z.uuid(), planDigest: digest, task: z.object({ path: TaskPathSchema }),
+        tasks: z.array(taskSummary).optional() })
         .parse(await cli('review', path.goalId));
       const approvalArgs = (digest: string, key = files.ownerKey.privateKey) => {
         const expiresAt = new Date(Date.now() + 4 * 60_000).toISOString();
@@ -892,6 +932,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
+      const dependentPath = { ...path, taskId: 'g5-proof-b' };
+      if (twoTask) assert.deepEqual(card.tasks, [
+        { path: prepared.taskPath, dependencies: [] },
+        { path: dependentPath, dependencies: [prepared.taskPath.taskId] },
+      ]);
       await assert.rejects(cli('approve', ...approvalArgs(card.planDigest, signing.privateKey)), /BLOCKED owner_approval_signature/u);
       assert.equal((await counts())?.approvals, 0);
       const candidate = PlanVersionSchema.parse(await readJson(candidateFile));
@@ -960,67 +1005,70 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await app.end();
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 1, claims: 0, builder_grants: 2 });
 
-      const spec = workspaceEntry({ ...settings, scope: config.scope, ref: prepared.write.baseRef, allowedPaths: [prepared.write.file] });
-      const request = executionRequest({ path: { ...prepared.taskPath, executionRunId: 'g5-execution-probe' },
-        planDigest: card.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, claimRequestId: requestId, repositoryId: spec.repositoryId,
-        worktreeId: spec.worktreeId, sessionId: service.context.sessionId, write: prepared.write });
-      const isolation = { version: 1, scope: config.scope, queueId: 'pilot-execution', credentialId: spec.credentialRef,
-        repositoryId: spec.repositoryId, worktreeId: spec.worktreeId, leaseId: request.leaseId };
-      await provision(admin, async sql => {
-        await sql.query(`INSERT INTO v2.execution_bindings(scope_id,queue_id,credential_id,repository_id,worktree_id,lease_id,body)
-          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [key, isolation.queueId, isolation.credentialId, isolation.repositoryId,
-          isolation.worktreeId, isolation.leaseId, isolation]);
-      });
-      createLinkedWorktree(repository, spec, { version: 1, path: request.path, repositoryId: spec.repositoryId,
-        canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: isolation.queueId, credentialRef: spec.credentialRef,
-        worktreeId: spec.worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
-        allowedPathsDigest: spec.allowedPathsDigest });
-      await files.file('workspace.json', JSON.stringify(spec));
-      const requestFile = await files.file('execution-request.json', JSON.stringify(request));
       const awaitClaim = (attempt = requestId) => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch), attempt);
       let latestAttempt = requestId;
       let pending: Promise<unknown> | undefined;
-      try {
-        await withConnection(admin, connection => transaction(connection, async sql => {
-          await sql.query("SET LOCAL idle_in_transaction_session_timeout = '90s'");
-          // The turn row is already durable. Lock it until the real execution entry reaches the pre-claim lease fence.
-          assert.equal((await sql.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [key])).rowCount, 1);
-          pending = awaitClaim();
-          void pending.catch(() => undefined);
-          await waitForCondition(t.signal, async () => {
-            const row = (await sql.query(`SELECT workflow_phase, admission_open, workflow_sequence=sequence AS caught_up
-              FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2))).rows[0];
-            return Boolean(row?.workflow_phase === 'executing' && row.admission_open && row.caught_up);
-          }, 100, pending.then(() => assert.fail('claim finished before ordered admission was observed')));
-          await assert.rejects(exec(process.execPath, ['--import', 'tsx', '--import', './' + preload,
-            'src/entry/execution.ts', requestFile], { env: { ...env, G5_TEST_DISPATCH_EXECUTION: requestFile }, signal: t.signal }),
-          (error: Error & { stdout?: string; code?: number }) => {
-            assert.equal(error.code, 1);
-            assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason: 'approval_required' });
-            return true;
-          });
-          assert.deepEqual(JSON.parse(await readFile(gateTrace, 'utf8')), { rows: 0, keys: [
-            ...keys, request.path.taskId, request.planDigest, request.scopeEpoch, approvalId, requestId,
-          ] });
-          assert.deepEqual((await sql.query(`SELECT
-            (SELECT count(*)::int FROM v2.leases WHERE scope_id=$1) AS leases,
-            (SELECT count(*)::int FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL) AS launch_intents,
-            (SELECT count(*)::int FROM v2.executions WHERE scope_id=$1) AS executions`, [key])).rows,
-          [{ leases: 0, launch_intents: 0, executions: 0 }]);
-        }));
-      } finally { await pending?.catch(() => undefined); }
+      if (twoTask) pending = awaitClaim();
+      else {
+        const spec = workspaceEntry({ ...settings, scope: config.scope, ref: prepared.write.baseRef, allowedPaths: [prepared.write.file] });
+        const request = executionRequest({ path: { ...prepared.taskPath, executionRunId: 'g5-execution-probe' },
+          planDigest: card.planDigest, scopeEpoch: prepared.scopeEpoch, approvalId, claimRequestId: requestId, repositoryId: spec.repositoryId,
+          worktreeId: spec.worktreeId, sessionId: service.context.sessionId, write: prepared.write });
+        const isolation = { version: 1, scope: config.scope, queueId: 'pilot-execution', credentialId: spec.credentialRef,
+          repositoryId: spec.repositoryId, worktreeId: spec.worktreeId, leaseId: request.leaseId };
+        await provision(admin, async sql => {
+          await sql.query(`INSERT INTO v2.execution_bindings(scope_id,queue_id,credential_id,repository_id,worktree_id,lease_id,body)
+            VALUES ($1,$2,$3,$4,$5,$6,$7)`, [key, isolation.queueId, isolation.credentialId, isolation.repositoryId,
+            isolation.worktreeId, isolation.leaseId, isolation]);
+        });
+        createLinkedWorktree(repository, spec, { version: 1, path: request.path, repositoryId: spec.repositoryId,
+          canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: isolation.queueId, credentialRef: spec.credentialRef,
+          worktreeId: spec.worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
+          allowedPathsDigest: spec.allowedPathsDigest });
+        await files.file('workspace.json', JSON.stringify(spec));
+        const requestFile = await files.file('execution-request.json', JSON.stringify(request));
+        try {
+          await withConnection(admin, connection => transaction(connection, async sql => {
+            await sql.query("SET LOCAL idle_in_transaction_session_timeout = '90s'");
+            // The turn row is already durable. Lock it until the real execution entry reaches the pre-claim lease fence.
+            assert.equal((await sql.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [key])).rowCount, 1);
+            pending = awaitClaim();
+            void pending.catch(() => undefined);
+            await waitForCondition(t.signal, async () => {
+              const row = (await sql.query(`SELECT workflow_phase, admission_open, workflow_sequence=sequence AS caught_up
+                FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2))).rows[0];
+              return Boolean(row?.workflow_phase === 'executing' && row.admission_open && row.caught_up);
+            }, 100, pending.then(() => assert.fail('claim finished before ordered admission was observed')));
+            await assert.rejects(exec(process.execPath, ['--import', 'tsx', '--import', './' + preload,
+              'src/entry/execution.ts', requestFile], { env: { ...env, G5_TEST_DISPATCH_EXECUTION: requestFile }, signal: t.signal }),
+            (error: Error & { stdout?: string; code?: number }) => {
+              assert.equal(error.code, 1);
+              assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason: 'approval_required' });
+              return true;
+            });
+            assert.deepEqual(JSON.parse(await readFile(gateTrace, 'utf8')), { rows: 0, keys: [
+              ...keys, request.path.taskId, request.planDigest, request.scopeEpoch, approvalId, requestId,
+            ] });
+            assert.deepEqual((await sql.query(`SELECT
+              (SELECT count(*)::int FROM v2.leases WHERE scope_id=$1) AS leases,
+              (SELECT count(*)::int FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL) AS launch_intents,
+              (SELECT count(*)::int FROM v2.executions WHERE scope_id=$1) AS executions`, [key])).rows,
+            [{ leases: 0, launch_intents: 0, executions: 0 }]);
+          }));
+        } finally { await pending?.catch(() => undefined); }
+      }
       const expected = { ...queue, path: prepared.taskPath, requestId, approvalId, admitted: true };
       assert.deepEqual(await pending, expected);
       assert.deepEqual(await awaitClaim(), expected);
       assert.deepEqual((await query(`SELECT task_id,plan_digest,scope_epoch::int,approval_id,request_id FROM v2.scheduler_claims
         WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ task_id: prepared.taskPath.taskId,
         plan_digest: card.planDigest, scope_epoch: prepared.scopeEpoch, approval_id: approvalId, request_id: requestId }]);
-      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-      t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: '#245 dispatch passed',
+      if (!twoTask) t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: '#245 dispatch passed',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
       await t.test(unsafeDiff ? 'F-06 execution denies a path outside the exported manifest'
-        : '#246 export, attest, execution entry, replay, receipt and reconciliation', async subtest => {
+        : twoTask ? '#339 A receipt, completion commit and first B lease'
+          : '#246 export, attest, execution entry, replay, receipt and reconciliation', async subtest => {
         const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch), requestId];
         const command = ['node', '--import', 'tsx', '--import', './' + preload, 'test/integration/g5-pilot-cli.ts',
           '<test-inventory-pin>', 'export', '<pilot-config>', ...args].join(' ');
@@ -1109,7 +1157,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const installation = fixtureInstallation();
         const effects = join(hostRoot, 'effects.json');
         const hostEnv = { G5_TEST_ROOT: hostRoot, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: exportedRequest,
-          G5_TEST_PROOF_CONTENT: runId, G5_MANIFEST_PATH: manifestFile, G5_WORKER_PROOF: proofFile,
+          G5_TEST_PROOF_CONTENT: pilotRunId, G5_MANIFEST_PATH: manifestFile, G5_WORKER_PROOF: proofFile,
           G5_WORKER_PUBLIC_KEY: await realpath(workerProofPublicKey),
           G5_POLICY_PATH: await save('execution-policy.json', JSON.stringify({ environmentId: config.environmentId, rolePolicy: config.rolePolicy })),
           G5_PG_CONFIG_PATH: await save('execution-pg.json', JSON.stringify({ url: appDsn })),
@@ -1147,6 +1195,134 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason });
           return true;
         };
+        if (twoTask) {
+          const bRequestId = 'pilot-dispatch-dependent-attempt';
+          const argsB = [...args.slice(0, 3), bRequestId];
+          const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number(), url: z.url() })
+            .parse(await runEntry());
+          assert.partialDeepStrictEqual(await cli('receipt', ...args), {
+            attemptId: exported.attemptId, leaseId: exported.leaseId, stop: 'verified_stopped', published,
+          });
+          assert.deepEqual((await query('SELECT state FROM v2.leases WHERE scope_id=$1 AND lease_id=$2',
+            [key, exported.leaseId])).rows, [{ state: 'released' }]);
+          const boundary = async (sql: Sql) => (await sql.query(`SELECT
+            (SELECT count(*)::int FROM v2.g5_readback_attestations WHERE (scope_id,request_id)=($1,$4)) AS proof_a,
+            (SELECT count(*)::int FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$5)) AS claims_b,
+            (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$5)) AS leases_b`,
+          [...keys, requestId, dependentPath.taskId])).rows;
+          const waiting = [{ proof_a: 0, claims_b: 0, leases_b: 0 }];
+          await assert.rejects(awaitClaim(bRequestId), /BLOCKED scheduler_claim/u);
+          assert.deepEqual(await withConnection(admin, boundary), waiting);
+
+          // Hold the real completion transaction at COMMIT, after 0060 has written its rows.
+          await query(`CREATE FUNCTION public.g5_test_hold_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              PERFORM pg_advisory_xact_lock(339, 60);
+              RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER g5_test_hold_completion AFTER INSERT ON v2.g5_readback_attestations
+              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.g5_test_hold_completion()`, []);
+          const reconcileA = () => invoke(['--import', driver], hostEnv, 'reconcile', ...args);
+          let completion: Promise<unknown> | undefined;
+          let pendingClaim: Promise<unknown> | undefined;
+          try {
+            await withConnection(admin, async sql => {
+              await sql.query('SELECT pg_advisory_lock(339, 60)');
+              try {
+                const signal = AbortSignal.any([subtest.signal, AbortSignal.timeout(25_000)]);
+                completion = reconcileA();
+                let writerPid: number | undefined;
+                await waitForCondition(signal, async () => {
+                  const { rows } = await sql.query(`SELECT pid FROM pg_locks
+                    WHERE locktype='advisory' AND classid=339 AND objid=60 AND objsubid=2 AND NOT granted`);
+                  writerPid = rows[0]?.pid as number | undefined;
+                  return writerPid !== undefined;
+                }, 50, completion.then(() => assert.fail('reconcile returned before the commit barrier')));
+                pendingClaim = awaitClaim(bRequestId);
+                await waitForCondition(signal, async () => (await sql.query(`SELECT pid FROM pg_stat_activity
+                  WHERE datname=current_database() AND query LIKE 'SELECT * FROM v2.goal_heads%FOR UPDATE'
+                    AND $1=ANY(pg_blocking_pids(pid))`, [writerPid])).rowCount === 1,
+                50, pendingClaim.then(() => assert.fail('B returned before A committed')));
+                assert.deepEqual(await boundary(sql), waiting);
+                subtest.diagnostic(JSON.stringify({ planDigest: card.planDigest, beforeCommit: waiting[0],
+                  a: { taskId: exported.path.taskId, requestId, attemptId: exported.attemptId, leaseId: exported.leaseId },
+                  b: { taskId: dependentPath.taskId, requestId: bRequestId }, claimBlockedOnWriter: true }));
+              } finally {
+                await sql.query('SELECT pg_advisory_unlock(339, 60)');
+              }
+            });
+            const reconciled = await completion;
+            assert.partialDeepStrictEqual(reconciled, { attemptId: exported.attemptId, published });
+            const proofA = async () => (await query(`SELECT a.*, a.xmin::text AS row_version,
+              c.plan_digest, c.disposition, c.completion, e.body->>'state' AS execution_state,
+              e.body->>'planDigest' AS execution_digest, e.exit_receipt->>'digest' AS exit_digest
+              FROM v2.g5_readback_attestations a JOIN v2.scheduler_claims c USING (scope_id,request_id)
+              JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+              WHERE (a.scope_id,a.request_id)=($1,$2)`, [key, requestId])).rows;
+            const proof = await proofA();
+            assert.equal(proof.length, 1);
+            const receiptDigest = canonicalDigest(published);
+            assert.partialDeepStrictEqual(proof[0], {
+              proof_version: 1, environment_id: config.environmentId, request_id: requestId,
+              request_digest: canonicalDigest(exported), attempt_id: exported.attemptId, receipt_digest: receiptDigest,
+              plan_digest: card.planDigest, disposition: 'succeeded', execution_state: 'succeeded',
+              execution_digest: card.planDigest, exit_digest: receiptDigest,
+              completion: { environment: config.environmentId, request: canonicalDigest(exported), attempt: exported.attemptId,
+                receipt: receiptDigest, action: proof[0]?.action_id, readback: proof[0]?.readback_digest },
+            });
+            assert.match(String(proof[0]?.readback_digest), /^[a-f0-9]{64}$/u);
+            const claimB = { ...expected, path: dependentPath, requestId: bRequestId };
+            assert.deepEqual(await pendingClaim, claimB);
+            assert.deepEqual(await awaitClaim(bRequestId), claimB);
+            assert.deepEqual(await reconcileA(), reconciled);
+            assert.deepEqual(await proofA(), proof);
+          } finally {
+            await Promise.allSettled([completion, pendingClaim]);
+          }
+
+          const outputB = z.object({ requestFile: z.string(), manifestFile: z.string(), worktree: z.string() })
+            .parse(await cli('export', ...argsB));
+          assert.deepEqual(await cli('export', ...argsB), outputB);
+          const requestB = ExecutionRequestSchema.parse(await readJson(outputB.requestFile));
+          assert.partialDeepStrictEqual(requestB, { path: dependentPath, claimRequestId: bRequestId, planDigest: exported.planDigest });
+          assert.notEqual(requestB.attemptId, exported.attemptId);
+          assert.notEqual(requestB.leaseId, exported.leaseId);
+          assert.notEqual(requestB.write?.key, exported.write?.key);
+          const proofB = z.object({ proofFile: z.string() }).parse(await cli('attest', ...argsB, expiry));
+          const markerB = join(tenantRoot, 'b-workload-release');
+          const runB = () => runEntry({ G5_TEST_TREE: outputB.worktree, G5_TEST_REQUEST: outputB.requestFile,
+            G5_MANIFEST_PATH: outputB.manifestFile, G5_WORKER_PROOF: proofB.proofFile,
+            G5_TEST_RELEASE_FILE: markerB }, outputB.requestFile);
+          const leasesB = async () => (await query(`SELECT run_id,lease_id,launch_intent FROM v2.leases
+            WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`, [...keys, dependentPath.taskId])).rows;
+          assert.deepEqual(await leasesB(), []);
+          const cancelledB = (error: Error & { stdout?: string; code?: number }) => {
+            assert.equal(error.code, 1);
+            assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_attempt_cancelled' });
+            return true;
+          };
+          const executionB = runB();
+          void executionB.catch(() => undefined);
+          try {
+            await waitForMarker(subtest.signal, markerB, value => value.length > 0, executionB);
+            assert.deepEqual(await leasesB(), [{
+              run_id: requestB.path.executionRunId, lease_id: requestB.leaseId, launch_intent: requestB.attemptId,
+            }]);
+            subtest.diagnostic(JSON.stringify({ sha, planDigest: requestB.planDigest, taskId: requestB.path.taskId,
+              requestId: bRequestId, attemptId: requestB.attemptId, leaseId: requestB.leaseId }));
+          } finally {
+            // Stop at the first B lease. The fixture must never publish B.
+            assert.partialDeepStrictEqual(await cli('cancel-attempt', path.goalId, requestB.attemptId,
+              canonicalDigest(requestB), 'stop-after-dependent-lease'), {
+              status: 'cancelled', claimRequestId: bRequestId, attemptId: requestB.attemptId,
+            });
+          }
+          await assert.rejects(executionB, cancelledB);
+          await assert.rejects(runB(), cancelledB);
+          assert.equal((await leasesB()).length, 1);
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 2, pushes: 1, pulls: 1 });
+          return;
+        }
         const { claims } = G5WorkerProofSchema.parse(await readJson(proofFile));
         const launchIntents = () => query('SELECT 1 FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL', [key]);
         if (missingPin) {
@@ -1485,6 +1661,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           git('update-ref', 'refs/heads/main', baseSha, published.sha);
         }
       });
+      if (twoTask) return;
       const revoked = { path, revoked: prepared.builderGrants };
       assert.deepEqual(await cli('revoke', path.goalId, prepared.repositoryId), revoked);
       assert.deepEqual(await cli('revoke', path.goalId, prepared.repositoryId), revoked);

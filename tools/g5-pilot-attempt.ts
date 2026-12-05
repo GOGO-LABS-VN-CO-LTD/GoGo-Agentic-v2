@@ -33,6 +33,7 @@ import type { PilotIdentity } from './g5-pilot-dispatch.ts';
 import { permitted, PilotBlocked, pilotTarget, requirePilot } from './g5-pilot-dispatch.ts';
 
 export type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotTaskGraph, pilotWriteKey } from '../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
 export type ControlReadback = NonNullable<PilotAttemptPorts['readRemote']>;
 
@@ -237,7 +238,6 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
   const lookupGrant = await resolveGrant();
   const attempt = settings.attempt;
   requirePilot(attempt && lookupGrant, 'attempt_config');
-  const taskPath = { ...path, taskId: 'g5-proof' };
   try {
     const parsedId = digest.safeParse(input.attemptId);
     requirePilot(parsedId.success, 'cancel_attempt_binding');
@@ -247,10 +247,14 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
       return readManifest(directory);
     });
     const request = manifest.request;
+    const { taskId } = request.path;
+    const taskPath = { ...path, taskId };
     const ids = attemptIds({ scope: path.scope, requestId: request.claimRequestId });
     const requestDigest = canonicalDigest(request);
     requirePilot(id.safeParse(input.attemptId).success && digest.safeParse(input.requestDigest).success
       && input.attemptId === ids.attemptId && input.requestDigest === requestDigest
+      && pilotTaskGraph(settings.profile).some(task => task.taskId === taskId)
+      && request.write?.key === pilotWriteKey(path, taskId)
       && sameRun(request.path, { ...taskPath, executionRunId: ids.executionRunId })
       && request.attemptId === ids.attemptId && request.leaseId === ids.leaseId
       && request.invocationId === ids.invocationId && request.reservationId === ids.reservationId

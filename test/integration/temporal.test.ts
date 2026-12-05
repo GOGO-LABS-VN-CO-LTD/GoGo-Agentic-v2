@@ -154,8 +154,12 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 }));
 
 void test('#245 G5 approved pilot task reaches durable dispatchability', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t));
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
+}, async t => {
+  await t.test('single-task pilot', { timeout: 240_000 }, st => g5PilotDispatchCase(st));
+  await t.test('#339 G5 B waits for the 0060 completion commit of A', { timeout: 240_000 },
+    st => g5PilotDispatchCase(st, false, false, undefined, undefined, false, false, true));
+});
 
 void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,

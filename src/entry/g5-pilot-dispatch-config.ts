@@ -1,4 +1,5 @@
 import type { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
 import type { Approval } from '../contracts/domain.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -24,8 +25,19 @@ export type PilotPlanRequest = {
   deadline?: number;
   workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
 };
+export type PilotProfile = 'two-task';
+
+export function pilotTaskGraph(profile?: PilotProfile) {
+  const a = { taskId: 'g5-proof', dependencies: [] as string[] };
+  return profile === 'two-task' ? [a, { taskId: 'g5-proof-b', dependencies: [a.taskId] }] : [a];
+}
+
+export function pilotWriteKey(path: PlanPath, taskId: string) {
+  return taskId === 'g5-proof' ? path.goalId : canonicalDigest({ path, taskId });
+}
+
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;
-  file: 'g5-proof.txt'; createdAt: string; expiresAt: string; owner: TenantContext['principal']['subject'] }>;
+  file: 'g5-proof.txt'; profile?: PilotProfile; createdAt: string; expiresAt: string; owner: TenantContext['principal']['subject'] }>;
 
 export type PilotAttemptPorts = {
   provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;

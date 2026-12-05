@@ -7,6 +7,86 @@ bước 3 bằng `gogo-exec` (UID 502), từ checkout candidate nằm ngoài `~/
 Dùng Node 22 theo `package.json`. Dừng ở bước có
 **BLOCKED** cho tới khi hạ tầng hoặc quyền tương ứng sẵn sàng.
 
+## Lượt kiểm AC 1.02 · #339
+
+Lượt 1 giữ config mặc định, một task `g5-proof`. Chạy bước 1–6 và giữ
+receipt. Lượt 2 dùng config riêng với `dispatch.runId` mới và
+`"profile": "two-task"` trong `dispatch`. Commission đúng custody plan cho
+Goal mới. Ghim `baseSha` ở đầu lượt 2 và giữ `main` tại SHA đó cho tới khi
+execution entry cấp lease cho B. Cả hai task dùng `g5-proof.txt`.
+
+```sh
+# Set G5_PILOT_CONFIG to the config for this round before running steps 1–6.
+/bin/sh deploy/g5/host/g5-pilot.sh prepare "$G5_PILOT_CONFIG"
+/bin/sh deploy/g5/host/g5-pilot.sh review "$G5_PILOT_CONFIG" "$GOAL_ID"
+```
+
+Ở lượt 2, Owner đối chiếu `tasks` trong card. Task A (`g5-proof`) có
+`dependencies: []`, task B (`g5-proof-b`) có `dependencies: ["g5-proof"]`.
+Ký đúng digest của cùng một `PlanVersion` theo bước 2. Dùng hai file lưu
+claim request ID riêng, đặt `REQ_A` và `REQ_B` từ hai file đó. Với A, chạy
+`await-claim → export → attest → execution entry → receipt` theo bước 2–6.
+
+Dừng trước `reconcile A`. Khi receipt của A đã published và lease A đã
+`released`, lần gọi đầu dưới đây phải trả `BLOCKED scheduler_claim`.
+Observer đối chiếu evidence bên dưới và xác nhận chưa có claim hoặc lease
+của B, chưa có attestation 0060 của A. Sau đó mới chạy `reconcile A`.
+Lặp lại `await-claim` với chính `REQ_B`, cùng Goal, digest và epoch.
+
+```sh
+pilot=deploy/g5/host/g5-pilot.sh
+/bin/sh "$pilot" await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_B"
+# Continue only after the observer has recorded the pre-commit evidence.
+/bin/sh "$pilot" reconcile "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_A"
+/bin/sh "$pilot" await-claim "$G5_PILOT_CONFIG" "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "$REQ_B"
+```
+
+Sau commit, observer xác nhận claim và execution của A đều `succeeded`,
+attestation khớp environment, request digest, attempt và published receipt.
+Claim mới phải trả path của B. Chạy `export`, `attest` và execution entry cho
+`REQ_B` theo bước 3, với manifest và proof riêng của B. Dừng nghiệm thu khi
+observer thấy đúng một lease của B. B không cần publish. Ghi
+`planDigest`, task ID, request ID, attempt ID và lease ID của cả hai task.
+
+Observer dùng kết nối PostgreSQL chỉ đọc riêng, với các biến `psql`
+`scope_id`, `goal_id`, `plan_id`, `req_a`, `req_b` lấy từ receipt.
+Chụp kết quả trước reconcile, sau commit và khi execution entry đã cấp lease B.
+
+```sql
+SELECT c.task_id, c.request_id, c.plan_digest, c.request_digest, c.attempt_id,
+       c.disposition, e.body->>'state' AS execution_state, e.exit_receipt,
+       a.environment_id, a.receipt_digest, a.readback_digest
+FROM v2.scheduler_claims c
+LEFT JOIN v2.executions e USING (scope_id, goal_id, plan_id, task_id, run_id)
+LEFT JOIN v2.g5_readback_attestations a USING (scope_id, request_id)
+WHERE (c.scope_id, c.goal_id, c.plan_id) = (:'scope_id', :'goal_id', :'plan_id')
+  AND c.request_id IN (:'req_a', :'req_b');
+SELECT task_id, run_id, lease_id, launch_intent AS attempt_id, state
+FROM v2.leases
+WHERE (scope_id, goal_id, plan_id) = (:'scope_id', :'goal_id', :'plan_id')
+  AND task_id IN ('g5-proof', 'g5-proof-b');
+SELECT environment_id, request_id, request_digest, attempt_id, receipt_digest
+FROM v2.g5_readback_attestations
+WHERE scope_id = :'scope_id' AND request_id = :'req_a';
+```
+
+Mất response của `reconcile A` thì chạy lại cùng `REQ_A`. Với B, đọc evidence
+theo `REQ_B` trước khi retry. Khi claim còn ở trước lease, dùng lại `REQ_B`
+cho `await-claim`, `export` và `attest`. Nếu đã có lease, dùng lại đúng
+exported request và proof khi replay execution entry. Giữ lại request ID
+ban đầu để đối chiếu lease. Ca CI `#339` giữ transaction 0060 ở COMMIT và
+quan sát claim B chờ lock bằng kết nối riêng. Trên base `592fc5a` với hai
+file test của #339, ghi FAIL-before qua caller `prepare` bằng lệnh:
+
+```sh
+G5_AB339_RED=1 V2_TEMPORAL_IT=1 node --import tsx --test \
+  --test-name-pattern='#245' --test-skip-pattern='single-task pilot' \
+  test/integration/temporal.test.ts
+```
+
+Trên SHA ứng viên, dùng `npm run test:temporal-lifecycle:it` để ghi evidence
+của #339 và ca một task. Lưu TAP cùng SHA của từng lần chạy.
+
 ## 1. Chuẩn bị một task pilot
 
 Chạy sau khi `commission` và `doctor` thành công. Dùng config pilot 1 mode

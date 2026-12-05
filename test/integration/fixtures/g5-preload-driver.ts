@@ -13,6 +13,7 @@ import { fixtureBasic, fixtureRepo as repo, fixtureToken as token } from './g5-t
 const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
 const image = `sha256:${'a'.repeat(64)}`;
 
+const readbackOnly = process.env.G5_TEST_DISPATCH_READBACK === '1';
 const root = process.env.G5_TEST_ROOT!;
 const tree = process.env.G5_TEST_TREE!;
 const state = process.env.G5_TEST_EFFECTS!;
@@ -60,27 +61,29 @@ if (process.env.G5_TEST_OFFLINE_POSTGRES === '1') {
   }) as typeof pg.Pool.prototype.connect;
 }
 
-const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: root };
-Object.defineProperty(os, 'userInfo', { value: () => operator });
-Object.defineProperty(process, 'getuid', { value: () => 502 });
-const owner = <T extends fs.Stats | fs.BigIntStats>(path: fs.PathLike, stat: T): T =>
-  String(path).startsWith(root + '/') || String(path) === root ? Object.assign(stat, { uid: 502 }) : stat;
-const originalStat = fs.lstatSync;
-Object.defineProperty(fs, 'lstatSync', { value: (path: fs.PathLike, options?: Parameters<typeof fs.lstatSync>[1]) => {
-  const stat = originalStat(path, options);
-  return stat && owner(path, stat);
-} });
-const originalAsyncStat = fs.promises.lstat;
-fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) =>
-  owner(path, await originalAsyncStat(path, options))) as typeof fs.promises.lstat;
-const originalOpen = fs.promises.open;
-fs.promises.open = async (path, ...args) => {
-  if (path === process.env.G5_GITHUB_PRIVATE_KEY_PATH) effects.pemOpens++;
-  const handle = await originalOpen(path, ...args);
-  const stat = handle.stat.bind(handle);
-  handle.stat = (async (options?: Parameters<typeof handle.stat>[0]) => owner(path, await stat(options))) as typeof handle.stat;
-  return handle;
-};
+if (!readbackOnly) {
+  const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: root };
+  Object.defineProperty(os, 'userInfo', { value: () => operator });
+  Object.defineProperty(process, 'getuid', { value: () => 502 });
+  const owner = <T extends fs.Stats | fs.BigIntStats>(path: fs.PathLike, stat: T): T =>
+    String(path).startsWith(root + '/') || String(path) === root ? Object.assign(stat, { uid: 502 }) : stat;
+  const originalStat = fs.lstatSync;
+  Object.defineProperty(fs, 'lstatSync', { value: (path: fs.PathLike, options?: Parameters<typeof fs.lstatSync>[1]) => {
+    const stat = originalStat(path, options);
+    return stat && owner(path, stat);
+  } });
+  const originalAsyncStat = fs.promises.lstat;
+  fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) =>
+    owner(path, await originalAsyncStat(path, options))) as typeof fs.promises.lstat;
+  const originalOpen = fs.promises.open;
+  fs.promises.open = async (path, ...args) => {
+    if (path === process.env.G5_GITHUB_PRIVATE_KEY_PATH) effects.pemOpens++;
+    const handle = await originalOpen(path, ...args);
+    const stat = handle.stat.bind(handle);
+    handle.stat = (async (options?: Parameters<typeof handle.stat>[0]) => owner(path, await stat(options))) as typeof handle.stat;
+    return handle;
+  };
+}
 
 type Container = ReturnType<typeof container>;
 type FakeChild = ReturnType<typeof createChild>;
@@ -218,57 +221,59 @@ function dockerCall(args: string[], child: FakeChild) {
   return child.finish(args.includes('inventory') ? '[]' : '');
 }
 
-const spawn = childProcess.spawn;
-childProcess.spawn = ((binary: string, args: string[], options: childProcess.SpawnOptions) => {
-  if (binary !== docker) return spawn(binary, args, options);
-  assert.deepEqual(options.env, { PATH: '/usr/bin:/bin', DOCKER_HOST: socket });
-  assert.doesNotMatch(args.join(' '), /PRIVATE KEY|fixture-installation-token|app\.pem/u);
-  assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
-  const child = createChild();
-  setImmediate(() => dockerCall(args, child));
-  return child;
-}) as typeof childProcess.spawn;
-
 const execFileSync = childProcess.execFileSync;
-childProcess.execFileSync = ((binary: string, args: string[], options: childProcess.ExecFileSyncOptions) => {
-  if (binary !== colima) return execFileSync(binary, args, options);
-  assert.deepEqual(args.slice(0, 11), ['ssh', '--profile', 'g5', '--', 'sudo', '-n', '/bin/sh', '-s', '--', args[9], bootId]);
-  assert.equal(args[11], 'daemon-1');
-  assert.doesNotMatch(JSON.stringify({ args, env: options.env }), /PRIVATE KEY|fixture-installation-token|app\.pem/u);
-  assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
-  if (args[9] === 'ready' && process.env.G5_TEST_PROBE_UNAVAILABLE === '1') throw new Error('fixture guest unavailable');
-  if (args[9] === 'count') {
-    if (process.env.G5_TEST_PROBE_LOST === '1') throw new Error('fixture guest probe unavailable');
-    assert.equal(containers.has(args[12]!), false);
-    effects.probeCounts++;
-  }
-  if (args[9] === 'attest') {
-    assert.equal(containers.get(args[12]!)?.State.Pid, Number(args[13]));
-  }
-  assert.ok(typeof options.input === 'string');
-  return runGuestScan(args, options.input, root, process.env.G5_TEST_DESCENDANT === '1',
-    process.env.G5_TEST_SHARE_HOME);
-}) as typeof childProcess.execFileSync;
+if (!readbackOnly) {
+  const spawn = childProcess.spawn;
+  childProcess.spawn = ((binary: string, args: string[], options: childProcess.SpawnOptions) => {
+    if (binary !== docker) return spawn(binary, args, options);
+    assert.deepEqual(options.env, { PATH: '/usr/bin:/bin', DOCKER_HOST: socket });
+    assert.doesNotMatch(args.join(' '), /PRIVATE KEY|fixture-installation-token|app\.pem/u);
+    assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
+    const child = createChild();
+    setImmediate(() => dockerCall(args, child));
+    return child;
+  }) as typeof childProcess.spawn;
 
-const execFile = childProcess.execFile;
-childProcess.execFile = ((binary: string, args: string[], options: childProcess.ExecFileOptions, done: (err: Error | null) => void) => {
-  if (binary !== 'git' || !args.includes('push')) return execFile(binary, args, options, done);
-  assert.equal(args[1], tree);
-  assert.equal(args.at(-2), `https://github.com/${repo.full_name}.git`);
-  assert.equal(options.env?.GIT_CONFIG_VALUE_0, 'Authorization: Basic ' + fixtureBasic);
-  assert.doesNotMatch(args.join(' '), /PRIVATE KEY|fixture-installation-token/u);
-  const [sha, ref] = args.at(-1)!.split(':');
-  assert.match(sha!, /^[0-9a-f]{40}$/u);
-  assert.match(ref!, /^refs\/heads\/g5\/[0-9a-f]{64}$/u);
-  assert.equal(args[4], `--force-with-lease=${ref}:`);
-  effects.sha = sha!;
-  effects.ref = ref!;
-  effects.pushes++;
-  recordRemote({ kind: 'push', sha: sha!, ref: ref! });
-  void publishBarrier('push').then(() => done(null), done);
-  return new EventEmitter();
-}) as typeof childProcess.execFile;
-syncBuiltinESMExports();
+  childProcess.execFileSync = ((binary: string, args: string[], options: childProcess.ExecFileSyncOptions) => {
+    if (binary !== colima) return execFileSync(binary, args, options);
+    assert.deepEqual(args.slice(0, 11), ['ssh', '--profile', 'g5', '--', 'sudo', '-n', '/bin/sh', '-s', '--', args[9], bootId]);
+    assert.equal(args[11], 'daemon-1');
+    assert.doesNotMatch(JSON.stringify({ args, env: options.env }), /PRIVATE KEY|fixture-installation-token|app\.pem/u);
+    assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
+    if (args[9] === 'ready' && process.env.G5_TEST_PROBE_UNAVAILABLE === '1') throw new Error('fixture guest unavailable');
+    if (args[9] === 'count') {
+      if (process.env.G5_TEST_PROBE_LOST === '1') throw new Error('fixture guest probe unavailable');
+      assert.equal(containers.has(args[12]!), false);
+      effects.probeCounts++;
+    }
+    if (args[9] === 'attest') {
+      assert.equal(containers.get(args[12]!)?.State.Pid, Number(args[13]));
+    }
+    assert.ok(typeof options.input === 'string');
+    return runGuestScan(args, options.input, root, process.env.G5_TEST_DESCENDANT === '1',
+      process.env.G5_TEST_SHARE_HOME);
+  }) as typeof childProcess.execFileSync;
+
+  const execFile = childProcess.execFile;
+  childProcess.execFile = ((binary: string, args: string[], options: childProcess.ExecFileOptions, done: (err: Error | null) => void) => {
+    if (binary !== 'git' || !args.includes('push')) return execFile(binary, args, options, done);
+    assert.equal(args[1], tree);
+    assert.equal(args.at(-2), `https://github.com/${repo.full_name}.git`);
+    assert.equal(options.env?.GIT_CONFIG_VALUE_0, 'Authorization: Basic ' + fixtureBasic);
+    assert.doesNotMatch(args.join(' '), /PRIVATE KEY|fixture-installation-token/u);
+    const [sha, ref] = args.at(-1)!.split(':');
+    assert.match(sha!, /^[0-9a-f]{40}$/u);
+    assert.match(ref!, /^refs\/heads\/g5\/[0-9a-f]{64}$/u);
+    assert.equal(args[4], `--force-with-lease=${ref}:`);
+    effects.sha = sha!;
+    effects.ref = ref!;
+    effects.pushes++;
+    recordRemote({ kind: 'push', sha: sha!, ref: ref! });
+    void publishBarrier('push').then(() => done(null), done);
+    return new EventEmitter();
+  }) as typeof childProcess.execFile;
+  syncBuiltinESMExports();
+}
 
 globalThis.fetch = (input, init) => {
   assert.ok(typeof input === 'string');
@@ -323,6 +328,7 @@ globalThis.fetch = (input, init) => {
   }
   assert.equal(url.pathname, api + '/pulls');
   const snapshot = remoteState();
+  assert.ok(!readbackOnly || init?.method !== 'POST');
   if (init?.method === 'POST') {
     assert.equal(typeof init.body, 'string');
     const { head, base } = JSON.parse(init.body as string) as { head: string; base: string };

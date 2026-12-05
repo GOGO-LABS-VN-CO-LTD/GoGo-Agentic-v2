@@ -6,8 +6,8 @@ import policy from '../../tools/trusted-admission/policy.json' with { type: 'jso
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
 
-// Top-level TAP names from the lane before the planner cases moved.
-const originalNames = [
+// Expected top-level TAP names across all files in the lane.
+const expectedNames = [
   'Temporal server container builder receives 1 vCPU and 1 GiB',
   'Temporal admin-tools container builder receives 1 vCPU and 1 GiB',
   'Temporal topology PostgreSQL container builder receives 1 vCPU and 1 GiB',
@@ -17,6 +17,7 @@ const originalNames = [
   suite,
   '#245 G5 approved pilot task reaches durable dispatchability',
   '#327 production dispatch preload keeps the off-host attempt bound through replay',
+  '#339 production planner and critique dispatch A before leasing B',
   'F-06 G5 exported manifest denies out-of-scope workload changes',
   'G5 worker proof is denied on an upgraded deployment before explicit commission',
   '#331 G5 prepare binds a loopback planner settlement before critique',
@@ -57,5 +58,5 @@ void test('Temporal lifecycle files register each original top-level case exactl
   });
   const names = [...tap.matchAll(/^# Subtest: (.+)$/gmu)]
     .map(([, name = '']) => name.replaceAll('\\#', '#'));
-  assert.deepEqual(names.sort(), [...originalNames].sort());
+  assert.deepEqual(names.sort(), [...expectedNames].sort());
 });

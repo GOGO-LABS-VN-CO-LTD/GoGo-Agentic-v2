@@ -518,7 +518,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         for (const grant of [approval, ...Object.values(callerGrants)]) await storeGrant(sql, grant, reviewer.context);
         if (planner && await pilotPlannerModuleAvailable()) {
           const { pilotBriefEvidence } = await import('../../src/entry/g5-pilot-planning.ts');
-          const artifact = pilotBriefEvidence(path, { runId, content: runId + '\n', file: 'g5-proof.txt', baseSha,
+          const artifact = pilotBriefEvidence(path, { runId: pilotRunId, content: pilotRunId + '\n', file: 'g5-proof.txt', baseSha,
+            ...(settings.profile && { profile: settings.profile }),
             repositoryId: workspaceEntry({ scope: path.scope, repository, ref: 'refs/heads/main', tenantRoot, worktreeRoot,
               credentialRef: settings.credentialRef, allowedPaths: ['g5-proof.txt'] }).repositoryId, createdAt: settings.createdAt,
             expiresAt: settings.grantExpiresAt, owner: owner.subject });
@@ -591,7 +592,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             { code: 'ENOENT' });
         }
       }
-      if (planner) {
+      const prepareWithPlanner = async () => {
         const requests: unknown[] = [];
         const replies: unknown[] = [];
         const canary = 'g5-planner-test-credential';
@@ -705,6 +706,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               request: z.literal(0), image: z.literal(0) }) }),
         }).parse(requests[0]);
         assert.equal(request.model, 'openai/gpt-6.2-astra');
+        if (twoTask) {
+          const { content } = z.object({ messages: z.tuple([z.object({ content: z.string() })]) }).parse(request).messages[0];
+          const prompt = z.object({ draft: z.object({ candidate: z.object({
+            tasks: z.array(z.object({ taskId: id, dependencies: z.array(id) })),
+          }) }) }).parse(JSON.parse(content.slice(content.indexOf('\n') + 1)));
+          assert.deepEqual(prompt.draft.candidate.tasks, [
+            { taskId: 'g5-proof', dependencies: [] }, { taskId: 'g5-proof-b', dependencies: ['g5-proof'] },
+          ]);
+        }
         const turn = (await query('SELECT * FROM v2.pilot_planner_turns WHERE scope_id=$1 AND goal_id=$2', keys.slice(0, 2))).rows[0]!;
         assert.equal(typeof turn.invocation_id, 'string');
         const readLedger = async () => (await query(`SELECT kind,body FROM v2.usage_ledger
@@ -814,6 +824,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           }
           assert.deepEqual(await readEffects(), effects);
           assert.equal(requests.length, 1);
+          if (twoTask) {
+            Object.assign(env, settings);
+            return receipt.parse(result);
+          }
           return;
         }
         assert.match(String(result), /BLOCKED plan_critique/u);
@@ -895,6 +909,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.equal(requests.length, 1);
         assert.deepEqual(await readLedger(), ledger);
         return;
+      };
+      let plannedReceipt: z.infer<typeof receipt> | undefined;
+      if (planner) {
+        plannedReceipt = await prepareWithPlanner();
+        if (!twoTask) return;
+        assert.ok(plannedReceipt);
       }
       if (red) {
         await assert.rejects(cli('prepare'), /BLOCKED pilot_plan_binding/u);
@@ -902,18 +922,19 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         t.diagnostic(JSON.stringify({ sha, caller: 'prepare', verdict: 'FAIL-before', reason: 'pilot_plan_binding' }));
         return;
       }
-      if (twoTask) {
+      if (twoTask && !production) {
         await assert.rejects(invoke([], { G5_TEST_AB339_INDEPENDENT: '1' }, 'prepare'), /BLOCKED pilot_plan_binding/u);
         assert.partialDeepStrictEqual(await counts(), { plans: 0, approvals: 0, claims: 0 });
       }
       let critiquedDigest: string | undefined;
-      if (production) {
+      if (production && !planner) {
         await assert.rejects(invoke([], { G5_TEST_CRASH_BEFORE_PUBLISH: '1' }, 'prepare'), { signal: 'SIGKILL' });
         assert.partialDeepStrictEqual(await counts(), { goals: 1, plans: 0 });
         critiquedDigest = planDigest(PlanVersionSchema.parse(await readJson(candidateFile)));
       }
-      const prepared = receipt.parse(await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare'));
-      if (production) assert.equal(prepared.planDigest, critiquedDigest);
+      const prepared = plannedReceipt
+        ?? receipt.parse(await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare'));
+      if (production && !planner) assert.equal(prepared.planDigest, critiquedDigest);
       await files.file('prepared.json', JSON.stringify(prepared));
       assert.deepEqual(receipt.parse(await cli('prepare')), prepared);
       assert.deepEqual(await counts(), { goals: 1, plans: 1, approvals: 0, claims: 0, builder_grants: 2 });
@@ -939,7 +960,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       ]);
       await assert.rejects(cli('approve', ...approvalArgs(card.planDigest, signing.privateKey)), /BLOCKED owner_approval_signature/u);
       assert.equal((await counts())?.approvals, 0);
-      const candidate = PlanVersionSchema.parse(await readJson(candidateFile));
+      const savedCandidate = planner ? join(tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(path.goalId), 'candidate.json') : candidateFile;
+      const candidate = PlanVersionSchema.parse(await readJson(savedCandidate));
       const previousDigest = planDigest({ ...candidate, tasks: candidate.tasks.map(task => ({ ...task,
         title: 'Record one sandbox proof file' })) });
       let rejection: string | undefined;
@@ -968,7 +990,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       assert.deepEqual([decision.approvalId, decision.planDigest, decision.authorization.grantId],
         [approvalId, card.planDigest, restored.grantId]);
       const service = await resolve('worker');
-      if (production) {
+      if (production && !twoTask) {
         const requestId = 'production-dispatch-attempt';
         const args = [path.goalId, card.planDigest, String(prepared.scopeEpoch), requestId];
         const claim = await cli('await-claim', ...args);
@@ -1104,6 +1126,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.deepEqual(manifest.workspace.allowedPaths, [prepared.write.file]);
 
         const expiry = new Date(Date.now() + 5 * 60_000).toISOString();
+        const attestOffHost = async (args: string[], label: string) => {
+          const reviewPath = join(handoff, label + '-review.json');
+          await cli('attest-export', ...args, expiry, '--out', reviewPath);
+          const { claims } = G5AttemptReviewSchema.parse(await readJson(reviewPath));
+          const artifact = await files.file('g5-attestation-handoff/' + label + '-signature.json', JSON.stringify({
+            claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url'),
+          }));
+          await cli('attest-import', ...args, '--in', artifact);
+          return z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry));
+        };
         const otherIssuer = generateKeyPairSync('ed25519');
         const otherPublicKey = otherIssuer.publicKey.export({ type: 'spki', format: 'pem' });
         const otherPublicKeyFile = await files.file('other-attempt-issuer.pub', otherPublicKey);
@@ -1112,7 +1144,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const otherProof = (claims: z.infer<typeof G5WorkerProofSchema>['claims']) => JSON.stringify({
           claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), otherIssuer.privateKey).toString('base64url'),
         });
-        if (!missingPin) await subtest.test('attest rejects an unpinned issuer before signing or replay', async issuerTest => {
+        if (!missingPin && !production) await subtest.test('attest rejects an unpinned issuer before signing or replay', async issuerTest => {
           const proofPath = join(dirname(manifestFile), 'worker.json');
           const trace = await files.file('sign-trace', '');
           const attestWithOtherKey = () => invoke([], { G5_TEST_SIGN_KEY: otherSigningKey, G5_TEST_SIGN_TRACE: trace },
@@ -1149,7 +1181,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           proofFile = await files.file('legacy-worker.json', JSON.stringify({ claims,
             signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url') }));
         } else {
-          ({ proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry)));
+          ({ proofFile } = production ? await attestOffHost(args, 'a')
+            : z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry)));
           assert.deepEqual(await cli('attest', ...args, expiry), { proofFile });
         }
         const save = async (name: string, content: string | Buffer) => realpath(await files.file(name, content));
@@ -1222,7 +1255,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             END $$;
             CREATE CONSTRAINT TRIGGER g5_test_hold_completion AFTER INSERT ON v2.g5_readback_attestations
               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.g5_test_hold_completion()`, []);
-          const reconcileA = () => invoke(['--import', driver], hostEnv, 'reconcile', ...args);
+          const readClaims = { ...installation.claims, permissions: { contents: 'read', pull_requests: 'read' } };
+          const readToken = production ? await save('read-token.json', JSON.stringify({ token: fixtureToken, receipt: {
+            claims: readClaims, signature: sign(null, Buffer.from(canonicalDigest(readClaims), 'ascii'),
+              files.ownerKey.privateKey).toString('base64url'),
+          } })) : undefined;
+          const reconcileA = () => production ? invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: readToken,
+            G5_TEST_DISPATCH_READBACK: '1' }, 'reconcile', ...args) : invoke(['--import', driver], hostEnv, 'reconcile', ...args);
           let completion: Promise<unknown> | undefined;
           let pendingClaim: Promise<unknown> | undefined;
           try {
@@ -1284,16 +1323,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             .parse(await cli('export', ...argsB));
           assert.deepEqual(await cli('export', ...argsB), outputB);
           const requestB = ExecutionRequestSchema.parse(await readJson(outputB.requestFile));
-          assert.partialDeepStrictEqual(requestB, { path: dependentPath, claimRequestId: bRequestId, planDigest: exported.planDigest });
+          const { rows: [history] } = await query('SELECT MAX(epoch)::int AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',
+            [key, exported.worktreeId]);
+          assert.partialDeepStrictEqual(requestB, { path: dependentPath, claimRequestId: bRequestId, planDigest: exported.planDigest,
+            worktreeId: exported.worktreeId, leaseEpoch: revision.parse(history?.epoch) + 1 });
           assert.notEqual(requestB.attemptId, exported.attemptId);
           assert.notEqual(requestB.leaseId, exported.leaseId);
           assert.notEqual(requestB.write?.key, exported.write?.key);
-          const proofB = z.object({ proofFile: z.string() }).parse(await cli('attest', ...argsB, expiry));
+          const proofB = production ? await attestOffHost(argsB, 'b')
+            : z.object({ proofFile: z.string() }).parse(await cli('attest', ...argsB, expiry));
           const markerB = join(tenantRoot, 'b-workload-release');
           const runB = () => runEntry({ G5_TEST_TREE: outputB.worktree, G5_TEST_REQUEST: outputB.requestFile,
             G5_MANIFEST_PATH: outputB.manifestFile, G5_WORKER_PROOF: proofB.proofFile,
             G5_TEST_RELEASE_FILE: markerB }, outputB.requestFile);
-          const leasesB = async () => (await query(`SELECT run_id,lease_id,launch_intent FROM v2.leases
+          const leasesB = async () => (await query(`SELECT run_id,lease_id,launch_intent,epoch::int FROM v2.leases
             WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`, [...keys, dependentPath.taskId])).rows;
           assert.deepEqual(await leasesB(), []);
           const cancelledB = (error: Error & { stdout?: string; code?: number }) => {
@@ -1306,7 +1349,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           try {
             await waitForMarker(subtest.signal, markerB, value => value.length > 0, executionB);
             assert.deepEqual(await leasesB(), [{
-              run_id: requestB.path.executionRunId, lease_id: requestB.leaseId, launch_intent: requestB.attemptId,
+              run_id: requestB.path.executionRunId, lease_id: requestB.leaseId, launch_intent: requestB.attemptId, epoch: requestB.leaseEpoch,
             }]);
             subtest.diagnostic(JSON.stringify({ sha, planDigest: requestB.planDigest, taskId: requestB.path.taskId,
               requestId: bRequestId, attemptId: requestB.attemptId, leaseId: requestB.leaseId }));
@@ -1314,7 +1357,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             // Stop at the first B lease. The fixture must never publish B.
             assert.partialDeepStrictEqual(await cli('cancel-attempt', path.goalId, requestB.attemptId,
               canonicalDigest(requestB), 'stop-after-dependent-lease'), {
-              status: 'cancelled', claimRequestId: bRequestId, attemptId: requestB.attemptId,
+              status: 'cancelled', claimRequestId: bRequestId, attemptId: requestB.attemptId, leaseEpoch: requestB.leaseEpoch,
             });
           }
           await assert.rejects(executionB, cancelledB);

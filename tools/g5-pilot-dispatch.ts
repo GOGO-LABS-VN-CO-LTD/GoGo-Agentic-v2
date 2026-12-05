@@ -31,7 +31,8 @@ import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { matchesPilotChecks, matchesPilotTasks, pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, pilotTaskGraph, pilotWriteKey, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import type { G5Manifest } from '../src/entry/g5-attempt-contracts.ts';
+import { matchesPilotLeaseEpoch, permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, pilotTaskGraph, pilotWriteKey, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
@@ -335,7 +336,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       () => readAttempt(settings, path.scope, requestId, legacyReceiptGoalId));
     const previous = stored?.manifest;
     const saved = await db.run(context, dispatchRead, async sql => {
-      const { rows } = await sql.query(`SELECT goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id
+      const { rows } = await sql.query(`SELECT goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,lease_epoch,request_digest
         FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)`, [scopeKey(path.scope), requestId]);
       return rows[0];
     });
@@ -345,22 +346,31 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     readback ? 'receipt_scheduler_claim' : 'scheduler_admit');
     const claimedPath = boundTask.path;
     const write = writeFor(claimedPath.taskId);
-    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string, legacy = false) => {
+    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string, leaseEpoch: number, legacy = false) => {
+      requirePilot(matchesPilotLeaseEpoch(attempt.leaseEpoch, leaseEpoch, boundTask), 'attempt_manifest_binding');
       const { executionRunId, ...identifiers } = attemptIds(legacy ? { task: claimedPath } : { scope: path.scope, requestId });
       return G5ManifestSchema.parse({
         request: { version: 2, path: { ...claimedPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
           operation: 'start', planDigest: exactDigest, scopeEpoch: context.scopeEpoch, approvalId, claimRequestId: requestId,
           sessionId: context.sessionId,
-          repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: attempt.leaseEpoch, write },
+          repositoryId, worktreeId: workspace.worktreeId, leaseEpoch, write },
         workspace: { ...workspace, baseOid: write.baseSha },
         subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
         queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
         prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.',
       });
     };
+    const boundEpoch = (manifest: G5Manifest) => {
+      const { leaseEpoch } = manifest.request;
+      if (boundTask.dependencies.length && saved.lease_epoch != null) {
+        requirePilot(leaseEpoch === Number(saved.lease_epoch)
+          && canonicalDigest(manifest.request) === saved.request_digest, 'attempt_manifest_binding');
+      }
+      return leaseEpoch;
+    };
     if (previous) {
       requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
-        config.rolePolicy.policyId, stored.legacy)), 'attempt_manifest_binding');
+        config.rolePolicy.policyId, boundEpoch(previous), stored.legacy)), 'attempt_manifest_binding');
       if (readback) {
         requirePilot(saved.approval_id === previous.request.approvalId, 'receipt_scheduler_claim');
         const receipt = await permitted('attempt_receipt', () => db.run(context, dispatchRead, sql =>
@@ -395,14 +405,27 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const admit = () => scheduler.admit(context, { ...queue, path: claimedPath, approvalId: approval.approvalId,
       requestId });
     requirePilot(await admit(), 'scheduler_admit');
-    const manifest = buildManifest(approval.approvalId, grant.policyVersion);
-    const bound = () => db.run(context, dispatchRead, sql => checkExecutionBinding(sql, manifest));
-    if (verb === 'export') return permitted('attempt_export', () => exportAttempt(settings, manifest, async () => {
-      if (!await bound() && runtime.attempt?.provision) await runtime.attempt.provision(isolationFor(manifest));
-      requirePilot(await bound(), 'execution_binding');
+    const bound = (manifest: G5Manifest) => db.run(context, dispatchRead, sql => checkExecutionBinding(sql, manifest));
+    if (verb === 'export') return permitted('attempt_export', () => exportAttempt(settings, path.scope, requestId, async stored => {
+      let epoch = attempt.leaseEpoch;
+      if (stored) epoch = boundEpoch(stored);
+      else if (boundTask.dependencies.length) {
+        requirePilot(saved.lease_epoch == null, 'attempt_manifest_binding');
+        // Released leases still contribute to the worktree's epoch history.
+        const { rows: [history] } = await db.run(context, dispatchRead, sql => sql.query(
+          'SELECT COALESCE(MAX(epoch),0)::text AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',
+          [scopeKey(path.scope), workspace.worktreeId]));
+        epoch = revision.parse(Math.max(epoch, Number(history!.epoch)) + 1);
+      }
+      return buildManifest(approval.approvalId, grant.policyVersion, epoch);
+    }, async manifest => {
+      if (!await bound(manifest) && runtime.attempt?.provision) await runtime.attempt.provision(isolationFor(manifest));
+      requirePilot(await bound(manifest), 'execution_binding');
       requirePilot(await admit(), 'scheduler_admit');
     }));
-    requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(), 'attempt_manifest_binding');
+    requirePilot(previous, 'attempt_manifest_binding');
+    const manifest = buildManifest(approval.approvalId, grant.policyVersion, boundEpoch(previous));
+    requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(manifest), 'attempt_manifest_binding');
     if (verb === 'attest-import') {
       requirePilot(args[5] === '--in' && args[6], 'attempt_attest_usage');
       const input = args[6];

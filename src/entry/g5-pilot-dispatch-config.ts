@@ -32,6 +32,10 @@ export function pilotTaskGraph(profile?: PilotProfile) {
   return profile === 'two-task' ? [a, { taskId: 'g5-proof-b', dependencies: [a.taskId] }] : [a];
 }
 
+export function matchesPilotLeaseEpoch(initial: number, epoch: number, task: { dependencies: readonly string[] }) {
+  return task.dependencies.length ? epoch > initial : epoch === initial;
+}
+
 export function pilotWriteKey(path: PlanPath, taskId: string) {
   return taskId === 'g5-proof' ? path.goalId : canonicalDigest({ path, taskId });
 }

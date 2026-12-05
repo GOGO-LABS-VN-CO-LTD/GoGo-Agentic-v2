@@ -165,6 +165,10 @@ void test('#327 production dispatch preload keeps the off-host attempt bound thr
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
 
+void test('#339 production planner and critique dispatch A before leasing B', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 420_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-pass', true));
+
 void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, true));

@@ -6,25 +6,18 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { digest, id } from '../contracts/scope.ts';
+import type { Product } from '../contracts/scope.ts';
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { exactPath } from '../launcher/snapshot.ts';
 import { ArtifactEncryption } from '../persistence/brain.ts';
 import { configurePilotPlanning, permitted, requirePilot } from './g5-pilot-dispatch-config.ts';
+import type { PilotCustodyHost } from './g5-pilot-dispatch-config.ts';
 import { PilotCriticUnavailable } from './g5-pilot-critique.ts';
 import { g5PilotRuntimeHome } from './execution-config.ts';
 import { createPilotPlanning, pilotOwnerGateOpen, readPilotOpenRouterKey } from './g5-pilot-planning.ts';
 
 const image = z.string().regex(/^(?:sha256:[a-f0-9]{64}|[\w./:-]+:[\w.-]+@sha256:[a-f0-9]{64})$/u);
-const settings = z.object({
-  G5_PILOT_GATE_FILE: z.string().min(1).optional(),
-  G5_PILOT_OPENROUTER_KEY: z.string().min(1),
-  G5_PILOT_CLAUDE_TOKEN: z.string().min(1),
-  G5_PILOT_ARTIFACT_KEY: z.string().min(1),
-  G5_PILOT_ARTIFACT_KEY_ID: id,
-  G5_PILOT_WINDOW: id,
-  G5_PILOT_COST_CENTER: id,
-  G5_PILOT_BILLING_ACCOUNT: id,
-  G5_PILOT_CRITIC_SKILL: digest,
+const runtimeSettings = z.object({
   G5_PILOT_COLIMA_BINARY: z.string().min(1),
   G5_PILOT_DOCKER_BINARY: z.string().min(1),
   G5_PILOT_CRITIC_DAEMON: z.string().min(1),
@@ -34,12 +27,25 @@ const settings = z.object({
   G5_DAEMON_ID: z.string().min(1),
 });
 
-configurePilotPlanning(host => permitted('planning_services', async () => {
-  const config = settings.parse(process.env);
-  const custody = host.custody;
+const settings = runtimeSettings.extend({
+  G5_PILOT_GATE_FILE: z.string().min(1).optional(),
+  G5_PILOT_OPENROUTER_KEY: z.string().min(1),
+  G5_PILOT_CLAUDE_TOKEN: z.string().min(1),
+  G5_PILOT_ARTIFACT_KEY: z.string().min(1),
+  G5_PILOT_ARTIFACT_KEY_ID: id,
+  G5_PILOT_WINDOW: id,
+  G5_PILOT_COST_CENTER: id,
+  G5_PILOT_BILLING_ACCOUNT: id,
+  G5_PILOT_CRITIC_SKILL: digest,
+});
+
+type CriticCustody = Pick<PilotCustodyHost, 'tenantRoot' | 'worktreeRoot' | 'repository'>;
+
+export async function createPilotCriticRuntime(scope: Product, custody: CriticCustody,
+  credential: { tokenFile: string; mode?: 'canary' }) {
+  const config = runtimeSettings.parse(process.env);
   const homedir = g5PilotRuntimeHome();
-  requirePilot(custody && config.G5_PILOT_CRITIC_DAEMON !== config.G5_DAEMON_ID,
-    'pilot_critic_runtime');
+  requirePilot(config.G5_PILOT_CRITIC_DAEMON !== config.G5_DAEMON_ID, 'pilot_critic_runtime');
   const profile = join(homedir, '.colima', 'g5rt');
   const socket = join(profile, 'docker.sock');
   const colima = await realpath(config.G5_PILOT_COLIMA_BINARY);
@@ -70,7 +76,8 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
         operatorHome: homedir, daemonId: config.G5_PILOT_CRITIC_DAEMON,
         image: config.G5_PILOT_CRITIC_IMAGE, egressImage: config.G5_PILOT_EGRESS_IMAGE,
         egressPrefix: config.G5_PILOT_EGRESS_PREFIX, credentialState: join(profile, 'g5-pilot-credentials'),
-        pilotCritic: { tenant: canonicalDigest(host.scope), tokenFile: config.G5_PILOT_CLAUDE_TOKEN, forbiddenRoots: forbidden },
+        pilotCritic: { tenant: canonicalDigest(scope), tokenFile: credential.tokenFile, forbiddenRoots: forbidden,
+          ...(credential.mode && { mode: credential.mode }) },
       });
     } catch (error) {
       if (error instanceof Error && error.message === 'credential_state_locked') throw new PilotCriticUnavailable('provider_busy');
@@ -84,6 +91,15 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     if (!pending.every(record => record.released)) throw new PilotCriticUnavailable('provider_quarantined');
     return runtime;
   };
+  return { forbidden, profile, reconcile };
+}
+
+configurePilotPlanning(host => permitted('planning_services', async () => {
+  const config = settings.parse(process.env);
+  const custody = host.custody;
+  requirePilot(custody, 'pilot_critic_runtime');
+  const { forbidden, profile, reconcile } = await createPilotCriticRuntime(host.scope, custody,
+    { tokenFile: config.G5_PILOT_CLAUDE_TOKEN });
   const gate = config.G5_PILOT_GATE_FILE;
   const enabled = async () => Boolean(gate && await pilotOwnerGateOpen(gate, forbidden).catch(() => false));
   const keyId = config.G5_PILOT_ARTIFACT_KEY_ID;

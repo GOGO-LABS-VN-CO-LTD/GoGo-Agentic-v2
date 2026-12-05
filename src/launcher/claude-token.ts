@@ -10,6 +10,9 @@ const MAX_TOKEN_FILE_BYTES = 4096;
 export const CREDENTIAL_DIRECTORY = '/run/turn-login';
 export const PROVIDER_AUTH_MOUNT = `${CREDENTIAL_DIRECTORY}/provider-auth`;
 export const CLAUDE_TOKEN_MOUNT = `${CREDENTIAL_DIRECTORY}/provider-token`;
+export function isCustodyCanaryMarker(value: string) {
+  return value.length === 'g5-custody-canary-'.length + 64 && /^g5-custody-canary-[0-9a-fA-F]{64}$/u.test(value);
+}
 
 export function isClaudeTokenFile(stat: Stats, uid: number | undefined) {
   return stat.isFile() && uid !== 0 && stat.uid === uid && (stat.mode & 0o7777) === 0o600
@@ -44,7 +47,7 @@ export function readPilotClaudeToken(file: string, forbiddenRoots: readonly stri
   } catch { throw new Error('unsafe_provider_login'); }
 }
 
-export function readClaudeToken(file: string, verify?: (stat: Stats) => void) {
+export function readClaudeToken(file: string, verify?: (stat: Stats) => void, mode: 'provider' | 'canary' = 'provider') {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const buffer = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
   try {
@@ -57,8 +60,10 @@ export function readClaudeToken(file: string, verify?: (stat: Stats) => void) {
       if (!count) break;
       size += count;
     }
-    const token = buffer.toString('latin1', 0, size).replace(/\r?\n$/, '');
-    if (size > MAX_TOKEN_FILE_BYTES || token.length < MIN_TOKEN_BYTES || /[^!-~]/.test(token)) {
+    const raw = buffer.toString('latin1', 0, size);
+    const token = mode === 'canary' ? raw : raw.replace(/\r?\n$/, '');
+    if (size > MAX_TOKEN_FILE_BYTES || token.length < MIN_TOKEN_BYTES || /[^!-~]/.test(token)
+        || isCustodyCanaryMarker(token) !== (mode === 'canary')) {
       throw new Error('unsafe_provider_login');
     }
     return token;

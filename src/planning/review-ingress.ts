@@ -9,7 +9,7 @@ import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import type { OperationId } from '../contracts/policy.ts';
 import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../contracts/scope.ts';
-import { deliverNext, findGoalHead, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
+import { deliverNext, findGoalHead, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalHead, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
@@ -113,10 +113,12 @@ export class OwnerReview {
 
   telegramCatalog(context: TenantContext, path: GoalPath, source: TelegramCatalogRead, teamText?: string) {
     return this.#readStatus(context, path, async sql => {
-      const { goal, head } = await this.#ownedGoal(sql, context, path);
+      const goal = await readGoalOwner(sql, path);
       if (!context.telegram || !sameGoal(goal.path, path) || goal.environmentId !== source.environmentId
           || goal.environmentId !== tenantBinding(sql)?.deployment?.environmentId) throw new TelegramSenderDenied();
-      if (source.binding) await lockTelegramBinding(sql, source.binding, context.telegram, path);
+      if (!sameSubject(goal.owner, context.principal.subject)) return deny('goal_owner_required');
+      if (source.binding) await lockTelegramBinding(sql, source.binding, context.telegram, path, 'read');
+      const head = await readGoalHead(sql, path, source.environmentId);
       if (teamText !== undefined) return teamText;
 
       const phase = intakeCancelled(head) ? 'cancelled' : head.workflow_phase ?? 'intake';

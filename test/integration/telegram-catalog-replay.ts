@@ -1,27 +1,46 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import { planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { stopEvidence } from '../../src/contracts/execution.ts';
+import type { StopResult } from '../../src/contracts/execution.ts';
 import type { TelegramAddress } from '../../src/contracts/identity.ts';
 import { deny, sameGoal } from '../../src/contracts/scope.ts';
-import type { Product } from '../../src/contracts/scope.ts';
+import type { GoalPath, Product } from '../../src/contracts/scope.ts';
+import { telegramOnce } from '../../src/entry/telegram.ts';
+import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
+import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
+import { createLinkedWorktree, TrustedWorkspaceRegistry, workspaceEntry } from '../../src/execution/internal/worktrees.ts';
+import type { WorkspaceBinding } from '../../src/execution/internal/worktrees.ts';
 import { Commands } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
-import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
+import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { TelegramReplay } from '../../src/planning/telegram-replay.ts';
 import { gogo, isolation, model, organization, personal, planAuthority, planningMetadata, productB, task } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { address, v1ReviewCommand, v1ReviewRef } from '../fixtures/telegram-review.ts';
-import { fixtureDeployment, provision, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { seedTelegramBinding, seedTelegramPollOperator } from './telegram-long-poll.ts';
 
 const receivingBot = { ...address, botId: '1002' };
 const target = { scope: gogo, goalId: 'g4-telegram-catalog' };
 const otherTarget = { scope: gogo, goalId: 'g4-telegram-catalog-other' };
 const owner = { actorId: 'telegram-catalog-owner', principalId: 'telegram-catalog-owner' };
 const sessionId = 'verified-catalog-owner';
+const otherTopic = Number(receivingBot.topicId) + 2;
+const ownerSession = (scope: Product) => createTrustedAdapter(() => ({
+  version: 1, channel: 'gogo_telegram', scopeEpoch: 1, sessionId, boundScope: scope,
+  authenticatedActorId: owner.actorId, selectedPrincipal: { version: 1, scope, role: 'owner', subject: owner },
+  telegram: receivingBot,
+}), scope)(null);
 const envelope = (text: string, updateId = 201, overrides: Partial<typeof v1ReviewCommand.message> = {}) => ({
   update_id: updateId,
   message: { ...v1ReviewCommand.message, message_id: updateId, text, ...overrides },
@@ -35,9 +54,9 @@ const roles = [
   { id: 'release-manager', kind: 'release', bot: { botId: '1005', username: 'ReleaseBot' } },
 ] as const;
 const provisioned = ['ai-engineer', 'business-analyst', 'data-engineer', 'database-engineer', 'devops-engineer',
-  'frontend-engineer', 'mobile-engineer', 'qa-engineer', 'security-engineer', 'tech-lead'];
-const staffingPending = ['delivery-manager', 'product-designer', 'product-manager', 'product-owner', 'solution-architect',
-  'support-engineer', 'technical-writer', 'test-automation-engineer', 'ui-engineer', 'ux-researcher', 'ux-writer'];
+  'frontend-engineer', 'mobile-engineer', 'qa-engineer', 'security-engineer', 'solution-architect'];
+const staffingPending = ['delivery-manager', 'product-designer', 'product-manager', 'product-owner', 'sre-engineer',
+  'support-engineer', 'tech-lead', 'technical-writer', 'test-automation-engineer', 'ui-engineer', 'ux-researcher'];
 const roster = { product: gogo, roles: [...roles,
   ...provisioned.map((id, n) => ({ id, kind: 'specialist' as const, bot: { botId: String(1100 + n), username: id.replaceAll('-', '_') + '_bot' } })),
   ...staffingPending.map(id => ({ id, kind: 'specialist' as const })),
@@ -77,12 +96,8 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     }
     for (const scope of [gogo, productB]) {
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$2,'owner',1,ARRAY['command','owner-review']::v2.id[],ARRAY['command','goal_read'])`, [scopeKey(scope), owner.actorId]);
-      const session = createTrustedAdapter(() => ({
-        version: 1, channel: 'gogo_telegram', scopeEpoch: 1, sessionId, boundScope: scope,
-        authenticatedActorId: owner.actorId, selectedPrincipal: { version: 1, scope, role: 'owner', subject: owner },
-        telegram: receivingBot,
-      }), scope)(null);
+        VALUES ($1,$2,$2,'owner',1,ARRAY['owner-review']::v2.id[],ARRAY['goal_read'])`, [scopeKey(scope), owner.actorId]);
+      const session = ownerSession(scope);
       await seedFixtureIdentity(sql, session);
       if (scope === gogo) {
         for (const path of [target, otherTarget]) {
@@ -104,8 +119,10 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
         [...keys, owner.principalId, owner.actorId, goal]);
       await sql.query('INSERT INTO v2.goal_heads (scope_id,goal_id,scope_epoch) VALUES ($1,$2,1)', keys);
     }
+  });
+  const addPlan = (goal: GoalPath, planId: string) => withConnection(admin, async sql => {
     const base = planAuthority().plan;
-    const path = { ...otherTarget, planId: 'other-plan' };
+    const path = { ...goal, planId };
     const tasks = [{ ...task, path: { ...path, taskId: task.path.taskId } }];
     const plan = { ...base, path, requestedBy: owner, scopeEpoch: 1, tasks,
       planning: planningMetadata({ ...base, requestedBy: owner, tasks }, fixtureDeployment.environmentId) };
@@ -114,12 +131,19 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
       VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...keys, plan.revision, planDigest(plan), plan, planBytes(plan)]);
     await sql.query('INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id) VALUES ($1,$2,$3,$4)', [...keys, task.path.taskId]);
     await sql.query('UPDATE v2.goal_heads SET plan_id=$3 WHERE (scope_id,goal_id)=($1,$2)', keys);
-    const run = { ...tasks[0]!.path, executionRunId: 'catalog-run' };
-    await sql.query('INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body) VALUES ($1,$2,$3,$4,$5,$6)',
-      [...keys, run.taskId, run.executionRunId, { version: 1, path: run, agentId: 'catalog-agent', planDigest: planDigest(plan),
-        scopeEpoch: 1, leaseEpoch: 1, state: 'running', sessionId, isolation, invocationId: 'catalog-invocation',
-        fixRoundId: null, requestedModel: model, servedModel: null }]);
+    return plan;
   });
+  const addRun = async (sql: Sql, plan: Awaited<ReturnType<typeof addPlan>>, executionRunId: string, leaseEpoch: number) => {
+    const run = { ...plan.tasks[0]!.path, executionRunId };
+    await sql.query('INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body) VALUES ($1,$2,$3,$4,$5,$6)',
+      [scopeKey(gogo), run.goalId, run.planId, run.taskId, run.executionRunId,
+        { version: 1, path: run, agentId: 'catalog-agent', planDigest: planDigest(plan),
+          scopeEpoch: 1, leaseEpoch, state: 'running', sessionId, isolation, invocationId: 'catalog-invocation',
+          fixRoundId: null, requestedModel: model, servedModel: null }]);
+    return run;
+  };
+  const otherPlan = await addPlan(otherTarget, 'other-plan');
+  const otherRun = await withConnection(admin, sql => addRun(sql, otherPlan, 'catalog-run', 1));
   const brokerFor = (product: Product) => new PrincipalBroker(app, journal, fixtureDeployment,
     (telegram: TelegramAddress) => Promise.resolve({ channel: 'gogo_telegram', externalId: telegram.userId, sessionId, telegram }), product);
   const principals = brokerFor(gogo);
@@ -135,7 +159,7 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     botId: receivingBot.botId, botUsername: 'DevBot', reviewRef: v1ReviewRef, catalogProduct: gogo,
     catalog: { environmentId: fixtureDeployment.environmentId, roster },
     async resolve(sender: TelegramAddress) {
-      const routes = new Map([[receivingBot.topicId, target], [String(Number(receivingBot.topicId) + 2), otherTarget]]);
+      const routes = new Map([[receivingBot.topicId, target], [String(otherTopic), otherTarget]]);
       const path = routes.get(sender.topicId);
       if (sender.chatId !== receivingBot.chatId || !path) return deny('review_topic_mismatch');
       return { context: await principals.resolve(sender, gogo), path };
@@ -196,9 +220,12 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
 
   await t.test('both mention forms and all four receiving role kinds read the bound catalog', async () => {
     const status = `Goal: ${target.goalId}\nGiai đoạn: intake\nPlan: chưa có\nExecution: chưa chạy\nPR: chưa có`;
-    const known = ['GoGo · Team', 'project-manager: @PMBot (bot ID 1003)', 'backend-engineer: @DevBot (bot ID 1002)',
-      'code-reviewer: @ReviewBot (bot ID 1004)', 'release-manager: @ReleaseBot (bot ID 1005)',
-      'delivery-manager: staffing pending', 'AgentManager: @AgentManagerBot (bot ID 1006)'];
+    const inventory = await readFile(new URL('../../docs/parity/v1-parity-inventory.md', import.meta.url), 'utf8');
+    const staffing = inventory.split('## Staffing')[1]!.split('## Unknowns')[0]!;
+    const expectedRoles = [...staffing.matchAll(/^\| ([a-z-]+) \| .* \| (Provisioned|Staffing pending) \|/gmu)]
+      .map(([, id, state]) => [id, state === 'Provisioned' ? 'provisioned' : 'staffing pending']);
+    assert.equal(expectedRoles.filter(([, state]) => state === 'provisioned').length, 14);
+    assert.equal(expectedRoles.filter(([, state]) => state === 'staffing pending').length, 11);
     for (const { bot } of roles) {
       const caller = new TelegramReplay(reviews, { ...source, botId: bot.botId, botUsername: bot.username });
       for (const command of ['status', 'team'] as const) {
@@ -208,16 +235,20 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
           assert.equal(reply.code, `telegram_command_${command}`);
           if (command === 'status') assert.equal(reply.text, status);
           else {
-            const lines = reply.text.split('\n');
-            for (const line of known) assert.ok(lines.includes(line), line);
-            assert.equal(lines.filter(line => line.endsWith('staffing pending')).length, 11);
-            assert.equal(lines.filter(line => line.includes('(bot ID ') && !line.startsWith('AgentManager:')).length, 14);
-            assert.equal(lines.length, 27);
+            const [heading, ...lines] = reply.text.split('\n');
+            assert.equal(heading, 'GoGo · Team');
+            assert.equal(lines.pop(), 'AgentManager: @AgentManagerBot (bot ID 1006)');
+            const actual = lines.map(line => {
+              const match = /^([a-z-]+): (staffing pending|@[A-Za-z][A-Za-z0-9_]* \(bot ID [1-9][0-9]*\))$/u.exec(line);
+              assert.ok(match, line);
+              return [match[1], match[2] === 'staffing pending' ? match[2] : 'provisioned'];
+            });
+            assert.deepEqual(actual.sort(), expectedRoles.sort());
+            for (const { id, bot } of roles) assert.ok(lines.includes(`${id}: @${bot.username} (bot ID ${bot.botId})`), id);
           }
         }
       }
     }
-    const otherTopic = Number(receivingBot.topicId) + 2;
     assert.deepEqual(await replay.dispatch(envelope('/status@DevBot', 310, { message_thread_id: otherTopic })), {
       code: 'telegram_command_status', text: `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\nPR: chưa có`,
     });
@@ -258,5 +289,161 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     for (const text of ['/unknown@DevBot', '/cancel@DevBot', '/help@DevBot status', '/commands@DevBot status', '/goal-review@DevBot']) {
       await assert.rejects(replay.dispatch(envelope(text)), /unsupported_telegram_replay_command/);
     }
+  });
+
+  const verifiedOwner = await resolveFixtureIdentity(app, ownerSession(gogo), journal);
+  await provision(admin, async sql => {
+    await seedTelegramPollOperator(sql, verifiedOwner);
+    await seedTelegramBinding(sql, 'catalog-topic', target, v1ReviewRef, receivingBot);
+    await seedTelegramBinding(sql, 'catalog-other-topic', otherTarget, v1ReviewRef,
+      { ...receivingBot, topicId: String(otherTopic) });
+  });
+  const run = (updates: unknown[], sent: unknown[], publicationLedgerPath?: string) => telegramOnce({
+    pool: app, journal, deployment: { ...fixtureDeployment, telegramProduct: gogo },
+    bot: { botId: receivingBot.botId, username: 'DevBot', tokenRef: '/fixture/telegram/dev' },
+    roleCatalog: roster, senderSessionId: sessionId,
+    ...(publicationLedgerPath && { publicationLedgerPath }),
+    pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
+    authority: {
+      reviewTelegramProduct: gogo,
+      verifyReviewTopic: (_context, path, sender) =>
+        Promise.resolve(sameGoal(path, sender.topicId === receivingBot.topicId ? target : otherTarget)),
+      resolvePlanDigests: () => assert.fail('catalog must not resolve a command plan'),
+      resolveDecision: () => assert.fail('catalog must not resolve a command decision'),
+      resolveReplan: () => assert.fail('catalog must not resolve a replan'),
+    },
+    intake: emptyGoalIntake, grant: (_context, { resource }) =>
+      Promise.resolve({ grantId: resource.resourceId, revision: 1, revokeEpoch: 0 }),
+    transportForBot: () => request => {
+      if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: updates } });
+      sent.push(request.body);
+      return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 123 } } });
+    },
+  });
+
+  await t.test('telegramOnce advances the full catalog batch for an Owner with only goal.read and goal_read', async () => {
+    const sent: unknown[] = [];
+    const updates = [envelope('/status@DevBot', 401), envelope('/team@DevBot', 402),
+      envelope('/run@DevBot', 403)];
+    const batch = await run(updates, sent);
+    assert.deepEqual(batch.dispositions.map(row => 'reply' in row && row.reply && 'code' in row.reply ? row.reply.code : undefined),
+      ['telegram_command_status', 'telegram_command_team', 'telegram_command_pending']);
+    assert.deepEqual(sent, batch.dispositions.map(row => ({
+      chat_id: receivingBot.chatId, message_thread_id: Number(receivingBot.topicId),
+      text: 'reply' in row ? row.reply?.text : undefined,
+    })));
+    const { rows } = await withConnection(admin, sql =>
+      sql.query('SELECT next_offset::int FROM v2.telegram_polls WHERE bot_id=$1', [receivingBot.botId]));
+    assert.equal(rows[0]?.next_offset, 404);
+    assert.deepEqual((await run(updates, sent)).dispositions,
+      updates.map(update => ({ updateId: update.update_id, disposition: 'reply', eventId: null })));
+    assert.equal(sent.length, 3);
+    assert.deepEqual(await read(), before);
+  });
+
+  await t.test('telegramOnce shows a confirmed publisher receipt only in the current Goal attempt', async test => {
+    const directory = await mkdtemp(join(tmpdir(), 'telegram-catalog-publish-'));
+    test.after(() => rm(directory, { recursive: true, force: true }));
+    const repo = join(directory, 'repo');
+    const tenantRoot = join(directory, 'tenant');
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    git(directory, 'clone', '--shared', '--no-checkout', '--quiet', fileURLToPath(new URL('../../', import.meta.url)), repo);
+    git(repo, 'update-ref', 'refs/heads/catalog-base', 'HEAD');
+    await mkdir(tenantRoot);
+    const file = 'README.md';
+    const manifest = workspaceEntry({ scope: gogo, repository: repo, ref: 'catalog-base', tenantRoot,
+      worktreeRoot: join(tenantRoot, 'trees'), allowedPaths: [file], credentialRef: 'catalog-credential' });
+    const binding: WorkspaceBinding = {
+      version: 1, path: otherRun, repositoryId: manifest.repositoryId, canonicalRef: manifest.canonicalRef,
+      baseOid: manifest.baseOid, queueId: 'catalog-queue', worktreeId: manifest.worktreeId, sessionId,
+      credentialRef: manifest.credentialRef, leaseId: 'catalog-lease-1', leaseEpoch: 1, allowedPathsDigest: manifest.allowedPathsDigest,
+    };
+    const root = createLinkedWorktree(repo, manifest, binding);
+    await writeFile(join(root, file), 'Approved catalog fixture change\n');
+    const addLease = async (sql: Sql, lease: WorkspaceBinding, launchIntent: string, state: 'held' | 'released') => {
+      const { path, worktreeId, leaseId, leaseEpoch } = lease;
+      const body = { path, worktreeId, leaseId, epoch: leaseEpoch, scopeEpoch: 1, state, expiresAt: '2999-01-01T00:00:00Z' };
+      await sql.query(`INSERT INTO v2.leases
+        (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body,launch_intent,launch_started)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,$9,$10,$11,$12,true)`,
+      [scopeKey(gogo), path.goalId, path.planId, path.taskId, path.executionRunId, worktreeId, leaseId, leaseEpoch,
+        state, body.expiresAt, body, launchIntent]);
+    };
+
+    const attemptId = 'catalog-attempt-1';
+    await withConnection(admin, sql => addLease(sql, binding, attemptId, 'held'));
+    const timestamp = '2026-12-01T00:00:00Z';
+    const slotNonce = '7734b0eb-93d3-4d2c-99ab-6a0cf06e87c5';
+    const containerId = 'c'.repeat(64);
+    const observation = { attemptId, slotNonce, daemonId: 'fixture-daemon', containerId, exited: true,
+      removed: true, everStarted: true, exitCode: 0, hostProcesses: 0 } as const;
+    const stop: StopResult = { version: 1, outcome: 'verified_stopped', requestedSignal: 'TERM',
+      signalDelivery: 'confirmed', killed: false, observation, evidence: stopEvidence(observation), recordedAt: timestamp,
+      identity: { version: 1, path: otherRun, provider: 'codex', slotNonce, invocationId: 'catalog-invocation',
+        attemptId, sessionId, hostId: 'fixture-host', bootId: '7734b0eb-93d3-4d2c-99ab-6a0cf06e87c5',
+        daemonId: observation.daemonId, containerId, imageId: `sha256:${'d'.repeat(64)}`, startedAt: timestamp,
+        pid: 7, pgid: 7, processStart: '123' } };
+    const store = new SavedWorkStore(join(tenantRoot, 'artifacts'), gogo, new TrustedWorkspaceRegistry([manifest]), {
+      assertCurrent: (candidate, receipt) => { assert.deepEqual(candidate, binding); assert.deepEqual(receipt, stop); },
+    });
+    const ledgerPath = join(directory, 'publish.sqlite');
+    const pull = { number: 272, url: 'https://github.com/fixture/sandbox/pull/272' };
+    let branchHead: string | undefined;
+    let pullCreated = false;
+    const publisher = new SandboxPublisher(ledgerPath, () => Promise.resolve({
+      readRef: ref => Promise.resolve(ref === binding.canonicalRef ? binding.baseOid : branchHead ?? null),
+      findPulls: () => Promise.resolve(pullCreated && branchHead ? [{ ...pull, sha: branchHead }] : []),
+      push: (_root, _ref, _expectedOld, sha) => { branchHead = sha; return Promise.resolve(); },
+      createPull: () => { pullCreated = true; return Promise.resolve(); },
+    }));
+    const runSql = <T>(work: (sql: Sql) => Promise<T>) => withConnection(admin, sql => transaction(sql, work));
+    const receipt = await publisher.publish({
+      binding, attemptId, store, stopped: { root, receipt: stop }, runSql,
+      target: { repositoryId: 1, installationId: 1, owner: 'fixture', repo: 'sandbox' },
+      write: { key: 'catalog-change', file, baseSha: binding.baseOid, baseRef: binding.canonicalRef },
+      assertApproval: () => Promise.resolve(),
+      leases: {
+        withMutation: (_lease, work, _signal, fence) => runSql(async sql => {
+          await fence?.lockGoal(sql);
+          const { rows } = await sql.query('SELECT state FROM v2.leases WHERE scope_id=$1 AND lease_id=$2 FOR UPDATE',
+            [scopeKey(gogo), binding.leaseId]);
+          assert.equal(rows[0]?.state, 'held');
+          return work({ assertHeld: () => Promise.resolve() }, sql);
+        }),
+        recordStop: () => runSql(async sql => {
+          await sql.query(`UPDATE v2.leases SET state='released', body=jsonb_set(body,'{state}','"released"')
+            WHERE scope_id=$1 AND lease_id=$2`, [scopeKey(gogo), binding.leaseId]);
+          return 'released' as const;
+        }),
+      },
+    });
+    assert.match(branchHead ?? '', /^[a-f0-9]{40}$/u);
+    assert.deepEqual(receipt, { status: 'published', ...pull, sha: branchHead });
+
+    const firstPlan = await addPlan(target, 'catalog-independent-plan');
+    await withConnection(admin, sql => addRun(sql, firstPlan, 'catalog-independent-run', 1));
+    const statusLine = async (updateId: number, topic: number) => {
+      const sent: unknown[] = [];
+      const { dispositions: [result] } = await run([envelope('/status@DevBot', updateId, { message_thread_id: topic })], sent, ledgerPath);
+      assert.ok(result && 'reply' in result && result.reply && 'code' in result.reply);
+      assert.equal(result.reply.code, 'telegram_command_status');
+      assert.deepEqual(sent, [{ chat_id: receivingBot.chatId, message_thread_id: topic, text: result.reply.text }]);
+      return result.reply.text;
+    };
+    const prLine = `PR: #${pull.number} ${pull.url} · head ${branchHead}`;
+    assert.equal(await statusLine(404, otherTopic),
+      `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\n${prLine}`);
+    assert.equal(await statusLine(405, Number(receivingBot.topicId)),
+      `Goal: ${target.goalId}\nGiai đoạn: intake\nPlan: catalog-independent-plan · revision 1\nExecution: running\nPR: chưa có`);
+    await runSql(async sql => {
+      const successor = await addRun(sql, otherPlan, 'catalog-successor-run', 2);
+      await addLease(sql, { ...binding, path: successor, leaseId: 'catalog-lease-2', leaseEpoch: 2 }, 'catalog-attempt-2', 'held');
+    });
+    const stamped = await read();
+    assert.equal(stamped?.effect_receipts, 1);
+    assert.equal(await statusLine(406, otherTopic),
+      `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\nPR: chưa có`);
+    assert.deepEqual(await read(), stamped);
   });
 }

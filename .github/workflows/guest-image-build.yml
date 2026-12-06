@@ -68,6 +68,14 @@ jobs:
           EXTRA_LOCK_SHA: ${{ inputs.extra_lock_sha }}
           GH_TOKEN: ${{ github.token }}
         run: bash tools/trusted-admission/guest-image/extra-lock.sh "$EXTRA_LOCK_SHA" "$RUNNER_TEMP/extra-lock"
+      - name: Fetch pinned lifecycle replay baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module -e '
+            import { temporalLifecycleReplayBase } from "./tools/ci-shards.ts";
+            import { fetchPinnedCommit } from "./tools/trusted-admission/github.ts";
+            fetchPinnedCommit(process.cwd(), temporalLifecycleReplayBase);'
       - name: Build the guest image
         env:
           DEFER_GUEST_IMAGE_REPORTS: '1'

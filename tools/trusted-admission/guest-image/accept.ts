@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs, { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { temporalLifecycleReplayBase } from '../../ci-shards.ts';
 import { digest, policySchema, sha } from '../contract.ts';
 import type { Policy } from '../contract.ts';
 import { guestResult, parseGuestFailure, runGuest, systemHost } from '../gate.ts';
@@ -57,14 +58,16 @@ function diagnosticStatus(head: string, status: string) {
 
 export function acceptImage(
   { image, input, roster, host, run = runGuest, now = () => Date.now() }:
-  { image: GuestImage; input: Omit<GuestInput, 'script'>; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
+  { image: GuestImage; input: Omit<GuestInput, 'script'> & { lifecyclePack: Buffer }; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
 ): SlotResult[] {
+  const { lifecyclePack, ...guestInput } = input;
   return roster.map(gate => {
     const started = now();
     let tap: string | undefined;
     let status: string | undefined;
     try {
-      const result = run(image, { ...input, script: gate.script }, host);
+      const pack = gate.slot === 'integration-temporal-lifecycle' ? lifecyclePack : guestInput.pack;
+      const result = run(image, { ...guestInput, pack, script: gate.script }, host);
       tap = result.tap;
       status = result.status;
       guestResult(input.head, gate, result.status, result.tap);
@@ -77,12 +80,12 @@ export function acceptImage(
   });
 }
 
-function packHead(repo: string, expected: string) {
+export function packHead(repo: string, expected: string, replayBase = temporalLifecycleReplayBase) {
   const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD']).toString().trim();
   if (head !== expected) throw new Error('Checked-out HEAD is not the expected develop commit');
-  const pack = execFileSync('git', ['-C', repo, 'pack-objects', '--stdout', '--revs'],
-    { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
-  return { head, pack };
+  const pack = (revisions: string[]) => execFileSync('git', ['-C', repo, 'pack-objects', '--stdout', '--revs'],
+    { input: revisions.join('\n') + '\n', maxBuffer: 64 * 1024 * 1024 });
+  return { head, pack: pack([head]), lifecyclePack: pack([head, replayBase]) };
 }
 
 if (import.meta.main) {
@@ -95,7 +98,7 @@ if (import.meta.main) {
     const input = packHead(resolve(repo), sha.parse(expected));
     // The URL is never fetched: localImageHost answers the download with the built file.
     const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: digest.parse(imageSha256) };
-    const results = acceptImage({ image, input: { head: input.head, pack: input.pack }, roster, host: localImageHost(resolve(qcow2)) });
+    const results = acceptImage({ image, input, roster, host: localImageHost(resolve(qcow2)) });
     mkdirSync(join(resolve(out), 'tap'), { recursive: true });
     for (const result of results) if (result.tap !== undefined) writeFileSync(join(resolve(out), 'tap', `${result.slot}.tap`), result.tap);
     const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed),

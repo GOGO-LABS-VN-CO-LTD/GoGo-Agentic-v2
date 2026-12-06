@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { acceptImage, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
+import { acceptImage, localImageHost, packHead } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
 } from '../../tools/trusted-admission/guest-image/lock.ts';
@@ -241,9 +241,48 @@ const tapFor = (title: string, count: number, requiredCase?: string) => [
   '# skipped 0', '# todo 0', '',
 ].join('\n');
 
+void test('self-acceptance archives the replay baseline only inside the lifecycle guest', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'guest-replay-pack-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd }).toString().trim();
+  const origin = join(dir, 'origin');
+  const repo = join(dir, 'checkout');
+  git(dir, 'init', '-q', origin);
+  const commit = (message: string) => git(origin, '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', message);
+  writeFileSync(join(origin, 'runtime.ts'), 'historical runtime');
+  git(origin, 'add', 'runtime.ts');
+  commit('historical runtime');
+  const baseline = git(origin, 'rev-parse', 'HEAD');
+  git(origin, 'rm', 'runtime.ts');
+  commit('protected head');
+  git(dir, 'clone', '-q', '--no-local', '--depth=1', origin, repo);
+  const head = git(repo, 'rev-parse', 'HEAD');
+  assert.equal(spawnSync('git', ['cat-file', '-e', baseline], { cwd: repo }).status, 1);
+  git(repo, 'fetch', '-q', '--depth=1', 'origin', baseline);
+  const input = packHead(repo, head, baseline);
+  const slots = roster.filter(gate => ['v2', 'integration-temporal-lifecycle'].includes(gate.slot));
+  assert.equal(slots.length, 2);
+  const results = acceptImage({ image, input, roster: slots, host: neverHost, run: (_, guest) => {
+    const slot = slots.find(gate => gate.script === guest.script)!;
+    const checkout = join(dir, slot.slot);
+    git(dir, 'init', '-q', checkout);
+    execFileSync('git', ['index-pack', '--stdin'], { cwd: checkout, input: guest.pack });
+    git(checkout, 'archive', head);
+    if (slot.kind === 'check') {
+      assert.equal(spawnSync('git', ['cat-file', '-e', baseline], { cwd: checkout }).status, 1);
+      return { status: `admission-v1 ${head} 0\n`, tap: '' };
+    }
+    git(checkout, 'archive', baseline, 'runtime.ts');
+    assert.equal(git(checkout, 'show', baseline + ':runtime.ts'), 'historical runtime');
+    return { status: `admission-v1 ${head} 0\n`, tap: tapFor(slot.title, slot.minimum) };
+  } });
+  assert.deepEqual(results.map(result => result.error), [undefined, undefined]);
+});
+
 void test('GOGO-82 self-acceptance runs every roster slot through guestResult and fails on any slot', () => {
   const seen: string[] = [];
-  const results = acceptImage({ image, input: { head, pack: Buffer.from('pack') }, roster, host: neverHost, now: () => 0,
+  const results = acceptImage({ image, input: { head, pack: Buffer.from('pack'), lifecyclePack: Buffer.from('lifecycle') }, roster, host: neverHost, now: () => 0,
     run: (_image, input) => {
       seen.push(input.script);
       const gate = roster.find(entry => entry.script === input.script);
@@ -285,7 +324,7 @@ void test('GOGO-82 self-acceptance records the supervisor failure line only when
     [`admission-v1 ${head} fail:install:1`, 'unrecognized supervisor status'],
   ];
   for (const [status, expected] of cases) {
-    const [passed, failed] = acceptImage({ image, input: { head, pack: Buffer.from('pack') }, roster: [check, tapGate],
+    const [passed, failed] = acceptImage({ image, input: { head, pack: Buffer.from('pack'), lifecyclePack: Buffer.from('lifecycle') }, roster: [check, tapGate],
       host: neverHost, now: () => 0,
       run: (_image, input) => ({ status: input.script === check.script ? `admission-v1 ${head} 0\n` : status, tap: '' }) });
     assert.deepEqual([passed?.passed, passed?.status], [true, undefined]);
@@ -304,7 +343,7 @@ void test('GOGO-82 self-acceptance records the supervisor failure line only when
 void test('GOGO-82 self-acceptance never replays subprocess output in a slot error', () => {
   const [gate] = roster;
   assert.ok(gate);
-  const [result] = acceptImage({ image, input: { head, pack: Buffer.from('pack') }, roster: [gate], host: neverHost,
+  const [result] = acceptImage({ image, input: { head, pack: Buffer.from('pack'), lifecyclePack: Buffer.from('lifecycle') }, roster: [gate], host: neverHost,
     run: () => { throw Object.assign(new Error('qemu printed secret-ish output'), { stderr: 'secret' }); } });
   assert.deepEqual(result && [result.passed, result.error], [false, 'Admission guest host command failed']);
 });

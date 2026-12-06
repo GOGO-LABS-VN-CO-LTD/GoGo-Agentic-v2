@@ -1133,6 +1133,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(new Set(turns.map(item => item.invocation_id)).size, 4);
             assert.equal(new Set(turns.map(item => item.session_id)).size, 4);
             for (const item of turns) z.strictObject({ keyId: id, digest, ciphertext: z.base64() }).parse(item.observation);
+          } else if (mode === 'kill') {
+            const identity = async () => (await query(`SELECT b.goal_id,b.request_id,i.body AS create_receipt,h.workflow_lineage
+              FROM v2.request_bindings b JOIN v2.goal_heads h USING (scope_id,goal_id)
+              JOIN v2.inbox i ON (i.scope_id,i.goal_id,i.command_id)=(b.scope_id,b.goal_id,b.create_command_id)
+              WHERE b.environment_id=$1 AND b.scope_id=$2 AND b.request_namespace='g5-pilot'`, [config.environmentId, key])).rows;
+            const original = await identity();
+            assert.equal(original.length, 1);
+            assert.partialDeepStrictEqual(original[0], { goal_id: path.goalId, request_id: runId,
+              create_receipt: { path: goalPath, sequence: 1 } });
+            z.uuid().parse(original[0]?.workflow_lineage);
+            assert.match(String(await prepare()), /BLOCKED pilot_planning_disabled/u);
+            assert.deepEqual(await identity(), original);
           } else if (mode === 'busy') {
             const retries = await Promise.all([prepare(), prepare()]);
             assert.ok(retries.every(value => /BLOCKED (plan_critique|prepare_in_progress)/u.test(String(value))));

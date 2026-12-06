@@ -301,7 +301,8 @@ export async function waitForPilotFrontend(
     signal.throwIfAborted();
     try {
       const health = await connection.withAbortSignal(signal, () =>
-        connection.withDeadline(Math.min(deadline, Date.now() + 4_000), () => connection.healthService.check({})));
+        connection.withDeadline(Math.min(deadline, Date.now() + 4_000), () =>
+          connection.healthService.check({ service: 'temporal.api.workflowservice.v1.WorkflowService' })));
       signal.throwIfAborted();
       // gRPC health ServingStatus.SERVING.
       if (Number(health.status) === 1) return;

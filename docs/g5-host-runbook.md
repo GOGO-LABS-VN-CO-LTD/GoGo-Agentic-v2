@@ -51,7 +51,8 @@ Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Mỗi run dùng một `G5_PILOT_WINDOW` riêng.
 Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được
 Owner duyệt. Chạy lệnh từ release đã duyệt bằng tài khoản `gogo-runtime` có
-quyền đọc `database.bootstrap`.
+quyền đọc `database.provision` (`g5_provision`). Runtime database cần migration
+`0063_g5_planning_window_readback.sql` để đối chiếu khi retry.
 
 ```sh
 node --import tsx tools/g5-pilot.ts provision-planning-window "$G5_PILOT_CONFIG" "$APPROVED_WINDOW_FILE"
@@ -67,7 +68,7 @@ Lệnh ghi window và enable hai manifest read-only `reasoning-launcher-openrout
 và `reasoning-launcher-claude` trong một transaction với role `v2_provision`.
 Version là `launcher-v1:` nối với `canonicalDigest(window)`. Retry đối chiếu
 điều khoản window, body, digest và enablement của từng manifest. Lệnh rollback
-khi có xung đột. Giữ DSN bootstrap dưới quyền custodian trong lúc provision.
+khi có xung đột.
 
 Trong custody plan đã được Owner duyệt, cấp
 `effect.preplan_read` cho planner, `criticPreplanRead` cho critic và grant

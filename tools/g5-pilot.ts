@@ -225,7 +225,6 @@ export async function provisionPilotPlanningWindow(pool: ConnectionPool,
     ['claude', window.claudeSecretRef],
   ] as const;
   await withConnection(pool, client => transaction(client, async sql => {
-    // The bootstrap login can verify existing window terms. All inserts use v2_provision.
     await sql.query('SET LOCAL ROLE v2_provision');
     const deployment = (await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton')).rows[0];
     requireCheck(deployment?.environment_id === config.environmentId && deployment.policy_digest === config.policyDigest,
@@ -235,11 +234,9 @@ export async function provisionPilotPlanningWindow(pool: ConnectionPool,
       (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
       VALUES ($1,$2,$3,$4,$5,$6,'g3') ON CONFLICT DO NOTHING`, terms);
     if (inserted.rowCount !== 1) {
-      await sql.query('RESET ROLE');
       const existing = await sql.query(`SELECT 1 FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2
         AND starts_at=$3 AND ends_at=$4 AND max_calls=$5 AND openrouter_cap_micros=$6 AND lane='g3'`, terms);
       requireCheck(existing.rowCount === 1, 'planning_window_conflict');
-      await sql.query('SET LOCAL ROLE v2_provision');
     }
     for (const [provider, secretRef] of launchers) {
       const { manifestId, manifestVersion, argumentSchemaVersion, capabilityId, destination } =
@@ -524,11 +521,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     const doctorUrl = await check('doctor_dsn', () => dsn('doctor'));
     requireCheck(appUrl.host === doctorUrl.host && appUrl.pathname === doctorUrl.pathname, 'database_target');
     if (command === 'provision-planning-window') {
-      const adminUrl = await check('bootstrap_dsn', () => dsn('bootstrap'));
-      requireCheck(adminUrl.host === appUrl.host && adminUrl.pathname === appUrl.pathname, 'database_target');
+      const provisionUrl = await check('provision_dsn', () => dsn('provision'));
+      requireCheck(provisionUrl.host === appUrl.host && provisionUrl.pathname === appUrl.pathname, 'database_target');
       const approved = await check('planning_window_input', async () =>
         planningWindowSchema.parse(JSON.parse((await readPilotSecret(args[2]!)).toString())));
-      return await check('planning_window_provision', () => provisionPilotPlanningWindow(pool(adminUrl.href), config, approved));
+      return await check('planning_window_provision', () => provisionPilotPlanningWindow(pool(provisionUrl.href), config, approved));
     }
     const app = pool(appUrl.href, command === 'prepare' ? 3 : command === 'doctor' || command === 'commission' ? 1 : 2);
     if (command === 'doctor') {

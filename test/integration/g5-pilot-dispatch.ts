@@ -452,6 +452,14 @@ export function g5PilotWindowCase(t: TestContext) {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'windows');
 }
 
+export function assertPilotWindowPrepare(result: unknown, window: string, otherWindow: string) {
+  assert.ok(result instanceof Error && 'stderr' in result && typeof result.stderr === 'string', String(result));
+  const lines = result.stderr.split(/\r?\n/u);
+  assert.ok(lines.includes('BLOCKED fixture_planner_reserved'), result.stderr);
+  assert.deepEqual(lines.filter(line => line.startsWith('fixture_cross_window_denied ')),
+    [`fixture_cross_window_denied ${window} → ${otherWindow}`]);
+}
+
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase) {
@@ -739,11 +747,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const result = await invoke([], {
             G5_TEST_PLANNER_CONFIG: runConfig, G5_TEST_RESERVATION_WINDOW: window,
             G5_TEST_CROSS_WINDOW: otherWindow, G5_TEST_RESERVATION_ADMIN_DSN_FILE: config.database.bootstrap,
-          }, 'prepare').catch((error: unknown) => String(error));
+          }, 'prepare').catch((error: unknown) => error);
           const reservations = (await query('SELECT window_id,micros FROM v2.g3_reservations WHERE scope_id=$1 AND invocation_id=$2',
             [key, invocationId])).rows;
-          t.diagnostic(JSON.stringify({ goal: runPath.goalId, window, invocationId, result, reservations }));
-          assert.match(String(result), /BLOCKED fixture_planner_reserved/u);
+          t.diagnostic(JSON.stringify({ goal: runPath.goalId, window, invocationId, result: String(result), reservations }));
+          assertPilotWindowPrepare(result, window, otherWindow);
           assert.deepEqual(reservations, [{ window_id: window, micros }]);
         };
         const snapshotA = async () => ({
@@ -758,21 +766,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const nextConfig = await files.file('g5-dispatch-next.json', JSON.stringify({
           ...config, dispatch: { ...settings, runId: nextRunId },
         }));
-        const provisionRun = async (runConfig: string, approved: typeof approvedA) => {
+        const provisionRun = async (dispatch: typeof settings, approved: typeof approvedA) => {
+          const { app, doctor, provision } = config.database;
+          const runConfig = await files.file('g5-window-provision.json', JSON.stringify({
+            ...config, database: { app, doctor, provision }, dispatch,
+          }));
           const input = await files.file('approved-' + approved.window + '.json', JSON.stringify(approved));
           const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
             files.testPinPath, 'provision-planning-window', runConfig, input], { signal: t.signal });
           assert.deepEqual(JSON.parse(stdout), { scope: config.scope, window: approved.window });
         };
-        await provisionRun(configPath, approvedA);
+        await provisionRun(settings, approvedA);
         const initialA = await snapshotA();
         assert.equal(initialA.window.length, 1);
         assert.equal(initialA.manifests.length, 2);
-        await provisionPilotPlanningWindow(admin, config, approvedA);
-        await assert.rejects(provisionPilotPlanningWindow(admin, config, { ...approvedA, maxCalls: 6 }), /planning_window_conflict/u);
-        await assert.rejects(provisionPilotPlanningWindow(admin, config, { ...approvedA, claudeSecretRef: '/fixtures/changed' }),
+        await provisionRun(settings, approvedA);
+        await assert.rejects(provisionRun(settings, { ...approvedA, maxCalls: 6 }), /planning_window_conflict/u);
+        await assert.rejects(provisionRun(settings, { ...approvedA, claudeSecretRef: '/fixtures/changed' }),
           /planning_manifest_conflict/u);
-        await provisionRun(nextConfig, approvedB);
+        await provisionRun({ ...settings, runId: nextRunId }, approvedB);
         await reserve(path, configPath, windows[0], windows[1]);
         await approveCustody(nextGrants.approval, nextPath, { ...callerGrants, ...nextGrants.callerGrants });
         await delay(Math.max(0, cutover - await dbTime()) + 100, undefined, { signal: t.signal });

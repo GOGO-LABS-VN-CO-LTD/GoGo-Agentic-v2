@@ -566,7 +566,7 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
   })));
   const cuts = [
     ['035', 33], ['036', 34], ['037', 35], ['046', 44], ['052', 50], ['053', 51], ['054', 52],
-    ['055', 53], ['056', 54], ['057', 55], ['058', 56], ['059', 57], ['060', 58], ['061', 59],
+    ['055', 53], ['056', 54], ['057', 55], ['058', 56], ['059', 57], ['060', 58], ['061', 59], ['062', 60], ['063', 61],
   ] as const;
   for (const [cut, length] of cuts) {
     const approved = ledger.slice(0, length);

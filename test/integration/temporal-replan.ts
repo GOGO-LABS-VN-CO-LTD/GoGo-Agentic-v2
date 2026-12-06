@@ -54,6 +54,25 @@ type Abandon = Extract<OwnerControl, { kind: 'abandon' }>;
 type Scenario = 'replan-worker' | 'pending-admission' | 'expired-authorization' | 'expiry-cancel-race'
   | 'terminal-completion' | 'readback-abandon' | 'baseline-history';
 
+function callerGrantId(operation: string, resource: Resource, purpose: string) {
+  return `${operation}/${resource.resourceId}/${purpose}`;
+}
+
+function directGrant(subject: TenantContext['principal']['subject'], operation: OperationId, action: string,
+  purpose: string, resource: Resource) {
+  const grantId = callerGrantId(operation, resource, purpose);
+  return { ...grant(subject, { version: 1, capabilityId: grantId, action, purpose, resource,
+    exportAllowed: false }, grantId, resource.scope), kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
+}
+
+export function goalReadGrants(owner: TenantContext['principal']['subject'], path: GoalPath) {
+  return ['owner-review', 'planning'].map(purpose => directGrant(owner, 'goal.read', 'read', purpose, goalResource(path)));
+}
+
+export function findCallerGrant(grants: readonly Grant[], operation: string, resource: Resource, purpose: string) {
+  return grants.find(candidate => candidate.grantId === callerGrantId(operation, resource, purpose));
+}
+
 export function terminalFailureDecision(path: GoalPath, owner: TenantContext['principal']['subject'], incidentId: string,
   disposition: EvidenceRef) {
   return { kind: 'terminal_failure', path, owner, incidentId, disposition };
@@ -149,21 +168,16 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
   const base = planAuthority().plan;
   const planResource = { scope, kind: 'plan', resourceId: parentPath.planId } as const;
   const approvalResource = (plan: typeof parentPath) => ({ ...plan, kind: 'approval', resourceId: plan.planId, taskId: null } as const);
-  const directGrant = (context: typeof ownerContext, operation: OperationId, action: string, purpose: string, resource: Resource) => {
-    const grantId = `${operation}/${resource.resourceId}`;
-    return { ...grant(context.principal.subject, { version: 1, capabilityId: grantId, action, purpose, resource,
-      exportAllowed: false }, grantId, scope), kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z' };
-  };
-  const publishGrant = directGrant(workerContext, 'plan.publish', 'publish', 'planning', planResource);
-  const replanGrant = directGrant(workerContext, 'replan.apply', 'apply_replan', 'planning', planResource);
+  const publishGrant = directGrant(service, 'plan.publish', 'publish', 'planning', planResource);
+  const replanGrant = directGrant(service, 'replan.apply', 'apply_replan', 'planning', planResource);
   const callerGrants = [
-    directGrant(ownerContext, 'goal.create', 'create', 'planning', goalResource(path)),
-    directGrant(ownerContext, 'goal.read', 'read', 'owner-review', goalResource(path)),
+    directGrant(owner, 'goal.create', 'create', 'planning', goalResource(path)),
+    ...goalReadGrants(owner, path),
     publishGrant, replanGrant,
-    ...(lifecycle ? [directGrant(ownerContext, 'goal.control.owner', 'control', 'execution', goalResource(path))] : []),
+    ...(lifecycle ? [directGrant(owner, 'goal.control.owner', 'control', 'execution', goalResource(path))] : []),
     ...[parentPath, successorPath].flatMap(plan => [
-      directGrant(ownerContext, 'owner_review.open', 'open', 'owner-review', approvalResource(plan)),
-      directGrant(ownerContext, 'owner_review.respond', 'respond', 'owner-review', approvalResource(plan)),
+      directGrant(owner, 'owner_review.open', 'open', 'owner-review', approvalResource(plan)),
+      directGrant(owner, 'owner_review.respond', 'respond', 'owner-review', approvalResource(plan)),
     ]),
   ];
   const decisionGrant = (plan: typeof parentPath, action: 'approve' | 'reject') => ({
@@ -180,8 +194,8 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
   const grantReference = ({ grantId, revision, revokeEpoch }: Grant) => ({ grantId, revision, revokeEpoch });
   const policy: IngressPolicy = {
     gate: new PolicyGate(principals),
-    grant: (_context, { operation, resource }) => {
-      const entry = callerGrants.find(candidate => candidate.grantId === `${operation}/${resource.resourceId}`);
+    grant: (_context, { operation, resource, purpose }) => {
+      const entry = findCallerGrant(callerGrants, operation, resource, purpose);
       return Promise.resolve(entry && grantReference(entry));
     },
   };

@@ -36,14 +36,14 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, REDRIVE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, evidence, hash, model, planAuthority, productB } from '../contracts/fixtures.ts';
+import { gogo, owner, evidence, hash, model, planAuthority, productB } from '../contracts/fixtures.ts';
 import { challenger, fixtureAuthor, fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   pathFor, question, retryScope, seedFixture,
 } from './temporal-fixture.ts';
 import { historyFromJSON, payloadToJSON } from '@temporalio/common/proto-utils';
-import { processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
+import { findCallerGrant, goalReadGrants, processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
@@ -64,6 +64,17 @@ for (const [name, build] of [
     assert.partialDeepStrictEqual(hostConfig, { NanoCpus: 1_000_000_000, Memory: 1_073_741_824 });
   });
 }
+
+void test('#377 status and Owner review have distinct purpose-bound goal.read grants', () => {
+  const path = pathFor('purpose-bound-reads');
+  const grants = goalReadGrants(owner, path);
+  const resource = { scope: path.scope, kind: 'goal', resourceId: path.goalId } as const;
+  for (const purpose of ['planning', 'owner-review']) {
+    assert.equal(findCallerGrant(grants, 'goal.read', resource, purpose)?.capability.purpose, purpose);
+  }
+  assert.equal(findCallerGrant(grants, 'goal.read', resource, 'execution'), undefined);
+  assert.equal(new Set(grants.map(entry => entry.grantId)).size, 2);
+});
 
 void test('duplicate wake waits for the Workflow Task consuming the idle poll', () => {
   const result = (kind: string) => ({ payloads: [payloadToJSON(defaultPayloadConverter.toPayload({ kind }))] });

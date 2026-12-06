@@ -1,15 +1,19 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { readFile, writeFile } from 'node:fs/promises';
 import { defaultPayloadConverter } from '@temporalio/common';
-import type { Client, WorkflowHandle } from '@temporalio/client';
+import { historyFromJSON, historyToJSON } from '@temporalio/common/proto-utils';
+import { Client } from '@temporalio/client';
+import type { WorkflowHandle } from '@temporalio/client';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import { planDigest } from '../../src/contracts/digests.ts';
 import { ApprovalSchema } from '../../src/contracts/domain.ts';
 import type { PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import type { OperationId } from '../../src/contracts/policy.ts';
-import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { Commands, databaseTime, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
@@ -59,11 +63,14 @@ export function processedDuplicateWake(events: HistoryEvents): boolean {
 }
 
 export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool, client: Client, address: string,
-  stateAt: StateAt, waitFor: WaitFor) {
-  const [{ NativeConnection, Worker }, { createGoalWorker, workflowsPath }] = await Promise.all([
+  stateAt: StateAt, waitFor: WaitFor, scenario: 'replan-worker' | 'pending-admission' | 'expired-authorization' | 'terminal-completion' = 'replan-worker') {
+  const [{ bundleWorkflowCode, NativeConnection, Worker }, { goalWorkerOptions, workflowsPath }] = await Promise.all([
     import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
   ]);
-  const scope = { ...gogo, productId: 'replan-worker' };
+  const pauseBeforeAdmission = scenario === 'pending-admission';
+  const expireBeforeAdmission = scenario === 'expired-authorization';
+  const lifecycle = scenario !== 'replan-worker';
+  const scope = { ...gogo, productId: scenario };
   const path = { scope, goalId: 'owner-replan' };
   const parentPath = { ...path, planId: 'plan-a' };
   const successorPath = { ...path, planId: 'plan-b' };
@@ -89,6 +96,7 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
     directGrant(ownerContext, 'goal.create', 'create', 'planning', goalResource(path)),
     directGrant(ownerContext, 'goal.read', 'read', 'owner-review', goalResource(path)),
     publishGrant, replanGrant,
+    ...(lifecycle ? [directGrant(ownerContext, 'goal.control.owner', 'control', 'execution', goalResource(path))] : []),
     ...[parentPath, successorPath].flatMap(plan => [
       directGrant(ownerContext, 'owner_review.open', 'open', 'owner-review', approvalResource(plan)),
       directGrant(ownerContext, 'owner_review.respond', 'respond', 'owner-review', approvalResource(plan)),
@@ -99,10 +107,11 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
     'replan-worker-' + plan.planId + '-' + action, scope), kind: 'direct' as const, expiresAt: '2999-01-01T00:00:00Z',
   });
   const rejectGrant = decisionGrant(parentPath, 'reject');
-  const approveGrant = decisionGrant(successorPath, 'approve');
+  let approveGrant = decisionGrant(lifecycle ? parentPath : successorPath, 'approve');
   await provision(admin, async sql => {
     await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['planning','owner-review']::v2.id[] WHERE scope_id=$1`, [keys[0]]);
-    for (const entry of [...callerGrants, rejectGrant, approveGrant]) await storeGrant(sql, entry, ownerContext);
+    const decisionGrants = expireBeforeAdmission ? [rejectGrant] : [rejectGrant, approveGrant];
+    for (const entry of [...callerGrants, ...decisionGrants]) await storeGrant(sql, entry, ownerContext);
   });
   const grantReference = ({ grantId, revision, revokeEpoch }: Grant) => ({ grantId, revision, revokeEpoch });
   const policy: IngressPolicy = {
@@ -135,6 +144,12 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       return Promise.resolve(permissions(entry));
     },
     authorizeAdmission: () => Promise.resolve(approveGrant),
+    ...(lifecycle && { async reconcileLifecycle(_context, target, control) {
+      if (control.evidence.digest !== sources?.refs[0]?.ref.digest) return false;
+      assert.deepEqual(target, path);
+      await withConnection(admin, sql => requireReplanReconciliation(sql, target));
+      return true;
+    } }),
     reviewExecution: () => Promise.resolve('eligible'),
     reconcileAdmission: async context => {
       assert.equal(context, workerContext);
@@ -192,8 +207,30 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
   const connection = await NativeConnection.connect({ address });
   try {
     const order = new GoalOrder(broker, workerContext, scope, commands);
-    const worker = await createGoalWorker({ connection, namespace, environmentId, scope, order,
+    let admissionReached = false;
+    let releaseAdmission = () => {};
+    const admissionGate = new Promise<void>(resolve => { releaseAdmission = resolve; });
+    if (pauseBeforeAdmission || expireBeforeAdmission) {
+      const admit = order.recoveryAdmit.bind(order);
+      order.recoveryAdmit = async anchor => {
+        admissionReached = true;
+        await admissionGate;
+        return admit(anchor);
+      };
+    }
+    const options = goalWorkerOptions({ connection, namespace, environmentId, scope, order,
       buildId: 'replan-worker', notifyWorkflow: () => Promise.resolve() });
+    const workflowBundle = expireBeforeAdmission ? await bundleWorkflowCode({ workflowsPath,
+      workflowInterceptorModules: [fileURLToPath(new URL('../temporal/force-rollover.ts', import.meta.url))] }) : undefined;
+    if (workflowBundle) delete options.workflowsPath;
+    const workerOptions = { ...options, ...(workflowBundle && { workflowBundle }) };
+    const worker = await Worker.create(workerOptions);
+    const afterRestart = async (verify: () => Promise<void>) => {
+      worker.shutdown();
+      await waitFor(t.signal, 'first control worker stops', () => Promise.resolve(worker.getState() === 'STOPPED' || null));
+      const replacement = await Worker.create({ ...workerOptions, buildId: 'replan-worker-restarted' });
+      await replacement.runUntil(verify);
+    };
     await worker.runUntil(async () => {
       const created = await ingress.submit(ownerContext, { ...fields(path, 'create', 0), kind: 'create_goal',
         goal: { ...goalFor(path), environmentId } });
@@ -225,6 +262,199 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       assert.equal(published.delivery, 'sent');
       await stateAt(run, state => state.cursor.sequence === published.event.sequence, 'publish A');
       const reviewA = await reviews.open(ownerContext, path);
+      if (expireBeforeAdmission) {
+        await provision(admin, async sql => {
+          const now = Date.parse(await databaseTime(sql));
+          approveGrant = { ...approveGrant, expiresAt: new Date(now + 10_000).toISOString() };
+          await storeGrant(sql, approveGrant, ownerContext);
+        });
+        const approved = await signed('approve', reviewA.reviewId, hashA);
+        try {
+          await waitFor(t.signal, 'PG clock passes the granted expiry', () => withConnection(admin, async sql =>
+            Date.parse(await databaseTime(sql)) >= Date.parse(approveGrant.expiresAt) || null));
+        } finally {
+          releaseAdmission();
+        }
+        const reason = 'GOAL_AUTHORIZATION_EXPIRED';
+        const wait = await stateAt(run, state => state.recovery?.incident?.reason === reason && !!state.recovery.incident.notice,
+          'authority-confirmed expiry wait');
+        const status = await ingress.status(ownerContext, path);
+        const generation = status.authorizationWait?.generation ?? assert.fail('missing committed wait generation');
+        const incidentId = wait.recovery?.incident?.id ?? assert.fail('missing incident');
+        assert.equal(generation, wait.recovery?.generation);
+        const beforeRollover = await run.describe();
+        await run.signal(WAKE_SIGNAL, -1);
+        const afterRollover = await waitFor(t.signal, 'continue-as-new while waiting for authorization', async () => {
+          const runInfo = await run.describe();
+          return runInfo.runId === beforeRollover.runId ? null : runInfo;
+        });
+        assert.equal(afterRollover.workflowId, beforeRollover.workflowId);
+        const carried = await stateAt(run, state => state.recovery?.incident?.id === incidentId, 'restore the same wait');
+        assert.deepEqual(carried.cursor, wait.cursor);
+        assert.equal(carried.recovery?.generation, generation);
+        assert.deepEqual((await ingress.status(ownerContext, path)).authorizationWait, status.authorizationWait);
+        assert.ok(workflowBundle);
+        await Worker.runReplayHistory({ workflowBundle }, await client.workflow.getHandle(run.workflowId, beforeRollover.runId).fetchHistory());
+        assert.equal(status.admissionOpen, false);
+        await run.signal(WAKE_SIGNAL, status.commandRevision + 1);
+        await assertClosed();
+
+        const resume = (id: string, expectedGeneration = generation) => ({
+          ...fields(path, id, status.commandRevision), kind: 'goal_control',
+          control: { kind: 'resume_blocked', blockId: incidentId, expectedGeneration, evidence: input.ref },
+        });
+        await assert.rejects(ingress.submit(ownerContext, resume('stale-generation', generation + 1)), /stale_goal_recovery_generation/);
+        const lostWake = new Client({ connection: client.connection, namespace, interceptors: { workflow: [{
+          signalWithStart() { return Promise.reject(new Error('injected failure after command commit')); },
+        }] } });
+        const withoutWake = new GoalIngress(broker, commands, lostWake, environmentId, policy);
+        const contenders = [resume('renew-a'), resume('renew-b')];
+        const settled = await Promise.allSettled(contenders.map(command => withoutWake.submit(ownerContext, command)));
+        const winners = settled.flatMap((result, index) => result.status === 'fulfilled' ? [{ result: result.value, index }] : []);
+        assert.equal(winners.length, 1);
+        const loser = settled.find(result => result.status === 'rejected');
+        assert.match(String(loser?.reason), /revision_conflict|stale_goal_recovery_generation|workflow_block_mismatch/);
+        const { result, index } = winners[0]!;
+        assert.equal(result.delivery, 'pending');
+        const command = contenders[index]!;
+        const replayed = await ingress.submit(ownerContext, command);
+        assert.deepEqual(replayed.event, result.event);
+        await assert.rejects(ingress.submit(ownerContext, { ...command,
+          control: { ...command.control, expectedGeneration: generation + 1 } }));
+        const { rows } = await withConnection(admin, sql => sql.query(`
+          SELECT i.command_id, o.sequence, a.reference_digest
+          FROM v2.inbox i JOIN v2.outbox o USING (scope_id,goal_id,command_id)
+          JOIN v2.audit a USING (scope_id,goal_id,command_id,sequence)
+          WHERE (i.scope_id,i.goal_id)=($1,$2) AND o.workflow_control->>'kind'='resume_blocked'`, keys));
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0]?.command_id, command.commandId);
+        assert.equal(Number(rows[0]?.sequence), result.event.sequence);
+        assert.equal(rows[0]?.reference_digest, result.event.reference.digest);
+
+        const waitingAgain = await stateAt(run, state => state.recovery?.incident?.reason === reason
+          && state.recovery.generation > generation && !!state.recovery.incident.notice, 'revalidate the still expired grant');
+        assert.equal(waitingAgain.admission, false);
+        assert.deepEqual((await ingress.submit(ownerContext, command)).event, result.event);
+        await assertClosed();
+        const [approval, ...extra] = await approvals();
+        assert.deepEqual(extra, []);
+        assert.equal(approval?.approvalId, approved.reference.evidenceId);
+        assert.equal(approval?.planDigest, hashA);
+        const waitingStatus = await ingress.status(ownerContext, path);
+        const cancelCommand = { ...fields(path, 'cancel-while-waiting', waitingStatus.commandRevision),
+          kind: 'goal_control', control: { kind: 'cancel', confirmed: true, reason: input.ref } };
+        const cancelled = await withoutWake.submit(ownerContext, cancelCommand);
+        assert.equal(cancelled.delivery, 'pending');
+        assert.equal((await ingress.status(ownerContext, path)).admissionOpen, false);
+        await afterRestart(async () => {
+          assert.deepEqual((await ingress.submit(ownerContext, cancelCommand)).event, cancelled.event);
+          await run.signal(WAKE_SIGNAL, cancelled.event.sequence);
+          await stateAt(run, state => state.phase === 'cancelling', 'cancel an authorization wait');
+          const finish = { ...fields(path, 'finish-cancel', cancelled.event.sequence), kind: 'goal_control',
+            control: { kind: 'finish_cancel', evidence: input.ref } };
+          const finished = await ingress.submit(ownerContext, finish);
+          await run.result();
+          assert.equal(await ingress.wake(ownerContext, path), 'closed');
+          await assert.rejects(ingress.submit(ownerContext, {
+            ...resume('late-resume'), expectedRevision: finished.event.sequence,
+          }), /goal_terminal/);
+          await assertClosed();
+        });
+        return;
+      }
+      if (pauseBeforeAdmission) {
+        // Shorten the issued ticket's deadline during the offline window.
+        await withConnection(admin, sql => sql.query(`UPDATE v2.owner_reviews
+          SET body=jsonb_set(body,'{expiresAt}',to_jsonb(to_char(clock_timestamp() AT TIME ZONE 'UTC' - interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+          WHERE (scope_id,goal_id,review_id)=($1,$2,$3)`, [...keys, reviewA.reviewId]));
+        await afterRestart(async () => {
+          let stopped;
+          const previouslyWaiting = await ingress.status(ownerContext, path);
+          await stateAt(run, state => state.cursor.sequence === previouslyWaiting.commandRevision, 'restore the existing Owner wait');
+          await assert.rejects(signed('approve', reviewA.reviewId, hashA), /owner_review|expired|policy_sql_recheck_denied/);
+          assert.deepEqual(await approvals(), []);
+          const freshReview = await reviews.open(ownerContext, path);
+          assert.notEqual(freshReview.reviewId, reviewA.reviewId);
+          assert.equal(freshReview.confirmationDigest, hashA);
+          const approved = await signed('approve', freshReview.reviewId, hashA);
+          try {
+            await waitFor(t.signal, 'worker reaches ordered admission', () => Promise.resolve(admissionReached || null));
+            stopped = await ingress.submit(ownerContext, { ...fields(path, 'stop-before-admission', approved.sequence),
+              kind: 'goal_control', control: { kind: 'stop' } });
+            await assertClosed();
+          } finally {
+            releaseAdmission();
+          }
+          await stateAt(run, state => state.phase === 'paused' && state.cursor.sequence === stopped.event.sequence, 'project stop');
+          const command = { ...fields(path, 'resume-pending-admission', stopped.event.sequence), kind: 'goal_control',
+            control: { kind: 'resume', evidence: input.ref } };
+          const resumed = await ingress.submit(ownerContext, command);
+          await stateAt(run, state => state.cursor.sequence >= resumed.event.sequence && !state.admission,
+            'consume pending admission after resume');
+          // Capture before the admission assertion so the same case can export
+          // the actual server history on the failing baseline.
+          const history = await run.fetchHistory();
+          const capture = process.env.LC_T2_CAPTURE_HISTORY;
+          if (capture) await writeFile(capture, historyToJSON(history), { flag: 'wx', mode: 0o600 });
+          const [approval, ...extra] = await approvals();
+          assert.deepEqual(extra, []);
+          assert.equal(approval?.approvalId, approved.reference.evidenceId);
+          assert.equal(approval?.planDigest, hashA);
+          assert.deepEqual(await admitted(), [{ kind: 'admitted', approvalId: approval.approvalId }]);
+          assert.deepEqual((await ingress.submit(ownerContext, command)).event, resumed.event);
+          const execution = await ingress.status(ownerContext, path);
+          assert.equal(execution.phase, 'executing');
+          assert.equal(execution.admissionOpen, true);
+          const markers = (history.events ?? []).flatMap(event => {
+            const marker = event.markerRecordedEventAttributes;
+            const payload = marker?.markerName === 'core_patch' && marker.details?.['patch-data']?.payloads?.[0];
+            return payload ? [defaultPayloadConverter.fromPayload<{ id: string }>(payload).id] : [];
+          });
+          assert.ok(markers.includes('v2-resume-pending-admission'));
+          await Worker.runReplayHistory({ workflowsPath }, history);
+          const baseline = process.env.LC_T2_BASE_HISTORY;
+          if (baseline) {
+            const prior = historyFromJSON(JSON.parse(await readFile(baseline, 'utf8')));
+            const commits = (prior.events ?? []).flatMap(event => {
+              const activity = event.activityTaskScheduledEventAttributes;
+              const payload = activity?.activityType?.name === 'commit' && activity.input?.payloads?.[0];
+              return payload ? [defaultPayloadConverter.fromPayload<{ pending: { control: { kind: string } } }>(payload)
+                .pending.control.kind] : [];
+            });
+            assert.deepEqual(commits.filter(kind => ['approve', 'stop', 'resume'].includes(kind)), ['approve', 'stop', 'resume']);
+            await Worker.runReplayHistory({ workflowsPath }, prior);
+          }
+          const abandoned = await ingress.submit(ownerContext, { ...fields(path, 'abandon', execution.commandRevision),
+            kind: 'goal_control', control: { kind: 'abandon', reason: input.ref, evidence: input.ref } });
+          await run.result();
+          const { rows: [terminal] } = await withConnection(admin, sql => sql.query(`
+            SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...keys, abandoned.event.sequence]));
+          assert.deepEqual(terminal?.workflow_control, { kind: 'abandon', reason: input.ref, evidence: input.ref });
+          assert.equal((await ingress.status(ownerContext, path)).phase, 'abandoned');
+          assert.equal((await ingress.status(ownerContext, path)).admissionOpen, false);
+          await assert.rejects(ingress.submit(ownerContext, { ...command, ...fields(path, 'late-resume', abandoned.event.sequence) }),
+            /goal_terminal/);
+          assert.equal(await ingress.wake(ownerContext, path), 'closed');
+        });
+        return;
+      }
+      if (scenario === 'terminal-completion') {
+        const approved = await signed('approve', reviewA.reviewId, hashA);
+        const executing = await stateAt(run, state => state.phase === 'executing' && state.cursor.sequence > approved.sequence,
+          'admit before completion');
+        const verified = await ingress.submit(ownerContext, { ...fields(path, 'verify', executing.cursor.sequence),
+          kind: 'goal_control', control: { kind: 'verify' } });
+        await stateAt(run, state => state.phase === 'verifying', 'project verify');
+        const completed = await ingress.submit(ownerContext, { ...fields(path, 'complete', verified.event.sequence),
+          kind: 'goal_control', control: { kind: 'complete', evidence: input.ref } });
+        await run.result();
+        await assert.rejects(ingress.submit(ownerContext, { ...fields(path, 'late-resume', completed.event.sequence),
+          kind: 'goal_control', control: { kind: 'resume', evidence: input.ref } }), /goal_terminal/);
+        assert.equal(await ingress.wake(ownerContext, path), 'closed');
+        assert.equal((await ingress.status(ownerContext, path)).phase, 'completed');
+        assert.deepEqual(await admitted(), [{ kind: 'admitted', approvalId: approved.reference.evidenceId }]);
+        return;
+      }
       const rejected = await signed('reject', reviewA.reviewId, hashA);
       const replan = await stateAt(run, state => state.cursor.sequence === rejected.sequence, 'reject A');
       t.diagnostic(`reject A workflowSequence=${replan.cursor.sequence} phase=${replan.phase} head=${JSON.stringify(await readHead())}`);
@@ -323,6 +553,6 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       assert.equal((await readHead())?.admission_open, true);
       await Worker.runReplayHistory({ workflowsPath }, replay);
       await run.terminate();
-    });
+    }, { promiseCompletionTimeout: '210 seconds' });
   } finally { await connection.close(); }
 }

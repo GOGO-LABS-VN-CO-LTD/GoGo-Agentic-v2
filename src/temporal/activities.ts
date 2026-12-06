@@ -150,13 +150,14 @@ export function reasoningActivities(order: GoalOrder, run: RunReasoning, checkWo
   async function reason(input: Parameters<ReasoningActivities['reason']>[0]) {
     let possibleClaim = false;
     const outcome = await bounded<Awaited<ReturnType<ReasoningActivities['reason']>> | 'uncertain' | 'deferred'>(async () => {
-      heartbeat();
+      const progress = { cursor: input.cursor, ...(input.turn && { generation: input.turn.generation }) };
+      heartbeat(progress);
       const expectedRevision = (input.trigger ?? input.cursor).sequence;
       const signal = Context.current().cancellationSignal;
       const args = { commandId: `${input.ref.goal}/${expectedRevision}${input.turn ? `/${input.turn.generation}` : ''}`,
         expectedRevision, signal, ...(input.turn ? { turn: input.turn } : {}),
         ...(checkWorkflowDispatch ? { checkWorkflowDispatch } : {}),
-        progress: () => { heartbeat(); signal.throwIfAborted(); } };
+        progress: () => { heartbeat(progress); signal.throwIfAborted(); } };
       if (run.prepare) {
         const candidate = await order.candidate(input);
         if (candidate.status === 'uncertain') return 'uncertain';

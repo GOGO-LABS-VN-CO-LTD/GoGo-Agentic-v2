@@ -37,9 +37,10 @@ before(async () => {
 after(async () => { await creator?.destroy(); });
 
 // Feed the SDK the same activation jobs that carry decoded history events.
-async function start(t: TestContext, legacy: boolean, continuation: Partial<Snapshot> = {}, cancelling = false) {
+async function start(t: TestContext, legacy: boolean, continuation: Partial<Snapshot> = {}, cancelling = false, replayRecovery = false) {
   const snapshot = { ...base, lineage, reasoningQueue: queue, ...continuation };
   if (legacy) delete snapshot.recovery;
+  const replay = legacy || replayRecovery;
   const workflow = await creator.createWorkflow({
     now, randomnessSeed: [1, 2, 3], showStackTraceSources: false,
     info: {
@@ -47,18 +48,19 @@ async function start(t: TestContext, legacy: boolean, continuation: Partial<Snap
       firstExecutionRunId: lineage, originalExecutionRunId: lineage, startTime: new Date(now), runStartTime: new Date(now),
       attempt: 1, taskTimeoutMs: 10_000, historyLength: 1, historySize: 1, continueAsNewSuggested: false,
       targetWorkerDeploymentVersionChanged: false, searchAttributes: {}, typedSearchAttributes: new TypedSearchAttributes(),
-      unsafe: { now: () => now, isReplaying: legacy, isReplayingHistoryEvents: legacy, random: createUnsafeRandomSource(Math.random) },
+      unsafe: { now: () => now, isReplaying: replay, isReplayingHistoryEvents: replay, random: createUnsafeRandomSource(Math.random) },
     },
   });
   t.after(() => workflow.dispose());
   const activate = async (...jobs: Job[]): Promise<Command[]> => {
     const result = await workflow.activate(temporalProto.coresdk.workflow_activation.WorkflowActivation.fromObject({
-      runId: lineage, isReplaying: legacy, timestamp: { seconds: now / 1000 }, jobs,
+      runId: lineage, isReplaying: replay, timestamp: { seconds: now / 1000 }, jobs,
     }));
     assert.ok(result.successful, JSON.stringify(result.failed));
     return [...result.successful.commands ?? []];
   };
-  let commands = await activate(...(legacy ? legacyPatches.map(patchId => ({ notifyHasPatch: { patchId } })) : []),
+  const markers = replayRecovery ? [...legacyPatches, 'v2-goal-recovery-driver'] : legacy ? legacyPatches : [];
+  let commands = await activate(...markers.map(patchId => ({ notifyHasPatch: { patchId } })),
     { initializeWorkflow: { arguments: [payload({ goal: base.goal, reasoningQueue: queue, continuation: snapshot, cancelling })] } });
   const scheduledActivities = new Map<string, number>();
   const rememberActivities = () => {
@@ -256,4 +258,39 @@ void test('recovery workflow rejects malformed Activity replies before advancing
       }
     });
   }
+});
+
+async function resumeAfterApproval(t: TestContext, replayBeforePatch = false) {
+  const run = await start(t, false, {}, false, replayBeforePatch);
+  const commit = async (sequence: number, control: NonNullable<Snapshot['pending']>['control']) => {
+    await run.reply('poll', { kind: 'event', sequence, fingerprint: base.goal, control });
+    await run.reply('commit', { kind: 'ok', cursor: { sequence, token: base.goal } });
+  };
+  await commit(2, { kind: 'plan' });
+  await commit(3, { kind: 'approve' });
+  await commit(4, { kind: 'stop' });
+  const paused = await run.state();
+  assert.equal(paused.phase, 'paused');
+  assert.equal(paused.admission, false);
+  await commit(5, { kind: 'resume' });
+  await run.reply('poll', idle);
+  return { run, commit };
+}
+
+void test('#377 real Goal workflow requests ordered admission after stop and resume', async t => {
+  const { run, commit } = await resumeAfterApproval(t);
+  assert.deepEqual(run.activityNames(), ['recoveryAdmit']);
+  await run.reply('recoveryAdmit', { kind: 'applied', sequence: 6 });
+  await commit(6, { kind: 'admitted' });
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), []);
+  assert.equal((await run.state()).phase, 'executing');
+});
+
+void test('#377 pre-patch recovery history retains the original command sequence', async t => {
+  const { run } = await resumeAfterApproval(t, true);
+  assert.deepEqual(run.activityNames(), []);
+  const state = await run.state();
+  assert.equal(state.phase, 'awaiting_approval');
+  assert.equal(state.admission, false);
 });

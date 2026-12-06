@@ -1,6 +1,6 @@
 import { transitionGoal } from '../contracts/transitions.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { ApprovalSchema, EventSchema } from '../contracts/domain.ts';
+import { ApprovalSchema, EventSchema, GoalStateSchema } from '../contracts/domain.ts';
 import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -10,7 +10,7 @@ import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intake
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
-import { REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
+import { REASONING_RECONCILIATION_REQUIRED, terminal } from './workflows/protocol.ts';
 import type { Anchor, BlockReason, ClaimInspection, ControlActivities, Cursor, GoalRef, HoldOutcome, Incident, NoticeReceipt, OrderedOutcome, Poll, ReasoningActivities, ReasoningAnchor, Step, Turn, WaitRef, WorkflowBlock } from './workflows/protocol.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
 
@@ -185,6 +185,7 @@ export class GoalOrder {
         }, () => ({ kind: 'integrity_failure' }));
       }
       if (operation === 'admit') {
+        if (error.message === 'workflow_approval_grant_expired') return { kind: 'authorization_expired' };
         if (error.message === 'review_execution_blocked') return { kind: 'awaiting_authorization' };
         if (error.message === 'evidence_denied') return { kind: 'disposition_required', reason: 'GOAL_AUTHORITY_REVOKED' };
         if (planReviewErrors.has(error.message)) return { kind: 'disposition_required', reason: 'GOAL_PLAN_REVIEW_REQUIRED' };
@@ -265,8 +266,14 @@ export class GoalOrder {
       const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
         [...goalKey(path), sequence])).rows[0];
       const result = LifecycleRecordSchema.safeParse(row?.workflow_control);
-      if (!result.success || !((result.data.kind === 'resume_blocked' && result.data.blockId === incident.id)
-          || ((result.data.kind === 'resume' || result.data.kind === 'finish_cancel') && incident.mode === 'readback'))) return 'conflict';
+      if (!result.success) return 'conflict';
+      const disposition = result.data;
+      const authorizationWait = incident.reason === 'GOAL_AUTHORIZATION_EXPIRED';
+      const matchesResume = disposition.kind === 'resume_blocked' && disposition.blockId === incident.id
+        && (!authorizationWait || disposition.expectedGeneration === incident.generation);
+      const matchesReadback = incident.mode === 'readback'
+        && (disposition.kind === 'resume' || disposition.kind === 'resume_admission' || disposition.kind === 'finish_cancel');
+      if (!(matchesResume || matchesReadback || (authorizationWait && disposition.kind === 'cancel'))) return 'conflict';
       if (head.workflow_fenced || head.recovery_readback) {
         await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=false,recovery_readback=NULL
           WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)]);
@@ -470,7 +477,7 @@ export async function bindGoal(broker: ConnectionBroker, context: TenantContext,
     const goal = workflowKey(environmentId, path);
     if (head.workflow_key && head.workflow_key !== goal) return deny('workflow_identity_mismatch');
     if (head.intake_digest) return undefined;
-    if (intakeCancelled(head)) return 'closed' as const;
+    if (intakeCancelled(head) || (head.workflow_phase && terminal(GoalStateSchema.parse(head.workflow_phase)))) return 'closed' as const;
     if (!head.workflow_key) await sql.query('UPDATE v2.goal_heads SET workflow_key=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), goal]);
     return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence };
   });

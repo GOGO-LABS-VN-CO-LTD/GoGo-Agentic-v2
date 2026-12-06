@@ -330,6 +330,15 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review',
     st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually));
 
+  await t.test('#377 resume after stop orders the existing Owner approval exactly once',
+    st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually, 'pending-admission'));
+
+  await t.test('#377 confirmed expiry fences admission, accepts one generation and cancels durably',
+    st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually, 'expired-authorization'));
+
+  await t.test('#377 late resume and wake keep the completed Goal terminal',
+    st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually, 'terminal-completion'));
+
   await t.test('Kill after DB transition commit before the response re-drives exactly the recorded turn', async st => {
     const path = pathFor('commit-response');
     const worker = process(st, 'fixture-a', 'kill-after-commit');

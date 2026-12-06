@@ -22,7 +22,7 @@
       "kind": "tap",
       "script": "test:temporal-lifecycle:it",
       "title": "Temporal 1.32.2 and PostgreSQL durable Goal lifecycle",
-      "minimum": 23
+      "minimum": 26
     },
     {
       "slot": "integration-temporal-workflow",

@@ -140,11 +140,14 @@ export class GoalIngress {
     return this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
       const head = await readGoalHead(sql, target, this.environmentId);
       const cancelled = intakeCancelled(head);
+      const authorizationWaiting = head.workflow_fenced && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED'
+        && head.workflow_resume_sequence == null;
       return {
         phase: cancelled ? 'cancelled' : head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
         projectionLag: cancelled ? 0 : head.sequence - head.workflow_sequence, planId: head.plan_id,
         commandRevision: head.revision, admissionOpen: head.admission_open, fenced: head.workflow_fenced,
         blocked: head.workflow_fenced ? head.workflow_block ?? null : null,
+        ...(authorizationWaiting && { authorizationWait: { kind: 'waiting_authorization' as const, generation: head.recovery_generation } }),
       };
     });
   }

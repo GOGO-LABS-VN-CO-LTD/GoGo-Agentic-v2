@@ -10,14 +10,14 @@ export type Control =
   | { kind: 'reassign_handoff'; digest: string; epoch: number; recipientDigest: string }
   | { kind: 'answer' | 'expire'; digest: string; epoch: number }
   | { kind: 'create' | 'approve' | 'admitted' | 'reject' | 'other'
-      | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'resume_blocked'
-      | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'stall' };
+      | 'start_reasoning' | 'start_approved_reasoning' | 'stop' | 'cancel' | 'resume' | 'resume_admission' | 'resume_blocked'
+      | 'finish_cancel' | 'critique' | 'verify' | 'complete' | 'abandon' | 'stall' };
 
 export const REASONING_RECONCILIATION_REQUIRED = 'GOAL_REASONING_RECONCILIATION_REQUIRED';
 export const blockReasons = [
   'GOAL_PLAN_REVIEW_REQUIRED', 'GOAL_SCHEMA_MISMATCH', 'GOAL_INVALID_INPUT', 'GOAL_AUTHORITY_REVOKED', 'GOAL_UNSUPPORTED_REASONING_HISTORY',
   'GOAL_REASONING_FENCED', 'GOAL_PERMANENT_FAILURE', 'GOAL_RETRY_BUDGET_EXHAUSTED', 'GOAL_WORKFLOW_CANCELLED',
-  'GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'GOAL_RESTORE_DIVERGENCE', REASONING_RECONCILIATION_REQUIRED,
+  'GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'GOAL_AUTHORIZATION_EXPIRED', 'GOAL_RESTORE_DIVERGENCE', REASONING_RECONCILIATION_REQUIRED,
 ] as const;
 export type BlockReason = typeof blockReasons[number];
 export type WorkflowBlock = { id: string; reason: BlockReason; generation?: number | undefined;
@@ -80,6 +80,7 @@ export type OrderedOutcome =
   | { kind: 'advanced'; sequence: number }
   | { kind: 'not_due'; eligibleAt: number }
   | { kind: 'awaiting_authorization' }
+  | { kind: 'authorization_expired' }
   | { kind: 'disposition_required'; reason?: 'GOAL_ADMISSION_RECONCILIATION_REQUIRED' | 'GOAL_PLAN_REVIEW_REQUIRED' | 'GOAL_AUTHORITY_REVOKED' }
   | { kind: 'integrity_failure' };
 export type ClaimInspection =
@@ -112,6 +113,7 @@ export type Snapshot = {
   reauthorizeAnswer?: boolean;
   reasoningTrigger?: Cursor | null;
   pausedFrom: Goal['phase'] | null;
+  pausedAdmission?: boolean;
   fence: boolean;
   blocked?: WorkflowBlock | null;
   blockRecorded?: boolean;
@@ -189,7 +191,7 @@ export function terminal(phase: Goal['phase']): boolean {
   return phase === 'cancelled' || phase === 'completed' || phase === 'abandoned';
 }
 
-function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snapshot {
+function propose(state: Snapshot, control: Control, orderedTurns: boolean, retainPendingAdmission: boolean): Snapshot {
   if (terminal(state.phase)) return state;
   const phase = state.phase;
   switch (control.kind) {
@@ -235,6 +237,7 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
       {
         const wait = control.kind === 'material_replan' ? control.wait ?? null : null;
         if (phase === 'paused') return { ...state, wait, pausedFrom: 'replanning', admission: false,
+          ...(retainPendingAdmission && { pausedAdmission: false }),
           ...(wait && { approvedReasoning: false }) };
         return { ...state, phase: wait ? 'waiting_input' : 'replanning', wait, approvedReasoning: false, admission: false, reasoning: false };
       }
@@ -242,20 +245,30 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
     case 'stall':
       return phase === 'paused' || phase === 'cancelling' ? state : {
         ...state, phase: 'paused', admission: false, reasoning: false, pausedFrom: phase,
+        ...(retainPendingAdmission && phase === 'awaiting_approval' && state.admission && { pausedAdmission: true }),
       };
     case 'cancel':
-      return { ...state, phase: 'cancelling', wait: null, admission: false, reasoning: false, pausedFrom: null };
-    case 'resume': {
+      return { ...state, phase: 'cancelling', wait: null, admission: false, reasoning: false, pausedFrom: null,
+        ...(retainPendingAdmission && state.pausedAdmission && { pausedAdmission: false }) };
+    case 'resume':
+    case 'resume_admission': {
       if (phase !== 'paused') return state;
       if (state.wait) return { ...state, phase: 'waiting_input', pausedFrom: null,
         ...(orderedTurns && state.approvedReasoning ? { reauthorizeAnswer: true } : {}) };
       const next = state.pausedFrom ?? 'intake';
       return { ...state, phase: next === 'executing' || next === 'verifying' ? 'awaiting_approval' : next,
-        reasoning: next === 'reasoning', pausedFrom: null, admission: next === 'executing' || next === 'verifying' };
+        reasoning: next === 'reasoning', pausedFrom: null,
+        admission: next === 'executing' || next === 'verifying'
+          || (next === 'awaiting_approval' && (control.kind === 'resume_admission'
+            || (retainPendingAdmission && state.pausedAdmission === true))),
+        ...(retainPendingAdmission && state.pausedAdmission && { pausedAdmission: false }) };
     }
     case 'resume_blocked':
       return { ...state, admission: state.admission || phase === 'executing' || phase === 'verifying',
         ...(state.approvedReasoning && state.wait ? { reauthorizeAnswer: true } : {}) };
+    case 'abandon':
+      return { ...state, phase: 'abandoned', wait: null, admission: false, reasoning: false, pausedFrom: null,
+        ...(state.pausedAdmission && { pausedAdmission: false }) };
     case 'finish_cancel':
       return phase === 'cancelling' ? { ...state, phase: 'cancelled' } : state;
     case 'critique':
@@ -267,8 +280,8 @@ function propose(state: Snapshot, control: Control, orderedTurns: boolean): Snap
   }
 }
 
-export function reduce(state: Snapshot, control: Control, orderedTurns = true): Snapshot {
-  const next = propose(state, control, orderedTurns);
+export function reduce(state: Snapshot, control: Control, orderedTurns = true, retainPendingAdmission = orderedTurns): Snapshot {
+  const next = propose(state, control, orderedTurns, retainPendingAdmission);
   return next.phase === state.phase || goalEdges[state.phase].includes(next.phase) ? next : state;
 }
 

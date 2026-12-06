@@ -19,6 +19,10 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
       skip: !optedIn, timeout: 240_000,
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
+  const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
+  await t.test('#379 ordered admission fences export after Owner grant expiry without renewal', {
+    skip: !optedIn, timeout: 240_000,
+  }, t => g5PilotAdmissionCase(t, 'expired'));
 });
 
 void test('PostgreSQL G5 ordered pilot admission', async t => {

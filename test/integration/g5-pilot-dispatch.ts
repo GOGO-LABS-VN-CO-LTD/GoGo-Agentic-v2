@@ -300,7 +300,7 @@ export const pilotCriticCases = {
 } as const;
 
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
-type AdmissionCase = (typeof pilotAdmissionCases)[number];
+type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
 async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
@@ -340,7 +340,7 @@ async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan
 
 async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config: PilotConfig, admin: ConnectionPool,
   query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>, ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
-  grantId: string) {
+  grantId: string, issueExpiringApproval: () => Promise<void>) {
   const prepared = receipt.parse(await cli('prepare'));
   const path = prepared.taskPath;
   const keys = [scopeKey(path.scope), path.goalId];
@@ -363,6 +363,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     : undefined;
   const card = await review();
   assert.equal(card.planDigest, prepared.planDigest);
+  if (mode === 'expired') await issueExpiringApproval();
   const eventSchema = z.object({ event: z.object({ sequence: revision, reference: z.object({ evidenceId: id }) }) });
   const approved = eventSchema.parse(await cli('approve', ...signCard(card)));
   const approvalId = approved.event.reference.evidenceId;
@@ -440,6 +441,38 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows,
   [{ task_id: path.taskId, approval_id: approvalId, plan_digest: prepared.planDigest,
     scope_epoch: prepared.scopeEpoch, request_id: requestId }]);
+  if (mode === 'expired') {
+    const scopeId = keys[0]!;
+    const snapshot = async () => {
+      const { rows: binding } = await query(`SELECT p.canonical_bytes,p.digest,a.approval_id,a.body AS approval,
+        (SELECT count(*)::int FROM v2.usage_reservations WHERE scope_id=$1) AS reservations,
+        (SELECT count(*)::int FROM v2.execution_bindings WHERE scope_id=$1) AS execution_bindings,
+        (SELECT count(*)::int FROM v2.executions WHERE scope_id=$1) AS executions
+        FROM v2.plan_versions p JOIN v2.approvals a USING (scope_id,goal_id,plan_id)
+        WHERE (p.scope_id,p.goal_id,p.plan_id)=($1,$2,$3)`, [...keys, path.planId]);
+      const { rows: settlements } = await query(`SELECT invocation_id,record_id,body FROM v2.usage_ledger
+        WHERE scope_id=$1 AND kind='settlement' ORDER BY invocation_id,record_id`, [scopeId]);
+      return { binding, settlements, admission: await state() };
+    };
+    const before = await snapshot();
+    assert.equal(before.settlements.length, 5);
+    assert.equal(before.binding.length, 1);
+    assert.partialDeepStrictEqual(before.binding[0], { digest: prepared.planDigest, approval_id: approvalId,
+      reservations: 5, execution_bindings: 0, executions: 0 });
+    for (;;) {
+      const { rows: [grant] } = await query(`SELECT expires_at <= clock_timestamp() AS expired FROM v2.grants
+        WHERE scope_id=$1 AND grant_id=$2 AND revision=$3 AND revoke_epoch=$4`,
+      [scopeId, grantId, committed.authorization.revision, committed.authorization.revokeEpoch]);
+      assert.ok(grant);
+      if (grant.expired === true) break;
+      await delay(200, undefined, { signal: t.signal });
+    }
+    await assert.rejects(cli('export', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId),
+      /BLOCKED attempt_live_grants/u);
+    assert.deepEqual(await snapshot(), before);
+    t.diagnostic('Unsigned resume blocked at export: attempt_live_grants; five settlements and five reservations preserved');
+    return;
+  }
   t.diagnostic(`approve → ${queued ? 'Run → ' : ''}ordered admission → 1 claim (same requestId replay)`);
 }
 
@@ -661,7 +694,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           privileges=privileges || ARRAY['command'] WHERE scope_id=$1 AND actor_id=$2`, [key, owner.subject.actorId]);
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs']::v2.id[],
           privileges=ARRAY['command','dispatch','jobs'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
-        for (const grant of [approval, ...Object.values(callerGrants)]) await storeGrant(sql, grant, reviewer.context);
+        if (admission !== 'expired') await storeGrant(sql, approval, reviewer.context);
+        for (const grant of Object.values(callerGrants)) await storeGrant(sql, grant, reviewer.context);
         if (admission || (planner && await pilotPlannerModuleAvailable())) {
           const { pilotBriefEvidence } = await import('../../src/entry/g5-pilot-planning.ts');
           const artifact = pilotBriefEvidence(path, { runId, content: runId + '\n', file: 'g5-proof.txt', baseSha,
@@ -715,7 +749,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       });
 
       if (admission) {
-        await verifyPilotAdmission(t, admission, config, admin, query, cli, files.ownerKey.privateKey, approval.grantId);
+        await verifyPilotAdmission(t, admission, config, admin, query, cli, files.ownerKey.privateKey, approval.grantId, async () => {
+          const { rows: [clock] } = await query("SELECT clock_timestamp() + interval '45 seconds' AS expires_at", []);
+          const expiresAt = z.date().parse(clock?.expires_at).toISOString();
+          const expiring = { ...approval, expiresAt };
+          await provision(admin, sql => storeGrant(sql, expiring, reviewer.context));
+          await approveCustody(expiring);
+        });
         return;
       }
       if (production) {

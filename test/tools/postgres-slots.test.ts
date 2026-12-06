@@ -34,6 +34,7 @@ const caseNames = [
   '#365 production dispatch and planning: queued',
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
+  '#379 ordered admission fences export after Owner grant expiry without renewal',
 ];
 
 function listCases(script: string) {
@@ -57,6 +58,9 @@ void test('PostgreSQL A and B register each original case exactly once', () => {
     'PostgreSQL G5 cancellation and publication',
     'PostgreSQL G5 ordered pilot admission',
   ]);
+  // TAP writes the parent footer after its direct subtests. CI counts only the first suite in slot B.
+  const countedSuiteEnd = slotB.findIndex(({ depth }) => depth === 0);
+  assert.equal(slotB.slice(0, countedSuiteEnd).filter(({ depth, name }) => depth === 4 && name.startsWith('#379 ')).length, 1);
   const names = [
     ...slotA.filter(({ depth }) => depth === 0),
     ...slotB.filter(({ depth }) => depth === 4),

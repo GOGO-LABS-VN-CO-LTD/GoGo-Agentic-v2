@@ -7,7 +7,7 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
-import { CommandSchema, goalKey, intakeCancelled, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
+import { CommandSchema, goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { Commands } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
@@ -82,9 +82,11 @@ export class GoalIngress {
 
   async submit(context: TenantContext, input: unknown, poll?: TelegramPollUpdate) {
     const command = CommandSchema.parse(input);
-    const event = poll ? await this.commands.executeTelegramReview(context, command, poll, this.environmentId)
-      : await this.commands.execute(context, command, this.environmentId);
-    return { event, delivery: await this.wake(context, command.path).catch(() => 'pending' as const) };
+    const result = !poll && command.kind === 'create_goal' && command.request
+      ? await this.commands.executeCreateRequest(context, command, this.environmentId)
+      : { event: poll ? await this.commands.executeTelegramReview(context, command, poll, this.environmentId)
+        : await this.commands.execute(context, command, this.environmentId) };
+    return { ...result, delivery: await this.wake(context, result.event.path, 'requestReceipt' in result).catch(() => 'pending' as const) };
   }
 
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
@@ -122,8 +124,14 @@ export class GoalIngress {
     }
     if (argv[0] === 'create' && argv.length === 2) {
       const command = CommandSchema.parse(parseJson(argv[1]));
-      if (command.kind !== 'create_goal') return deny('invalid_goal_cli_command');
+      if (command.kind !== 'create_goal' || command.request?.requestNamespace === pilotRequestNamespace) {
+        return deny('invalid_goal_cli_command');
+      }
       writeLine(JSON.stringify(await this.submit(context, command)));
+      return;
+    }
+    if (argv[0] === 'revise' && argv.length === 2) {
+      writeLine(JSON.stringify(await this.commands.reviseRequest(context, parseJson(argv[1]), this.environmentId)));
       return;
     }
     if (argv[0] === 'status' && argv.length === 2) {
@@ -140,7 +148,19 @@ export class GoalIngress {
     return this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
       const head = await readGoalHead(sql, target, this.environmentId);
       const cancelled = intakeCancelled(head);
+      const { rows: aliases } = await sql.query(`SELECT request_id FROM v2.request_bindings
+        WHERE (environment_id,scope_id,goal_id,request_namespace)=($1,$2,$3,$4)`,
+      [this.environmentId, ...goalKey(target), pilotRequestNamespace]);
+      const { rows: claims } = head.plan_id === null ? { rows: [] } : await sql.query(`SELECT request_id,attempt_id
+        FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)
+        AND disposition IN ('active','leased','succeeded') LIMIT 2`, [...goalKey(target), head.plan_id]);
+      const claim = claims.length === 1 ? claims[0] : undefined;
       return {
+        goalId: target.goalId, logicalRunId: opaqueWorkflowId(workflowKey(this.environmentId, target)),
+        legacyPilotRunId: id.nullable().parse(aliases[0]?.request_id ?? null),
+        temporalRunId: head.workflow_lineage ?? null,
+        claimRequestId: id.nullable().parse(claim?.request_id ?? null),
+        attemptId: id.nullable().parse(claim?.attempt_id ?? null),
         phase: cancelled ? 'cancelled' : head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
         projectionLag: cancelled ? 0 : head.sequence - head.workflow_sequence, planId: head.plan_id,
         commandRevision: head.revision, admissionOpen: head.admission_open, fenced: head.workflow_fenced,
@@ -165,8 +185,8 @@ export class GoalIngress {
     return sent;
   }
 
-  async wake(context: TenantContext, path: GoalPath): Promise<'sent' | 'pending' | 'closed'> {
-    const bound = await bindGoal(this.broker, context, path, this.environmentId);
+  async wake(context: TenantContext, path: GoalPath, explicitRequest = false): Promise<'sent' | 'pending' | 'closed'> {
+    const bound = await bindGoal(this.broker, context, path, this.environmentId, explicitRequest);
     if (bound === 'closed') return bound;
     if (!bound) return 'pending';
     const { goal, sequence, notified } = bound;

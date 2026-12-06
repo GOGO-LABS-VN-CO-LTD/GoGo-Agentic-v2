@@ -17,7 +17,7 @@ import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contra
 import { acceptanceEvidence } from '../../src/context/assessment.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { Collected } from '../../src/context/collection.ts';
-import { ApprovalSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
+import { ApprovalSchema, EventSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { PlanTask } from '../../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../../src/contracts/execution.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
@@ -29,7 +29,9 @@ import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.
 import { configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import { workflowKey } from '../../src/persistence/commands.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
+import { PolicyGate } from '../../src/persistence/policy.ts';
+import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
@@ -341,8 +343,14 @@ async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan
 async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config: PilotConfig, admin: ConnectionPool,
   query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>, ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
   grantId: string) {
-  const prepared = receipt.parse(await cli('prepare'));
+  const result = await cli('prepare');
+  const prepared = receipt.parse(result);
   const path = prepared.taskPath;
+  const identity = z.object({ goalId: id, logicalRunId: id, legacyPilotRunId: id, createReceipt: EventSchema }).parse(result);
+  assert.equal(identity.goalId, path.goalId);
+  assert.equal(identity.logicalRunId, opaqueWorkflowId(workflowKey(config.environmentId, path)));
+  assert.equal(identity.legacyPilotRunId, config.dispatch!.runId);
+  assert.equal(identity.createReceipt.path.goalId, path.goalId);
   const keys = [scopeKey(path.scope), path.goalId];
   const state = async () => (await query(`SELECT h.admission_open,h.workflow_phase,
     (SELECT count(*)::int FROM v2.approvals a WHERE (a.scope_id,a.goal_id)=(h.scope_id,h.goal_id)) AS approvals,
@@ -523,6 +531,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       'goal.control.owner': makeGrant('pilot-control', owner.subject, 'control', 'execution', goalResource(goalPath)),
       'goal.create': makeGrant('pilot-create', owner.subject, 'create', 'planning', goalResource(goalPath)),
       'goal.read': makeGrant('pilot-read', owner.subject, 'read', 'owner-review', goalResource(goalPath)),
+      'goal.status': makeGrant('pilot-status', owner.subject, 'read', 'planning', goalResource(goalPath)),
       'plan.publish': makeGrant('pilot-publish', worker.subject, 'publish', 'planning',
         { scope: config.scope, kind: 'plan', resourceId: path.planId }),
       'owner_review.open': makeGrant('pilot-review-open', owner.subject, 'open', 'owner-review', target),
@@ -1053,6 +1062,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         critiquedDigest = planDigest(PlanVersionSchema.parse(await readJson(candidateFile)));
       }
       const prepared = receipt.parse(await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare'));
+      const logicalRunId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
+      const pilotStatus = async () => {
+        const connection = Connection.lazy({ address: temporal.frontendAddress });
+        try {
+          const client = new Client({ connection, namespace });
+          const policy = { gate: new PolicyGate(reviewer.broker), grant: () => Promise.resolve(callerGrants['goal.status']) };
+          const broker = reviewer.broker.transactions;
+          const ingress = new GoalIngress(broker, new Commands(broker, policy, emptyGoalIntake), client, config.environmentId, policy);
+          return { status: await ingress.status(reviewer.context, goalPath),
+            temporalRunId: (await client.workflow.getHandle(logicalRunId).describe()).runId };
+        } finally {
+          await connection.close();
+        }
+      };
+      const beforeClaim = await pilotStatus();
+      assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
+        temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
       if (production) assert.equal(prepared.planDigest, critiquedDigest);
       await files.file('prepared.json', JSON.stringify(prepared));
       assert.deepEqual(receipt.parse(await cli('prepare')), prepared);
@@ -1631,6 +1657,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const first = await pendingB;
         const published = z.object({ status: z.literal('published'), sha: z.string(), number: z.number(), url: z.url() }).parse(first);
         assert.deepEqual(await submitB(), first);
+        const afterClaim = await pilotStatus();
+        assert.partialDeepStrictEqual(afterClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
+          temporalRunId: afterClaim.temporalRunId, claimRequestId: requestB.claimRequestId, attemptId: requestB.attemptId });
         assert.deepEqual((await taskWrites()).rows, [{ executions: 1, leases: 1 }]);
         assert.deepEqual((await query(`SELECT l.run_id,l.lease_id,l.launch_intent FROM v2.leases l
           JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)

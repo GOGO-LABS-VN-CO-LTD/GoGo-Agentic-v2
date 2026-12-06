@@ -5,16 +5,19 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlin
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Client } from '@temporalio/client';
+import type { Client, WorkflowHandle } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
 import { z } from 'zod';
-import { canonicalize, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { EventSchema } from '../../src/contracts/domain.ts';
-import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
+import type { Grant } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { digest } from '../../src/contracts/scope.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import { workflowKey } from '../../src/persistence/commands.ts';
+import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { migrate, postgresPool, scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -22,7 +25,7 @@ import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { WAKE_SIGNAL, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, productB, workspace } from '../contracts/fixtures.ts';
 import type { GoalCliFixtureConfig } from './goal-cli-host.ts';
-import { fixtureDeployment, provision, seedDeployment, storeGrant } from './pg-fixture.ts';
+import { applyHistoricalMigrations, fixtureDeployment, provision, seedDeployment, storeGrant } from './pg-fixture.ts';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const path = { scope: productB, goalId: 'goal-cli-product-b' };
@@ -196,7 +199,7 @@ export default async function load() {
 }
 
 export async function withGoalCliDatabase(host: ConnectionPool, adminUri: string,
-  use: (db: ConnectionPool, uri: (base: string) => string) => Promise<void>) {
+  use: (db: ConnectionPool, uri: (base: string) => string) => Promise<void>, historical = false) {
   const database = 'v2_goal_cli';
   const uri = (base: string) => {
     const url = new URL(base);
@@ -208,7 +211,8 @@ export async function withGoalCliDatabase(host: ConnectionPool, adminUri: string
   try {
     await withConnection(db, sql => sql.query(`GRANT CREATE ON DATABASE v2_goal_cli TO v2_owner;
       GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-    await migrate(db);
+    if (historical) await applyHistoricalMigrations(db, '0062_pilot_critic_turns.sql');
+    else await migrate(db);
     await seedDeployment(db);
     await use(db, uri);
   } finally {
@@ -267,32 +271,191 @@ export async function productBGoalCliCase(db: ConnectionPool, base: BaseConfig,
 }
 
 async function provisionProductB(db: ConnectionPool) {
+  return provisionCliOwner(db, productB, subject, 'fixture-b-ticket', [path.goalId], true);
+}
+
+async function provisionCliOwner(db: ConnectionPool, scope: GoalPath['scope'], identity: typeof subject,
+  ticket: GoalCliFixtureConfig['sessionTicket'], goalIds: readonly string[], defaultGrant = false) {
+  const session = sessions[ticket];
   const context = createTrustedAdapter(() => ({
-    version: 1, channel: 'cli', authenticatedActorId: subject.actorId, boundScope: productB, scopeEpoch: 1, sessionId: 'cli-b-session',
-    selectedPrincipal: { version: 1, scope: productB, subject, role: 'owner' },
+    version: 1, channel: 'cli', authenticatedActorId: identity.actorId, boundScope: scope, scopeEpoch: 1, sessionId: session.sessionId,
+    selectedPrincipal: { version: 1, scope, subject: identity, role: 'owner' },
   }))(null);
-  const grants: Partial<Record<'goal.create' | 'goal.read', GrantRef>> = {};
+  const grants: GoalCliFixtureConfig['grants'] = {};
   await provision(db, async sql => {
-    for (const scope of [organization, workspace, gogo, { ...organization, workspaceId: productB.workspaceId }, productB]) {
+    for (const candidate of [organization, workspace, gogo, { ...organization, workspaceId: productB.workspaceId }, productB]) {
       await sql.query(`INSERT INTO v2.scopes(root_kind,root_id,workspace,product) VALUES ($1,$2,$3,$4)
-        ON CONFLICT DO NOTHING`, scopeParts(scope));
+        ON CONFLICT DO NOTHING`, scopeParts(candidate));
     }
     await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-      VALUES ($1,$2,$3,'owner',1,ARRAY['planning','command']::v2.id[],ARRAY['command','goal_read'])`,
-    [scopeKey(productB), subject.principalId, subject.actorId]);
+      VALUES ($1,$2,$3,'owner',1,ARRAY['planning','command','execution']::v2.id[],ARRAY['command','goal_read'])`,
+    [scopeKey(scope), identity.principalId, identity.actorId]);
     await sql.query(`INSERT INTO v2.identity_bindings(channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
-      VALUES ('cli',$1,$2,$3,$4,1,true)`, [sha256('cli-b-external'), subject.actorId, scopeKey(productB), subject.principalId]);
-    for (const action of ['create', 'read'] as const) {
-      const ref = { grantId: 'goal-cli-b-' + action, revision: 1, revokeEpoch: 1 };
-      const grant: Extract<Grant, { kind: 'direct' }> = { ...ref, version: 1, kind: 'direct', grantor: subject, grantee: subject,
-        granteeScope: productB, policyVersion: 'goal-cli-fixture', issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2300-01-01T00:00:00Z',
-        delegationAllowed: false, capability: { version: 1, capabilityId: ref.grantId, action, purpose: 'planning',
-          exportAllowed: false, resource: { kind: 'goal', scope: productB, resourceId: path.goalId } } };
+      VALUES ('cli',$1,$2,$3,$4,1,true)`, [sha256(session.externalId), identity.actorId, scopeKey(scope), identity.principalId]);
+    for (const goalId of goalIds) for (const action of ['create', 'read', 'control'] as const) {
+      if (defaultGrant && action === 'control') continue;
+      const operation = action === 'control' ? 'goal.control.owner' : 'goal.' + action;
+      const ref = { grantId: canonicalDigest({ operation, goalId }), revision: 1, revokeEpoch: 1 };
+      const grant: Extract<Grant, { kind: 'direct' }> = { ...ref, version: 1, kind: 'direct', grantor: identity, grantee: identity,
+        granteeScope: scope, policyVersion: 'goal-cli-fixture', issuedAt: '2020-01-01T00:00:00Z', expiresAt: '2300-01-01T00:00:00Z',
+        delegationAllowed: false, capability: { version: 1, capabilityId: ref.grantId, action, purpose: action === 'control' ? 'execution' : 'planning',
+          exportAllowed: false, resource: { kind: 'goal', scope, resourceId: goalId } } };
       await storeGrant(sql, grant, context);
-      grants[`goal.${action}`] = ref;
+      grants[defaultGrant ? operation : operation + ':' + goalId] = ref;
     }
   });
   return grants;
+}
+
+const explicitReceipt = z.object({
+  event: EventSchema,
+  requestReceipt: z.object({ requestId: z.string(), requestRevision: z.number(), inputDigest: digest,
+    parentDigest: digest.nullable(), commandId: z.string() }),
+});
+const statusReceipt = z.object({ goalId: z.string(), logicalRunId: z.string(), commandRevision: z.number(),
+  legacyPilotRunId: z.string().nullable(), temporalRunId: z.uuid().nullable(), claimRequestId: z.string().nullable(),
+  attemptId: z.string().nullable() });
+const runOne = 'pilot-8956a1f-20261206T001717Z-137311e1';
+
+export async function requestIdentityCliCase(db: ConnectionPool, base: BaseConfig,
+  temporal?: NonNullable<GoalCliFixtureConfig['temporal']> & { client: Client }) {
+  const a = { scope: productB, goalId: 'request-a' };
+  const retryPath = { ...a, goalId: 'request-a-provisional' };
+  const b = { ...a, goalId: 'request-b' };
+  const siblingOwner = { actorId: 'request-sibling-human', principalId: 'request-sibling-owner' };
+  const sibling = { scope: gogo, goalId: 'request-sibling' };
+  const pilot = pilotPlanPath({ scope: productB }, runOne);
+  const pilotGoal = { scope: pilot.scope, goalId: pilot.goalId };
+  const legacy = { ...a, goalId: 'request-legacy' };
+  const config: GoalCliFixtureConfig = { ...base, sessionTicket: 'fixture-b-ticket',
+    grants: await provisionCliOwner(db, productB, subject, 'fixture-b-ticket', [a.goalId, retryPath.goalId, b.goalId, pilotGoal.goalId, legacy.goalId]),
+    ...(temporal && { temporal: { address: temporal.address, namespace: temporal.namespace } }) };
+  const args = (scope: GoalPath['scope'], verb: string, value: unknown) =>
+    ['--scope', JSON.stringify(scope), verb, typeof value === 'string' ? value : JSON.stringify(value)];
+  const create = (target: GoalPath, delivery: string, owner = subject) => ({
+    ...command, commandId: delivery, eventId: delivery, correlationId: delivery, path: target,
+    goal: { ...command.goal, path: target, owner },
+  });
+  const request = { requestNamespace: 'cli', requestId: 'weekly-summary', requestRevision: 1 };
+  const explicit = (target: GoalPath, delivery: string, requestId = request.requestId, owner = subject) =>
+    ({ ...create(target, delivery, owner), request: { ...request, requestId } });
+  const status = async (target: GoalPath) => statusReceipt.parse(await succeed(args(target.scope, 'status', target.goalId), config));
+  const logicalId = (target: GoalPath) => opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, target));
+
+  const withCommands = async <T>(use: (commands: Commands, context: Awaited<ReturnType<PrincipalBroker<undefined>['resolve']>>) => Promise<T>) => {
+    const app = postgresPool(base.postgresUri, 1);
+    try {
+      const principals = new PrincipalBroker(app, { head: () => Promise.resolve(base.head) }, fixtureDeployment,
+        () => Promise.resolve({ channel: 'cli' as const, ...sessions['fixture-b-ticket'] }));
+      const context = await principals.resolve(undefined, productB);
+      const commands = new Commands(principals.transactions, { gate: new PolicyGate(principals),
+        grant: (_ctx, req) => Promise.resolve(config.grants[req.operation + ':' + req.resource.resourceId]) }, emptyGoalIntake);
+      return await use(commands, context);
+    } finally {
+      await app.end();
+    }
+  };
+
+  if (!temporal) {
+    const oldPilot = receipt.parse(await succeed(args(productB, 'create', create(pilotGoal, 'legacy-pilot')), config));
+    const oldGoal = receipt.parse(await succeed(args(productB, 'create', create(legacy, 'legacy-unbound')), config));
+    await migrate(db);
+    assert.deepEqual(await status(legacy), { goalId: legacy.goalId, logicalRunId: logicalId(legacy), commandRevision: 1,
+      legacyPilotRunId: null, temporalRunId: null, claimRequestId: null, attemptId: null });
+    assert.deepEqual(receipt.parse(await succeed(args(productB, 'create', create(legacy, 'legacy-unbound')), config)).event, oldGoal.event);
+    await withCommands(async (commands, context) => {
+      for (let retry = 0; retry < 2; retry++) {
+        assert.deepEqual(await commands.bindLegacyPilotRequest(context, pilotGoal, fixtureDeployment.environmentId, runOne), oldPilot.event);
+      }
+    });
+    assert.equal(pilotGoal.goalId, 'g5-' + canonicalDigest({ scope: productB, runId: runOne }));
+    assert.partialDeepStrictEqual(await status(pilotGoal), { goalId: pilotGoal.goalId, logicalRunId: logicalId(pilotGoal),
+      legacyPilotRunId: runOne, temporalRunId: null, claimRequestId: null, attemptId: null });
+  }
+
+  const [lost, first] = await Promise.all([
+    invoke(args(productB, 'create', explicit(a, 'request-delivery-1')), config),
+    succeed(args(productB, 'create', explicit(retryPath, 'request-delivery-2')), config).then(value => explicitReceipt.parse(value)),
+  ]);
+  assert.equal(lost.status, 0, lost.stderr + lost.diagnostics);
+  // The first caller discards its ACK. A new process retries with new delivery identifiers.
+  const replay = explicitReceipt.parse(await succeed(args(productB, 'create', explicit(a, 'request-delivery-3')), config));
+  assert.deepEqual(replay, first);
+  const independent = explicitReceipt.parse(await succeed(args(productB, 'create', explicit(b, 'request-delivery-4', 'weekly-summary-again')), config));
+  assert.deepEqual(independent.event.path, b);
+  assert.notEqual(first.event.path.goalId, independent.event.path.goalId);
+  assert.deepEqual(explicitReceipt.parse(await succeed(args(productB, 'create', explicit(b, 'request-delivery-5', 'weekly-summary-again')), config)), independent);
+  assert.deepEqual(explicitReceipt.parse(await succeed(args(productB, 'create', explicit(a, 'request-delivery-6')), config)), first);
+  assert.notEqual((await status(first.event.path)).logicalRunId, (await status(b)).logicalRunId);
+  const counts = () => withConnection(db, async sql => (await sql.query(`SELECT
+    (SELECT count(*)::int FROM v2.request_bindings WHERE scope_id=$1 AND request_namespace='cli') AS bindings,
+    (SELECT count(*)::int FROM v2.request_revisions WHERE scope_id=$1 AND request_namespace='cli') AS revisions,
+    (SELECT count(*)::int FROM v2.goals WHERE scope_id=$1 AND goal_id=ANY($2::text[])) AS goals,
+    (SELECT count(*)::int FROM v2.inbox WHERE scope_id=$1 AND goal_id=ANY($2::text[]) AND body->>'sequence'='1') AS created,
+    (SELECT count(*)::int FROM v2.outbox WHERE scope_id=$1 AND goal_id=ANY($2::text[]) AND workflow_control->>'kind'='create') AS outbox`,
+  [scopeKey(productB), [a.goalId, retryPath.goalId, b.goalId]])).rows[0]);
+  assert.deepEqual(await counts(), { bindings: 2, revisions: 2, goals: 2, created: 2, outbox: 2 });
+
+  const original = explicit(a, 'request-conflict');
+  const change = { ...original, goal: { ...original.goal, objective: original.goal.objective + ' with a different scope of work' },
+    request: { ...original.request, inputDigest: first.requestReceipt.inputDigest } };
+  await refuse(args(productB, 'create', change), 'idempotency_conflict', config);
+  assert.deepEqual(await counts(), { bindings: 2, revisions: 2, goals: 2, created: 2, outbox: 2 });
+
+  if (temporal) {
+    const ids = [logicalId(first.event.path), logicalId(b)];
+    for (const workflowId of ids) {
+      const handle: WorkflowHandle = temporal.client.workflow.getHandle(workflowId);
+      const history = await handle.fetchHistory();
+      assert.equal(history.events?.filter(event => event.workflowExecutionStartedEventAttributes).length, 1);
+      const { runId } = await handle.describe();
+      assert.equal(history.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId, runId);
+      assert.equal((await status(workflowId === ids[0] ? first.event.path : b)).logicalRunId, workflowId);
+    }
+    const discarded = first.event.path.goalId === a.goalId ? retryPath : a;
+    await assert.rejects(temporal.client.workflow.getHandle(logicalId(discarded)).describe(), { name: 'WorkflowNotFoundError' });
+    return;
+  }
+
+  const successor = (name: string) => ({ requestNamespace: request.requestNamespace, requestId: request.requestId, path: first.event.path, commandId: 'revise-' + name,
+    expectedRequestRevision: 1, parentDigest: first.requestReceipt.inputDigest, objective: 'Prepare weekly summary for ' + name });
+  const proposals = ['engineering', 'operations'].map(successor);
+  const contenders = await Promise.all(proposals.map(proposal => invoke(args(productB, 'revise', proposal), config)));
+  const winner = contenders.findIndex(result => result.status === 0);
+  assert.notEqual(winner, -1, contenders.map(result => result.stderr).join('\n'));
+  assert.equal(contenders[1 - winner]?.status, 1);
+  assert.match(contenders[1 - winner]!.stderr, /idempotency_conflict/u);
+  const accepted = explicitReceipt.parse(JSON.parse(contenders[winner]!.stdout.trimEnd().split('\n').at(-1)!));
+  assert.equal(accepted.requestReceipt.requestRevision, 2);
+  const revised = { ...proposals[winner]!, commandId: 'revise-retry' };
+  assert.deepEqual(explicitReceipt.parse(await succeed(args(productB, 'revise', revised), config)), accepted);
+  assert.equal((await status(first.event.path)).commandRevision, 1);
+  assert.deepEqual(await counts(), { bindings: 2, revisions: 3, goals: 2, created: 2, outbox: 2 });
+
+  const siblingConfig: GoalCliFixtureConfig = { ...base, sessionTicket: 'fixture-owner-ticket',
+    grants: await provisionCliOwner(db, gogo, siblingOwner, 'fixture-owner-ticket', [sibling.goalId, first.event.path.goalId]) };
+  const peer = explicitReceipt.parse(await succeed(args(gogo, 'create', explicit(sibling, 'request-sibling-delivery', request.requestId, siblingOwner)), siblingConfig));
+  assert.deepEqual(peer.event.path, sibling);
+  await refuse(args(gogo, 'status', first.event.path.goalId), 'goal_unavailable', siblingConfig);
+  await refuse(args(gogo, 'create', explicit(first.event.path, 'request-cross-create', request.requestId, siblingOwner)), 'invalid_or_stale_scope', siblingConfig);
+  await refuse(args(gogo, 'revise', revised), 'invalid_or_stale_scope', siblingConfig);
+  assert.deepEqual(await counts(), { bindings: 2, revisions: 3, goals: 2, created: 2, outbox: 2 });
+
+  // A committed Owner cancel is visible in the outbox before the workflow projects it.
+  await withCommands((commands, context) => commands.execute(context, {
+    kind: 'goal_control', path: b, expectedRevision: 1, commandId: 'cancel-request-b',
+    eventId: 'cancel-request-b', correlationId: 'cancel-request-b',
+    control: { kind: 'cancel', confirmed: true, reason: independent.event.reference },
+  }, fixtureDeployment.environmentId));
+  // The workflow-owned completion fence is durable even while projection is pending.
+  await withConnection(db, sql => sql.query(`UPDATE v2.goal_heads SET workflow_terminal_pending=true
+    WHERE (scope_id,goal_id)=($1,$2)`, [...goalKey(first.event.path)]));
+  await refuse(args(productB, 'revise', { ...revised, expectedRequestRevision: 2,
+    parentDigest: accepted.requestReceipt.inputDigest, objective: 'A terminal successor' }), 'goal_terminal', config);
+  await refuse(args(productB, 'revise', { ...successor('support'), path: b, requestId: independent.requestReceipt.requestId,
+    parentDigest: independent.requestReceipt.inputDigest }), 'goal_terminal', config);
+  assert.deepEqual(explicitReceipt.parse(await succeed(args(productB, 'revise', revised), config)), accepted);
+  assert.deepEqual(await counts(), { bindings: 2, revisions: 3, goals: 2, created: 2, outbox: 2 });
 }
 
 export async function ownerGoalCliCase(db: ConnectionPool, target: GoalPath, expectedDigest: string,

@@ -62,8 +62,55 @@ function parseGeneratedValue<T>(schema: z.ZodType<T>, input: unknown, code: stri
 }
 
 const commandFields = { path: GoalPathSchema, commandId: id, eventId: id, correlationId: id, expectedRevision: revision };
+const requestKeyFields = { requestNamespace: id, requestId: id };
+const initialRequest = z.strictObject({ ...requestKeyFields, requestRevision: z.literal(1), inputDigest: digest.optional() });
+const followUpRequest = z.strictObject({ ...requestKeyFields, path: GoalPathSchema, commandId: id,
+  expectedRequestRevision: revision.min(1).max(Number.MAX_SAFE_INTEGER - 1), parentDigest: digest,
+  objective: GoalSchema.shape.objective, inputDigest: digest.optional() });
+export const pilotRequestNamespace = 'g5-pilot';
+type RequestKey = { requestNamespace: string; requestId: string };
+
+function requestKey(environmentId: string, path: GoalPath, request: RequestKey) {
+  return [environmentId, scopeKey(path.scope), request.requestNamespace, request.requestId] as const;
+}
+
+function businessDigest(objective: string) {
+  return canonicalDigest({ objective });
+}
+
+function requestReceipt(request: RequestKey, requestRevision: number, inputDigest: string, parentDigest: string | null, commandId: string) {
+  const { requestNamespace, requestId } = request;
+  return { requestNamespace, requestId, requestRevision, inputDigest, parentDigest, commandId };
+}
+
+const savedRequest = z.object({ request_revision: z.coerce.number().pipe(revision.min(1)),
+  input_digest: digest, parent_digest: digest.nullable(), command_id: id });
+const savedCreate = z.object({ goal_id: id, request_hash: digest, body: EventSchema });
+
+async function requestCreate(sql: Sql, key: ReturnType<typeof requestKey>) {
+  const row = (await sql.query(`SELECT b.goal_id, i.request_hash, i.body FROM v2.request_bindings b
+    LEFT JOIN v2.inbox i ON (i.scope_id,i.goal_id,i.command_id)=(b.scope_id,b.goal_id,b.create_command_id)
+    WHERE (b.environment_id,b.scope_id,b.request_namespace,b.request_id)=($1,$2,$3,$4)`, [...key])).rows[0];
+  if (row && row.body === null) return deny('goal_unavailable');
+  return row ? savedCreate.parse(row) : undefined;
+}
+
+async function lockRequest(sql: Sql, key: ReturnType<typeof requestKey>) {
+  await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1,63))', [canonicalDigest(key)]);
+}
+
+async function saveInitialRequest(sql: Sql, key: ReturnType<typeof requestKey>, event: Event, inputDigest: string) {
+  const inserted = await sql.query(`INSERT INTO v2.request_bindings
+    (environment_id,scope_id,request_namespace,request_id,goal_id,create_command_id)
+    VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [...key, event.path.goalId, event.commandId]);
+  if (inserted.rowCount !== 1) return deny('idempotency_conflict');
+  await sql.query(`INSERT INTO v2.request_revisions
+    (environment_id,scope_id,request_namespace,request_id,request_revision,input_digest,command_id)
+    VALUES ($1,$2,$3,$4,1,$5,$6)`, [...key, inputDigest, event.commandId]);
+}
+
 export const CommandSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema }),
+  z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema, request: initialRequest.optional() }),
   z.strictObject({ ...commandFields, kind: z.literal('publish_plan'), plan: PlanVersionSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('record_decision'), callback: CallbackSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('open_owner_review'), reviewId: z.uuid(), taskId: id.nullable(), sourceSequence: revision.optional(), replacesReview: z.uuid().optional() }),
@@ -94,7 +141,7 @@ export type GoalArtifactIntake = {
   encryption: Pick<ArtifactEncryption, 'seal'>;
   resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
 };
-type StageIntake = (sql: Sql, replay: boolean) => Promise<void>;
+type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
@@ -225,6 +272,16 @@ export async function findGoalHead(sql: Sql, path: GoalPath, read: 'projection' 
   if (result.rows.length !== 1) return undefined;
   // A malformed persisted wait can itself be the cause of a fence.
   return HeadSchema.parse(read === 'metadata' ? { ...result.rows[0], workflow_wait: null } : result.rows[0]);
+}
+
+export async function requestGoalClosed(sql: Sql, path: GoalPath, head: z.infer<typeof HeadSchema>) {
+  if (head.workflow_terminal_pending || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) {
+    return true;
+  }
+  if (head.sequence === head.workflow_sequence) return false;
+  const pendingCancel = await sql.query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+    AND sequence > $3 AND workflow_control->>'kind' = 'cancel' LIMIT 1`, [...goalKey(path), head.workflow_sequence]);
+  return pendingCancel.rowCount === 1;
 }
 
 export async function databaseTime(sql: Sql): Promise<string> {
@@ -620,6 +677,77 @@ export class Commands {
     return this.#submit(context, CommandSchema.parse(input), undefined, environmentId);
   }
 
+  async executeCreateRequest(context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>, environmentId: string) {
+    const event = await this.execute(context, command, environmentId);
+    const request = command.request;
+    return { event, ...(request && { requestReceipt: requestReceipt(request, 1, businessDigest(command.goal.objective), null, event.commandId) }) };
+  }
+
+  // Only a trusted pilot configuration can associate a historical Goal with an alias.
+  async bindLegacyPilotRequest(context: TenantContext, path: GoalPath, environmentId: string, runId: string) {
+    return this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
+      const request = { requestNamespace: pilotRequestNamespace, requestId: id.parse(runId) };
+      const key = requestKey(environmentId, path, request);
+      requireContext(context, path.scope, context.scopeEpoch);
+      if (path.goalId !== 'g5-' + canonicalDigest({ scope: path.scope, runId })) return deny('goal_unavailable');
+      await lockRequest(sql, key);
+      const bound = await requestCreate(sql, key);
+      if (bound && !sameGoal(bound.body.path, path)) return deny('goal_unavailable');
+      const goal = await readGoalOwner(sql, path);
+      if (goal.environmentId !== environmentId) return deny('goal_unavailable');
+      const saved = bound ?? savedCreate.parse((await sql.query(`SELECT goal_id, request_hash, body FROM v2.inbox
+        WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'`, [...goalKey(path)])).rows[0]);
+      await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning');
+      if (!bound) await saveInitialRequest(sql, key, saved.body, businessDigest(goal.objective));
+      return saved.body;
+    });
+  }
+
+  async reviseRequest(context: TenantContext, input: unknown, environmentId: string) {
+    const request = followUpRequest.parse(input);
+    const { path, parentDigest, expectedRequestRevision, commandId } = request;
+    if (context.channel !== 'cli' || request.requestNamespace === pilotRequestNamespace) return deny('invalid_goal_cli_command');
+    requireContext(context, path.scope, context.scopeEpoch);
+    const key = requestKey(environmentId, path, request);
+    return this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
+      await lockRequest(sql, key);
+      const saved = await requestCreate(sql, key);
+      if (!saved || !sameGoal(saved.body.path, path)) return deny('goal_unavailable');
+      await this.#authorizeRequestReceipt(sql, context, await readGoalOwner(sql, path), saved, 'planning');
+      const inputDigest = businessDigest(request.objective);
+      if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+      const nextRevision = expectedRequestRevision + 1;
+      const prior = savedRequest.parse((await sql.query(`SELECT request_revision,input_digest,parent_digest,command_id
+        FROM v2.request_revisions WHERE (environment_id,scope_id,request_namespace,request_id)=($1,$2,$3,$4)
+        AND request_revision <= $5 ORDER BY request_revision DESC LIMIT 1`, [...key, nextRevision])).rows[0]);
+      if (prior.request_revision === nextRevision) {
+        if (prior.input_digest !== inputDigest || prior.parent_digest !== parentDigest) return deny('idempotency_conflict');
+        return { event: saved.body, requestReceipt: requestReceipt(request, nextRevision, inputDigest, parentDigest, prior.command_id) };
+      }
+      const head = await lockGoal(sql, path);
+      if (await requestGoalClosed(sql, path, head)) return deny('goal_terminal');
+      const current = await sql.query(`SELECT 1 FROM v2.request_revisions
+        WHERE (environment_id,scope_id,request_namespace,request_id)=($1,$2,$3,$4) AND request_revision > $5 LIMIT 1`,
+      [...key, expectedRequestRevision]);
+      if (prior.request_revision !== expectedRequestRevision || prior.input_digest !== parentDigest || current.rowCount) {
+        return deny('request_revision_conflict');
+      }
+      if (inputDigest === parentDigest) return deny('request_payload_unchanged');
+      await sql.query(`INSERT INTO v2.request_revisions
+        (environment_id,scope_id,request_namespace,request_id,request_revision,input_digest,parent_digest,command_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...key, nextRevision, inputDigest, parentDigest, commandId]);
+      return { event: saved.body, requestReceipt: requestReceipt(request, nextRevision, inputDigest, parentDigest, commandId) };
+    });
+  }
+
+  async #authorizeRequestReceipt(sql: Sql, context: TenantContext, goal: Goal, saved: z.infer<typeof savedCreate>, purpose: string) {
+    const { body: event, request_hash: requestHash } = saved;
+    await this.#authorizeCommand(sql, context, {
+      kind: 'create_goal', path: event.path, goal, expectedRevision: 0, commandId: event.commandId,
+      eventId: event.eventId, correlationId: event.correlationId,
+    }, purpose, undefined, undefined, false, event, requestHash);
+  }
+
   async executeTelegramReview(context: TenantContext, input: unknown, update: TelegramPollUpdate, environmentId?: string) {
     const command = CommandSchema.parse(input);
     if (context.channel !== 'gogo_telegram' || !['open_owner_review', 'respond_owner_review'].includes(command.kind)) {
@@ -639,10 +767,13 @@ export class Commands {
     let artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>> = [];
     let manifest: string | undefined;
     const event = await this.#runCommand(context, command, proof, environmentId, async (sql, replay) => {
-      const head = replay ? await lockGoal(sql, command.path, 'metadata') : undefined;
+      const head = replay ? await lockGoal(sql, replay.path, 'metadata') : undefined;
+      const target = replay?.path ?? command.path;
+      if (head && command.request && await requestGoalClosed(sql, target, head)) return;
       if (head && intakeCancelled(head)) return deny('goal_terminal');
       if (head && !head.intake_digest) return;
-      artifacts = await transactionIO(() => intake.resolve(context, command.goal));
+      const goal = replay && command.request ? await readGoalOwner(sql, target) : command.goal;
+      artifacts = await transactionIO(() => intake.resolve(context, goal));
       // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
       manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
         ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
@@ -662,21 +793,22 @@ export class Commands {
       }
     });
     if (!artifacts.length) return event;
+    const target = event.path;
     for (const artifact of artifacts) {
       if ('bytes' in artifact) {
-        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
+        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
       } else {
         await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
-          sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
+          sql => bindExistingGoalArtifact(intake.pool, sql, target, artifact.evidence, artifact.origin));
       }
     }
     // A concurrent retry or cancellation can finish while the provisioner writes the bindings.
     await this.broker.run(context, { purpose: operationRegistry.get('goal.create')!.purposes[0]!, action: 'read' }, async sql => {
-      const head = await lockGoal(sql, command.path, 'metadata');
+      const head = await lockGoal(sql, target, 'metadata');
       if (intakeCancelled(head)) return deny('goal_terminal');
       if (!head.intake_digest) return;
       if (head.intake_digest !== manifest) return deny('incomplete_goal_intake');
-      const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
+      const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', [...goalKey(target)]);
       if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
     });
     return event;
@@ -871,6 +1003,30 @@ export class Commands {
     const keys = [...goalKey(command.path)];
     const sameTenant = sameScope(context.principal.scope, command.path.scope);
     const requestHash = canonicalDigest(command);
+    const request = command.kind === 'create_goal' ? command.request : undefined;
+    const identityKey = request && command.kind === 'create_goal' && environmentId
+      ? requestKey(environmentId, command.path, request) : undefined;
+    if (request && command.kind === 'create_goal') {
+      requireContext(context, command.path.scope, context.scopeEpoch);
+      if (!identityKey || command.goal.environmentId !== environmentId || !validGoalCreation(context, command)
+          || command.goal.phase !== 'intake' || command.goal.workflowSequence !== 0 || command.goal.projectionLag !== 0
+          || (request.requestNamespace === pilotRequestNamespace
+            && command.path.goalId !== 'g5-' + canonicalDigest({ scope: command.path.scope, runId: request.requestId }))) {
+        return deny('invalid_goal_binding');
+      }
+      await lockRequest(sql, identityKey);
+      const bound = await requestCreate(sql, identityKey);
+      const inputDigest = businessDigest(command.goal.objective);
+      if (bound) {
+        const goal = await readGoalOwner(sql, bound.body.path);
+        await this.#authorizeRequestReceipt(sql, context, goal, bound, purpose);
+        if (inputDigest !== businessDigest(goal.objective)) return deny('idempotency_conflict');
+        if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+        await stageIntake?.(sql, bound.body);
+        return bound.body;
+      }
+      if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+    }
     if (sameTenant && command.kind === 'create_goal') {
       // There is no Goal head to lock on the first create. Serialize an exact command retry before recording its receipt.
       await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [canonicalDigest({ scope: keys[0], commandId: command.commandId })]);
@@ -894,12 +1050,15 @@ export class Commands {
     }
     if (saved) {
       if (!replay) return deny('command_id_conflict');
-      await stageIntake?.(sql, true);
+      await stageIntake?.(sql, replay);
       if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, replay);
       return replay;
     }
     if (command.kind === 'create_goal') {
       if (!validGoalCreation(context, command)) return deny('invalid_goal_binding');
+      if (identityKey && (await sql.query('SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount) {
+        return deny('idempotency_conflict');
+      }
       await insertGoal(sql, command.goal, context.scopeEpoch);
       head = await lockGoal(sql, command.path);
     }
@@ -950,7 +1109,8 @@ export class Commands {
       const cleared = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
       if (cleared.rowCount !== 1) return deny('incomplete_goal_intake');
     }
-    await stageIntake?.(sql, false);
+    if (identityKey && command.kind === 'create_goal') await saveInitialRequest(sql, identityKey, event, businessDigest(command.goal.objective));
+    await stageIntake?.(sql, undefined);
     if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, event);
     return event;
   }

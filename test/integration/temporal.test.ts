@@ -5,7 +5,7 @@ import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
-import { productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { productBGoalCliCase, requestIdentityCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { negativeE2eCases } from './negative-e2e.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -229,6 +229,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     withGoalCliDatabase(admin, topology.adminUri, async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
       await productBGoalCliCase(db, { postgresUri: uri(app), head: genesis }, { address: endpoint.address, namespace, client });
+    }));
+  await t.test('#376 concurrent CLI deliveries start one initial Temporal execution per request', () =>
+    withGoalCliDatabase(admin, topology.adminUri, async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await requestIdentityCliCase(db, { postgresUri: uri(app), head: genesis }, { address: endpoint.address, namespace, client });
     }));
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') => {

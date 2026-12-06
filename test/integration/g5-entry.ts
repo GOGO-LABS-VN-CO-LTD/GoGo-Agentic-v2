@@ -224,10 +224,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(latest.slice(0, -1), planned);
     assert.equal(latest.at(-1)?.name, '0062_pilot_critic_turns.sql');
     await migrate(admin, undefined, 'recovery/062');
-    await migrate(admin);
+    await migrate(admin, undefined, 'recovery/063');
     const currentHead = (await history()).rows;
     assert.deepEqual(currentHead.slice(0, -1), latest);
     assert.equal(currentHead.at(-1)?.name, '0063_g5_planning_window_readback.sql');
+    await migrate(admin);
+    assert.deepEqual((await history()).rows, currentHead);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
     assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT is_open FROM v2.recovery_gate'))).rows,
       [{ is_open: false }]);

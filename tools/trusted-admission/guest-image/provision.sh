@@ -140,12 +140,28 @@ systemctl daemon-reload
 systemctl restart "user@$uid.service"
 wait_for 60 "[[ -S /run/user/$uid/bus ]]"
 
+# RootlessKit binds published ports in the guest, while Moby allocates them
+# from the bridge namespace's own ip_local_port_range.
+port_range=net.ipv4.ip_local_port_range
+printf '%s = 10000 32767\n' "$port_range" > /etc/sysctl.d/99-rootless-docker-ports.conf
+sysctl -p /etc/sysctl.d/99-rootless-docker-ports.conf
+
 echo '== rootless docker user service'
 as_user dockerd-rootless-setuptool.sh install
 wait_for 120 "[[ -S /run/user/$uid/docker.sock ]]"
 info=$(as_user docker info --format '{{.CgroupVersion}}|{{.CgroupDriver}}|{{json .SecurityOptions}}')
 echo "docker info: $info"
 [[ $info == 2\|systemd\|*rootless* ]]
+client_range=$(sysctl -n "$port_range")
+read -r client_low client_high <<< "$client_range"
+bridge_ns="/run/user/$uid/dockerd-rootless/netns"
+if [[ ! -e "$bridge_ns" ]]; then
+  bridge_ns="/proc/$(pgrep -u "$uid" -x dockerd)/ns/net"
+fi
+allocator_range=$(nsenter --net="$bridge_ns" sysctl -n "$port_range")
+read -r allocator_low allocator_high <<< "$allocator_range"
+echo "KVM client_range=$client_low-$client_high allocator_range=$allocator_low-$allocator_high"
+[[ $client_low == 10000 && $client_high == 32767 && $allocator_low == 32768 && $allocator_high == 60999 ]]
 controllers=$(cat "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers")
 for controller in cpu cpuset io memory pids; do [[ " $controllers " == *" $controller "* ]]; done
 as_user docker buildx version

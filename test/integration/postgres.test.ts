@@ -10,6 +10,7 @@ import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
+import { rootlessPublishPortCase } from './rootless-publish-port.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -347,10 +348,17 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   return { lineage, sequence, token: orderState.cursor.token };
 }
 
+const optedIn = process.env.V2_PG_IT === '1';
+const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
+  process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
+void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
+  skip: !(optedIn && admissionGuest),
+  timeout: 150_000,
+}, rootlessPublishPortCase);
+
 void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
-const optedIn = process.env.V2_PG_IT === '1';
 void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));

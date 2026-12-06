@@ -503,8 +503,9 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
           let stopped;
           const previouslyWaiting = await ingress.status(ownerContext, path);
           await stateAt(run, state => state.cursor.sequence === previouslyWaiting.commandRevision, 'restore the existing Owner wait');
-          await assert.rejects(signed('approve', reviewA.reviewId, hashA), /owner_review|expired|policy_sql_recheck_denied/);
+          await assertPolicyDenial(admin, signed('approve', reviewA.reviewId, hashA), 'policy_sql_recheck_denied');
           assert.deepEqual(await approvals(), []);
+          await assertClosed();
           const freshReview = await reviews.open(ownerContext, path);
           assert.notEqual(freshReview.reviewId, reviewA.reviewId);
           assert.equal(freshReview.confirmationDigest, hashA);

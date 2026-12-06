@@ -69,6 +69,32 @@ reserve 425.984 micro-USD và bốn lượt Claude dùng quota của login riên
 | `G5_PILOT_CRITIC_DAEMON`, `G5_DAEMON_ID` | Docker daemon ID đã xác minh của runtime và của execution. Hai ID phải khác nhau. |
 | `G5_PILOT_CRITIC_IMAGE`, `G5_PILOT_EGRESS_IMAGE`, `G5_PILOT_EGRESS_PREFIX` | Agent image, egress image ghim digest và prefix của Claude egress sidecar. Preload image và chạy egress sidecar trên daemon runtime. |
 
+Custodian dùng `visudo` để cấp cho `gogo-runtime` đúng lệnh đọc ID daemon
+dưới tài khoản `gogo-exec`. Thay `/path/to/docker` bằng đường dẫn vật lý của
+`G5_PILOT_DOCKER_BINARY` trong cây thư mục do custodian quản lý.
+
+```sudoers
+gogo-runtime ALL=(gogo-exec) NOPASSWD: NOSETENV: /path/to/docker --host unix\:///Users/gogo-exec/.colima/g5/docker.sock info --format {{.ID}}
+```
+
+Giữ `env_reset` và loại các biến `DOCKER_*` khỏi môi trường qua sudo.
+Runtime chỉ cần quyền chạy đúng lệnh trên. Giữ socket execution riêng cho
+`gogo-exec`. Khi probe lỗi, hết hạn hoặc ID khác route đã bind, readiness
+trả `blocked`.
+
+Trước khi mở planning gate, chạy từ release đã pin dưới tài khoản
+`gogo-runtime`, với cùng runtime env dùng cho `prepare`.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh execution-preflight
+```
+
+Chỉ mở gate sau khi lệnh trả receipt `daemonId` khớp deployment.
+`BLOCKED pilot_execution_runtime` báo UID không hợp lệ,
+`pilot_execution_binary` báo không đọc được đường dẫn binary vật lý,
+`pilot_execution_probe` báo lệnh sudo thất bại hoặc không đọc được ID,
+và `pilot_execution_daemon` báo sai ID.
+
 Cất credential trong thư mục runtime `0700`, file `0600`, ngoài checkout,
 tenant handoff, backup và mọi VM share. Dùng đường dẫn thật, với từng thành
 phần là thư mục thật. Runtime đọc credential qua file descriptor đã kiểm
@@ -207,6 +233,30 @@ if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
   (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
 fi
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
+```
+
+Trước `await-claim`, đọc trạng thái Run theo approval ID đã lưu.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh run-card "$G5_PILOT_CONFIG" "$GOAL_ID" "$APPROVAL_ID"
+```
+
+Nếu CLI trả `signature_required`, chuyển `card` mới cho Owner để đối chiếu.
+Owner tạo claims gồm `goalId`, `reviewId` và `planDigest` từ card mới,
+`action: "run"` và `expiresAt` còn hiệu lực trong cửa sổ card. Chạy
+`tools/g5-owner-sign.ts run` theo cách ký approval ở trên. Operator
+nạp chữ ký riêng và gửi qua CLI bằng review ID mới.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh run "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$RUN_REVIEW_ID" "$PLAN_DIGEST" "$RUN_EXPIRES_AT" "$RUN_SIGNATURE"
+```
+
+Nếu mất phản hồi khi gửi `run`, gọi lại `run-card` để đọc xác nhận đã
+commit. Tiếp tục khi receipt `run` thành công hoặc `run-card` trả
+`confirmed` hay `not_required`. Dùng lại file claim ID đã lưu.
+
+```sh
 /bin/sh deploy/g5/host/g5-pilot.sh await-claim "$G5_PILOT_CONFIG" \
   "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```
@@ -733,6 +783,8 @@ dùng `worker` với role `service`.
 | `grant.revoke` | `cli` / `owner` | `agent`, `repository` | `access-control` | [revoke thu hồi hai builder grant](../tools/g5-pilot-dispatch.ts#L175) |
 
 Owner đối chiếu từng row với [OPERATION_REGISTRY](../src/contracts/policy.ts#L68).
+Ba operation cho planning và trình tự recommission nằm trong
+[checklist chuyển policy digest](g5-mac-mini-checklist.md#chuyển-policy-digest-cho-planning-pilot).
 Custodian cấp membership nghiệp vụ và grant `approve/owner-review` riêng.
 Owner ký theo §2. Lượt revoke chạy riêng theo [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 

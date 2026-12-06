@@ -9,13 +9,13 @@ import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } f
 import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
+import { g5OwnerApprovalClaims, g5OwnerRunClaims } from '../src/persistence/g5-owner-key.ts';
 
 const proofClaims = z.strictObject({
   channel: z.enum(['cli', 'worker']), externalId: z.string().min(1).max(512),
   sessionId: id, subject: SubjectSchema, scope: ProductSchema, environmentId: id,
   policyDigest: digest, expiresAt: z.iso.datetime(),
 });
-const approvalClaims = z.strictObject({ goalId: id, reviewId: id, planDigest: digest, expiresAt: z.iso.datetime() });
 
 async function readPrivateKey(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -79,8 +79,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'attempt'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|attempt> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -98,7 +98,7 @@ async function main(args: string[]) {
   const publicPem = await readFile(verificationPath, 'utf8');
   if (!publicPem.startsWith('-----BEGIN PUBLIC KEY-----')) throw new Error('public_key_format');
   const publicKey = createPublicKey(publicPem);
-  const claims = (command === 'proof' ? proofClaims : approvalClaims).parse(JSON.parse(input.toString('utf8')));
+  const claims = (command === 'proof' ? proofClaims : command === 'run' ? g5OwnerRunClaims : g5OwnerApprovalClaims).parse(JSON.parse(input.toString('utf8')));
   const ttl = Date.parse(claims.expiresAt) - Date.now();
   const maxTtl = (command === 'proof' ? 30 : 5) * 60_000;
   if (ttl <= 0 || ttl > maxTtl || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');

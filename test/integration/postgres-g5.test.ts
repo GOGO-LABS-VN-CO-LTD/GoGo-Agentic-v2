@@ -20,3 +20,11 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
 });
+
+void test('PostgreSQL G5 ordered pilot admission', async t => {
+  const { g5PilotAdmissionCase, pilotAdmissionCases } = await import('./g5-pilot-dispatch.ts');
+  for (const mode of pilotAdmissionCases) {
+    await t.test('#365 production dispatch and planning: ' + mode, { skip: !optedIn, timeout: 240_000 },
+      t => g5PilotAdmissionCase(t, mode));
+  }
+});

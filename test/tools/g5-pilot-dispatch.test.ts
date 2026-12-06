@@ -44,6 +44,18 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   assert.equal(pilot.claimCount(), 1);
 });
 
+void test('#365 F-02 await-claim checks cross-Goal capacity under the turn lock and preserves replay', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.setCompetingClaim(true);
+  await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
+  assert.equal(pilot.claimCount(), 0);
+  pilot.setCompetingClaim(false);
+  const claim = await pilot.claim();
+  pilot.setCompetingClaim(true);
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.equal(pilot.claimCount(), 1);
+});
+
 void test('off-host attempt imports a signed response and rechecks it before creating the proof', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.useImportedIssuer();
@@ -553,5 +565,41 @@ void test('Fable F-03 review output strips callback data', async t => {
   assert.partialDeepStrictEqual(card, {
     reviewId, planDigest: approval.planDigest,
   });
-  assert.deepEqual((card as { buttons: unknown }).buttons, [{ kind: 'approve', label: 'Approve' }]);
+  assert.ok('buttons' in card);
+  assert.deepEqual(card.buttons, [{ kind: 'approve', label: 'Approve' }]);
+});
+
+void test('#365 pilot dispatch accepts a separately signed Owner Run once', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  const signature = signed({ ...pilot.runDecision, action: 'run' });
+  assert.deepEqual(await run(signature), { event: { kind: 'approval' } });
+  assert.equal(pilot.responses(), 1);
+  await assert.rejects(run(signature), { message: 'owner_review_unavailable_or_consumed' });
+});
+
+void test('#365 pilot dispatch rejects an Approve signature for a Run card', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
+  assert.equal(pilot.responses(), 0);
+});
+
+void test('F-04 pilot CLI retrieves a Run card for the committed approval and reports confirmation', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  const open = t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
+    reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
+    buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+  }));
+  await assert.rejects(run.card('other-approval'), blocked('pilot_run_approval_binding'));
+  assert.partialDeepStrictEqual(await run.card(), {
+    status: 'signature_required', approvalId: approval.approvalId,
+    card: { reviewId: pilot.runDecision.reviewId, planDigest: approval.planDigest, buttons: [{ kind: 'run', label: 'Run' }] },
+  });
+  await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
+  await run(signed({ ...pilot.runDecision, action: 'run' }));
+  assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(pilot.claimCount(), 0);
 });

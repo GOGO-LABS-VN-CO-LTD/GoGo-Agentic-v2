@@ -9,7 +9,7 @@ import { provenanceManifest } from '../context/collection.ts';
 import type { Collected } from '../context/collection.ts';
 import type { SafeQuestion } from '../context/assessment.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
-import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
+import type { Approval, PlanTask, PlanVersion } from '../contracts/domain.ts';
 import { GrantSchema } from '../contracts/expansion.ts';
 import { DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
@@ -17,7 +17,7 @@ import type { TenantContext } from '../contracts/identity.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
 import { assertControlGrant, readGoalHead } from '../persistence/commands.ts';
-import { bindTenantSettings, scopeKey, tenantBinding } from '../persistence/postgres.ts';
+import { bindTenantSettings, scopeKey, tenantBinding, withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../persistence/postgres.ts';
 import { assembleCandidates, parsePilotDraft, revalidateCandidateEvidence } from '../planning/candidates.ts';
 import type { PlanningAuthority } from '../planning/candidates.ts';
@@ -111,7 +111,7 @@ export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly 
   requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
     && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
   const runtimeCannotWrite = (target: string) => access(target, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EACCES' || error.code === 'EPERM') return true;
+    if (error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'EROFS') return true;
     throw error;
   });
   const directory = dirname(path);
@@ -197,7 +197,7 @@ export type PilotPlanningOptions = {
   effectiveConfig(): Promise<unknown>;
   critic?: PilotCriticOptions;
   ownerQuestions?: z.infer<typeof SafeQuestion>[];
-  executionReady?(path: GoalPath): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
+  executionReady?(plan: PlanVersion): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
 };
 
 export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlanningOptions): PilotPlanningServices {
@@ -407,6 +407,19 @@ export function composePilotPlanning(host: PilotPlanningHost,
     return { head, author: await store.author(candidate.digest, settled, false) };
   }
 
+  async function executionReadiness(goal: GoalPath, plan: PlanVersion, approval: Approval, committed: boolean) {
+    if (!sameGoal(path, goal) || !samePlan(path, plan.path) || !samePlan(path, approval.path)
+        || approval.decision !== 'approve' || approval.planDigest !== planDigest(plan)
+        || approval.scopeEpoch !== plan.scopeEpoch || approval.planRevision !== plan.revision
+        || approval.taskId !== null || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
+        || approval.grantSnapshotDigest !== plan.grantSnapshotDigest || !sameSubject(approval.owner, brief.owner)) return 'blocked';
+    // Finish before the outer command's authority timeout so a missing route can be recorded as a Run requirement.
+    return withTimeout(async () => {
+      if (!await options.enabled() || (committed && !await host.approvalCurrent(approval))) return 'blocked' as const;
+      return await options.executionReady?.(plan) ?? 'blocked';
+    }, 4_000, 'pilot_execution_readiness_timeout').catch(() => 'blocked' as const);
+  }
+
   let verifyPublication: ((signal: AbortSignal) => Promise<void>) | undefined;
   const services: PilotPlanningServices = {
     ...(options.critic && { async beforePublish(request: PilotPlanRequest) {
@@ -417,15 +430,8 @@ export function composePilotPlanning(host: PilotPlanningHost,
     intake,
     authority: {
       resolvePlanDigests,
-      async reviewExecution(goal, plan, approval) {
-        if (!sameGoal(path, goal) || !samePlan(path, plan.path) || !samePlan(path, approval.path)
-            || approval.decision !== 'approve' || approval.planDigest !== planDigest(plan)
-            || approval.scopeEpoch !== plan.scopeEpoch || approval.planRevision !== plan.revision
-            || approval.taskId !== null || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
-            || approval.grantSnapshotDigest !== plan.grantSnapshotDigest || !sameSubject(approval.owner, brief.owner)
-            || !await options.enabled() || !await host.approvalCurrent(approval)) return 'blocked';
-        return options.executionReady?.(goal) ?? 'blocked';
-      },
+      reviewExecution: (goal, plan, approval) => executionReadiness(goal, plan, approval, true),
+      reviewExecutionAtDecision: (goal, plan, approval) => executionReadiness(goal, plan, approval, false),
     },
     async planCandidate(context, request) {
       return planningOperation(async () => {

@@ -48,7 +48,7 @@ Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sy
 để đối chiếu nếu Temporal gửi lại cùng event.
 
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
-`configurePilotPlanning()`. Mỗi run dùng một `G5_PILOT_WINDOW` riêng.
+`configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
 Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được
 Owner duyệt. Chạy lệnh từ release đã duyệt bằng tài khoản `gogo-runtime` có
 quyền đọc `database.provision` (`g5_provision`). Runtime database cần migration
@@ -58,11 +58,10 @@ quyền đọc `database.provision` (`g5_provision`). Runtime database cần mig
 node --import tsx tools/g5-pilot.ts provision-planning-window "$G5_PILOT_CONFIG" "$APPROVED_WINDOW_FILE"
 ```
 
-File JSON chứa `window`, `startsAt` và `endsAt` theo ISO 8601, `maxCalls`,
+File JSON chứa `startsAt` và `endsAt` theo ISO 8601, `maxCalls`,
 `openRouterCapMicros`, `openRouterSecretRef` và `claudeSecretRef`. Điền đường
 dẫn reference đã duyệt vào hai trường `SecretRef`. Khung giờ phải nối tiếp
-nhau theo ràng buộc của PostgreSQL. Đặt `G5_PILOT_WINDOW` trùng `window` trước
-khi chạy `prepare`.
+nhau theo ràng buộc của PostgreSQL. Nếu có trường `window` hoặc biến `G5_PILOT_WINDOW`, giá trị phải khớp window suy từ run.
 
 Lệnh ghi window và enable hai manifest read-only `reasoning-launcher-openrouter`
 và `reasoning-launcher-claude` trong một transaction với role `v2_provision`.

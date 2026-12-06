@@ -117,12 +117,20 @@ if (isMainThread) {
       const planning = composePilotPlanning(host, {
         artifactPool: provision, encryption: new ArtifactEncryption(keyId =>
           Promise.resolve(keyId === 'pilot-artifact-key' ? Buffer.alloc(32, 71) : undefined)),
-        keyId: 'pilot-artifact-key', window: reservationWindow ?? 'pilot', costCenterId: 'pilot', billingAccountId: 'pilot',
+        keyId: 'pilot-artifact-key', ...(reservationWindow && { window: reservationWindow }), costCenterId: 'pilot', billingAccountId: 'pilot',
         skillDigest: canonicalDigest('pilot-critique-skill'),
         enabled: () => Promise.resolve(process.env.G5_TEST_PLANNER_CLOSED !== '1'),
         ...(critic && { critic }),
         effectiveConfig: () => Promise.resolve({ policy: config.policyDigest, route: loopback?.href ?? openRouterEndpoint }),
       }, async () => {
+        if (process.env.G5_TEST_WINDOW_APPROVAL === '1') return (role, prompt, signal) => {
+          const { draft } = JSON.parse(prompt.slice(prompt.indexOf('\n') + 1)) as { draft: unknown };
+          return openRouterTurn('fixture', () => Promise.resolve(Response.json({
+            id: 'window-planner-' + host.brief.runId, model: 'openai/gpt-6.2-astra',
+            usage: { prompt_tokens: 123, completion_tokens: 45, cost: 0.001 },
+            choices: [{ message: { content: JSON.stringify(draft) } }],
+          })))(role, prompt, signal);
+        };
         if (!loopback) return () => Promise.reject(new PilotBlocked('fixture_planner_reserved'));
         return openRouterTurn(await readPilotOpenRouterKey(credentialFile, [
           fileURLToPath(new URL('../..', import.meta.url)), process.cwd(), config.dispatch!.repository,

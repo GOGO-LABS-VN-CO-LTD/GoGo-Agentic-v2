@@ -32,7 +32,7 @@ import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotBrief, PilotPlanningHost, PilotPlanningServices, PilotPlanRequest } from './g5-pilot-dispatch-config.ts';
 import { pilotCritiqueDispatch, requirePilotStart } from './g5-pilot-critique.ts';
 import type { PilotCriticOptions } from './g5-pilot-critique.ts';
-import { permitted, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
+import { permitted, pilotPlanningWindow, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
 
 export { parsePilotDraft } from '../planning/candidates.ts';
 
@@ -186,7 +186,7 @@ export type PilotPlanningOptions = {
   artifactPool: ConnectionPool;
   encryption: ArtifactEncryption;
   keyId: string;
-  window: string;
+  window?: string;
   costCenterId: string;
   billingAccountId: string;
   skillDigest: string;
@@ -211,7 +211,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
   options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
   prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
   const { plan: path, brief } = host;
-  const windowId = options.window;
+  const windowId = pilotPlanningWindow(brief.runId, options.window, process.env.G5_PILOT_WINDOW);
   const plannerTool = launcherTool(route.provider, windowId);
   const criticTool = launcherTool(ROUTES.challenger.provider, windowId);
   const goalPath: GoalPath = { scope: path.scope, goalId: path.goalId };

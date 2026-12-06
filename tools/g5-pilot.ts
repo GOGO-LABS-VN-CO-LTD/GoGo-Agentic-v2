@@ -11,6 +11,7 @@ import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
+import { pilotPlanningWindow } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
@@ -20,9 +21,9 @@ import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5Ow
 import { FileDenialJournal, genesis, Recovery } from '../src/persistence/journal.ts';
 import { PolicyDenied } from '../src/persistence/policy.ts';
 import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/principal-broker.ts';
-import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
+import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, requireTransaction, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
-import type { ConnectionPool } from '../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { launcherTool } from '../src/reasoning/routes.ts';
 import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
@@ -70,7 +71,7 @@ function requireCheck(condition: unknown, check: string): asserts condition {
 async function check<T>(name: string, work: () => Promise<T>): Promise<T> {
   try { return await work(); }
   catch (error) {
-    if (error instanceof PilotFailure) throw error;
+    if (error instanceof PilotFailure || error instanceof PilotBlocked) throw error;
     throw new PilotFailure(name);
   }
 }
@@ -207,7 +208,7 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
 }
 
 const planningWindowSchema = z.strictObject({
-  window: id,
+  window: id.optional(),
   startsAt: z.iso.datetime({ offset: true }),
   endsAt: z.iso.datetime({ offset: true }),
   maxCalls: z.int().min(1).max(20),
@@ -216,20 +217,22 @@ const planningWindowSchema = z.strictObject({
   claudeSecretRef: ToolManifestSchema.shape.secretRef,
 });
 
-export async function provisionPilotPlanningWindow(pool: ConnectionPool,
-  config: Pick<PilotConfig, 'scope' | 'environmentId' | 'policyDigest'>, input: unknown) {
+export async function provisionPilotPlanningWindow(db: ConnectionPool | Sql,
+  config: Pick<PilotConfig, 'scope' | 'environmentId' | 'policyDigest' | 'dispatch'>, input: unknown) {
   const window = planningWindowSchema.parse(input);
+  const windowId = pilotPlanningWindow(config.dispatch?.runId, window.window, process.env.G5_PILOT_WINDOW);
   const scope = scopeKey(config.scope);
   const launchers = [
     ['openrouter', window.openRouterSecretRef],
     ['claude', window.claudeSecretRef],
   ] as const;
-  await withConnection(pool, client => transaction(client, async sql => {
+  const provision = async (sql: Sql) => {
+    requireTransaction(sql);
     await sql.query('SET LOCAL ROLE v2_provision');
     const deployment = (await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton')).rows[0];
     requireCheck(deployment?.environment_id === config.environmentId && deployment.policy_digest === config.policyDigest,
       'deployment_binding');
-    const terms = [scope, window.window, window.startsAt, window.endsAt, window.maxCalls, window.openRouterCapMicros];
+    const terms = [scope, windowId, window.startsAt, window.endsAt, window.maxCalls, window.openRouterCapMicros];
     const inserted = await sql.query(`INSERT INTO v2.reasoning_windows
       (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
       VALUES ($1,$2,$3,$4,$5,$6,'g3') ON CONFLICT DO NOTHING`, terms);
@@ -240,11 +243,11 @@ export async function provisionPilotPlanningWindow(pool: ConnectionPool,
     }
     for (const [provider, secretRef] of launchers) {
       const { manifestId, manifestVersion, argumentSchemaVersion, capabilityId, destination } =
-        launcherTool(provider, window.window);
+        launcherTool(provider, windowId);
       const manifest = ToolManifestSchema.parse({
         version: 1, manifestId, manifestVersion, argumentSchemaVersion, destination, secretRef,
         workspace: config.scope, enabled: true, approvalClass: 'read_only',
-        rateScopeId: window.window, budgetScopeId: window.window,
+        rateScopeId: windowId, budgetScopeId: windowId,
         capability: { version: 1, capabilityId, purpose: 'reason', action: 'read', exportAllowed: true,
           resource: { kind: 'tool', scope: config.scope, resourceId: manifestId } },
       });
@@ -258,8 +261,10 @@ export async function provisionPilotPlanningWindow(pool: ConnectionPool,
       requireCheck(stored?.digest === hash && canonicalDigest(stored.body) === hash && stored.enabled === true,
         'planning_manifest_conflict');
     }
-  }));
-  return { scope: config.scope, window: window.window };
+  };
+  if ('connect' in db) await withConnection(db, client => transaction(client, provision));
+  else await provision(db);
+  return { scope: config.scope, window: windowId };
 }
 
 export async function requirePilotCustody(custody: PilotConfig['custody'] | { controlSecret: string }, account = userInfo(),
@@ -497,6 +502,9 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
   else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
+  if (process.env.G5_PILOT_WINDOW !== undefined && Object.hasOwn(dispatchLengths, command)) {
+    pilotPlanningWindow(config.dispatch?.runId, process.env.G5_PILOT_WINDOW);
+  }
   const readbackOrigin = config.githubReadbackApiOrigin ?? 'https://api.github.com';
   requireCheck(loopbackReadback ? /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u.test(readbackOrigin)
     : readbackOrigin === 'https://api.github.com', 'github_readback_api_origin');

@@ -65,7 +65,8 @@ export async function pilotPlannerModuleAvailable() {
   });
 }
 
-const runId = 'dispatch-rehearsal';
+const runId = 'pilot-dispatch-rehearsal';
+const runWindow = 'w-dispatch-rehearsal';
 const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
   budgetPolicyDigest: canonicalDigest('g5-budget-policy') };
 const direct = GrantSchema.refine(grant => grant.kind === 'direct');
@@ -632,7 +633,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
-        G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: 'pilot',
+        G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: runWindow,
         G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
         G5_PILOT_COLIMA_BINARY: colima, G5_PILOT_DOCKER_BINARY: colima,
         G5_PILOT_CRITIC_DAEMON: 'critic', G5_DAEMON_ID: attempt.daemonId,
@@ -653,6 +654,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const child = exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, callerConfig, ...args], options);
         if (extraEnv.G5_TEST_PLANNER_CONFIG) activePlannerProcess = child.child;
         const result = await child;
+        if (extraEnv.G5_TEST_CROSS_WINDOW) assert.ok(result.stderr.split(/\r?\n/u).includes(
+          'fixture_cross_window_denied ' + extraEnv.G5_TEST_RESERVATION_WINDOW + ' → ' + extraEnv.G5_TEST_CROSS_WINDOW));
         return JSON.parse(result.stdout) as unknown;
       }
       const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, ...extraPreload,
@@ -740,8 +743,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       const dbTime = async () => z.date().parse((await query('SELECT clock_timestamp() AS now', [])).rows[0]?.now).getTime();
       if (nextGrants) {
         const start = await dbTime();
-        const cutover = start + 45_000;
-        const windows = ['pilot', 'pilot-next'] as const;
+        const cutover = start + 75_000;
+        const windows = [runWindow, runWindow + '-next'] as const;
         const reserve = async (runPath: typeof path, runConfig: string, window: string, otherWindow: string) => {
           const invocationId = canonicalDigest({ path: runPath, kind: 'pilot-planner' });
           const result = await invoke([], {
@@ -755,7 +758,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(reservations, [{ window_id: window, micros }]);
         };
         const snapshotA = async () => ({
-          window: (await query(`SELECT window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane
+          reservations: (await query(`SELECT * FROM v2.g3_reservations WHERE scope_id=$1 AND window_id=$2
+            ORDER BY invocation_id`, [key, windows[0]])).rows,
+          ledger: (await query(`SELECT u.* FROM v2.usage_ledger u JOIN v2.g3_reservations r USING (scope_id,invocation_id)
+            WHERE r.scope_id=$1 AND r.window_id=$2 ORDER BY u.invocation_id,u.record_id`, [key, windows[0]])).rows,
+          approvals: (await query(`SELECT * FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 ORDER BY decision_sequence`,
+            [key, path.goalId])).rows,
+          audit: (await query(`SELECT * FROM v2.audit WHERE scope_id=$1 AND goal_id=$2 ORDER BY sequence`,
+            [key, path.goalId])).rows,
+          window: (await query(`SELECT *
             FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2`, [key, windows[0]])).rows,
           manifests: (await query(`SELECT t.body,t.digest,e.enabled FROM v2.tool_manifests t JOIN v2.tool_enablement e
             USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_version=$2 ORDER BY t.manifest_id`,
@@ -785,19 +796,56 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await assert.rejects(provisionRun(settings, { ...approvedA, claudeSecretRef: '/fixtures/changed' }),
           /planning_manifest_conflict/u);
         await provisionRun({ ...settings, runId: nextRunId }, approvedB);
-        await reserve(path, configPath, windows[0], windows[1]);
+        const envA = { G5_TEST_PLANNER_CONFIG: configPath, G5_TEST_RESERVATION_WINDOW: windows[0],
+          G5_TEST_WINDOW_APPROVAL: '1', G5_TEST_PLANNER_CRITIQUE: '1' };
+        const prepared = receipt.parse(await invoke([], { ...envA, G5_TEST_CROSS_WINDOW: windows[1],
+          G5_TEST_RESERVATION_ADMIN_DSN_FILE: config.database.bootstrap }, 'prepare'));
+        const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await invoke([], envA, 'review', path.goalId));
+        assert.equal(card.planDigest, prepared.planDigest);
+        const claims = { goalId: path.goalId, ...card, expiresAt: new Date(Date.now() + 120_000).toISOString() };
+        const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url');
+        await invoke([], envA, 'approve', path.goalId, card.reviewId, card.planDigest, claims.expiresAt, signature);
+        const spentA = await snapshotA();
+        assert.partialDeepStrictEqual(spentA.window, [{ calls: 1, reserved_micros: micros }]);
+        assert.equal(spentA.reservations.length, 1);
+        assert.ok(spentA.ledger.some(row => row.kind === 'settlement'));
+        assert.equal(spentA.approvals.length, 1);
+        assert.ok(spentA.audit.length);
+        await provisionRun(settings, approvedA);
+        assert.deepEqual(await snapshotA(), spentA);
+
+        await t.test('F-01 spent RUN cannot provision an alias for a later interval', async () => {
+          const alias = windowTerms('unbound-alias', cutover + 600_000, cutover + 900_000, 5);
+          await assert.rejects(provisionRun(settings, alias), /pilot_window_binding/u);
+          assert.equal((await query('SELECT 1 FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2',
+            [key, alias.window])).rowCount, 0);
+          assert.equal((await query('SELECT 1 FROM v2.tool_manifests WHERE scope_id=$1 AND manifest_version=$2',
+            [key, launcherTool('openrouter', alias.window).manifestVersion])).rowCount, 0);
+        });
+
         await approveCustody(nextGrants.approval, nextPath, { ...callerGrants, ...nextGrants.callerGrants });
+        assert.ok(await dbTime() < cutover, 'A must still have an active budget for the negative case');
+        const wrongWindow = await invoke([], { G5_TEST_PLANNER_CONFIG: nextConfig, G5_TEST_RESERVATION_WINDOW: windows[0],
+          G5_PILOT_WINDOW: windows[0] }, 'prepare').catch((error: unknown) => error);
+        await t.test('F-02 B cannot start planning on the active window of A', async () => {
+          assert.match(String(wrongWindow), /BLOCKED pilot_window_binding/u);
+          assert.equal((await query('SELECT 1 FROM v2.pilot_planning_envelopes WHERE scope_id=$1 AND goal_id=$2',
+            [key, nextPath.goalId])).rowCount, 0);
+        });
+        await t.test('F-03 a rejected B leaves the spent window and history of A intact', async () => {
+          assert.deepEqual(await snapshotA(), spentA);
+        });
         await delay(Math.max(0, cutover - await dbTime()) + 100, undefined, { signal: t.signal });
         await reserve(nextPath, nextConfig, windows[1], windows[0]);
-        assert.deepEqual(await snapshotA(), initialA);
+        assert.deepEqual(await snapshotA(), spentA);
         assert.deepEqual((await query(`SELECT window_id,calls,reserved_micros FROM v2.reasoning_windows
-          WHERE scope_id=$1 ORDER BY window_id`, [key])).rows,
+          WHERE scope_id=$1 ORDER BY starts_at`, [key])).rows,
         windows.map(window => ({ window_id: window, calls: 1, reserved_micros: micros })));
         return;
       }
       if (admission || (planner && await pilotPlannerModuleAvailable())) {
         const now = await dbTime();
-        await provisionPilotPlanningWindow(admin, config, { ...windowTerms('pilot', now - 60_000, now + 600_000, critic || admission ? 5 : 1),
+        await provisionPilotPlanningWindow(admin, config, { ...windowTerms(runWindow, now - 60_000, now + 600_000, critic || admission ? 5 : 1),
           openRouterCapMicros: micros });
       }
 
@@ -879,7 +927,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.match(String(await prepare()), /BLOCKED planner_credential/u);
           await chmod(keyFile, 0o600);
           assert.match(String(await prepare({ G5_TEST_PLANNER_CLOSED: '1' })), /BLOCKED pilot_planning_disabled/u);
-          const tool = launcherTool('openrouter', 'pilot');
+          const tool = launcherTool('openrouter', runWindow);
           const toolKey = [key, tool.manifestId, tool.manifestVersion];
           const storedManifest = (await query(`SELECT body,digest FROM v2.tool_manifests
             WHERE (scope_id,manifest_id,manifest_version)=($1,$2,$3)`, toolKey)).rows[0]!;

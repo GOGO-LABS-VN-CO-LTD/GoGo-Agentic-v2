@@ -305,6 +305,7 @@ async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: Ingress
   return broker.run(context, access, async sql => {
     if (!policy.gate.checkIn) return unavailable();
     await policy.gate.checkIn(sql, context, request, { kind: 'read' });
+    await sql.query("SELECT set_config('v2.checkpoint_goal',$1,true)", [path.goalId]);
     await sql.query("SET LOCAL timezone = 'UTC'");
     const { state, projection } = await readSources(sql, path, environmentId, alias);
     const { parent, history } = await readLineage(sql, path, state.refs);

@@ -608,7 +608,11 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
     assert.equal(bound.legacyPilotRunId, alias);
     const plan = canonicalDigest('pilot candidate');
     await seedCheckpointTurns(db, target, plan, ['planner']);
+    const ordinaryUsage = () => principals.transactions.run(context, { purpose: 'planning', action: 'read' },
+      sql => sql.query('SELECT record_id FROM v2.usage_ledger WHERE invocation_id=$1', ['checkpoint-planner']));
+    assert.deepEqual((await ordinaryUsage()).rows, []);
     const planned = checkpointCliReceipt.parse(await read());
+    assert.deepEqual((await ordinaryUsage()).rows, []);
     assert.equal(planned.manifest.planDigest, plan);
     assert.equal(planned.projection.phase, 'critiquing');
     assert.equal(planned.projection.firstPendingStep, 'ba');

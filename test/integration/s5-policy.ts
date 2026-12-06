@@ -187,7 +187,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
+  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
@@ -262,6 +262,10 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
 export function withBody(table: string, columns: readonly Column[], scope: Scope, goalId: string, owner: string,
   values: Record<string, unknown>) {
   const row = { ...values };
+  if (table === 'run_checkpoints') {
+    row.manifest = { goalPath: { scope, goalId }, sequence: row.sequence, schemaVersion: row.schema_version,
+      parentDigest: row.parent_digest };
+  }
   if (columns.some(column => column.name === 'body')) {
     const fields = Object.fromEntries(Object.entries(row).filter(([name]) => name !== 'scope_id')
       .map(([name, value]) => [camel(name), typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value]));
@@ -421,8 +425,9 @@ async function seedS5(db: S5Database) {
   } };
   const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
   const signals: string[] = [];
-  const client = { connection: { withDeadline: async <T>(_deadline: number, work: () => Promise<T>) => work() },
-    workflow: { signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
+  const client = { connection: { withDeadline: <T>(_deadline: number, work: () => Promise<T>) => work() },
+    workflow: { getHandle: () => ({ describe: () => Promise.reject(new Error('workflow not found')) }),
+      signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
   const create = (owner: 'gogoOwner' | 'bOwner', path: GoalPath, commandId: string) => ({ kind: 'create_goal', commandId,
     eventId: commandId, correlationId: commandId, expectedRevision: 0, path, goal: goalFor(contexts[owner], path) });
@@ -525,6 +530,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   replan_triggers: rule(workers, command),
   request_bindings: rule(rows(['command', 'goal_read']), ownerOnly),
   request_revisions: rule(rows(['command'], { goalOwner: true }), ownerOnly),
+  // The matrix binds command purpose, outside an authorized checkpoint read.
+  run_checkpoints: rule(rows([]), insert([])), run_checkpoint_outbox: rule(rows([]), insert([])),
   scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
@@ -948,7 +955,7 @@ async function crossTenantPolicyCase(f: Fixture) {
   assert.equal(f.signals.length, signals);
   // Positive control: the same B principal reads its own Goal, with its allow receipt.
   const own = await withReceipts(f, () => f.ingress.status(f.contexts.bOwner, f.paths.b));
-  assert.equal(own.value?.commandRevision, 1);
+  assert.partialDeepStrictEqual(own.value, { commandRevision: 1, temporalRunId: null });
   assert.deepEqual(own.rows, [receipt('goal.read', 'allow', 'allow', productB, 'bOwner')]);
 }
 
@@ -1140,11 +1147,12 @@ async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
     }]),
   });
   const signals: string[] = [];
-  const client = { connection: { withDeadline: async <T>(_deadline: number, work: () => Promise<T>) => work() },
-    workflow: { signalWithStart: (_name: string, options: { workflowId: string }) => {
-      signals.push(options.workflowId);
-      return Promise.resolve();
-    } } } as unknown as Client;
+  const client = { connection: { withDeadline: <T>(_deadline: number, work: () => Promise<T>) => work() },
+    workflow: { getHandle: () => ({ describe: () => Promise.reject(new Error('workflow not found')) }),
+      signalWithStart: (_name: string, options: { workflowId: string }) => {
+        signals.push(options.workflowId);
+        return Promise.resolve();
+      } } } as unknown as Client;
   const environment = fixtureDeployment.environmentId;
   const ingress = new GoalIngress(f.principals.transactions, commands, client, environment, f.policy);
   const create = (path: GoalPath) => f.create('gogoOwner', path, path.goalId + '-create');
@@ -1215,7 +1223,7 @@ async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
     const cancelled = await ingress.submit(context, cancelCommand);
     assert.equal(cancelled.delivery, 'closed');
     assert.deepEqual(await ingress.submit(context, cancelCommand), cancelled);
-    assert.equal((await ingress.status(context, cancelPath)).phase, 'cancelled');
+    assert.partialDeepStrictEqual(await ingress.status(context, cancelPath), { phase: 'cancelled', temporalRunId: null });
     assert.deepEqual(await readHead(cancelPath), { intake_digest: null, workflow_terminal_pending: true, workflow_wake_sequence: '0' });
     assert.equal(await withConnection(f.db.admin, async sql => (await sql.query(
       'SELECT 1 FROM v2.audit WHERE (scope_id,goal_id,command_id,sequence)=($1,$2,$3,$4)',

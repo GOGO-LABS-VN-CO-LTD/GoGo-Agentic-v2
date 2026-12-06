@@ -211,6 +211,9 @@ export function composePilotPlanning(host: PilotPlanningHost,
   options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
   prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
   const { plan: path, brief } = host;
+  const windowId = options.window;
+  const plannerTool = launcherTool(route.provider, windowId);
+  const criticTool = launcherTool(ROUTES.challenger.provider, windowId);
   const goalPath: GoalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(brief.content === brief.runId + '\n', 'pilot_brief');
   const artifact = pilotBriefEvidence(path, brief);
@@ -229,12 +232,11 @@ export function composePilotPlanning(host: PilotPlanningHost,
   };
   const resolveDigests = async (context: TenantContext, sql: Sql) => {
     const { rows } = await sql.query(`SELECT window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane
-      FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2 AND lane='g3'`, [scopeKey(path.scope), options.window]);
+      FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2 AND lane='g3'`, [scopeKey(path.scope), windowId]);
     const window = rows[0];
     requirePilot(window, 'pilot_planning_budget');
-    const criticTool = launcherTool(ROUTES.challenger.provider);
     const grantPins = ([
-      ['effect.preplan_read', 'tool', launcherTool(route.provider).manifestId, 'reason', 'read'],
+      ['effect.preplan_read', 'tool', plannerTool.manifestId, 'reason', 'read'],
       ['evidence.read', 'brain', brain, 'reason', 'read'],
       ['evidence.export', 'brain', brain, 'verify', 'export'],
       ...(options.critic ? [['effect.preplan_read', 'tool', criticTool.manifestId, 'reason', 'read']] as const : []),
@@ -275,7 +277,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
       requirePilot(typeof registered === 'string', 'pilot_planner_manifest');
       return registered;
     };
-    const registered = await manifestPin(launcherTool(route.provider));
+    const registered = await manifestPin(plannerTool);
     const criticManifest = options.critic && await manifestPin(criticTool);
     return {
       effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: await options.effectiveConfig(), environmentId: host.environmentId,
@@ -376,8 +378,9 @@ export function composePilotPlanning(host: PilotPlanningHost,
         && current.grantSnapshotDigest === authority.grantSnapshotDigest && current.budgetPolicyDigest === authority.budgetPolicyDigest,
       'plan_authority');
     };
-    const recheck = async (sql: Sql, signal: AbortSignal) => {
+    const recheck = async (sql: Sql, signal: AbortSignal, window = windowId) => {
       signal.throwIfAborted();
+      requirePilot(window === windowId, 'pilot_planner_envelope_changed');
       requirePilot(await options.enabled(), 'pilot_planning_disabled');
       requirePilot(await host.briefCurrent(), 'sandbox_base_moved');
       await verifyDigests(sql);
@@ -451,7 +454,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
           requirePilot(Buffer.byteLength(text) <= MAX_PROMPT_BYTES, 'context_prompt_too_large');
           const result = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path,
             taskId: request.envelope.task.path.taskId, revision: request.revision, envelopeDigest, manifestDigest, invocation,
-            window: options.window, signal: request.signal, recheck,
+            window: windowId, signal: request.signal, recheck,
             beforeStart: () => requirePilotStart(() => options.enabled(), request.deadline ?? Infinity, request.signal),
             check: async head => Boolean(head.workflow_key
               && head.workflow_lineage && head.workflow_token && await request.workflowFence(head.workflow_key,
@@ -488,7 +491,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
           const deadline = await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({
             path, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
-            revision: request.revision, envelopeDigest, manifestDigest, window: options.window, recheck,
+            revision: request.revision, envelopeDigest, manifestDigest, window: windowId, recheck,
             check: async current => current.revision === request.revision && current.workflow_phase === 'intake'
               && Boolean(current.workflow_key && current.workflow_lineage && current.workflow_token
               && await request.workflowFence(current.workflow_key, current.workflow_lineage,

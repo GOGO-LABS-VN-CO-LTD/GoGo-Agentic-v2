@@ -8,6 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
+import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
@@ -22,6 +23,7 @@ import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/prin
 import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
+import { launcherTool } from '../src/reasoning/routes.ts';
 import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
 import { permitted, pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
@@ -202,6 +204,65 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
       requireCheck(identity.rows.length === 1, name + '_binding');
     }
   }));
+}
+
+const planningWindowSchema = z.strictObject({
+  window: id,
+  startsAt: z.iso.datetime({ offset: true }),
+  endsAt: z.iso.datetime({ offset: true }),
+  maxCalls: z.int().min(1).max(20),
+  openRouterCapMicros: z.int().min(0).max(5_000_000),
+  openRouterSecretRef: ToolManifestSchema.shape.secretRef,
+  claudeSecretRef: ToolManifestSchema.shape.secretRef,
+});
+
+export async function provisionPilotPlanningWindow(pool: ConnectionPool,
+  config: Pick<PilotConfig, 'scope' | 'environmentId' | 'policyDigest'>, input: unknown) {
+  const window = planningWindowSchema.parse(input);
+  const scope = scopeKey(config.scope);
+  const launchers = [
+    ['openrouter', window.openRouterSecretRef],
+    ['claude', window.claudeSecretRef],
+  ] as const;
+  await withConnection(pool, client => transaction(client, async sql => {
+    // The bootstrap login can verify existing window terms. All inserts use v2_provision.
+    await sql.query('SET LOCAL ROLE v2_provision');
+    const deployment = (await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton')).rows[0];
+    requireCheck(deployment?.environment_id === config.environmentId && deployment.policy_digest === config.policyDigest,
+      'deployment_binding');
+    const terms = [scope, window.window, window.startsAt, window.endsAt, window.maxCalls, window.openRouterCapMicros];
+    const inserted = await sql.query(`INSERT INTO v2.reasoning_windows
+      (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+      VALUES ($1,$2,$3,$4,$5,$6,'g3') ON CONFLICT DO NOTHING`, terms);
+    if (inserted.rowCount !== 1) {
+      await sql.query('RESET ROLE');
+      const existing = await sql.query(`SELECT 1 FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2
+        AND starts_at=$3 AND ends_at=$4 AND max_calls=$5 AND openrouter_cap_micros=$6 AND lane='g3'`, terms);
+      requireCheck(existing.rowCount === 1, 'planning_window_conflict');
+      await sql.query('SET LOCAL ROLE v2_provision');
+    }
+    for (const [provider, secretRef] of launchers) {
+      const { manifestId, manifestVersion, argumentSchemaVersion, capabilityId, destination } =
+        launcherTool(provider, window.window);
+      const manifest = ToolManifestSchema.parse({
+        version: 1, manifestId, manifestVersion, argumentSchemaVersion, destination, secretRef,
+        workspace: config.scope, enabled: true, approvalClass: 'read_only',
+        rateScopeId: window.window, budgetScopeId: window.window,
+        capability: { version: 1, capabilityId, purpose: 'reason', action: 'read', exportAllowed: true,
+          resource: { kind: 'tool', scope: config.scope, resourceId: manifestId } },
+      });
+      const key = [scope, manifestId, manifestVersion];
+      const hash = canonicalDigest(manifest);
+      await sql.query(`INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+        [...key, hash, manifest]);
+      await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true) ON CONFLICT DO NOTHING', key);
+      const stored = (await sql.query(`SELECT t.body,t.digest,e.enabled FROM v2.tool_manifests t JOIN v2.tool_enablement e
+        USING (scope_id,manifest_id,manifest_version) WHERE (scope_id,manifest_id,manifest_version)=($1,$2,$3)`, key)).rows[0];
+      requireCheck(stored?.digest === hash && canonicalDigest(stored.body) === hash && stored.enabled === true,
+        'planning_manifest_conflict');
+    }
+  }));
+  return { scope: config.scope, window: window.window };
 }
 
 export async function requirePilotCustody(custody: PilotConfig['custody'] | { controlSecret: string }, account = userInfo(),
@@ -431,7 +492,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     return preflightPilotExecution(process.env);
   }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, ...dispatchLengths,
   };
   requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
   const account = userInfo();
@@ -462,6 +523,13 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     const appUrl = await check('app_dsn', () => dsn('app'));
     const doctorUrl = await check('doctor_dsn', () => dsn('doctor'));
     requireCheck(appUrl.host === doctorUrl.host && appUrl.pathname === doctorUrl.pathname, 'database_target');
+    if (command === 'provision-planning-window') {
+      const adminUrl = await check('bootstrap_dsn', () => dsn('bootstrap'));
+      requireCheck(adminUrl.host === appUrl.host && adminUrl.pathname === appUrl.pathname, 'database_target');
+      const approved = await check('planning_window_input', async () =>
+        planningWindowSchema.parse(JSON.parse((await readPilotSecret(args[2]!)).toString())));
+      return await check('planning_window_provision', () => provisionPilotPlanningWindow(pool(adminUrl.href), config, approved));
+    }
     const app = pool(appUrl.href, command === 'prepare' ? 3 : command === 'doctor' || command === 'commission' ? 1 : 2);
     if (command === 'doctor') {
       const readiness = await readPilotReadiness(config, app, pool(doctorUrl.href));

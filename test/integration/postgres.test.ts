@@ -104,6 +104,7 @@ import { gogo, organization, personal, productB, planAuthority, planningMetadata
   effectAuthority, grant, worker } from '../contracts/fixtures.ts';
 import { legacyPlanText, legacyVectors } from '../contracts/legacy-vectors.ts';
 import { pgPilotCases } from './g5-pilot.ts';
+import { g5WindowRedCase } from './g5-window-red.ts';
 import { withPilotTopology } from './temporal-topology.ts';
 import { testOutboxClaims } from './e02-claims.test.ts';
 import type { DispatchWorkerInput } from './fixtures/dispatch-worker.ts';
@@ -351,6 +352,10 @@ void test('#270 Goal release protects the compiled binding and reports private d
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
 const optedIn = process.env.V2_PG_IT === '1';
+void test('#372 RED base: run B cannot spend run A window', {
+  skip: !optedIn, timeout: 120_000,
+}, g5WindowRedCase);
+
 void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));

@@ -34,6 +34,7 @@ const caseNames = [
   '#365 production dispatch and planning: queued',
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
+  '#372 RED base: run B cannot spend run A window',
 ];
 
 function listCases(script: string) {

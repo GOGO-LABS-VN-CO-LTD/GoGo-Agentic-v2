@@ -141,6 +141,7 @@ export type GoalArtifactIntake = {
   encryption: Pick<ArtifactEncryption, 'seal'>;
   resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
 };
+type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>>; manifest: string };
 type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
@@ -685,22 +686,28 @@ export class Commands {
 
   // Only a trusted pilot configuration can associate a historical Goal with an alias.
   async bindLegacyPilotRequest(context: TenantContext, path: GoalPath, environmentId: string, runId: string) {
-    return this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
+    const { event, intake } = await this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
       const request = { requestNamespace: pilotRequestNamespace, requestId: id.parse(runId) };
       const key = requestKey(environmentId, path, request);
       requireContext(context, path.scope, context.scopeEpoch);
       if (path.goalId !== 'g5-' + canonicalDigest({ scope: path.scope, runId })) return deny('goal_unavailable');
       await lockRequest(sql, key);
       const bound = await requestCreate(sql, key);
-      if (bound && !sameGoal(bound.body.path, path)) return deny('goal_unavailable');
       const goal = await readGoalOwner(sql, path);
       if (goal.environmentId !== environmentId) return deny('goal_unavailable');
       const saved = bound ?? savedCreate.parse((await sql.query(`SELECT goal_id, request_hash, body FROM v2.inbox
         WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'`, [...goalKey(path)])).rows[0]);
+      if (!sameGoal(saved.body.path, path)) return deny('goal_unavailable');
       await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning');
       if (!bound) await saveInitialRequest(sql, key, saved.body, businessDigest(goal.objective));
-      return saved.body;
+      const head = await lockGoal(sql, saved.body.path, 'metadata');
+      const intake = head.intake_digest && !await requestGoalClosed(sql, saved.body.path, head)
+        ? await this.#resolveIntake(context, goal) : undefined;
+      if (intake && intake.manifest !== head.intake_digest) return deny('incomplete_goal_intake');
+      return { event: saved.body, intake };
     });
+    if (intake) await this.#finishIntake(context, event.path, intake);
+    return event;
   }
 
   async reviseRequest(context: TenantContext, input: unknown, environmentId: string) {
@@ -762,10 +769,7 @@ export class Commands {
 
   async #submit(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string): Promise<Event> {
     if (command.kind !== 'create_goal') return this.#runCommand(context, command, proof, environmentId);
-    const keys = [...goalKey(command.path)];
-    const intake = this.intake;
-    let artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>> = [];
-    let manifest: string | undefined;
+    let intake: ResolvedGoalIntake | undefined;
     const event = await this.#runCommand(context, command, proof, environmentId, async (sql, replay) => {
       const head = replay ? await lockGoal(sql, replay.path, 'metadata') : undefined;
       const target = replay?.path ?? command.path;
@@ -773,12 +777,8 @@ export class Commands {
       if (head && intakeCancelled(head)) return deny('goal_terminal');
       if (head && !head.intake_digest) return;
       const goal = replay && command.request ? await readGoalOwner(sql, target) : command.goal;
-      artifacts = await transactionIO(() => intake.resolve(context, goal));
-      // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
-      manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
-        ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
-          documents: artifact.documents.map(document => canonicalDigest(document)).sort() }
-        : artifact)).sort());
+      intake = await this.#resolveIntake(context, goal);
+      const { artifacts, manifest } = intake;
       if (head && head.intake_digest !== manifest) return deny('incomplete_goal_intake');
       if (!replay && artifacts.length) {
         for (const artifact of artifacts) {
@@ -788,12 +788,27 @@ export class Commands {
             await withArtifactPurpose(sql, artifact.purpose, () => checkCompanyArtifactIntake(sql, command.path, artifact));
           }
         }
-        const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...keys, manifest]);
+        const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(target), manifest]);
         if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
       }
     });
-    if (!artifacts.length) return event;
-    const target = event.path;
+    if (intake) await this.#finishIntake(context, event.path, intake);
+    return event;
+  }
+
+  async #resolveIntake(context: TenantContext, goal: Goal): Promise<ResolvedGoalIntake> {
+    const artifacts = await transactionIO(() => this.intake.resolve(context, goal));
+    // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
+    const manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
+      ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
+        documents: artifact.documents.map(document => canonicalDigest(document)).sort() }
+      : artifact)).sort());
+    return { artifacts, manifest };
+  }
+
+  async #finishIntake(context: TenantContext, target: GoalPath, { artifacts, manifest }: ResolvedGoalIntake) {
+    if (!artifacts.length) return;
+    const intake = this.intake;
     for (const artifact of artifacts) {
       if ('bytes' in artifact) {
         await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
@@ -811,7 +826,6 @@ export class Commands {
       const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', [...goalKey(target)]);
       if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
     });
-    return event;
   }
 
   #runCommand(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate) {

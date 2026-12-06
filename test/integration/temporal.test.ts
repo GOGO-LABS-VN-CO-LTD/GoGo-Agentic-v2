@@ -1,6 +1,6 @@
 import { handoffReassignmentStateCase } from './handoff-reassignment-state.ts';
 import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
-import { g5PilotDispatchCase } from './g5-pilot-dispatch.ts';
+import { g5PilotDispatchCase, g5PilotLegacyRequestCase } from './g5-pilot-dispatch.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
@@ -155,7 +155,7 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
 
 void test('#245 G5 approved pilot task reaches durable dispatchability', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t));
+}, t => g5PilotLegacyRequestCase(t));
 
 void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,

@@ -17,7 +17,6 @@ import type { GoalPath } from '../../src/contracts/scope.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
-import { pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { migrate, postgresPool, scopeKey, scopeParts, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
@@ -315,7 +314,6 @@ const explicitReceipt = z.object({
 const statusReceipt = z.object({ goalId: z.string(), logicalRunId: z.string(), commandRevision: z.number(),
   legacyPilotRunId: z.string().nullable(), temporalRunId: z.uuid().nullable(), claimRequestId: z.string().nullable(),
   attemptId: z.string().nullable() });
-const runOne = 'pilot-8956a1f-20261206T001717Z-137311e1';
 
 export async function requestIdentityCliCase(db: ConnectionPool, base: BaseConfig,
   temporal?: NonNullable<GoalCliFixtureConfig['temporal']> & { client: Client }) {
@@ -324,11 +322,9 @@ export async function requestIdentityCliCase(db: ConnectionPool, base: BaseConfi
   const b = { ...a, goalId: 'request-b' };
   const siblingOwner = { actorId: 'request-sibling-human', principalId: 'request-sibling-owner' };
   const sibling = { scope: gogo, goalId: 'request-sibling' };
-  const pilot = pilotPlanPath({ scope: productB }, runOne);
-  const pilotGoal = { scope: pilot.scope, goalId: pilot.goalId };
   const legacy = { ...a, goalId: 'request-legacy' };
   const config: GoalCliFixtureConfig = { ...base, sessionTicket: 'fixture-b-ticket',
-    grants: await provisionCliOwner(db, productB, subject, 'fixture-b-ticket', [a.goalId, retryPath.goalId, b.goalId, pilotGoal.goalId, legacy.goalId]),
+    grants: await provisionCliOwner(db, productB, subject, 'fixture-b-ticket', [a.goalId, retryPath.goalId, b.goalId, legacy.goalId]),
     ...(temporal && { temporal: { address: temporal.address, namespace: temporal.namespace } }) };
   const args = (scope: GoalPath['scope'], verb: string, value: unknown) =>
     ['--scope', JSON.stringify(scope), verb, typeof value === 'string' ? value : JSON.stringify(value)];
@@ -357,20 +353,11 @@ export async function requestIdentityCliCase(db: ConnectionPool, base: BaseConfi
   };
 
   if (!temporal) {
-    const oldPilot = receipt.parse(await succeed(args(productB, 'create', create(pilotGoal, 'legacy-pilot')), config));
     const oldGoal = receipt.parse(await succeed(args(productB, 'create', create(legacy, 'legacy-unbound')), config));
     await migrate(db);
     assert.deepEqual(await status(legacy), { goalId: legacy.goalId, logicalRunId: logicalId(legacy), commandRevision: 1,
       legacyPilotRunId: null, temporalRunId: null, claimRequestId: null, attemptId: null });
     assert.deepEqual(receipt.parse(await succeed(args(productB, 'create', create(legacy, 'legacy-unbound')), config)).event, oldGoal.event);
-    await withCommands(async (commands, context) => {
-      for (let retry = 0; retry < 2; retry++) {
-        assert.deepEqual(await commands.bindLegacyPilotRequest(context, pilotGoal, fixtureDeployment.environmentId, runOne), oldPilot.event);
-      }
-    });
-    assert.equal(pilotGoal.goalId, 'g5-' + canonicalDigest({ scope: productB, runId: runOne }));
-    assert.partialDeepStrictEqual(await status(pilotGoal), { goalId: pilotGoal.goalId, logicalRunId: logicalId(pilotGoal),
-      legacyPilotRunId: runOne, temporalRunId: null, claimRequestId: null, attemptId: null });
   }
 
   const [lost, first] = await Promise.all([

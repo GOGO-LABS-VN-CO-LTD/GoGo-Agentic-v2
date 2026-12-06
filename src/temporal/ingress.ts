@@ -145,7 +145,7 @@ export class GoalIngress {
   async status(context: TenantContext, path: GoalPath) {
     const target = GoalPathSchema.parse(path);
     const request = await ingressRequest(this.policy, context, 'goal.read', goalResource(target), 'planning');
-    return this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
+    const { workflowBound, ...status } = await this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
       const head = await readGoalHead(sql, target, this.environmentId);
       const cancelled = intakeCancelled(head);
       const { rows: aliases } = await sql.query(`SELECT request_id FROM v2.request_bindings
@@ -158,7 +158,7 @@ export class GoalIngress {
       return {
         goalId: target.goalId, logicalRunId: opaqueWorkflowId(workflowKey(this.environmentId, target)),
         legacyPilotRunId: id.nullable().parse(aliases[0]?.request_id ?? null),
-        temporalRunId: head.workflow_lineage ?? null,
+        workflowBound: Boolean(head.workflow_key),
         claimRequestId: id.nullable().parse(claim?.request_id ?? null),
         attemptId: id.nullable().parse(claim?.attempt_id ?? null),
         phase: cancelled ? 'cancelled' : head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
@@ -167,6 +167,11 @@ export class GoalIngress {
         blocked: head.workflow_fenced ? head.workflow_block ?? null : null,
       };
     });
+    const execution = workflowBound ? await this.client.connection.withDeadline(Date.now() + 2_000, () =>
+      this.client.workflow.getHandle(status.logicalRunId).describe()).catch(() => null) : null;
+    const run = visibilityRunSchema.safeParse(execution);
+    const temporalRunId = run.success && run.data.workflowId === status.logicalRunId ? run.data.runId : null;
+    return { ...status, temporalRunId };
   }
 
   // The gateway invokes this bounded batch on startup and on its relay timer.

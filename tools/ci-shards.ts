@@ -9,7 +9,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 43,
+    minimum: 44,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },

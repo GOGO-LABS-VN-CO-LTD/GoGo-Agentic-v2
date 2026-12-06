@@ -120,8 +120,9 @@ export function rollbackWith(sql: Sql, error: unknown, afterRollback?: () => Pro
   throw state.rollback.error;
 }
 
-export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>): Promise<T> {
-  await client.query('BEGIN');
+export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>,
+  snapshot = false): Promise<T> {
+  await client.query(snapshot ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
   const sql: Sql = {
     ...(client.failure && { failure: client.failure }),
     query: (statement, parameters) => client.query(statement, parameters),
@@ -229,7 +230,7 @@ export interface DenialAuthority {
 }
 
 export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy };
-type BrokerRequest = { purpose: string; action: 'read' | 'export'; order?: { lineage: string; sequence: number; token: string } };
+type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: boolean; order?: { lineage: string; sequence: number; token: string } };
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
@@ -291,7 +292,7 @@ export class ConnectionBroker {
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
       await bindTenantSettings(sql, context, request, head, this.deployment);
       return work(sql);
-    }), signal);
+    }, request.snapshot), signal);
   }
 }
 
@@ -336,7 +337,7 @@ const recovery061Migrations = [...recovery060Migrations, '0061_pilot_planner_tur
 const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turns.sql'] as const;
 const recovery063Migrations = [...recovery062Migrations, '0063_g5_planning_window_readback.sql'] as const;
 const recovery064Migrations = [...recovery063Migrations, '0064_request_identity.sql'] as const;
-export const migrations = recovery064Migrations;
+export const migrations = [...recovery064Migrations, '0065_run_checkpoints.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;

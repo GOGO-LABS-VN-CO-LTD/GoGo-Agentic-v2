@@ -13,6 +13,7 @@ import { EventSchema } from '../../src/contracts/domain.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { digest } from '../../src/contracts/scope.ts';
+import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { Commands, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -454,7 +455,8 @@ const checkpointCliReceipt = z.object({
     schemaVersion: z.literal(1), requestRevision: z.literal(1), sequence: z.number(), parentDigest: digest.nullable(), cutoff: digest,
     planDigest: digest.nullable(), refs: z.array(z.looseObject({ source: z.string(), key: z.array(z.string()), digest, provenance: digest })) }),
   projection: z.object({ phase: z.string(), firstPendingStep: z.string().nullable(), receipts: z.array(z.object({ key: z.array(z.string()) })),
-    budget: z.object({ reservations: z.number(), settlements: z.number(), bookedMicros: z.number() }) }),
+    budget: z.object({ reservations: z.number(), settlements: z.number(), bookedMicros: z.number(),
+      costs: z.array(z.object({ invocationId: z.string(), cost: z.looseObject({ amount: z.string().optional() }) })) }) }),
 });
 
 async function seedCheckpointTurns(db: ConnectionPool, target: GoalPath, plan: string, slots: readonly string[]) {
@@ -516,6 +518,31 @@ async function seedCheckpointTurns(db: ConnectionPool, target: GoalPath, plan: s
         [...keys, ...worker, plan, slot, canonicalDigest({ plan, slot }), canonicalDigest({ slot }), invocationId, fence,
           reservedAt, expiresAt, observation, responseId]);
       }
+    }
+  }));
+}
+
+async function seedCheckpointVerdicts(db: ConnectionPool, target: GoalPath, plan: string, slots: readonly string[]) {
+  await withConnection(db, client => transaction(client, async sql => {
+    for (const slot of slots) {
+      await sql.query(`INSERT INTO v2.plan_critique_entries
+        (scope_id,goal_id,plan_id,plan_digest,entry_id,attested,body) VALUES ($1,$2,'checkpoint-plan',$3,$4,true,$5)`,
+      [...goalKey(target), plan, slot, { kind: 'verdict', slot, sessionId: 'response-' + slot,
+        invocationId: 'checkpoint-' + slot, requestDigest: canonicalDigest({ slot }) }]);
+    }
+  }));
+}
+
+async function seedCheckpointAdjustments(db: ConnectionPool, target: GoalPath) {
+  await withConnection(db, client => transaction(client, async sql => {
+    const charge = UsageLedgerRecordSchema.parse((await sql.query(`SELECT body FROM v2.usage_ledger
+      WHERE (scope_id,invocation_id,kind)=($1,'checkpoint-planner','settlement')`, [goalKey(target)[0]])).rows[0]?.body);
+    assert.equal(charge.kind, 'settlement');
+    for (const [direction, amount] of [['debit', '0.004000000000000001'], ['credit', '0.001']] as const) {
+      await appendUsage(sql, { version: 1, invocation: charge.invocation, kind: 'adjustment',
+        recordId: 'checkpoint-' + direction, adjustsRecordId: charge.recordId, reconciliationId: 'fixture-reconciliation',
+        recordedAt: charge.recordedAt, sourceId: 'fixture-bill', sourceVersion: 'v1', billingPeriod: '2026-01',
+        currency: 'USD', direction, amount, revision: 1 }, target);
     }
   }));
 }
@@ -588,6 +615,9 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
     assert.equal(planned.projection.receipts.length, 1);
 
     await seedCheckpointTurns(db, target, plan, ['ba']);
+    const baSettled = checkpointCliReceipt.parse(await read());
+    assert.equal(baSettled.projection.receipts.length, 2);
+    await seedCheckpointVerdicts(db, target, plan, ['ba']);
     const partial = checkpointCliReceipt.parse(await read());
     assert.equal(partial.projection.firstPendingStep, 'architecture');
     assert.equal(partial.projection.receipts.length, 2);
@@ -600,10 +630,11 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
     assert.equal((await snapshot()).checkpoint_receipts, 2);
 
     await seedCheckpointTurns(db, target, plan, disciplines.slice(1));
+    await seedCheckpointVerdicts(db, target, plan, disciplines.slice(1));
+    await seedCheckpointAdjustments(db, target);
     const settledBefore = await snapshot();
     const settledRaw = await read();
     const settled = checkpointCliReceipt.parse(settledRaw);
-    assert.equal(settled.projection.firstPendingStep, null);
     assert.equal(settled.projection.receipts.length, 5);
     assert.equal(settled.projection.budget.reservations, 5);
     assert.equal(settled.projection.budget.settlements, 5);
@@ -622,6 +653,44 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
       const manifest = { ...tampered, schemaVersion, sequence, parentDigest, cutoff: canonicalDigest(tampered) };
       await assert.rejects(commit({ manifest, digest: canonicalDigest(manifest) }), /run_checkpoint_conflict/u);
     }
+    const swapParent = (from: string, to: typeof partial.manifest) =>
+      withConnection(db, client => transaction(client, async sql => {
+        const keys = [...goalKey(target), partial.manifest.sequence];
+        const { rows: [old] } = await sql.query(`DELETE FROM v2.run_checkpoint_outbox
+          WHERE (scope_id,goal_id,sequence,manifest_digest)=($1,$2,$3,$4) RETURNING to_jsonb(run_checkpoint_outbox) AS row`,
+        [...keys, from]);
+        assert.ok(old);
+        const changed = canonicalDigest(to);
+        await sql.query(`UPDATE v2.run_checkpoints SET manifest=$4,manifest_digest=$5
+          WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...keys, to, changed]);
+        await sql.query(`INSERT INTO v2.run_checkpoint_outbox SELECT (jsonb_populate_record(NULL::v2.run_checkpoint_outbox,
+          $1::jsonb || jsonb_build_object('manifest_digest',$2::text))).*`, [old.row, changed]);
+      }));
+    const { schemaVersion: parentVersion, sequence: parentSequence, parentDigest: prior,
+      cutoff: parentCutoff, ...parentState } = partial.manifest;
+    assert.equal(canonicalDigest(parentState), parentCutoff);
+    const runtimeRef = parentState.refs.find(ref => ref.source === 'pilot_planning_envelopes');
+    assert.ok(runtimeRef);
+    const parentRefs = parentState.refs.map(ref => ref === runtimeRef
+      ? { ...ref, digest: canonicalDigest('wrong runtime pin'), provenance: canonicalDigest('wrong provenance') } : ref);
+    const altered = { ...parentState, refs: parentRefs };
+    const forged = { ...altered, schemaVersion: parentVersion, sequence: parentSequence, parentDigest: prior, cutoff: canonicalDigest(altered) };
+    await swapParent(partial.digest, forged);
+    const rejectedParent = await invoke(readArgs, config);
+    await swapParent(canonicalDigest(forged), partial.manifest);
+
+    assert.deepEqual({
+      'F-01 settled BA': baSettled.projection.firstPendingStep,
+      'F-02 forged parent': [rejectedParent.status, rejectedParent.stderr.includes('run_checkpoint_source_mismatch')],
+      'F-03 unpublished plan': settled.projection.firstPendingStep,
+      'F-04 adjusted cost': settled.projection.budget.costs.find(row => row.invocationId === 'checkpoint-planner')?.cost.amount,
+    }, {
+      'F-01 settled BA': 'ba',
+      'F-02 forged parent': [1, true],
+      'F-03 unpublished plan': 'publish',
+      'F-04 adjusted cost': '0.013000000000000001',
+    });
+
     const wrongParent = { ...settled.manifest, parentDigest: initial.digest };
     await assert.rejects(commit({ manifest: wrongParent, digest: canonicalDigest(wrongParent) }), /run_checkpoint_conflict/u);
     const wrongVersion = { ...settled.manifest, schemaVersion: 2 };
@@ -642,8 +711,8 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
         (scope_id,goal_id,sequence,manifest_digest,parent_digest,schema_version,manifest)
         VALUES ($1,$2,$3,$4,$5,2,$6)`, [...keys, parentDigest, wrongVersion]);
       await sql.query(`INSERT INTO v2.run_checkpoint_outbox
-        (scope_id,goal_id,sequence,manifest_digest,actor_id,principal_id) VALUES ($1,$2,$3,$4,$5,$6)`,
-      [...keys, subject.actorId, subject.principalId]);
+        (scope_id,goal_id,sequence,manifest_digest,actor_id,principal_id,source_cutoff) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [...keys, subject.actorId, subject.principalId, cutoff]);
     }));
     await refuse(readArgs, 'run_checkpoint_version_unsupported', config);
   } finally {

@@ -43,6 +43,8 @@ CREATE TABLE v2.run_checkpoint_outbox (
   manifest_digest v2.digest NOT NULL,
   actor_id v2.id NOT NULL,
   principal_id v2.id NOT NULL,
+  -- Captured from authoritative source rows in the checkpoint writer's snapshot.
+  source_cutoff v2.digest NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (scope_id,goal_id,sequence),
   FOREIGN KEY (scope_id,goal_id,sequence,manifest_digest)
@@ -100,3 +102,6 @@ CREATE POLICY checkpoint_budget_read ON v2.g3_reservations FOR SELECT TO v2_app
     SELECT 1 FROM v2.usage_reservations r WHERE (r.scope_id,r.invocation_id) = (g3_reservations.scope_id,g3_reservations.invocation_id)
       AND v2.run_checkpoint_owner(r.scope_id,r.goal_id)
   ));
+
+CREATE POLICY checkpoint_verdict_read ON v2.plan_critique_entries FOR SELECT TO v2_app
+  USING (attested AND body->>'kind' = 'verdict' AND v2.run_checkpoint_owner(scope_id,goal_id));

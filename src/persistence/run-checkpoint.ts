@@ -4,6 +4,7 @@ import { EventSchema, PlanVersionSchema } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, GoalPathSchema, id, revision } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
+import type { UsageLedgerRecord } from '../contracts/usage.ts';
 import { disciplines } from '../planning/critique-ledger.ts';
 import { goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, workflowKey } from './commands.ts';
 import { goalResource, ingressRequest } from './ingress-policy.ts';
@@ -13,6 +14,7 @@ import type { ConnectionBroker, Sql } from './postgres.ts';
 const access = { purpose: 'planning', action: 'read', snapshot: true } as const;
 type GoalPath = z.infer<typeof GoalPathSchema>;
 const positive = revision.min(1);
+const planningSteps = ['planner', ...disciplines] as const;
 const sources = {
   goals: ['goal_id'],
   goal_heads: ['goal_id'],
@@ -28,6 +30,7 @@ const sources = {
   pilot_planner_turns: ['invocation_id'],
   pilot_critique_runs: ['goal_id'],
   pilot_critic_turns: ['slot'],
+  plan_critique_entries: ['plan_id', 'plan_digest', 'entry_id'],
   usage_reservations: ['invocation_id'],
   usage_ledger: ['invocation_id', 'record_id'],
   g3_reservations: ['invocation_id'],
@@ -43,7 +46,7 @@ const reference = z.strictObject({
 const facts = z.strictObject({
   goalPath: GoalPathSchema, logicalRunId: id, requestRevision: positive,
   planDigest: digest.nullable(), approvalId: id.nullable(), claimRequestId: id.nullable(),
-  stepCursor: z.enum(['planner', ...disciplines]).nullable(), refs: z.array(reference),
+  stepCursor: z.enum([...planningSteps, 'publish']).nullable(), refs: z.array(reference),
 });
 const manifestV1 = facts.extend({
   schemaVersion: z.literal(1), sequence: positive, parentDigest: digest.nullable(), cutoff: digest,
@@ -54,11 +57,12 @@ const sourceRow = z.record(z.string(), z.json());
 const keyPart = z.union([z.string(), z.int()]);
 const lineageRow = z.object({
   sequence: z.coerce.number().pipe(positive), schema_version: z.number(), manifest: z.unknown(), manifest_digest: digest,
-  parent_digest: digest.nullable(), receipt_digest: digest,
+  parent_digest: digest.nullable(), receipt_digest: digest, source_cutoff: digest,
 });
 const planRow = z.object({ plan_id: id, digest, body: z.unknown() });
 const accounting = z.object({ invocation_id: id, micros: z.int().nonnegative() });
 const ledgerRow = z.object({ invocation_id: id, body: UsageLedgerRecordSchema });
+type Adjustment = Extract<UsageLedgerRecord, { kind: 'adjustment' }>;
 const observationSchema = z.strictObject({ keyId: id, digest, ciphertext: z.base64() });
 const authorSchema = z.strictObject({
   planDigest: digest, outputDigest: digest, observationDigest: digest, invocationId: id, providerRequestId: id,
@@ -80,6 +84,19 @@ function parseReceipt(input: unknown): Receipt {
   const { schemaVersion, sequence, parentDigest, cutoff, ...state } = receipt.manifest;
   if (schemaVersion !== 1 || (sequence === 1) !== (parentDigest === null) || canonicalDigest(state) !== cutoff) return invalid();
   return receipt;
+}
+
+function sumUsd(amounts: string[]): string {
+  const places = amounts.reduce((max, amount) => Math.max(max, amount.split('.')[1]?.length ?? 0), 0);
+  const total = amounts.reduce((sum, amount) => {
+    const [whole, fraction = ''] = amount.split('.');
+    return sum + BigInt(whole + fraction.padEnd(places, '0'));
+  }, 0n);
+  const sign = total < 0n ? '-' : '';
+  const digits = (total < 0n ? -total : total).toString().padStart(places + 1, '0');
+  const split = digits.length - places;
+  const fraction = digits.slice(split).replace(/0+$/, '');
+  return sign + digits.slice(0, split) + (fraction ? '.' + fraction : '');
 }
 
 async function readSources(sql: Sql, path: GoalPath, environmentId: string, alias: string) {
@@ -110,6 +127,9 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
       UNION ALL SELECT 'pilot_planner_turns',to_jsonb(t) FROM v2.pilot_planner_turns t WHERE (t.scope_id,t.goal_id)=($1,$2)
       UNION ALL SELECT 'pilot_critique_runs',to_jsonb(t) FROM v2.pilot_critique_runs t WHERE (t.scope_id,t.goal_id)=($1,$2)
       UNION ALL SELECT 'pilot_critic_turns',to_jsonb(t) FROM v2.pilot_critic_turns t WHERE (t.scope_id,t.goal_id)=($1,$2)
+      UNION ALL SELECT 'plan_critique_entries',to_jsonb(t) FROM v2.plan_critique_entries t JOIN v2.pilot_critique_runs c
+        USING (scope_id,goal_id,plan_digest)
+        WHERE (t.scope_id,t.goal_id)=($1,$2) AND t.attested AND t.body->>'kind'='verdict'
       UNION ALL SELECT 'usage_reservations',to_jsonb(t) FROM reservations t
       UNION ALL SELECT 'usage_ledger',to_jsonb(t) FROM v2.usage_ledger t JOIN reservations USING (scope_id,invocation_id)
       UNION ALL SELECT 'g3_reservations',to_jsonb(t) FROM v2.g3_reservations t JOIN reservations USING (scope_id,invocation_id)`,
@@ -155,6 +175,7 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   const [planner] = read('pilot_planner_turns');
   const [critique] = read('pilot_critique_runs');
   const critics = read('pilot_critic_turns');
+  const verdicts = read('plan_critique_entries');
   const reservations = read('usage_reservations');
   const ledger = read('usage_ledger').map(row => ledgerRow.parse(row));
   const bookings = read('g3_reservations').map(row => accounting.parse(row));
@@ -165,7 +186,17 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   const turns = [planner, ...disciplines.map(slot => critics.find(turn => turn.slot === slot))];
   const settlements = new Map(ledger.flatMap(({ invocation_id, body }) =>
     body.kind === 'settlement' ? [[invocation_id, body] as const] : []));
-  const settled = turns.map((turn, i) => {
+  const adjustments = new Map<string, Adjustment[]>();
+  for (const { invocation_id, body } of ledger) {
+    if (body.kind !== 'adjustment') continue;
+    const charge = settlements.get(invocation_id);
+    if (body.adjustsRecordId !== charge?.recordId) continue;
+    if (canonicalDigest(body.invocation) !== canonicalDigest(charge.invocation)) return invalid();
+    const entries = adjustments.get(invocation_id);
+    if (entries) entries.push(body);
+    else adjustments.set(invocation_id, [body]);
+  }
+  const completed = turns.map((turn, i) => {
     if (!turn) return false;
     const invocation = id.parse(turn.invocation_id);
     const phase = i === 0 ? 'plan' : 'critique';
@@ -185,10 +216,16 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
       || charge.outcome !== 'succeeded')) return invalid();
     if (i !== 0 && charge?.outcome === 'succeeded' && (!turn.lease_closed || !turn.session_id || !observation
       || !charge.raw.some(raw => raw.source === 'claude_result' && raw.eventId === turn.session_id))) return invalid();
-    return Boolean(observation && charge?.outcome === 'succeeded' && (i !== 0 || author));
+    if (i === 0) return Boolean(author);
+    const verdict = verdicts.find(row => row.entry_id === turn.slot);
+    if (!verdict) return false;
+    const body = z.object({ slot: id, sessionId: id, invocationId: id, requestDigest: digest }).safeParse(verdict.body).data;
+    if (!body || body.slot !== turn.slot || body.sessionId !== turn.session_id || body.invocationId !== invocation
+      || body.requestDigest !== turn.request_digest || charge?.outcome !== 'succeeded') return invalid();
+    return true;
   });
-  const pendingIndex = settled.indexOf(false);
-  if (pendingIndex !== -1 && settled.slice(pendingIndex + 1).includes(true)) return invalid();
+  const pendingIndex = completed.indexOf(false);
+  if (pendingIndex !== -1 && completed.slice(pendingIndex + 1).includes(true)) return invalid();
 
   const active = claims.filter(row => row.plan_id === head.plan_id
     && typeof row.disposition === 'string' && ['active', 'leased', 'succeeded'].includes(row.disposition));
@@ -202,12 +239,14 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     const right = JSON.stringify([b.source, b.key]);
     return left < right ? -1 : Number(left > right);
   });
+  const cancelled = intakeCancelled(head);
   const state = facts.parse({
     goalPath: path, logicalRunId: 'goal-' + workflowKey(environmentId, path), requestRevision,
     planDigest: plan?.digest ?? candidate ?? null, approvalId: approval?.approval_id ?? null,
-    claimRequestId: claim?.request_id ?? null, stepCursor: ['planner', ...disciplines][pendingIndex] ?? null, refs,
+    claimRequestId: claim?.request_id ?? null,
+    stepCursor: pendingIndex === -1 ? (plan || cancelled ? null : 'publish') : planningSteps[pendingIndex], refs,
   });
-  let phase = intakeCancelled(head) ? 'cancelled' : head.workflow_phase ?? 'intake';
+  let phase = cancelled ? 'cancelled' : head.workflow_phase ?? 'intake';
   if (phase === 'intake' && !plan) {
     if (author) phase = 'critiquing';
     else if (envelope) phase = 'planning';
@@ -218,25 +257,37 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     receipts: refs.filter(ref => ref.source === 'usage_ledger' && settlements.get(ref.key[0] ?? '')?.recordId === ref.key[1]),
     budget: { reservations: reservations.length, settlements: settlements.size,
       bookedMicros: bookings.reduce((sum, row) => sum + row.micros, 0),
-      costs: Array.from(settlements, ([invocationId, charge]) => ({ invocationId, cost: charge.cost }))
+      costs: Array.from(settlements, ([invocationId, charge]) => {
+        const { cost } = charge;
+        const entries = adjustments.get(invocationId);
+        if (!entries) return { invocationId, cost };
+        const amounts = entries.map(entry => (entry.direction === 'credit' ? '-' : '') + entry.amount);
+        return { invocationId, cost: 'amount' in cost ? { ...cost, amount: sumUsd([cost.amount, ...amounts]) } : cost,
+          adjustmentUsd: sumUsd(amounts) };
+      })
         .sort((a, b) => a.invocationId < b.invocationId ? -1 : Number(a.invocationId > b.invocationId)) },
   } };
 }
 
-async function readLineage(sql: Sql, path: GoalPath) {
+async function readLineage(sql: Sql, path: GoalPath, refs: z.infer<typeof reference>[]) {
   const { rows } = await sql.query(`SELECT c.sequence,c.schema_version,c.manifest,c.manifest_digest,c.parent_digest,
-      o.manifest_digest AS receipt_digest FROM v2.run_checkpoints c LEFT JOIN v2.run_checkpoint_outbox o USING (scope_id,goal_id,sequence)
+      o.manifest_digest AS receipt_digest,o.source_cutoff FROM v2.run_checkpoints c LEFT JOIN v2.run_checkpoint_outbox o USING (scope_id,goal_id,sequence)
     WHERE (c.scope_id,c.goal_id)=($1,$2) ORDER BY c.sequence`, [...goalKey(path)]);
   let parent: Receipt | undefined;
   const history = new Map<string, Receipt>();
+  const runtimePin = refs.find(ref => ref.source === 'pilot_planning_envelopes');
   for (const [index, raw] of rows.entries()) {
     const row = lineageRow.safeParse(raw).data;
     if (!row) return invalid();
     if (row.schema_version !== 1) return deny('run_checkpoint_version_unsupported');
     const saved = parseReceipt({ manifest: row.manifest, digest: row.manifest_digest });
-    if (row.receipt_digest !== saved.digest || row.sequence !== index + 1 || saved.manifest.sequence !== row.sequence
+    if (row.receipt_digest !== saved.digest || row.source_cutoff !== saved.manifest.cutoff
+      || row.sequence !== index + 1 || saved.manifest.sequence !== row.sequence
       || row.parent_digest !== (parent?.digest ?? null) || row.parent_digest !== saved.manifest.parentDigest
       || canonicalDigest(saved.manifest.goalPath) !== canonicalDigest(path)) return invalid();
+    // Planning envelopes are immutable, so historical pins can also be verified directly.
+    const savedPin = saved.manifest.refs.find(ref => ref.source === 'pilot_planning_envelopes');
+    if (savedPin && (!runtimePin || canonicalDigest(savedPin) !== canonicalDigest(runtimePin))) return invalid();
     parent = saved;
     history.set(saved.digest, saved);
   }
@@ -255,7 +306,7 @@ async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: Ingress
     await policy.gate.checkIn(sql, context, request, { kind: 'read' });
     await sql.query("SET LOCAL timezone = 'UTC'");
     const { state, projection } = await readSources(sql, path, environmentId, alias);
-    const { parent, history } = await readLineage(sql, path);
+    const { parent, history } = await readLineage(sql, path, state.refs);
     const cutoff = canonicalDigest(state);
     const alreadyCommitted = expected && history.get(expected.digest);
     if (alreadyCommitted) return { ...alreadyCommitted, projection: null };
@@ -277,8 +328,8 @@ async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: Ingress
       if (inserted.rowCount !== 1) return deny('run_checkpoint_conflict');
       const subject = context.principal.subject;
       await sql.query(`INSERT INTO v2.run_checkpoint_outbox
-        (scope_id,goal_id,sequence,manifest_digest,actor_id,principal_id) VALUES ($1,$2,$3,$4,$5,$6)`,
-      [...keys, subject.actorId, subject.principalId]);
+        (scope_id,goal_id,sequence,manifest_digest,actor_id,principal_id,source_cutoff) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [...keys, subject.actorId, subject.principalId, cutoff]);
     }
     return { ...receipt, projection };
   });

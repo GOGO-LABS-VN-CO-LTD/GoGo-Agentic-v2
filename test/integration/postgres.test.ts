@@ -351,10 +351,12 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
 const optedIn = process.env.V2_PG_IT === '1';
 const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
   process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
-void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
-  skip: !(optedIn && admissionGuest),
-  timeout: 150_000,
-}, rootlessPublishPortCase);
+if (admissionGuest) {
+  void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
+    skip: !optedIn,
+    timeout: 150_000,
+  }, rootlessPublishPortCase);
+}
 
 void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);

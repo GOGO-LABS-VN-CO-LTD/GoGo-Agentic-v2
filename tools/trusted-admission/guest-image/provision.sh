@@ -154,10 +154,11 @@ echo "docker info: $info"
 [[ $info == 2\|systemd\|*rootless* ]]
 client_range=$(sysctl -n "$port_range")
 read -r client_low client_high <<< "$client_range"
-bridge_ns="/run/user/$uid/dockerd-rootless/netns"
-if [[ ! -e "$bridge_ns" ]]; then
-  bridge_ns="/proc/$(pgrep -u "$uid" -x dockerd)/ns/net"
-fi
+# RootlessKit mounts the detached netns inside the child's mount namespace.
+rootless_state="/run/user/$uid/dockerd-rootless"
+child_pid=$(cat "$rootless_state/child_pid")
+[[ $child_pid =~ ^[1-9][0-9]*$ ]]
+bridge_ns="/proc/$child_pid/root$rootless_state/netns"
 allocator_range=$(nsenter --net="$bridge_ns" sysctl -n "$port_range")
 read -r allocator_low allocator_high <<< "$allocator_range"
 echo "KVM client_range=$client_low-$client_high allocator_range=$allocator_low-$allocator_high"

@@ -35,16 +35,20 @@ const caseNames = [
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
   '#372 G5 pilot launcher manifests bind each run to its G3 window',
-  '#391 RootlessKit publishes PostgreSQL outside the client port range',
 ];
+const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
 
-function listCases(script: string) {
+function listCases(script: string, admissionGuest = false) {
   // Keep the entry-point arguments and opt out of Docker. Node still reports
   // the original suite and the G5 boundary names when their bodies are skipped.
   assert.match(script, /^V2_PG_IT=1 /);
   const tap = execFileSync('sh', ['-ec', script.replace(/^V2_PG_IT=1 /, 'V2_PG_IT=0 ')], {
     cwd: root, encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    env: {
+      ...process.env, NODE_TEST_CONTEXT: undefined,
+      HOME: admissionGuest ? '/home/admission' : process.env.HOME,
+      DOCKER_HOST: admissionGuest ? 'unix:///run/user/1000/docker.sock' : '',
+    },
   });
   return [...tap.matchAll(/^( {0,4})ok \d+ - (.+?)(?: # SKIP(?: .*)?)?$/gm)]
     .map(([, indent, name = '']) => ({ depth: indent?.length, name: name.replaceAll('\\#', '#') }));
@@ -67,4 +71,10 @@ void test('PostgreSQL A and B register each original case exactly once', () => {
 
   const [bEntry] = b.split(' ').slice(-1);
   assert.equal(scripts['test:it'], `${a} ${bEntry}`);
+});
+
+void test('PostgreSQL A registers #391 exactly once in the Linux admission guest', () => {
+  const a = scripts['test:it:a'] ?? assert.fail('missing PostgreSQL slot A script');
+  const cases = listCases(a, true).filter(({ depth, name }) => depth === 0 && name === rootlessPublishPort);
+  assert.equal(cases.length, process.platform === 'linux' ? 1 : 0);
 });

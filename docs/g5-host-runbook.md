@@ -48,10 +48,28 @@ Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sy
 để đối chiếu nếu Temporal gửi lại cùng event.
 
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
-`configurePilotPlanning()`. Provision hai tool manifest read-only
-`reasoning-launcher-openrouter` và `reasoning-launcher-claude` với đúng
-`launcher-v1`, argument schema `reasoning-args-v1`, destination tương ứng và
-budget scope của `G5_PILOT_WINDOW`. Trong custody plan đã được Owner duyệt, cấp
+`configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
+Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được
+Owner duyệt. Chạy lệnh từ release đã duyệt bằng tài khoản `gogo-runtime` có
+quyền đọc `database.provision` (`g5_provision`). Runtime database cần migration
+`0063_g5_planning_window_readback.sql` để đối chiếu khi retry.
+
+```sh
+node --import tsx tools/g5-pilot.ts provision-planning-window "$G5_PILOT_CONFIG" "$APPROVED_WINDOW_FILE"
+```
+
+File JSON chứa `startsAt` và `endsAt` theo ISO 8601, `maxCalls`,
+`openRouterCapMicros`, `openRouterSecretRef` và `claudeSecretRef`. Điền đường
+dẫn reference đã duyệt vào hai trường `SecretRef`. Khung giờ phải nối tiếp
+nhau theo ràng buộc của PostgreSQL. Nếu có trường `window` hoặc biến `G5_PILOT_WINDOW`, giá trị phải khớp window suy từ run.
+
+Lệnh ghi window và enable hai manifest read-only `reasoning-launcher-openrouter`
+và `reasoning-launcher-claude` trong một transaction với role `v2_provision`.
+Version là `launcher-v1:` nối với `canonicalDigest(window)`. Retry đối chiếu
+điều khoản window, body, digest và enablement của từng manifest. Lệnh rollback
+khi có xung đột.
+
+Trong custody plan đã được Owner duyệt, cấp
 `effect.preplan_read` cho planner, `criticPreplanRead` cho critic và grant
 `evidence.read` / `evidence.export` cho đúng principal. Cả hai launcher grant
 dùng purpose `reason`, action `read` và export consent. Worker cần các

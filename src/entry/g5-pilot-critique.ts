@@ -154,7 +154,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
                 && await input.check(head), 'pilot_planning_fence');
               requirePilot(canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
                 sequence: head.workflow_sequence, token: head.workflow_token }) === fenceDigest, 'pilot_planning_fence');
-              if (dispatch) await input.recheck(sql, leaseSignal);
+              if (dispatch) await input.recheck(sql, leaseSignal, input.window);
               const row = (await sql.query(`SELECT lease_expires_at FROM v2.pilot_critic_turns WHERE
                 (scope_id,goal_id,invocation_id,request_digest,fence_digest)=($1,$2,$3,$4,$5) AND NOT lease_closed`,
               [scopeKey(path.scope), path.goalId, invocationId, requestDigest, fenceDigest])).rows[0];

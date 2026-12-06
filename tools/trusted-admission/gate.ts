@@ -2,10 +2,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import type { SpawnSyncOptionsWithBufferEncoding } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { temporalLifecycleReplayBase } from '../ci-shards.ts';
-import { digest, protectedCaseLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
+import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, fetchPinnedCommit, git } from './github.ts';
@@ -28,51 +28,58 @@ export function parseGuestFailure(status: string) {
 function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes: number): Omit<GuestFailure['diagnostic'], 'slot' | 'step' | 'exit'> {
   const lines = tap.split(/\r?\n/);
   lines.pop(); // A partial serial line is not evidence.
-  let suiteCount = 0;
-  let inside = false;
-  let yaml: { indent: string; types?: string[] } | undefined;
-  let first: { ordinal: number; name: string; line: number } | undefined;
+  const parents = [new Set<number>()];
+  type Fields = Map<string, string[]>;
+  let first: { ordinal: number; name: string; line: number; indent: string; siblings: Set<number> } | undefined;
   let duplicateOrdinal = false;
-  const ordinals = new Set<number>();
-  let typeValues: string[] = [];
+  let yaml: { indent: string; fields: Fields | undefined } | undefined;
+  let diagnostic: Fields | undefined;
   const footer = new Map<string, number[]>();
-  const unescape = (value: string) => value.replaceAll('\\#', '#');
   for (const [index, line] of lines.entries()) {
     if (yaml) {
       if (line === `${yaml.indent}...`) {
-        if (yaml.types) typeValues = yaml.types;
+        if (yaml.fields) diagnostic = yaml.fields;
         yaml = undefined;
-      } else if (yaml.types && line.startsWith(`${yaml.indent}failureType:`)) {
-        yaml.types.push(line.slice(yaml.indent.length + 'failureType:'.length).trim());
+      } else if (yaml.fields && line.startsWith(yaml.indent)) {
+        const field = /^(location|failureType|error):(?: (.*))?$/.exec(line.slice(yaml.indent.length));
+        if (field?.[1]) {
+          const values = yaml.fields.get(field[1]) ?? [];
+          values.push(field[2] ?? '');
+          yaml.fields.set(field[1], values);
+        }
       }
       continue;
     }
     const indent = /^( +)---$/.exec(line)?.[1];
     if (indent) {
-      // Only an immediately following, completed direct-case diagnostic can provide the type.
-      yaml = { indent, ...(indent === '      ' && first?.line === index - 1 ? { types: [] } : {}) };
+      // Only the selected record's immediate, completed diagnostic can supply fields.
+      yaml = { indent, fields: first?.line === index - 1 && indent === `${first.indent}  ` ? new Map() : undefined };
       continue;
     }
-    if (line.startsWith('# Subtest: ')) {
-      if (inside) suiteCount++; // The preceding suite did not close.
-      inside = unescape(line) === `# Subtest: ${gate.title}`;
-      if (inside) suiteCount++;
+    const subtest = /^((?: {4})*)# Subtest: /.exec(line);
+    if (subtest) {
+      const depth = (subtest[1]?.length ?? 0) / 4;
+      if (parents[depth]) {
+        parents.length = depth + 1;
+        parents.push(new Set());
+      }
       continue;
     }
-    if (/^(?:ok|not ok) \d+ - /.test(line)) {
-      if (inside && unescape(line.replace(/^(?:ok|not ok) \d+ - /, '')) !== gate.title) suiteCount++;
-      inside = false;
-    }
-    if (inside) {
-      const child = /^ {4}(not ok|ok) ([1-9]\d*) - (.+)$/.exec(line);
-      if (!child) continue;
-      const ordinal = Number(child[2]);
-      const name = child[3] ?? '';
-      if (!first && child[1] === 'not ok' && !/[ \t]+#[ \t]*TODO(?:[ \t]|$)/i.test(name)) {
-        first = { ordinal, name: unescape(name), line: index };
-        duplicateOrdinal = ordinals.has(ordinal);
-      } else if (first?.ordinal === ordinal) duplicateOrdinal = true;
-      ordinals.add(ordinal);
+    const record = /^((?: {4})*)(not ok|ok) ([1-9]\d*) - (.+)$/.exec(line);
+    if (record) {
+      const [, indent = '', status, number, label = ''] = record;
+      const depth = indent.length / 4;
+      const siblings = parents[depth];
+      if (!siblings) continue;
+      parents.length = depth + 1;
+      const ordinal = Number(number);
+      if (!first && status === 'not ok' && !/[ \t]+#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(label)) {
+        first = { ordinal, name: label.replaceAll('\\#', '#'), line: index, indent, siblings };
+        duplicateOrdinal = siblings.has(ordinal);
+      } else if (first?.siblings === siblings && first.ordinal === ordinal) {
+        duplicateOrdinal = true;
+      }
+      siblings.add(ordinal);
       continue;
     }
     const field = /^# (pass|fail|skipped) (.*)$/.exec(line);
@@ -84,7 +91,32 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
       footer.set(key, values);
     }
   }
-  const validCase = first && !duplicateOrdinal && suiteCount === 1 && Number.isSafeInteger(first.ordinal) ? first : undefined;
+  const valid = first && !duplicateOrdinal && Number.isSafeInteger(first.ordinal) ? first : undefined;
+  const scalar = (key: string) => {
+    const values = diagnostic?.get(key);
+    return values?.length === 1 ? values[0]?.replace(/^(['"])(.*)\1$/, '$2') : undefined;
+  };
+  const fileLabel = (path: string | undefined) => path && /^[-\w./]{0,4095}[-\w.]$/.test(path) ?
+    protectedFileLabel(gate.slot, basename(path)) : unknown;
+  const location = /^(.{1,4096}):[1-9]\d*:[1-9]\d*$/.exec(scalar('location') ?? '')?.[1];
+  const locatedFile = valid ? fileLabel(location) : unknown;
+  const reportedFile = valid?.indent === '' ? fileLabel(valid.name) : unknown;
+  const fileResult = reportedFile !== unknown;
+  let file = locatedFile;
+  if (fileResult) {
+    file = !diagnostic?.has('location') || reportedFile === locatedFile ? reportedFile : unknown;
+  }
+  const name = fileResult ? file : valid ? protectedCaseLabel(gate.slot, valid.name) : unknown;
+  const type = testFailureType.safeParse(scalar('failureType'));
+  let failureType: GuestFailure['diagnostic']['failureType'] =
+    valid && type.success && (!fileResult || file !== unknown) ? type.data : unknown;
+  if (fileResult && failureType === 'testTimeoutFailure' && !/^test timed out after [1-9]\d*ms$/.test(scalar('error') ?? '')) {
+    failureType = unknown;
+  }
+  if (failureType === 'cancelledByParent' &&
+      scalar('error') !== 'test did not finish before its parent and was cancelled') {
+    failureType = unknown;
+  }
   const count = (key: string) => {
     const values = footer.get(key);
     return values?.length === 1 && Number.isSafeInteger(values[0]) ? values[0] : undefined;
@@ -92,13 +124,11 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   const pass = count('pass');
   const fail = count('fail');
   const skip = count('skipped');
-  const complete = pass !== undefined && fail !== undefined && skip !== undefined && !(validCase && fail === 0);
-  const type = testFailureType.safeParse(typeValues.length === 1 ?
-    typeValues[0]?.replace(/^(['"])(.*)\1$/, '$2') : undefined);
+  // Node counts timeouts and cancellations under `cancelled`, separately from `fail`.
+  const cancelled = failureType === 'testTimeoutFailure' || failureType === 'cancelledByParent';
+  const complete = pass !== undefined && fail !== undefined && skip !== undefined && (!valid || fail > 0 || cancelled);
   return {
-    ordinal: validCase?.ordinal ?? unknown,
-    name: validCase ? protectedCaseLabel(gate.slot, validCase.name) : unknown,
-    failureType: validCase && type.success ? type.data : unknown,
+    ordinal: valid?.ordinal ?? unknown, file, name, failureType,
     pass: complete ? pass : unknown, fail: complete ? fail : unknown, skip: complete ? skip : unknown, tapBytes,
   };
 }

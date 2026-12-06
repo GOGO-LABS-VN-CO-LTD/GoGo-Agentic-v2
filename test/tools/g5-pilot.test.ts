@@ -20,11 +20,60 @@ import { bootstrapPilot, pilotGitHubReadback, provisionPilot, readPilotReadiness
 import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
+import { assertPilotWindowPrepare } from '../integration/g5-pilot-dispatch.ts';
 
 const temporal = {
   configFile: '/unused/production.yaml', serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
   frontendAddress: '127.0.0.1:7233', persistence: { version: '1.1' }, visibility: { version: '1.1' },
 };
+
+void test('#372 Astra F-01 opens the provision login without a bootstrap DSN', async t => {
+  const { config, file, testPinPath } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const { app, doctor, provision } = config.database;
+  const configFile = await file('planning-window-config.json', JSON.stringify({
+    ...config, database: { app, doctor, provision }, temporal,
+  }));
+  const approved = { window: 'run-' + canonicalDigest(config.dispatch.runId), startsAt: '2026-12-06T00:00:00Z', endsAt: '2026-12-06T00:10:00Z',
+    maxCalls: 5, openRouterCapMicros: 100, openRouterSecretRef: '/fixture/openrouter', claudeSecretRef: '/fixture/claude' };
+  const inputFile = await file('approved-window.json', JSON.stringify(approved));
+  const logins: string[] = [];
+  t.mock.method(pg.Pool.prototype, 'connect', function (this: { options: { connectionString: string } }) {
+    logins.push(new URL(this.options.connectionString).username);
+    return Promise.reject(new Error('fixture stops before network'));
+  });
+  await assert.rejects(runPilotCli(['provision-planning-window', configFile, inputFile], testPinPath),
+    { message: 'planning_window_provision' });
+  assert.deepEqual(logins, ['g5_provision']);
+  logins.length = 0;
+  const alias = await file('alias.json', JSON.stringify({ ...approved, window: 'another-window' }));
+  await assert.rejects(runPilotCli(['provision-planning-window', configFile, alias], testPinPath),
+    { message: 'pilot_window_binding' });
+  assert.deepEqual(logins, []);
+  const previous = process.env.G5_PILOT_WINDOW;
+  t.after(() => {
+    if (previous === undefined) delete process.env.G5_PILOT_WINDOW;
+    else process.env.G5_PILOT_WINDOW = previous;
+  });
+  process.env.G5_PILOT_WINDOW = 'another-window';
+  for (const command of [['prepare', configFile], ['provision-planning-window', configFile, inputFile]]) {
+    await assert.rejects(runPilotCli(command, testPinPath), { message: 'pilot_window_binding' });
+  }
+  assert.deepEqual(logins, []);
+});
+
+void test('#372 Astra F-02 prepare must report the cross-window denial in each direction', () => {
+  const failedPrepare = (marker = '') => {
+    const stderr = marker + 'BLOCKED fixture_planner_reserved\n';
+    return Object.assign(new Error('Command failed\n' + stderr), { stderr });
+  };
+  for (const [window, otherWindow] of [['pilot', 'pilot-next'], ['pilot-next', 'pilot']] as const) {
+    const marker = `fixture_cross_window_denied ${window} → ${otherWindow}\n`;
+    assert.throws(() => assertPilotWindowPrepare(failedPrepare(), window, otherWindow), { code: 'ERR_ASSERTION' });
+    const reversed = `fixture_cross_window_denied ${otherWindow} → ${window}\n`;
+    assert.throws(() => assertPilotWindowPrepare(failedPrepare(reversed), window, otherWindow), { code: 'ERR_ASSERTION' });
+    assertPilotWindowPrepare(failedPrepare(marker), window, otherWindow);
+  }
+});
 
 void test('#331 host wrapper starts a workflow thread without reloading CLI services', async t => {
   await mkdir('dist', { recursive: true });

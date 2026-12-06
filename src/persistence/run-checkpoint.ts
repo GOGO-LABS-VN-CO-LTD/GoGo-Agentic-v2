@@ -287,6 +287,7 @@ async function readLineage(sql: Sql, path: GoalPath, refs: z.infer<typeof refere
       || canonicalDigest(saved.manifest.goalPath) !== canonicalDigest(path)) return invalid();
     // Planning envelopes are immutable, so historical pins can also be verified directly.
     const savedPin = saved.manifest.refs.find(ref => ref.source === 'pilot_planning_envelopes');
+    if (!savedPin && saved.manifest.refs.some(ref => ref.source === 'pilot_planner_turns')) return invalid();
     if (savedPin && (!runtimePin || canonicalDigest(savedPin) !== canonicalDigest(runtimePin))) return invalid();
     parent = saved;
     history.set(saved.digest, saved);

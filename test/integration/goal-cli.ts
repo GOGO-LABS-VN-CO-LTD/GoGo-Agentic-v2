@@ -664,7 +664,7 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
         await sql.query(`UPDATE v2.run_checkpoints SET manifest=$4,manifest_digest=$5
           WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...keys, to, changed]);
         await sql.query(`INSERT INTO v2.run_checkpoint_outbox SELECT (jsonb_populate_record(NULL::v2.run_checkpoint_outbox,
-          $1::jsonb || jsonb_build_object('manifest_digest',$2::text))).*`, [old.row, changed]);
+          $1::jsonb || jsonb_build_object('manifest_digest',$2::text,'source_cutoff',$3::text))).*`, [old.row, changed, to.cutoff]);
       }));
     const { schemaVersion: parentVersion, sequence: parentSequence, parentDigest: prior,
       cutoff: parentCutoff, ...parentState } = partial.manifest;
@@ -673,20 +673,22 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
     assert.ok(runtimeRef);
     const parentRefs = parentState.refs.map(ref => ref === runtimeRef
       ? { ...ref, digest: canonicalDigest('wrong runtime pin'), provenance: canonicalDigest('wrong provenance') } : ref);
-    const altered = { ...parentState, refs: parentRefs };
-    const forged = { ...altered, schemaVersion: parentVersion, sequence: parentSequence, parentDigest: prior, cutoff: canonicalDigest(altered) };
-    await swapParent(partial.digest, forged);
-    const rejectedParent = await invoke(readArgs, config);
-    await swapParent(canonicalDigest(forged), partial.manifest);
+    assert.ok(parentState.refs.some(ref => ref.source === 'pilot_planner_turns'));
+    for (const refs of [parentRefs, parentState.refs.filter(ref => ref !== runtimeRef)]) {
+      const altered = { ...parentState, refs };
+      const forged = { ...altered, schemaVersion: parentVersion, sequence: parentSequence,
+        parentDigest: prior, cutoff: canonicalDigest(altered) };
+      await swapParent(partial.digest, forged);
+      await refuse(readArgs, 'run_checkpoint_source_mismatch', config);
+      await swapParent(canonicalDigest(forged), partial.manifest);
+    }
 
     assert.deepEqual({
       'F-01 settled BA': baSettled.projection.firstPendingStep,
-      'F-02 forged parent': [rejectedParent.status, rejectedParent.stderr.includes('run_checkpoint_source_mismatch')],
       'F-03 unpublished plan': settled.projection.firstPendingStep,
       'F-04 adjusted cost': settled.projection.budget.costs.find(row => row.invocationId === 'checkpoint-planner')?.cost.amount,
     }, {
       'F-01 settled BA': 'ba',
-      'F-02 forged parent': [1, true],
       'F-03 unpublished plan': 'publish',
       'F-04 adjusted cost': '0.013000000000000001',
     });

@@ -492,7 +492,7 @@ type PilotStart = {
   path: import('../contracts/scope.ts').PlanPath; taskId: string; revision: number; envelopeDigest: string;
   manifestDigest: string; invocation: UsageInvocation; window: string; signal: AbortSignal;
   check: (head: EffectReadout['head']) => Promise<boolean>;
-  recheck: (sql: Sql, signal: AbortSignal) => Promise<void>;
+  recheck: (sql: Sql, signal: AbortSignal, window: string) => Promise<void>;
   beforeStart?: () => Promise<void>;
 };
 type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
@@ -514,7 +514,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const route = critic ? ROUTES.challenger : ROUTES.synthesis;
   const phase = critic ? 'critique' : 'plan';
   const role = critic ? 'challenger' : 'synthesis';
-  const tool = launcherTool(route.provider);
+  const tool = launcherTool(route.provider, input.window);
   const requested = { provider: route.provider, model: route.model, family: route.family };
   if (invocation.phase !== phase || invocation.agentRole !== role || invocation.work.kind !== 'planning'
       || invocation.work.goalId !== path.goalId || canonicalDigest(invocation.requested) !== canonicalDigest(requested)
@@ -578,14 +578,14 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
     const manifest = await sql.query(`SELECT t.body, t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
       USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled`,
     [keys[0], tool.manifestId, tool.manifestVersion]);
-    const registered = ToolManifestSchema.parse(manifest.rows[0]?.body);
-    if (registered.approvalClass !== 'read_only' || !registered.enabled || registered.destination !== tool.destination
+    const registered = ToolManifestSchema.safeParse(manifest.rows[0]?.body).data;
+    if (!registered || registered.approvalClass !== 'read_only' || !registered.enabled || registered.destination !== tool.destination
         || registered.budgetScopeId !== input.window || canonicalDigest(registered.workspace) !== canonicalDigest(path.scope)
         || canonicalDigest(registered.capability.resource) !== canonicalDigest(resource)
         || registered.capability.action !== 'read' || !registered.capability.exportAllowed
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
-    await input.recheck(sql, signal);
+    await input.recheck(sql, signal, input.window);
     await reserveG3(sql, input.window, invocation, reserve);
     const grant = request.grant;
     const readGrant = async () => {

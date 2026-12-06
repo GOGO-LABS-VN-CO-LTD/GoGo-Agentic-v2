@@ -10,7 +10,7 @@ import type { Product } from '../contracts/scope.ts';
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { exactPath } from '../launcher/snapshot.ts';
 import { ArtifactEncryption } from '../persistence/brain.ts';
-import { configurePilotPlanning, permitted, requirePilot } from './g5-pilot-dispatch-config.ts';
+import { configurePilotPlanning, permitted, pilotPlanningWindow, requirePilot } from './g5-pilot-dispatch-config.ts';
 import type { PilotCustodyHost } from './g5-pilot-dispatch-config.ts';
 import { PilotCriticUnavailable } from './g5-pilot-critique.ts';
 import { g5PilotRuntimeHome } from './execution-config.ts';
@@ -34,7 +34,7 @@ const settings = runtimeSettings.extend({
   G5_PILOT_CLAUDE_TOKEN: z.string().min(1),
   G5_PILOT_ARTIFACT_KEY: z.string().min(1),
   G5_PILOT_ARTIFACT_KEY_ID: id,
-  G5_PILOT_WINDOW: id,
+  G5_PILOT_WINDOW: id.optional(),
   G5_PILOT_COST_CENTER: id,
   G5_PILOT_BILLING_ACCOUNT: id,
   G5_PILOT_CRITIC_SKILL: digest,
@@ -98,6 +98,7 @@ export async function createPilotCriticRuntime(scope: Product, custody: CriticCu
 
 configurePilotPlanning(host => permitted('planning_services', async () => {
   const config = settings.parse(process.env);
+  const window = pilotPlanningWindow(host.brief.runId, config.G5_PILOT_WINDOW);
   const custody = host.custody;
   requirePilot(custody, 'pilot_critic_runtime');
   const { dockerBinary, forbidden, profile, reconcile } = await createPilotCriticRuntime(host.scope, custody,
@@ -112,7 +113,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     return bytes.length === 32 && bytes.toString('base64url') === encoded ? bytes : undefined;
   });
   return createPilotPlanning(host, {
-    artifactPool: await custody.provision(), encryption, keyId, window: config.G5_PILOT_WINDOW,
+    artifactPool: await custody.provision(), encryption, keyId, window,
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
     forbiddenCredentialRoots: forbidden, enabled,
@@ -125,7 +126,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
       if (await readPilotExecutionDaemon(dockerBinary) !== route.daemonId) return 'blocked';
       return route.busy ? 'queued' : 'eligible';
     },
-    effectiveConfig: () => Promise.resolve({ config, profile }),
+    effectiveConfig: () => Promise.resolve({ config: { ...config, G5_PILOT_WINDOW: window }, profile }),
     critic: {
       enabled,
       notify: event => custody.notify(event),

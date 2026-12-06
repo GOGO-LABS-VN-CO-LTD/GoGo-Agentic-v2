@@ -340,7 +340,7 @@ async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan
 
 async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config: PilotConfig, admin: ConnectionPool,
   query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>, ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
-  grantId: string, issueExpiringApproval: () => Promise<void>) {
+  grantId: string, issueExpiringApproval: () => Promise<void>, modelTrace: string) {
   const prepared = receipt.parse(await cli('prepare'));
   const path = prepared.taskPath;
   const keys = [scopeKey(path.scope), path.goalId];
@@ -444,20 +444,23 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   if (mode === 'expired') {
     const scopeId = keys[0]!;
     const snapshot = async () => {
-      const { rows: binding } = await query(`SELECT p.canonical_bytes,p.digest,a.approval_id,a.body AS approval,
+      const { rows: binding } = await query(`SELECT g.goal_id,g.body AS goal,p.canonical_bytes,p.digest,a.approval_id,a.body AS approval,
         (SELECT count(*)::int FROM v2.usage_reservations WHERE scope_id=$1) AS reservations,
         (SELECT count(*)::int FROM v2.execution_bindings WHERE scope_id=$1) AS execution_bindings,
         (SELECT count(*)::int FROM v2.executions WHERE scope_id=$1) AS executions
         FROM v2.plan_versions p JOIN v2.approvals a USING (scope_id,goal_id,plan_id)
+        JOIN v2.goals g USING (scope_id,goal_id)
         WHERE (p.scope_id,p.goal_id,p.plan_id)=($1,$2,$3)`, [...keys, path.planId]);
       const { rows: settlements } = await query(`SELECT invocation_id,record_id,body FROM v2.usage_ledger
         WHERE scope_id=$1 AND kind='settlement' ORDER BY invocation_id,record_id`, [scopeId]);
-      return { binding, settlements, admission: await state() };
+      const modelCalls = (await readFile(modelTrace, 'utf8')).trim().split('\n').filter(Boolean);
+      return { binding, settlements, modelCalls, admission: await state() };
     };
     const before = await snapshot();
     assert.equal(before.settlements.length, 5);
+    assert.deepEqual(before.modelCalls.toSorted(), ['critic', 'critic', 'critic', 'critic', 'planner']);
     assert.equal(before.binding.length, 1);
-    assert.partialDeepStrictEqual(before.binding[0], { digest: prepared.planDigest, approval_id: approvalId,
+    assert.partialDeepStrictEqual(before.binding[0], { goal_id: path.goalId, digest: prepared.planDigest, approval_id: approvalId,
       reservations: 5, execution_bindings: 0, executions: 0 });
     for (;;) {
       const { rows: [grant] } = await query(`SELECT expires_at <= clock_timestamp() AS expired FROM v2.grants
@@ -470,7 +473,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     await assert.rejects(cli('export', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId),
       /BLOCKED attempt_live_grants/u);
     assert.deepEqual(await snapshot(), before);
-    t.diagnostic('Unsigned resume blocked at export: attempt_live_grants; five settlements and five reservations preserved');
+    t.diagnostic('Unsigned resume blocked at export: attempt_live_grants; five settlements preserved and zero new model calls or reservations');
     return;
   }
   t.diagnostic(`approve → ${queued ? 'Run → ' : ''}ordered admission → 1 claim (same requestId replay)`);
@@ -624,6 +627,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           G5_TEST_INVENTORY_PIN: files.testPinPath });
       }
     }
+    const admissionModelTrace = join(tenantRoot, 'admission-model-calls.log');
     if (admission) {
       const runtimeHome = await realpath(ownerDirectory);
       const profile = join(runtimeHome, '.colima', 'g5rt');
@@ -638,6 +642,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
+        ...(admission === 'expired' && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
         G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: 'pilot',
         G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
@@ -755,7 +760,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const expiring = { ...approval, expiresAt };
           await provision(admin, sql => storeGrant(sql, expiring, reviewer.context));
           await approveCustody(expiring);
-        });
+        }, admissionModelTrace);
         return;
       }
       if (production) {

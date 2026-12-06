@@ -1,3 +1,4 @@
+import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock } from 'node:test';
 import { z } from 'zod';
@@ -9,19 +10,21 @@ import { pilotExecutionProbeIO, pilotPlanningHostIO } from '../../fixtures/g5-pl
 
 const home = process.env.G5_TEST_ADMISSION_HOME;
 const gate = process.env.G5_PILOT_GATE_FILE;
+const modelTrace = process.env.G5_TEST_ADMISSION_MODEL_TRACE;
 if (!home || !gate) throw new Error('missing_admission_fixture');
 pilotPlanningHostIO(mock, gate, home, join(home, '.colima', 'g5rt', 'docker.sock'));
 pilotExecutionProbeIO(mock, () => process.env.G5_DAEMON_ID);
 
 // Exercise the production planner and critic up to their external I/O.
-mock.method(globalThis, 'fetch', (url: string, init: RequestInit) => {
+mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
   if (url !== openRouterEndpoint) throw new Error('unexpected_provider');
+  if (modelTrace) await appendFile(modelTrace, 'planner\n');
   const { messages: [{ content }] } = z.object({ messages: z.tuple([z.object({ content: z.string() })]) })
     .parse(JSON.parse(z.string().parse(init.body)));
   const { draft } = z.object({ draft: z.json() }).parse(JSON.parse(content.slice(content.indexOf('\n') + 1)));
-  return Promise.resolve(Response.json({ id: 'pilot-planner-receipt', model: 'openai/gpt-6.2-astra',
+  return Response.json({ id: 'pilot-planner-receipt', model: 'openai/gpt-6.2-astra',
     usage: { prompt_tokens: 123, completion_tokens: 45, cost: 0.001 },
-    choices: [{ message: { content: JSON.stringify(draft) } }] }));
+    choices: [{ message: { content: JSON.stringify(draft) } }] });
 });
 mock.method(DockerLauncher.prototype, 'reconcile', () => Promise.resolve([]));
 mock.method(DockerLauncher.prototype, 'prepare', (turn: { request: string }, _role: string, _tree: string, prompt: string) => {
@@ -33,6 +36,7 @@ mock.method(DockerLauncher.prototype, 'prepare', (turn: { request: string }, _ro
   return Promise.resolve({
     async start(fence, signal) {
       await fence.checkLease(signal);
+      if (modelTrace) await appendFile(modelTrace, 'critic\n');
       started = true;
       const model = 'claude-fable-5-2';
       return { code: 0, model, stderr: '', output: JSON.stringify({ type: 'result', result: JSON.stringify(result),

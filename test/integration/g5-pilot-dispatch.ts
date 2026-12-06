@@ -40,6 +40,7 @@ import { migrate, postgresPool, scopeKey, transaction, withConnection } from '..
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
+import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { evidence, hash, model, planningMetadata } from '../contracts/fixtures.ts';
 import { executionRequest } from '../execution/fixtures.ts';
@@ -69,6 +70,8 @@ export async function pilotPlannerModuleAvailable() {
 
 const legacyPilotBase = '8956a1f504d027ce6d45e9b37f79538dec34e002';
 const legacyPilotRunId = 'pilot-8956a1f-20261206T001717Z-137311e1';
+const defaultRunId = 'pilot-dispatch-rehearsal';
+const runWindow = 'w-dispatch-rehearsal';
 const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
   budgetPolicyDigest: canonicalDigest('g5-budget-policy') };
 const direct = GrantSchema.refine(grant => grant.kind === 'direct');
@@ -506,11 +509,23 @@ export function g5PilotLegacyRequestCase(t: TestContext) {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, true);
 }
 
+export function g5PilotWindowCase(t: TestContext) {
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'windows');
+}
+
+export function assertPilotWindowPrepare(result: unknown, window: string, otherWindow: string) {
+  assert.ok(result instanceof Error && 'stderr' in result && typeof result.stderr === 'string', String(result));
+  const lines = result.stderr.split(/\r?\n/u);
+  assert.ok(lines.includes('BLOCKED fixture_planner_reserved'), result.stderr);
+  assert.deepEqual(lines.filter(line => line.startsWith('fixture_cross_window_denied ')),
+    [`fixture_cross_window_denied ${window} → ${otherWindow}`]);
+}
+
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
   const legacyCwd = legacyRequest ? await stageLegacyPilot(t) : undefined;
-  const runId = legacyRequest ? legacyPilotRunId : 'dispatch-rehearsal';
+  const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
@@ -582,7 +597,6 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const key = scopeKey(config.scope);
     const keys = [key, path.goalId, path.planId];
     const goalPath = { scope: config.scope, goalId: path.goalId };
-    const target = { ...path, kind: 'approval', resourceId: path.planId, taskId: null } as const;
     const { owner, worker } = config.identities;
     const makeGrant = (grantId: string, subject: typeof owner.subject, action: string, purpose: string,
       resource: Resource, capabilityId = grantId): DirectGrant => ({
@@ -591,17 +605,27 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       issuedAt: settings.createdAt, expiresAt: settings.grantExpiresAt, delegationAllowed: false,
       capability: { version: 1, capabilityId, action, purpose, resource, exportAllowed: false },
     });
-    const approval = makeGrant('pilot-approve', owner.subject, 'approve', 'owner-review', target, settings.approvalCapabilityId);
-    const callerGrants: Record<string, DirectGrant> = {
-      'goal.control.owner': makeGrant('pilot-control', owner.subject, 'control', 'execution', goalResource(goalPath)),
-      'goal.create': makeGrant('pilot-create', owner.subject, 'create', 'planning', goalResource(goalPath)),
-      'goal.read': makeGrant('pilot-read', owner.subject, 'read', 'owner-review', goalResource(goalPath)),
-      'goal.status': makeGrant('pilot-status', owner.subject, 'read', 'planning', goalResource(goalPath)),
-      'plan.publish': makeGrant('pilot-publish', worker.subject, 'publish', 'planning',
-        { scope: config.scope, kind: 'plan', resourceId: path.planId }),
-      'owner_review.open': makeGrant('pilot-review-open', owner.subject, 'open', 'owner-review', target),
-      'owner_review.respond': makeGrant('pilot-review-respond', owner.subject, 'respond', 'owner-review', target),
-    };
+    function goalGrants(planPath: typeof path, suffix = '') {
+      const target = { ...planPath, kind: 'approval', resourceId: planPath.planId, taskId: null } as const;
+      const goal = goalResource({ scope: config.scope, goalId: planPath.goalId });
+      return {
+        approval: makeGrant('pilot-approve' + suffix, owner.subject, 'approve', 'owner-review', target, settings.approvalCapabilityId),
+        callerGrants: {
+          'goal.control.owner': makeGrant('pilot-control' + suffix, owner.subject, 'control', 'execution', goal),
+          'goal.create': makeGrant('pilot-create' + suffix, owner.subject, 'create', 'planning', goal),
+          'goal.status': makeGrant('pilot-status' + suffix, owner.subject, 'read', 'planning', goal),
+          'goal.read': makeGrant('pilot-read' + suffix, owner.subject, 'read', 'owner-review', goal),
+          'plan.publish': makeGrant('pilot-publish' + suffix, worker.subject, 'publish', 'planning',
+            { scope: config.scope, kind: 'plan', resourceId: planPath.planId }),
+          'owner_review.open': makeGrant('pilot-review-open' + suffix, owner.subject, 'open', 'owner-review', target),
+          'owner_review.respond': makeGrant('pilot-review-respond' + suffix, owner.subject, 'respond', 'owner-review', target),
+        } as Record<string, DirectGrant>,
+      };
+    }
+    const { approval, callerGrants } = goalGrants(path);
+    const nextRunId = runId + '-next';
+    const nextPath = pilotPlanPath(config, nextRunId);
+    const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
     const critic = planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
     if (planner || admission) {
@@ -612,7 +636,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         'evidence.read': makeGrant('pilot-brief-read', worker.subject, 'read', 'reason', brain),
         'evidence.export': makeGrant('pilot-brief-export', worker.subject, 'export', 'verify', brain),
       })) callerGrants[operation] = { ...grant, capability: { ...grant.capability, exportAllowed: operation !== 'evidence.read' } };
-      if (critic || admission) {
+      if (critic || admission || nextGrants) {
         const resource = { ...tool, resourceId: 'reasoning-launcher-claude' };
         const grant = makeGrant('pilot-critic', worker.subject, 'read', 'reason', resource, resource.resourceId);
         callerGrants.criticPreplanRead = { ...grant, capability: { ...grant.capability, exportAllowed: true } };
@@ -632,9 +656,9 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       ...(!production && { signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }) }));
     const env: NodeJS.ProcessEnv = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture, G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'notices'),
       ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }) };
-    async function approveCustody(approvalGrant: DirectGrant) {
-      const proposal = { environmentId: config.environmentId, policyDigest: config.policyDigest, path,
-        memberships: [], grants: { ...callerGrants, approvalGrant } };
+    async function approveCustody(approvalGrant: DirectGrant, planPath = path, grants = callerGrants) {
+      const proposal = { environmentId: config.environmentId, policyDigest: config.policyDigest, path: planPath,
+        memberships: [], grants: { ...grants, approvalGrant } };
       const checksum = canonicalDigest(proposal);
       env.G5_APPROVED_CUSTODY_PLAN = await files.file('custody-plan.json', JSON.stringify({ ...proposal, planDigest: checksum }));
       env.G5_APPROVED_CUSTODY_DIGEST = checksum;
@@ -648,7 +672,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
         G5_DISPATCH_PRELOAD: entry, G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)),
         G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)),
       });
-      if (userInfo().username !== 'gogo-runtime') {
+      if (userInfo().username !== 'gogo-runtime' || nextGrants) {
         // Keep the wrapper's imports and pins. Other CI accounts use the existing test CLI entry.
         const bin = join(hostRoot, 'test-bin');
         await mkdir(bin, { mode: 0o700 });
@@ -658,6 +682,10 @@ set -eu
 preload=$2
 [ "$preload" = ./tools/g5-pilot-host-preload.ts ] || exit 1
 shift 3
+if [ -n "\${G5_TEST_CROSS_WINDOW:-}" ]; then
+  exec "$G5_TEST_NODE" --experimental-test-module-mocks --import "$preload" \\
+    test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"
+fi
 exec "$G5_TEST_NODE" --import "$preload" \\
   test/integration/g5-pilot-cli.ts "$G5_TEST_INVENTORY_PIN" "$@"
 `, { mode: 0o700 });
@@ -680,7 +708,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
-        G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: 'pilot',
+        G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: runWindow,
         G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
         G5_PILOT_COLIMA_BINARY: colima, G5_PILOT_DOCKER_BINARY: colima,
         G5_PILOT_CRITIC_DAEMON: 'critic', G5_DAEMON_ID: attempt.daemonId,
@@ -694,13 +722,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
       const callerConfig = workerProof ? await files.file('worker-cancel-config.json', JSON.stringify({
         ...config, identities: { ...config.identities, owner: { ...config.identities.owner, proofFile: workerProof } },
-      })) : configPath;
+      })) : extraEnv.G5_TEST_PLANNER_CONFIG ?? configPath;
       const options = { env: { ...env, ...wrapperEnv, ...extraEnv }, signal };
       if (production) {
         assert.deepEqual(extraPreload, []);
         const child = exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, callerConfig, ...args], options);
         if (extraEnv.G5_TEST_PLANNER_CONFIG) activePlannerProcess = child.child;
         const result = await child;
+        if (extraEnv.G5_TEST_CROSS_WINDOW) assert.ok(result.stderr.split(/\r?\n/u).includes(
+          'fixture_cross_window_denied ' + extraEnv.G5_TEST_RESERVATION_WINDOW + ' → ' + extraEnv.G5_TEST_CROSS_WINDOW));
         return JSON.parse(result.stdout) as unknown;
       }
       const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, ...extraPreload,
@@ -737,12 +767,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs']::v2.id[],
           privileges=ARRAY['command','dispatch','jobs'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
         for (const grant of [approval, ...Object.values(callerGrants)]) await storeGrant(sql, grant, reviewer.context);
+        if (nextGrants) {
+          for (const grant of [nextGrants.approval, ...Object.values(nextGrants.callerGrants)]) {
+            await storeGrant(sql, grant, reviewer.context);
+          }
+        }
         if (admission || (planner && await pilotPlannerModuleAvailable())) {
           const { pilotBriefEvidence } = await import('../../src/entry/g5-pilot-planning.ts');
-          const artifact = pilotBriefEvidence(path, { runId, content: runId + '\n', file: 'g5-proof.txt', baseSha,
-            repositoryId: workspaceEntry({ scope: path.scope, repository, ref: 'refs/heads/main', tenantRoot, worktreeRoot,
-              credentialRef: settings.credentialRef, allowedPaths: ['g5-proof.txt'] }).repositoryId, createdAt: settings.createdAt,
-            expiresAt: settings.grantExpiresAt, owner: owner.subject });
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason','verify']::v2.id[],
             privileges=privileges || ARRAY['read','export']::v2.id[] WHERE scope_id=$1 AND actor_id IN ($2,$3)`,
           [key, worker.subject.actorId, owner.subject.actorId]);
@@ -750,44 +781,149 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
           const brain = { version: 1, kind: 'product', scope: path.scope, brainId: plannerBrain,
             ownerPrincipalId: owner.subject.principalId, keyId: 'pilot-artifact-key' };
-          const ref = artifact.evidence.ref;
-          const source = { version: 1, scope: path.scope, brainId: plannerBrain, sourceId: ref.evidenceId, sourceRevision: baseSha,
-            aclRevision: 1, collectorPrincipalId: owner.subject.principalId, observedAt: settings.createdAt, digest: ref.digest };
-          const doc = { version: 1, scope: path.scope, brainId: plannerBrain, documentId: ref.evidenceId,
-            source, digest: ref.digest, classification: 'private', freshUntil: settings.grantExpiresAt };
           await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
             [key, plannerBrain, brain.ownerPrincipalId, brain.keyId, brain]);
-          await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [key, plannerBrain, ref.evidenceId, baseSha, source]);
-          await sql.query(`INSERT INTO v2.documents (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,
-            acl_revision,expires_at,body,document_revision) VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`,
-          [key, plannerBrain, ref.evidenceId, baseSha, settings.grantExpiresAt, doc]);
-          for (const subject of [worker.subject, owner.subject]) {
-            await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
-              [key, plannerBrain, ref.evidenceId, subject.principalId, subject.actorId]);
-            await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
-              [key, plannerBrain, ref.evidenceId, subject.principalId, subject.actorId]);
+          const repositoryId = workspaceEntry({ scope: path.scope, repository, ref: 'refs/heads/main', tenantRoot, worktreeRoot,
+            credentialRef: settings.credentialRef, allowedPaths: ['g5-proof.txt'] }).repositoryId;
+          for (const id of nextGrants ? [runId, nextRunId] : [runId]) {
+            const artifact = pilotBriefEvidence(pilotPlanPath(config, id), {
+              runId: id, content: id + '\n', file: 'g5-proof.txt', baseSha, repositoryId, createdAt: settings.createdAt,
+              expiresAt: settings.grantExpiresAt, owner: owner.subject,
+            });
+            const ref = artifact.evidence.ref;
+            const source = { version: 1, scope: path.scope, brainId: plannerBrain, sourceId: ref.evidenceId, sourceRevision: baseSha,
+              aclRevision: 1, collectorPrincipalId: owner.subject.principalId, observedAt: settings.createdAt, digest: ref.digest };
+            const doc = { version: 1, scope: path.scope, brainId: plannerBrain, documentId: ref.evidenceId,
+              source, digest: ref.digest, classification: 'private', freshUntil: settings.grantExpiresAt };
+            await sql.query('INSERT INTO v2.sources VALUES ($1,$2,$3,$4,1,$5)', [key, plannerBrain, ref.evidenceId, baseSha, source]);
+            await sql.query(`INSERT INTO v2.documents (scope_id,brain_id,document_id,source_id,source_revision,source_acl_revision,
+              acl_revision,expires_at,body,document_revision) VALUES ($1,$2,$3,$3,$4,1,1,$5,$6,1)`,
+            [key, plannerBrain, ref.evidenceId, baseSha, settings.grantExpiresAt, doc]);
+            for (const subject of [worker.subject, owner.subject]) {
+              await sql.query('INSERT INTO v2.source_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
+                [key, plannerBrain, ref.evidenceId, subject.principalId, subject.actorId]);
+              await sql.query('INSERT INTO v2.document_acl VALUES ($1,$2,$3,$1,$4,$5,1,true)',
+                [key, plannerBrain, ref.evidenceId, subject.principalId, subject.actorId]);
+            }
           }
-          const capability = callerGrants['effect.preplan_read']!.capability;
-          const manifest = { version: 1, manifestId: capability.capabilityId, manifestVersion: 'launcher-v1',
-            workspace: path.scope, capability, enabled: true, destination: 'openrouter', argumentSchemaVersion: 'reasoning-args-v1',
-            approvalClass: 'read_only', rateScopeId: 'pilot', budgetScopeId: 'pilot', secretRef: '/fixtures/pilot' };
-          await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)',
-            [key, manifest.manifestId, manifest.manifestVersion, canonicalDigest(manifest), manifest]);
-          await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', [key, manifest.manifestId, manifest.manifestVersion]);
-          if (critic || admission) {
-            const criticCapability = callerGrants.criticPreplanRead!.capability;
-            const criticManifest = { ...manifest, capability: criticCapability,
-              manifestId: criticCapability.capabilityId, destination: 'claude' };
-            await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)',
-              [key, criticManifest.manifestId, criticManifest.manifestVersion, canonicalDigest(criticManifest), criticManifest]);
-            await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)',
-              [key, criticManifest.manifestId, criticManifest.manifestVersion]);
-          }
-          await sql.query(`INSERT INTO v2.reasoning_windows (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
-            VALUES ($1,'pilot',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',$2,425984,'g3')`, [key, critic || admission ? 5 : 1]);
         }
 
       });
+
+      const { provisionPilotPlanningWindow } = await import('../../tools/g5-pilot.ts');
+      const micros = reasoningApiReserveMicros(ROUTES.synthesis);
+      const windowTerms = (window: string, startsAt: number, endsAt: number, maxCalls: number) => ({
+        window, startsAt: new Date(startsAt).toISOString(), endsAt: new Date(endsAt).toISOString(), maxCalls,
+        openRouterCapMicros: micros * 2, openRouterSecretRef: '/fixtures/pilot', claudeSecretRef: '/fixtures/pilot-critic',
+      });
+      const dbTime = async () => z.date().parse((await query('SELECT clock_timestamp() AS now', [])).rows[0]?.now).getTime();
+      if (nextGrants) {
+        const start = await dbTime();
+        const cutover = start + 75_000;
+        const windows = [runWindow, runWindow + '-next'] as const;
+        const reserve = async (runPath: typeof path, runConfig: string, window: string, otherWindow: string) => {
+          const invocationId = canonicalDigest({ path: runPath, kind: 'pilot-planner' });
+          const result = await invoke([], {
+            G5_TEST_PLANNER_CONFIG: runConfig, G5_TEST_RESERVATION_WINDOW: window,
+            G5_TEST_CROSS_WINDOW: otherWindow, G5_TEST_RESERVATION_ADMIN_DSN_FILE: config.database.bootstrap,
+          }, 'prepare').catch((error: unknown) => error);
+          const reservations = (await query('SELECT window_id,micros FROM v2.g3_reservations WHERE scope_id=$1 AND invocation_id=$2',
+            [key, invocationId])).rows;
+          t.diagnostic(JSON.stringify({ goal: runPath.goalId, window, invocationId, result: String(result), reservations }));
+          assertPilotWindowPrepare(result, window, otherWindow);
+          assert.deepEqual(reservations, [{ window_id: window, micros }]);
+        };
+        const snapshotA = async () => ({
+          reservations: (await query(`SELECT * FROM v2.g3_reservations WHERE scope_id=$1 AND window_id=$2
+            ORDER BY invocation_id`, [key, windows[0]])).rows,
+          ledger: (await query(`SELECT u.* FROM v2.usage_ledger u JOIN v2.g3_reservations r USING (scope_id,invocation_id)
+            WHERE r.scope_id=$1 AND r.window_id=$2 ORDER BY u.invocation_id,u.record_id`, [key, windows[0]])).rows,
+          approvals: (await query(`SELECT * FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2 ORDER BY decision_sequence`,
+            [key, path.goalId])).rows,
+          audit: (await query(`SELECT * FROM v2.audit WHERE scope_id=$1 AND goal_id=$2 ORDER BY sequence`,
+            [key, path.goalId])).rows,
+          window: (await query(`SELECT *
+            FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2`, [key, windows[0]])).rows,
+          manifests: (await query(`SELECT t.body,t.digest,e.enabled FROM v2.tool_manifests t JOIN v2.tool_enablement e
+            USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_version=$2 ORDER BY t.manifest_id`,
+          [key, launcherTool('openrouter', windows[0]).manifestVersion])).rows,
+        });
+        const approvedA = windowTerms(windows[0], start - 60_000, cutover, 5);
+        const approvedB = windowTerms(windows[1], cutover, cutover + 600_000, 5);
+        const nextConfig = await files.file('g5-dispatch-next.json', JSON.stringify({
+          ...config, dispatch: { ...settings, runId: nextRunId },
+        }));
+        const provisionRun = async (dispatch: typeof settings, approved: typeof approvedA) => {
+          const { app, doctor, provision } = config.database;
+          const runConfig = await files.file('g5-window-provision.json', JSON.stringify({
+            ...config, database: { app, doctor, provision }, dispatch,
+          }));
+          const input = await files.file('approved-' + approved.window + '.json', JSON.stringify(approved));
+          const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
+            files.testPinPath, 'provision-planning-window', runConfig, input], { signal: t.signal });
+          assert.deepEqual(JSON.parse(stdout), { scope: config.scope, window: approved.window });
+        };
+        await provisionRun(settings, approvedA);
+        const initialA = await snapshotA();
+        assert.equal(initialA.window.length, 1);
+        assert.equal(initialA.manifests.length, 2);
+        await provisionRun(settings, approvedA);
+        await assert.rejects(provisionRun(settings, { ...approvedA, maxCalls: 6 }), /planning_window_conflict/u);
+        await assert.rejects(provisionRun(settings, { ...approvedA, claudeSecretRef: '/fixtures/changed' }),
+          /planning_manifest_conflict/u);
+        await provisionRun({ ...settings, runId: nextRunId }, approvedB);
+        const envA = { G5_TEST_PLANNER_CONFIG: configPath, G5_TEST_RESERVATION_WINDOW: windows[0],
+          G5_TEST_WINDOW_APPROVAL: '1', G5_TEST_PLANNER_CRITIQUE: '1' };
+        const prepared = receipt.parse(await invoke([], { ...envA, G5_TEST_CROSS_WINDOW: windows[1],
+          G5_TEST_RESERVATION_ADMIN_DSN_FILE: config.database.bootstrap }, 'prepare'));
+        const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await invoke([], envA, 'review', path.goalId));
+        assert.equal(card.planDigest, prepared.planDigest);
+        const claims = { goalId: path.goalId, ...card, expiresAt: new Date(Date.now() + 120_000).toISOString() };
+        const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url');
+        await invoke([], envA, 'approve', path.goalId, card.reviewId, card.planDigest, claims.expiresAt, signature);
+        const spentA = await snapshotA();
+        assert.partialDeepStrictEqual(spentA.window, [{ calls: 1, reserved_micros: micros }]);
+        assert.equal(spentA.reservations.length, 1);
+        assert.ok(spentA.ledger.some(row => row.kind === 'settlement'));
+        assert.equal(spentA.approvals.length, 1);
+        assert.ok(spentA.audit.length);
+        await provisionRun(settings, approvedA);
+        assert.deepEqual(await snapshotA(), spentA);
+
+        await t.test('F-01 spent RUN cannot provision an alias for a later interval', async () => {
+          const alias = windowTerms('unbound-alias', cutover + 600_000, cutover + 900_000, 5);
+          await assert.rejects(provisionRun(settings, alias), /pilot_window_binding/u);
+          assert.equal((await query('SELECT 1 FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2',
+            [key, alias.window])).rowCount, 0);
+          assert.equal((await query('SELECT 1 FROM v2.tool_manifests WHERE scope_id=$1 AND manifest_version=$2',
+            [key, launcherTool('openrouter', alias.window).manifestVersion])).rowCount, 0);
+        });
+
+        await approveCustody(nextGrants.approval, nextPath, { ...callerGrants, ...nextGrants.callerGrants });
+        assert.ok(await dbTime() < cutover, 'A must still have an active budget for the negative case');
+        const wrongWindow = await invoke([], { G5_TEST_PLANNER_CONFIG: nextConfig, G5_TEST_RESERVATION_WINDOW: windows[0],
+          G5_PILOT_WINDOW: windows[0] }, 'prepare').catch((error: unknown) => error);
+        await t.test('F-02 B cannot start planning on the active window of A', async () => {
+          assert.match(String(wrongWindow), /BLOCKED pilot_window_binding/u);
+          assert.equal((await query('SELECT 1 FROM v2.pilot_planning_envelopes WHERE scope_id=$1 AND goal_id=$2',
+            [key, nextPath.goalId])).rowCount, 0);
+        });
+        await t.test('F-03 a rejected B leaves the spent window and history of A intact', async () => {
+          assert.deepEqual(await snapshotA(), spentA);
+        });
+        await delay(Math.max(0, cutover - await dbTime()) + 100, undefined, { signal: t.signal });
+        await reserve(nextPath, nextConfig, windows[1], windows[0]);
+        assert.deepEqual(await snapshotA(), spentA);
+        assert.deepEqual((await query(`SELECT window_id,calls,reserved_micros FROM v2.reasoning_windows
+          WHERE scope_id=$1 ORDER BY starts_at`, [key])).rows,
+        windows.map(window => ({ window_id: window, calls: 1, reserved_micros: micros })));
+        return;
+      }
+      if (admission || (planner && await pilotPlannerModuleAvailable())) {
+        const now = await dbTime();
+        await provisionPilotPlanningWindow(admin, config, { ...windowTerms(runWindow, now - 60_000, now + 600_000, critic || admission ? 5 : 1),
+          openRouterCapMicros: micros });
+      }
 
       if (admission) {
         await verifyPilotAdmission(t, admission, config, admin, query, cli, files.ownerKey.privateKey, approval.grantId);
@@ -867,7 +1003,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.match(String(await prepare()), /BLOCKED planner_credential/u);
           await chmod(keyFile, 0o600);
           assert.match(String(await prepare({ G5_TEST_PLANNER_CLOSED: '1' })), /BLOCKED pilot_planning_disabled/u);
-          const toolKey = [key, 'reasoning-launcher-openrouter', 'launcher-v1'];
+          const tool = launcherTool('openrouter', runWindow);
+          const toolKey = [key, tool.manifestId, tool.manifestVersion];
           const storedManifest = (await query(`SELECT body,digest FROM v2.tool_manifests
             WHERE (scope_id,manifest_id,manifest_version)=($1,$2,$3)`, toolKey)).rows[0]!;
           const badDestination = { ...z.record(z.string(), z.json()).parse(storedManifest.body), destination: 'another-provider' };

@@ -34,6 +34,7 @@ const caseNames = [
   '#365 production dispatch and planning: queued',
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
+  '#372 G5 pilot launcher manifests bind each run to its G3 window',
 ];
 
 function listCases(script: string) {

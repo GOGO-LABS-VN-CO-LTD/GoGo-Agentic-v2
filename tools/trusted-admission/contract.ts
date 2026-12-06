@@ -69,7 +69,7 @@ export const observationSchema = z.discriminatedUnion('kind', [
 export const supervisorStep = z.enum([
   'start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'fixture', 'gate', 'residue', 'report',
 ]);
-export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTimeoutFailure', 'subtestsFailed']);
+export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTimeoutFailure', 'subtestsFailed', 'cancelledByParent']);
 export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
@@ -80,6 +80,27 @@ const caseLabels = {
     ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
       .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
   ],
+  'integration-temporal-lifecycle': [
+    'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+    '#244 Temporal schema resume and frontend readiness',
+    '#245 G5 approved pilot task reaches durable dispatchability',
+    '#327 production dispatch preload keeps the off-host attempt bound through replay',
+    'F-06 G5 exported manifest denies out-of-scope workload changes',
+    'G5 worker proof is denied on an upgraded deployment before explicit commission',
+    'owner cancellation immediately after the first workflow projection reaches cancelled',
+    ...[
+      'prepare binds a loopback planner settlement before critique',
+      'Owner approval rejects a revoked planner grant snapshot',
+      'restart retains an ambiguous planner reservation without a second call',
+      'rejects a different served model before candidate custody',
+      'credential and switch refusals happen before provider start',
+      'restart settles a retained authenticated planner response once',
+    ].map(name => `#331 G5 ${name}`),
+    ...[
+      'closed', 'pass', 'wrong-model', 'lost', 'busy', 'grant', 'evidence', 'kill', 'objection', 'publish',
+      'deadline', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
+    ].map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
+  ],
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
@@ -88,12 +109,31 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
 }
 
+const fileLabels = {
+  'integration-postgres-a': ['postgres.test.ts'],
+  'integration-postgres-b': ['postgres-g5.test.ts'],
+  'integration-temporal-lifecycle': ['temporal.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts'],
+  'integration-temporal-workflow': ['workflow.test.ts'],
+  'integration-temporal-brain': ['brain.test.ts'],
+  'integration-temporal-br20': ['br20-stock.test.ts'],
+  'integration-launcher': ['launcher.test.ts'],
+  'integration-g5-stop': ['execution-stop.test.ts'],
+  'integration-g5-workspace': ['workspace-leases.test.ts'],
+} satisfies Record<string, readonly string[]>;
+export function protectedFileLabel(gateSlot: string, name: string) {
+  return Object.entries(fileLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
+}
+
 const failureDiagnostic = z.strictObject({
   slot, step: supervisorStep, exit: id.max(255), ordinal: id.or(unknown),
-  name: z.enum(Object.values(caseLabels).flat()).or(unknown), failureType: testFailureType.or(unknown),
+  file: z.enum(Object.values(fileLabels).flat()).or(unknown).optional(),
+  name: z.enum([...Object.values(caseLabels).flat(), ...Object.values(fileLabels).flat()]).or(unknown),
+  failureType: testFailureType.or(unknown),
   pass: count.or(unknown), fail: count.or(unknown), skip: count.or(unknown),
   tapBytes: count.max(8 * 1024 * 1024).or(unknown),
-}).refine(value => protectedCaseLabel(value.slot, value.name) === value.name);
+}).refine(({ slot, file, name }) =>
+  (file === undefined || protectedFileLabel(slot, file) === file) &&
+  (protectedCaseLabel(slot, name) === name || name === file));
 export const guestFailureSchema = z.strictObject({
   executor: attempt, checkRunId: id, diagnostic: failureDiagnostic,
 });

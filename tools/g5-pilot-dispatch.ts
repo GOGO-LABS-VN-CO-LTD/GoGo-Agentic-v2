@@ -33,7 +33,7 @@ import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { permitted, PilotBlocked, pilotDispatchBinding, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
@@ -86,6 +86,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const [verb, goalId, reviewId, confirmation] = args;
   const settings = config.dispatch;
   requirePilot(settings, 'dispatch_config');
+  pilotPlanningWindow(settings.runId, process.env.G5_PILOT_WINDOW);
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const deployment = pilotDispatchBinding();

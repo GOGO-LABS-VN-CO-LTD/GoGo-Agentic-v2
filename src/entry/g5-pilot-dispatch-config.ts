@@ -1,3 +1,5 @@
+import { canonicalDigest } from '../contracts/digests.ts';
+import { id } from '../contracts/scope.ts';
 import type { z } from 'zod';
 import type { Approval, PlanVersion } from '../contracts/domain.ts';
 import type { Grant } from '../contracts/expansion.ts';
@@ -110,6 +112,14 @@ export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId
 export class PilotBlocked extends Error {}
 export function requirePilot(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new PilotBlocked(reason);
+}
+
+// Preserve the deployed host convention. Other valid run IDs use a disjoint, bounded namespace.
+export function pilotPlanningWindow(runId: string | undefined, ...assertions: (string | undefined)[]) {
+  requirePilot(runId !== undefined && id.safeParse(runId).success, 'pilot_window_binding');
+  const window = runId.startsWith('pilot-') ? 'w-' + runId.slice(6) : 'run-' + canonicalDigest(runId);
+  requirePilot(assertions.every(value => value === undefined || value === window), 'pilot_window_binding');
+  return window;
 }
 
 export async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {

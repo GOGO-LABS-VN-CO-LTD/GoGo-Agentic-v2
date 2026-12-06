@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
 
 export const Role = z.enum(['supervisor', 'investigator', 'challenger', 'synthesis']);
 export type Role = z.infer<typeof Role>;
@@ -60,8 +61,9 @@ export function g5CodexArgs(prompt: string): string[] {
 
 // One registered provider destination per dedicated read-only launcher manifest.
 // #43 also checks the exact registered manifest hash and the live capability grant.
-export function launcherTool(provider: ReasoningProvider) {
+export function launcherTool(provider: ReasoningProvider, window?: string) {
   const manifestId = `reasoning-launcher-${provider}`;
-  return { manifestId, manifestVersion: 'launcher-v1', argumentSchemaVersion: 'reasoning-args-v1',
+  const manifestVersion = window === undefined ? 'launcher-v1' : 'launcher-v1:' + canonicalDigest(window);
+  return { manifestId, manifestVersion, argumentSchemaVersion: 'reasoning-args-v1',
     capabilityId: manifestId, purpose: 'reasoning-launch', destination: provider };
 }

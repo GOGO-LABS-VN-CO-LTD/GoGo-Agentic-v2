@@ -159,7 +159,7 @@ configurePilotDispatch({
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance',
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
-  let revoked = false;
+  let revokedGrantId: string | undefined;
   let revokeAfterClaim = false;
   let competingClaim = false;
   let turnLocked = false;
@@ -254,10 +254,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('pg_try_advisory_lock')) return [{ locked: true }];
         if (statement.includes('pg_advisory_unlock')) return [];
-        if (statement.includes('v2.control_grant')) return [{ allowed: !revoked || parameters?.[1] !== repo.grantId }];
+        if (statement.includes('v2.control_grant')) return [{ allowed: parameters?.[1] !== revokedGrantId }];
         if (statement.includes('v2.policy_caller_grants')) {
           const grant = [agent, repo].find(grant => grant.grantId === parameters?.[1]);
-          return grant && !(revoked && grant === repo) ? [{ body: grant }] : [];
+          return grant && grant.grantId !== revokedGrantId ? [{ body: grant }] : [];
         }
         if (statement.includes('v2.owner_reviews')) {
           const current = setup === 'run' ? runTicket : ticket;
@@ -314,7 +314,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     const prior = saved;
     try {
       const result = await work(sql);
-      if (revokeAfterClaim && !prior && saved) revoked = true;
+      if (revokeAfterClaim && !prior && saved) revokedGrantId = repo.grantId;
       return result;
     } finally {
       turnLocked = false;
@@ -449,7 +449,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       });
     },
     endPilot: () => runPilotDispatch(deployment, host, ['revoke', path.goalId, repositoryId]),
-    revoke: () => { revoked = true; }, revokeOnClaim: () => { revokeAfterClaim = true; },
+    revoke: (grantId = repo.grantId) => { revokedGrantId = grantId; }, revokeOnClaim: () => { revokeAfterClaim = true; },
     goals: () => goals, claimCount: () => Number(Boolean(saved)), responses: () => responses, create,
   };
 }

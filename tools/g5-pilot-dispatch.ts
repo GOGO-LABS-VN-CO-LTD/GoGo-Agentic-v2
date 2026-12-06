@@ -665,18 +665,27 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     requirePilot(exactDigest === planDigest(plan) && String(plan.scopeEpoch) === confirmation, 'pilot_queue_binding');
     const queue = { path, planDigest: exactDigest, scopeEpoch: plan.scopeEpoch };
     const context = worker!.context;
-    const checkRepository = (sql: Sql) => permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant));
+    const approvalGrant = await ownerGrant();
+    const checkClaimGrants = async (sql: Sql) => {
+      const approval = await latestPlanDecision(sql, path);
+      requirePilot(approval?.decision === 'approve' && approval.planDigest === exactDigest
+        && approval.scopeEpoch === queue.scopeEpoch && approvalGrant.policyVersion === config.rolePolicy.policyId
+        && canonicalDigest(grantRef(approvalGrant)) === canonicalDigest(approval.authorization), 'owner_approval_binding');
+      await permitted('approve/owner-review', () => assertControlGrant(sql, approvalGrant, approvalTarget));
+      await permitted('use/agent', () => assertControlGrant(sql, agentGrant));
+      await permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant));
+    };
     await ingress.wake(context, goalPath);
     const dispatchable = () => db.run(context, dispatchRead, async sql => {
       const head = await readGoalHead(sql, goalPath, config.environmentId);
       requirePilot(head.plan_id === path.planId && head.scope_epoch === queue.scopeEpoch, 'pilot_queue_binding');
       requirePilot(!head.workflow_fenced && !head.recovery_readback, 'workflow_fenced');
       if (!isDispatchableGoalHead(head, path.planId, queue.scopeEpoch)) return null;
-      await checkRepository(sql);
+      await checkClaimGrants(sql);
       return true;
     });
     if (!await dispatchable()) await control(() => waitFor(dispatchable, 'ordered_admission_pending'));
-    const scheduler = new Scheduler(db, checkRepository,
+    const scheduler = new Scheduler(db, checkClaimGrants,
       async (sql, goal) => await executionRouteBusy(sql, goal) === false);
     const { rememberClaimRequest } = await import('./g5-pilot-attempt.ts');
     const requestId = await permitted('claim_request_custody', () => rememberClaimRequest(settings, queue, claimRequestId!));

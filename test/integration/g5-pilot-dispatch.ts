@@ -472,6 +472,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     }
     await assert.rejects(cli('export', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId),
       /BLOCKED attempt_live_grants/u);
+    await assert.rejects(claim(), /BLOCKED approve\/owner-review/u);
     assert.deepEqual(await snapshot(), before);
     t.diagnostic('Unsigned resume blocked at export: attempt_live_grants; five settlements preserved and zero new model calls or reservations');
     return;

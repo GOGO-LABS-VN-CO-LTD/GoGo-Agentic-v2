@@ -432,6 +432,15 @@ function blocked(reason: string) {
   return (error: unknown) => error instanceof PilotBlocked && error.message === reason;
 }
 
+for (const [grantId, reason] of [[approval.authorization.grantId, 'approve/owner-review'], [agent.grantId, 'use/agent']] as const) {
+  void test('#379 await-claim checks ' + reason + ' before allocating an ordered task', async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.revoke(grantId);
+    await assert.rejects(pilot.claim(), blocked(reason));
+    assert.equal(pilot.claimCount(), 0);
+  });
+}
+
 void test('F-01 blocks the first claim when repository dispatch is revoked after ordered admission', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.revoke();

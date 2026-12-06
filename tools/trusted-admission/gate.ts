@@ -4,10 +4,11 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
+import { temporalLifecycleReplayBase } from '../ci-shards.ts';
 import { digest, protectedCaseLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
-import { fetchObjects, git } from './github.ts';
+import { fetchObjects, fetchPinnedCommit, git } from './github.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
@@ -307,13 +308,20 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
   }
 }
 
-function preparePack(request: RequestManifest) {
+function preparePack(request: RequestManifest, gate: Gate) {
   const directory = mkdtempSync(join(tmpdir(), 'admission-pack-'));
   try {
     fetchObjects(directory, request.binding.pullRequest, true);
     const head = git(directory, ['rev-parse', 'refs/admission/candidate']).toString().trim();
     if (head !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
-    const pack = git(directory, ['pack-objects', '--stdout', '--revs'], { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
+    const commits = [head];
+    if (gate.slot === 'integration-temporal-lifecycle') {
+      // The offline guest needs the same historical runtime as temporal-replan.ts.
+      fetchPinnedCommit(directory, temporalLifecycleReplayBase);
+      commits.push(temporalLifecycleReplayBase);
+    }
+    const pack = git(directory, ['pack-objects', '--stdout', '--revs'],
+      { input: commits.join('\n') + '\n', maxBuffer: 64 * 1024 * 1024 });
     return { head, pack };
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -324,7 +332,7 @@ function readGuest(request: RequestManifest, gate: Gate) {
   const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
-  const { head, pack } = preparePack(request);
+  const { head, pack } = preparePack(request, gate);
   return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
 }
 

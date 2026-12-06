@@ -1,6 +1,7 @@
 import { appendFileSync } from 'node:fs';
 
 const temporalGate = 'Temporal integration';
+export const temporalLifecycleReplayBase = '8956a1f504d027ce6d45e9b37f79538dec34e002';
 
 // Candidate shards run on the static Blacksmith runner in ci.yml (TA-HOST-132).
 export const integrationShards = [
@@ -28,7 +29,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
-    minimum: 26,
+    minimum: 28,
     runner: 'blacksmith',
   },
   {

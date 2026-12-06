@@ -294,7 +294,14 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       }
       case 'hold': {
         const result = await validateActivityReply('holdRecovery', control.holdRecovery(operation.ref, operation.incident));
-        if (result === 'conflict' || (result === 'stale' &&
+        if (typeof result === 'object') {
+          if (operation.incident.reason !== 'GOAL_AUTHORIZATION_EXPIRED' || result.sequence <= state.cursor.sequence) {
+            park(operation, divergence, 'joint_restore');
+            break;
+          }
+          delete current.incident;
+          quiescent({ ...fields(), through: result.sequence });
+        } else if (result === 'conflict' || (result === 'stale' &&
             !(operation.incident.legacyReceipt && operation.incident.mode === 'hard'))) park(operation, divergence, 'joint_restore');
         else if (result === 'stale') {
           // A disposition may commit before the reply. Verify the record and

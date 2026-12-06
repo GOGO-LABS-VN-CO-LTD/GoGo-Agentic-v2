@@ -294,3 +294,33 @@ void test('#377 pre-patch recovery history retains the original command sequence
   assert.equal(state.phase, 'awaiting_approval');
   assert.equal(state.admission, false);
 });
+
+void test('#377 expiry hold yields to a cancel already committed in the outbox', async t => {
+  const run = await start(t, false, { cursor, phase: 'awaiting_approval', admission: true });
+  await run.reply('poll', idle);
+  await run.reply('recoveryAdmit', { kind: 'authorization_expired' });
+  assert.deepEqual(run.activityNames(), ['holdRecovery']);
+  await run.reply('holdRecovery', { kind: 'advanced', sequence: 3 });
+  assert.deepEqual(run.activityNames(), ['poll']);
+  const state = await run.state();
+  assert.equal(state.recovery?.incident, undefined);
+  assert.equal(state.recovery?.through, 3);
+  await run.reply('poll', { kind: 'event', sequence: 3, fingerprint: base.goal, control: { kind: 'cancel' } });
+  await run.reply('commit', { kind: 'ok', cursor: { sequence: 3, token: base.goal } });
+  assert.equal((await run.state()).phase, 'cancelling');
+});
+
+void test('#377 readback consumes the durable abandon disposition and finishes', async t => {
+  const incident = { id: block.id, reason: 'GOAL_REASONING_RECONCILIATION_REQUIRED', operation: 'reason',
+    generation: 1, mode: 'readback', hold: true, notice: 'reconciliation-notice' } as const;
+  const run = await start(t, false, { cursor, phase: 'paused',
+    recovery: { kind: 'Active', generation: 1, parkGeneration: 0, incident, afterNotice: 2 } });
+  assert.deepEqual(run.activityNames(), ['lookupRecovery']);
+  await run.reply('lookupRecovery', 3);
+  await run.reply('poll', { kind: 'event', sequence: 3, fingerprint: base.goal, control: { kind: 'abandon' } });
+  await run.reply('commit', { kind: 'ok', cursor: { sequence: 3, token: base.goal } });
+  assert.deepEqual(run.activityNames(), []);
+  const state = await run.state();
+  assert.equal(state.phase, 'abandoned');
+  assert.equal(state.recovery?.incident, undefined);
+});

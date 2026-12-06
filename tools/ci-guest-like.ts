@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { temporalLifecycleReplayBase } from './ci-shards.ts';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
 import { downloadMaxTime, downloadTimeout, guestResult, hostTimeout, observeSuite, parseGuestFailure,
   requireGuestImage, runGuest, systemHost } from './trusted-admission/gate.ts';
@@ -194,7 +195,11 @@ function stageCheckout(candidate: string, source: string, head: string) {
   mkdirSync(source, { mode: 0o755 });
   git(source, ['init', '--quiet', '--template=']);
   // Fetch objects locally without carrying the runner checkout's config, hooks or credentials.
-  git(source, ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate, head]);
+  const fetch = ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate];
+  git(source, [...fetch, head]);
+  const base = spawnSync('git', ['--no-replace-objects', '-C', candidate, 'cat-file', '-t', temporalLifecycleReplayBase],
+    { encoding: 'utf8' });
+  if (base.stdout?.trim() === 'commit') git(source, [...fetch, temporalLifecycleReplayBase]);
   git(source, ['checkout', '--quiet', '--detach', head]);
   const files = git(source, ['ls-files', '--stage', '-z']).split('\0');
   if (files.some(file => file && !/^100(?:644|755) /.test(file)) ||

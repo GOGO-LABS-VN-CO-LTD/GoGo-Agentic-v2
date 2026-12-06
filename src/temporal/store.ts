@@ -227,6 +227,12 @@ export class GoalOrder {
       if (head.workflow_fenced && head.workflow_block && head.workflow_block.id !== incident.id && head.workflow_resume_sequence == null
           && incident.mode !== 'cancellation' && incident.mode !== 'restore') return 'conflict';
       if (head.workflow_fenced && !head.workflow_block && incident.mode !== 'restore') return 'conflict';
+      // The Owner may have committed a command after ordered admission observed
+      // expiry. Read the locked head before installing a new authorization fence.
+      if (incident.reason === 'GOAL_AUTHORIZATION_EXPIRED' && incident.operation === 'admit'
+          && !head.workflow_fenced && !head.recovery_readback && head.sequence > head.workflow_sequence) {
+        return { kind: 'advanced', sequence: head.sequence };
+      }
       const block = recoveryBlock(incident);
       const previous = head.workflow_block;
       const adopting = incident.legacyReceipt && previous?.id === incident.id && previous.generation === undefined;
@@ -261,7 +267,17 @@ export class GoalOrder {
     return this.#run<number | null | 'conflict'>(ref, async (sql, path, head) => {
       if (head.workflow_lineage !== ref.lineage || incident.id !== head.workflow_block?.id
           || head.recovery_generation !== incident.generation || incident.mode === 'restore' || head.workflow_block.inspectRequired) return 'conflict';
-      const sequence = head.workflow_resume_sequence;
+      let sequence = head.workflow_resume_sequence;
+      // A previously deployed worker could commit abandon without its readback pointer.
+      if (sequence == null && incident.mode === 'readback' && head.recovery_readback === incident.id && head.workflow_terminal_pending) {
+        const receipt = await workflowBlockRecorded(sql, path, head.workflow_block);
+        if (receipt) {
+          const { rows } = await sql.query(`SELECT sequence FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+            AND sequence>$3 AND workflow_control->>'kind'='abandon' ORDER BY sequence LIMIT 1`,
+          [...goalKey(path), receipt.sequence]);
+          if (rows[0]) sequence = Number(rows[0].sequence);
+        }
+      }
       if (sequence == null) return null;
       const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
         [...goalKey(path), sequence])).rows[0];
@@ -272,11 +288,12 @@ export class GoalOrder {
       const matchesResume = disposition.kind === 'resume_blocked' && disposition.blockId === incident.id
         && (!authorizationWait || disposition.expectedGeneration === incident.generation);
       const matchesReadback = incident.mode === 'readback'
-        && (disposition.kind === 'resume' || disposition.kind === 'resume_admission' || disposition.kind === 'finish_cancel');
+        && (disposition.kind === 'resume' || disposition.kind === 'resume_admission'
+          || disposition.kind === 'finish_cancel' || disposition.kind === 'abandon');
       if (!(matchesResume || matchesReadback || (authorizationWait && disposition.kind === 'cancel'))) return 'conflict';
       if (head.workflow_fenced || head.recovery_readback) {
-        await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=false,recovery_readback=NULL
-          WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)]);
+        await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=false,recovery_readback=NULL,workflow_resume_sequence=$3
+          WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path), sequence]);
       }
       return sequence;
     }, () => 'conflict', 'metadata');

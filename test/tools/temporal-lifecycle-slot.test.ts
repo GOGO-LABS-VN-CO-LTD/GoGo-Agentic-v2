@@ -37,7 +37,7 @@ void test('Temporal lifecycle files register each original top-level case exactl
   const script = manifest.scripts['test:temporal-lifecycle:it'];
   assert.deepEqual(policy.roster.find(entry => entry.slot === 'integration-temporal-lifecycle'), {
     slot: 'integration-temporal-lifecycle', kind: 'tap', script: 'test:temporal-lifecycle:it',
-    title: suite, minimum: 26,
+    title: suite, minimum: 28,
   });
   assert.match(script, /^V2_TEMPORAL_IT=1 /u);
   assert.match(script, / --test-concurrency=1 --test-timeout=540000 /u);

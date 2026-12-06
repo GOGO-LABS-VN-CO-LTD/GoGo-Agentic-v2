@@ -1,18 +1,24 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { copyFile, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { defaultPayloadConverter } from '@temporalio/common';
-import { historyFromJSON, historyToJSON } from '@temporalio/common/proto-utils';
 import { Client } from '@temporalio/client';
 import type { WorkflowHandle } from '@temporalio/client';
 import { provenanceManifest } from '../../src/context/collection.ts';
-import { planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planDigest } from '../../src/contracts/digests.ts';
 import { ApprovalSchema } from '../../src/contracts/domain.ts';
 import type { PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
+import { GrantSchema } from '../../src/contracts/expansion.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
+import type { EvidenceRef, GoalPath } from '../../src/contracts/scope.ts';
 import type { OperationId } from '../../src/contracts/policy.ts';
+import type { OwnerControl } from '../../src/contracts/lifecycle.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
 import { Commands, databaseTime, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
@@ -27,8 +33,9 @@ import { gogoGoal, OwnerReview } from '../../src/planning/review-ingress.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
-import { WAKE_SIGNAL } from '../../src/temporal/workflows/protocol.ts';
+import { REASONING_RECONCILIATION_REQUIRED, WAKE_SIGNAL } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
+import * as ciShards from '../../tools/ci-shards.ts';
 import { gogo, grant, grantAuthority, ownerGrant, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { sourceBytes, successorDraft, successorPlanning } from '../fixtures/plan-source.ts';
@@ -42,6 +49,59 @@ type WaitFor = <T>(signal: AbortSignal, description: string, read: () => Promise
 type StateAt = (run: WorkflowHandle, match: (state: Snapshot) => boolean, description: string) => Promise<Snapshot>;
 
 type HistoryEvents = NonNullable<Awaited<ReturnType<WorkflowHandle['fetchHistory']>>['events']>;
+type PlanSources = Awaited<ReturnType<typeof provisionPlanSources>>;
+type Abandon = Extract<OwnerControl, { kind: 'abandon' }>;
+type Scenario = 'replan-worker' | 'pending-admission' | 'expired-authorization' | 'expiry-cancel-race'
+  | 'terminal-completion' | 'readback-abandon' | 'baseline-history';
+
+export function terminalFailureDecision(path: GoalPath, owner: TenantContext['principal']['subject'], incidentId: string,
+  disposition: EvidenceRef) {
+  return { kind: 'terminal_failure', path, owner, incidentId, disposition };
+}
+
+export function verifyTerminalFailure(context: TenantContext, path: GoalPath, incidentId: string, control: Abandon,
+  sources: PlanSources, signal: AbortSignal) {
+  const brain = sources.refs[0]?.brain ?? assert.fail('missing Goal evidence registry');
+  if (control.reason.evidenceId === control.evidence.evidenceId) return Promise.resolve(false);
+  const refs = [control.reason, control.evidence].map(ref => ({ scope: path.scope, brain, ref }));
+  return sources.collector.use(context, path, refs, 'citation', signal, ([reason, disposition]) => Boolean(reason && disposition
+    && Buffer.from(reason.bytes).toString() === canonicalize(1, terminalFailureDecision(path, context.principal.subject, incidentId, control.evidence))
+    && Buffer.from(disposition.bytes).toString() === canonicalize(1, { kind: 'no_effects_applied', path })));
+}
+
+async function replayBaseline(t: TestContext, admin: ConnectionPool, app: ConnectionPool, client: Client, address: string,
+  stateAt: StateAt, waitFor: WaitFor) {
+  const baselineSha = ciShards.temporalLifecycleReplayBase;
+  const history = await (async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'lc-t2-baseline-'));
+    try {
+      const archive = join(directory, 'base.tar');
+      execFileSync('git', ['--no-replace-objects', 'archive', '--output', archive, baselineSha]);
+      execFileSync('tar', ['-xf', archive, '-C', directory]);
+      await symlink(fileURLToPath(new URL('../../node_modules', import.meta.url)), join(directory, 'node_modules'), 'dir');
+      // Use the same caller and test scenario against the original runtime.
+      const fixture = join(directory, 'test/integration/temporal-replan.ts');
+      await copyFile(fileURLToPath(import.meta.url), fixture);
+      const baseline = await import(pathToFileURL(fixture).href) as { replanWorkerCase: typeof replanWorkerCase };
+      const recorded = await baseline.replanWorkerCase(t, admin, app, client, address, stateAt, waitFor, 'baseline-history');
+      assert.ok(recorded, 'missing history from ' + baselineSha);
+      return recorded;
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  })();
+  const committed = (history.events ?? []).flatMap(event => {
+    const activity = event.activityTaskScheduledEventAttributes;
+    const payload = activity?.activityType?.name === 'commit' && activity.input?.payloads?.[0];
+    return payload ? [defaultPayloadConverter.fromPayload<{ pending: { control: { kind: string } } }>(payload)
+      .pending.control.kind] : [];
+  });
+  assert.deepEqual(committed.filter(kind => kind !== 'other'), ['create', 'plan', 'approve', 'stop', 'resume']);
+  const { Worker } = await import('@temporalio/worker');
+  const { workflowsPath } = await import('../../src/temporal/worker.ts');
+  await Worker.runReplayHistory({ workflowsPath }, history);
+  t.diagnostic('Replayed approve → stop → resume history from ' + baselineSha);
+}
 
 export function processedDuplicateWake(events: HistoryEvents): boolean {
   const wake = events.findIndex(event => event.workflowExecutionSignaledEventAttributes?.signalName === WAKE_SIGNAL);
@@ -63,12 +123,16 @@ export function processedDuplicateWake(events: HistoryEvents): boolean {
 }
 
 export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool, client: Client, address: string,
-  stateAt: StateAt, waitFor: WaitFor, scenario: 'replan-worker' | 'pending-admission' | 'expired-authorization' | 'terminal-completion' = 'replan-worker') {
+  stateAt: StateAt, waitFor: WaitFor, scenario: Scenario = 'replan-worker'): Promise<Awaited<ReturnType<WorkflowHandle['fetchHistory']>> | undefined> {
   const [{ bundleWorkflowCode, NativeConnection, Worker }, { goalWorkerOptions, workflowsPath }] = await Promise.all([
     import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
   ]);
-  const pauseBeforeAdmission = scenario === 'pending-admission';
-  const expireBeforeAdmission = scenario === 'expired-authorization';
+  const captureBaseline = scenario === 'baseline-history';
+  if (scenario === 'pending-admission') await replayBaseline(t, admin, app, client, address, stateAt, waitFor);
+  const pauseBeforeAdmission = scenario === 'pending-admission' || captureBaseline;
+  const cancelAtExpiry = scenario === 'expiry-cancel-race';
+  const expireBeforeAdmission = scenario === 'expired-authorization' || cancelAtExpiry;
+  const abandonReadback = scenario === 'readback-abandon';
   const lifecycle = scenario !== 'replan-worker';
   const scope = { ...gogo, productId: scenario };
   const path = { scope, goalId: 'owner-replan' };
@@ -125,9 +189,14 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
     grants: { ...grantAuthority([entry]), denyWatermark: 0, replayedDenyWatermark: 0 },
     authorization: { capability: entry.capability, grant: grantReference(entry) },
   });
+  const storedGrant = (id: string) => withConnection(admin, async sql => {
+    const { rows } = await sql.query(`SELECT g.body FROM v2.grants g JOIN v2.grant_epochs e
+      USING (scope_id,grant_id,revision,revoke_epoch,policy_version) WHERE (g.scope_id,g.grant_id)=($1,$2)`, [keys[0], id]);
+    return GrantSchema.parse(rows[0]?.body);
+  });
 
   let decision: ReplanDecision | undefined;
-  let sources: Awaited<ReturnType<typeof provisionPlanSources>> | undefined;
+  let sources: PlanSources | undefined;
   let workerCritiqueReads = 0;
   let workerReconciliations = 0;
   const authority: CommandAuthority = {
@@ -139,14 +208,24 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       });
     },
     resolveDecision: () => assert.fail('expected Owner review'),
-    authorizeReviewDecision: (_context, callback) => {
+    authorizeReviewDecision: async (_context, callback) => {
       const entry = callback.action === 'reject' ? rejectGrant : approveGrant;
-      return Promise.resolve(permissions(entry));
+      return permissions(await storedGrant(entry.grantId));
     },
-    authorizeAdmission: () => Promise.resolve(approveGrant),
-    ...(lifecycle && { async reconcileLifecycle(_context, target, control) {
-      if (control.evidence.digest !== sources?.refs[0]?.ref.digest) return false;
-      assert.deepEqual(target, path);
+    authorizeAdmission: async (_context, approvalId, live) => {
+      const approval = (await approvals()).find(entry => entry.approvalId === approvalId);
+      assert.ok(approval && approval.decision === 'approve' && approval.planDigest === planDigest(live.plan));
+      const grant = await storedGrant(approval.authorization.grantId);
+      assert.deepEqual(grantReference(grant), approval.authorization);
+      return grant;
+    },
+    ...(lifecycle && { async reconcileLifecycle(context, target, control) {
+      if (!sources || canonicalDigest(target) !== canonicalDigest(path)) return false;
+      if (control.kind === 'abandon') {
+        const head = await readHead();
+        if (typeof head?.recovery_readback !== 'string'
+            || !await verifyTerminalFailure(context, target, head.recovery_readback, control, sources, t.signal)) return false;
+      } else if (canonicalDigest(control.evidence) !== canonicalDigest(sources.refs[0]?.ref)) return false;
       await withConnection(admin, sql => requireReplanReconciliation(sql, target));
       return true;
     } }),
@@ -180,7 +259,8 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
   const reviews = new OwnerReview(broker, ingress, policy);
   const run = client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const readHead = () => withConnection(admin, async sql => {
-    const { rows: [head] } = await sql.query(`SELECT plan_id,scope_epoch,admission_open,workflow_sequence,workflow_phase
+    const { rows: [head] } = await sql.query(`SELECT plan_id,scope_epoch,admission_open,workflow_sequence,workflow_phase,
+      recovery_readback,workflow_resume_sequence,workflow_fenced,workflow_block,sequence
       FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys);
     return head;
   });
@@ -206,6 +286,7 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
 
   const connection = await NativeConnection.connect({ address });
   try {
+    let baselineHistory: Awaited<ReturnType<WorkflowHandle['fetchHistory']>> | undefined;
     const order = new GoalOrder(broker, workerContext, scope, commands);
     let admissionReached = false;
     let releaseAdmission = () => {};
@@ -218,9 +299,23 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
         return admit(anchor);
       };
     }
-    const options = goalWorkerOptions({ connection, namespace, environmentId, scope, order,
-      buildId: 'replan-worker', notifyWorkflow: () => Promise.resolve() });
-    const workflowBundle = expireBeforeAdmission ? await bundleWorkflowCode({ workflowsPath,
+    let expiryHoldReached = false;
+    let releaseHold = () => {};
+    const holdGate = new Promise<void>(resolve => { releaseHold = resolve; });
+    if (cancelAtExpiry) {
+      const hold = order.holdRecovery.bind(order);
+      order.holdRecovery = async (ref, incident) => {
+        if (incident.reason === 'GOAL_AUTHORIZATION_EXPIRED') {
+          expiryHoldReached = true;
+          await holdGate;
+        }
+        return hold(ref, incident);
+      };
+    }
+    const config = { connection, namespace, environmentId, scope, order, buildId: 'replan-worker',
+      notifyWorkflow: () => Promise.resolve() };
+    const options = goalWorkerOptions(config);
+    const workflowBundle = expireBeforeAdmission && !cancelAtExpiry ? await bundleWorkflowCode({ workflowsPath,
       workflowInterceptorModules: [fileURLToPath(new URL('../temporal/force-rollover.ts', import.meta.url))] }) : undefined;
     if (workflowBundle) delete options.workflowsPath;
     const workerOptions = { ...options, ...(workflowBundle && { workflowBundle }) };
@@ -274,6 +369,29 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
             Date.parse(await databaseTime(sql)) >= Date.parse(approveGrant.expiresAt) || null));
         } finally {
           releaseAdmission();
+        }
+        if (cancelAtExpiry) {
+          let cancelled;
+          try {
+            await waitFor(t.signal, 'hold reached after PG confirms expiry', () => Promise.resolve(expiryHoldReached || null));
+            cancelled = await ingress.submit(ownerContext, { ...fields(path, 'cancel-before-hold', approved.sequence),
+              kind: 'goal_control', control: { kind: 'cancel', confirmed: true, reason: input.ref } });
+            assert.equal(cancelled.delivery, 'sent');
+            await assertClosed();
+          } finally {
+            releaseHold();
+          }
+          await stateAt(run, state => state.phase === 'cancelling' && state.cursor.sequence === cancelled.event.sequence,
+            'project the committed cancel without an expiry disposition');
+          const head = await readHead();
+          assert.equal(head?.workflow_fenced, false);
+          assert.equal(head?.workflow_block, null);
+          await ingress.submit(ownerContext, { ...fields(path, 'finish-expiry-race-cancel', cancelled.event.sequence),
+            kind: 'goal_control', control: { kind: 'finish_cancel', evidence: input.ref } });
+          await client.connection.withDeadline(Date.now() + 45_000, () => run.result());
+          assert.equal((await ingress.status(ownerContext, path)).phase, 'cancelled');
+          await assertClosed();
+          return;
         }
         const reason = 'GOAL_AUTHORIZATION_EXPIRED';
         const wait = await stateAt(run, state => state.recovery?.incident?.reason === reason && !!state.recovery.incident.notice,
@@ -391,11 +509,13 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
           const resumed = await ingress.submit(ownerContext, command);
           await stateAt(run, state => state.cursor.sequence >= resumed.event.sequence && !state.admission,
             'consume pending admission after resume');
-          // Capture before the admission assertion so the same case can export
-          // the actual server history on the failing baseline.
           const history = await run.fetchHistory();
-          const capture = process.env.LC_T2_CAPTURE_HISTORY;
-          if (capture) await writeFile(capture, historyToJSON(history), { flag: 'wx', mode: 0o600 });
+          if (captureBaseline) {
+            assert.deepEqual(await admitted(), [], 'baseline must lose the pending admission after resume');
+            baselineHistory = history;
+            await run.terminate();
+            return;
+          }
           const [approval, ...extra] = await approvals();
           assert.deepEqual(extra, []);
           assert.equal(approval?.approvalId, approved.reference.evidenceId);
@@ -412,30 +532,54 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
           });
           assert.ok(markers.includes('v2-resume-pending-admission'));
           await Worker.runReplayHistory({ workflowsPath }, history);
-          const baseline = process.env.LC_T2_BASE_HISTORY;
-          if (baseline) {
-            const prior = historyFromJSON(JSON.parse(await readFile(baseline, 'utf8')));
-            const commits = (prior.events ?? []).flatMap(event => {
-              const activity = event.activityTaskScheduledEventAttributes;
-              const payload = activity?.activityType?.name === 'commit' && activity.input?.payloads?.[0];
-              return payload ? [defaultPayloadConverter.fromPayload<{ pending: { control: { kind: string } } }>(payload)
-                .pending.control.kind] : [];
-            });
-            assert.deepEqual(commits.filter(kind => ['approve', 'stop', 'resume'].includes(kind)), ['approve', 'stop', 'resume']);
-            await Worker.runReplayHistory({ workflowsPath }, prior);
-          }
-          const abandoned = await ingress.submit(ownerContext, { ...fields(path, 'abandon', execution.commandRevision),
-            kind: 'goal_control', control: { kind: 'abandon', reason: input.ref, evidence: input.ref } });
-          await run.result();
-          const { rows: [terminal] } = await withConnection(admin, sql => sql.query(`
-            SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...keys, abandoned.event.sequence]));
-          assert.deepEqual(terminal?.workflow_control, { kind: 'abandon', reason: input.ref, evidence: input.ref });
-          assert.equal((await ingress.status(ownerContext, path)).phase, 'abandoned');
-          assert.equal((await ingress.status(ownerContext, path)).admissionOpen, false);
-          await assert.rejects(ingress.submit(ownerContext, { ...command, ...fields(path, 'late-resume', abandoned.event.sequence) }),
-            /goal_terminal/);
-          assert.equal(await ingress.wake(ownerContext, path), 'closed');
+          await run.terminate();
         });
+        return;
+      }
+      if (abandonReadback) {
+        const approved = await signed('approve', reviewA.reviewId, hashA);
+        const executing = await stateAt(run, state => state.phase === 'executing' && state.cursor.sequence > approved.sequence,
+          'admit before inducing readback');
+        const reasoningWorker = await Worker.create(goalWorkerOptions(config,
+          () => Promise.reject(new Error('reasoning_effect_reconciliation_required'))));
+        const paused = await reasoningWorker.runUntil(async () => {
+          await ingress.submit(ownerContext, { ...fields(path, 'start-approved-reasoning', executing.cursor.sequence),
+            kind: 'goal_control', control: { kind: 'start_approved_reasoning' } });
+          return stateAt(run, state => state.phase === 'paused' && state.recovery?.incident?.mode === 'readback'
+            && state.recovery.incident.reason === REASONING_RECONCILIATION_REQUIRED && !!state.recovery.incident.notice,
+          'project the real recovery notice');
+        });
+        const incident = paused.recovery?.incident ?? assert.fail('missing readback incident');
+        const headBefore = await readHead();
+        assert.equal(headBefore?.recovery_readback, incident.id);
+        const abandon = (id: string, reason: EvidenceRef, evidence: EvidenceRef) => ({
+          ...fields(path, id, paused.cursor.sequence), kind: 'goal_control', control: { kind: 'abandon', reason, evidence },
+        });
+        await assert.rejects(ingress.submit(ownerContext, abandon('missing-terminal-decision', input.ref, input.ref)), /reconciliation_required/);
+        assert.deepEqual(await readHead(), headBefore);
+
+        const [effectDisposition] = await sources.addSources([{ path, evidenceId: 'effects-absent',
+          bytes: Buffer.from(canonicalize(1, { kind: 'no_effects_applied', path })) }]);
+        assert.ok(effectDisposition);
+        await assert.rejects(ingress.submit(ownerContext,
+          abandon('settled-effects-only', input.ref, effectDisposition.ref)), /reconciliation_required/);
+        assert.deepEqual(await readHead(), headBefore);
+        const [terminalReason] = await sources.addSources([{ path, evidenceId: 'terminal-failure-decision',
+          bytes: Buffer.from(canonicalize(1, terminalFailureDecision(path, owner, incident.id, effectDisposition.ref))) }]);
+        assert.ok(terminalReason);
+        const command = abandon('abandon-readback', terminalReason.ref, effectDisposition.ref);
+        const abandoned = await ingress.submit(ownerContext, command);
+        assert.equal(Number((await readHead())?.workflow_resume_sequence), abandoned.event.sequence);
+        await client.connection.withDeadline(Date.now() + 45_000, () => run.result());
+        const { rows: [terminal] } = await withConnection(admin, sql => sql.query(`
+          SELECT workflow_control FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...keys, abandoned.event.sequence]));
+        assert.deepEqual(terminal?.workflow_control, command.control);
+        assert.equal((await readHead())?.recovery_readback, null);
+        assert.equal((await ingress.status(ownerContext, path)).phase, 'abandoned');
+        assert.equal((await ingress.status(ownerContext, path)).admissionOpen, false);
+        await assert.rejects(ingress.submit(ownerContext, { ...fields(path, 'late-resume', abandoned.event.sequence),
+          kind: 'goal_control', control: { kind: 'resume', evidence: effectDisposition.ref } }), /goal_terminal/);
+        assert.equal(await ingress.wake(ownerContext, path), 'closed');
         return;
       }
       if (scenario === 'terminal-completion') {
@@ -554,5 +698,6 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       await Worker.runReplayHistory({ workflowsPath }, replay);
       await run.terminate();
     }, { promiseCompletionTimeout: '210 seconds' });
+    return baselineHistory;
   } finally { await connection.close(); }
 }

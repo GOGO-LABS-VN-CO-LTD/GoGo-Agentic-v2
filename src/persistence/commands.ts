@@ -964,7 +964,8 @@ export class Commands {
     const terminalPending = cancellingIntake || head.workflow_terminal_pending
       || controlKind === 'complete' || controlKind === 'finish_cancel' || controlKind === 'abandon';
     const resolvesRecovery = resuming || cancellingAuthorizationWait
-      || (head.recovery_readback && (controlKind === 'resume' || controlKind === 'resume_admission' || controlKind === 'finish_cancel'));
+      || (head.recovery_readback && (controlKind === 'resume' || controlKind === 'resume_admission'
+        || controlKind === 'finish_cancel' || controlKind === 'abandon'));
     const updated = await sql.query(`UPDATE v2.goal_heads SET revision=$3,sequence=$4,scope_epoch=$5,plan_id=$6,admission_open=$7,
       workflow_needs_reconciliation=$9,workflow_terminal_pending=$10,workflow_fenced=$11,workflow_block=$12,
       workflow_resume_sequence=$13 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [

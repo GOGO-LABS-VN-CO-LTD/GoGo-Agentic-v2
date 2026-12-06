@@ -87,7 +87,7 @@ export type ClaimInspection =
   | { kind: 'unclaimed' }
   | { kind: 'completed'; sequence: number }
   | { kind: 'readback'; retained?: Readback };
-export type HoldOutcome = 'held' | 'stale' | 'conflict';
+export type HoldOutcome = 'held' | 'stale' | 'conflict' | { kind: 'advanced'; sequence: number };
 export type NoticeReceipt = { kind: 'recorded'; eventId: string; sequence: number } | { kind: 'conflict' };
 export type RecoveryActivities = {
   recoveryAdmit: (anchor: Anchor) => Promise<OrderedOutcome>;

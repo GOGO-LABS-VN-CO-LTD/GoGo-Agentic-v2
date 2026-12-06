@@ -159,7 +159,8 @@ const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
     z.strictObject({ kind: z.literal('completed'), sequence: revision }),
     z.strictObject({ kind: z.literal('readback'), retained: readbackSchema.exactOptional() }),
   ]),
-  holdRecovery: z.enum(['held', 'stale', 'conflict']),
+  holdRecovery: z.union([z.enum(['held', 'stale', 'conflict']),
+    z.strictObject({ kind: z.literal('advanced'), sequence: revision })]),
   recordRecovery: z.union([
     z.strictObject({ kind: z.literal('recorded'), eventId: id, sequence: revision }),
     z.strictObject({ kind: z.literal('conflict') }),

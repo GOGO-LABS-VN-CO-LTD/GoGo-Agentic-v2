@@ -227,7 +227,7 @@ function docker(stage: string, args: string[]) {
 
 const imageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:\-]*@sha256:[a-f0-9]{64}$/);
 
-function startIsolatedDaemon(work: string, name: string, refs: string[]): IsolatedDaemon {
+function startIsolatedDaemon(work: string, name: string, refs: string[], probeImage: string): IsolatedDaemon {
   if (!process.env.GUEST_LIKE_DAEMON_IMAGE) {
     throw new Error('CI_GUEST_LIKE_DAEMON_IMAGE requires an approved rootless DinD image digest');
   }
@@ -243,8 +243,11 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   // Only the protected bootstrap image has privileges. The candidate gets the nested
   // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
   // Privileged mode supplies host devices implicitly, so mask KVM from the rootless daemon.
+  // RootlessKit's parent shares this range with the slots. Dockerd allocates
+  // published ports in RootlessKit's child network namespace.
   docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
     '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
+    '--sysctl', 'net.ipv4.ip_local_port_range=10000 32767',
     '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
     ...bind('/dev/null', '/dev/kvm', true),
     ...bind(runtime, daemonSocketDir, false),
@@ -270,6 +273,31 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   // Slots share the disconnected namespace so published fixture ports remain reachable
   // on loopback. Even a nested host-network build/container can only reach this namespace.
   docker('daemon offline', ['exec', name, 'sh', '-ec', offlineProbe]);
+  const rangePath = '/proc/sys/net/ipv4/ip_local_port_range';
+  const readRange = (output: string) => output.trim().replace(/\s+/g, ' ');
+  const clientRange = readRange(docker('daemon client range', ['exec', name, 'cat', rangePath]));
+  const processes = docker('daemon processes', ['top', name, '-eo', 'pid,comm']);
+  const [pid, ...otherPids] = [...processes.matchAll(/^ *(\d+) +dockerd *$/gm)].map(match => match[1]);
+  if (!pid || otherPids.length) throw new Error('Expected one dockerd in the isolated daemon container');
+  const allocatorRange = readRange(execFileSync('sudo', ['-n', 'nsenter', '--target', pid,
+    '--net', '--', 'cat', rangePath], { encoding: 'utf8' }));
+  console.log(`DinD image=${image} client_range=${clientRange} allocator_range=${allocatorRange}`);
+  if (clientRange !== '10000 32767' || allocatorRange !== '32768 60999') {
+    throw new Error('Unexpected RootlessKit client or dockerd allocator range');
+  }
+  const nested = ['exec', name, 'docker', '-H', daemonHost];
+  const probe = 'port-range-probe';
+  docker('daemon probe create', [...nested, 'create', '--name', probe, '--pull=never',
+    '-p', '127.0.0.1::5432', '--entrypoint', 'sleep', probeImage, '120']);
+  try {
+    docker('daemon probe start', [...nested, 'start', probe]);
+    const address = docker('daemon probe port', [...nested, 'port', probe, '5432/tcp']).trim();
+    const port = Number(/^127\.0\.0\.1:(\d+)$/.exec(address)?.[1]);
+    if (!(port >= 32768 && port <= 60999)) throw new Error('Published port is outside the dockerd allocator range');
+    console.log(`DinD probe_image=${probeImage} published_port=${port}`);
+  } finally {
+    docker('daemon probe remove', [...nested, 'rm', '--force', probe]);
+  }
   for (const ref of refs) {
     docker('daemon pinned image', ['exec', name, 'docker', '-H', daemonHost, 'image', 'inspect',
       '--format', '{{.Id}}', ref]);
@@ -445,7 +473,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       if (gate.kind === 'tap' && !daemonAttempted) {
         daemonAttempted = true;
         try {
-          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref));
+          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), nodeImage.ref);
         } catch (error) {
           daemonError = error;
         }

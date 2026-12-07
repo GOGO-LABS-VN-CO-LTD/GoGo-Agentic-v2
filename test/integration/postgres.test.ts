@@ -10,6 +10,7 @@ import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
+import { rootlessPublishPortCase } from './rootless-publish-port.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -70,7 +71,7 @@ import { g5EntryMigrationCut, g5EntryVariants } from './g5-entry.ts';
 import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
-import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, requestIdentityCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
@@ -347,10 +348,19 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   return { lineage, sequence, token: orderState.cursor.token };
 }
 
+const optedIn = process.env.V2_PG_IT === '1';
+const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
+  process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
+if (admissionGuest) {
+  void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
+    skip: !optedIn,
+    timeout: 150_000,
+  }, rootlessPublishPortCase);
+}
+
 void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
-const optedIn = process.env.V2_PG_IT === '1';
 void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
@@ -437,6 +447,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
   let recoveryPool = pool('test', 'recovery');
   let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
+  await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await requestIdentityCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
   let broker = fixtureBroker(app, journal);

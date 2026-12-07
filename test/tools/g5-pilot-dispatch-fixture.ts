@@ -20,6 +20,7 @@ import type { Grant } from '../../src/contracts/expansion.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
+import { Commands } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { receipt } from '../../src/persistence/principal-broker.ts';
@@ -180,7 +181,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let publishDisposition: 'unknown' | 'confirmed' | undefined;
   let lease: Record<string, unknown> | undefined;
   let execution: Record<string, unknown> | undefined;
-  const create = new Error('Goal creation reached');
+  const create = new Error('Goal intake reached');
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
@@ -263,6 +264,15 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           const current = setup === 'run' ? runTicket : ticket;
           return parameters?.[2] === current.reviewId ? [{ body: current, consumed: responses > 0 ? current.reviewId : null }] : [];
         }
+        if (statement.startsWith('SELECT g.body, b.request_id, b.request_namespace FROM v2.goals g')
+            && statement.includes('LEFT JOIN v2.request_bindings b USING (scope_id,goal_id)')) {
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId]);
+          return goals > 0 ? [{ body: goal, request_id: null, request_namespace: null }] : [];
+        }
+        if (statement === 'SELECT body FROM v2.goals WHERE scope_id=$1 AND goal_id=$2') {
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId]);
+          return goals > 0 ? [{ body: goal }] : [];
+        }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
           scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered', workflow_sequence: 3,
@@ -322,7 +332,16 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   });
   t.mock.method(Connection.prototype, 'ensureConnected', () => Promise.resolve());
   t.mock.method(GoalIngress.prototype, 'wake', () => Promise.resolve('sent'));
+  if (setup === 'retry') t.mock.method(Commands.prototype, 'bindLegacyPilotRequest',
+    (context: unknown, target: unknown, environmentId: unknown, runId: unknown) => {
+      assert.equal(context, ownerSession);
+      assert.deepEqual(target, goal.path);
+      assert.equal(environmentId, config.environmentId);
+      assert.equal(runId, dispatch.runId);
+      return Promise.reject(create);
+    });
   t.mock.method(GoalIngress.prototype, 'submit', (_context: unknown, command: unknown) => {
+    assert.notEqual(setup, 'retry', 'retry must bind the existing Goal');
     if (setup === 'review' || setup === 'run') {
       assert.ok(command && typeof command === 'object');
       assert.partialDeepStrictEqual(command, { kind: 'respond_owner_review', reviewId: setup === 'run' ? runDecision.reviewId : reviewId,

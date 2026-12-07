@@ -335,8 +335,9 @@ const recovery060Migrations = [...recovery059Migrations, '0060_g5_readback_autho
 const recovery061Migrations = [...recovery060Migrations, '0061_pilot_planner_turns.sql'] as const;
 const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turns.sql'] as const;
 const recovery063Migrations = [...recovery062Migrations, '0063_g5_planning_window_readback.sql'] as const;
-const recovery064Migrations = [...recovery063Migrations, '0064_goal_authorization_wait.sql'] as const;
-export const migrations = recovery064Migrations;
+const recovery064Migrations = [...recovery063Migrations, '0064_request_identity.sql'] as const;
+const recovery065Migrations = [...recovery064Migrations, '0065_goal_authorization_wait.sql'] as const;
+export const migrations = recovery065Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -509,7 +510,12 @@ const recovery063Manifest: ReadonlyMap<string, string> = new Map([
 
 const recovery064Manifest: ReadonlyMap<string, string> = new Map([
   ...recovery063Manifest,
-  ['0064_goal_authorization_wait.sql', 'fb0bf881ae8bbf5d332d89ebb33ed9dcc4690cbd8564f1f10a8d26721305327e'],
+  ['0064_request_identity.sql', '765b1dda16433332a712f37763efc1648d0ae6b814f5bed68a0b46362ad21a70'],
+]);
+
+const recovery065Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery064Manifest,
+  ['0065_goal_authorization_wait.sql', 'fb0bf881ae8bbf5d332d89ebb33ed9dcc4690cbd8564f1f10a8d26721305327e'],
 ]);
 
 const registryRecoveryCuts = {
@@ -541,6 +547,7 @@ const registryRecoveryCuts = {
   'recovery/062': { names: recovery062Migrations, manifest: recovery062Manifest, failure: 'recovery_062' },
   'recovery/063': { names: recovery063Migrations, manifest: recovery063Manifest, failure: 'recovery_063' },
   'recovery/064': { names: recovery064Migrations, manifest: recovery064Manifest, failure: 'recovery_064' },
+  'recovery/065': { names: recovery065Migrations, manifest: recovery065Manifest, failure: 'recovery_065' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

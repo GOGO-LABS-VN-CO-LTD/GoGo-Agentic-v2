@@ -119,6 +119,8 @@ function shell(shellArgs, env) {
 const mounts = args.filter((arg, index) => args[index - 1] === '--mount');
 const daemonSocketDir = mounts.find(mount => mount.endsWith(',dst=/ci-docker-socket'));
 if (args[0] === 'run' && args.includes('--privileged')) {
+  const sysctl = args.indexOf('--sysctl');
+  if (sysctl === -1 || args[sysctl + 1] !== 'net.ipv4.ip_local_port_range=10000 32767') process.exit(45);
   if (!daemonSocketDir || !args.includes('unix:///ci-docker-socket/docker.sock') ||
       !args.includes('XDG_RUNTIME_DIR=/ci-docker') || !args.includes('/ci-docker:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000')) process.exit(44);
   writeFileSync(join(daemonSocketDir.split(',')[1].slice(4), 'docker.sock'), 'socket fixture');
@@ -128,6 +130,15 @@ if (args.some(arg => arg.includes('node -v'))) {
   process.stdout.write(node.version + '\\n' + node.npm + '\\n');
 }
 if (args[0] === 'exec' && args.some(arg => arg.includes('info --format'))) process.stdout.write('rootless\\n');
+if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/proc/sys/net/ipv4/ip_local_port_range') {
+  console.log('10000\\t32767');
+}
+if (args[0] === 'top' && args[2] === '-eo' && args[3] === 'pid,comm') {
+  console.log('PID COMMAND\\n101 rootlesskit\\n102 dockerd');
+}
+if (args[0] === 'exec' && args[5] === 'port' && args[6] === 'port-range-probe') {
+  console.log('127.0.0.1:32768');
+}
 if (args[0] === 'network' && args[1] === 'disconnect' && process.env.GUEST_TEST_TAP === 'online') process.exit(43);
 if (args[0] === 'exec' && args[2] === 'sh' && args.at(-1).includes('/sys/class/net')) {
   console.log('probe namespace ' + args[1]);
@@ -233,6 +244,9 @@ console.log(['TAP version 13', '# script ' + script, '# Subtest: ' + gate.title,
 const { execFileSync } = require('node:child_process');
 const { lstatSync } = require('node:fs');
 const args = process.argv.slice(3);
+if (args.join(' ') === 'nsenter --target 102 --net -- cat /proc/sys/net/ipv4/ip_local_port_range') {
+  console.log(process.env.GUEST_TEST_TAP === 'overlap' ? '10000\\t32767' : '32768\\t60999');
+}
 if (args[0] === 'rm') execFileSync(args[0], args.slice(1));
 if (args[0] === 'stat') {
   if (args[1] !== '--format=%f:%u' || args[2] !== '--') process.exit(2);
@@ -297,6 +311,8 @@ if (args[0] === 'stat') {
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
     assert.match(result.stdout, /^guest-like 10\/10 slots PASS$/m);
+    assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
+    assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
       const markers = slot === 'integration-g5-stop' ? ' g5-fixture=ok g5-residue=ok' : '';
       assert.ok(result.stdout.includes(`${slot} qcow2_sha256=${guestDigest}\n`), slot);
@@ -365,6 +381,11 @@ if (args[0] === 'stat') {
   assert.match(online.stderr, /daemon disconnect failed/);
   assert.match(online.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
   assert.doesNotMatch(online.stdout, /^\[integration-/m);
+  const overlap = run('overlap');
+  assert.equal(overlap.status, 1, overlap.stderr);
+  assert.match(overlap.stderr, /Unexpected RootlessKit client or dockerd allocator range/);
+  for (const slot of daemonSlots) assert.ok(overlap.stderr.includes(`${slot} BLOCKED: isolated daemon preparation failed`));
+  assert.doesNotMatch(overlap.stdout, /^\[integration-/m);
   const symlink = run('symlink');
   assert.equal(symlink.status, 1, symlink.stderr);
   assert.match(symlink.stdout, /^integration-temporal-lifecycle PASS$/m);

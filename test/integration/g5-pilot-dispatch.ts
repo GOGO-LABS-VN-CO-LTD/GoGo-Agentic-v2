@@ -25,7 +25,6 @@ import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config
 import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
-import { PolicyRequestSchema, policyRequestFields } from '../../src/contracts/policy.ts';
 import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { PlanPath } from '../../src/contracts/scope.ts';
 import { configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
@@ -71,6 +70,13 @@ export async function pilotPlannerModuleAvailable() {
 }
 
 const legacyPilotRunId = 'pilot-8956a1f-20261206T001717Z-137311e1';
+// Fixed vector: the Goal and Workflow IDs release 8956a1f derives for this environment, scope and run ID.
+const legacyPilotVector = {
+  input: { environmentId: 'dev-fixture', runId: legacyPilotRunId,
+    scope: { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' } },
+  goalId: 'g5-d271745cc6a959be804ce3f33037af7348271c1dcc43cb19f0347b783425bfa7',
+  workflowId: 'goal-f509225268b0ea85e512dbb38bf276384c9ff39319ce4c7d89318b46f4747652',
+} as const;
 const defaultRunId = 'pilot-dispatch-rehearsal';
 const runWindow = 'w-dispatch-rehearsal';
 const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
@@ -116,18 +122,21 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
     kind: 'create_goal', goal: { version: 1, path: goalPath, owner: subject, environmentId: config.environmentId, phase: 'intake',
       workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt } });
   assert.ok(command.kind === 'create_goal' && command.request === undefined);
-  const operation = operationRegistry.get('goal.create');
-  assert.ok(operation);
+  const purpose = operationRegistry.get('goal.create')?.purposes[0];
+  assert.ok(purpose);
   const grantRef = { grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch };
-  const request = PolicyRequestSchema.parse(await ingressRequest({ grant: () => Promise.resolve(grantRef) }, context, 'goal.create',
-    goalResource(goalPath), operation.purposes[0]!, { expectedRevision: command.expectedRevision, correlationId: commandId }));
+  const request = await ingressRequest({ grant: () => Promise.resolve(grantRef) }, context, 'goal.create',
+    goalResource(goalPath), purpose, { expectedRevision: command.expectedRevision, correlationId: commandId });
   assert.deepEqual(request.grant, grantRef);
-  return owner.broker.transactions.run(context, { purpose: request.purpose, action: 'read' }, async sql => {
-    await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
-      { decisionId: canonicalDigest({ fixture: 'run-1-goal-create', request }), requestDigest: canonicalDigest(policyRequestFields(request)),
-        targetDigest: canonicalDigest(request.resource), correlationId: commandId },
-      operation.operationId, operation.privilege, { kind: 'command', goalId: path.goalId, commandId }, { ...grantRef, scopeId: keys[0] },
-    ]);
+  const gate = new PolicyGate(owner.broker);
+  return owner.broker.transactions.run(context, { purpose, action: 'read' }, async sql => {
+    // The gate writes the allow receipt the release wrote: the decision ID covers the whole policy decision.
+    const decision = await gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId }, {
+      recheck: () => Promise.resolve(true),
+      load: () => Promise.resolve({ goalOwner: undefined, handoffWait: undefined, workflowOrder: { current: false } }),
+    });
+    assert.partialDeepStrictEqual(decision, { outcome: 'allow', operation: 'goal.create',
+      binding: { kind: 'command', goalId: path.goalId, commandId } });
     await sql.query(`INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body)
       VALUES ($1,$2,$3,$4,$5)`, [...keys, subject.principalId, subject.actorId, command.goal]);
     await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,scope_epoch,workflow_key)
@@ -1288,12 +1297,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       };
       if (legacyRequest) {
         assert.equal(path.goalId, 'g5-' + canonicalDigest({ scope: config.scope, runId }));
+        assert.deepEqual({ environmentId: config.environmentId, runId, scope: config.scope }, legacyPilotVector.input);
+        assert.equal(path.goalId, legacyPilotVector.goalId);
         const seeded = await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!);
         const createEvents = (await query(`SELECT body FROM v2.inbox
           WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'`, keys.slice(0, 2))).rows;
         assert.equal(createEvents.length, 1);
-        baseline = requestIdentity.parse({ goalId: path.goalId, logicalRunId, legacyPilotRunId: runId,
-          createReceipt: createEvents[0]?.body });
+        baseline = requestIdentity.parse({ goalId: legacyPilotVector.goalId, logicalRunId: legacyPilotVector.workflowId,
+          legacyPilotRunId: runId, createReceipt: createEvents[0]?.body });
         assert.deepEqual(baseline.createReceipt, seeded);
         // The pre-upgrade Goal has its create receipt and workflow key, but no alias, plan or Temporal execution.
         assert.deepEqual((await query(`SELECT h.revision::int,h.sequence::int,h.plan_id,h.workflow_key,h.workflow_lineage,
@@ -1304,7 +1315,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           bindings: 0, revisions: 0 }]);
         assert.deepEqual(await counts(), { goals: 1, plans: 0, approvals: 0, claims: 0, builder_grants: 0 });
         const legacyStatus = await pilotStatus(false);
-        assert.partialDeepStrictEqual(legacyStatus.status, { goalId: path.goalId, logicalRunId, legacyPilotRunId: null,
+        assert.partialDeepStrictEqual(legacyStatus.status, { goalId: path.goalId, logicalRunId: legacyPilotVector.workflowId, legacyPilotRunId: null,
           temporalRunId: null, claimRequestId: null, attemptId: null, planId: null, phase: 'intake', commandRevision: 1 });
       }
       const firstPrepare = await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare');
@@ -1318,7 +1329,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
       if (baseline) {
         assert.deepEqual(prepared.taskPath, { ...path, taskId: 'g5-proof' });
-        assert.equal(beforeClaim.status.planId, path.planId);
+        assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
+          planId: path.planId, phase: 'awaiting_approval' });
         assert.deepEqual(requestIdentity.parse(firstPrepare), baseline);
         assert.deepEqual(requestIdentity.parse(retryPrepare), baseline);
         const bindings = await query(`SELECT goal_id,request_id,create_command_id FROM v2.request_bindings

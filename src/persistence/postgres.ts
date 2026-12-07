@@ -338,7 +338,8 @@ const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turn
 const recovery063Migrations = [...recovery062Migrations, '0063_g5_planning_window_readback.sql'] as const;
 const recovery064Migrations = [...recovery063Migrations, '0064_request_identity.sql'] as const;
 const recovery066Migrations = [...recovery064Migrations, '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql'] as const;
-export const migrations = recovery066Migrations;
+const recovery067Migrations = [...recovery066Migrations, '0067_goal_authorization_wait.sql'] as const;
+export const migrations = recovery067Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -519,6 +520,12 @@ const recovery066Manifest: ReadonlyMap<string, string> = new Map([
   ['0065_run_checkpoints.sql', 'fedbabfe141362711086db13d40f952d3eff2ccdb3996a68a993e4fa69203f07'],
   ['0066_checkpoint_read_scope.sql', '01bdd6cf8308d9dba5af04c383f2df074d41bcedf795e77b3b194ecdca55ea16'],
 ]);
+
+const recovery067Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery066Manifest,
+  ['0067_goal_authorization_wait.sql', 'fb0bf881ae8bbf5d332d89ebb33ed9dcc4690cbd8564f1f10a8d26721305327e'],
+]);
+
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -549,6 +556,7 @@ const registryRecoveryCuts = {
   'recovery/063': { names: recovery063Migrations, manifest: recovery063Manifest, failure: 'recovery_063' },
   'recovery/064': { names: recovery064Migrations, manifest: recovery064Manifest, failure: 'recovery_064' },
   'recovery/066': { names: recovery066Migrations, manifest: recovery066Manifest, failure: 'recovery_066' },
+  'recovery/067': { names: recovery067Migrations, manifest: recovery067Manifest, failure: 'recovery_067' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

@@ -343,7 +343,8 @@ function preparePack(request: RequestManifest) {
     fetchObjects(directory, request.binding.pullRequest, true);
     const head = git(directory, ['rev-parse', 'refs/admission/candidate']).toString().trim();
     if (head !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
-    const pack = git(directory, ['pack-objects', '--stdout', '--revs'], { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
+    const pack = git(directory, ['pack-objects', '--stdout', '--revs'],
+      { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
     return { head, pack };
   } finally {
     rmSync(directory, { recursive: true, force: true });

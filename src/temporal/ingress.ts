@@ -154,6 +154,8 @@ export class GoalIngress {
     const { workflowBound, ...status } = await this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
       const head = await readGoalHead(sql, target, this.environmentId);
       const cancelled = intakeCancelled(head);
+      const authorizationWaiting = head.workflow_fenced && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED'
+        && head.workflow_resume_sequence == null;
       const { rows: aliases } = await sql.query(`SELECT request_id FROM v2.request_bindings
         WHERE (environment_id,scope_id,goal_id,request_namespace)=($1,$2,$3,$4)`,
       [this.environmentId, ...goalKey(target), pilotRequestNamespace]);
@@ -171,6 +173,7 @@ export class GoalIngress {
         projectionLag: cancelled ? 0 : head.sequence - head.workflow_sequence, planId: head.plan_id,
         commandRevision: head.revision, admissionOpen: head.admission_open, fenced: head.workflow_fenced,
         blocked: head.workflow_fenced ? head.workflow_block ?? null : null,
+        ...(authorizationWaiting && { authorizationWait: { kind: 'waiting_authorization' as const, generation: head.recovery_generation } }),
       };
     });
     const execution = workflowBound ? await this.client.connection.withDeadline(Date.now() + 2_000, () =>

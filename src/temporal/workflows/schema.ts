@@ -18,7 +18,7 @@ export const waitRefSchema = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
 const simpleKinds = z.enum(['create', 'approve', 'admitted', 'reject', 'other',
-  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'resume_blocked', 'finish_cancel', 'critique', 'verify', 'complete', 'stall']);
+  'start_reasoning', 'start_approved_reasoning', 'stop', 'cancel', 'resume', 'resume_admission', 'resume_blocked', 'finish_cancel', 'critique', 'verify', 'complete', 'abandon', 'stall']);
 const controlSchema = z.union([
   z.strictObject({ kind: simpleKinds }),
   z.strictObject({ kind: z.literal('reasoned'), wait: waitRefSchema.nullable() }),
@@ -105,7 +105,7 @@ export const snapshotSchema = z.strictObject({
   cursor: cursorSchema, phase: GoalStateSchema, wait: waitRefSchema.nullable(),
   admission: z.boolean(), reasoning: z.boolean(), approvedReasoning: z.boolean().exactOptional(),
   reauthorizeAnswer: z.boolean().exactOptional(), reasoningTrigger: cursorSchema.nullable().exactOptional(),
-  pausedFrom: GoalStateSchema.nullable(), fence: z.boolean(), blocked: WorkflowBlockSchema.nullable().exactOptional(),
+  pausedFrom: GoalStateSchema.nullable(), pausedAdmission: z.boolean().exactOptional(), fence: z.boolean(), blocked: WorkflowBlockSchema.nullable().exactOptional(),
   blockRecorded: z.boolean().exactOptional(), blockRetryAt: revision.nullable().exactOptional(),
   blockWriteFailure: BlockReasonSchema.exactOptional(), recoveryThrough: revision.exactOptional(),
   reasoningRetry: z.strictObject({ failures: revision, retryAt: revision, reason: BlockReasonSchema.exactOptional() }).exactOptional(),
@@ -145,6 +145,7 @@ const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
   recoveryAdmit: z.union([
     orderedProgress,
     z.strictObject({ kind: z.literal('awaiting_authorization') }),
+    z.strictObject({ kind: z.literal('authorization_expired') }),
     dispositionRequired.extend({
       reason: z.enum(['GOAL_ADMISSION_RECONCILIATION_REQUIRED', 'GOAL_PLAN_REVIEW_REQUIRED', 'GOAL_AUTHORITY_REVOKED']).exactOptional(),
     }),
@@ -158,7 +159,8 @@ const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
     z.strictObject({ kind: z.literal('completed'), sequence: revision }),
     z.strictObject({ kind: z.literal('readback'), retained: readbackSchema.exactOptional() }),
   ]),
-  holdRecovery: z.enum(['held', 'stale', 'conflict']),
+  holdRecovery: z.union([z.enum(['held', 'stale', 'conflict']),
+    z.strictObject({ kind: z.literal('advanced'), sequence: revision })]),
   recordRecovery: z.union([
     z.strictObject({ kind: z.literal('recorded'), eventId: id, sequence: revision }),
     z.strictObject({ kind: z.literal('conflict') }),

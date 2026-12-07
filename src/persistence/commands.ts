@@ -7,7 +7,7 @@ import type { ExistingGoalArtifact, GoalArtifact, GoalArtifactAccess } from '../
 import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
 import {
-  ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, PlanVersionSchema, QuestionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
+  ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, GoalStateSchema, PlanVersionSchema, QuestionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
 } from '../contracts/domain.ts';
 import type { Approval, Callback, Event, Goal, PlanVersion, Question } from '../contracts/domain.ts';
 import { ReplanEvidenceSchema } from '../contracts/replan.ts';
@@ -15,6 +15,7 @@ import type { ReplanCompletion, ReplanEvidence } from '../contracts/replan.ts';
 import { DecisionAuthoritySchema, PlanDigestsSchema, recordOwnerDecision, ReasoningAuthoritySchema, requireLivePlan,
   validateReasoningOutput } from '../contracts/admission.ts';
 import type { DecisionAuthority, PlanAuthority, PlanDigests } from '../contracts/admission.ts';
+import { goalEdges } from '../temporal/workflows/goal-edges.ts';
 import { applyReplan, ReplanAuthoritySchema } from '../contracts/transitions.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import { matchesApprovalResource } from '../contracts/expansion.ts';
@@ -172,7 +173,7 @@ export type CommandAuthority = {
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
-    kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete'
+    kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete' | 'abandon'
   }>): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
   // The server resolves the successor catalog and author independently of the PM draft.
@@ -939,7 +940,26 @@ export class Commands {
         if (!saved || saved.approvalId !== command.approvalId) return { workflowOrder };
         const authorize = this.authority.authorizeAdmission.bind(this.authority);
         const grant = await transactionIO(() => authorize(context, saved.approvalId, live));
-        if (!await controlGrantCurrent(sql, grant, saved)) return { workflowOrder };
+        if (!await controlGrantCurrent(sql, grant, saved)) {
+          const { grantId, revision, revokeEpoch, grantee, capability, policyVersion } = grant;
+          if (!replay && head.workflow_approval_requested
+              && saved.decision === 'approve' && sameGrant(grant, saved.authorization)
+              && saved.taskId === null && samePlan(saved.path, live.plan.path) && sameSubject(saved.owner, live.owner)
+              && sameSubject(grantee, live.owner)
+              && sameScope(grant.granteeScope, path.scope) && saved.scopeEpoch === head.scope_epoch
+              && saved.planDigest === planDigest(live.plan) && saved.planRevision === live.plan.revision
+              && saved.effectiveConfigDigest === live.effectiveConfigDigest && saved.grantSnapshotDigest === live.grantSnapshotDigest
+              && capability.capabilityId === live.plan.approvalCapabilityId
+              && capability.action === 'approve' && capability.purpose === 'owner-review'
+              && matchesApprovalResource(capability.resource, live.plan.path, null)) {
+            const { rows } = await sql.query(
+              'SELECT v2.expired_approval_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS expired',
+              [...goalKey(path), live.plan.path.planId, grantId, revision, revokeEpoch, grantee.actorId, grantee.principalId,
+                capability.capabilityId, policyVersion]);
+            if (rows[0]?.expired === true) return deny('workflow_approval_grant_expired');
+          }
+          return { workflowOrder };
+        }
         const ancestors = this.authority.resolveAdmissionAncestors?.bind(this.authority);
         const chain = grant.kind === 'delegated' && ancestors ? await transactionIO(() => ancestors(context, grant, live)) : [];
         return { workflowOrder, approval: { kind: 'plan', live: replay ? { ...live, revision: expectedRevision } : live, approval: saved }, approvalGrants: {
@@ -1081,10 +1101,15 @@ export class Commands {
     if (head.intake_digest && !cancellingIntake) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
     const resuming = command.kind === 'goal_control' && command.control.kind === 'resume_blocked';
-    if (head.workflow_fenced && !resuming && command.kind !== 'workflow_block') return deny('workflow_recovery_required');
+    const cancellingAuthorizationWait = command.kind === 'goal_control' && command.control.kind === 'cancel'
+      && head.workflow_fenced && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED'
+      && head.workflow_resume_sequence == null && Boolean(await workflowBlockRecorded(sql, command.path, head.workflow_block));
     if ((head.workflow_terminal_pending || ['cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? ''))
-        && command.kind !== 'append_usage' && command.kind !== 'workflow_block' && !resuming) {
+        && command.kind !== 'append_usage' && command.kind !== 'workflow_block') {
       return deny('goal_terminal');
+    }
+    if (head.workflow_fenced && !resuming && !cancellingAuthorizationWait && command.kind !== 'workflow_block') {
+      return deny('workflow_recovery_required');
     }
     if (head.revision !== command.expectedRevision) return deny('revision_conflict');
     const mutation = await this.#apply(sql, context, command, head, proof, finishingReasoning, prepared);
@@ -1108,15 +1133,21 @@ export class Commands {
       (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
       VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
     [...keys, event.sequence, event.commandId, actorId, principalId, event.correlationId, event.kind, event.reference.digest]);
+    const controlKind = mutation.control?.kind;
+    const terminalPending = cancellingIntake || head.workflow_terminal_pending
+      || controlKind === 'complete' || controlKind === 'finish_cancel' || controlKind === 'abandon';
+    const resolvesRecovery = resuming || cancellingAuthorizationWait
+      || (head.recovery_readback && (controlKind === 'resume' || controlKind === 'resume_admission'
+        || controlKind === 'finish_cancel' || controlKind === 'abandon'));
     const updated = await sql.query(`UPDATE v2.goal_heads SET revision=$3,sequence=$4,scope_epoch=$5,plan_id=$6,admission_open=$7,
       workflow_needs_reconciliation=$9,workflow_terminal_pending=$10,workflow_fenced=$11,workflow_block=$12,
       workflow_resume_sequence=$13 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
       ...keys, head.revision + 1, event.sequence, mutation.scopeEpoch, mutation.planId, mutation.admissionOpen, head.revision,
       !cancellingIntake && (mutation.needsReconciliation ?? head.workflow_needs_reconciliation),
-      cancellingIntake || head.workflow_terminal_pending || mutation.control?.kind === 'complete' || mutation.control?.kind === 'finish_cancel',
+      terminalPending,
       head.workflow_fenced || (command.kind === 'workflow_block' && command.block.mode !== 'readback'),
       command.kind === 'workflow_block' ? command.block : head.workflow_block ?? null,
-      command.kind === 'workflow_block' ? null : resuming || (head.recovery_readback && (mutation.control?.kind === 'resume' || mutation.control?.kind === 'finish_cancel')) ? event.sequence : head.workflow_resume_sequence ?? null,
+      command.kind === 'workflow_block' ? null : resolvesRecovery ? event.sequence : head.workflow_resume_sequence ?? null,
     ]);
     if (updated.rowCount !== 1) return deny('revision_conflict');
     if (cancellingIntake) {
@@ -1514,6 +1545,8 @@ export class Commands {
               || !await workflowBlockRecorded(sql, command.path, head.workflow_block)) {
             return deny('workflow_block_mismatch');
           }
+          if ((control.expectedGeneration !== undefined || head.workflow_block.reason === 'GOAL_AUTHORIZATION_EXPIRED')
+              && control.expectedGeneration !== head.recovery_generation) return deny('stale_goal_recovery_generation');
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
           if (!reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
           // Only after the resolver proves exit and effect disposition may the immutable turn retry.
@@ -1558,7 +1591,7 @@ export class Commands {
           }
           if (control.kind === 'expire' && now < wait.deadlineMs) return deny('goal_wait_not_due');
         }
-        if (control.kind === 'resume' || control.kind === 'finish_cancel' || control.kind === 'complete') {
+        if (control.kind === 'resume' || control.kind === 'finish_cancel' || control.kind === 'complete' || control.kind === 'abandon') {
           if (head.recovery_readback) {
             const block = head.workflow_block;
             if (!block || block.inspectRequired || !await workflowBlockRecorded(sql, command.path, block)) {
@@ -1569,9 +1602,12 @@ export class Commands {
               return deny('reconciliation_required');
             }
           }
-          const phase = { resume: 'paused', finish_cancel: 'cancelling', complete: 'verifying' }[control.kind];
+          const phase = head.workflow_phase ?? 'intake';
+          const currentPhase = GoalStateSchema.safeParse(phase);
+          const eligible = control.kind === 'abandon' ? currentPhase.success && goalEdges[currentPhase.data].includes('abandoned')
+            : phase === { resume: 'paused', finish_cancel: 'cancelling', complete: 'verifying' }[control.kind];
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
-          if (head.workflow_phase !== phase || head.sequence !== head.workflow_sequence
+          if (!eligible || head.sequence !== head.workflow_sequence
               || !reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
           // The trusted resolver verifies physical exit/readback and the immutable evidence ref.
           const retained = head.workflow_block?.retained;
@@ -1580,9 +1616,24 @@ export class Commands {
               AND ($3::bigint IS NULL OR sequence=$3) AND claim_generation IS NOT DISTINCT FROM $4::bigint`,
           [...keys, retained?.sequence ?? null, retained?.generation ?? null]);
         }
-        const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete'].includes(control.kind);
+        const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete', 'abandon'].includes(control.kind);
+        // Recover an already-paused run whose old history did not retain the admission bit.
+        const resumeAdmission = control.kind === 'resume' && !head.workflow_wait && (await sql.query(`
+          SELECT previous.phase, previous.approval_requested
+          FROM v2.workflow_steps paused JOIN v2.workflow_steps previous
+            ON (previous.scope_id,previous.goal_id,previous.sequence)=(paused.scope_id,paused.goal_id,paused.sequence-1)
+          JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(paused.scope_id,paused.goal_id,paused.sequence)
+          WHERE (paused.scope_id,paused.goal_id)=($1,$2) AND paused.sequence <= $3
+            AND paused.phase='paused' AND previous.phase<>'paused' AND o.workflow_control->>'kind' IN ('stop','stall')
+            AND NOT EXISTS (SELECT 1 FROM v2.outbox newer WHERE (newer.scope_id,newer.goal_id)=($1,$2)
+              AND newer.sequence>paused.sequence AND newer.sequence<=$3
+              AND newer.workflow_control->>'kind' IN ('plan','material_replan','reject'))
+          ORDER BY paused.sequence DESC LIMIT 1`, [...keys, head.workflow_sequence])).rows[0];
         return { ...state, ...(control.kind === 'reasoned' && control.wait?.kind === 'question'
-          && this.#reviewNotice(command.path)), control, kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
+          && this.#reviewNotice(command.path)),
+          control: control.kind === 'resume' && resumeAdmission && resumeAdmission.phase === 'awaiting_approval' && resumeAdmission.approval_requested
+            ? { ...control, kind: 'resume_admission' as const } : control,
+          kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
           needsReconciliation: control.kind === 'resume' ? false : head.workflow_needs_reconciliation || closesAdmission,
           reference: reference(control.kind === 'stall' ? control.reason ?? 'GOAL_REASONING_FENCED' : command.commandId, control) };
       }

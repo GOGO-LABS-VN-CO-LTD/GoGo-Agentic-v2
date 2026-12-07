@@ -28,7 +28,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
-    minimum: 24,
+    minimum: 29,
     runner: 'blacksmith',
   },
   {

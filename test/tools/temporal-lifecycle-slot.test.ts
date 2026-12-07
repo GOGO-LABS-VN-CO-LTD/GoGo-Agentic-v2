@@ -11,6 +11,7 @@ const originalNames = [
   'Temporal server container builder receives 1 vCPU and 1 GiB',
   'Temporal admin-tools container builder receives 1 vCPU and 1 GiB',
   'Temporal topology PostgreSQL container builder receives 1 vCPU and 1 GiB',
+  '#377 replays pre-patch approve, stop and resume from the HEAD fixture',
   '#377 status and Owner review have distinct purpose-bound goal.read grants',
   'duplicate wake waits for the Workflow Task consuming the idle poll',
   'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',

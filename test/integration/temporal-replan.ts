@@ -1,11 +1,7 @@
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import assert from 'node:assert/strict';
 import type { TestContext } from 'node:test';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { copyFile, mkdtemp, rm, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defaultPayloadConverter } from '@temporalio/common';
 import { Client } from '@temporalio/client';
 import type { WorkflowHandle } from '@temporalio/client';
@@ -35,7 +31,6 @@ import { GoalOrder } from '../../src/temporal/store.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, WAKE_SIGNAL } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
-import * as ciShards from '../../tools/ci-shards.ts';
 import { gogo, grant, grantAuthority, ownerGrant, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { sourceBytes, successorDraft, successorPlanning } from '../fixtures/plan-source.ts';
@@ -52,7 +47,7 @@ type HistoryEvents = NonNullable<Awaited<ReturnType<WorkflowHandle['fetchHistory
 type PlanSources = Awaited<ReturnType<typeof provisionPlanSources>>;
 type Abandon = Extract<OwnerControl, { kind: 'abandon' }>;
 type Scenario = 'replan-worker' | 'pending-admission' | 'expired-authorization' | 'expiry-cancel-race'
-  | 'terminal-completion' | 'readback-abandon' | 'baseline-history';
+  | 'terminal-completion' | 'readback-abandon';
 
 function callerGrantId(operation: string, resource: Resource, purpose: string) {
   return `${operation}/${resource.resourceId}/${purpose}`;
@@ -88,40 +83,6 @@ export function verifyTerminalFailure(context: TenantContext, path: GoalPath, in
     && Buffer.from(disposition.bytes).toString() === canonicalize(1, { kind: 'no_effects_applied', path })));
 }
 
-async function replayBaseline(t: TestContext, admin: ConnectionPool, app: ConnectionPool, client: Client, address: string,
-  stateAt: StateAt, waitFor: WaitFor) {
-  const baselineSha = ciShards.temporalLifecycleReplayBase;
-  const history = await (async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'lc-t2-baseline-'));
-    try {
-      const archive = join(directory, 'base.tar');
-      execFileSync('git', ['--no-replace-objects', 'archive', '--output', archive, baselineSha]);
-      execFileSync('tar', ['-xf', archive, '-C', directory]);
-      await symlink(fileURLToPath(new URL('../../node_modules', import.meta.url)), join(directory, 'node_modules'), 'dir');
-      // Use the same caller and test scenario against the original runtime.
-      const fixture = join(directory, 'test/integration/temporal-replan.ts');
-      await copyFile(fileURLToPath(import.meta.url), fixture);
-      const baseline = await import(pathToFileURL(fixture).href) as { replanWorkerCase: typeof replanWorkerCase };
-      const recorded = await baseline.replanWorkerCase(t, admin, app, client, address, stateAt, waitFor, 'baseline-history');
-      assert.ok(recorded, 'missing history from ' + baselineSha);
-      return recorded;
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  })();
-  const committed = (history.events ?? []).flatMap(event => {
-    const activity = event.activityTaskScheduledEventAttributes;
-    const payload = activity?.activityType?.name === 'commit' && activity.input?.payloads?.[0];
-    return payload ? [defaultPayloadConverter.fromPayload<{ pending: { control: { kind: string } } }>(payload)
-      .pending.control.kind] : [];
-  });
-  assert.deepEqual(committed.filter(kind => kind !== 'other'), ['create', 'plan', 'approve', 'stop', 'resume']);
-  const { Worker } = await import('@temporalio/worker');
-  const { workflowsPath } = await import('../../src/temporal/worker.ts');
-  await Worker.runReplayHistory({ workflowsPath }, history);
-  t.diagnostic('Replayed approve → stop → resume history from ' + baselineSha);
-}
-
 export function processedDuplicateWake(events: HistoryEvents): boolean {
   const wake = events.findIndex(event => event.workflowExecutionSignaledEventAttributes?.signalName === WAKE_SIGNAL);
   if (wake < 0) return false;
@@ -142,13 +103,11 @@ export function processedDuplicateWake(events: HistoryEvents): boolean {
 }
 
 export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool, client: Client, address: string,
-  stateAt: StateAt, waitFor: WaitFor, scenario: Scenario = 'replan-worker'): Promise<Awaited<ReturnType<WorkflowHandle['fetchHistory']>> | undefined> {
+  stateAt: StateAt, waitFor: WaitFor, scenario: Scenario = 'replan-worker'): Promise<void> {
   const [{ bundleWorkflowCode, NativeConnection, Worker }, { goalWorkerOptions, workflowsPath }] = await Promise.all([
     import('@temporalio/worker'), import('../../src/temporal/worker.ts'),
   ]);
-  const captureBaseline = scenario === 'baseline-history';
-  if (scenario === 'pending-admission') await replayBaseline(t, admin, app, client, address, stateAt, waitFor);
-  const pauseBeforeAdmission = scenario === 'pending-admission' || captureBaseline;
+  const pauseBeforeAdmission = scenario === 'pending-admission';
   const cancelAtExpiry = scenario === 'expiry-cancel-race';
   const expireBeforeAdmission = scenario === 'expired-authorization' || cancelAtExpiry;
   const abandonReadback = scenario === 'readback-abandon';
@@ -300,7 +259,6 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
 
   const connection = await NativeConnection.connect({ address });
   try {
-    let baselineHistory: Awaited<ReturnType<WorkflowHandle['fetchHistory']>> | undefined;
     const order = new GoalOrder(broker, workerContext, scope, commands);
     let admissionReached = false;
     let releaseAdmission = () => {};
@@ -525,12 +483,6 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
           await stateAt(run, state => state.cursor.sequence >= resumed.event.sequence && !state.admission,
             'consume pending admission after resume');
           const history = await run.fetchHistory();
-          if (captureBaseline) {
-            assert.deepEqual(await admitted(), [], 'baseline must lose the pending admission after resume');
-            baselineHistory = history;
-            await run.terminate();
-            return;
-          }
           const [approval, ...extra] = await approvals();
           assert.deepEqual(extra, []);
           assert.equal(approval?.approvalId, approved.reference.evidenceId);
@@ -713,6 +665,5 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
       await Worker.runReplayHistory({ workflowsPath }, replay);
       await run.terminate();
     }, { promiseCompletionTimeout: '210 seconds' });
-    return baselineHistory;
   } finally { await connection.close(); }
 }

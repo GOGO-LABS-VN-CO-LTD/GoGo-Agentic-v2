@@ -83,12 +83,7 @@ void test('GOGO-82 guest image build binds the publish environment to the build 
   assert.equal((text.match(/secrets\./g) ?? []).length, 5);
   assert.equal((block.match(/secrets\./g) ?? []).length, 5);
   assert.match(block, /\n {8}run: bash tools\/trusted-admission\/guest-image\/publish\.sh "\$RUNNER_TEMP\/guest-image"$/);
-  // Each read-only fetch receives its own step-scoped token.
-  assert.equal((text.match(/github\.token/g) ?? []).length, 2);
-  const replayFetch = step('Fetch pinned lifecycle replay baseline');
-  assert.match(replayFetch, /GH_TOKEN: \$\{\{ github\.token \}\}/);
-  assert.match(replayFetch, /fetchPinnedCommit\(process\.cwd\(\), temporalLifecycleReplayBase\)/);
-  assert.ok(build.indexOf(replayFetch) < build.indexOf(step('Self-acceptance on develop HEAD')));
+  assert.equal((text.match(/github\.token/g) ?? []).length, 1);
   assert.match(step('Read extra lockfile blobs'), /GH_TOKEN: \$\{\{ github\.token \}\}/);
   // Expressions reach scripts only through env, never interpolated into a run line.
   assert.doesNotMatch(text.split('\n').filter(line => /^\s+run:/.test(line)).join('\n'), /\$\{\{/);

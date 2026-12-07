@@ -16,7 +16,7 @@ import { launcherEnvironment, launcherFixture } from './g2-regressions.ts';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -64,6 +64,27 @@ for (const [name, build] of [
     assert.partialDeepStrictEqual(hostConfig, { NanoCpus: 1_000_000_000, Memory: 1_073_741_824 });
   });
 }
+
+// Activity commands and patch markers come from the 8956a1f workflow running in the SDK VM.
+// The final idle poll schedules a timer because that workflow lost the approval on stop.
+void test('#377 replays pre-patch approve, stop and resume from the HEAD fixture', async () => {
+  const file = new URL('./fixtures/ordered-recovery-8956a1f.json', import.meta.url);
+  const history = historyFromJSON(JSON.parse(await readFile(file, 'utf8')));
+  const events = history.events ?? [];
+  const commands = events.flatMap(event => {
+    const activity = event.activityTaskScheduledEventAttributes;
+    if (activity?.activityType?.name === 'recoveryAdmit') return ['recoveryAdmit'];
+    if (activity?.activityType?.name !== 'commit') return [];
+    const step = activity.input?.payloads?.[0];
+    assert.ok(step);
+    return [defaultPayloadConverter.fromPayload<Step>(step).pending.control.kind];
+  });
+  assert.deepEqual(commands, ['create', 'plan', 'approve', 'recoveryAdmit', 'stop', 'resume']);
+  assert.ok(events.at(-2)?.timerStartedEventAttributes);
+  const { Worker } = await import('@temporalio/worker');
+  const { workflowsPath } = await import('../../src/temporal/worker.ts');
+  await Worker.runReplayHistory({ workflowsPath }, history);
+});
 
 void test('#377 status and Owner review have distinct purpose-bound goal.read grants', () => {
   const path = pathFor('purpose-bound-reads');

@@ -223,17 +223,6 @@ export function fetchObjects(directory: string, pr: number, shallow = false, tar
     `+refs/pull/${numericId.parse(pr)}/head:refs/admission/candidate`], { authenticate: true });
 }
 
-export function fetchPinnedCommit(directory: string, sha: string) {
-  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid pinned commit');
-  const { repository } = repositoryContext();
-  git(directory, ['-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false', 'fetch', '--depth=1',
-    '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', `https://github.com/${repository}.git`,
-    `+${sha}:refs/admission/replay-base`], { authenticate: true });
-  if (git(directory, ['rev-parse', 'refs/admission/replay-base']).toString().trim() !== sha) {
-    throw new Error('Replay baseline SHA changed before execution');
-  }
-}
-
 /** Fetch only protected branch objects for a candidate that is already the protected tip. */
 export function fetchTargetObjects(directory: string, target: Evaluation['target'] = 'develop') {
   const { repository } = repositoryContext();

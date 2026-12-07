@@ -72,7 +72,6 @@ jobs:
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
-          fetch-depth: 0
           persist-credentials: false
       - name: Prepare KVM for guest-like VM slots
         id: g5-kvm

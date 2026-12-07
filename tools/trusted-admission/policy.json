@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 42
+      "minimum": 44
     },
     {
       "slot": "integration-postgres-b",
@@ -22,7 +22,7 @@
       "kind": "tap",
       "script": "test:temporal-lifecycle:it",
       "title": "Temporal 1.32.2 and PostgreSQL durable Goal lifecycle",
-      "minimum": 23
+      "minimum": 29
     },
     {
       "slot": "integration-temporal-workflow",

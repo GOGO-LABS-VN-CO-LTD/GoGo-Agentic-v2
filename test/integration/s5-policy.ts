@@ -187,7 +187,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
+  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
@@ -262,6 +262,10 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
 export function withBody(table: string, columns: readonly Column[], scope: Scope, goalId: string, owner: string,
   values: Record<string, unknown>) {
   const row = { ...values };
+  if (table === 'run_checkpoints') {
+    row.manifest = { goalPath: { scope, goalId }, sequence: row.sequence, schemaVersion: row.schema_version,
+      parentDigest: row.parent_digest };
+  }
   if (columns.some(column => column.name === 'body')) {
     const fields = Object.fromEntries(Object.entries(row).filter(([name]) => name !== 'scope_id')
       .map(([name, value]) => [camel(name), typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value]));
@@ -421,13 +425,15 @@ async function seedS5(db: S5Database) {
   } };
   const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
   const signals: string[] = [];
-  const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
+  const client = { connection: { withDeadline: <T>(_deadline: number, work: () => Promise<T>) => work() },
+    workflow: { getHandle: () => ({ describe: () => Promise.reject(new Error('workflow not found')) }),
+      signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
   const create = (owner: 'gogoOwner' | 'bOwner', path: GoalPath, commandId: string) => ({ kind: 'create_goal', commandId,
     eventId: commandId, correlationId: commandId, expectedRevision: 0, path, goal: goalFor(contexts[owner], path) });
-  await ingress.submit(contexts.gogoOwner, create('gogoOwner', paths.gogo, 's5-gogo-create'));
-  await ingress.submit(contexts.bOwner, create('bOwner', paths.b, 's5-b-create'));
+  const request = { requestNamespace: 'cli', requestId: 's5-request', requestRevision: 1 };
+  await ingress.submit(contexts.gogoOwner, { ...create('gogoOwner', paths.gogo, 's5-gogo-create'), request });
+  await ingress.submit(contexts.bOwner, { ...create('bOwner', paths.b, 's5-b-create'), request });
   await provision(db.admin, async sql => {
     for (const path of Object.values(paths)) {
       await registerGoalArtifact(sql, path, { scope: path.scope, brain: brainId, ref: artifact },
@@ -452,7 +458,7 @@ async function seedS5(db: S5Database) {
 //   audit and approvals the payload with only the actor or only the principal changed, is refused by RLS.
 type Op = 'select' | 'insert' | 'update' | 'delete';
 type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
-  readonly actor?: true; readonly acl?: true; readonly referenced?: true };
+  readonly goalOwner?: true; readonly actor?: true; readonly acl?: true; readonly referenced?: true };
 type Cell = ({ readonly kind: 'none' } | Rows
   | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
   | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
@@ -522,6 +528,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   reasoning_turns: rule(workers, command), reasoning_windows: rule(workers), recovery_gate: rule(none),
   replan_decisions: rule(goalReaders, command), replan_resolutions: rule(rows(['command']), ownerOnly),
   replan_triggers: rule(workers, command),
+  request_bindings: rule(rows(['command', 'goal_read']), ownerOnly),
+  request_revisions: rule(rows(['command'], { goalOwner: true }), ownerOnly),
+  // The matrix binds command purpose, outside an authorized checkpoint read.
+  run_checkpoints: rule(rows([]), insert([])), run_checkpoint_outbox: rule(rows([]), insert([])),
   scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
@@ -546,6 +556,16 @@ type Target = { scope: Scope; goalId: string; caller: string };
 // A valid row for `table` in `target.scope`, written as `target.caller`: FK columns keep the seeded parent values, and
 // each key gets one column changed so the row is new.
 function payload(table: Table, target: Target, overrides: Record<string, unknown> = {}) {
+  if (table.name === 'request_bindings' || table.name === 'request_revisions') {
+    const key = { environment_id: fixtureDeployment.environmentId, scope_id: scopeKey(target.scope), request_namespace: 'cli' };
+    if (table.name === 'request_bindings') {
+      // The seeded Goal already has a binding. An authorized INSERT reaches its unique constraint.
+      return { row: { ...key, request_id: 's5-new-request', goal_id: target.goalId,
+        create_command_id: target.goalId.replace(/-goal$/, '-create') }, keyBound: true };
+    }
+    return { row: { ...key, request_id: 's5-request', request_revision: 2,
+      input_digest: sha256('next'), parent_digest: canonicalDigest({ objective: 'S5 synthetic Goal' }), command_id: 's5-revise' }, keyBound: false };
+  }
   const keys = new Set([...table.uniques.flat(), ...table.foreignKeys]);
   const base = seedRow(table.name, table.columns, target.scope, target.goalId, target.caller, '', keys);
   const fresh = { ...seedRow(table.name, table.columns, target.scope, target.goalId, target.caller, '-p', keys),
@@ -676,7 +696,8 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     if (!holds(cell.using) || (cell.goalOwner && !GOAL_OWNERS.includes(name))) return { code: 'ok', own: 0, foreign: 0 };
     return holds(cell.check) ? { code: 'ok', own: cell.actor ? actorRows : ownRows, foreign: 0 } : { code: ownRows ? 'rls' : 'ok', ...(ownRows ? {} : { own: 0, foreign: 0 }) };
   }
-  const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl);
+  const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl)
+    && (!cell.goalOwner || GOAL_OWNERS.includes(name));
   if (cell.referenced && allowed && ownRows) return { code: '23503' };
   return { code: 'ok', own: allowed ? (cell.actor ? actorRows : ownRows) : 0, foreign: 0 };
 }
@@ -934,7 +955,7 @@ async function crossTenantPolicyCase(f: Fixture) {
   assert.equal(f.signals.length, signals);
   // Positive control: the same B principal reads its own Goal, with its allow receipt.
   const own = await withReceipts(f, () => f.ingress.status(f.contexts.bOwner, f.paths.b));
-  assert.equal(own.value?.commandRevision, 1);
+  assert.partialDeepStrictEqual(own.value, { commandRevision: 1, temporalRunId: null });
   assert.deepEqual(own.rows, [receipt('goal.read', 'allow', 'allow', productB, 'bOwner')]);
 }
 
@@ -1126,11 +1147,12 @@ async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
     }]),
   });
   const signals: string[] = [];
-  const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { signalWithStart: (_name: string, options: { workflowId: string }) => {
-      signals.push(options.workflowId);
-      return Promise.resolve();
-    } } } as unknown as Client;
+  const client = { connection: { withDeadline: <T>(_deadline: number, work: () => Promise<T>) => work() },
+    workflow: { getHandle: () => ({ describe: () => Promise.reject(new Error('workflow not found')) }),
+      signalWithStart: (_name: string, options: { workflowId: string }) => {
+        signals.push(options.workflowId);
+        return Promise.resolve();
+      } } } as unknown as Client;
   const environment = fixtureDeployment.environmentId;
   const ingress = new GoalIngress(f.principals.transactions, commands, client, environment, f.policy);
   const create = (path: GoalPath) => f.create('gogoOwner', path, path.goalId + '-create');
@@ -1201,7 +1223,7 @@ async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
     const cancelled = await ingress.submit(context, cancelCommand);
     assert.equal(cancelled.delivery, 'closed');
     assert.deepEqual(await ingress.submit(context, cancelCommand), cancelled);
-    assert.equal((await ingress.status(context, cancelPath)).phase, 'cancelled');
+    assert.partialDeepStrictEqual(await ingress.status(context, cancelPath), { phase: 'cancelled', temporalRunId: null });
     assert.deepEqual(await readHead(cancelPath), { intake_digest: null, workflow_terminal_pending: true, workflow_wake_sequence: '0' });
     assert.equal(await withConnection(f.db.admin, async sql => (await sql.query(
       'SELECT 1 FROM v2.audit WHERE (scope_id,goal_id,command_id,sequence)=($1,$2,$3,$4)',

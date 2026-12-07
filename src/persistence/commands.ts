@@ -7,7 +7,7 @@ import type { ExistingGoalArtifact, GoalArtifact, GoalArtifactAccess } from '../
 import { LifecycleRecordSchema, OwnerControlSchema, WorkerControlSchema } from '../contracts/lifecycle.ts';
 import type { LifecycleRecord, OwnerControl, WorkerControl } from '../contracts/lifecycle.ts';
 import {
-  ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, PlanVersionSchema, QuestionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
+  ApprovalSchema, CallbackSchema, EventSchema, FindingSchema, GoalSchema, GoalStateSchema, PlanVersionSchema, QuestionSchema, ReasoningOutputSchema, ReplanDecisionSchema,
 } from '../contracts/domain.ts';
 import type { Approval, Callback, Event, Goal, PlanVersion, Question } from '../contracts/domain.ts';
 import { ReplanEvidenceSchema } from '../contracts/replan.ts';
@@ -15,9 +15,13 @@ import type { ReplanCompletion, ReplanEvidence } from '../contracts/replan.ts';
 import { DecisionAuthoritySchema, PlanDigestsSchema, recordOwnerDecision, ReasoningAuthoritySchema, requireLivePlan,
   validateReasoningOutput } from '../contracts/admission.ts';
 import type { DecisionAuthority, PlanAuthority, PlanDigests } from '../contracts/admission.ts';
+import { goalEdges } from '../temporal/workflows/goal-edges.ts';
 import { applyReplan, ReplanAuthoritySchema } from '../contracts/transitions.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
-import { matchesApprovalResource } from '../contracts/expansion.ts';
+import { verifyG5RunRenewalSignature } from './g5-owner-key.ts';
+import { SignedRunRenewalSchema } from '../contracts/run-renewal.ts';
+import { opaqueWorkflowId } from '../temporal/wire.ts';
+import { GrantSchema, matchesApprovalResource } from '../contracts/expansion.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import { requireContext, sameGrant } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
@@ -62,8 +66,55 @@ function parseGeneratedValue<T>(schema: z.ZodType<T>, input: unknown, code: stri
 }
 
 const commandFields = { path: GoalPathSchema, commandId: id, eventId: id, correlationId: id, expectedRevision: revision };
+const requestKeyFields = { requestNamespace: id, requestId: id };
+const initialRequest = z.strictObject({ ...requestKeyFields, requestRevision: z.literal(1), inputDigest: digest.optional() });
+const followUpRequest = z.strictObject({ ...requestKeyFields, path: GoalPathSchema, commandId: id,
+  expectedRequestRevision: revision.min(1).max(Number.MAX_SAFE_INTEGER - 1), parentDigest: digest,
+  objective: GoalSchema.shape.objective, inputDigest: digest.optional() });
+export const pilotRequestNamespace = 'g5-pilot';
+type RequestKey = { requestNamespace: string; requestId: string };
+
+function requestKey(environmentId: string, path: GoalPath, request: RequestKey) {
+  return [environmentId, scopeKey(path.scope), request.requestNamespace, request.requestId] as const;
+}
+
+function businessDigest(objective: string) {
+  return canonicalDigest({ objective });
+}
+
+function requestReceipt(request: RequestKey, requestRevision: number, inputDigest: string, parentDigest: string | null, commandId: string) {
+  const { requestNamespace, requestId } = request;
+  return { requestNamespace, requestId, requestRevision, inputDigest, parentDigest, commandId };
+}
+
+const savedRequest = z.object({ request_revision: z.coerce.number().pipe(revision.min(1)),
+  input_digest: digest, parent_digest: digest.nullable(), command_id: id });
+const savedCreate = z.object({ goal_id: id, request_hash: digest, body: EventSchema });
+
+async function requestCreate(sql: Sql, key: ReturnType<typeof requestKey>) {
+  const row = (await sql.query(`SELECT b.goal_id, i.request_hash, i.body FROM v2.request_bindings b
+    LEFT JOIN v2.inbox i ON (i.scope_id,i.goal_id,i.command_id)=(b.scope_id,b.goal_id,b.create_command_id)
+    WHERE (b.environment_id,b.scope_id,b.request_namespace,b.request_id)=($1,$2,$3,$4)`, [...key])).rows[0];
+  if (row && row.body === null) return deny('goal_unavailable');
+  return row ? savedCreate.parse(row) : undefined;
+}
+
+async function lockRequest(sql: Sql, key: ReturnType<typeof requestKey>) {
+  await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1,63))', [canonicalDigest(key)]);
+}
+
+async function saveInitialRequest(sql: Sql, key: ReturnType<typeof requestKey>, event: Event, inputDigest: string) {
+  const inserted = await sql.query(`INSERT INTO v2.request_bindings
+    (environment_id,scope_id,request_namespace,request_id,goal_id,create_command_id)
+    VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [...key, event.path.goalId, event.commandId]);
+  if (inserted.rowCount !== 1) return deny('idempotency_conflict');
+  await sql.query(`INSERT INTO v2.request_revisions
+    (environment_id,scope_id,request_namespace,request_id,request_revision,input_digest,command_id)
+    VALUES ($1,$2,$3,$4,1,$5,$6)`, [...key, inputDigest, event.commandId]);
+}
+
 export const CommandSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema }),
+  z.strictObject({ ...commandFields, kind: z.literal('create_goal'), goal: GoalSchema, request: initialRequest.optional() }),
   z.strictObject({ ...commandFields, kind: z.literal('publish_plan'), plan: PlanVersionSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('record_decision'), callback: CallbackSchema }),
   z.strictObject({ ...commandFields, kind: z.literal('open_owner_review'), reviewId: z.uuid(), taskId: id.nullable(), sourceSequence: revision.optional(), replacesReview: z.uuid().optional() }),
@@ -84,8 +135,12 @@ export const CommandSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...commandFields, kind: z.literal('append_usage'), record: UsageLedgerRecordSchema }),
 ]);
 export type Command = z.infer<typeof CommandSchema>;
+type OwnerRenewal = Pick<Command, keyof typeof commandFields> & {
+  kind: 'renew_run_authorization'; proof: z.infer<typeof SignedRunRenewalSchema>;
+};
+type IngressCommand = Command | OwnerRenewal;
 export { BlockReasonSchema, WorkflowBlockSchema } from '../temporal/workflows/schema.ts';
-type InternalCommand = Command | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
+type InternalCommand = IngressCommand | (Pick<Command, keyof typeof commandFields> & { kind: 'workflow_block'; block: WorkflowBlock });
 // The composition root supplies these from the current configuration, grant and budget authorities.
 export type ResolvePlanDigests = (context: TenantContext, path: PlanPath) => Promise<PlanDigests & { review?: PlanReviewAuthority }>;
 export type PlanState = Omit<PlanAuthority, keyof PlanDigests>;
@@ -94,7 +149,8 @@ export type GoalArtifactIntake = {
   encryption: Pick<ArtifactEncryption, 'seal'>;
   resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
 };
-type StageIntake = (sql: Sql, replay: boolean) => Promise<void>;
+type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>>; manifest: string };
+type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
@@ -124,7 +180,7 @@ export type CommandAuthority = {
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
-    kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete'
+    kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete' | 'abandon'
   }>): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
   // The server resolves the successor catalog and author independently of the PM draft.
@@ -227,6 +283,16 @@ export async function findGoalHead(sql: Sql, path: GoalPath, read: 'projection' 
   return HeadSchema.parse(read === 'metadata' ? { ...result.rows[0], workflow_wait: null } : result.rows[0]);
 }
 
+export async function requestGoalClosed(sql: Sql, path: GoalPath, head: z.infer<typeof HeadSchema>) {
+  if (head.workflow_terminal_pending || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? '')) {
+    return true;
+  }
+  if (head.sequence === head.workflow_sequence) return false;
+  const pendingCancel = await sql.query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+    AND sequence > $3 AND workflow_control->>'kind' = 'cancel' LIMIT 1`, [...goalKey(path), head.workflow_sequence]);
+  return pendingCancel.rowCount === 1;
+}
+
 export async function databaseTime(sql: Sql): Promise<string> {
   const result = await sql.query('SELECT clock_timestamp() AS now');
   return z.date().parse(result.rows[0]?.now).toISOString();
@@ -269,7 +335,7 @@ export async function assertControlGrant(sql: Sql, grant: Grant | undefined,
   if (!grant || !await controlGrantCurrent(sql, grant, approvalTarget)) return deny('grant_unavailable');
 }
 
-async function controlGrantCurrent(sql: Sql, grant: Grant, approvalTarget?: { path: PlanPath; taskId: string | null }) {
+export async function controlGrantCurrent(sql: Sql, grant: Grant, approvalTarget?: { path: PlanPath; taskId: string | null }) {
   const { capability, grantee, grantId, revokeEpoch, revision, policyVersion } = grant;
   const result = await sql.query('SELECT v2.control_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS allowed', [
     scopeKey(capability.resource.scope), grantId, revision, revokeEpoch, grantee.actorId, grantee.principalId,
@@ -387,7 +453,7 @@ export class Commands {
     }
   }
 
-  #commandBroker(context: TenantContext, command: Command) {
+  #commandBroker(context: TenantContext, command: IngressCommand) {
     return command.kind === 'answer_plan_question' && context.channel === 'worker' && this.verifiedAnswerBroker
       ? this.verifiedAnswerBroker : this.broker;
   }
@@ -620,6 +686,90 @@ export class Commands {
     return this.#submit(context, CommandSchema.parse(input), undefined, environmentId);
   }
 
+  async renewRunAuthorization(context: TenantContext, path: GoalPath, input: unknown, environmentId: string) {
+    const proof = SignedRunRenewalSchema.parse(input);
+    const commandId = proof.claims.commandId;
+    return this.#runCommand(context, { kind: 'renew_run_authorization', path: GoalPathSchema.parse(path), commandId,
+      eventId: commandId, correlationId: commandId, expectedRevision: 0, proof }, undefined, environmentId);
+  }
+
+  async executeCreateRequest(context: TenantContext, command: Extract<Command, { kind: 'create_goal' }>, environmentId: string) {
+    const event = await this.execute(context, command, environmentId);
+    const request = command.request;
+    return { event, ...(request && { requestReceipt: requestReceipt(request, 1, businessDigest(command.goal.objective), null, event.commandId) }) };
+  }
+
+  // Only a trusted pilot configuration can associate a historical Goal with an alias.
+  async bindLegacyPilotRequest(context: TenantContext, path: GoalPath, environmentId: string, runId: string) {
+    const { event, intake } = await this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
+      const request = { requestNamespace: pilotRequestNamespace, requestId: id.parse(runId) };
+      const key = requestKey(environmentId, path, request);
+      requireContext(context, path.scope, context.scopeEpoch);
+      if (path.goalId !== 'g5-' + canonicalDigest({ scope: path.scope, runId })) return deny('goal_unavailable');
+      await lockRequest(sql, key);
+      const bound = await requestCreate(sql, key);
+      const goal = await readGoalOwner(sql, path);
+      if (goal.environmentId !== environmentId) return deny('goal_unavailable');
+      const saved = bound ?? savedCreate.parse((await sql.query(`SELECT goal_id, request_hash, body FROM v2.inbox
+        WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'`, [...goalKey(path)])).rows[0]);
+      if (!sameGoal(saved.body.path, path)) return deny('goal_unavailable');
+      await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning');
+      if (!bound) await saveInitialRequest(sql, key, saved.body, businessDigest(goal.objective));
+      const head = await lockGoal(sql, saved.body.path, 'metadata');
+      const intake = head.intake_digest && !await requestGoalClosed(sql, saved.body.path, head)
+        ? await this.#resolveIntake(context, goal) : undefined;
+      if (intake && intake.manifest !== head.intake_digest) return deny('incomplete_goal_intake');
+      return { event: saved.body, intake };
+    });
+    if (intake) await this.#finishIntake(context, event.path, intake);
+    return event;
+  }
+
+  async reviseRequest(context: TenantContext, input: unknown, environmentId: string) {
+    const request = followUpRequest.parse(input);
+    const { path, parentDigest, expectedRequestRevision, commandId } = request;
+    if (context.channel !== 'cli' || request.requestNamespace === pilotRequestNamespace) return deny('invalid_goal_cli_command');
+    requireContext(context, path.scope, context.scopeEpoch);
+    const key = requestKey(environmentId, path, request);
+    return this.broker.run(context, { purpose: 'planning', action: 'read' }, async sql => {
+      await lockRequest(sql, key);
+      const saved = await requestCreate(sql, key);
+      if (!saved || !sameGoal(saved.body.path, path)) return deny('goal_unavailable');
+      await this.#authorizeRequestReceipt(sql, context, await readGoalOwner(sql, path), saved, 'planning');
+      const inputDigest = businessDigest(request.objective);
+      if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+      const nextRevision = expectedRequestRevision + 1;
+      const prior = savedRequest.parse((await sql.query(`SELECT request_revision,input_digest,parent_digest,command_id
+        FROM v2.request_revisions WHERE (environment_id,scope_id,request_namespace,request_id)=($1,$2,$3,$4)
+        AND request_revision <= $5 ORDER BY request_revision DESC LIMIT 1`, [...key, nextRevision])).rows[0]);
+      if (prior.request_revision === nextRevision) {
+        if (prior.input_digest !== inputDigest || prior.parent_digest !== parentDigest) return deny('idempotency_conflict');
+        return { event: saved.body, requestReceipt: requestReceipt(request, nextRevision, inputDigest, parentDigest, prior.command_id) };
+      }
+      const head = await lockGoal(sql, path);
+      if (await requestGoalClosed(sql, path, head)) return deny('goal_terminal');
+      const current = await sql.query(`SELECT 1 FROM v2.request_revisions
+        WHERE (environment_id,scope_id,request_namespace,request_id)=($1,$2,$3,$4) AND request_revision > $5 LIMIT 1`,
+      [...key, expectedRequestRevision]);
+      if (prior.request_revision !== expectedRequestRevision || prior.input_digest !== parentDigest || current.rowCount) {
+        return deny('request_revision_conflict');
+      }
+      if (inputDigest === parentDigest) return deny('request_payload_unchanged');
+      await sql.query(`INSERT INTO v2.request_revisions
+        (environment_id,scope_id,request_namespace,request_id,request_revision,input_digest,parent_digest,command_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...key, nextRevision, inputDigest, parentDigest, commandId]);
+      return { event: saved.body, requestReceipt: requestReceipt(request, nextRevision, inputDigest, parentDigest, commandId) };
+    });
+  }
+
+  async #authorizeRequestReceipt(sql: Sql, context: TenantContext, goal: Goal, saved: z.infer<typeof savedCreate>, purpose: string) {
+    const { body: event, request_hash: requestHash } = saved;
+    await this.#authorizeCommand(sql, context, {
+      kind: 'create_goal', path: event.path, goal, expectedRevision: 0, commandId: event.commandId,
+      eventId: event.eventId, correlationId: event.correlationId,
+    }, purpose, undefined, undefined, false, event, requestHash);
+  }
+
   async executeTelegramReview(context: TenantContext, input: unknown, update: TelegramPollUpdate, environmentId?: string) {
     const command = CommandSchema.parse(input);
     if (context.channel !== 'gogo_telegram' || !['open_owner_review', 'respond_owner_review'].includes(command.kind)) {
@@ -634,20 +784,16 @@ export class Commands {
 
   async #submit(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string): Promise<Event> {
     if (command.kind !== 'create_goal') return this.#runCommand(context, command, proof, environmentId);
-    const keys = [...goalKey(command.path)];
-    const intake = this.intake;
-    let artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>> = [];
-    let manifest: string | undefined;
+    let intake: ResolvedGoalIntake | undefined;
     const event = await this.#runCommand(context, command, proof, environmentId, async (sql, replay) => {
-      const head = replay ? await lockGoal(sql, command.path, 'metadata') : undefined;
+      const head = replay ? await lockGoal(sql, replay.path, 'metadata') : undefined;
+      const target = replay?.path ?? command.path;
+      if (head && command.request && await requestGoalClosed(sql, target, head)) return;
       if (head && intakeCancelled(head)) return deny('goal_terminal');
       if (head && !head.intake_digest) return;
-      artifacts = await transactionIO(() => intake.resolve(context, command.goal));
-      // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
-      manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
-        ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
-          documents: artifact.documents.map(document => canonicalDigest(document)).sort() }
-        : artifact)).sort());
+      const goal = replay && command.request ? await readGoalOwner(sql, target) : command.goal;
+      intake = await this.#resolveIntake(context, goal);
+      const { artifacts, manifest } = intake;
       if (head && head.intake_digest !== manifest) return deny('incomplete_goal_intake');
       if (!replay && artifacts.length) {
         for (const artifact of artifacts) {
@@ -657,39 +803,54 @@ export class Commands {
             await withArtifactPurpose(sql, artifact.purpose, () => checkCompanyArtifactIntake(sql, command.path, artifact));
           }
         }
-        const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...keys, manifest]);
+        const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(target), manifest]);
         if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
       }
     });
-    if (!artifacts.length) return event;
+    if (intake) await this.#finishIntake(context, event.path, intake);
+    return event;
+  }
+
+  async #resolveIntake(context: TenantContext, goal: Goal): Promise<ResolvedGoalIntake> {
+    const artifacts = await transactionIO(() => this.intake.resolve(context, goal));
+    // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
+    const manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
+      ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
+        documents: artifact.documents.map(document => canonicalDigest(document)).sort() }
+      : artifact)).sort());
+    return { artifacts, manifest };
+  }
+
+  async #finishIntake(context: TenantContext, target: GoalPath, { artifacts, manifest }: ResolvedGoalIntake) {
+    if (!artifacts.length) return;
+    const intake = this.intake;
     for (const artifact of artifacts) {
       if ('bytes' in artifact) {
-        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: command.path });
+        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
       } else {
         await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
-          sql => bindExistingGoalArtifact(intake.pool, sql, command.path, artifact.evidence, artifact.origin));
+          sql => bindExistingGoalArtifact(intake.pool, sql, target, artifact.evidence, artifact.origin));
       }
     }
     // A concurrent retry or cancellation can finish while the provisioner writes the bindings.
     await this.broker.run(context, { purpose: operationRegistry.get('goal.create')!.purposes[0]!, action: 'read' }, async sql => {
-      const head = await lockGoal(sql, command.path, 'metadata');
+      const head = await lockGoal(sql, target, 'metadata');
       if (intakeCancelled(head)) return deny('goal_terminal');
       if (!head.intake_digest) return;
       if (head.intake_digest !== manifest) return deny('incomplete_goal_intake');
-      const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
+      const updated = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', [...goalKey(target)]);
       if (updated.rowCount !== 1) return deny('incomplete_goal_intake');
     });
-    return event;
   }
 
-  #runCommand(context: TenantContext, command: Command, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate) {
+  #runCommand(context: TenantContext, command: IngressCommand, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate) {
     const operation = commandOperation(command);
     const purpose = operationRegistry.get(operation ?? '')?.purposes[0] ?? 'access-control';
     return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }) },
       sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake, telegramUpdate));
   }
 
-  async #authorizeCommand(sql: Sql, context: TenantContext, command: Command, purpose: string,
+  async #authorizeCommand(sql: Sql, context: TenantContext, command: IngressCommand, purpose: string,
     head: z.infer<typeof HeadSchema> | undefined, proof: OrderedProof | undefined, finishingReasoning: boolean,
     replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate) {
     const { path, expectedRevision, correlationId } = command;
@@ -793,7 +954,26 @@ export class Commands {
         if (!saved || saved.approvalId !== command.approvalId) return { workflowOrder };
         const authorize = this.authority.authorizeAdmission.bind(this.authority);
         const grant = await transactionIO(() => authorize(context, saved.approvalId, live));
-        if (!await controlGrantCurrent(sql, grant, saved)) return { workflowOrder };
+        if (!await controlGrantCurrent(sql, grant, saved)) {
+          const { grantId, revision, revokeEpoch, grantee, capability, policyVersion } = grant;
+          if (!replay && head.workflow_approval_requested
+              && saved.decision === 'approve' && sameGrant(grant, saved.authorization)
+              && saved.taskId === null && samePlan(saved.path, live.plan.path) && sameSubject(saved.owner, live.owner)
+              && sameSubject(grantee, live.owner)
+              && sameScope(grant.granteeScope, path.scope) && saved.scopeEpoch === head.scope_epoch
+              && saved.planDigest === planDigest(live.plan) && saved.planRevision === live.plan.revision
+              && saved.effectiveConfigDigest === live.effectiveConfigDigest && saved.grantSnapshotDigest === live.grantSnapshotDigest
+              && capability.capabilityId === live.plan.approvalCapabilityId
+              && capability.action === 'approve' && capability.purpose === 'owner-review'
+              && matchesApprovalResource(capability.resource, live.plan.path, null)) {
+            const { rows } = await sql.query(
+              'SELECT v2.expired_approval_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AS expired',
+              [...goalKey(path), live.plan.path.planId, grantId, revision, revokeEpoch, grantee.actorId, grantee.principalId,
+                capability.capabilityId, policyVersion]);
+            if (rows[0]?.expired === true) return deny('workflow_approval_grant_expired');
+          }
+          return { workflowOrder };
+        }
         const ancestors = this.authority.resolveAdmissionAncestors?.bind(this.authority);
         const chain = grant.kind === 'delegated' && ancestors ? await transactionIO(() => ancestors(context, grant, live)) : [];
         return { workflowOrder, approval: { kind: 'plan', live: replay ? { ...live, revision: expectedRevision } : live, approval: saved }, approvalGrants: {
@@ -871,6 +1051,30 @@ export class Commands {
     const keys = [...goalKey(command.path)];
     const sameTenant = sameScope(context.principal.scope, command.path.scope);
     const requestHash = canonicalDigest(command);
+    const request = command.kind === 'create_goal' ? command.request : undefined;
+    const identityKey = request && command.kind === 'create_goal' && environmentId
+      ? requestKey(environmentId, command.path, request) : undefined;
+    if (request && command.kind === 'create_goal') {
+      requireContext(context, command.path.scope, context.scopeEpoch);
+      if (!identityKey || command.goal.environmentId !== environmentId || !validGoalCreation(context, command)
+          || command.goal.phase !== 'intake' || command.goal.workflowSequence !== 0 || command.goal.projectionLag !== 0
+          || (request.requestNamespace === pilotRequestNamespace
+            && command.path.goalId !== 'g5-' + canonicalDigest({ scope: command.path.scope, runId: request.requestId }))) {
+        return deny('invalid_goal_binding');
+      }
+      await lockRequest(sql, identityKey);
+      const bound = await requestCreate(sql, identityKey);
+      const inputDigest = businessDigest(command.goal.objective);
+      if (bound) {
+        const goal = await readGoalOwner(sql, bound.body.path);
+        await this.#authorizeRequestReceipt(sql, context, goal, bound, purpose);
+        if (inputDigest !== businessDigest(goal.objective)) return deny('idempotency_conflict');
+        if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+        await stageIntake?.(sql, bound.body);
+        return bound.body;
+      }
+      if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+    }
     if (sameTenant && command.kind === 'create_goal') {
       // There is no Goal head to lock on the first create. Serialize an exact command retry before recording its receipt.
       await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [canonicalDigest({ scope: keys[0], commandId: command.commandId })]);
@@ -892,14 +1096,26 @@ export class Commands {
     if (environmentId && head?.workflow_key && head.workflow_key !== workflowKey(environmentId, command.path)) {
       return deny('workflow_identity_mismatch');
     }
+    if (command.kind === 'renew_run_authorization') {
+      if (!environmentId || context.channel !== 'cli' || context.principal.role !== 'owner') return deny('goal_owner_required');
+      // Read the existing control-login-only pin under the same transaction.
+      await sql.query('SET LOCAL ROLE NONE');
+      const claims = await verifyG5RunRenewalSignature(sql, environmentId, command.proof);
+      await sql.query('SET LOCAL ROLE v2_app');
+      if (claims.commandId !== command.commandId || claims.scopeId !== keys[0]
+          || claims.logicalRunId !== opaqueWorkflowId(workflowKey(environmentId, command.path))) return deny('renewal_binding');
+    }
     if (saved) {
       if (!replay) return deny('command_id_conflict');
-      await stageIntake?.(sql, true);
+      await stageIntake?.(sql, replay);
       if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, replay);
       return replay;
     }
     if (command.kind === 'create_goal') {
       if (!validGoalCreation(context, command)) return deny('invalid_goal_binding');
+      if (identityKey && (await sql.query('SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount) {
+        return deny('idempotency_conflict');
+      }
       await insertGoal(sql, command.goal, context.scopeEpoch);
       head = await lockGoal(sql, command.path);
     }
@@ -907,13 +1123,20 @@ export class Commands {
     const cancellingIntake = Boolean(head.intake_digest) && command.kind === 'goal_control' && command.control.kind === 'cancel';
     if (head.intake_digest && !cancellingIntake) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
-    const resuming = command.kind === 'goal_control' && command.control.kind === 'resume_blocked';
-    if (head.workflow_fenced && !resuming && command.kind !== 'workflow_block') return deny('workflow_recovery_required');
+    const renewalWait = command.kind === 'renew_run_authorization' && head.workflow_fenced
+      && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED';
+    const resuming = renewalWait || (command.kind === 'goal_control' && command.control.kind === 'resume_blocked');
+    const cancellingAuthorizationWait = command.kind === 'goal_control' && command.control.kind === 'cancel'
+      && head.workflow_fenced && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED'
+      && head.workflow_resume_sequence == null && Boolean(await workflowBlockRecorded(sql, command.path, head.workflow_block));
     if ((head.workflow_terminal_pending || ['cancelled', 'completed', 'abandoned'].includes(head.workflow_phase ?? ''))
-        && command.kind !== 'append_usage' && command.kind !== 'workflow_block' && !resuming) {
+        && command.kind !== 'append_usage' && command.kind !== 'workflow_block') {
       return deny('goal_terminal');
     }
-    if (head.revision !== command.expectedRevision) return deny('revision_conflict');
+    if (head.workflow_fenced && !resuming && !cancellingAuthorizationWait && command.kind !== 'workflow_block') {
+      return deny('workflow_recovery_required');
+    }
+    if (command.kind !== 'renew_run_authorization' && head.revision !== command.expectedRevision) return deny('revision_conflict');
     const mutation = await this.#apply(sql, context, command, head, proof, finishingReasoning, prepared);
     const event = EventSchema.parse({
       version: 1, path: command.path, eventId: command.eventId, commandId: command.commandId, kind: mutation.kind,
@@ -935,22 +1158,29 @@ export class Commands {
       (scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
       VALUES ($1,$2,$3,$4,$5,$6,'command',$7,$8,$9)`,
     [...keys, event.sequence, event.commandId, actorId, principalId, event.correlationId, event.kind, event.reference.digest]);
+    const controlKind = mutation.control?.kind;
+    const terminalPending = cancellingIntake || head.workflow_terminal_pending
+      || controlKind === 'complete' || controlKind === 'finish_cancel' || controlKind === 'abandon';
+    const resolvesRecovery = resuming || cancellingAuthorizationWait
+      || (head.recovery_readback && (controlKind === 'resume' || controlKind === 'resume_admission'
+        || controlKind === 'finish_cancel' || controlKind === 'abandon'));
     const updated = await sql.query(`UPDATE v2.goal_heads SET revision=$3,sequence=$4,scope_epoch=$5,plan_id=$6,admission_open=$7,
       workflow_needs_reconciliation=$9,workflow_terminal_pending=$10,workflow_fenced=$11,workflow_block=$12,
       workflow_resume_sequence=$13 WHERE scope_id=$1 AND goal_id=$2 AND revision=$8`, [
       ...keys, head.revision + 1, event.sequence, mutation.scopeEpoch, mutation.planId, mutation.admissionOpen, head.revision,
       !cancellingIntake && (mutation.needsReconciliation ?? head.workflow_needs_reconciliation),
-      cancellingIntake || head.workflow_terminal_pending || mutation.control?.kind === 'complete' || mutation.control?.kind === 'finish_cancel',
+      terminalPending,
       head.workflow_fenced || (command.kind === 'workflow_block' && command.block.mode !== 'readback'),
       command.kind === 'workflow_block' ? command.block : head.workflow_block ?? null,
-      command.kind === 'workflow_block' ? null : resuming || (head.recovery_readback && (mutation.control?.kind === 'resume' || mutation.control?.kind === 'finish_cancel')) ? event.sequence : head.workflow_resume_sequence ?? null,
+      command.kind === 'workflow_block' ? null : resolvesRecovery ? event.sequence : head.workflow_resume_sequence ?? null,
     ]);
     if (updated.rowCount !== 1) return deny('revision_conflict');
     if (cancellingIntake) {
       const cleared = await sql.query('UPDATE v2.goal_heads SET intake_digest=NULL WHERE scope_id=$1 AND goal_id=$2', keys);
       if (cleared.rowCount !== 1) return deny('incomplete_goal_intake');
     }
-    await stageIntake?.(sql, false);
+    if (identityKey && command.kind === 'create_goal') await saveInitialRequest(sql, identityKey, event, businessDigest(command.goal.objective));
+    await stageIntake?.(sql, undefined);
     if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, event);
     return event;
   }
@@ -961,6 +1191,54 @@ export class Commands {
     const state = { planId: head.plan_id, scopeEpoch: head.scope_epoch, admissionOpen: head.admission_open };
     const reference = (evidenceId: string, body: unknown) => ({ evidenceId, revision: head.revision + 1, digest: canonicalDigest(body) });
     switch (command.kind) {
+      case 'renew_run_authorization': {
+        const c = command.proof.claims;
+        const block = head.workflow_fenced ? head.workflow_block : null;
+        if (head.recovery_generation !== c.expectedGeneration) return deny('stale_goal_recovery_generation');
+        if (head.recovery_readback || head.workflow_needs_reconciliation || head.scope_epoch !== c.scopeEpoch
+            || context.scopeEpoch !== c.scopeEpoch || !head.plan_id
+            || (block ? block.reason !== 'GOAL_AUTHORIZATION_EXPIRED' || block.inspectRequired
+              || head.workflow_resume_sequence != null || !await workflowBlockRecorded(sql, command.path, block)
+              : !head.admission_open || head.workflow_phase !== 'executing' || head.sequence !== head.workflow_sequence)) {
+          return deny('renewal_admission');
+        }
+        const { plan, owner } = await loadPlan(sql, context, command.path, head);
+        const approval = await latestPlanDecision(sql, plan.path);
+        if (!approval || approval.decision !== 'approve' || approval.approvalId !== c.approvalId
+            || !sameSubject(owner, context.principal.subject) || !sameSubject(owner, c.grantee)
+            || !sameSubject(owner, approval.owner) || approval.scopeEpoch !== c.scopeEpoch || approval.taskId !== null
+            || planDigest(plan) !== c.planDigest || approval.planDigest !== c.planDigest || approval.planRevision !== plan.revision
+            || plan.scopeEpoch !== c.scopeEpoch || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
+            || approval.effectiveConfigDigest !== plan.effectiveConfigDigest || plan.budgetPolicyDigest !== c.budgetLimitRef
+            || canonicalDigest(plan.tasks.map(task => task.allowedActions)) !== c.allowedActionsDigest) return deny('renewal_binding');
+        const current = await resolvePlanBindings(context, plan.path,
+          this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'));
+        if (current.digests.effectiveConfigDigest !== plan.effectiveConfigDigest
+            || current.digests.grantSnapshotDigest !== plan.grantSnapshotDigest
+            || current.digests.budgetPolicyDigest !== plan.budgetPolicyDigest) return deny('stale_plan_binding');
+        const revisions = await sql.query(`SELECT max(request_revision)::text AS revision FROM v2.request_bindings b
+          JOIN v2.request_revisions r USING(environment_id,scope_id,request_namespace,request_id)
+          WHERE (b.environment_id,b.scope_id,b.goal_id)=($1,$2,$3)`, [c.environmentId,...keys]);
+        if (revisions.rows[0]?.revision !== String(c.requestRevision)) return deny('renewal_request_revision');
+        const root = approval.authorization;
+        const result = await sql.query('SELECT v2.approval_renewal_tip($1,$2,$3,$4,$5,$6,$7) AS body',
+          [...keys,c.planDigest,c.approvalId,root.grantId,root.revision,root.revokeEpoch]);
+        const previous = GrantSchema.safeParse(result.rows[0]?.body).data;
+        if (!previous || previous.kind !== 'direct' || !sameGrant(previous, c.predecessorGrantRef)
+            || !sameSubject(previous.grantor, owner) || !sameSubject(previous.grantee, owner)
+            || !matchesApprovalResource(previous.capability.resource, plan.path, null)
+            || previous.policyVersion !== c.policyVersion || previous.capability.capabilityId !== plan.approvalCapabilityId
+            || canonicalDigest(previous.capability) !== c.capabilityDigest
+            || canonicalDigest(previous.capability.resource) !== c.resourceDigest
+            || (sameGrant(previous, root) && (Date.parse(previous.issuedAt) > Date.parse(approval.decidedAt)
+              || Date.parse(previous.expiresAt) <= Date.parse(approval.decidedAt)))
+            || Date.parse(c.expiresAt) - Date.parse(c.notBefore) > 86_400_000) return deny('renewal_binding');
+        await sql.query('SELECT v2.record_run_renewal($1,$2)', [command.path.goalId, command.proof]);
+        const evidence = reference(command.commandId, command.proof);
+        return { ...state, kind: 'goal_phase', reference: evidence, ...(block && { control: {
+          kind: 'resume_blocked' as const, blockId: block.id, expectedGeneration: c.expectedGeneration, evidence,
+        } }) };
+      }
       case 'create_goal':
         return { ...state, kind: 'goal_phase', control: { kind: 'create' }, reference: reference(command.path.goalId, command.goal) };
       case 'publish_plan':
@@ -1340,6 +1618,8 @@ export class Commands {
               || !await workflowBlockRecorded(sql, command.path, head.workflow_block)) {
             return deny('workflow_block_mismatch');
           }
+          if ((control.expectedGeneration !== undefined || head.workflow_block.reason === 'GOAL_AUTHORIZATION_EXPIRED')
+              && control.expectedGeneration !== head.recovery_generation) return deny('stale_goal_recovery_generation');
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
           if (!reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
           // Only after the resolver proves exit and effect disposition may the immutable turn retry.
@@ -1384,7 +1664,7 @@ export class Commands {
           }
           if (control.kind === 'expire' && now < wait.deadlineMs) return deny('goal_wait_not_due');
         }
-        if (control.kind === 'resume' || control.kind === 'finish_cancel' || control.kind === 'complete') {
+        if (control.kind === 'resume' || control.kind === 'finish_cancel' || control.kind === 'complete' || control.kind === 'abandon') {
           if (head.recovery_readback) {
             const block = head.workflow_block;
             if (!block || block.inspectRequired || !await workflowBlockRecorded(sql, command.path, block)) {
@@ -1395,9 +1675,12 @@ export class Commands {
               return deny('reconciliation_required');
             }
           }
-          const phase = { resume: 'paused', finish_cancel: 'cancelling', complete: 'verifying' }[control.kind];
+          const phase = head.workflow_phase ?? 'intake';
+          const currentPhase = GoalStateSchema.safeParse(phase);
+          const eligible = control.kind === 'abandon' ? currentPhase.success && goalEdges[currentPhase.data].includes('abandoned')
+            : phase === { resume: 'paused', finish_cancel: 'cancelling', complete: 'verifying' }[control.kind];
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
-          if (head.workflow_phase !== phase || head.sequence !== head.workflow_sequence
+          if (!eligible || head.sequence !== head.workflow_sequence
               || !reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
           // The trusted resolver verifies physical exit/readback and the immutable evidence ref.
           const retained = head.workflow_block?.retained;
@@ -1406,9 +1689,24 @@ export class Commands {
               AND ($3::bigint IS NULL OR sequence=$3) AND claim_generation IS NOT DISTINCT FROM $4::bigint`,
           [...keys, retained?.sequence ?? null, retained?.generation ?? null]);
         }
-        const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete'].includes(control.kind);
+        const closesAdmission = ['stop', 'cancel', 'expire', 'stall', 'complete', 'abandon'].includes(control.kind);
+        // Recover an already-paused run whose old history did not retain the admission bit.
+        const resumeAdmission = control.kind === 'resume' && !head.workflow_wait && (await sql.query(`
+          SELECT previous.phase, previous.approval_requested
+          FROM v2.workflow_steps paused JOIN v2.workflow_steps previous
+            ON (previous.scope_id,previous.goal_id,previous.sequence)=(paused.scope_id,paused.goal_id,paused.sequence-1)
+          JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(paused.scope_id,paused.goal_id,paused.sequence)
+          WHERE (paused.scope_id,paused.goal_id)=($1,$2) AND paused.sequence <= $3
+            AND paused.phase='paused' AND previous.phase<>'paused' AND o.workflow_control->>'kind' IN ('stop','stall')
+            AND NOT EXISTS (SELECT 1 FROM v2.outbox newer WHERE (newer.scope_id,newer.goal_id)=($1,$2)
+              AND newer.sequence>paused.sequence AND newer.sequence<=$3
+              AND newer.workflow_control->>'kind' IN ('plan','material_replan','reject'))
+          ORDER BY paused.sequence DESC LIMIT 1`, [...keys, head.workflow_sequence])).rows[0];
         return { ...state, ...(control.kind === 'reasoned' && control.wait?.kind === 'question'
-          && this.#reviewNotice(command.path)), control, kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
+          && this.#reviewNotice(command.path)),
+          control: control.kind === 'resume' && resumeAdmission && resumeAdmission.phase === 'awaiting_approval' && resumeAdmission.approval_requested
+            ? { ...control, kind: 'resume_admission' as const } : control,
+          kind: 'goal_phase', admissionOpen: closesAdmission ? false : state.admissionOpen,
           needsReconciliation: control.kind === 'resume' ? false : head.workflow_needs_reconciliation || closesAdmission,
           reference: reference(control.kind === 'stall' ? control.reason ?? 'GOAL_REASONING_FENCED' : command.commandId, control) };
       }

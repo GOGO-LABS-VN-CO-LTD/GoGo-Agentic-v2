@@ -269,6 +269,207 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
 const pgSlot = 'integration-postgres-b';
 const pgTitle = 'PostgreSQL G5 cancellation and publication';
 const pgCase = '#288 G5 publication via worker entry and Owner CLI: two-workers';
+const lifecycleSlot = 'integration-temporal-lifecycle';
+const lifecycleTitle = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
+const plannerFile = 'temporal-pilot-planner.test.ts';
+const plannerCase = '#331 G5 prepare binds a loopback planner settlement before critique';
+const criticCase = '#332 G5 prepare through pinned shell and durable critic fences: critic-closed';
+
+function lifecycleFailure(t: TestContext, tap: string) {
+  const dir = scratch(t);
+  const destination = join(dir, 'record');
+  const head = 'b'.repeat(40);
+  const result = runGateFixture(dir, destination, head, { tap },
+    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: Buffer.from(fixture.tap) })',
+    lifecycleSlot);
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(existsSync(join(destination, 'manifest.json')), false);
+  const text = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
+  const receipt = failureReceiptSchema.parse(JSON.parse(text));
+  assert.equal(receipt.measuredSha, head);
+  assert.equal(result.stdout, '');
+  assert.ok(result.stderr.length <= 512 + 'Admission error: \n'.length);
+  return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
+}
+
+void test('#344 reports the first failed pilot case after a green lifecycle suite', t => {
+  const tap = [
+    'TAP version 13',
+    `# Subtest: ${lifecycleTitle}`,
+    '    # Subtest: Owner approval is ordered, persisted across drain, and stop closes immediately',
+    '    ok 1 - Owner approval is ordered, persisted across drain, and stop closes immediately',
+    '    1..1',
+    `ok 1 - ${lifecycleTitle}`,
+    `# Subtest: \\${plannerCase}`,
+    `not ok 2 - \\${plannerCase}`,
+    '  ---',
+    `  location: '/guest/checkout/test/integration/${plannerFile}:4:6'`,
+    "  failureType: 'testCodeFailure'",
+    "  error: 'PlannerErrorCanary'",
+    '  ...',
+    `# Subtest: \\${criticCase}`,
+    `not ok 3 - \\${criticCase}`,
+    '  ---',
+    "  location: '/guest/checkout/test/integration/temporal-pilot-critique.test.ts:5:8'",
+    "  failureType: 'testTimeoutFailure'",
+    '  ...',
+    '1..3', '# pass 2', '# fail 2', '# skipped 0', '',
+  ].join('\n');
+  const { diagnostic, output } = lifecycleFailure(t, tap);
+  assert.deepEqual(diagnostic, {
+    slot: lifecycleSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 2, name: plannerCase,
+    failureType: 'testCodeFailure', pass: 2, fail: 2, skip: 0, tapBytes: Buffer.byteLength(tap),
+  });
+  assert.doesNotMatch(output, /\/guest\/checkout|PlannerErrorCanary|TAP version 13/);
+});
+
+void test('#344 uses nested child evidence and scopes repeated ordinals to their parents', t => {
+  const child = 'owner cancellation immediately after the first workflow projection reaches cancelled';
+  const tap = [
+    'TAP version 13',
+    `# Subtest: ${lifecycleTitle}`,
+    '    # Subtest: Owner approval is ordered, persisted across drain, and stop closes immediately',
+    '        ok 1 - Owner approval # SKIP',
+    '        1..1',
+    '    ok 1 - Owner approval is ordered, persisted across drain, and stop closes immediately',
+    '    not ok 2 - expected assertion failure # TODO',
+    '    # Subtest: Process kill preserves same Goal and Owner wait, duplicate delivery and compatible replay',
+    `        not ok 1 - ${child}`,
+    '          ---',
+    "          location: '/guest/checkout/test/integration/temporal.test.ts:286:5'",
+    "          failureType: 'hookFailed'",
+    '          ...',
+    '        ok 2 - server restart # SKIP',
+    '        1..2',
+    '    not ok 3 - Process kill preserves same Goal and Owner wait, duplicate delivery and compatible replay',
+    '      ---',
+    "      failureType: 'subtestsFailed'",
+    '      ...',
+    '    1..3',
+    `not ok 1 - ${lifecycleTitle}`,
+    '  ---',
+    "  failureType: 'subtestsFailed'",
+    '  ...',
+    '1..1', '# pass 1', '# fail 3', '# skipped 2', '# todo 1', '',
+  ].join('\n');
+  const { diagnostic } = lifecycleFailure(t, tap);
+  assert.deepEqual(diagnostic, {
+    slot: lifecycleSlot, step: 'gate', exit: 1, file: 'temporal.test.ts', ordinal: 1, name: child,
+    failureType: 'hookFailed', pass: 1, fail: 3, skip: 2, tapBytes: Buffer.byteLength(tap),
+  });
+});
+
+void test('#344 reports Node file timeout and cancellation from the direct diagnostic', t => {
+  for (const [failureType, error] of [
+    ['testTimeoutFailure', 'test timed out after 540000ms'],
+    ['cancelledByParent', 'test did not finish before its parent and was cancelled'],
+  ] as const) {
+    const file = `test/integration/${plannerFile}`;
+    const tap = [
+      'TAP version 13',
+      `# Subtest: ${file}`,
+      `not ok 1 - ${file}`,
+      '  ---',
+      '  duration_ms: 540002.12',
+      "  type: 'test'",
+      `  location: '/guest/checkout/${file}:1:1'`,
+      `  failureType: '${failureType}'`,
+      `  error: '${error}'`,
+      "  code: 'ERR_TEST_FAILURE'",
+      '  ...',
+      '1..1', '# tests 1', '# suites 0', '# pass 0', '# fail 0', '# cancelled 1', '# skipped 0', '# todo 0', '',
+    ].join('\n');
+    const { diagnostic, output } = lifecycleFailure(t, tap);
+    assert.deepEqual(diagnostic, {
+      slot: lifecycleSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
+      failureType, pass: 0, fail: 0, skip: 0, tapBytes: Buffer.byteLength(tap),
+    });
+    assert.doesNotMatch(output, /\/guest\/checkout|ERR_TEST_FAILURE|test timed out after|did not finish/);
+    const ambiguous = lifecycleFailure(t, tap.replace(error, `Guest message: ${error}`));
+    assert.equal(ambiguous.diagnostic.failureType, 'unknown');
+    assert.doesNotMatch(ambiguous.output, /Guest message/);
+  }
+});
+
+void test('#344 F-01 reports a protected file result without location and rejects conflicts', t => {
+  const tap = `TAP version 13\nnot ok 1 - ${plannerFile}\n`;
+  const { diagnostic } = lifecycleFailure(t, tap);
+  assert.deepEqual(diagnostic, {
+    slot: lifecycleSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
+    failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown', tapBytes: Buffer.byteLength(tap),
+  });
+
+  for (const location of ['/guest/temporal.test.ts:1:1', '/guest/unprotected.test.ts:1:1', 'malformed']) {
+    const conflict = lifecycleFailure(t, tap + `  ---\n  location: '${location}'\n  ...\n`);
+    assert.equal(conflict.diagnostic.file, 'unknown', location);
+    assert.equal(conflict.diagnostic.name, 'unknown', location);
+  }
+});
+
+void test('#344 F-02 reports Node cancellation when the first failure is a child of a timed-out suite', t => {
+  const child = 'owner cancellation immediately after the first workflow projection reaches cancelled';
+  const error = 'test did not finish before its parent and was cancelled';
+  const tap = [
+    'TAP version 13',
+    `# Subtest: ${lifecycleTitle}`,
+    `    not ok 1 - ${child}`,
+    '      ---',
+    "      location: '/guest/checkout/test/integration/temporal.test.ts:286:5'",
+    "      failureType: 'cancelledByParent'",
+    `      error: '${error}'`,
+    "      code: 'ERR_TEST_FAILURE'",
+    '      ...',
+    '    1..1',
+    `not ok 1 - ${lifecycleTitle}`,
+    '  ---',
+    "  failureType: 'testTimeoutFailure'",
+    "  error: 'test timed out after 540000ms'",
+    '  ...',
+    '1..1', '# pass 0', '# fail 0', '# cancelled 2', '# skipped 0', '',
+  ].join('\n');
+  const { diagnostic, output } = lifecycleFailure(t, tap);
+  assert.deepEqual(diagnostic, {
+    slot: lifecycleSlot, step: 'gate', exit: 1, file: 'temporal.test.ts', ordinal: 1, name: child,
+    failureType: 'cancelledByParent', pass: 0, fail: 0, skip: 0, tapBytes: Buffer.byteLength(tap),
+  });
+  assert.doesNotMatch(output, /\/guest\/checkout|ERR_TEST_FAILURE|did not finish|test timed out after/);
+
+  const ambiguous = lifecycleFailure(t, tap.replace(error, `Guest message: ${error}`));
+  assert.equal(ambiguous.diagnostic.failureType, 'unknown');
+  assert.doesNotMatch(ambiguous.output, /Guest message/);
+});
+
+void test('#344 withholds ambiguous, unprotected and partial diagnostic fields', t => {
+  const cases = [
+    {
+      tap: 'not ok 1 - 7293851046\n  ---\n  location: \'/private/SecretPath/launcher.test.ts:7:1\'\n' +
+        '  failureType: SecretAlpha\n  error: |-\n    not ok 2 - FakeYamlCase\n    failureType: hookFailed\n  ...\n',
+      ordinal: 1, name: 'unknown',
+    },
+    {
+      tap: `not ok 1 - \\${plannerCase}\n  ---\n  location: '/guest/${plannerFile}:4:6'\n` +
+        '  location: \'/private/SecretPath/temporal.test.ts:7:1\'\n' +
+        "  failureType: 'hookFailed'\n  failureType: 'testCodeFailure'\n  ...\n",
+      ordinal: 1, name: plannerCase,
+    },
+    {
+      tap: `not ok 1 - \\${plannerCase}\nok 1 - already reported\n`,
+      ordinal: 'unknown', name: 'unknown',
+    },
+    {
+      tap: `not ok 1 - SecretAlpha\x1b[31m${'X'.repeat(513)}\n  ---\n` +
+        `  location: '/guest/${plannerFile}:4:6'\n  failureType: 'hookFailed'\n  ...`,
+      ordinal: 1, name: 'unknown',
+    },
+  ];
+  for (const { tap, ordinal, name } of cases) {
+    const { diagnostic, output } = lifecycleFailure(t, 'TAP version 13\n' + tap);
+    assert.deepEqual({ file: diagnostic.file, ordinal: diagnostic.ordinal, name: diagnostic.name, type: diagnostic.failureType },
+      { file: 'unknown', ordinal, name, type: 'unknown' });
+    assert.doesNotMatch(output, /7293851046|SecretAlpha|SecretPath|FakeYamlCase|\x1b|X{20}|TAP version 13|\/guest\//);
+  }
+});
 
 void test('#320 failed TAP reaches a separate exact-head receipt through runGate', t => {
   const dir = scratch(t);
@@ -276,29 +477,23 @@ void test('#320 failed TAP reaches a separate exact-head receipt through runGate
   const destination = join(dir, 'record');
   const tap = [
     'TAP version 13',
-    '# Subtest: another suite',
-    '    not ok 1 - OtherPrivateCase42',
-    '    1..1',
-    'not ok 1 - another suite',
     `# Subtest: ${pgTitle}`,
     '    not ok 1 - expected failure # TODO pending fix',
     '      ---',
     "      failureType: 'hookFailed'",
     '      ...',
-    '    # Subtest: nested suite',
-    '        not ok 1 - nested case',
-    '        1..1',
     `    not ok 2 - ${pgCase}`,
     '      ---',
+    "      location: '/guest/checkout/test/integration/postgres-g5.test.ts:4290:9'",
     "      failureType: 'testCodeFailure'",
     '      error: PrivateError42',
     '      ...',
     '    not ok 3 - AnotherPrivateCase42',
     '    1..3',
-    `not ok 2 - ${pgTitle}`,
-    '# tests 7',
+    `not ok 1 - ${pgTitle}`,
+    '# tests 4',
     '# pass 0',
-    '# fail 6',
+    '# fail 3',
     '# skipped 0',
     '# todo 1',
     '',
@@ -311,11 +506,11 @@ void test('#320 failed TAP reaches a separate exact-head receipt through runGate
   assert.equal(existsSync(join(destination, 'failure', 'manifest.json')), true, result.stderr);
   const text = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
   assert.deepEqual(failureReceiptSchema.parse(JSON.parse(text)).diagnostic, {
-    slot: pgSlot, step: 'gate', exit: 1, ordinal: 2, name: pgCase, failureType: 'testCodeFailure',
-    pass: 0, fail: 6, skip: 0, tapBytes: Buffer.byteLength(tap),
+    slot: pgSlot, step: 'gate', exit: 1, file: 'postgres-g5.test.ts', ordinal: 2, name: pgCase, failureType: 'testCodeFailure',
+    pass: 0, fail: 3, skip: 0, tapBytes: Buffer.byteLength(tap),
   });
   assert.match(result.stderr, /"ordinal":2.*"failureType":"testCodeFailure"/);
-  assert.doesNotMatch(result.stdout + result.stderr + text, /PrivateError42|AnotherPrivateCase42|OtherPrivateCase42|nested case/);
+  assert.doesNotMatch(result.stdout + result.stderr + text, /PrivateError42|AnotherPrivateCase42|\/guest\/checkout/);
 });
 
 void test('#320 QEMU exit 0 preserves supervisor failure and bounded TAP evidence', t => {
@@ -323,7 +518,7 @@ void test('#320 QEMU exit 0 preserves supervisor failure and bounded TAP evidenc
   const head = 'b'.repeat(40);
   const header = `TAP version 13\n# Subtest: ${pgTitle}\n`;
   const unknown = {
-    ordinal: 'unknown', name: 'unknown', failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown',
+    file: 'unknown', ordinal: 'unknown', name: 'unknown', failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown',
   };
   const green = Buffer.from(header + Array.from({ length: 12 }, (_, index) => `    ok ${index + 1} - case ${index + 1}\n`).join('') +
     `    1..12\nok 1 - ${pgTitle}\n# tests 13\n# pass 13\n# fail 0\n# skipped 0\n# todo 0\n`);

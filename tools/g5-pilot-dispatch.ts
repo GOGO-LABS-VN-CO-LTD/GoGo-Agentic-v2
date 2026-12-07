@@ -1,9 +1,10 @@
+import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../src/contracts/digests.ts';
-import type { PlanTask, PlanVersion } from '../src/contracts/domain.ts';
+import type { Approval, PlanTask, PlanVersion } from '../src/contracts/domain.ts';
 import { daemonIdSchema, sandboxPublishArguments } from '../src/contracts/execution.ts';
 import { GrantRefSchema, GrantSchema, matchesApprovalResource } from '../src/contracts/expansion.ts';
 import type { Grant, Resource } from '../src/contracts/expansion.ts';
@@ -13,7 +14,7 @@ import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
-import { assertControlGrant, Commands, goalKey, latestPlanDecision, loadPlan, readGoalHead, runConfirmation } from '../src/persistence/commands.ts';
+import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
@@ -33,7 +34,7 @@ import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { permitted, PilotBlocked, pilotDispatchBinding, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
@@ -86,6 +87,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const [verb, goalId, reviewId, confirmation] = args;
   const settings = config.dispatch;
   requirePilot(settings, 'dispatch_config');
+  pilotPlanningWindow(settings.runId, process.env.G5_PILOT_WINDOW);
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const deployment = pilotDispatchBinding();
@@ -132,6 +134,17 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   if (worker) await membership(worker, ['command', 'execution', 'dispatch', 'jobs', ...(verb === 'prepare' ? ['planning'] : [])],
     ['command', 'dispatch', 'jobs']);
   if (owner && worker) requirePilot(owner.context.scopeEpoch === worker.context.scopeEpoch, 'scope_epoch');
+  // The configured run ID is the only source of a pre-migration alias.
+  if (verb === 'prepare') await db.run(owner!.context, commandRead, async sql => {
+    const { rows } = await sql.query(`SELECT g.body, b.request_id, b.request_namespace FROM v2.goals g
+      LEFT JOIN v2.request_bindings b USING (scope_id,goal_id) WHERE (g.scope_id,g.goal_id)=($1,$2)`, [...goalKey(goalPath)]);
+    if (rows.length) {
+      const goal = await readGoalOwner(sql, goalPath);
+      requirePilot(goal.environmentId === config.environmentId && sameSubject(goal.owner, owner!.context.principal.subject)
+        && (rows[0]?.request_namespace === null || (rows[0]?.request_namespace === pilotRequestNamespace
+          && rows[0]?.request_id === settings.runId)), 'pilot_goal_binding');
+    }
+  });
   const makeGrant = (action: string, kind: 'agent' | 'repository', resourceId: string): DirectGrant => ({
     version: 1, kind: 'direct', grantId: canonicalDigest({ path, action, kind }),
     revision: 1, revokeEpoch: 0, policyVersion: config.rolePolicy.policyId, grantor: config.identities.owner.subject,
@@ -231,6 +244,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && grant.capability.purpose === 'owner-review' && grant.capability.action === 'approve'
       && grant.capability.capabilityId === settings!.approvalCapabilityId, 'approve/owner-review');
     return grant;
+  }
+  async function checkCoveredGrant(sql: Sql, approval: Approval, grant: Grant) {
+    const root = approval.authorization;
+    const exact = canonicalDigest(grantRef(grant)) === canonicalDigest(root);
+    if (exact && await controlGrantCurrent(sql, grant, approvalTarget)) return;
+    const { rows } = await sql.query('SELECT v2.covered_approval_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS allowed',
+      [...goalKey(path), approval.planDigest, approval.approvalId, root.grantId, root.revision, root.revokeEpoch,
+        approval.owner.actorId, approval.owner.principalId, path.planId, settings!.approvalCapabilityId,
+        config.rolePolicy.policyId, exact ? null : grantRef(grant)]);
+    if (rows[0]?.allowed !== true) throw new Error('grant_unavailable');
   }
   const authority: CommandAuthority = {
     resolvePlanDigests: runtime.authority.resolvePlanDigests,
@@ -359,10 +382,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const approval = await db.run(context, dispatchRead, sql => latestPlanDecision(sql, path));
     requirePilot(approval?.decision === 'approve', 'owner_approval');
     const grant = await ownerGrant();
-    requirePilot(canonicalDigest(grantRef(grant)) === canonicalDigest(approval.authorization)
-      && grant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
+    requirePilot(grant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
     const scheduler = new Scheduler(db, sql => permitted('attempt_live_grants', async () => {
-      await assertControlGrant(sql, grant, approvalTarget);
+      await checkCoveredGrant(sql, approval, grant);
       for (const builderGrant of builderGrants) await assertControlGrant(sql, builderGrant);
       const { rowCount } = await sql.query('SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)',
         [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId]);
@@ -440,7 +462,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     return route;
   }
 
-  const commands = new Commands(db, policy, runtime.intake, authority);
+  const commandDb = verb === 'renew' ? new ConnectionBroker(await host.control(), host.journal, true, config) : db;
+  const commands = new Commands(commandDb, policy, runtime.intake, authority);
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
   async function control<T>(run: () => Promise<T>) {
     const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
@@ -533,9 +556,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         });
       }
 
-      const created = await ingress.submit(reviewer.context, { ...fields('create', 0), kind: 'create_goal',
-        goal: { version: 1, path: goalPath, owner: brief?.owner ?? reviewer.context.principal.subject, environmentId: config.environmentId,
-          phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt: settings!.createdAt } });
+      const created = existing
+        ? await commands.bindLegacyPilotRequest(reviewer.context, goalPath, config.environmentId, settings!.runId)
+        : (await ingress.submit(reviewer.context, { ...fields('create', 0), kind: 'create_goal',
+          request: { requestNamespace: pilotRequestNamespace, requestId: settings!.runId, requestRevision: 1 },
+          goal: { version: 1, path: goalPath, owner: brief?.owner ?? reviewer.context.principal.subject, environmentId: config.environmentId,
+            phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt: settings!.createdAt } })).event;
+      if (existing) await ingress.wake(reviewer.context, created.path, true);
       let plan = existing?.plan;
       if (!plan) {
         const task: PlanTask = { version: 1, path: taskPath, title: 'Write g5-proof.txt', repositoryId,
@@ -547,12 +574,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         const { review, ...planDigests } = digests;
         if (brief) requirePilot(review?.requirements?.acceptance?.includes(pilotProofAcceptance)
           && typeof review.readEvidence === 'function', 'pilot_brief_acceptance');
-        const revision = created.event.sequence;
-        const remaining = Date.parse(created.event.occurredAt) + 180_000 - Date.now();
+        const revision = created.sequence;
+        const remaining = Date.parse(created.occurredAt) + 180_000 - Date.now();
         if (usesDeployment) requirePilot(remaining > 0, 'pilot_planning_deadline');
         const request: PilotPlanRequest = {
-          revision, deadline: Date.parse(created.event.occurredAt) + 180_000, signal: usesDeployment ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal,
-          workflowFence: pilotPlanningFence(client, created.event, config.environmentId),
+          revision, deadline: Date.parse(created.occurredAt) + 180_000, signal: usesDeployment ? AbortSignal.any([signal, AbortSignal.timeout(remaining)]) : signal,
+          workflowFence: pilotPlanningFence(client, created, config.environmentId),
           envelope: {
             task, installationId: String(pilotTarget.installationId),
             plan: { ...planDigests, path, revision: revision + 1, scopeEpoch: builder.context.scopeEpoch,
@@ -607,11 +634,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           || head.workflow_phase === 'executing') ? true : null;
       };
       if (!await ready()) await control(() => waitFor(ready, 'review_projection_pending'));
-      return { ...info, planDigest: planDigest(candidate), scopeEpoch: candidate.scopeEpoch };
+      return { ...info, goalId: created.path.goalId, logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, created.path)),
+        legacyPilotRunId: settings!.runId, createReceipt: created, planDigest: planDigest(candidate), scopeEpoch: candidate.scopeEpoch };
     });
   }
   try {
     await permitted('temporal_frontend', () => connection.ensureConnected());
+    if (verb === 'renew') {
+      const proof: unknown = JSON.parse(await readFile(z.string().min(1).parse(reviewId), 'utf8'));
+      return ingress.renewRunAuthorization(owner!.context, goalPath, proof);
+    }
     if (verb === 'prepare') return await prepare(worker!, owner!);
 
     const plan = requirePlan((await read(principal)).plan);
@@ -669,9 +701,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const checkClaimGrants = async (sql: Sql) => {
       const approval = await latestPlanDecision(sql, path);
       requirePilot(approval?.decision === 'approve' && approval.planDigest === exactDigest
-        && approval.scopeEpoch === queue.scopeEpoch && approvalGrant.policyVersion === config.rolePolicy.policyId
-        && canonicalDigest(grantRef(approvalGrant)) === canonicalDigest(approval.authorization), 'owner_approval_binding');
-      await permitted('approve/owner-review', () => assertControlGrant(sql, approvalGrant, approvalTarget));
+        && approval.scopeEpoch === queue.scopeEpoch && approvalGrant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
+      await permitted('approve/owner-review', () => checkCoveredGrant(sql, approval, approvalGrant));
       await permitted('use/agent', () => assertControlGrant(sql, agentGrant));
       await permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant));
     };

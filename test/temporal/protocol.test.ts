@@ -413,3 +413,21 @@ void test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
     assert.equal(check(state, ref, 'approved_reasoning', { ...turn, generation: 3 }), false);
   });
 });
+
+void test('#377 stop after Owner approval retains the first pending ordered admission', () => {
+  const event: Event = { version: 1, eventId: 'transition', commandId: 'transition', correlationId: 'transition',
+    path: { scope: gogo, goalId: planPath.goalId }, kind: 'goal_phase', sequence: 1, scopeEpoch: epoch,
+    occurredAt: '2026-12-06T00:00:00Z', reference: evidence };
+  const apply = (state: Snapshot, record: Parameters<typeof project>[1]) => reduce(state, project(event, record).control);
+  const planned = apply(initial, { kind: 'plan' });
+  const approved = apply(planned, { kind: 'approve', approvalId: 'owner-approval' });
+  const paused = apply(approved, { kind: 'stop' });
+  assert.equal(paused.phase, 'paused');
+  assert.equal(paused.admission, false);
+  const resumed = apply(paused, { kind: 'resume', evidence });
+  assert.equal(resumed.phase, 'awaiting_approval');
+  assert.equal(resumed.admission, true, 'pending ordered admission lost after valid Owner resume');
+  const admitted = apply(resumed, { kind: 'admitted', approvalId: 'owner-approval' });
+  assert.equal(admitted.phase, 'executing');
+  assert.equal(admitted.admission, false);
+});

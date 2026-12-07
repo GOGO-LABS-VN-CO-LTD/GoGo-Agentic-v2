@@ -82,13 +82,15 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   const evidenceExport = direct('brief-export', 'brain', 'g5-pilot-planning', 'verify', 'export');
   const builder = direct('builder', 'agent', 'agent', 'execution', 'use');
   const checked: unknown[] = [];
+  const pins: unknown[] = [];
   const revoked = new Set<unknown>();
   const sql: Sql = { query(statement, args) {
     const rows = statement.includes('reasoning_windows')
-      ? [{ window_id: 'pilot', starts_at: new Date(start), ends_at: new Date(end), max_calls: 1, openrouter_cap_micros: 425984, lane: 'g3' }]
+      ? [{ window_id: args?.[1], starts_at: new Date(start), ends_at: new Date(end), max_calls: 1, openrouter_cap_micros: 425984, lane: 'g3' }]
       : statement.includes('control_grant') ? [{ allowed: !revoked.has(args?.[1]) }]
       : statement.includes('tool_manifests') ? [{ digest: hash }] : assert.fail(statement);
     if (statement.includes('control_grant')) checked.push(args?.[1]);
+    if (statement.includes('tool_manifests')) pins.push(args?.[2]);
     return Promise.resolve({ rows, rowCount: rows.length });
   } };
   const context = authenticate('owner');
@@ -110,13 +112,19 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
       };
     },
   };
-  const { authority } = createPilotPlanning(host, {
+  const planning = (window?: string) => createPilotPlanning(host, {
     artifactPool: { connect: () => assert.fail('artifact access'), end: () => Promise.resolve() },
-    encryption: new ArtifactEncryption(() => assert.fail('decryption')), keyId: 'pilot-key', window: 'pilot',
+    encryption: new ArtifactEncryption(() => assert.fail('decryption')), keyId: 'pilot-key', ...(window && { window }),
     costCenterId: 'pilot', billingAccountId: 'pilot', skillDigest: hash, credentialFile: '/unused',
     forbiddenCredentialRoots: [], enabled: () => Promise.resolve(true), effectiveConfig: () => Promise.resolve({}),
   });
+  await assert.rejects(async () => planning('another-window').authority.resolvePlanDigests(context, planPath),
+    { message: 'pilot_window_binding' });
+  assert.deepEqual(checked, []);
+  assert.deepEqual(pins, []);
+  const { authority } = planning();
   const binding = await authority.resolvePlanDigests(context, planPath);
+  assert.deepEqual(pins, [launcherTool('openrouter', 'run-' + canonicalDigest(host.brief.runId)).manifestVersion]);
   assert.equal(binding.grantSnapshotDigest, canonicalDigest([builder, modelGrant, evidenceRead, evidenceExport]));
   assert.deepEqual(checked, [builder.grantId, modelGrant.grantId, evidenceRead.grantId, evidenceExport.grantId]);
   revoked.add(modelGrant.grantId);
@@ -170,7 +178,7 @@ void test('#365 F-01 production planning requires live execution daemon readback
 
   const env = {
     G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: gate, G5_PILOT_CLAUDE_TOKEN: gate,
-    G5_PILOT_ARTIFACT_KEY: gate, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-key', G5_PILOT_WINDOW: 'pilot',
+    G5_PILOT_ARTIFACT_KEY: gate, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-key', G5_PILOT_WINDOW: 'run-' + canonicalDigest('pilot'),
     G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
     G5_PILOT_COLIMA_BINARY: process.execPath, G5_PILOT_DOCKER_BINARY: process.execPath,
     G5_PILOT_CRITIC_DAEMON: 'critic', G5_DAEMON_ID: 'execution',

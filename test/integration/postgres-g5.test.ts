@@ -20,15 +20,17 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
   const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
-  await t.test('#379 ordered admission fences export after Owner grant expiry without renewal', {
-    skip: !optedIn, timeout: 240_000,
+  await t.test('#379 signed renewal resumes expired admission through SQL completion', {
+    skip: !optedIn, timeout: 360_000,
   }, t => g5PilotAdmissionCase(t, 'expired'));
 });
 
 void test('PostgreSQL G5 ordered pilot admission', async t => {
-  const { g5PilotAdmissionCase, pilotAdmissionCases } = await import('./g5-pilot-dispatch.ts');
+  const { g5PilotAdmissionCase, g5PilotWindowCase, pilotAdmissionCases } = await import('./g5-pilot-dispatch.ts');
   for (const mode of pilotAdmissionCases) {
     await t.test('#365 production dispatch and planning: ' + mode, { skip: !optedIn, timeout: 240_000 },
       t => g5PilotAdmissionCase(t, mode));
   }
+  await t.test('#372 G5 pilot launcher manifests bind each run to its G3 window', { skip: !optedIn, timeout: 240_000 },
+    g5PilotWindowCase);
 });

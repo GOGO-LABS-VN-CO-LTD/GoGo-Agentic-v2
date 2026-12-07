@@ -44,6 +44,20 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   assert.equal(pilot.claimCount(), 1);
 });
 
+void test('#379 claim and export resume the same approval with signed successor coverage', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.claim();
+  pilot.expireApproval();
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  pilot.renewApproval();
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.ok(await pilot.attempt('export'));
+  pilot.revoke(approval.authorization.grantId);
+  await assert.rejects(pilot.claim(), blocked('approve/owner-review'));
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+});
+
 void test('#365 F-02 await-claim checks cross-Goal capacity under the turn lock and preserves replay', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.setCompetingClaim(true);

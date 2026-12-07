@@ -11,6 +11,8 @@ const originalNames = [
   'Temporal server container builder receives 1 vCPU and 1 GiB',
   'Temporal admin-tools container builder receives 1 vCPU and 1 GiB',
   'Temporal topology PostgreSQL container builder receives 1 vCPU and 1 GiB',
+  '#377 replays pre-patch approve, stop and resume from the HEAD fixture',
+  '#377 status and Owner review have distinct purpose-bound goal.read grants',
   'duplicate wake waits for the Workflow Task consuming the idle poll',
   'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
   '#244 Temporal schema resume and frontend readiness',
@@ -37,7 +39,7 @@ void test('Temporal lifecycle files register each original top-level case exactl
   const script = manifest.scripts['test:temporal-lifecycle:it'];
   assert.deepEqual(policy.roster.find(entry => entry.slot === 'integration-temporal-lifecycle'), {
     slot: 'integration-temporal-lifecycle', kind: 'tap', script: 'test:temporal-lifecycle:it',
-    title: suite, minimum: 23,
+    title: suite, minimum: 29,
   });
   assert.match(script, /^V2_TEMPORAL_IT=1 /u);
   assert.match(script, / --test-concurrency=1 --test-timeout=540000 /u);

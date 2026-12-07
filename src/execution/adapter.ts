@@ -202,7 +202,12 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       const live = await sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'approval',$7,'approve','owner-review',$8,$9,$10,$7,NULL)
         AS allowed`, [scope, grant.grantId, grant.revision, grant.revokeEpoch, owner.actorId, owner.principalId, path.planId,
         plan.approvalCapabilityId, grantPolicyVersion, path.goalId]);
-      if (live.rows[0]?.allowed !== true) fail();
+      if (live.rows[0]?.allowed !== true) {
+        const coverage = await sql.query('SELECT v2.covered_approval_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS allowed',
+          [scope, path.goalId, approval.planDigest, approval.approvalId, grant.grantId, grant.revision, grant.revokeEpoch,
+            owner.actorId, owner.principalId, path.planId, plan.approvalCapabilityId, grantPolicyVersion]);
+        if (coverage.rows[0]?.allowed !== true) fail();
+      }
       if (mode === 'lease') {
         const { planDigest, scopeEpoch, approvalId, claimRequestId } = expected;
         const claim = await sql.query(`SELECT 1 FROM v2.scheduler_claims

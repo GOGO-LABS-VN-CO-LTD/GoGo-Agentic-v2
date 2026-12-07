@@ -120,8 +120,9 @@ export function rollbackWith(sql: Sql, error: unknown, afterRollback?: () => Pro
   throw state.rollback.error;
 }
 
-export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>): Promise<T> {
-  await client.query('BEGIN');
+export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>,
+  snapshot = false): Promise<T> {
+  await client.query(snapshot ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
   const sql: Sql = {
     ...(client.failure && { failure: client.failure }),
     query: (statement, parameters) => client.query(statement, parameters),
@@ -229,7 +230,7 @@ export interface DenialAuthority {
 }
 
 export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy };
-type BrokerRequest = { purpose: string; action: 'read' | 'export'; order?: { lineage: string; sequence: number; token: string } };
+type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: boolean; order?: { lineage: string; sequence: number; token: string } };
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
@@ -291,7 +292,7 @@ export class ConnectionBroker {
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
       await bindTenantSettings(sql, context, request, head, this.deployment);
       return work(sql);
-    }), signal);
+    }, request.snapshot), signal);
   }
 }
 
@@ -336,7 +337,8 @@ const recovery061Migrations = [...recovery060Migrations, '0061_pilot_planner_tur
 const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turns.sql'] as const;
 const recovery063Migrations = [...recovery062Migrations, '0063_g5_planning_window_readback.sql'] as const;
 const recovery064Migrations = [...recovery063Migrations, '0064_request_identity.sql'] as const;
-export const migrations = recovery064Migrations;
+const recovery066Migrations = [...recovery064Migrations, '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql'] as const;
+export const migrations = recovery066Migrations;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -512,6 +514,11 @@ const recovery064Manifest: ReadonlyMap<string, string> = new Map([
   ['0064_request_identity.sql', '765b1dda16433332a712f37763efc1648d0ae6b814f5bed68a0b46362ad21a70'],
 ]);
 
+const recovery066Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery064Manifest,
+  ['0065_run_checkpoints.sql', 'fedbabfe141362711086db13d40f952d3eff2ccdb3996a68a993e4fa69203f07'],
+  ['0066_checkpoint_read_scope.sql', '01bdd6cf8308d9dba5af04c383f2df074d41bcedf795e77b3b194ecdca55ea16'],
+]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -541,6 +548,7 @@ const registryRecoveryCuts = {
   'recovery/062': { names: recovery062Migrations, manifest: recovery062Manifest, failure: 'recovery_062' },
   'recovery/063': { names: recovery063Migrations, manifest: recovery063Manifest, failure: 'recovery_063' },
   'recovery/064': { names: recovery064Migrations, manifest: recovery064Manifest, failure: 'recovery_064' },
+  'recovery/066': { names: recovery066Migrations, manifest: recovery066Manifest, failure: 'recovery_066' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

@@ -23,7 +23,7 @@ async function runGoal(binding: GoalCliHost, argv: readonly string[], writeLine:
   await scopedGoalCli({
     async operatorCli(context, args, print) {
       const [verb] = args;
-      if (verb === 'create' || verb === 'status') {
+      if (verb === 'create' || verb === 'revise' || verb === 'status') {
         if (args.length !== 2) return deny('invalid_goal_cli_command');
         await ingress.operatorCli(context, args, print);
       } else if ((verb === 'review' && args.length === 2) || (verb === 'approve' && args.length === 4)) {
@@ -48,7 +48,7 @@ function report(phase: 'startup' | 'command' | 'close', error: unknown) {
   const stack = error instanceof Error ? error.stack?.slice((error.name + ': ' + error.message).length) : undefined;
   const frame = stack?.split('\n').filter(line => /^\s+at /u.test(line))
     .map(line => /\/(src\/(?:[\w-]+\/)*[\w-]+\.[cm]?[jt]s:\d+:\d+)\)?$/u.exec(line)?.[1]).find(Boolean);
-  diagnostics.publish({ verb: verb && ['create', 'status', 'review', 'approve'].includes(verb) ? verb : 'unknown',
+  diagnostics.publish({ verb: verb && ['create', 'revise', 'status', 'review', 'approve'].includes(verb) ? verb : 'unknown',
     phase, type, frame: frame ?? null, ...(sqlstate && { sqlstate }) });
 }
 

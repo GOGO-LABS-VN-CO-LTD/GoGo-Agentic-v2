@@ -6,7 +6,7 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intakeCancelled, lockGoal, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
+import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intakeCancelled, lockGoal, requestGoalClosed, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
@@ -461,7 +461,7 @@ function recoveryBlock(incident: Incident): WorkflowBlock {
 
 // Resolves a persisted Goal, including pre-migration rows. The environment is
 // taken from the DB and checked against the calling composition root.
-export async function bindGoal(broker: ConnectionBroker, context: TenantContext, path: GoalPath, environmentId: string) {
+export async function bindGoal(broker: ConnectionBroker, context: TenantContext, path: GoalPath, environmentId: string, explicitRequest = false) {
   return broker.run(context, request, async sql => {
     const head = await lockGoal(sql, path, 'metadata');
     const row = (await sql.query('SELECT body->>\'environmentId\' AS environment FROM v2.goals WHERE scope_id=$1 AND goal_id=$2',
@@ -469,6 +469,7 @@ export async function bindGoal(broker: ConnectionBroker, context: TenantContext,
     if (row?.environment !== environmentId) return deny('workflow_environment_mismatch');
     const goal = workflowKey(environmentId, path);
     if (head.workflow_key && head.workflow_key !== goal) return deny('workflow_identity_mismatch');
+    if (explicitRequest && await requestGoalClosed(sql, path, head)) return 'closed' as const;
     if (head.intake_digest) return undefined;
     if (intakeCancelled(head)) return 'closed' as const;
     if (!head.workflow_key) await sql.query('UPDATE v2.goal_heads SET workflow_key=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), goal]);

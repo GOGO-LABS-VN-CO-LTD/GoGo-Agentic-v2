@@ -6,9 +6,10 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir, userInfo } from 'node:os';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
@@ -51,7 +52,6 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
-import { offlineGitEnv } from '../../tools/inputs.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -68,7 +68,6 @@ export async function pilotPlannerModuleAvailable() {
   });
 }
 
-const legacyPilotBase = '8956a1f504d027ce6d45e9b37f79538dec34e002';
 const legacyPilotRunId = 'pilot-8956a1f-20261206T001717Z-137311e1';
 const defaultRunId = 'pilot-dispatch-rehearsal';
 const runWindow = 'w-dispatch-rehearsal';
@@ -103,13 +102,13 @@ const receipt = z.object({ taskPath: TaskPathSchema, planDigest: digest, scopeEp
 
 const requestIdentity = z.object({ goalId: id, logicalRunId: id, legacyPilotRunId: id, createReceipt: EventSchema });
 
-async function stageLegacyPilot(t: TestContext) {
+export async function stageLegacyPilot(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), 'g5-pilot-8956a1f-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const archive = join(cwd, 'base.tar');
-  await exec('git', ['archive', '--format=tar', '--output=' + archive, legacyPilotBase], { env: offlineGitEnv, signal: t.signal });
-  await exec('tar', ['-xf', archive, '-C', cwd], { signal: t.signal });
-  await symlink(resolvePath('node_modules'), join(cwd, 'node_modules'), 'dir');
+  // Ship the original CLI, reader, and migrations with the candidate for head-only TA guests.
+  const archive = fileURLToPath(new URL('./fixtures/g5-pilot-8956a1f.tar.gz', import.meta.url));
+  await exec('tar', ['-xzf', archive, '-C', cwd], { signal: t.signal });
+  await symlink(new URL('../../node_modules', import.meta.url), join(cwd, 'node_modules'), 'dir');
   return cwd;
 }
 

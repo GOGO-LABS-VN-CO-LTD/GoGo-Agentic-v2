@@ -14,6 +14,7 @@ import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { PrincipalBroker } from '../persistence/policy.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
+import { readRunCheckpoint } from '../persistence/run-checkpoint.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
@@ -136,6 +137,11 @@ export class GoalIngress {
     }
     if (argv[0] === 'status' && argv.length === 2) {
       writeLine(JSON.stringify(await this.status(context, { scope, goalId: id.parse(argv[1]) })));
+      return;
+    }
+    if (argv[0] === 'checkpoint-read' && argv.length === 2) {
+      const receipt = await readRunCheckpoint(this.broker, this.policy, context, this.environmentId, id.parse(argv[1]));
+      writeLine(JSON.stringify(receipt));
       return;
     }
     const [, goalId, incidentId, generation] = z.tuple([z.literal('redrive'), id, z.uuid(), z.string().regex(/^[1-9][0-9]*$/)]).parse(argv);

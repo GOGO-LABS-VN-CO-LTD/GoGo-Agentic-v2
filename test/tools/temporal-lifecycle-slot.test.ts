@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import manifest from '../../package.json' with { type: 'json' };
+import { integrationShards } from '../../tools/ci-shards.ts';
 import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
@@ -61,4 +63,21 @@ void test('Temporal lifecycle files register each original top-level case exactl
   const names = [...tap.matchAll(/^# Subtest: (.+)$/gmu)]
     .map(([, name = '']) => name.replaceAll('\\#', '#'));
   assert.deepEqual(names.sort(), [...originalNames].sort());
+});
+
+
+void test('BR-07 registers one direct Temporal lifecycle case with the matching admission observation', () => {
+  const label = 'BR-07 records the reasoning Worker api-turn boundary';
+  const registrations = integrationShards.filter(shard => shard.kind === 'postgres' || shard.kind === 'temporal').flatMap(shard => {
+    const files = manifest.scripts[shard.script].split(' ').filter(arg => arg.endsWith('.test.ts'));
+    return files.flatMap(file => {
+      const source = readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
+      return [...source.matchAll(/await t\.test\('([^']+)'/gu)].filter(([, name]) => name === label).map(() => shard.name);
+    });
+  });
+  assert.deepEqual(registrations, ['integration-temporal-lifecycle']);
+  const shard = integrationShards.find(entry => entry.name === registrations[0]);
+  const gate = policy.roster.find(entry => entry.slot === registrations[0]);
+  assert.ok(shard?.kind === 'temporal' && gate?.kind === 'tap');
+  assert.deepEqual([shard.script, shard.title, shard.minimum], [gate.script, gate.title, gate.minimum]);
 });

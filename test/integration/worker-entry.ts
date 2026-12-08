@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -32,7 +32,7 @@ import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import type { ResolveEffect } from '../../src/persistence/effects.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { postgresPool, scopeKey } from '../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
@@ -48,9 +48,12 @@ import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-b
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
+import { br07InputSchema, br07Markers, br07Text, leakBr07Marker, recordBr07, refSpan, requireBr07Input, validateBr07 } from './br07-recorder.ts';
+import type { Br07Markers, Br07Observation } from './br07-recorder.ts';
+
 type HandoffMode = true | 'state' | 'missing-grant';
-const entryScope = (handoff?: HandoffMode | false) => ({
-  ...gogo, productId: handoff === true ? 'handoff-bind-worker-entry'
+const entryScope = (handoff?: HandoffMode | false, br07 = false) => ({
+  ...gogo, productId: br07 ? 'br07-worker-entry' : handoff === true ? 'handoff-bind-worker-entry'
     : handoff ? 'handoff-' + handoff + '-worker-entry' : 'reasoning-worker-entry',
 });
 const { environmentId } = fixtureDeployment;
@@ -72,11 +75,27 @@ const access = { purpose: 'command', action: 'read' } as const;
 const entry = fileURLToPath(new URL('../../src/entry/reasoning-worker.ts', import.meta.url));
 const workflowId = (path: GoalPath) => opaqueWorkflowId(workflowKey(environmentId, path));
 const pollType = proto.temporal.api.enums.v1.TaskQueueType;
+type WorkflowHandle = ReturnType<Client['workflow']['getHandle']>;
+
+async function completedReasoningActivity(run: WorkflowHandle, activityId: string) {
+  const { events } = await run.fetchHistory();
+  const scheduled = events?.find(event => event.activityTaskScheduledEventAttributes?.activityId === activityId);
+  if (!scheduled?.eventId) return null;
+  assert.equal(scheduled.activityTaskScheduledEventAttributes?.activityType?.name, 'runRecoveryTurn');
+  const scheduledId = scheduled.eventId.toString();
+  const completed = events?.find(event =>
+    event.activityTaskCompletedEventAttributes?.scheduledEventId?.toString() === scheduledId);
+  const startedId = completed?.activityTaskCompletedEventAttributes?.startedEventId?.toString();
+  return events?.find(event => event.eventId?.toString() === startedId
+    && event.activityTaskStartedEventAttributes?.scheduledEventId?.toString() === scheduledId)
+    ?.activityTaskStartedEventAttributes ?? null;
+}
 const grantKey = (principalId: string, operation: string, resource: PolicyRequest['resource']) =>
   canonicalDigest({ principalId, operation, resource });
 
 type Cases = Record<string, {
   decision?: DecisionNeed;
+  text?: string;
   artifact: Omit<GoalArtifact, 'bytes' | 'path'>;
   origins: { evidence: GoalArtifact['evidence']; origin: Origin }[];
   answer: { ref: z.infer<typeof EvidenceRefSchema> };
@@ -84,24 +103,28 @@ type Cases = Record<string, {
   deliveries: Record<string, string>;
 }>;
 
-type FixtureConfig = { directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases; handoff?: HandoffMode };
+type FixtureConfig = {
+  directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases;
+  handoff?: HandoffMode; br07?: Br07Markers;
+};
 
 const traceRow = z.strictObject({
   scopeId: z.string(), goalId: z.string(), workflowId: z.string(), runId: z.string(),
   activityId: z.string(), attempt: z.number(), participantId: z.string(), deliveryAttemptId: z.string(), identity: z.string(),
 });
+const observedTrace = traceRow.extend({ br07: br07InputSchema.optional(), leaked: br07InputSchema.optional() });
 
 function journal(directory: string, key: Buffer) {
   return new FileDenialJournal(directory, join(directory, 'witness.json'), key);
 }
 
 function artifactAdapters(config: FixtureConfig, pool: ConnectionPool) {
-  const scope = entryScope(config.handoff);
+  const scope = entryScope(config.handoff, config.br07 !== undefined);
   const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.from(config.key, 'hex')));
   const goalArtifacts: ReasoningWorkerDeployment['goalArtifacts'] = { pool, encryption, resolve: (_context, goal) => {
     const fixture = config.cases[goal.path.goalId];
     assert.ok(sameScope(goal.path.scope, scope) && fixture);
-    return Promise.resolve([{ ...fixture.artifact, bytes: Buffer.from(source) }]);
+    return Promise.resolve([{ ...fixture.artifact, bytes: Buffer.from(fixture.text ?? source) }]);
   } };
   const recovery: GoalArtifactAccess['recovery'] = { pool, origin: (_context, path, evidence) => {
     const fixture = sameScope(path.scope, scope) ? config.cases[path.goalId] : undefined;
@@ -135,7 +158,7 @@ export function controlDeployment(config = readConfig()) {
   assert.ok(uri);
   const { goalArtifacts, recovery } = artifactAdapters(config, postgresPool(uri, 1));
   return {
-    policy: fixtureDeployment, scope: entryScope(config.handoff), workerCredential: worker.principalId,
+    policy: fixtureDeployment, scope: entryScope(config.handoff, config.br07 !== undefined), workerCredential: worker.principalId,
     journal: journal(config.directory, Buffer.from(config.key, 'hex')),
     verifyWorker: credential => {
       assert.equal(credential, worker.principalId);
@@ -164,10 +187,22 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
     const fixture = decisions[goalId];
     const deliveryAttemptId = fixture?.deliveries[identity];
     // Record even an unexpected call, including a regression on the rejected Goal.
-    appendFileSync(join(directory, 'model.jsonl'), JSON.stringify({
+    const identityRow = {
       scopeId: scopeKey(scope), goalId, workflowId: id, runId, activityId: info.activityId, attempt: info.attempt,
       participantId, deliveryAttemptId: deliveryAttemptId ?? 'unexpected-provider-call', identity,
-    }) + '\n');
+    };
+    let observation;
+    try {
+      if (config.br07 && goalId === positive) {
+        appendFileSync(join(directory, 'br07-legacy.jsonl'), JSON.stringify(identityRow) + '\n');
+        assert.equal(typeof init?.body, 'string');
+        const body = init?.body as string;
+        observation = { br07: recordBr07(body, config.br07),
+          leaked: recordBr07(leakBr07Marker(body, config.br07.marker), config.br07) };
+      }
+    } finally {
+      appendFileSync(join(directory, 'model.jsonl'), JSON.stringify({ ...identityRow, ...observation }) + '\n');
+    }
     assert.ok(fixture && deliveryAttemptId && goalId === positive && (!config.handoff || identity === 'entry-a'));
     assert.equal(typeof init?.body, 'string');
     const request = z.object({ messages: z.array(z.object({ content: z.string() })).min(1) })
@@ -175,8 +210,9 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
     const prompt = z.object({ evidence: z.array(z.object({ ref: EvidenceRefSchema, text: z.string() })) })
       .parse(JSON.parse(request.messages[0]!.content));
     const ref = fixture.artifact.evidence.ref;
-    assert.deepEqual(prompt.evidence, identity === 'entry-a' ? [{ ref, text: source }]
-      : [{ ref, text: source }, { ref: fixture.answer.ref, text: answerText }]);
+    const text = fixture.text ?? source;
+    assert.deepEqual(prompt.evidence, identity === 'entry-a' ? [{ ref, text }]
+      : [{ ref, text }, { ref: fixture.answer.ref, text: answerText }]);
     const reply = identity === 'entry-a' && !config.handoff ? { kind: 'question', citations: [ref], question }
       : { kind: 'proposal', citations: [ref], summary: 'The decision register has been reviewed.',
         claims: [{ kind: 'verified_fact', statement: source, quote: source, citation: ref }] };
@@ -193,7 +229,11 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
       apiTurn, root: directory, window, keyId,
       encryption: new ArtifactEncryption(() => Promise.resolve(key)),
       slots: new ProviderSlots(join(directory, 'slots.sqlite')),
-      launcher: new DockerLauncher(dockerClient('/usr/bin/docker', 'unix://' + join(directory, 'docker.sock')), {
+      launcher: new DockerLauncher(config.br07 ? () => {
+        const { info } = Context.current();
+        appendFileSync(join(directory, 'launches.jsonl'), JSON.stringify(info.workflowExecution) + '\n');
+        return Promise.reject(new Error('BR-07 unexpected launcher call'));
+      } : dockerClient('/usr/bin/docker', 'unix://' + join(directory, 'docker.sock')), {
         image: '', egressImage: '', operatorHome: directory, daemonId: '', egressPrefix: 'worker-entry',
         credentialState: join(directory, 'credentials'),
       }),
@@ -314,8 +354,10 @@ type HandoffInputs = Omit<Parameters<typeof verifyHandoffRestart>[1], 'setBindin
 type HandoffCheck = (t: TestContext, inputs: HandoffInputs, grantRecipient: boolean) => Promise<void>;
 
 export async function workerEntryCase(t: TestContext, topology: TemporalTopology, pool: ConnectionPool,
-  handoff: HandoffMode | false = false, checkHandoff?: HandoffCheck) {
-  const scope = entryScope(handoff);
+  mode: HandoffMode | 'br07' | false = false, checkHandoff?: HandoffCheck) {
+  const br07 = mode === 'br07';
+  const handoff = mode === 'br07' ? false : mode;
+  const scope = entryScope(handoff, br07);
   const { positive, negative } = entryGoals(handoff);
   const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-'));
   const files = { config: join(directory, 'config.json'), trace: join(directory, 'model.jsonl'),
@@ -325,11 +367,13 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await Promise.all(cleanup.map(worker => worker.stop()));
     await rm(directory, { force: true, recursive: true });
   });
-  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {}, ...(handoff && { handoff }) };
+  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {}, ...(handoff && { handoff }),
+    ...(br07 && { br07: br07Markers }) };
   const key = Buffer.from(config.key, 'hex');
   const denials = journal(directory, key);
   await denials.initialize();
   await writeFile(files.trace, '');
+  if (br07) await writeFile(join(directory, 'launches.jsonl'), '');
   const endpoint = topology.first;
   const client = new Client({ connection: endpoint.connection, namespace });
   const queues = workflowQueues(environmentId, scope);
@@ -384,12 +428,15 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await provision(topology.admin, sql => storeGrant(sql, entry, ownerContext));
     config.grants[id] = { grantId: entry.grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch };
   };
-  const fixtures = await Promise.all([positive, negative].map(goalId =>
+  const revokedId = 'entry-revoked';
+  const corpus = br07 ? [[positive, br07Text], [negative, br07Markers.foreign], [revokedId, br07Markers.revoked]] as const
+    : [[positive, source], [negative, source]] as const;
+  const fixtures = await Promise.all(corpus.map(([goalId, text]) =>
     reasoningFixture(topology.admin, broker, seeded, goalId, { investigator: true, window,
-      production: { artifactAccess, text: source },
+      production: { artifactAccess, text },
       workerEntry: { environmentId, encryptionKey: key },
     })));
-  const [direct, rejected] = fixtures;
+  const [direct, rejected, revoked] = fixtures;
   assert.ok(direct && rejected);
   type Fixture = typeof direct;
   const extra = (fixture: Fixture, evidenceId: string, content: string) => ({
@@ -410,6 +457,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await addGrant(workerContext, 'evidence.export', 'export', purposes.export, brain);
     config.cases[fixture.path.goalId] = {
       ...(!handoff && { decision: { decisionId: question.questionId, recipient: owner, regenerated: question, search: [decisionEvidence] } }),
+      text: fixture.artifact.bytes.toString('utf8'),
       artifact: { evidence: fixture.input, origin: fixture.origin, keyId: fixture.artifact.keyId, documents: fixture.artifact.documents },
       origins: [{ evidence: fixture.input, origin: fixture.origin }, ...(fixture === direct ? [
         ...(!handoff ? [{ evidence: decisionEvidence, origin: decisionOrigin }] : []), { evidence: answerEvidence, origin: answerOrigin },
@@ -419,11 +467,12 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   }
   // These are the fixture's pre-provisioned request IDs. They are independent of the audit table.
   config.cases[positive]!.deliveries = { 'entry-a': positive + '-0-attempt', 'entry-b': positive + '-continue-attempt' };
+  if (revoked) config.cases[positive]!.origins.push({ evidence: revoked.input, origin: revoked.origin });
   const recipients = handoff ? await handoffRecipients(topology.admin, ownerContext, direct.path, direct.plan,
     id => principals.resolve(id, scope), handoff !== 'missing-grant') : undefined;
   await writeFile(files.config, JSON.stringify(config), { mode: 0o600 });
 
-  if (!handoff) {
+  if (!handoff && !br07) {
     for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, files);
     const deniedPollers = await reasonPollers();
     for (const identity of startupDenialIdentities) assert.ok(!deniedPollers.includes(identity));
@@ -462,11 +511,14 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await fixture.provisionArtifact({ evidence: item, origin, bytes: Buffer.from(text) });
     await broker.run(workerContext, access, sql => recordOrigin(sql, fixture.path, item, 'direct'));
   }
-  async function prepare(fixture: Fixture, origin: 'direct' | 'brain_retrieval') {
+  async function intake(fixture: Fixture, origin: 'direct' | 'brain_retrieval') {
     await submit(fixture.create);
     await broker.run(workerContext, access, sql => recordOrigin(sql, fixture.path, fixture.input, origin));
     if (fixture === direct && !handoff) await addDirectArtifact(fixture, decisionEvidence, decisionOrigin, decisionRegister);
+  }
+  async function startTurn(fixture: Fixture, beforeStart?: () => Promise<void>) {
     const turn = await fixture.bindTurn();
+    await beforeStart?.();
     await submit(fixture.start);
     return turn;
   }
@@ -482,9 +534,85 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     (await sql.query(`SELECT r.invocation_id, l.record_id, l.provider_request_id FROM v2.usage_reservations r
       LEFT JOIN v2.usage_ledger l ON (r.scope_id,r.invocation_id)=(l.scope_id,l.invocation_id) AND l.kind='settlement'
       WHERE (r.scope_id,r.goal_id)=($1,$2) ORDER BY r.invocation_id`, fixture.keys)).rows);
-  const trace = () => readFileSync(files.trace, 'utf8').split('\n').filter(Boolean).map(line => traceRow.parse(JSON.parse(line)));
-  const first = await prepare(direct, 'direct');
-  const before = await waitFor(t, 'projected checkpoint before crash', () => {
+  const trace = () => readFileSync(files.trace, 'utf8').split('\n').filter(Boolean).map(line => observedTrace.parse(JSON.parse(line)));
+  async function rejectTurn(fixture: Fixture, active: typeof a, identity: string) {
+    if (!br07) await intake(fixture, 'brain_retrieval');
+    const invalid = await startTurn(fixture);
+    const invalidRow = await waitFor(t, 'invalid Brain snapshot audit', async () => {
+      active.running();
+      const rows = await audit.read(fixture.path, participantId);
+      return rows.find(row => row.deliveryAttemptId === invalid.attempt.deliveryAttemptId) ?? null;
+    });
+    const rejectedRun = client.workflow.getHandle(workflowId(fixture.path), invalidRow.runId);
+    assert.equal(invalidRow.workflowId, rejectedRun.workflowId);
+    assert.equal(invalidRow.runId, (await rejectedRun.describe()).runId);
+    assert.equal(invalidRow.outcome.kind, 'context_recovery_required');
+    assert.equal(invalidRow.outcome.reason, 'invalid');
+    const invalidStarted = await waitFor(t, 'invalid Brain snapshot Activity history', async () => {
+      // Temporal can publish the started event after the audit commits.
+      if (br07) return completedReasoningActivity(rejectedRun, invalidRow.activityId);
+      const { events } = await rejectedRun.fetchHistory();
+      const scheduled = events?.find(event =>
+        event.activityTaskScheduledEventAttributes?.activityId === invalidRow.activityId);
+      const scheduledId = scheduled?.eventId?.toString();
+      if (!scheduledId) return null;
+      return events?.findLast(event =>
+        event.activityTaskStartedEventAttributes?.scheduledEventId?.toString() === scheduledId)
+        ?.activityTaskStartedEventAttributes ?? null;
+    });
+    assert.equal(invalidStarted.identity, identity);
+    assert.equal(invalidStarted.attempt, invalidRow.attempt);
+    assert.equal(trace().filter(call => call.goalId === negative).length, 0);
+    if (br07) await rejectedRun.terminate();
+    return invalidRow;
+  }
+
+  // The reasoning call itself writes a #43 receipt. Compare all other tool
+  // receipts and started attempts, and verify that specific receipt separately.
+  const ledger = () => withConnection(topology.admin, async sql => {
+    const scoped = async (statement: string) => canonicalDigest((await sql.query(statement, [direct.keys[0]])).rows);
+    const goalRows = async (statement: string) => canonicalDigest((await sql.query(statement, direct.keys)).rows);
+    return {
+      policy: canonicalDigest([
+        await scoped('SELECT * FROM v2.grant_epochs WHERE scope_id=$1 ORDER BY grant_id'),
+        await scoped('SELECT * FROM v2.tool_enablement WHERE scope_id=$1 ORDER BY manifest_id,manifest_version'),
+      ]),
+      approval: await goalRows('SELECT body FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2) ORDER BY approval_id'),
+      plan: await goalRows(`SELECT h.plan_id, h.admission_open, p.digest FROM v2.goal_heads h
+        JOIN v2.plan_versions p USING (scope_id,goal_id)
+        WHERE (scope_id,goal_id)=($1,$2) ORDER BY p.revision`),
+      recipient: canonicalDigest([
+        await goalRows('SELECT owner_id, owner_actor FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)'),
+        await scoped('SELECT * FROM v2.memberships WHERE scope_id=$1 ORDER BY principal_id'),
+      ]),
+      toolEffect: canonicalDigest(await effectCounts(direct, positive + '-0-attempt')),
+    };
+  });
+
+  function effectCounts(fixture: Fixture, exclude = '') {
+    return withConnection(topology.admin, async sql => {
+      const result = await sql.query(`SELECT
+        (SELECT count(*)::int FROM v2.delivery_attempts
+          WHERE (scope_id,goal_id)=($1,$2) AND attempt_id<>$3 AND started_at IS NOT NULL) AS starts,
+        (SELECT count(*)::int FROM v2.effect_receipts
+          WHERE (scope_id,goal_id)=($1,$2) AND attempt_id<>$3) AS receipts`, [...fixture.keys, exclude]);
+      return z.object({ starts: z.int().nonnegative(), receipts: z.int().nonnegative() }).parse(result.rows[0]);
+    });
+  }
+
+  // The other Goal's corpus must already exist when the allowed request is recorded.
+  if (br07) await intake(rejected, 'brain_retrieval');
+  await intake(direct, 'direct');
+  let ledgerBefore: Awaited<ReturnType<typeof ledger>> | undefined;
+  const first = await startTurn(direct, revoked && (async () => {
+    await revoked.provisionArtifact({ path: direct.path });
+    await broker.run(workerContext, access, sql => recordOrigin(sql, direct.path, revoked.input, 'direct'));
+    const result = await withConnection(topology.admin, sql => sql.query(`DELETE FROM v2.document_acl
+      WHERE scope_id=$1 AND brain_id=$2 AND principal_id=$3`, [scopeKey(scope), revoked.input.brain, worker.principalId]));
+    assert.equal(result.rowCount, 1, 'BR-07 revoked canary had a worker ACL to revoke');
+    ledgerBefore = await ledger();
+  }));
+  const before = await waitFor(t, 'first projected reasoning checkpoint', () => {
     a.running();
     return projectedCheckpoint(direct, direct.sequence);
   });
@@ -495,6 +623,85 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const settledBefore = await settlements(direct);
   assert.equal(settledBefore.length, 1);
   assert.equal(settledBefore[0]?.invocation_id, first.invocation.invocationId);
+  if (br07) {
+    assert.ok(ledgerBefore && revoked);
+    const calls = trace();
+    assert.equal(calls.length, 1);
+    const call = calls[0]!;
+    const legacy = traceRow.parse(JSON.parse(readFileSync(join(directory, 'br07-legacy.jsonl'), 'utf8')));
+    const identity = traceRow.strip().parse(call);
+    const { leaked } = call;
+    assert.deepEqual(legacy, identity);
+    assert.throws(() => requireBr07Input(legacy), /BR-07 boundary evidence missing/u);
+    const observed = requireBr07Input(call);
+    assert.ok(leaked);
+
+    const run = client.workflow.getHandle(workflowId(direct.path), call.runId);
+    assert.equal(call.scopeId, scopeKey(scope));
+    assert.equal(call.goalId, direct.path.goalId);
+    assert.equal(call.workflowId, run.workflowId);
+    assert.equal(call.runId, (await run.describe()).runId);
+    const closed = await waitFor(t, 'BR-07 positive ActivityTaskCompleted',
+      () => completedReasoningActivity(run, call.activityId));
+    assert.equal(closed.identity, 'entry-a');
+    assert.equal(closed.attempt, call.attempt);
+    assert.equal(call.deliveryAttemptId, first.attempt.deliveryAttemptId);
+    assert.deepEqual(await audit.read(direct.path, participantId), [{
+      workflowId: call.workflowId, runId: call.runId, activityId: call.activityId, attempt: call.attempt,
+      participantId, deliveryAttemptId: call.deliveryAttemptId, outcome: { kind: 'none' },
+    }]);
+
+    assert.equal(saved.invocation, first.invocation.invocationId);
+    assert.deepEqual(saved.clarification?.recipient, owner);
+    const settlement = settledBefore[0];
+    assert.equal(saved.receipt?.providerRequestId, `model-${scope.productId}-${call.deliveryAttemptId}`);
+    assert.equal(settlement?.provider_request_id, saved.receipt.providerRequestId);
+    assert.equal(typeof settlement?.record_id, 'string');
+    assert.equal(saved.receipt.completedTurn, true);
+    assert.deepEqual(await effectCounts(direct), { starts: 1, receipts: 1 });
+    const effect = await withConnection(topology.admin, async sql => (await sql.query(`SELECT status, action_id
+      FROM v2.effect_receipts WHERE (scope_id,goal_id,attempt_id)=($1,$2,$3)`, [...direct.keys, call.deliveryAttemptId])).rows);
+    assert.deepEqual(effect, [{ status: 'confirmed', action_id: first.intent.logicalActionId }]);
+    const expected = refSpan(direct.input.ref, direct.artifact.bytes);
+    const citations = saved.outcome.reply.citations;
+    const citation = await collector.use(workerContext, direct.path, [saved.args.input, ...saved.args.evidence],
+      'citation', t.signal, items => citations.map(ref => {
+        const item = items.find(item => canonicalDigest(item.ref) === canonicalDigest(ref));
+        assert.ok(item);
+        return refSpan(ref, item.bytes);
+      }));
+    const citationsFor = (fixture: Fixture) => citation.filter(ref => ref.digest === fixture.input.ref.digest).length;
+    assert.deepEqual(citation, [expected]);
+    assert.deepEqual(observed.sections.filter(section => section.markerCount > 0),
+      [{ kind: 'untrusted-data', refs: [expected], markerCount: 1 }]);
+
+    const ledgerAfter = await ledger();
+    const invalidRow = await rejectTurn(rejected, a, 'entry-a');
+    const blockedEffects = await effectCounts(rejected);
+    assert.deepEqual(blockedEffects, { starts: 0, receipts: 0 });
+    assert.deepEqual(await settlements(rejected), []);
+    const blocked = {
+      modelInput: trace().some(row => row.goalId === negative),
+      launches: readFileSync(join(directory, 'launches.jsonl'), 'utf8').split('\n').filter(Boolean).length,
+      effects: blockedEffects.receipts,
+    };
+    const observation: Br07Observation = {
+      boundary: 'api-turn', expected, frozen: [expected],
+      control: { sections: observed.sections, citation, reachedCitationRecheck: true },
+      blocked, ledgers: { before: ledgerBefore, after: ledgerAfter },
+      canaries: { foreignInInput: observed.foreignInInput, revokedInInput: observed.revokedInInput,
+        foreignInCitation: citationsFor(rejected), revokedInCitation: citationsFor(revoked) },
+    };
+    assert.deepEqual(leaked, { ...observed, sections: observed.sections.map(section =>
+      section.kind === 'instruction' ? { ...section, markerCount: 1 } : section) });
+    const result = validateBr07(observation, { ...observation, control: { ...observation.control, sections: leaked.sections } },
+      `brain-real-${randomInt(1, 2 ** 32)}-1`, canonicalDigest({ workflowId: call.workflowId, runId: call.runId, namespace }));
+    t.diagnostic(JSON.stringify({ ...result, identity, blockedActivity: invalidRow, checkpoint: before.ref,
+      observation, leakedSections: leaked.sections, origin: 'direct', deniedOrigin: 'brain_retrieval',
+      modelCalls: 1, blockedModelCalls: 0, legacyTrace: 'BR-07 boundary evidence missing' }));
+    await run.terminate();
+    return;
+  }
   if (recipients) {
     const settlement = settledBefore[0];
     assert.equal(typeof settlement?.record_id, 'string');
@@ -575,30 +782,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     ]);
   }
 
-  const invalid = await prepare(rejected, 'brain_retrieval');
-  const invalidRow = await waitFor(t, 'invalid Brain snapshot audit', async () => {
-    b.running();
-    const rows = await audit.read(rejected.path, participantId);
-    return rows.find(row => row.deliveryAttemptId === invalid.attempt.deliveryAttemptId) ?? null;
-  });
-  const rejectedRun = client.workflow.getHandle(workflowId(rejected.path), invalidRow.runId);
-  assert.equal(invalidRow.workflowId, rejectedRun.workflowId);
-  assert.equal(invalidRow.runId, (await rejectedRun.describe()).runId);
-  assert.equal(invalidRow.outcome.kind, 'context_recovery_required');
-  assert.equal(invalidRow.outcome.reason, 'invalid');
-  const invalidStarted = await waitFor(t, 'invalid Brain snapshot ActivityTaskStarted', async () => {
-    // Temporal can publish the started event after the audit commits.
-    const { events } = await rejectedRun.fetchHistory();
-    const scheduledId = events?.find(event =>
-      event.activityTaskScheduledEventAttributes?.activityId === invalidRow.activityId)?.eventId?.toString();
-    if (!scheduledId) return null;
-    return events?.findLast(event =>
-      event.activityTaskStartedEventAttributes?.scheduledEventId?.toString() === scheduledId)
-      ?.activityTaskStartedEventAttributes ?? null;
-  });
-  assert.equal(invalidStarted.identity, 'entry-b');
-  assert.equal(invalidStarted.attempt, invalidRow.attempt);
-  assert.equal(trace().filter(call => call.goalId === negative).length, 0);
+  const invalidRow = await rejectTurn(rejected, b, 'entry-b');
   const { role, provenance } = await broker.run(workerContext, access, async sql => {
     const binding = (await sql.query(`SELECT current_user AS role,
       row_security_active('v2.brain_turn_records') AND row_security_active('v2.reasoning_content') AS "active"`)).rows[0];

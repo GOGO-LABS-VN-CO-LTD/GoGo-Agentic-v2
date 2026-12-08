@@ -224,6 +224,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
   await negativeE2eCases(t, topology, pool, workerContext);
+  await t.test('BR-07 records the reasoning Worker api-turn boundary', st => workerEntryCase(st, topology, pool, 'br07'));
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   await t.test('#14 rejects the previous handoff recipient after production worker restart',
     st => workerEntryCase(st, topology, pool, true));

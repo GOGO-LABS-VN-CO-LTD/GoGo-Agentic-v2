@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { MockActivityEnvironment } from '@temporalio/testing';
 import { z } from 'zod';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { Collected } from '../../src/context/collection.ts';
@@ -21,6 +22,11 @@ import { parseTurn } from '../../src/reasoning/store.ts';
 import type { ReasoningStore } from '../../src/reasoning/store.ts';
 import { authenticate, dod, effectAuthority, end, epoch, evidence, gogo, hash, planAuthority, start,
   task as planTask, worker } from '../contracts/fixtures.ts';
+
+import { workflowKey } from '../../src/persistence/commands.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
+import { fixtureDeployment } from '../integration/pg-fixture.ts';
+import { integrationDeployment } from '../integration/worker-entry.ts';
 
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
@@ -276,4 +282,52 @@ void test('an injected objective cannot replace the instruction, citations or re
   assert.match(injected.instruction, /Owner-authored data/);
   assert.throws(() => evaluate({ role: 'investigator', allowed: [], scratch: EMPTY_SCRATCH, epoch: 1,
     recipient: () => worker }, { kind: 'approve', citations: [] }));
+});
+
+void test('BR-07 Worker api-turn records the evidence section at the transport', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'v2-br07-transport-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const config = join(directory, 'config.json');
+  const fixtureEnv = { WORKER_ENTRY_CONFIG: config, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/unused',
+    V2_REASONING_IDENTITY: 'entry-a' };
+  for (const key of Object.keys(fixtureEnv)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  Object.assign(process.env, fixtureEnv);
+  const goalId = 'entry-restart';
+  const text = 'The retention period requires an Owner decision.';
+  const item = readmeEvidence(text);
+  await writeFile(config, JSON.stringify({
+    directory, key: '0'.repeat(64), grants: {}, br07: { marker: text, foreign: 'BR07-FOREIGN', revoked: 'BR07-REVOKED' },
+    cases: { [goalId]: { artifact: { evidence: { ref: item.ref } }, deliveries: { 'entry-a': 'br07-test-attempt' } } },
+  }));
+  const scope = { ...gogo, productId: 'br07-worker-entry' };
+  const workflowId = opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, { scope, goalId }));
+  const environment = new MockActivityEnvironment({ workflowExecution: { workflowId, runId: 'br07-test-run' }, activityId: 'br07-test-activity' });
+  const prompt = buildReasoningPrompt('investigator', { objective }, [item], null, null);
+  assert.ok(prompt);
+  const apiTurn = integrationDeployment().reasoning.apiTurn;
+  assert.ok(apiTurn);
+  const invoke = async () => {
+    const result = await apiTurn('investigator', prompt, t.signal);
+    assert.ok(result.receipt.providerRequestId, 'real api-turn reached the worker transport');
+    return result;
+  };
+  await environment.run(invoke);
+  const trace = JSON.parse(await readFile(join(directory, 'model.jsonl'), 'utf8')) as Record<string, unknown>;
+  assert.equal(trace.activityId, 'br07-test-activity');
+  const expected = {
+    sections: [
+      { kind: 'instruction', refs: [], markerCount: 0 },
+      { kind: 'control', refs: [], markerCount: 0 },
+      { kind: 'untrusted-data', refs: [{ ref: item.ref.evidenceId, revision: item.ref.revision,
+        digest: sha256(text), span: [0, Buffer.byteLength(text)] }], markerCount: 1 },
+    ],
+    foreignInInput: 0, revokedInInput: 0,
+  };
+  assert.deepEqual(trace.br07, expected, 'worker provider trace must contain BR-07 boundary evidence');
+  assert.deepEqual(trace.leaked, {
+    ...expected, sections: [{ ...expected.sections[0], markerCount: 1 }, ...expected.sections.slice(1)],
+  });
 });

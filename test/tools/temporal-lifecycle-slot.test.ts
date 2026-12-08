@@ -27,10 +27,12 @@ const originalNames = [
   '#331 G5 rejects a different served model before candidate custody',
   '#331 G5 credential and switch refusals happen before provider start',
   '#331 G5 restart settles a retained authenticated planner response once',
+  '#374 G5 prepare grants a fresh turn to an old Goal',
+  '#381 G5 prepare resumes after pending, author and critic process deaths',
   ...[
     'critic-closed', 'critic-pass', 'critic-wrong-model', 'critic-lost', 'critic-busy',
     'critic-grant', 'critic-evidence', 'critic-kill', 'critic-objection', 'critic-publish',
-    'critic-deadline', 'critic-final-grant', 'critic-final-evidence', 'critic-cleanup-pending',
+    'critic-deadline', 'critic-window-expired', 'critic-final-grant', 'critic-final-evidence', 'critic-cleanup-pending',
     'critic-relay',
   ].map(scenario => '#332 G5 prepare through pinned shell and durable critic fences: ' + scenario),
 ];
@@ -39,7 +41,7 @@ void test('Temporal lifecycle files register each original top-level case exactl
   const script = manifest.scripts['test:temporal-lifecycle:it'];
   assert.deepEqual(policy.roster.find(entry => entry.slot === 'integration-temporal-lifecycle'), {
     slot: 'integration-temporal-lifecycle', kind: 'tap', script: 'test:temporal-lifecycle:it',
-    title: suite, minimum: 29,
+    title: suite, minimum: 32,
   });
   assert.match(script, /^V2_TEMPORAL_IT=1 /u);
   assert.match(script, / --test-concurrency=1 --test-timeout=540000 /u);

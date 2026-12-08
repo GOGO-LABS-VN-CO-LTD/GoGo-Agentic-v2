@@ -139,7 +139,16 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   for (const raw of [{ source: 'goals', row: owners[0]?.row }, ...rows]) {
     const source = reference.shape.source.parse(raw.source);
     const row = sourceRow.parse(raw.row);
+    if (source === 'pilot_planner_turns' || source === 'pilot_critic_turns') {
+      // Keep the V1 reference and digest of legacy turns stable across the additive migration.
+      if (row.attempt == null) {
+        delete row.attempt;
+        delete row.granted_at;
+        delete row.dispatch_state;
+      }
+    }
     const key = sources[source].map(column => String(keyPart.parse(row[column])));
+    if (source === 'pilot_critic_turns' && Number(row.attempt) > 1) key.push(id.parse(row.invocation_id));
     const origin = { environmentId, goalPath: path, source, key };
     refs.push({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(row), provenance: canonicalDigest(origin) });
     const bucket = buckets.get(source);
@@ -172,9 +181,9 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   const approvals = read('approvals');
   const claims = read('scheduler_claims');
   const [envelope] = read('pilot_planning_envelopes');
-  const [planner] = read('pilot_planner_turns');
+  const planner = read('pilot_planner_turns').find(turn => turn.dispatch_state !== 'absent');
   const [critique] = read('pilot_critique_runs');
-  const critics = read('pilot_critic_turns');
+  const critics = read('pilot_critic_turns').filter(turn => turn.dispatch_state !== 'absent');
   const verdicts = read('plan_critique_entries');
   const reservations = read('usage_reservations');
   const ledger = read('usage_ledger').map(row => ledgerRow.parse(row));

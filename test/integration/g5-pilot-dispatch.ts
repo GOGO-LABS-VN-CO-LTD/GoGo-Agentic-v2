@@ -362,7 +362,8 @@ export const pilotCriticCases = {
   'critic-kill': ['kill', 'pilot_planning_disabled', 1, 1, 1, 0],
   'critic-objection': ['objection', 'plan_critique', 4, 4, 4, 0],
   'critic-publish': ['publish', 'pilot_planning_disabled', 4, 4, 4, 0],
-  'critic-deadline': ['deadline', 'pilot_planning_deadline', 1, 1, 1, 0],
+  'critic-deadline': ['deadline', '', 4, 4, 4, 0],
+  'critic-window-expired': ['window-expired', 'plan_critique', 1, 1, 1, 1],
   'critic-final-grant': ['final-grant', 'pilot_planning_grant', 1, 2, 1, 0],
   'critic-final-evidence': ['final-evidence', 'plan_critique', 1, 2, 1, 0],
   'critic-cleanup-pending': ['cleanup-pending', 'plan_critique', 1, 0, 0, 0],
@@ -734,7 +735,7 @@ export function assertPilotWindowPrepare(result: unknown, window: string, otherW
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number], production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -824,7 +825,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const nextRunId = runId + '-next';
     const nextPath = pilotPlanPath(config, nextRunId);
     const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
-    const critic = planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
+    const critic = planner === 'resume' || planner === 'old-goal' ? pilotCriticCases['critic-pass']
+      : planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
     if (planner || admission) {
       const tool = { kind: 'tool', scope: config.scope, resourceId: 'reasoning-launcher-openrouter' } as const;
@@ -1121,8 +1123,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
       if (admission || (planner && await pilotPlannerModuleAvailable())) {
         const now = await dbTime();
-        await provisionPilotPlanningWindow(admin, config, { ...windowTerms(runWindow, now - 60_000, now + 600_000, critic || admission ? 5 : 1),
-          openRouterCapMicros: micros });
+        await provisionPilotPlanningWindow(admin, config, { ...windowTerms(runWindow, now - 60_000, now + (critic?.[0] === 'window-expired' ? 75_000 : 600_000),
+          planner === 'resume' ? 6 : critic || admission ? 5 : 1),
+          openRouterCapMicros: planner === 'resume' ? 2 * micros : micros });
       }
 
       const saveHostFile = async (name: string, content: string | Buffer) => realpath(await files.file(name, content));
@@ -1324,6 +1327,79 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await query(`CREATE TRIGGER test_fail_critic_readback BEFORE UPDATE ON v2.pilot_critic_turns
             FOR EACH ROW WHEN (NEW.observation IS NOT NULL) EXECUTE FUNCTION public.test_fail_critic_readback()`, []);
         }
+        if (planner === 'old-goal') {
+          assert.match(String(await prepare({ G5_TEST_PLANNER_CLOSED: '1' })), /BLOCKED pilot_planning_disabled/u);
+          assert.equal(requests.length, 0);
+          const creation = z.object({ age: z.number() }).parse((await query(`SELECT extract(epoch FROM (clock_timestamp()
+            - (body->>'occurredAt')::timestamptz))::float8 AS age
+            FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,1)`, keys.slice(0, 2))).rows[0]);
+          await delay(Math.max(0, 181_000 - creation.age * 1000), undefined, { signal: t.signal });
+        }
+        if (planner === 'resume') {
+          const turns = async () => (await query(`SELECT invocation_id,dispatch_state,author FROM v2.pilot_planner_turns
+            WHERE (scope_id,goal_id)=($1,$2) ORDER BY attempt`, keys.slice(0, 2))).rows;
+          const settled = async () => (await query(`SELECT slot,c.invocation_id FROM v2.pilot_critic_turns c
+            JOIN v2.usage_ledger u USING (scope_id,invocation_id)
+            WHERE c.scope_id=$1 AND u.kind='settlement' ORDER BY c.started_at`, [key])).rows;
+          const crash = async (stage: string) => {
+            await assert.rejects(invoke([], { ...settings, G5_TEST_PLANNING_CRASH: stage }, 'prepare'), { signal: 'SIGKILL' });
+          };
+          await crash('pending');
+          assert.equal(requests.length, 0);
+          const [pending] = await turns();
+          assert.ok(pending);
+          assert.equal(pending.dispatch_state, 'pending');
+          await query(`UPDATE v2.pilot_planner_turns
+            SET granted_at=granted_at-interval '181 seconds', started_at=started_at-interval '181 seconds',
+              lease_expires_at=lease_expires_at-interval '181 seconds'
+            WHERE (scope_id,goal_id,invocation_id)=($1,$2,$3)`, [...keys.slice(0, 2), pending.invocation_id]);
+          const workflow = async () => (await query(`SELECT workflow_key,workflow_lineage FROM v2.goal_heads
+            WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2))).rows;
+          const originalWorkflow = await workflow();
+          await Promise.all([crash('author'), crash('author')]);
+          assert.equal(requests.length, 1);
+          const [absent, author] = await turns();
+          assert.equal(absent?.invocation_id, pending?.invocation_id);
+          assert.equal(absent?.dispatch_state, 'absent');
+          assert.notEqual(author?.invocation_id, pending.invocation_id);
+          assert.deepEqual((await query(`SELECT r.invocation_id, r.window_id, u.body->>'outcome' AS outcome
+            FROM v2.g3_reservations r JOIN v2.usage_ledger u USING (scope_id,invocation_id)
+            WHERE r.scope_id=$1 AND u.kind='settlement' ORDER BY r.invocation_id`, [key])).rows,
+          [absent, author].map((turn, index) => ({
+            invocation_id: turn?.invocation_id, window_id: runWindow, outcome: index === 0 ? 'failed' : 'succeeded',
+          })).sort((a, b) => String(a.invocation_id).localeCompare(String(b.invocation_id))));
+          const { planDigest } = z.object({ planDigest: digest }).parse(author?.author);
+          assert.equal((await settled()).length, 0);
+          await crash('first-critic');
+          const first = await settled();
+          assert.deepEqual(first.map(row => row.slot), ['ba']);
+          await crash('last-critic');
+          const all = await settled();
+          assert.deepEqual(all.map(row => row.slot), ['ba', 'architecture', 'qa', 'security']);
+          assert.deepEqual(all[0], first[0]);
+          assert.equal((await counts())?.plans, 0);
+          const receipts = await Promise.all([prepare(), prepare()]);
+          for (const result of receipts) assert.partialDeepStrictEqual(receipt.parse(result), { planDigest });
+          assert.deepEqual(requestIdentity.parse(receipts[0]), requestIdentity.parse(receipts[1]));
+          assert.deepEqual(await settled(), all);
+          assert.deepEqual(await workflow(), originalWorkflow);
+          assert.equal(requests.length, 1);
+          assert.equal(await readFile(settings.G5_TEST_PILOT_CRITIC_TRACE!, 'utf8'), 'ba\narchitecture\nqa\nsecurity\n');
+          assert.deepEqual((await query(`SELECT kind,count(*)::int FROM v2.usage_ledger
+            WHERE scope_id=$1 GROUP BY kind ORDER BY kind`, [key])).rows,
+          [{ kind: 'reservation', count: 6 }, { kind: 'settlement', count: 6 }]);
+          assert.equal((await counts())?.plans, 1);
+          assert.equal((await query(`SELECT 1 FROM v2.inbox WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='2'`,
+            keys.slice(0, 2))).rowCount, 1);
+          const connection = await Connection.connect({ address: temporal.frontendAddress });
+          try {
+            const history = await new Client({ connection, namespace }).workflow
+              .getHandle(opaqueWorkflowId(workflowKey(config.environmentId, goalPath))).fetchHistory();
+            assert.ok(history.events?.some(event => event.workflowExecutionStartedEventAttributes));
+            assert.ok(history.events?.some(event => event.workflowTaskCompletedEventAttributes));
+          } finally { await connection.close(); }
+          return;
+        }
         let result = await prepare(critic?.[0] === 'relay' ? { G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'missing-inbox') } : {});
         assert.equal(requests.length, 1, 'First prepare result: ' + String(result));
         if (planner === 'observed') {
@@ -1337,7 +1413,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(requests.length, 1);
         }
         assert.ok(!String(result).includes(canary));
-        assert.deepEqual(await counts(), { goals: 1, plans: critic?.[0] === 'pass' ? 1 : 0, approvals: 0, claims: 0, builder_grants: 2 },
+        assert.deepEqual(await counts(), { goals: 1, plans: critic?.[1] === '' ? 1 : 0, approvals: 0, claims: 0, builder_grants: 2 },
           String(result));
         assert.deepEqual((await query(`SELECT h.admission_open,
           (SELECT count(*)::int FROM v2.executions e WHERE (e.scope_id,e.goal_id)=(h.scope_id,h.goal_id)) AS executions
@@ -1351,6 +1427,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.equal(request.model, 'openai/gpt-6.2-astra');
         const turn = (await query('SELECT * FROM v2.pilot_planner_turns WHERE scope_id=$1 AND goal_id=$2', keys.slice(0, 2))).rows[0]!;
         assert.equal(typeof turn.invocation_id, 'string');
+        if (planner === 'old-goal') {
+          assert.ok(turn.granted_at instanceof Date && turn.lease_expires_at instanceof Date);
+          const leaseMs = turn.lease_expires_at.getTime() - turn.granted_at.getTime();
+          assert.ok(leaseMs > 0 && leaseMs <= 180_000);
+          assert.equal(turn.dispatch_state, 'dispatched');
+        }
         const readLedger = async () => (await query(`SELECT kind,body FROM v2.usage_ledger
           WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`, [key, turn.invocation_id])).rows;
         const ledger = await readLedger();
@@ -1406,7 +1488,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const turns = mode === 'final-grant' || mode === 'final-evidence' ? 2 : starts;
           assert.deepEqual(effects.rows, [{ turns, charges, verdicts, notices, reservations: turns }], String(result));
           assert.deepEqual(effects.trace.trim().split('\n').filter(Boolean), ['ba', 'architecture', 'qa', 'security'].slice(0, starts));
-          if (mode === 'pass') {
+          if (mode === 'pass' || mode === 'deadline') {
             assert.deepEqual(await prepare(), result);
             const head = (await query('SELECT workflow_phase,admission_open FROM v2.goal_heads WHERE scope_id=$1', [key])).rows;
             assert.deepEqual(head, [{ workflow_phase: 'awaiting_approval', admission_open: false }]);

@@ -89,19 +89,22 @@ void test('PostgreSQL A registers #391 exactly once in the Linux admission guest
   assert.equal(cases.length, process.platform === 'linux' ? 1 : 0);
 });
 
-void test('#378 is a direct PostgreSQL A case with matching trusted-admission observation', () => {
+void test('Checkpoint cases run once in PostgreSQL A with matching trusted-admission observation', () => {
   // The containing suite is skipped when listing cases without Docker.
-  const label = '#378 verifiable pilot run checkpoints through Goal CLI';
+  const labels = [
+    '#378 verifiable pilot run checkpoints through Goal CLI',
+    '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
+  ];
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
     const entry = scripts[shard.script]?.split(' ').at(-1);
     assert.ok(entry);
     const source = readFileSync(new URL(entry, root), 'utf8');
-    const count = [...source.matchAll(/await t\.test\('([^']+)'/g)].filter(([, name]) => name === label).length;
+    const cases = [...source.matchAll(/await t\.test\('([^']+)'/g)].map(([, name]) => name);
     const gate = policy.roster.find(candidate => candidate.slot === shard.name);
     assert.ok(gate?.kind === 'tap');
     assert.deepEqual([gate.script, gate.title, gate.minimum], [shard.script, shard.title, shard.minimum]);
-    return Array<string>(count).fill(shard.name);
+    return cases.filter(name => labels.some(label => label === name)).map(name => [name, shard.name]);
   });
-  assert.deepEqual(registrations, ['integration-postgres-a']);
+  assert.deepEqual(registrations, labels.map(label => [label, 'integration-postgres-a']));
 });

@@ -23,7 +23,6 @@ export type PilotPlanRequest = {
   envelope: PilotEnvelope;
   revision: number;
   signal: AbortSignal;
-  deadline?: number;
   workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
 };
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;

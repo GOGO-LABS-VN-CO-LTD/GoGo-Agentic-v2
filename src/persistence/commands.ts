@@ -205,7 +205,7 @@ const ProjectedWait = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
 
-const HeadSchema = z.object({
+export const HeadSchema = z.object({
   revision: z.coerce.number().pipe(revision), sequence: z.coerce.number().pipe(revision),
   scope_epoch: z.coerce.number().pipe(revision), plan_id: id.nullable(), admission_open: z.boolean(),
   workflow_key: digest.nullish(), workflow_lineage: z.uuid().nullish(), workflow_phase: z.string().nullish(),

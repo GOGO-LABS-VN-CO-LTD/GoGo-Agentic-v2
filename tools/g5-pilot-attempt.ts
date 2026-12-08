@@ -327,7 +327,7 @@ async function checkHandoffDirectory(settings: Settings, file: string) {
   return path;
 }
 
-// The caller holds the per-Goal advisory lock across prepare and publish.
+// Concurrent callers can assemble the same candidate. Link it atomically after validation.
 export async function preparedPilotCandidate(settings: Settings, goalId: string, build: () => Promise<PlanCandidate>,
   validate: (candidate: PlanCandidate) => Promise<PlanCandidate>) {
   const directory = join(settings.tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(goalId));
@@ -342,7 +342,14 @@ export async function preparedPilotCandidate(settings: Settings, goalId: string,
   const saved = await read();
   if (saved) return saved;
   const candidate = await build();
-  await writeOnce(directory, path, candidate.canonicalBytes, bytes => String(bytes));
+  const temporary = path + '.' + randomUUID();
+  try {
+    await writeFile(temporary, candidate.canonicalBytes, { flag: 'wx', mode: 0o600, flush: true });
+    try { await link(temporary, path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  } finally { await rm(temporary, { force: true }); }
+  const parent = await open(directory, constants.O_RDONLY);
+  try { await parent.sync(); } finally { await parent.close(); }
   const recorded = await read();
   requirePilot(recorded?.digest === candidate.digest, 'plan_candidate_custody');
   return recorded;

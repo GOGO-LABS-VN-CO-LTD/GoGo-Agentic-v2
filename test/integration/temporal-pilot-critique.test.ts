@@ -6,3 +6,7 @@ for (const scenario of Object.keys(pilotCriticCases) as (keyof typeof pilotCriti
     skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
   }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, scenario));
 }
+
+void test('#381 G5 prepare resumes after pending, author and critic process deaths', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'resume'));

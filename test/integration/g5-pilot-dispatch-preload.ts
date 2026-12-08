@@ -19,14 +19,20 @@ if (isMainThread) {
     process.once('beforeExit', () => { void provision.end(); });
     const reservationWindow = process.env.G5_TEST_RESERVATION_WINDOW;
     const crossWindow = process.env.G5_TEST_CROSS_WINDOW;
-    if (crossWindow) {
+    const crash = process.env.G5_TEST_PLANNING_CRASH;
+    if (crossWindow || crash === 'pending') {
       const { mock } = await import('node:test');
       const effects = await import('../../src/persistence/effects.ts');
-      const admin = postgresPool((await readFile(process.env.G5_TEST_RESERVATION_ADMIN_DSN_FILE!, 'utf8')).trim(), 1,
+      const admin = crossWindow && postgresPool((await readFile(process.env.G5_TEST_RESERVATION_ADMIN_DSN_FILE!, 'utf8')).trim(), 1,
         { allowExitOnIdle: true });
-      process.once('beforeExit', () => { void admin.end(); });
+      process.once('beforeExit', () => { if (admin) void admin.end(); });
       mock.module(new URL('../../src/persistence/effects.ts', import.meta.url).href, {
         namedExports: { ...effects, async startPilotPlanner(input: Parameters<typeof effects.startPilotPlanner>[0]) {
+          if (!crossWindow || !admin) {
+            await effects.startPilotPlanner(input);
+            process.kill(process.pid, 'SIGKILL');
+            throw new Error('fixture_process_survived');
+          }
           assert.equal(input.window, reservationWindow);
           await assert.rejects(effects.startPilotPlanner({ ...input, window: crossWindow }),
             { message: 'pilot_planner_envelope_changed' });
@@ -67,7 +73,8 @@ if (isMainThread) {
         },
         notify: (event: import('../../src/entry/g5-pilot-critique.ts').PilotCriticNotice) => host.custody!.notify(event),
         async prepare(_context: import('../../src/contracts/identity.ts').TenantContext,
-          request: import('../../src/planning/critique.ts').CritiqueRequest) {
+          request: import('../../src/planning/critique.ts').CritiqueRequest, _prompt: string, signal: AbortSignal) {
+          if (crash === 'first-critic' && request.slot === 'architecture') process.kill(process.pid, 'SIGKILL');
           if (mode === 'busy' || mode === 'relay') throw new PilotCriticUnavailable('provider_busy');
           if (request.slot === 'architecture' && mode === 'grant') {
             await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
@@ -77,14 +84,21 @@ if (isMainThread) {
             await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.source_acl SET export_allowed=false
               WHERE scope_id=$1 AND brain_id='g5-pilot-planning'`, [scopeKey(host.scope)]));
           }
+          if (request.slot === 'architecture' && mode === 'window-expired') {
+            const { setTimeout } = await import('node:timers/promises');
+            const { rows: [window] } = await withConnection(fixtureAdmin, sql => sql.query(`SELECT
+              (extract(epoch FROM (ends_at - clock_timestamp())) * 1000)::float8 AS remaining_ms
+              FROM v2.reasoning_windows WHERE scope_id=$1 AND lane='g3'`, [scopeKey(host.scope)]));
+            assert.ok(window && typeof window.remaining_ms === 'number');
+            await setTimeout(Math.max(0, Math.ceil(window.remaining_ms)) + 100, undefined, { signal });
+          }
           if (request.slot === 'architecture' && mode === 'deadline') {
             await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.pilot_critique_runs SET deadline=clock_timestamp()-interval '1 second'
               WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(host.scope), host.plan.goalId]));
           }
           let started = false;
           return {
-            async start(fence: import('../../src/persistence/effects.ts').EffectFenceToken &
-              { checkLease(signal: AbortSignal): Promise<void> }, signal: AbortSignal) {
+            async start(fence: Parameters<import('../../src/launcher/docker.ts').PreparedLaunch['start']>[0], lifetime: AbortSignal) {
               if (request.slot === 'architecture' && mode === 'final-grant') {
                 await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.grant_epochs SET revoke_epoch=revoke_epoch+1
                   WHERE scope_id=$1 AND grant_id='pilot-critic'`, [scopeKey(host.scope)]));
@@ -93,7 +107,8 @@ if (isMainThread) {
                 await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.source_acl SET export_allowed=false
                   WHERE scope_id=$1 AND brain_id='g5-pilot-planning'`, [scopeKey(host.scope)]));
               }
-              await fence.checkLease(signal);
+              await fence.checkLease(lifetime);
+              await fence.beforeDispatch?.(lifetime);
               started = true;
               await appendFile(trace, request.slot + '\n', { mode: 0o600 });
               const citations = request.evidence.map(evidence => evidence.ref);
@@ -139,6 +154,22 @@ if (isMainThread) {
           return fetch(loopback, init);
         });
       });
+      if (crash === 'author') {
+        const build = planning.planCandidate;
+        planning.planCandidate = async (context, request) => {
+          const saved = await build(context, request);
+          process.kill(process.pid, 'SIGKILL');
+          return saved;
+        };
+      }
+      if (crash === 'last-critic') {
+        const verify = planning.beforePublish;
+        assert.ok(verify);
+        planning.beforePublish = async request => {
+          await verify(request);
+          process.kill(process.pid, 'SIGKILL');
+        };
+      }
       if (process.env.G5_TEST_PLANNER_CRITIQUE === '1') {
         const { confirmedCritique } = await import('../fixtures/critique.ts');
         if (!planning.critique) throw new Error('missing_fixture_critique');

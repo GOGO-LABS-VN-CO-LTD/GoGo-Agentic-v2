@@ -14,7 +14,7 @@ import {
 import type {
   AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest,
 } from '../contracts/policy.ts';
-import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
+import { DomainDenial, deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
 import { DenialSchema, genesis, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
 import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
@@ -63,6 +63,7 @@ type PolicyChecks = {
   // S4 supplies the existing, operation-specific SQL proof on this same transaction.
   load?: (sql: Sql, request: PolicyRequest, snapshot: Pick<PolicyAuthority, 'now' | 'epoch'>) => Promise<OperationFacts>;
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
+  beforeCommandReceipt?: () => Promise<void>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
   commandReplay?: { requestHash: string };
   brainRead?: BrainInvocation;
@@ -206,6 +207,7 @@ export class PolicyGate {
       if (linked.rows[0]?.linked !== true) return reject(refusal(decision, 'policy_command_receipt_mismatch'));
       return Object.freeze(decision);
     }
+    if (decision.binding.kind === 'command') await checks.beforeCommandReceipt?.();
 
     const grant = decision.grant && { ...decision.grant, scopeId: scopeKey(request.resource.scope) };
     const checkedRequest = row.operationId === 'goal.redrive' || row.operationId === 'replan.record_owner_evidence'
@@ -226,6 +228,11 @@ export class PolicyGate {
       }
     } catch (error) {
       if (databaseRefusal(error)) return reject(refusal(decision, 'policy_sql_recheck_denied'));
+      if (decision.binding.kind === 'command' && error instanceof Error
+          && 'code' in error && error.code === '23505'
+          && 'constraint' in error && error.constraint === 'one_policy_allow_per_command') {
+        return rollbackWith(sql, new DomainDenial('command_id_conflict'));
+      }
       return rollbackWith(sql, new Error('policy_receipt_unavailable'), () => {
         this.signal('policy_receipt_unavailable', decision.decisionId);
         return Promise.resolve();

@@ -34,12 +34,16 @@ export function attemptCancellation(request: ExecutionRequest, target: PublishTa
     'SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 ' + (owner ? 'FOR UPDATE' : 'FOR SHARE'), goal);
   const claimKeys = [...keys.slice(0, 4), claimRequestId, requestDigest, path.executionRunId,
     attemptId, leaseId, leaseEpoch, worktreeId];
+  const proveStop = (stopDigest: string) => {
+    const attestation = attestStop?.(requestDigest, stopDigest);
+    return attestation && { digest: stopDigest, attestation };
+  };
   const reconcileClaim = async (sql: Sql, verifiedStop?: string) => {
-    const attestation = verifiedStop && attestStop?.(requestDigest, verifiedStop);
-    if (verifiedStop && !attestation) throw new Error('scheduler_stop_authority_unavailable');
+    const proof = verifiedStop && proveStop(verifiedStop);
+    if (verifiedStop && !proof) throw new Error('scheduler_stop_authority_unavailable');
     const { rows: [row] } = await sql.query(
       'SELECT v2.reconcile_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS reconciled',
-      [...claimKeys, verifiedStop ?? null, attestation ?? null]);
+      [...claimKeys, verifiedStop ?? null, proof ? proof.attestation : null]);
     if (verifiedStop && row?.reconciled !== true) throw new Error('scheduler_stop_evidence_denied');
   };
   const read = async (sql: Sql) => {
@@ -81,6 +85,7 @@ export function attemptCancellation(request: ExecutionRequest, target: PublishTa
       return row?.bound === true;
     },
     reconcileClaim,
+    proveStop,
     async blocksMutation(this: void, sql: Sql) {
       return await read(sql) !== undefined;
     },

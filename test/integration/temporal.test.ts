@@ -197,6 +197,13 @@ void test('#382 Temporal replacement worker recovers claim and custody receipts'
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
 }, t => g5PilotAdmissionCase(t, 'claim-successor-restart'));
 
+void test('#384 G5 terminal policy projects abandon and cancellation through the Goal worker', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
+}, async t => {
+  await t.test('Owner abandons pending work with a durable reason', st => g5PilotAdmissionCase(st, 'terminal-abandon'));
+  await t.test('Owner cancellation wins over late resume', st => g5PilotAdmissionCase(st, 'terminal-cancel'));
+});
+
 void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, true));

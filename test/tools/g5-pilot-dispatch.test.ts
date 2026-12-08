@@ -401,75 +401,129 @@ void test('receipt and reconcile still check stored evidence after main advances
   }
 });
 
-void test('0056 reads back an attempt published under 0055 using the original claim', async t => {
-  const pilot = fixture(t, 'ordered');
-  await pilot.claim();
-  const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
-  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
-  const legacyId = (kind: string) => canonicalDigest({ task: taskPath, kind: 'g5-pilot-' + kind });
-  const { claimRequestId, ...fields } = manifest.request;
-  assert.ok(claimRequestId);
-  const request = { ...fields, version: 1, path: { ...taskPath, executionRunId: legacyId('run') }, invocationId: legacyId('invocation'),
-    attemptId: legacyId('attempt'), reservationId: legacyId('reservation'), leaseId: legacyId('lease') };
-  const legacyDir = join(root, 'g5-attempts', path.goalId);
-  mkdirSync(legacyDir, { mode: 0o700 });
-  t.after(() => rmSync(legacyDir, { recursive: true, force: true }));
-  writeFileSync(join(legacyDir, 'manifest.json'), JSON.stringify({ ...manifest, request }), { mode: 0o600 });
-  writeFileSync(join(legacyDir, 'request.json'), JSON.stringify(request), { mode: 0o600 });
-  assert.equal(ExecutionRequestSchema.safeParse(request).success, false);
-  pilot.restoreLegacyClaim();
+for (const [scenario, title] of [
+  ['legacy', '0056 reads back an attempt published under 0055 using the original claim'],
+  ['confirmed', '#384 reconcile CLI adopts the confirmed PR when the SQLite receipt is missing'],
+  ['push', '#384 reconcile CLI records a matching push with the pull still pending'],
+  ['absent', '#384 reconcile CLI proves absence after SQLite prepare without a PG delivery'],
+  ['discarded', '#384 reconcile CLI uses the preserved binding of a discarded SQLite prepare'],
+] as const) {
+  void test(title, async t => {
+    const legacy = scenario === 'legacy';
+    const absent = scenario === 'absent' || scenario === 'discarded';
+    const pending = scenario === 'push';
+    const pilot = fixture(t, 'ordered');
+    await pilot.claim();
+    const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
+    const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+    const legacyId = (kind: string) => canonicalDigest({ task: taskPath, kind: 'g5-pilot-' + kind });
+    const { claimRequestId, ...fields } = manifest.request;
+    assert.ok(claimRequestId);
+    const request = legacy ? { ...fields, version: 1, path: { ...taskPath, executionRunId: legacyId('run') }, invocationId: legacyId('invocation'),
+      attemptId: legacyId('attempt'), reservationId: legacyId('reservation'), leaseId: legacyId('lease') } : manifest.request;
+    const requestId = legacy ? legacyRequestId : claimRequestId;
+    if (legacy) {
+      const legacyDir = join(root, 'g5-attempts', path.goalId);
+      mkdirSync(legacyDir, { mode: 0o700 });
+      t.after(() => rmSync(legacyDir, { recursive: true, force: true }));
+      writeFileSync(join(legacyDir, 'manifest.json'), JSON.stringify({ ...manifest, request }), { mode: 0o600 });
+      writeFileSync(join(legacyDir, 'request.json'), JSON.stringify(request), { mode: 0o600 });
+      assert.equal(ExecutionRequestSchema.safeParse(request).success, false);
+      pilot.restoreLegacyClaim();
+    }
 
-  const { invocationId, attemptId, sessionId, leaseId, leaseEpoch, worktreeId, provider } = request;
-  const { credentialRef, canonicalRef, baseOid, allowedPathsDigest } = manifest.workspace;
-  const { queueId, hostId, bootId, daemonId } = attempt;
-  const slotNonce = randomUUID();
-  const containerId = 'c'.repeat(64);
-  const identity = { version: 1, path: request.path, provider, slotNonce, invocationId, attemptId, sessionId, hostId,
-    bootId, daemonId, containerId, imageId: 'sha256:' + 'a'.repeat(64), startedAt: start, pid: 1, pgid: 1, processStart: '1' };
-  const observation = { attemptId, slotNonce, daemonId, containerId, exited: true, removed: true, everStarted: true,
-    exitCode: 0, hostProcesses: 0 };
-  const stop = { version: 1, outcome: 'verified_stopped', identity, requestedSignal: 'none', signalDelivery: 'not_requested',
-    killed: false, observation, evidence: stopEvidence(observation), recordedAt: now };
-  mkdirSync(attempt.inventoryRoot, { recursive: true, mode: 0o700 });
-  const record = join(attempt.inventoryRoot, slotNonce + '.json');
-  t.after(() => rmSync(record, { force: true }));
-  writeFileSync(record, JSON.stringify({ version: 1, slotNonce, phase: 'released', path: request.path, provider,
-    tenant: canonicalDigest(gogo), request: invocationId, attemptId, invocationId, sessionId, hostId, bootId, daemonId,
-    containerName: 'g5-' + slotNonce, containerId, identity, stop, updatedAt: now, exitObserved: null, startDispatched: true }),
-  { mode: 0o600 });
+    const { invocationId, attemptId, sessionId, leaseId, leaseEpoch, worktreeId, provider } = request;
+    const { credentialRef, canonicalRef, baseOid, allowedPathsDigest } = manifest.workspace;
+    const { queueId, hostId, bootId, daemonId } = attempt;
+    const slotNonce = randomUUID();
+    const containerId = 'c'.repeat(64);
+    const identity = { version: 1, path: request.path, provider, slotNonce, invocationId, attemptId, sessionId, hostId,
+      bootId, daemonId, containerId, imageId: 'sha256:' + 'a'.repeat(64), startedAt: start, pid: 1, pgid: 1, processStart: '1' };
+    const observation = { attemptId, slotNonce, daemonId, containerId, exited: true, removed: true, everStarted: true,
+      exitCode: 0, hostProcesses: 0 };
+    const stop = { version: 1, outcome: 'verified_stopped', identity, requestedSignal: 'none', signalDelivery: 'not_requested',
+      killed: false, observation, evidence: stopEvidence(observation), recordedAt: now };
+    mkdirSync(attempt.inventoryRoot, { recursive: true, mode: 0o700 });
+    const record = join(attempt.inventoryRoot, slotNonce + '.json');
+    t.after(() => rmSync(record, { force: true }));
+    writeFileSync(record, JSON.stringify({ version: 1, slotNonce, phase: 'released', path: request.path, provider,
+      tenant: canonicalDigest(gogo), request: invocationId, attemptId, invocationId, sessionId, hostId, bootId, daemonId,
+      containerName: 'g5-' + slotNonce, containerId, identity, stop, updatedAt: now, exitObserved: null, startDispatched: true }),
+    { mode: 0o600 });
 
-  const sha = 'b'.repeat(40);
-  const binding = { version: 1 as const, path: request.path, repositoryId, canonicalRef, baseOid, queueId, worktreeId, sessionId,
-    credentialRef, leaseId, leaseEpoch, allowedPathsDigest };
-  const worktreeRoot = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(gogo, binding).worktreeRoot;
-  const intent = canonicalDigest({ write, target: pilotTarget, binding, attemptId });
-  const publishKey = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
-  const published = { status: 'published', number: 1, url: 'https://example.invalid/pull/1', sha };
-  const ledger = new DatabaseSync(attempt.ledgerPath);
-  try {
-    ledger.exec('CREATE TABLE g5_publish (key TEXT PRIMARY KEY, prepared TEXT, receipt TEXT)');
-    ledger.prepare('INSERT INTO g5_publish VALUES (?, ?, ?)').run(publishKey,
-      JSON.stringify({ intent, root: worktreeRoot, sha, stop }), JSON.stringify(published));
-  } finally { ledger.close(); }
-  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+    const sha = 'b'.repeat(40);
+    const binding = { version: 1 as const, path: request.path, repositoryId, canonicalRef, baseOid, queueId, worktreeId, sessionId,
+      credentialRef, leaseId, leaseEpoch, allowedPathsDigest };
+    const worktreeRoot = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(gogo, binding).worktreeRoot;
+    const intent = canonicalDigest({ write, target: pilotTarget, binding, attemptId });
+    const publishKey = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
+    const published = { status: 'published', number: 1, url: 'https://example.invalid/pull/1', sha };
+    const ledger = new DatabaseSync(attempt.ledgerPath);
+    try {
+      ledger.exec(`CREATE TABLE g5_publish (key TEXT PRIMARY KEY, prepared TEXT, receipt TEXT${legacy ? '' :
+        `, push_dispatched INTEGER NOT NULL DEFAULT ${Number(!absent)}, pull_dispatched INTEGER NOT NULL DEFAULT ${Number(!absent && !pending)}`})`);
+      const prepared = scenario === 'discarded' ? { intent, status: 'discarded' } : { intent, root: worktreeRoot, sha, stop };
+      ledger.prepare('INSERT INTO g5_publish (key, prepared, receipt) VALUES (?, ?, ?)').run(publishKey,
+        JSON.stringify(prepared), legacy ? JSON.stringify(published) : null);
+    } finally { ledger.close(); }
+    t.after(() => rmSync(attempt.ledgerPath, { force: true }));
 
-  pilot.receiptRows.set('executions', { body: { version: 1, path: request.path, agentId: manifest.agentId,
-    planDigest: request.planDigest, scopeEpoch: epoch, leaseEpoch, state: 'succeeded', sessionId,
-    isolation: { version: 1, scope: gogo, queueId, credentialId: credentialRef, repositoryId, worktreeId, leaseId },
-    invocationId, fixRoundId: null, requestedModel: model, servedModel: model } });
-  pilot.receiptRows.set('leases', { state: 'released', launch_intent: attemptId, launch_started: true,
-    body: { version: 1, path: request.path, leaseId, holder: worker, worktreeId, epoch: leaseEpoch, scopeEpoch: epoch,
-      state: 'released', acquiredAt: start, expiresAt: now } });
-  pilot.receiptRows.set('delivery_attempts', { lease_id: leaseId, lease_epoch: leaseEpoch, action_id: publishKey,
-    attempt_id: attemptId, status: 'confirmed', evidence_digest: canonicalDigest(published),
-    body: { version: 1, kind: 'g5_publish', intent, sha } });
+    pilot.receiptRows.set('executions', { body: { version: 1, path: request.path, agentId: manifest.agentId,
+      planDigest: request.planDigest, scopeEpoch: epoch, leaseEpoch, state: 'succeeded', sessionId,
+      isolation: { version: 1, scope: gogo, queueId, credentialId: credentialRef, repositoryId, worktreeId, leaseId },
+      invocationId, fixRoundId: null, requestedModel: model, servedModel: model } });
+    const leaseState = pending ? 'held' : 'released';
+    pilot.receiptRows.set('leases', { state: leaseState, launch_intent: attemptId, launch_started: true,
+      body: { version: 1, path: request.path, leaseId, holder: worker, worktreeId, epoch: leaseEpoch, scopeEpoch: epoch,
+        state: leaseState, acquiredAt: start, expiresAt: now } });
+    if (!absent) pilot.receiptRows.set('delivery_attempts', { lease_id: leaseId, lease_epoch: leaseEpoch, action_id: publishKey,
+      attempt_id: attemptId, status: pending ? null : 'confirmed', evidence_digest: canonicalDigest(published),
+      body: { version: 1, kind: 'g5_publish', intent, sha } });
 
-  const receipt = await pilot.attemptFor(legacyRequestId, 'receipt') as Record<string, unknown>;
-  assert.partialDeepStrictEqual(receipt, { path: request.path, attemptId, leaseId, preparedSha: sha, published });
-  assert.deepEqual(await pilot.attemptFor(legacyRequestId, 'reconcile'), { ...receipt, ref: 'refs/heads/g5/' + publishKey });
-  await assert.rejects(pilot.attemptFor('wrong-claim-id', 'receipt'), blocked('attempt_export_required'));
-  await assert.rejects(pilot.attemptFor(legacyRequestId, 'attest', now), blocked('attempt_export_required'));
-});
+    if (absent || pending) {
+      let observations = 0;
+      pilot.remoteState(absent ? 'absent' : 'push');
+      if (pending) pilot.receiptRows.set('g5_publish_dispatches', { marker: true });
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _options: unknown, work: (sql: Sql) => Promise<unknown>) => work({
+        query(statement: string, parameters?: unknown[]) {
+          const answer = (rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
+          if (statement.includes('FROM v2.goal_heads')) return answer([{}]);
+          if (statement.includes('FROM v2.scheduler_claims')) return answer([{ disposition: 'leased', verified_stop_digest: intent }]);
+          if (statement.includes('FROM v2.leases')) return answer([{ state: leaseState }]);
+          if (statement.includes('FROM v2.delivery_attempts d')) return answer(pending ? [{}] : []);
+          if (statement.includes('FROM v2.effect_receipts')) return answer([]);
+          const table = pending ? 'g5_publish_push_readbacks' : 'g5_publish_absences';
+          assert.ok(statement.includes('INSERT INTO v2.' + table), statement);
+          assert.equal(parameters?.[6], attemptId);
+          observations++;
+          return answer([]);
+        },
+      }));
+      assert.partialDeepStrictEqual(await pilot.attemptFor(requestId, 'reconcile'), { status: pending ? 'pull_pending' : 'absent' });
+      assert.equal(observations, 1);
+      return;
+    }
+
+    if (!legacy) {
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _options: unknown, work: (sql: Sql) => Promise<unknown>) => work({
+        query(statement: string, parameters?: unknown[]) {
+          assert.match(statement, /v2.attest_g5_readback/u);
+          assert.equal(parameters?.[4], publishKey);
+          assert.equal(parameters?.[5], canonicalDigest(published));
+          return Promise.resolve({ rows: [{ completed: true }], rowCount: 1 });
+        },
+      }));
+      assert.partialDeepStrictEqual(await pilot.attemptFor(requestId, 'reconcile'),
+        { path: request.path, attemptId, leaseId, preparedSha: sha, published, ref: 'refs/heads/g5/' + publishKey });
+      return;
+    }
+    const receipt = await pilot.attemptFor(requestId, 'receipt') as Record<string, unknown>;
+    assert.partialDeepStrictEqual(receipt, { path: request.path, attemptId, leaseId, preparedSha: sha, published });
+    assert.deepEqual(await pilot.attemptFor(requestId, 'reconcile'), { ...receipt, ref: 'refs/heads/g5/' + publishKey });
+    await assert.rejects(pilot.attemptFor('wrong-claim-id', 'receipt'), blocked('attempt_export_required'));
+    await assert.rejects(pilot.attemptFor(requestId, 'attest', now), blocked('attempt_export_required'));
+  });
+}
 
 void test('an expired active claim cannot replay before reassignment', async t => {
   const pilot = fixture(t, 'ordered');

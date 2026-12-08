@@ -40,6 +40,9 @@ const caseNames = [
   '#379 Temporal authorization fence rejects renewal without writes',
   '#379 root revocation blocks export, claim and SQL completion',
   '#382 G5 pre-lease resume after signed renewal and competing commands',
+  '#384 G5 prepare without delivery recovers one successor',
+  '#384 G5 lost push acknowledgement runs only the pending pull',
+  '#384 G5 lost PR acknowledgement reconciles the original attempt',
   '#372 G5 pilot launcher manifests bind each run to its G3 window',
 ];
 const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
@@ -74,9 +77,10 @@ void test('PostgreSQL A and B register each original case exactly once', () => {
   const renewalCases = slotB.slice(0, countedSuiteEnd).filter(({ depth, name }) => depth === 4 && name.startsWith('#379 '))
     .map(({ name }) => name).sort();
   assert.deepEqual(renewalCases, caseNames.filter(name => name.startsWith('#379 ')).sort());
-  const successor = caseNames.find(name => name.startsWith('#382 '));
-  assert.equal(slotA.filter(({ name }) => name === successor).length, 0);
-  assert.equal(slotB.slice(0, countedSuiteEnd).filter(({ name }) => name === successor).length, 1);
+  for (const label of caseNames.filter(name => /^#(?:382|384) /u.test(name))) {
+    assert.equal(slotA.filter(({ name }) => name === label).length, 0);
+    assert.equal(slotB.slice(0, countedSuiteEnd).filter(({ name }) => name === label).length, 1);
+  }
   const trusted = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const observed = trusted.roster.find(({ slot }) => slot === 'integration-postgres-b');
   const shard = integrationShards.find(({ name }) => name === 'integration-postgres-b');

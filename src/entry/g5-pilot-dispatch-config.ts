@@ -126,7 +126,7 @@ export async function permitted<T>(reason: string, run: () => Promise<T>): Promi
   try { return await run(); }
   catch (error) {
     if (error instanceof PilotBlocked) throw error;
-    throw new PilotBlocked(reason);
+    throw new PilotBlocked(reason, { cause: error });
   }
 }
 

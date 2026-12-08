@@ -132,6 +132,7 @@ const signed = (claims: typeof decision & { action?: 'run' } = decision, key = o
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 let planningAvailable = true;
+let remoteState: 'published' | 'push' | 'absent' = 'published';
 const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
@@ -147,7 +148,8 @@ const ports: PilotDispatchPorts = {
       return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
     },
     readRemote: (_target, _ref, _file, sha) => Promise.resolve({
-      refSha: sha, pulls: [{ number: 1, url: 'https://example.invalid/pull/1', sha }],
+      refSha: remoteState === 'absent' ? null : sha,
+      pulls: remoteState === 'published' ? [{ number: 1, url: 'https://example.invalid/pull/1', sha }] : [],
       parents: [baseSha], content: dispatch.runId + '\n',
     }),
   },
@@ -218,6 +220,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
+        if (statement.includes('FROM v2.g5_publish_absences')) return [];
         if (statement.includes('AS needs_reconcile')) return [{ needs_reconcile: !!lease || !!execution || !!publishDisposition }];
         if (statement.includes('SELECT v2.claim_successor_dispatch')) return [{ allowed: true }];
         if (statement.includes('FROM v2.run_checkpoints c JOIN v2.run_checkpoint_outbox')) {
@@ -230,6 +233,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
           const side = statement.includes(',predecessor_request_id)=') ? 'predecessor_request_id' : 'successor_request_id';
           return successions.filter(receipt => receipt[side] === parameters?.[4]);
+        }
+        if (statement.startsWith("SELECT to_jsonb(s)->>'successor_lease_epoch'")) {
+          if (missingCancelBinding === 'claim') return [];
+          return [saved, ...abandoned].filter(claim => claim?.request_id === parameters?.[7])
+            .map(claim => ({
+              successor_lease_epoch: successions.find(succession => succession.successor_request_id === claim?.request_id)
+                ?.successor_lease_epoch ?? null,
+            }));
         }
         if (statement.startsWith('SELECT approval_id FROM v2.scheduler_claims')) {
           return [saved, ...abandoned].filter(claim => claim?.request_id === parameters?.[4])
@@ -332,6 +343,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [];
         }
         if (statement.includes('FROM v2.executions') && execution) return [execution];
+        if (statement.startsWith('SELECT s.successor_lease_epoch')) return [];
+        if (statement.includes('INSERT INTO v2.g5_logical_publish_effects')
+          || statement.includes('INSERT INTO v2.g5_publish_effect_deliveries')) return [];
+        if (statement.includes('FROM v2.g5_logical_publish_effects')
+          || statement.includes('INSERT INTO v2.g5_publish_effect_dispatches')) return [{ '?column?': 1 }];
         if (statement.includes('INSERT INTO v2.action_intents') || statement.includes('INSERT INTO v2.delivery_attempts')) return [];
         if (statement.includes('FROM v2.delivery_attempts')) {
           return publishDisposition && statement.includes('v2.g5_publish_dispatches')
@@ -601,6 +617,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     loseOwnerProof: () => { ownerUnavailable = true; },
     setMissingCancelBinding: (binding?: typeof missingCancelBinding) => { missingCancelBinding = binding; },
     denials,
+    remoteState(value: typeof remoteState) {
+      remoteState = value;
+      t.after(() => { remoteState = 'published'; });
+    },
     observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),

@@ -469,7 +469,8 @@ void test('control readback requires exactly the sandbox ID and slug before repo
     return Promise.resolve(Response.json({ type: 'file', path: readbackArgs[2], encoding: 'base64',
       content: 'b2s=', size: 2 }));
   });
-  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: 'ok' });
+  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: '' });
+  assert.equal(requests.some(path => path.includes('/commits/') || path.includes('/contents/')), false);
   assert.deepEqual(requests.slice(0, 2), [scopePath, repoPath]);
 });
 

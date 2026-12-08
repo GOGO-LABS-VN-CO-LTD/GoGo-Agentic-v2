@@ -19,7 +19,13 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
       skip: !optedIn, timeout: 240_000,
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
+  await t.test('#384 G5 lost PR acknowledgement reconciles the original attempt',
+    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack'));
+  await t.test('#384 G5 lost push acknowledgement runs only the pending pull',
+    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack'));
   const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
+  await t.test('#384 G5 prepare without delivery recovers one successor',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-lease-successor'));
   for (const [mode, label] of [
     ['expired', 'all three expired grants renew through SQL completion'],
     ['renewal-admission', 'Temporal authorization fence rejects renewal without writes'],

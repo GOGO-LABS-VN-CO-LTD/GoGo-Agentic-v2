@@ -92,8 +92,11 @@ function githubRepository(tokens: InstallationTokens, testReadback?: TestReadbac
         return result.object.sha;
       },
       async findPulls(head: string, base: string) {
-        const query = new URLSearchParams({ head: target.owner + ':' + head, base, state: 'all', per_page: '2' });
-        return z.array(pull).parse(await json(await get(`${path}/pulls?${query}`, token))).map(value => {
+        const query = new URLSearchParams({ head: target.owner + ':' + head, state: 'all', per_page: '2' });
+        const response = await get(`${path}/pulls?${query}`, token);
+        const values = z.array(pull).parse(await json(response));
+        if (response.headers.has('link') || values.length > 1) throw new Error('github_pr_binding_mismatch');
+        return values.map(value => {
           const url = new URL(value.html_url);
           if (value.head.ref !== head || value.base.ref !== base || !matches(value.head.repo, target)
               || !matches(value.base.repo, target) || url.origin !== 'https://github.com'
@@ -154,9 +157,10 @@ export function sandboxGitHubReadback(tokens: InstallationTokens, testReadback?:
   const connect = githubRepository(scopedTokens, testReadback);
   return async (target: PublishTarget, ref: string, file: string, oid: string, base: string) => {
     const remote = await connect(target);
-    const [refSha, pulls, commit] = await Promise.all([
-      remote.readRef(ref), remote.findPulls(ref.slice('refs/heads/'.length), base), remote.readCommit(oid, file),
+    const [refSha, pulls] = await Promise.all([
+      remote.readRef(ref), remote.findPulls(ref.slice('refs/heads/'.length), base),
     ]);
+    const commit = refSha === oid ? await remote.readCommit(oid, file) : { parents: [], content: '' };
     return { refSha, pulls, ...commit };
   };
 }

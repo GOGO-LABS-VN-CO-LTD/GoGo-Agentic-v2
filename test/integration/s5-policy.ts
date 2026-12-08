@@ -182,12 +182,12 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // observed against a real own row and a real foreign row. The superuser writes them with replication-role triggers off;
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
-  'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
+  'brain_turn_snapshots', 'budget_window_bindings', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
   'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
+  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
@@ -195,7 +195,7 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'g5_attempt_cancellations.disposition': 'cancelled', 'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
-  'reasoning_windows.lane': 'g2', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
+  'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
   'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected', 'workflow_steps.phase': 'planning' };
 const NULLS = new Set(['delivery_attempts.started_at', 'usage_ledger.goal_id', 'usage_ledger.plan_id', 'usage_ledger.task_id',
   'usage_ledger.adjusts_id', 'usage_ledger.provider_request_id', 'usage_reservations.plan_id', 'usage_reservations.task_id',
@@ -222,6 +222,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'g5_attempt_cancellations.claim_request_id') row[name] = 's5-request_id';
     else if (key === 'g5_publish_dispatches.attempt_id') row[name] = 's5-publish-attempt';
     else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
+    else if (key === 'budget_window_bindings.generation') row[name] = 0;
     else if (name === 'goal_id') row[name] = goalId;
     else if (key === 'telegram_bindings.binding_id') row[name] = `${goalId}-telegram-binding${suffix}`;
     else if (['telegram_bindings', 'g5_readback_attestations'].includes(table) && name === 'environment_id') row[name] = fixtureDeployment.environmentId;
@@ -308,6 +309,7 @@ export async function insertRow(sql: Sql, table: string, row: Record<string, unk
 async function seedTables(admin: ConnectionPool, owners: readonly { scope: Scope; goalId: string; owner: string }[]) {
   await withConnection(admin, client => transaction(client, async sql => {
     await sql.query('SET LOCAL session_replication_role = replica');
+    await sql.query("INSERT INTO v2.budget_accounts(account_id,max_calls,cap_micros) VALUES ('s5-account_id',1,1)");
     for (const table of S5_SEEDED_TABLES) {
       const columns = await tableColumns(sql, table);
       const keys = new Set((await sql.query(`SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid=i.indrelid
@@ -348,8 +350,9 @@ async function seedS5(db: S5Database) {
     }
     for (const name of NAMES) {
       const seat: Seat = S5_PRINCIPALS[name];
+      const purposes = name === 'service' ? [...PURPOSES, 'dispatch'] : PURPOSES;
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(seat.scope), principalId(name), seat.role, epoch, PURPOSES, seat.privileges]);
+        VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(seat.scope), principalId(name), seat.role, epoch, purposes, seat.privileges]);
     }
   });
   const contexts = {} as Record<Name, TenantContext>;
@@ -491,6 +494,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   brain_registry_recovery_receipts: rule(none),
   brain_principal_credentials: rule(rows([])), brain_provider_events: rule(rows([])),
   brain_route_generations: rule(rows([])), brain_source_registrations: rule(rows([])),
+  budget_accounts: rule(none), budget_window_bindings: rule(rows(['command'])), pilot_window_owners: rule(none),
   brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
@@ -535,6 +539,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // 0068 grants v2_app nothing on the edge table: definer functions read it as v2_policy inside the selected scope,
   // and only v2.record_run_renewal writes it for the pinned control login.
   run_renewals: rule(none),
+  // A command-purpose session cannot read or append a dispatch succession.
+  scheduler_claim_successions: rule(rows([]), insert([])),
   scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
@@ -796,6 +802,9 @@ async function matrixCase(f: Fixture, t: TestContext) {
   const empty = tables.filter(table => table.scoped && S5_TABLE_RULES[table.name]!.select.kind !== 'none'
     && SEEDED_SCOPES.some(scope => !(counts[table.name] ?? []).some(entry => entry.scope === scope && entry.n > 0)));
   assert.deepEqual(empty.map(table => table.name), [], 'RLS tables without a GoGo and a Product B row');
+  const successions = await f.broker.run(f.contexts.service, { purpose: 'dispatch', action: 'read' },
+    sql => sql.query('SELECT scope_id,goal_id FROM v2.scheduler_claim_successions'));
+  assert.deepEqual(successions.rows, [{ scope_id: scopeKey(gogo), goal_id: f.paths.gogo.goalId }]);
   const mismatches: string[] = [];
   const matrix: Record<string, Record<string, Record<Op, Observed>>> = {};
   const goalOf = (scope: Scope) => scopeKey(scope) === scopeKey(gogo) ? f.paths.gogo.goalId

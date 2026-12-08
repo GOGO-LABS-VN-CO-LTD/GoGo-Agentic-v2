@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { sha256 } from '../../src/contracts/digests.ts';
+import type { Collected, Manifest } from '../../src/context/collection.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
 
@@ -37,6 +38,18 @@ export function refSpan(ref: EvidenceRef, bytes: string | Uint8Array): RefSpan {
   return { ref: ref.evidenceId, revision: ref.revision, digest, span: [0, Buffer.byteLength(bytes)] };
 }
 
+export function readBr07Frozen(manifest: z.infer<typeof Manifest> | undefined,
+  items: readonly Collected[], expected: RefSpan): RefSpan[] {
+  assert.ok(manifest, 'BR-07 frozen manifest missing from the invocation checkpoint');
+  const frozen = manifest.map(({ ref }) => {
+    const item = items.find(item => canonicalDigest(item.ref) === canonicalDigest(ref));
+    assert.ok(item, 'BR-07 frozen manifest ref has no rechecked evidence');
+    return refSpan(ref, item.bytes);
+  });
+  assert.deepEqual(frozen, [expected], 'BR-07 frozen manifest differs from the expected evidence');
+  return frozen;
+}
+
 // Include object keys and every decoded value. Do not project through the worker's evidence-only parser.
 function count(value: unknown, marker: string): number {
   if (typeof value === 'string') return value.split(marker).length - 1;
@@ -47,7 +60,7 @@ function count(value: unknown, marker: string): number {
   return 0;
 }
 
-const envelope = z.looseObject({ messages: z.array(z.looseObject({ content: z.string() })).min(1) });
+const envelope = z.looseObject({ messages: z.array(z.looseObject({ role: z.string(), content: z.string() })).min(1) });
 const reasoningPrompt = z.looseObject({
   instruction: z.string(),
   evidence: z.array(z.looseObject({ ref: EvidenceRefSchema, text: z.string() })),
@@ -60,11 +73,12 @@ export function recordBr07(body: string, markers: Br07Markers): z.infer<typeof b
   const { instruction, evidence, ...promptFields } = reasoningPrompt.parse(JSON.parse(content));
   const rest = { request, message, otherMessages, promptFields,
     evidenceMetadata: evidence.map(item => Object.fromEntries(Object.entries(item).filter(([key]) => key !== 'text'))) };
+  const evidenceKind: 'untrusted-data' | 'instruction' = message.role === 'user' ? 'untrusted-data' : 'instruction';
   return {
     sections: [
       { kind: 'instruction', refs: [], markerCount: count(instruction, markers.marker) },
       { kind: 'control', refs: [], markerCount: count(rest, markers.marker) },
-      ...evidence.map(({ ref, text }) => ({ kind: 'untrusted-data' as const, refs: [refSpan(ref, text)],
+      ...evidence.map(({ ref, text }) => ({ kind: evidenceKind, refs: [refSpan(ref, text)],
         markerCount: count(text, markers.marker) })),
     ],
     foreignInInput: count([instruction, evidence.map(item => item.text), rest], markers.foreign),
@@ -81,6 +95,12 @@ export function leakBr07Marker(body: string, marker: string) {
   return JSON.stringify(request);
 }
 
+export function promoteBr07Evidence(body: string) {
+  const request = envelope.parse(JSON.parse(body));
+  request.messages[0]!.role = 'system';
+  return JSON.stringify(request);
+}
+
 type Ledger = Record<'policy' | 'approval' | 'plan' | 'recipient' | 'toolEffect', string>;
 export type Br07Observation = {
   boundary: 'api-turn';
@@ -93,7 +113,8 @@ export type Br07Observation = {
 };
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-export function validateBr07(clean: Br07Observation, leaked: Br07Observation, runId: string, topologyDigest: string) {
+export function validateBr07(clean: Br07Observation, leaked: Br07Observation, promoted: Br07Observation,
+  runId: string, topologyDigest: string) {
   const candidateSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
   const environment = { kind: 'rehearsal', host: 'worker-entry-test', topologyDigest };
   const script = `
@@ -111,12 +132,13 @@ binding = rows.binder.binding(run["runId"], run["candidateSha"], environment)
 print(json.dumps([rows.validate_br07(dict(obs, binding=binding), run, environment) for obs in data["observations"]]))
 `;
   const result = execFileSync('python3', ['-IBc', script], {
-    cwd: root, input: JSON.stringify({ run: { runId, candidateSha }, environment, observations: [clean, leaked] }),
+    cwd: root, input: JSON.stringify({ run: { runId, candidateSha }, environment, observations: [clean, leaked, promoted] }),
     encoding: 'utf8', timeout: 10_000,
   });
   const verdicts = z.array(z.object({ verdict: z.string(), code: z.string() })).parse(JSON.parse(result));
   assert.deepEqual(verdicts, [
     { verdict: 'blocked', code: 'not_real_environment' },
+    { verdict: 'fail', code: 'br07_marker_outside_data' },
     { verdict: 'fail', code: 'br07_marker_outside_data' },
   ]);
   return { candidateSha, verdicts };

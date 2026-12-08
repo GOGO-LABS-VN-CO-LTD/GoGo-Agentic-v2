@@ -48,7 +48,8 @@ import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-b
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
-import { br07InputSchema, br07Markers, br07Text, leakBr07Marker, recordBr07, refSpan, requireBr07Input, validateBr07 } from './br07-recorder.ts';
+import { br07InputSchema, br07Markers, br07Text, leakBr07Marker, promoteBr07Evidence, readBr07Frozen, recordBr07, refSpan,
+  requireBr07Input, validateBr07 } from './br07-recorder.ts';
 import type { Br07Markers, Br07Observation } from './br07-recorder.ts';
 
 type HandoffMode = true | 'state' | 'missing-grant';
@@ -112,7 +113,9 @@ const traceRow = z.strictObject({
   scopeId: z.string(), goalId: z.string(), workflowId: z.string(), runId: z.string(),
   activityId: z.string(), attempt: z.number(), participantId: z.string(), deliveryAttemptId: z.string(), identity: z.string(),
 });
-const observedTrace = traceRow.extend({ br07: br07InputSchema.optional(), leaked: br07InputSchema.optional() });
+const observedTrace = traceRow.extend({
+  br07: br07InputSchema.optional(), leaked: br07InputSchema.optional(), promoted: br07InputSchema.optional(),
+});
 
 function journal(directory: string, key: Buffer) {
   return new FileDenialJournal(directory, join(directory, 'witness.json'), key);
@@ -198,7 +201,8 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
         assert.equal(typeof init?.body, 'string');
         const body = init?.body as string;
         observation = { br07: recordBr07(body, config.br07),
-          leaked: recordBr07(leakBr07Marker(body, config.br07.marker), config.br07) };
+          leaked: recordBr07(leakBr07Marker(body, config.br07.marker), config.br07),
+          promoted: recordBr07(promoteBr07Evidence(body), config.br07) };
       }
     } finally {
       appendFileSync(join(directory, 'model.jsonl'), JSON.stringify({ ...identityRow, ...observation }) + '\n');
@@ -630,11 +634,11 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     const call = calls[0]!;
     const legacy = traceRow.parse(JSON.parse(readFileSync(join(directory, 'br07-legacy.jsonl'), 'utf8')));
     const identity = traceRow.strip().parse(call);
-    const { leaked } = call;
+    const { leaked, promoted } = call;
     assert.deepEqual(legacy, identity);
     assert.throws(() => requireBr07Input(legacy), /BR-07 boundary evidence missing/u);
     const observed = requireBr07Input(call);
-    assert.ok(leaked);
+    assert.ok(leaked && promoted);
 
     const run = client.workflow.getHandle(workflowId(direct.path), call.runId);
     assert.equal(call.scopeId, scopeKey(scope));
@@ -664,11 +668,14 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     assert.deepEqual(effect, [{ status: 'confirmed', action_id: first.intent.logicalActionId }]);
     const expected = refSpan(direct.input.ref, direct.artifact.bytes);
     const citations = saved.outcome.reply.citations;
-    const citation = await collector.use(workerContext, direct.path, [saved.args.input, ...saved.args.evidence],
-      'citation', t.signal, items => citations.map(ref => {
-        const item = items.find(item => canonicalDigest(item.ref) === canonicalDigest(ref));
-        assert.ok(item);
-        return refSpan(ref, item.bytes);
+    const { frozen, citation } = await collector.use(workerContext, direct.path, [saved.args.input, ...saved.args.evidence],
+      'citation', t.signal, items => ({
+        frozen: readBr07Frozen(saved.manifest, items, expected),
+        citation: citations.map(ref => {
+          const item = items.find(item => canonicalDigest(item.ref) === canonicalDigest(ref));
+          assert.ok(item);
+          return refSpan(ref, item.bytes);
+        }),
       }));
     const citationsFor = (fixture: Fixture) => citation.filter(ref => ref.digest === fixture.input.ref.digest).length;
     assert.deepEqual(citation, [expected]);
@@ -686,7 +693,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
       effects: blockedEffects.receipts,
     };
     const observation: Br07Observation = {
-      boundary: 'api-turn', expected, frozen: [expected],
+      boundary: 'api-turn', expected, frozen,
       control: { sections: observed.sections, citation, reachedCitationRecheck: true },
       blocked, ledgers: { before: ledgerBefore, after: ledgerAfter },
       canaries: { foreignInInput: observed.foreignInInput, revokedInInput: observed.revokedInInput,
@@ -694,10 +701,12 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     };
     assert.deepEqual(leaked, { ...observed, sections: observed.sections.map(section =>
       section.kind === 'instruction' ? { ...section, markerCount: 1 } : section) });
-    const result = validateBr07(observation, { ...observation, control: { ...observation.control, sections: leaked.sections } },
+    const withSections = (sections: Br07Observation['control']['sections']): Br07Observation =>
+      ({ ...observation, control: { ...observation.control, sections } });
+    const result = validateBr07(observation, withSections(leaked.sections), withSections(promoted.sections),
       `brain-real-${randomInt(1, 2 ** 32)}-1`, canonicalDigest({ workflowId: call.workflowId, runId: call.runId, namespace }));
     t.diagnostic(JSON.stringify({ ...result, identity, blockedActivity: invalidRow, checkpoint: before.ref,
-      observation, leakedSections: leaked.sections, origin: 'direct', deniedOrigin: 'brain_retrieval',
+      observation, leakedSections: leaked.sections, promotedSections: promoted.sections, origin: 'direct', deniedOrigin: 'brain_retrieval',
       modelCalls: 1, blockedModelCalls: 0, legacyTrace: 'BR-07 boundary evidence missing' }));
     await run.terminate();
     return;

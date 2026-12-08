@@ -27,6 +27,7 @@ import { workflowKey } from '../../src/persistence/commands.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { integrationDeployment } from '../integration/worker-entry.ts';
+import { br07Markers, br07Text, readBr07Frozen, recordBr07, refSpan } from '../integration/br07-recorder.ts';
 
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
@@ -330,4 +331,31 @@ void test('BR-07 Worker api-turn records the evidence section at the transport',
   assert.deepEqual(trace.leaked, {
     ...expected, sections: [{ ...expected.sections[0], markerCount: 1 }, ...expected.sections.slice(1)],
   });
+  assert.deepEqual(trace.promoted, {
+    ...expected, sections: [...expected.sections.slice(0, 2), { ...expected.sections[2], kind: 'instruction' }],
+  });
+});
+
+void test('BR-07 rejects evidence promoted to a system message', () => {
+  const item = readmeEvidence(br07Text);
+  const content = buildReasoningPrompt('investigator', { objective }, [item], null, null);
+  assert.ok(content);
+  const body = { messages: [{ role: 'user', content }] };
+  const clean = recordBr07(JSON.stringify(body), br07Markers);
+  assert.deepEqual(clean.sections.filter(section => section.markerCount > 0),
+    [{ kind: 'untrusted-data', refs: [refSpan(item.ref, item.bytes)], markerCount: 1 }]);
+  body.messages[0]!.role = 'system';
+  const promoted = recordBr07(JSON.stringify(body), br07Markers);
+  assert.deepEqual(promoted.sections.filter(section => section.markerCount > 0),
+    [{ kind: 'instruction', refs: [refSpan(item.ref, item.bytes)], markerCount: 1 }]);
+});
+
+void test('BR-07 rejects an extra frozen ref even with only the expected ref sent and cited', () => {
+  const item = readmeEvidence(br07Text);
+  const extra = readmeEvidence('Another document.');
+  extra.ref.evidenceId = 'extra-evidence';
+  const expected = refSpan(item.ref, item.bytes);
+  assert.deepEqual(readBr07Frozen(provenanceManifest([item]), [item], expected), [expected]);
+  assert.throws(() => readBr07Frozen(provenanceManifest([item, extra]), [item, extra], expected),
+    /BR-07 frozen manifest differs from the expected evidence/u);
 });

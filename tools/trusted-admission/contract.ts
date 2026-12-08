@@ -101,7 +101,7 @@ const caseLabels = {
     ].map(name => `#331 G5 ${name}`),
     ...[
       'closed', 'pass', 'wrong-model', 'lost', 'busy', 'grant', 'evidence', 'kill', 'objection', 'publish',
-      'deadline', 'window-expired', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
+      'deadline', 'long-run', 'concurrent', 'prestart-retry', 'window-expired', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
     ].map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
   ],
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],

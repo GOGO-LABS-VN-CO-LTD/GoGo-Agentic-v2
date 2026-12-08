@@ -157,7 +157,7 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
       const ledger = new PostgresCritiqueLedger(reader, writer);
       const critic = new PlanCritic(ledger, critique.collector, critique.dispatch,
         () => Promise.reject(new Error('pilot_finding_closure_requires_new_run')));
-      const result = await critic.review(context, candidate, authority, AbortSignal.any([request.signal, AbortSignal.timeout(120_000)]));
+      const result = await critic.review(context, candidate, authority, request.signal);
       requirePilot(result.kind === 'reviewed' && result.ready, 'plan_critique');
     },
     notifyWorkflow: event => deliverNotice(host, event.path, event.eventId, event),

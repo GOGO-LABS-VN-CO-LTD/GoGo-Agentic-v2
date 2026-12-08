@@ -8,6 +8,7 @@ import type { ExecutionIsolationSchema, PlanPath, Product } from '../contracts/s
 import type { ContextCollector } from '../context/collection.ts';
 import type { sandboxGitHubReadback } from '../execution/adapter.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
+import { PilotTurnInProgress } from '../persistence/effects.ts';
 import type { EffectsPolicy } from '../persistence/effects.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotCriticNotice } from './g5-pilot-critique.ts';
@@ -124,7 +125,7 @@ export function pilotPlanningWindow(runId: string | undefined, ...assertions: (s
 export async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {
   try { return await run(); }
   catch (error) {
-    if (error instanceof PilotBlocked) throw error;
+    if (error instanceof PilotBlocked || error instanceof PilotTurnInProgress) throw error;
     throw new PilotBlocked(reason);
   }
 }

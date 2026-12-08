@@ -22,7 +22,7 @@ import { requireEnabledSkillVersions } from '../persistence/skill-versions.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { apiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
-import { pilotAttemptInvocation } from '../persistence/effects.ts';
+import { PilotTurnInProgress, pilotAttemptInvocation } from '../persistence/effects.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { Outcome } from './graph.ts';
 import { Checkpoint, checkpointIsPublished, checkpointRef, contentBinding, ContentMetadata, LaunchArguments,
@@ -624,7 +624,7 @@ export class PilotPlannerStore {
 
   async #row(sql: Sql, lock = false) {
     const row = (await sql.query(`SELECT p.*,r.body AS invocation,l.body AS settlement,
-        p.lease_expires_at > clock_timestamp() AS live_lease
+        GREATEST(0, ceil(extract(epoch FROM (p.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM v2.pilot_planner_turns p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
       LEFT JOIN v2.usage_ledger l ON (l.scope_id,l.invocation_id,l.kind)=(p.scope_id,p.invocation_id,'settlement')
       WHERE (p.scope_id,p.goal_id)=($1,$2) AND p.dispatch_state IS DISTINCT FROM 'absent'
@@ -654,10 +654,19 @@ export class PilotPlannerStore {
 
   async settle() {
     const snapshot = await this.#run(sql => this.#row(sql));
-    if (!snapshot || snapshot.dispatch_state === 'pending') return undefined;
+    if (!snapshot) return undefined;
+    if (snapshot.dispatch_state === 'pending' && snapshot.observation !== null) {
+      return deny('pilot_planning_reconciliation_required');
+    }
     const stored = Envelope.safeParse(snapshot.observation).data;
-    if (!stored) return deny(snapshot.dispatch_state === 'dispatched' && snapshot.live_lease
-      ? 'pilot_planning_in_progress' : 'pilot_planning_reconciliation_required');
+    if (!stored) {
+      if (snapshot.observation === null && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
+        const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+        if (remaining > 0) throw new PilotTurnInProgress(remaining);
+      }
+      if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) return undefined;
+      return deny('pilot_planning_reconciliation_required');
+    }
     const invocation = UsageInvocationSchema.parse(snapshot.invocation);
     if (invocation.invocationId !== snapshot.invocation_id || invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis'
         || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
@@ -783,18 +792,27 @@ export class PilotCriticStore {
     });
   }
 
-  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string }) {
-    const rowFor = async (sql: Sql, lock = false) => (await sql.query(`SELECT c.*,r.body AS invocation,u.body AS settlement
+  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string },
+    attemptId?: string) {
+    const rowFor = async (sql: Sql, exactInvocation?: string, lock = false) => (await sql.query(`SELECT c.*,r.body AS invocation,
+        GREATEST(0, ceil(extract(epoch FROM (c.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
-      LEFT JOIN v2.usage_ledger u ON (u.scope_id,u.invocation_id,u.kind)=(c.scope_id,c.invocation_id,'settlement')
-      WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3) AND c.dispatch_state IS DISTINCT FROM 'absent'
-      ${lock ? 'FOR UPDATE OF c' : ''}`, [...goalKey(this.path), binding.slot])).rows[0];
-    const snapshot = await this.#run(rowFor);
+      WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3)
+        AND (${exactInvocation ? 'c.invocation_id=$4' : "c.dispatch_state IS DISTINCT FROM 'absent'"})
+      ${lock ? 'FOR UPDATE OF c' : ''}`, [...goalKey(this.path), binding.slot, ...(exactInvocation ? [exactInvocation] : [])])).rows[0];
+    const snapshot = await this.#run(sql => rowFor(sql, attemptId));
     if (!snapshot) return { kind: 'missing' as const };
     const invocationId = pilotAttemptInvocation(binding.invocationId, Number(snapshot.attempt ?? 1));
     if (snapshot.plan_digest !== this.planDigest || snapshot.turn_id !== binding.turnId || snapshot.request_digest !== binding.requestDigest
         || snapshot.invocation_id !== invocationId || snapshot.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
-    if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) return { kind: 'missing' as const };
+    if (snapshot.observation === null
+        && (snapshot.dispatch_state === 'pending' || (snapshot.dispatch_state === 'dispatched' && !snapshot.lease_closed))) {
+      const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+      if (remaining > 0) throw new PilotTurnInProgress(remaining);
+    }
+    if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) {
+      return { kind: 'missing' as const };
+    }
     if (!snapshot.lease_closed || snapshot.observation === null) return { kind: 'unconfirmed' as const };
     const stored = Envelope.parse(snapshot.observation);
     const invocation = UsageInvocationSchema.parse(snapshot.invocation);
@@ -817,7 +835,7 @@ export class PilotCriticStore {
     const served = providerVerifiedModel(receipt);
     const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
     return this.#run(async sql => {
-      const row = await rowFor(sql, true);
+      const row = await rowFor(sql, invocationId, true);
       if (row?.invocation_id !== invocationId || canonicalDigest(row.observation) !== canonicalDigest(stored)) {
         return deny('critique_readback_mismatch');
       }
@@ -835,6 +853,13 @@ export class PilotCriticStore {
           ? { ...expected.cost, billingPeriod: record.recordedAt.slice(0, 7) } : expected.cost,
       })) return deny('critique_readback_mismatch');
       if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
+      if (neverStarted && row.dispatch_state !== 'absent') {
+        const retired = await sql.query(`UPDATE v2.pilot_critic_turns
+          SET dispatch_state='absent',attempt=COALESCE(attempt,1),granted_at=COALESCE(granted_at,started_at)
+          WHERE (scope_id,invocation_id)=($1,$2)`, [goalKey(this.path)[0], invocationId]);
+        if (retired.rowCount !== 1) return deny('critique_readback_mismatch');
+      }
+      if (neverStarted && !attemptId) return { kind: 'missing' as const };
       if (!exact) return { kind: 'unavailable' as const, reason: receipt.raw.source === 'claude_result'
         ? 'independent_family_unverified' as const : 'provider_unavailable' as const };
       if (record.outcome !== 'succeeded' || receipt.raw.source !== 'claude_result') {

@@ -496,6 +496,12 @@ type PilotStart = {
 };
 type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
 
+export class PilotTurnInProgress extends DomainDenial {
+  constructor(readonly retryAfterMs: number) {
+    super('pilot_planning_in_progress');
+  }
+}
+
 export function pilotAttemptInvocation(seed: string, attempt: number) {
   return attempt === 1 ? seed : canonicalDigest({ seed, attempt });
 }
@@ -581,6 +587,37 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
       WHERE (scope_id,goal_id,revision,envelope_digest,manifest_digest)=($1,$2,$3,$4,$5)`,
     [...keys, revision, envelopeDigest, manifestDigest]);
     if (pinned.rowCount !== 1) return deny('pilot_planner_envelope_changed');
+    const previous = (await sql.query(`SELECT p.*, r.body AS invocation,
+        GREATEST(0, ceil(extract(epoch FROM (p.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
+      FROM ${table} p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
+      WHERE (p.scope_id,p.goal_id)=($1,$2)${critic ? ' AND p.slot=$3' : ''}
+      ORDER BY p.attempt DESC NULLS LAST LIMIT 1 FOR UPDATE OF p`, critic ? [...keys, critic.slot] : [...keys])).rows[0];
+    let attempt = 1;
+    if (previous) {
+      if (previous.fence_digest !== fenceDigest || (critic && (previous.turn_id !== critic.turnId
+          || previous.request_digest !== critic.requestDigest || previous.plan_digest !== critic.planDigest))) {
+        return deny('pilot_planning_reconciliation_required');
+      }
+      const prior = UsageInvocationSchema.parse(previous.invocation);
+      const attemptNumber = Number(previous.attempt ?? 1);
+      if (prior.invocationId !== pilotAttemptInvocation(seed.invocationId, attemptNumber)) {
+        return deny('pilot_planner_turn_mismatch');
+      }
+      if (previous.dispatch_state !== 'absent') {
+        if (previous.observation !== null) throw new PilotTurnInProgress(0);
+        if (previous.dispatch_state == null || (critic && previous.dispatch_state === 'dispatched' && previous.lease_closed)) {
+          return deny('pilot_planning_reconciliation_required');
+        }
+        const remaining = z.number().nonnegative().parse(previous.lease_remaining_ms);
+        if (remaining > 0) throw new PilotTurnInProgress(remaining);
+        if (previous.dispatch_state !== 'pending') return deny('pilot_planning_reconciliation_required');
+        await sql.query(`UPDATE ${table} SET dispatch_state='absent' WHERE (scope_id,invocation_id)=($1,$2)`,
+          [keys[0], prior.invocationId]);
+        const absent = settlement(prior, { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } });
+        await appendUsage(sql, { ...absent, outcome: 'failed' }, path);
+      }
+      attempt = attemptNumber + 1;
+    }
     if (critic) {
       const author = await sql.query(`SELECT 1 FROM v2.pilot_critique_runs c
         JOIN v2.pilot_planner_turns p USING (scope_id,goal_id)
@@ -601,28 +638,6 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         turn.slot !== slots[index] || !turn.lease_closed || !turn.session_id || turn.outcome !== 'succeeded')) {
         return deny('pilot_planning_reconciliation_required');
       }
-    }
-    const previous = (await sql.query(`SELECT p.*, r.body AS invocation,
-        p.lease_expires_at <= clock_timestamp() AS expired
-      FROM ${table} p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
-      WHERE (p.scope_id,p.goal_id)=($1,$2)${critic ? ' AND p.slot=$3' : ''}
-      ORDER BY p.attempt DESC NULLS LAST LIMIT 1 FOR UPDATE OF p`, critic ? [...keys, critic.slot] : [...keys])).rows[0];
-    let attempt = 1;
-    if (previous) {
-      if (previous.fence_digest !== fenceDigest || (critic && (previous.turn_id !== critic.turnId
-          || previous.request_digest !== critic.requestDigest || previous.plan_digest !== critic.planDigest))
-          || previous.dispatch_state == null) return deny('pilot_planning_reconciliation_required');
-      if (previous.observation !== null || !previous.expired) return deny('pilot_planning_in_progress');
-      if (previous.dispatch_state !== 'pending') return deny('pilot_planning_reconciliation_required');
-      const prior = UsageInvocationSchema.parse(previous.invocation);
-      if (prior.invocationId !== pilotAttemptInvocation(seed.invocationId, Number(previous.attempt))) {
-        return deny('pilot_planner_turn_mismatch');
-      }
-      await sql.query(`UPDATE ${table} SET dispatch_state='absent' WHERE (scope_id,invocation_id)=($1,$2)`,
-        [keys[0], prior.invocationId]);
-      const absent = settlement(prior, { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } });
-      await appendUsage(sql, { ...absent, outcome: 'failed' }, path);
-      attempt = Number(previous.attempt) + 1;
     }
     const invocationId = pilotAttemptInvocation(seed.invocationId, attempt);
     const invocation = { ...seed, invocationId,

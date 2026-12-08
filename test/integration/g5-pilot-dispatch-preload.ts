@@ -107,10 +107,15 @@ if (isMainThread) {
                 await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.source_acl SET export_allowed=false
                   WHERE scope_id=$1 AND brain_id='g5-pilot-planning'`, [scopeKey(host.scope)]));
               }
+              if (mode === 'prestart-retry') throw new Error('fixture_prestart_failure');
               await fence.checkLease(lifetime);
               await fence.beforeDispatch?.(lifetime);
               started = true;
               await appendFile(trace, request.slot + '\n', { mode: 0o600 });
+              if (mode === 'long-run' || (mode === 'concurrent' && request.slot === 'ba')) {
+                const { setTimeout } = await import('node:timers/promises');
+                await setTimeout(mode === 'long-run' ? 31_000 : 12_000, undefined, { signal: lifetime });
+              }
               const citations = request.evidence.map(evidence => evidence.ref);
               const objections = mode === 'objection' && request.slot === 'security' ? [{
                 severity: 'P0', reason: 'excess_authority', evidence: citations,

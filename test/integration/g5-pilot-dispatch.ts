@@ -363,6 +363,9 @@ export const pilotCriticCases = {
   'critic-objection': ['objection', 'plan_critique', 4, 4, 4, 0],
   'critic-publish': ['publish', 'pilot_planning_disabled', 4, 4, 4, 0],
   'critic-deadline': ['deadline', '', 4, 4, 4, 0],
+  'critic-long-run': ['long-run', '', 4, 4, 4, 0],
+  'critic-concurrent': ['concurrent', '', 4, 4, 4, 0],
+  'critic-prestart-retry': ['prestart-retry', 'plan_critique', 0, 1, 0, 1],
   'critic-window-expired': ['window-expired', 'plan_critique', 1, 1, 1, 1],
   'critic-final-grant': ['final-grant', 'pilot_planning_grant', 1, 2, 1, 0],
   'critic-final-evidence': ['final-evidence', 'plan_critique', 1, 2, 1, 0],
@@ -1124,7 +1127,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       if (admission || (planner && await pilotPlannerModuleAvailable())) {
         const now = await dbTime();
         await provisionPilotPlanningWindow(admin, config, { ...windowTerms(runWindow, now - 60_000, now + (critic?.[0] === 'window-expired' ? 75_000 : 600_000),
-          planner === 'resume' ? 6 : critic || admission ? 5 : 1),
+          planner === 'resume' || critic?.[0] === 'prestart-retry' ? 6 : critic || admission ? 5 : 1),
           openRouterCapMicros: planner === 'resume' ? 2 * micros : micros });
       }
 
@@ -1262,10 +1265,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               }
               replies.push(draft);
               response.setHeader('content-type', 'application/json');
-              response.end(JSON.stringify({ id: 'pilot-planner-receipt',
+              const reply = JSON.stringify({ id: 'pilot-planner-receipt',
                 model: planner === 'wrong-model' ? 'openai/gpt-6.2-sol' : 'openai/gpt-6.2-astra',
                 usage: { prompt_tokens: 123, completion_tokens: 45, cost: 0.001 },
-                choices: [{ message: { content: JSON.stringify(draft) } }] }));
+                choices: [{ message: { content: JSON.stringify(draft) } }] });
+              if (critic?.[0] === 'concurrent') {
+                void delay(60_000, undefined, { signal: t.signal }).then(() => response.end(reply), () => response.destroy());
+              } else response.end(reply);
             } catch { response.writeHead(400).end(); }
           });
         });
@@ -1370,6 +1376,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           })).sort((a, b) => String(a.invocation_id).localeCompare(String(b.invocation_id))));
           const { planDigest } = z.object({ planDigest: digest }).parse(author?.author);
           assert.equal((await settled()).length, 0);
+          const { readRunCheckpoint, commitRunCheckpoint } = await import('../../src/persistence/run-checkpoint.ts');
+          const { grantId, revision, revokeEpoch } = callerGrants['goal.status']!;
+          const checkpointPolicy = { gate: new PolicyGate(reviewer.broker), grant: () => Promise.resolve({ grantId, revision, revokeEpoch }) };
+          const checkpointArgs = [reviewer.broker.transactions, checkpointPolicy, reviewer.context, config.environmentId, runId] as const;
+          const saved = await readRunCheckpoint(...checkpointArgs);
+          assert.equal(saved.manifest.planDigest, planDigest);
+          await commitRunCheckpoint(...checkpointArgs, { manifest: saved.manifest, digest: saved.digest });
+          const plannerKey = [...keys.slice(0, 2), author?.invocation_id];
+          const removed = (await query(`DELETE FROM v2.pilot_planner_turns WHERE (scope_id,goal_id,invocation_id)=($1,$2,$3)
+            RETURNING to_jsonb(pilot_planner_turns) AS row`, plannerKey)).rows[0]?.row;
+          assert.ok(removed);
+          try {
+            assert.match(String(await prepare()), /BLOCKED run_checkpoint_source_mismatch/u);
+            assert.equal(requests.length, 1);
+            assert.equal((await turns()).length, 1);
+          } finally {
+            await query(`INSERT INTO v2.pilot_planner_turns
+              SELECT (jsonb_populate_record(NULL::v2.pilot_planner_turns,$1::jsonb)).*`, [removed]);
+          }
           await crash('first-critic');
           const first = await settled();
           assert.deepEqual(first.map(row => row.slot), ['ba']);
@@ -1400,7 +1425,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           } finally { await connection.close(); }
           return;
         }
-        let result = await prepare(critic?.[0] === 'relay' ? { G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'missing-inbox') } : {});
+        const startedAt = performance.now();
+        const firstPrepare = prepare(critic?.[0] === 'relay' ? { G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'missing-inbox') } : {});
+        let concurrent: Promise<unknown[]> | undefined;
+        if (critic?.[0] === 'concurrent') {
+          await waitForCondition(t.signal, () => Promise.resolve(requests.length === 1), 100);
+          const plannerWaiter = prepare();
+          await waitForCondition(t.signal, () => readFile(settings.G5_TEST_PILOT_CRITIC_TRACE!, 'utf8')
+            .then(trace => trace.includes('ba\n'), () => false), 100);
+          concurrent = Promise.all([plannerWaiter, prepare()]);
+        }
+        let result = await firstPrepare;
+        if (concurrent) {
+          const winner = receipt.parse(result);
+          for (const value of await concurrent) {
+            assert.deepEqual(requestIdentity.parse(value), requestIdentity.parse(winner));
+          }
+        }
         assert.equal(requests.length, 1, 'First prepare result: ' + String(result));
         if (planner === 'observed') {
           assert.match(String(result), /BLOCKED pilot_planner/u);
@@ -1442,6 +1483,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(turn.observation, null);
           assert.equal(turn.author, null);
           assert.deepEqual(ledger.map(row => row.kind), ['reservation']);
+          await query(`UPDATE v2.pilot_planner_turns SET lease_expires_at=clock_timestamp()-interval '1 second'
+            WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
           assert.match(String(await prepare()), /BLOCKED pilot_planning_reconciliation_required/u);
           assert.equal(requests.length, 1);
           assert.deepEqual(await readLedger(), ledger);
@@ -1485,10 +1528,26 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             return { rows, trace };
           };
           const effects = await readEffects();
-          const turns = mode === 'final-grant' || mode === 'final-evidence' ? 2 : starts;
+          const turns = mode === 'final-grant' || mode === 'final-evidence' ? 2 : mode === 'prestart-retry' ? 1 : starts;
           assert.deepEqual(effects.rows, [{ turns, charges, verdicts, notices, reservations: turns }], String(result));
           assert.deepEqual(effects.trace.trim().split('\n').filter(Boolean), ['ba', 'architecture', 'qa', 'security'].slice(0, starts));
-          if (mode === 'pass' || mode === 'deadline') {
+          if (mode === 'long-run') assert.ok(performance.now() - startedAt > 120_000);
+          if (mode === 'prestart-retry') {
+            const readAttempts = async () => (await query(`SELECT c.slot,c.attempt,c.invocation_id,c.dispatch_state,
+              u.body->>'outcome' AS outcome FROM v2.pilot_critic_turns c JOIN v2.usage_ledger u USING (scope_id,invocation_id)
+              WHERE c.scope_id=$1 AND u.kind='settlement' ORDER BY c.started_at`, [key])).rows;
+            const [absent] = await readAttempts();
+            assert.partialDeepStrictEqual(absent, { slot: 'ba', dispatch_state: 'absent', outcome: 'failed' });
+            assert.equal(receipt.parse(await prepare({ G5_TEST_PILOT_CRITIC: 'pass' })).planDigest,
+              z.object({ planDigest: digest }).parse(turn.author).planDigest);
+            const attempts = await readAttempts();
+            assert.deepEqual(attempts[0], absent);
+            assert.deepEqual(attempts.slice(1).map(row => [row.slot, Number(row.attempt), row.outcome]), [
+              ['ba', 2, 'succeeded'], ['architecture', 1, 'succeeded'], ['qa', 1, 'succeeded'], ['security', 1, 'succeeded'],
+            ]);
+            assert.equal(new Set(attempts.map(row => row.invocation_id)).size, 5);
+            assert.equal(requests.length, 1);
+          } else if (['pass', 'deadline', 'long-run', 'concurrent'].includes(mode)) {
             assert.deepEqual(await prepare(), result);
             const head = (await query('SELECT workflow_phase,admission_open FROM v2.goal_heads WHERE scope_id=$1', [key])).rows;
             assert.deepEqual(head, [{ workflow_phase: 'awaiting_approval', admission_open: false }]);

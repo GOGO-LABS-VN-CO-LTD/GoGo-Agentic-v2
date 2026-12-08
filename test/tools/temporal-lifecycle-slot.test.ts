@@ -32,7 +32,7 @@ const originalNames = [
   ...[
     'critic-closed', 'critic-pass', 'critic-wrong-model', 'critic-lost', 'critic-busy',
     'critic-grant', 'critic-evidence', 'critic-kill', 'critic-objection', 'critic-publish',
-    'critic-deadline', 'critic-window-expired', 'critic-final-grant', 'critic-final-evidence', 'critic-cleanup-pending',
+    'critic-deadline', 'critic-long-run', 'critic-concurrent', 'critic-prestart-retry', 'critic-window-expired', 'critic-final-grant', 'critic-final-evidence', 'critic-cleanup-pending',
     'critic-relay',
   ].map(scenario => '#332 G5 prepare through pinned shell and durable critic fences: ' + scenario),
 ];

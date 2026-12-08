@@ -551,6 +551,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   const remaining = Math.max(0, Math.floor(lease.deadline - performance.now()));
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
   let startFenceDenied = false;
+  let dispatchAttempted = false;
   const checkLease = async (signal: AbortSignal, dispatch = false) => {
     signal.throwIfAborted();
     if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
@@ -573,7 +574,11 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   try {
     await checkLease(signal);
     const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal),
-      beforeDispatch: signal => checkLease(signal, true) }, signal);
+      beforeDispatch: async signal => {
+        // A lost reply from the dispatch fence is ambiguous, even if cleanup succeeds.
+        dispatchAttempted = true;
+        await checkLease(signal, true);
+      } }, signal);
     const parsed = readCli('challenger', response.output, lease.attemptId, response);
     const output = CritiqueReply.safeParse(parsed.proposal);
     const observation = hasTerminalReceipt(parsed.receipt) || parsed.receipt.raw.source === 'claude_result'
@@ -583,7 +588,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   } catch (error) {
     const clean = await launch.cleanup().catch(() => false);
     const reason: unknown = signal.aborted ? signal.reason : error;
-    const observation = clean && !launch.didStart() ? {
+    const observation = clean && !dispatchAttempted ? {
       output: null,
       receipt: { ...lost, raw: { source: 'unavailable' as const, reason: 'not_reported' as const } },
       neverStarted: true as const,

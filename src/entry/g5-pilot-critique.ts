@@ -157,7 +157,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
           },
         }, binding, launch, beforeStart);
         if (result.stopped) await store.close(result.lease.attemptId, result.lease.leaseId, result.observation);
-        const saved = await store.readback(binding);
+        const saved = await store.readback(binding, result.lease.attemptId);
         requirePilot(saved.kind !== 'missing', 'pilot_planning_reconciliation_required');
         if (result.error instanceof PilotBlocked) throw result.error;
         if (result.error instanceof Error && ['pilot_planner_grant', 'grant_unavailable'].includes(result.error.message)) {
@@ -166,7 +166,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
         await beforeStart(signal);
         return result.error && saved.kind === 'confirmed' ? { kind: 'unconfirmed' } : saved;
       } catch (error) {
-        if (error instanceof Error && ['pilot_planning_deadline', 'pilot_planning_in_progress'].includes(error.message)) {
+        if (error instanceof Error && error.message === 'pilot_planning_deadline') {
           throw new PilotBlocked(error.message);
         }
         if (error instanceof Error && error.message === 'g3_window_exhausted') return { kind: 'unavailable', reason: 'budget_exhausted' };

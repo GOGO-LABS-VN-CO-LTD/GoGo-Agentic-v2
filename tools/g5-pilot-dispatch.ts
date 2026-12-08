@@ -17,10 +17,12 @@ import type { PlanPath } from '../src/contracts/scope.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
+import { PilotTurnInProgress } from '../src/persistence/effects.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
 import { Recovery } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
+import { verifyPilotPlanningCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { PolicyAdmin, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
 import { ConnectionBroker, scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -689,10 +691,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             return await request.workflowFence(head.workflow_key, head.workflow_lineage, revision, head.workflow_token) ? true : null;
           }, 'planning_projection_pending');
           const { preparedPilotCandidate } = await import('./g5-pilot-attempt.ts');
-          return waitFor(async () => {
+          while (true) {
             const winner = (await read(builder)).plan;
             if (winner) return acceptPublished(winner);
             try {
+              await permitted('run_checkpoint_source_mismatch', () => verifyPilotPlanningCheckpoint(
+                reviewer.broker.transactions, reviewer.context, config.environmentId, settings!.runId));
               const candidate = await preparedPilotCandidate(settings!, path.goalId, build, validate);
               await permitted('plan_critique', () => runtime.attestPlan(builder.context, candidate, request));
               if (runtime.beforePublish) {
@@ -704,10 +708,10 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             } catch (error) {
               const winner = (await read(builder)).plan;
               if (winner) return acceptPublished(winner);
-              if (error instanceof PilotBlocked && error.message === 'pilot_planning_in_progress') return null;
-              throw error;
+              if (!(error instanceof PilotTurnInProgress)) throw error;
+              await delay(error.retryAfterMs > 0 ? Math.min(150, error.retryAfterMs) : 0, undefined, { signal });
             }
-          }, 'pilot_planning_reconciliation_required');
+          }
         }))
         : await (async () => {
         const candidate = await build();

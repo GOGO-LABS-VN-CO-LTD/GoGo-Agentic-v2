@@ -152,7 +152,7 @@ const requirements = { acceptance: [pilotProofAcceptance], contracts: [] };
 const authRead = { purpose: 'reason', action: 'read' } as const;
 const ownerRead = { purpose: 'command', action: 'read' } as const;
 const plannerRefusals = new Set([
-  'pilot_planning_deadline', 'pilot_planning_fence', 'pilot_planning_reconciliation_required', 'pilot_planning_in_progress',
+  'pilot_planning_deadline', 'pilot_planning_fence', 'pilot_planning_reconciliation_required',
   'pilot_planner_author_mismatch', 'pilot_planner_author_unavailable', 'pilot_planner_envelope_changed',
   'pilot_planner_settlement_mismatch', 'context_prompt_too_large', 'reasoning_launcher_binding_mismatch',
 ]);

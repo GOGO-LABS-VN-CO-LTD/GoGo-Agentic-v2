@@ -187,7 +187,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
+  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
@@ -348,8 +348,9 @@ async function seedS5(db: S5Database) {
     }
     for (const name of NAMES) {
       const seat: Seat = S5_PRINCIPALS[name];
+      const purposes = name === 'service' ? [...PURPOSES, 'dispatch'] : PURPOSES;
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(seat.scope), principalId(name), seat.role, epoch, PURPOSES, seat.privileges]);
+        VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(seat.scope), principalId(name), seat.role, epoch, purposes, seat.privileges]);
     }
   });
   const contexts = {} as Record<Name, TenantContext>;
@@ -535,6 +536,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // 0068 grants v2_app nothing on the edge table: definer functions read it as v2_policy inside the selected scope,
   // and only v2.record_run_renewal writes it for the pinned control login.
   run_renewals: rule(none),
+  // A command-purpose session cannot read or append a dispatch succession.
+  scheduler_claim_successions: rule(rows([]), insert([])),
   scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
@@ -796,6 +799,9 @@ async function matrixCase(f: Fixture, t: TestContext) {
   const empty = tables.filter(table => table.scoped && S5_TABLE_RULES[table.name]!.select.kind !== 'none'
     && SEEDED_SCOPES.some(scope => !(counts[table.name] ?? []).some(entry => entry.scope === scope && entry.n > 0)));
   assert.deepEqual(empty.map(table => table.name), [], 'RLS tables without a GoGo and a Product B row');
+  const successions = await f.broker.run(f.contexts.service, { purpose: 'dispatch', action: 'read' },
+    sql => sql.query('SELECT scope_id,goal_id FROM v2.scheduler_claim_successions'));
+  assert.deepEqual(successions.rows, [{ scope_id: scopeKey(gogo), goal_id: f.paths.gogo.goalId }]);
   const mismatches: string[] = [];
   const matrix: Record<string, Record<string, Record<Op, Observed>>> = {};
   const goalOf = (scope: Scope) => scopeKey(scope) === scopeKey(gogo) ? f.paths.gogo.goalId

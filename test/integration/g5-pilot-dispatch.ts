@@ -51,6 +51,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
@@ -370,7 +371,9 @@ export const pilotCriticCases = {
 } as const;
 
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
-type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission';
+type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
+  | 'claim-successor' | 'claim-successor-restart';
+const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
 async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
@@ -413,7 +416,8 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   grantId: string, modelTrace: string,
   recordInSql: (claims: z.infer<typeof RenewRunAuthorizationSchema>) => Promise<unknown>,
   complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
-    revoke?: () => Promise<void> }) => Promise<void>) {
+    revoke?: () => Promise<void> }) => Promise<void>,
+  issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>) {
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
   const path = prepared.taskPath;
@@ -574,8 +578,36 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows,
   [{ task_id: path.taskId, approval_id: approvalId, plan_digest: prepared.planDigest,
     scope_epoch: prepared.scopeEpoch, request_id: requestId }]);
-  if (mode === 'expired' || mode === 'renewal-revoked') {
+  if (mode === 'expired' || mode === 'renewal-revoked' || usesClaimSuccessor(mode)) {
     const scopeId = keys[0]!;
+    const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
+    if (usesClaimSuccessor(mode)) seedEmptyPublishLedger(config.dispatch!.attempt!.ledgerPath);
+    const attemptFiles = z.object({ requestFile: z.string(), manifestFile: z.string() });
+    const signAttempt = async (attemptArgs: string[], name: string) => {
+      const handoff = join(config.dispatch!.tenantRoot, 'g5-attestation-handoff');
+      const reviewFile = join(handoff, name + '-review.json');
+      const expiresAt = new Date(Date.now() + 540_000).toISOString();
+      await cli('attest-export', ...attemptArgs, expiresAt, '--out', reviewFile);
+      const review = G5AttemptReviewSchema.parse(JSON.parse(await readFile(reviewFile, 'utf8')));
+      const response = join(handoff, name + '-response.json');
+      await writeFile(response, JSON.stringify({ claims: review.claims,
+        signature: sign(null, Buffer.from(canonicalDigest(review.claims), 'ascii'), issuerKey).toString('base64url'),
+      }), { mode: 0o600, flag: 'wx' });
+      return { review, response, expiresAt };
+    };
+    const oldExport = usesClaimSuccessor(mode) ? attemptFiles.parse(await cli('export', ...args)) : undefined;
+    const oldRequest = oldExport && await readFile(oldExport.requestFile);
+    const oldIssuer = oldExport && await signAttempt(args, 'predecessor');
+    if (oldExport) await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
+      WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...keys, requestId]);
+
+    const checkpoint = async () => z.object({ digest, manifest: z.object({ logicalRunId: id, requestRevision: revision,
+      planDigest: digest, approvalId: id, claimRequestId: id }),
+    projection: z.object({ resumeFrom: z.literal('claim_successor'), expectedGeneration: revision }) }).parse(
+      await cli('resume-checkpoint', path.goalId));
+    const resume = (saved: Awaited<ReturnType<typeof checkpoint>>, command: string) => cli('resume-claim',
+      ...args, saved.digest, String(saved.projection.expectedGeneration), command);
+    const expiredCheckpoint = oldExport && await checkpoint();
     const snapshot = async () => {
       const { rows: binding } = await query(`SELECT g.goal_id,g.body AS goal,p.canonical_bytes,p.digest,a.approval_id,a.body AS approval,
         (SELECT count(*)::int FROM v2.usage_reservations WHERE scope_id=$1) AS reservations,
@@ -594,11 +626,11 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     assert.deepEqual(before.modelCalls.toSorted(), ['critic', 'critic', 'critic', 'critic', 'planner']);
     assert.equal(before.binding.length, 1);
     assert.partialDeepStrictEqual(before.binding[0], { goal_id: path.goalId, digest: prepared.planDigest, approval_id: approvalId,
-      reservations: 5, execution_bindings: 0, executions: 0 });
-    const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
+      reservations: 5, execution_bindings: oldExport ? 1 : 0, executions: 0 });
     await expire([grantId, ...prepared.builderGrants.map(ref => ref.grantId)]);
     await assert.rejects(cli('export', ...args), /BLOCKED attempt_live_grants/u);
     await assert.rejects(claim(), /BLOCKED approve\/owner-review/u);
+    if (expiredCheckpoint) await assert.rejects(resume(expiredCheckpoint, 'resume-without-approval'), /BLOCKED approve\/owner-review/u);
     assert.deepEqual(await snapshot(), before);
     const draft = async (kind: 'approval' | 'agent' | 'repository', edge = '') => {
       // Strict on purpose: the Owner signer accepts exactly this draft shape from the CLI.
@@ -659,8 +691,100 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     ]);
     assert.equal(contenders.filter(result => result.status === 'fulfilled').length, 1);
     await assert.rejects(claim(), /BLOCKED use\/agent/u);
+    if (expiredCheckpoint) await assert.rejects(resume(expiredCheckpoint, 'resume-without-agent'), /BLOCKED use\/agent/u);
     const agent = await draft('agent');
     await submit(agent);
+    if (oldExport && oldIssuer) {
+      await assert.rejects(claim(), /BLOCKED scheduler_claim/u);
+      await assert.rejects(cli('await-claim', ...args.slice(0, 3), 'unchecked-reassignment'), /BLOCKED scheduler_claim/u);
+      await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]), async () => {
+        const head = (await query(`SELECT sequence=workflow_sequence AND admission_open AS ready FROM v2.goal_heads
+          WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0];
+        return head?.ready === true;
+      }, 25);
+      const saved = await checkpoint();
+      assert.deepEqual(saved.manifest, { logicalRunId: identity.logicalRunId, requestRevision: 1,
+        planDigest: prepared.planDigest, approvalId, claimRequestId: requestId });
+      const verify = async (result: unknown) => {
+        const parsed = admittedSuccessorSchema.parse(result);
+        assert.notEqual(parsed.requestId, requestId);
+        assert.partialDeepStrictEqual(parsed, { predecessorRequestId: requestId, checkpointDigest: saved.digest,
+          logicalRunId: identity.logicalRunId, requestRevision: 1, expectedGeneration: saved.projection.expectedGeneration,
+          claim: { path, approvalId, planDigest: prepared.planDigest, requestId: parsed.requestId, scopeEpoch: prepared.scopeEpoch } });
+        const durable = (await query(`SELECT predecessor_request_id,successor_request_id,checkpoint_digest,command_id
+          FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows;
+        assert.deepEqual(durable, [{ predecessor_request_id: requestId, successor_request_id: parsed.requestId,
+          checkpoint_digest: saved.digest, command_id: parsed.commandId }]);
+        assert.deepEqual((await query(`SELECT request_id,disposition FROM v2.scheduler_claims
+          WHERE (scope_id,goal_id)=($1,$2) ORDER BY disposition`, keys)).rows,
+        [{ request_id: requestId, disposition: 'abandoned' }, { request_id: parsed.requestId, disposition: 'active' }]);
+        return parsed;
+      };
+      const successorArgs = (successor: string) => [...args.slice(0, 3), successor];
+      const handover = async (result: unknown) => {
+        const { requestId: successor } = await verify(result);
+        const next = successorArgs(successor);
+        await assert.rejects(cli('export', ...args), /BLOCKED scheduler_admit/u);
+        await assert.rejects(cli('attest', ...args, oldIssuer.expiresAt), /BLOCKED scheduler_admit/u);
+        const exported = attemptFiles.parse(await cli('export', ...next));
+        const request = ExecutionRequestSchema.parse(JSON.parse(await readFile(exported.requestFile, 'utf8')));
+        assert.equal(request.claimRequestId, successor);
+        assert.notEqual(request.attemptId, oldIssuer.review.attemptId);
+        assert.notEqual(canonicalDigest(request), oldIssuer.review.claims.requestDigest);
+        const newIssuer = await signAttempt(next, 'successor');
+        await assert.rejects(cli('attest-import', ...next, '--in', oldIssuer.response), /BLOCKED worker_review_binding/u);
+        const receipt = await cli('handover', ...next, dirname(exported.manifestFile));
+        assert.partialDeepStrictEqual(receipt, { requestId: successor, attemptId: request.attemptId,
+          checkpointDigest: saved.digest, requestDigest: canonicalDigest(request),
+          requestBytesDigest: sha256(await readFile(exported.requestFile)),
+          manifestBytesDigest: sha256(await readFile(exported.manifestFile)) });
+        await cli('attest-import', ...next, '--in', newIssuer.response);
+        assert.ok(await cli('attest', ...next, newIssuer.expiresAt));
+        return receipt;
+      };
+      let result;
+      let received;
+      if (mode === 'claim-successor-restart') {
+        const { retryPilotClaimAfterWorkerRestart } = await import('./temporal-scheduler-claim.ts');
+        ({ result, received } = await retryPilotClaimAfterWorkerRestart(t, config, {
+          async resume() { return resume(saved, 'resume-after-worker-restart'); },
+          handover,
+          async status(result) {
+            return cli('status', ...successorArgs((await verify(result)).requestId));
+          },
+        }));
+      } else {
+        const { claimSuccessorRace } = await import('./scheduler-claim.ts');
+        result = await claimSuccessorRace(admin, scopeId, command => resume(saved, command));
+        received = await handover(result);
+      }
+      const successor = await verify(result);
+      assert.deepEqual(await resume(saved, 'replay-resume'), successor);
+      assert.deepEqual(await cli('resume-claim', ...args, saved.digest,
+        String(saved.projection.expectedGeneration + 1), 'stale-resume-generation'), { status: 'stale_checkpoint' });
+      assert.deepEqual(await cli('status', ...successorArgs(successor.requestId)), received);
+      assert.deepEqual(await readFile(oldExport.requestFile), oldRequest);
+      const after = await snapshot();
+      assert.deepEqual(after.settlements, before.settlements);
+      assert.deepEqual(after.modelCalls, before.modelCalls);
+      assert.deepEqual(after.binding, [{ ...before.binding[0], execution_bindings: 2 }]);
+      await cli('revoke', path.goalId, prepared.repositoryId);
+      assert.deepEqual(await resume(saved, 'replay-resume'), { ...successor, admitted: false });
+      await assert.rejects(cli('export', ...successorArgs(successor.requestId)), /BLOCKED attempt_live_grants/u);
+      assert.deepEqual(await cli('status', ...successorArgs(successor.requestId)), received);
+      if (mode === 'claim-successor') {
+        await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
+          WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...keys, successor.requestId]);
+        const beforeCancel = await checkpoint();
+        await cancelGoal();
+        assert.deepEqual(await cli('resume-claim', ...successorArgs(successor.requestId), beforeCancel.digest,
+          String(beforeCancel.projection.expectedGeneration), 'resume-after-cancel'), { status: 'terminal' });
+        assert.equal((await query('SELECT 1 FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 1);
+        assert.equal((await query('SELECT 1 FROM v2.scheduler_claims WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 2);
+      }
+      t.diagnostic(JSON.stringify({ successor, received, modelCallsDelta: 0, reservationsDelta: 0 }));
+      return;
+    }
     assert.deepEqual(await claim(), expected);
     assert.ok(await cli('export', ...args));
     assert.equal((await query('SELECT 1 FROM v2.run_renewals WHERE scope_id=$1', [scopeId])).rowCount, 3);
@@ -906,7 +1030,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
-        ...(['expired', 'renewal-revoked'].includes(admission) && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
+        ...((['expired', 'renewal-revoked'].includes(admission) || usesClaimSuccessor(admission))
+          && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
         G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: runWindow,
         G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
@@ -1208,6 +1333,19 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 [key, manifest.request.claimRequestId])).rowCount, 0);
             } else await reconcile(manifest.approvalGrantPolicyVersion);
           } finally { await control.end(); }
+        }, signing.privateKey, async () => {
+          const context = reviewer.context;
+          const transactions = reviewer.broker.transactions;
+          const { grantId, revision: grantRevision, revokeEpoch } = callerGrants['goal.control.owner']!;
+          const policy = { gate: new PolicyGate(reviewer.broker), grant: () => Promise.resolve({ grantId, revision: grantRevision, revokeEpoch }) };
+          const target = { scope: path.scope, goalId: path.goalId };
+          const expectedRevision = revision.parse(Number((await query('SELECT revision FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)',
+            [key, path.goalId])).rows[0]?.revision));
+          return new Commands(transactions, policy, emptyGoalIntake).execute(context, {
+            path: target, expectedRevision, commandId: 'cancel-before-next-resume', eventId: 'cancel-before-next-resume',
+            correlationId: 'cancel-before-next-resume', kind: 'goal_control',
+            control: { kind: 'cancel', confirmed: true, reason: evidence },
+          }, config.environmentId);
         });
         return;
       }
@@ -1973,6 +2111,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.deepEqual((await readCalls()).map(call => call.kind), beforePush ? [] : ['push']);
               assert.deepEqual(await statuses(), beforePush ? ['absent'] : cancelled ? [] : ['unknown']);
               assert.deepEqual(await claimDisposition(), [{ disposition: cancelled && beforePush ? 'cancelled' : 'leased' }]);
+              if (publication === 'revoke-before-pull') {
+                // The effect has an unknown receipt. Resume must require reconciliation even with a stale checkpoint.
+                assert.deepEqual(await cli('resume-claim', path.goalId, exported.planDigest, String(exported.scopeEpoch),
+                  requestId, canonicalDigest(exported), '0', 'resume-after-unknown-effect'), { status: 'reconcile_required' });
+                assert.equal((await query('SELECT 1 FROM v2.scheduler_claim_successions WHERE scope_id=$1', [key])).rowCount, 0);
+                assert.deepEqual(await claimDisposition(), [{ disposition: 'leased' }]);
+              }
               return;
             }
             if (publication === 'two-workers') {
@@ -2138,10 +2283,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
           return;
         }
-        latestAttempt = 'pilot-dispatch-reassignment';
+        seedEmptyPublishLedger(attempt.ledgerPath);
         assert.equal((await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
           WHERE (scope_id,request_id)=($1,$2)`, [key, requestId])).rowCount, 1);
+        await assert.rejects(awaitClaim('pilot-dispatch-reassignment'), /BLOCKED scheduler_claim/u);
+        const saved = z.object({ digest, manifest: z.object({ stepCursor: z.literal('planner') }),
+          projection: z.object({ resumeFrom: z.literal('claim_successor'), expectedGeneration: revision }),
+        }).parse(await cli('resume-checkpoint', path.goalId));
+        // This legacy fixture has an approved plan but no metered planner receipts.
+        assert.deepEqual(await cli('resume-claim', ...args, saved.digest, String(saved.projection.expectedGeneration),
+          'resume-legacy-claim'), { status: 'stale_checkpoint' });
+        assert.deepEqual((await query('SELECT request_id,disposition FROM v2.scheduler_claims WHERE scope_id=$1', [key])).rows,
+          [{ request_id: requestId, disposition: 'active' }]);
+        // Exercise export and execution of a replacement already allocated by the legacy scheduler.
+        latestAttempt = 'pilot-dispatch-reassignment';
+        const allocated = await new Scheduler(service.broker.transactions).claim(service.context, { queues: [queue] }, latestAttempt);
         const replacement = { ...expected, requestId: latestAttempt };
+        assert.deepEqual(allocated, { ...queue, path: prepared.taskPath, approvalId, requestId: latestAttempt });
         assert.deepEqual(await awaitClaim(latestAttempt), replacement);
         assert.deepEqual(await awaitClaim(latestAttempt), replacement);
         await assert.rejects(awaitClaim(), /BLOCKED scheduler_claim/u);

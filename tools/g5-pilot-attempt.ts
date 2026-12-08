@@ -8,6 +8,7 @@ import type { PlanCandidate } from '../src/planning/candidates.ts';
 import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
+import type { ExecutionWrite } from '../src/contracts/execution.ts';
 import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
@@ -20,13 +21,14 @@ import { attemptCancellation } from '../src/execution/internal/attempt-cancellat
 import { readGoalOwner } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
+import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { PreparedPublishSchema, PublishReceiptSchema, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
-import { scopeKey, withConnection } from '../src/persistence/postgres.ts';
+import { JournalHeadSchema, scopeKey, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { PilotIdentity } from './g5-pilot-dispatch.ts';
@@ -139,6 +141,93 @@ export async function rememberClaimRequest(settings: Settings, queue: SchedulerR
   });
 }
 
+// Preparation itself keeps the publication fence, including a discarded record.
+export async function noPriorPublication(ledgerPath: string, write: ExecutionWrite, target: PublishTarget) {
+  try {
+    const stat = await lstat(ledgerPath);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0
+      || stat.nlink !== 1 || await realpath(ledgerPath) !== ledgerPath) return false;
+    const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+    try {
+      return !ledger.prepare('SELECT 1 FROM g5_publish WHERE key=?')
+        .get(canonicalDigest({ repositoryId: target.repositoryId, key: write.key }));
+    } finally { ledger.close(); }
+  } catch { return false; }
+}
+
+const handoverReceipt = z.strictObject({
+  version: z.literal(1), checkpointDigest: digest, requestId: id, attemptId: id,
+  manifestBytesDigest: digest, requestBytesDigest: digest, requestDigest: digest, journalHead: JournalHeadSchema,
+});
+
+export async function receiveClaimHandover(settings: Settings, expected: G5Manifest, checkpointDigest: string,
+  sql: Sql, journal: Pick<FileDenialJournal, 'read'>, source?: { directory: string; checkCurrent(): Promise<void> }) {
+  const { request } = expected;
+  const { directory } = paths(settings, request.path.scope, request.claimRequestId);
+  await checkPaths(settings, directory, source !== undefined);
+  return withAttemptLock(directory, async () => {
+    const receiver = join(directory, 'received');
+    if (source) await mkdir(receiver, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    await checkDirectory(receiver);
+    const manifestFile = join(receiver, 'manifest.json');
+    const requestFile = join(receiver, 'request.json');
+    const readArtifacts = async (manifestPath: string, requestPath: string) => {
+      const [manifestBytes, requestBytes] = await Promise.all([readPrivateFile(manifestPath), readPrivateFile(requestPath)]);
+      requirePilot(canonicalDigest(G5ManifestSchema.parse(JSON.parse(manifestBytes.toString()))) === canonicalDigest(expected)
+        && canonicalDigest(ExecutionRequestSchema.parse(JSON.parse(requestBytes.toString()))) === canonicalDigest(request),
+      'claim_handover_binding');
+      return { manifestBytes, requestBytes, digests: {
+        manifestBytesDigest: sha256(manifestBytes), requestBytesDigest: sha256(requestBytes),
+      } };
+    };
+    const receiptFile = join(receiver, 'receipt.json');
+    const saved = await readOptionalJson(receiptFile);
+    let received;
+    if (source) {
+      requirePilot(source.directory !== receiver && inside(settings.tenantRoot, source.directory)
+        && !inside(settings.worktreeRoot, source.directory), 'claim_handover_source');
+      await checkDirectory(source.directory);
+      const sourceManifest = join(source.directory, 'manifest.json');
+      const sourceRequest = join(source.directory, 'request.json');
+      const before = await readArtifacts(sourceManifest, sourceRequest);
+      await writeOnce(receiver, manifestFile, before.manifestBytes.toString(), String);
+      await writeOnce(receiver, requestFile, before.requestBytes.toString(), String);
+      received = await readArtifacts(manifestFile, requestFile);
+      const after = await readArtifacts(sourceManifest, sourceRequest);
+      requirePilot(canonicalDigest(before.digests) === canonicalDigest(received.digests)
+        && canonicalDigest(before.digests) === canonicalDigest(after.digests), 'claim_handover_digest');
+    } else {
+      requirePilot(saved, 'claim_handover_receipt');
+      received = await readArtifacts(manifestFile, requestFile);
+    }
+
+    // The broker holds the open gate against this signed denial head during receipt publication.
+    const { head, entries } = await journal.read();
+    const { rows: [bound] } = await sql.query("SELECT v2.setting('watermark') AS watermark, v2.setting('head') AS hash");
+    requirePilot(bound?.watermark === String(head.sequence) && bound.hash === head.hash, 'claim_handover_watermark');
+    const body = { version: 1 as const, checkpointDigest, requestId: request.claimRequestId,
+      attemptId: request.attemptId, requestDigest: canonicalDigest(request), ...received.digests };
+    if (saved !== undefined) {
+      const receipt = handoverReceipt.parse(saved);
+      const { journalHead, ...binding } = receipt;
+      const hash = journalHead.sequence === 0 ? genesis.hash : entries[journalHead.sequence - 1]?.hash;
+      requirePilot(canonicalDigest(binding) === canonicalDigest(body) && hash === journalHead.hash, 'claim_handover_receipt');
+      return receipt;
+    }
+    requirePilot(source, 'claim_handover_receipt');
+    await source.checkCurrent();
+    const receipt = { ...body, journalHead: head };
+    await writeOnce(receiver, receiptFile, receipt);
+    const parent = await open(directory, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { await parent.sync(); } finally { await parent.close(); }
+    requirePilot(canonicalDigest(handoverReceipt.parse(await readJson(receiptFile))) === canonicalDigest(receipt),
+      'claim_handover_receipt');
+    return receipt;
+  });
+}
+
 export function isolationFor({ request, workspace, queueId }: G5Manifest) {
   return ExecutionIsolationSchema.parse({
     version: 1, scope: request.path.scope, queueId, credentialId: workspace.credentialRef,
@@ -184,6 +273,21 @@ export async function readAttempt(settings: Settings, scope: Scope, requestId: s
   let rawManifest: unknown;
   try {
     await checkPaths(settings, directory, false);
+    const receiver = join(directory, 'received');
+    const receipt = await readOptionalJson(join(receiver, 'receipt.json'));
+    if (receipt !== undefined) {
+      await checkDirectory(receiver);
+      const saved = handoverReceipt.parse(receipt);
+      const [manifestBytes, requestBytes] = await Promise.all([
+        readPrivateFile(join(receiver, 'manifest.json')), readPrivateFile(join(receiver, 'request.json')),
+      ]);
+      const manifest = G5ManifestSchema.parse(JSON.parse(manifestBytes.toString()));
+      const request = ExecutionRequestSchema.parse(JSON.parse(requestBytes.toString()));
+      requirePilot(saved.requestId === requestId && sha256(manifestBytes) === saved.manifestBytesDigest
+        && sha256(requestBytes) === saved.requestBytesDigest && canonicalDigest(request) === saved.requestDigest
+        && canonicalDigest(manifest.request) === saved.requestDigest, 'claim_handover_receipt');
+      return { manifest, legacy: false };
+    }
     rawManifest = await readJson(manifestFile);
   } catch (error) {
     if (!legacyReceiptGoalId || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;

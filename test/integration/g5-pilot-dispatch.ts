@@ -1438,10 +1438,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         let result = await firstPrepare;
         if (concurrent) {
           if (result instanceof Error) throw result;
-          const winner = receipt.parse(result);
+          const prepareReceipt = receipt.extend(requestIdentity.shape);
+          const winner = prepareReceipt.parse(result);
           for (const value of await concurrent) {
             if (value instanceof Error) throw value;
-            assert.deepEqual(requestIdentity.parse(value), requestIdentity.parse(winner));
+            assert.deepEqual(prepareReceipt.parse(value), winner);
           }
         }
         assert.equal(requests.length, 1, 'First prepare result: ' + String(result));

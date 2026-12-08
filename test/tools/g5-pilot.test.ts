@@ -11,11 +11,12 @@ import pg from 'pg';
 import { parse } from 'yaml';
 import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { verifyG5OwnerApproval } from '../../src/persistence/g5-owner-key.ts';
+import { postgresPool } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { PERSISTENCE_DB } from '../../src/temporal/topology.ts';
 import { parsePilotDsn } from '../../tools/g5-loopback.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
-import { bootstrapPilot, pilotGitHubReadback, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
+import { bootstrapPilot, pilotDispatchPools, pilotGitHubReadback, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
   verifiedIdentity } from '../../tools/g5-pilot.ts';
 import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
@@ -26,6 +27,22 @@ const temporal = {
   configFile: '/unused/production.yaml', serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
   frontendAddress: '127.0.0.1:7233', persistence: { version: '1.1' }, visibility: { version: '1.1' },
 };
+
+void test('#381 repeated critic attestations during prepare share the verified control pool', t => {
+  const opened: ConnectionPool[] = [];
+  t.after(() => Promise.all(opened.map(pool => pool.end())));
+  const acquire = pilotDispatchPools((dsn, max) => {
+    const pool = postgresPool(dsn, max);
+    opened.push(pool);
+    return pool;
+  });
+  const dsn = 'postgresql://g5_control:fixture@localhost/runtime';
+  const first = acquire(dsn, 2);
+  const retries = Array.from({ length: 16 }, () => acquire(dsn, 2));
+  assert.ok(retries.every(pool => pool === first));
+  assert.notEqual(acquire(dsn.replace('fixture', 'rotated'), 2), first);
+  assert.notEqual(acquire(dsn, 1), first);
+});
 
 void test('#372 Astra F-01 opens the provision login without a bootstrap DSN', async t => {
   const { config, file, testPinPath } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');

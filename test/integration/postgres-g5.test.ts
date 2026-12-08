@@ -27,6 +27,8 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
   ] as const) {
     await t.test('#379 ' + label, { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, mode));
   }
+  await t.test('#382 G5 pre-lease resume after signed renewal and competing commands',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'claim-successor'));
 });
 
 void test('PostgreSQL G5 ordered pilot admission', async t => {

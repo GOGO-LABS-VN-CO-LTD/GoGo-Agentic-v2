@@ -22,7 +22,7 @@ import type { z } from 'zod';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
-import { Commands } from '../../src/persistence/commands.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { receipt } from '../../src/persistence/principal-broker.ts';
@@ -180,6 +180,26 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const noGoal = setup === 'empty' || setup === 'missing-acceptance';
   let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
+  let predecessor: Record<string, unknown> | undefined;
+  let succession: Record<string, unknown> | undefined;
+  const goalPath = { scope: path.scope, goalId: path.goalId };
+  const checkpointSources = () => [
+    { source: 'goal_heads', key: [path.goalId], row: { goal_id: path.goalId, sequence: 3 } },
+    { source: 'plan_versions', key: [path.planId], row: { plan_id: path.planId, body: plan } },
+    { source: 'approvals', key: [approval.approvalId], row: { approval_id: approval.approvalId, body: approval } },
+    { source: 'scheduler_claims', key: [String(saved?.request_id)], row: saved! },
+  ];
+  const checkpoint = () => {
+    const state = { goalPath, logicalRunId: 'goal-' + workflowKey(config.environmentId, goalPath), requestRevision: 1,
+      planDigest: approval.planDigest, approvalId: approval.approvalId, claimRequestId: saved?.request_id, stepCursor: null,
+      refs: checkpointSources().map(({ source, key, row }) => ({
+        scope: path.scope, version: 1, source, key, digest: canonicalDigest(row),
+        provenance: canonicalDigest({ environmentId: config.environmentId, goalPath, source, key }),
+      })) };
+    const manifest = { ...state, schemaVersion: 1, sequence: 1, parentDigest: null, cutoff: canonicalDigest(state) };
+    return { manifest, digest: canonicalDigest(manifest) };
+  };
+  let committedCheckpoint: ReturnType<typeof checkpoint> | undefined;
   const receiptRows = new Map<string, Record<string, unknown>>();
   let workerSession = workerContext;
   let ownerSession = ownerContext;
@@ -198,6 +218,40 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
+        if (statement.includes('AS needs_reconcile')) return [{ needs_reconcile: !!lease || !!execution || !!publishDisposition }];
+        if (statement.includes('SELECT v2.claim_successor_dispatch')) return [{ allowed: true }];
+        if (statement.includes('FROM v2.run_checkpoints c JOIN v2.run_checkpoint_outbox')) {
+          return parameters?.[2] === committedCheckpoint?.digest && committedCheckpoint
+            ? [{ manifest: committedCheckpoint.manifest, source_cutoff: committedCheckpoint.manifest.cutoff,
+              environment: config.environmentId }] : [];
+        }
+        if (statement.startsWith('WITH binding AS (')) return checkpointSources();
+        if (statement.includes('set_config(\'v2.checkpoint_goal\'') || statement === "SET LOCAL timezone = 'UTC'") return [];
+        if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
+          const side = statement.includes(',predecessor_request_id)=') ? 'predecessor_request_id' : 'successor_request_id';
+          return succession?.[side] === parameters?.[4] && succession ? [succession] : [];
+        }
+        if (statement.startsWith('SELECT approval_id FROM v2.scheduler_claims')) {
+          return saved?.request_id === parameters?.[4] && saved ? [{ approval_id: saved.approval_id }] : [];
+        }
+        if (statement === "SELECT v2.setting('watermark') AS watermark, v2.setting('head') AS hash") {
+          return [{ watermark: String(genesis.sequence), hash: genesis.hash }];
+        }
+        if (statement.startsWith('SELECT 1 FROM v2.scheduler_claim_successions')) return [];
+        if (statement.includes('INSERT INTO v2.scheduler_claim_successions')) {
+          const [, , , , predecessor_request_id, successor_request_id, checkpoint_digest, generation,
+            command_id, logical_run_id, request_revision] = parameters!;
+          succession = { predecessor_request_id, successor_request_id, checkpoint_digest, generation,
+            command_id, logical_run_id, request_revision };
+          return [];
+        }
+        if (statement.includes('v2.reassign_scheduler_claim')) {
+          assert.equal(turnLocked, true);
+          assert.equal(parameters?.[7], saved?.request_id);
+          predecessor = { ...saved, disposition: 'abandoned' };
+          saved = { ...saved, request_id: parameters?.[8], unexpired: true };
+          return [{ replaced: true }];
+        }
         for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
           cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
@@ -261,8 +315,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           assert.equal(parameters[12], createHmac('sha256', stopAuthorityKey).update(message).digest('hex'));
           return [{ reconciled: true }];
         }
-        if (statement.includes('AS pre_lease')) return saved?.request_id === parameters?.[1] && saved
-          ? [{ ...saved, pre_lease: saved.disposition === 'active' && saved.unexpired === true && !lease }] : [];
+        if (statement.includes('AS pre_lease')) {
+          const claim = [saved, predecessor].find(claim => claim?.request_id === parameters?.[1]);
+          return claim ? [{ ...claim, pre_lease: claim.disposition === 'active' && claim.unexpired === true && !lease,
+            expired: claim.unexpired === false }] : [];
+        }
         if (statement.includes('FROM v2.leases')) return lease ? [lease] : [];
         if (statement.includes('INSERT INTO v2.executions')) {
           execution = { body: parameters?.[5] };
@@ -502,6 +559,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     },
     claim: (requestId = 'pilot-dispatch-attempt') =>
       runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
+    resume: (checkpointDigest: string) => attemptFor('pilot-dispatch-attempt', 'resume-claim', checkpointDigest, '0', 'resume-command'),
+    persistResumeCheckpoint: () => (committedCheckpoint = checkpoint()).digest,
+    async initializeJournal() {
+      const directory = mkdtempSync(join(root, 'journal-'));
+      host.journal = new FileDenialJournal(directory, join(directory, 'head.json'), Buffer.alloc(32));
+      await host.journal.initialize();
+    },
     setCompetingClaim: (busy: boolean) => { competingClaim = busy; },
     useImportedIssuer: () => {
       importedIssuer = true;

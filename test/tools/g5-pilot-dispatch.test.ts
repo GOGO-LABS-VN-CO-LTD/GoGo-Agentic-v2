@@ -62,6 +62,28 @@ void test('#379 claim and export resume the same approval with signed successor 
   await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
 });
 
+void test('#382 pilot dispatch resumes an expired claim from a checkpoint', async t => {
+  const pilot = fixture(t, 'ordered');
+  const predecessor = await pilot.claim();
+  pilot.expireClaim();
+  await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const resumed = await pilot.resume(checkpoint);
+  const receipt = z.object({ requestId: z.string() }).parse(resumed);
+  assert.notEqual(receipt.requestId, z.object({ requestId: z.string() }).parse(predecessor).requestId);
+  assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, checkpointDigest: checkpoint,
+    resumeFrom: 'claim_successor', claim: { ...z.object({ approvalId: z.string() }).parse(predecessor), requestId: receipt.requestId } });
+  assert.deepEqual(await pilot.resume(checkpoint), resumed);
+  await pilot.initializeJournal();
+  const exported = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor(receipt.requestId, 'export'));
+  const received = await pilot.attemptFor(receipt.requestId, 'handover', dirname(exported.manifestFile));
+  assert.partialDeepStrictEqual(received, { requestId: receipt.requestId, checkpointDigest: checkpoint });
+  assert.deepEqual(await pilot.attemptFor(receipt.requestId, 'status'), received);
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.resume(checkpoint), blocked('dispatch/repository'));
+  assert.deepEqual(await pilot.attemptFor(receipt.requestId, 'status'), received);
+});
+
 void test('#379 claim and export cover both expired builder grants for the committed approval', async t => {
   const pilot = fixture(t, 'ordered');
   const claim = await pilot.claim();

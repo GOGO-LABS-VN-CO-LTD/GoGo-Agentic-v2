@@ -54,6 +54,17 @@ void test('#379 renewal SQL names each expanded JSON element instead of relying 
   for (const [, name] of sql.matchAll(/\bAS (\w+)(?=[,\s)])(?!\s*\$\$)/gu)) assert.equal(parameters.has(name!), false, name);
 });
 
+void test('#379 renewal edges force RLS, stay inside the selected scope and are closed to v2_app', async () => {
+  const sql = await readFile(new URL('../../migrations/0068_run_renewal.sql', import.meta.url), 'utf8');
+  const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));
+  for (const mode of ['ENABLE', 'FORCE']) assert.ok(statements.includes(`ALTER TABLE v2.run_renewals ${mode} ROW LEVEL SECURITY`), mode);
+  const policies = statements.filter(statement => /^CREATE POLICY \w+ ON v2\.run_renewals /.test(statement));
+  assert.equal(policies.length, 2);
+  assert.ok(policies.includes('CREATE POLICY renewal_read ON v2.run_renewals FOR SELECT TO v2_policy USING (scope_id=v2.selected_scope())'));
+  assert.ok(policies.some(policy => policy.startsWith("CREATE POLICY renewal_write ON v2.run_renewals FOR INSERT TO v2_owner WITH CHECK (session_user='g5_control' AND v2.owned(scope_id,'command')")));
+  assert.deepEqual(statements.filter(statement => /^GRANT .* ON v2\.run_renewals /.test(statement)), ['GRANT SELECT ON v2.run_renewals TO v2_policy']);
+});
+
 void test('#290 stop authority forces RLS and scopes key access by environment', async () => {
   const sql = await readFile(new URL('../../migrations/0057_scheduler_claim_lifecycle.sql', import.meta.url), 'utf8');
   const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));

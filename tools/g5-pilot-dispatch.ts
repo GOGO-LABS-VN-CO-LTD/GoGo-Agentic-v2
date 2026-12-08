@@ -155,33 +155,48 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       exportAllowed: false, resource: { kind, scope: config.scope, resourceId } },
   });
   const agentGrant = makeGrant('use', 'agent', settings.agentId);
-  async function withPilotMutation<T>(run: (admin: PolicyAdmin) => Promise<T>) {
+  // One grant mutation per Goal at a time: prepare, revoke and renew all take this lock.
+  async function withGoalMutationLock<T>(run: (mutation: ConnectionPool) => Promise<T>) {
     const mutation = await host.control();
     return withConnection(mutation, async lock => {
       const result = await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1, 245)) AS locked', [path.goalId]);
       requirePilot(result.rows[0]?.locked === true, 'prepare_in_progress');
       try {
-        return await run(new PolicyAdmin(owner!.broker, mutation, new Recovery(await host.recovery(), host.journal)));
+        return await run(mutation);
       } finally { await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 245))', [path.goalId]); }
     });
   }
+  const withPilotMutation = <T>(run: (admin: PolicyAdmin) => Promise<T>) => withGoalMutationLock(async mutation =>
+    run(new PolicyAdmin(owner!.broker, mutation, new Recovery(await host.recovery(), host.journal))));
   if (verb === 'revoke') {
     const grants = [agentGrant, makeGrant('dispatch', 'repository', digest.parse(reviewId))];
-    // A renewal successor stays live by its own ref, so the whole signed chain ends with its root.
-    const successors = await db.run(owner!.context, { purpose: 'access-control', action: 'read' }, async sql => {
-      const found: { ref: z.infer<typeof GrantRefSchema>; resource: Resource }[] = [];
+    type Target = { ref: z.infer<typeof GrantRefSchema>; resource: Resource };
+    const readSuccessors = () => db.run(owner!.context, { purpose: 'access-control', action: 'read' }, async sql => {
+      const found: Target[] = [];
       for (const grant of grants) {
         const { rows } = await sql.query('SELECT v2.run_renewal_successors($1,$2,$3) AS ref', [...goalKey(goalPath), grant.grantId]);
         for (const row of rows) found.push({ ref: GrantRefSchema.parse(row.ref), resource: grant.capability.resource });
       }
       return found;
     });
-    const targets = [...grants.map(grant => ({ ref: grantRef(grant), resource: grant.capability.resource })), ...successors];
     return withPilotMutation(async admin => {
-      for (const { ref, resource } of targets) {
-        await admin.revoke(owner!.context, { grant: ref, resource }, canonicalDigest({ action: 'revoke', path, grantId: ref.grantId }));
+      const revoked: Target[] = [];
+      const revoke = async (target: Target) => {
+        await admin.revoke(owner!.context, { grant: target.ref, resource: target.resource },
+          canonicalDigest({ action: 'revoke', path, grantId: target.ref.grantId }));
+        revoked.push(target);
+      };
+      // Roots first. A renewal resolves its predecessor through the unrevoked root, and this CLI's renew takes the
+      // same Goal lock, so a revoked root yields no further edge. A successor stays live by its own ref: read the
+      // edges only after the roots are revoked, and read again until a pass finds nothing new.
+      for (const grant of grants) await revoke({ ref: grantRef(grant), resource: grant.capability.resource });
+      for (;;) {
+        const pending = (await readSuccessors()).filter(target =>
+          !revoked.some(done => canonicalDigest(done.ref) === canonicalDigest(target.ref)));
+        if (!pending.length) break;
+        for (const target of pending) await revoke(target);
       }
-      return { path, revoked: targets.map(target => target.ref) };
+      return { path, revoked: revoked.map(target => target.ref) };
     });
   }
   requirePilot(deployment, 'deployment_adapters');
@@ -699,7 +714,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     await permitted('temporal_frontend', () => connection.ensureConnected());
     if (verb === 'renew') {
       const proof: unknown = JSON.parse(await readFile(z.string().min(1).parse(reviewId), 'utf8'));
-      return renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof));
+      // Serialize with prepare and revoke for this Goal. A retry with the same proof returns the same receipt.
+      return withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof)));
     }
     if (verb === 'prepare' && goalId === '--bind-legacy') {
       const { head, plan: existing } = await read(owner!);

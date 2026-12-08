@@ -632,6 +632,42 @@ void test('#379 revoke also ends every renewal successor of the two builder root
   assert.equal(new Set(revoke.mock.calls.map(call => call.arguments[2])).size, expected.length);
 });
 
+void test('#379 revoke reaches a successor that a renewal committed while the roots were being revoked', async t => {
+  const pilot = fixture(t, 'review');
+  const successor = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  // The edge does not exist when revoke starts. It commits after the first root is revoked, and a second
+  // one is listed only on a later pass. A read taken before the roots are revoked would miss both.
+  const revoke = t.mock.method(PolicyAdmin.prototype, 'revoke', (_context: unknown, input: { grant: { grantId: string } }) => {
+    if (input.grant.grantId === agent.grantId) pilot.mintSuccessor(repo.grantId, 'raced-successor');
+    if (input.grant.grantId === 'raced-successor') pilot.mintSuccessor(agent.grantId, 'late-listed-successor');
+    return Promise.resolve();
+  });
+  const expected = [ref(agent), ref(repo), successor('raced-successor'), successor('late-listed-successor')];
+  assert.deepEqual(await pilot.endPilot(), { path, revoked: expected });
+  assert.deepEqual(revoke.mock.calls.map(call => (call.arguments[1] as { grant: unknown }).grant), expected);
+});
+
+void test('#379 changed bytes under a recorded renewal command ID are refused before a second policy allow', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  const before = pilot.authorizations();
+  // The policy ledger admits one allow per command ID. Reaching the gate again would fail on that index.
+  await assert.rejects(pilot.renewAfterOtherBytes(claims), blocked('command_id_conflict'));
+  assert.equal(pilot.authorizations(), before);
+});
+
+void test('#379 a command ID recorded by another principal does not disclose the conflict', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewAfterOtherBytes(claims, workerContext.principal.subject), blocked('goal_owner_required'));
+});
+
+void test('#379 renew waits its turn behind another grant mutation of the same Goal', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewWhileLocked(claims), blocked('prepare_in_progress'));
+});
+
 void test('#379 prepare --bind-legacy returns the existing identity without a new Goal, plan or grant', async t => {
   const pilot = fixture(t, 'ordered');
   const goalPath = { scope: path.scope, goalId: path.goalId };

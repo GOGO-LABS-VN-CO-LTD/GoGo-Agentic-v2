@@ -168,6 +168,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let builderRenewed = false;
   let authorizationFenced = false;
   let revokedGrantId: string | undefined;
+  let mutationLocked = false;
+  let recordedCommand: Record<string, unknown> | undefined;
+  let authorizations = 0;
   const renewalSuccessors = new Map<string, { grantId: string; revision: number; revokeEpoch: number }[]>();
   let revokeAfterClaim = false;
   let competingClaim = false;
@@ -200,7 +203,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('FROM v2.g5_attempt_cancellations')) return cancellation ? [cancellation] : [];
         if (statement.includes('FROM v2.effect_receipts')) return [];
-        if (/^SET LOCAL ROLE (?:NONE|v2_app)$/u.test(statement) || statement.includes('FROM v2.inbox')) return [];
+        if (/^SET LOCAL ROLE (?:NONE|v2_app)$/u.test(statement)) return [];
+        if (statement.includes('FROM v2.inbox')) return recordedCommand ? [recordedCommand] : [];
         if (statement.includes("AND body->>'environmentId'=$3")) return [{ matched: true }];
         if (statement.includes('FROM v2.outbox') && statement.includes('event_id=$3')) {
           return [{ body: { version: 1, path: goal.path, eventId: 'blocked', commandId: 'blocked', kind: 'goal_phase',
@@ -267,7 +271,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           assert.deepEqual(parameters, [config.environmentId]);
           return [{ spki_digest: sha256(issuer.publicKey.export({ format: 'der', type: 'spki' })) }];
         }
-        if (statement.includes('pg_try_advisory_lock')) return [{ locked: true }];
+        if (statement.includes('pg_try_advisory_lock')) return [{ locked: !mutationLocked }];
         if (statement.includes('pg_advisory_unlock')) return [];
         if (statement.includes('v2.run_renewal_tip') || statement.includes('v2.approval_renewal_tip')) {
           const grant = [approvalGrant, agent, repo].find(grant => grant.grantId === parameters?.[4]);
@@ -398,7 +402,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       readEvidence: () => assert.fail('unexpected review readback') },
   }));
   t.mock.method(PolicyGate.prototype, 'checkIn', () => Promise.resolve());
-  t.mock.method(PolicyGate.prototype, 'authorizeIn', () => Promise.resolve());
+  t.mock.method(PolicyGate.prototype, 'authorizeIn', () => {
+    authorizations++;
+    return Promise.resolve();
+  });
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
@@ -445,6 +452,24 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
         work(sql));
       const proofFile = join(root, 'fenced-renewal.json');
+      const signature = sign(null, runRenewalBytes(claims), ownerKey.privateKey).toString('base64url');
+      writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
+      return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
+    },
+    // The command ID already has a receipt for other bytes, recorded by this Owner unless another subject is named.
+    renewAfterOtherBytes(claims: z.infer<typeof RenewRunAuthorizationSchema>, subject = ownerSession.principal.subject) {
+      recordedCommand = { request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId };
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+        work(sql));
+      const proofFile = join(root, 'conflicting-renewal.json');
+      const signature = sign(null, runRenewalBytes(claims), ownerKey.privateKey).toString('base64url');
+      writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
+      return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
+    },
+    authorizations: () => authorizations,
+    renewWhileLocked(claims: z.infer<typeof RenewRunAuthorizationSchema>) {
+      mutationLocked = true;
+      const proofFile = join(root, 'locked-renewal.json');
       const signature = sign(null, runRenewalBytes(claims), ownerKey.privateKey).toString('base64url');
       writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
       return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);

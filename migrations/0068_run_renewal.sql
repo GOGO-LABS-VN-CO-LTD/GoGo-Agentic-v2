@@ -13,7 +13,7 @@ CREATE TABLE v2.run_renewals (
 );
 ALTER TABLE v2.run_renewals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v2.run_renewals FORCE ROW LEVEL SECURITY;
-CREATE POLICY renewal_read ON v2.run_renewals FOR SELECT TO v2_policy USING (true);
+CREATE POLICY renewal_read ON v2.run_renewals FOR SELECT TO v2_policy USING (scope_id=v2.selected_scope());
 GRANT SELECT ON v2.run_renewals TO v2_policy;
 CREATE POLICY renewal_write ON v2.run_renewals FOR INSERT TO v2_owner
   WITH CHECK (session_user='g5_control' AND v2.owned(scope_id,'command')

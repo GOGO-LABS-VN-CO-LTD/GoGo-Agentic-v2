@@ -1154,6 +1154,24 @@ export class Commands {
     const subject = context.principal.subject;
     const replay = saved?.request_hash === requestHash && saved.actor_id === subject.actorId && saved.principal_id === subject.principalId
       ? EventSchema.parse(saved.body) : undefined;
+    const authenticateRenewal = async () => {
+      if (command.kind !== 'renew_run_authorization') return;
+      if (!environmentId || context.channel !== 'cli' || context.principal.role !== 'owner') return deny('goal_owner_required');
+      // Read the existing control-login-only pin under the same transaction.
+      await sql.query('SET LOCAL ROLE NONE');
+      const claims = await verifyG5RunRenewalSignature(sql, environmentId, command.proof);
+      await sql.query('SET LOCAL ROLE v2_app');
+      if (claims.commandId !== command.commandId || claims.scopeId !== keys[0]
+          || claims.logicalRunId !== opaqueWorkflowId(workflowKey(environmentId, command.path))) return deny('renewal_binding');
+    };
+    if (command.kind === 'renew_run_authorization' && saved && !replay) {
+      // The policy ledger keeps one allow per command ID, so changed bytes under a used ID can never be
+      // authorized again. Only the principal that recorded the ID, presenting Owner-signed bytes, learns of the conflict.
+      requireContext(context, command.path.scope, context.scopeEpoch);
+      if (saved.actor_id !== subject.actorId || saved.principal_id !== subject.principalId) return deny('goal_owner_required');
+      await authenticateRenewal();
+      return deny('command_id_conflict');
+    }
     const prepared = command.kind === 'workflow_block' ? undefined
       : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash, telegramUpdate);
     requireContext(context, command.path.scope, context.scopeEpoch);
@@ -1163,15 +1181,7 @@ export class Commands {
     if (environmentId && head?.workflow_key && head.workflow_key !== workflowKey(environmentId, command.path)) {
       return deny('workflow_identity_mismatch');
     }
-    if (command.kind === 'renew_run_authorization') {
-      if (!environmentId || context.channel !== 'cli' || context.principal.role !== 'owner') return deny('goal_owner_required');
-      // Read the existing control-login-only pin under the same transaction.
-      await sql.query('SET LOCAL ROLE NONE');
-      const claims = await verifyG5RunRenewalSignature(sql, environmentId, command.proof);
-      await sql.query('SET LOCAL ROLE v2_app');
-      if (claims.commandId !== command.commandId || claims.scopeId !== keys[0]
-          || claims.logicalRunId !== opaqueWorkflowId(workflowKey(environmentId, command.path))) return deny('renewal_binding');
-    }
+    await authenticateRenewal();
     if (saved) {
       if (!replay) return deny('command_id_conflict');
       await stageIntake?.(sql, replay);

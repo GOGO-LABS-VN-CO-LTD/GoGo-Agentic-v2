@@ -310,6 +310,7 @@ node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOS
 ```
 
 Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
+Sau một lần gia hạn LC-T4, `revoked` còn có ref của từng successor builder.
 Kiểm tra hai dòng `revoke_grant` tương ứng trong denial ledger. Retry
 `await-claim` với cùng binding và ID khi claim còn hạn phải trả `BLOCKED dispatch/repository`.
 Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
@@ -749,10 +750,20 @@ umask 077
 ```
 
 Chuyển file draft qua kênh custody đến máy Owner. Owner kiểm binding và cửa sổ
-thời gian trong `claims`, giải mã `signingBytesBase64` thành bytes và ký các
-bytes đó bằng Ed25519 với key đã pin cho environment. Trả về JSON gồm
-`claims` nguyên vẹn và `signature` dạng base64url không padding. Đặt file proof
-mode `0600` trên host rồi nộp trước khi hết TTL.
+thời gian trong `claims`, rồi ký nguyên file draft bằng `g5-owner-sign.ts renew`
+với key đã pin cho environment. Signer giữ các kiểm tra custody của private key,
+tự dựng lại bytes từ `claims` và từ chối với `renewal_draft_bytes` khi chúng
+khác `signingBytesBase64` trong draft. Không ký tay bytes bằng công cụ khác.
+Dùng `OWNER_KEY_FILE` như khi ký approval, và đặt `OWNER_PUBLIC_KEY_FILE` thành
+public key PEM của Owner đã pin cho environment.
+
+```sh
+node --import tsx tools/g5-owner-sign.ts renew "$OWNER_KEY_FILE" "$OWNER_PUBLIC_KEY_FILE" \
+  "$DRAFT" "$SIGNED_PROOF"
+```
+
+File kết quả gồm `claims` nguyên vẹn và `signature`, mode `0600`. Chuyển về
+host và nộp trước khi hết TTL.
 
 ```sh
 ./deploy/g5/host/g5-pilot.sh renew "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF"
@@ -762,6 +773,18 @@ Lưu receipt theo từng command ID. Khi retry cùng proof, dùng lại nguyên 
 để nhận đúng receipt đã ghi. Đợi projection xử lý event renewal, rồi tiếp tục
 `await-claim`, `export` và `reconcile` theo request ID và plan digest đã duyệt.
 Nếu còn grant đã hết hạn, hoàn tất renewal tương ứng trước khi chạy tiếp.
+
+Renewal gắn với recovery generation lúc ký. Nếu sau renewal Goal gặp một
+recovery incident (worker hoặc host dừng, fence, readback), generation tăng,
+admission đóng và mọi successor đã cấp ngừng có hiệu lực cho Goal này. Lúc đó
+`renew-export` và `renew` trả `renewal_admission` hoặc `renewal_binding`, và
+nhánh A kết thúc: chuyển sang scoped reapproval trên cùng Goal. Không cấp lại
+grant bằng đường khác.
+
+Khi đóng lượt pilot, `revoke` thu hồi hai builder grant gốc cùng mọi successor
+đã gia hạn từ chúng. Đối chiếu danh sách `revoked` với hai ref gốc và từng
+`successorGrantRef` của các proof builder đã nộp. Successor của Owner approval
+chỉ dùng được cho đúng plan đã duyệt và hết hạn theo TTL đã ký.
 
 ### Nâng cấp 0059 → 0060
 

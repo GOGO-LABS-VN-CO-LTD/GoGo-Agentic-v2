@@ -168,6 +168,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let builderRenewed = false;
   let authorizationFenced = false;
   let revokedGrantId: string | undefined;
+  const renewalSuccessors = new Map<string, { grantId: string; revision: number; revokeEpoch: number }[]>();
   let revokeAfterClaim = false;
   let competingClaim = false;
   let turnLocked = false;
@@ -272,6 +273,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           const grant = [approvalGrant, agent, repo].find(grant => grant.grantId === parameters?.[4]);
           return grant ? [{ body: grant === approvalGrant
             ? { ...grant, expiresAt: new Date(Date.parse(approval.decidedAt) + 1000).toISOString() } : grant }] : [];
+        }
+        if (statement.includes('v2.run_renewal_successors')) {
+          assert.deepEqual(parameters?.slice(0, 2), [scopeKey(gogo), path.goalId]);
+          return (renewalSuccessors.get(String(parameters?.[2])) ?? []).map(ref => ({ ref }));
         }
         if (statement.includes('max(request_revision)')) return [{ revision: '1' }];
         if (statement === "SELECT v2.setting('watermark') AS watermark") return [{ watermark: '0' }];
@@ -445,6 +450,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
     },
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
+    bindLegacy: () => runPilotDispatch(deployment, host, ['prepare', '--bind-legacy']),
+    mintSuccessor: (rootId: string, grantId: string) => {
+      renewalSuccessors.set(rootId, [...renewalSuccessors.get(rootId) ?? [], { grantId, revision: 1, revokeEpoch: 0 }]);
+    },
     claim: (requestId = 'pilot-dispatch-attempt') =>
       runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
     setCompetingClaim: (busy: boolean) => { competingClaim = busy; },

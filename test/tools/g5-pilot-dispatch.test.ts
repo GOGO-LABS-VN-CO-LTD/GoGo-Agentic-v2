@@ -19,7 +19,9 @@ import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
@@ -75,7 +77,7 @@ void test('#379 claim and export cover both expired builder grants for the commi
 
 void test('#379 exports the exact unsigned bytes for Owner renewal of the committed agent action', async t => {
   const pilot = fixture(t, 'ordered');
-  const { claims, signingBytesBase64 } = z.object({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.string() })
+  const { claims, signingBytesBase64 } = z.strictObject({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.base64() })
     .parse(await pilot.draftRenewal('agent'));
   assert.partialDeepStrictEqual(claims, {
     planDigest: approval.planDigest, approvalId: approval.approvalId, predecessorGrantRef: ref(agent),
@@ -610,6 +612,41 @@ void test('Fable F-02 revokes the two run-bound builder grants via PolicyAdmin',
   assert.deepEqual(await pilot.endPilot(), { path, revoked: [ref(agent), ref(repo)] });
   assert.deepEqual(revoke.mock.calls.map(call => call.arguments.slice(0, 2)),
     [agent, repo].map(grant => [ownerContext, { grant: ref(grant), resource: grant.capability.resource }]));
+});
+
+void test('#379 revoke also ends every renewal successor of the two builder roots', async t => {
+  const pilot = fixture(t, 'review');
+  pilot.mintSuccessor(agent.grantId, 'agent-successor');
+  pilot.mintSuccessor(repo.grantId, 'repository-successor');
+  pilot.mintSuccessor(repo.grantId, 'repository-second-successor');
+  const revoke = t.mock.method(PolicyAdmin.prototype, 'revoke', () => Promise.resolve());
+  const successor = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  const expected = [
+    { grant: ref(agent), resource: agent.capability.resource }, { grant: ref(repo), resource: repo.capability.resource },
+    { grant: successor('agent-successor'), resource: agent.capability.resource },
+    { grant: successor('repository-successor'), resource: repo.capability.resource },
+    { grant: successor('repository-second-successor'), resource: repo.capability.resource },
+  ];
+  assert.deepEqual(await pilot.endPilot(), { path, revoked: expected.map(target => target.grant) });
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments.slice(0, 2)), expected.map(target => [ownerContext, target]));
+  assert.equal(new Set(revoke.mock.calls.map(call => call.arguments[2])).size, expected.length);
+});
+
+void test('#379 prepare --bind-legacy returns the existing identity without a new Goal, plan or grant', async t => {
+  const pilot = fixture(t, 'ordered');
+  const goalPath = { scope: path.scope, goalId: path.goalId };
+  const createReceipt = { version: 1, eventId: 'create', path: goalPath, kind: 'goal_phase', commandId: 'create', sequence: 1 };
+  const bind = t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.resolve(createReceipt));
+  const issue = t.mock.method(PolicyAdmin.prototype, 'issueRootGrant', () => assert.fail('unexpected grant issue'));
+  const goals = pilot.goals();
+  const result = await pilot.bindLegacy();
+  assert.partialDeepStrictEqual(result, { goalId: path.goalId, legacyPilotRunId: dispatch.runId, createReceipt,
+    logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
+    planDigest: approval.planDigest, scopeEpoch: epoch });
+  assert.deepEqual(bind.mock.calls.map(call => call.arguments.slice(1)), [[goalPath, config.environmentId, dispatch.runId]]);
+  assert.equal(issue.mock.callCount(), 0);
+  assert.equal(pilot.goals(), goals);
+  assert.equal(pilot.claimCount(), 0);
 });
 
 void test('Fable F-03 review output strips callback data', async t => {

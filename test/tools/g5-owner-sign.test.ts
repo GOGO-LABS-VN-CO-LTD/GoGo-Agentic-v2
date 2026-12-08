@@ -217,6 +217,17 @@ void test('#379 Owner CLI signs a scoped renewal', async t => {
   await assert.rejects(verify({ ...signed, claims: { ...signed.claims, approvalId: 'other-approval' } }), /g5_owner_renewal_signature/u);
   pinned = '0'.repeat(64);
   await assert.rejects(verify(signed), /g5_owner_key_pin/u);
+  // The host's renew-export draft signs to the same proof, and a draft whose byte copy differs is refused.
+  const signingBytesBase64 = runRenewalBytes(signed.claims).toString('base64');
+  const draft = await f.file('renewal-draft.json', JSON.stringify({ claims: renewalClaims, signingBytesBase64 }));
+  const fromDraft = f.path('renewal-from-draft.json');
+  success('renew', signer.key, signer.pub, draft, fromDraft);
+  assert.deepEqual(JSON.parse(await readFile(fromDraft, 'utf8')), signed);
+  const altered = runRenewalBytes({ ...signed.claims, approvalId: 'other-approval' }).toString('base64');
+  const mismatched = await f.file('renewal-mismatched-draft.json', JSON.stringify({ claims: renewalClaims, signingBytesBase64: altered }));
+  await denied(f.path('mismatched-renewal'), signer.pem, 'renew', signer.key, signer.pub, mismatched);
+  const extra = await f.file('renewal-extra-draft.json', JSON.stringify({ claims: renewalClaims, signingBytesBase64, note: 'unsigned' }));
+  await denied(f.path('extra-renewal'), signer.pem, 'renew', signer.key, signer.pub, extra);
   await f.file('renewal-claims.json', JSON.stringify({ ...renewalClaims, goalId: 'unsigned-identity-shortcut' }));
   await denied(f.path('invalid-renewal'), signer.pem, 'renew', signer.key, signer.pub, input);
 });

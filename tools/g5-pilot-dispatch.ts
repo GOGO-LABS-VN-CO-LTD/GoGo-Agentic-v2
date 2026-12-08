@@ -167,12 +167,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   }
   if (verb === 'revoke') {
     const grants = [agentGrant, makeGrant('dispatch', 'repository', digest.parse(reviewId))];
-    return withPilotMutation(async admin => {
+    // A renewal successor stays live by its own ref, so the whole signed chain ends with its root.
+    const successors = await db.run(owner!.context, { purpose: 'access-control', action: 'read' }, async sql => {
+      const found: { ref: z.infer<typeof GrantRefSchema>; resource: Resource }[] = [];
       for (const grant of grants) {
-        await admin.revoke(owner!.context, { grant: grantRef(grant), resource: grant.capability.resource },
-          canonicalDigest({ action: 'revoke', path, grantId: grant.grantId }));
+        const { rows } = await sql.query('SELECT v2.run_renewal_successors($1,$2,$3) AS ref', [...goalKey(goalPath), grant.grantId]);
+        for (const row of rows) found.push({ ref: GrantRefSchema.parse(row.ref), resource: grant.capability.resource });
       }
-      return { path, revoked: grants.map(grantRef) };
+      return found;
+    });
+    const targets = [...grants.map(grant => ({ ref: grantRef(grant), resource: grant.capability.resource })), ...successors];
+    return withPilotMutation(async admin => {
+      for (const { ref, resource } of targets) {
+        await admin.revoke(owner!.context, { grant: ref, resource }, canonicalDigest({ action: 'revoke', path, grantId: ref.grantId }));
+      }
+      return { path, revoked: targets.map(target => target.ref) };
     });
   }
   requirePilot(deployment, 'deployment_adapters');

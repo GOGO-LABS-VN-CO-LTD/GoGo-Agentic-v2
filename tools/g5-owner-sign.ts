@@ -18,6 +18,9 @@ const proofClaims = z.strictObject({
   policyDigest: digest, expiresAt: z.iso.datetime(),
 });
 
+const renewalDraft = z.union([RenewRunAuthorizationSchema,
+  z.strictObject({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.base64() })]);
+
 async function readPrivateKey(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -100,11 +103,14 @@ async function main(args: string[]) {
   if (!publicPem.startsWith('-----BEGIN PUBLIC KEY-----')) throw new Error('public_key_format');
   const publicKey = createPublicKey(publicPem);
   if (command === 'renew') {
-    const claims = RenewRunAuthorizationSchema.parse(JSON.parse(input.toString('utf8')));
+    // Accept the host's renew-export draft as is. Its byte copy must equal what these claims canonicalize to.
+    const draft = renewalDraft.parse(JSON.parse(input.toString('utf8')));
+    const claims = 'claims' in draft ? draft.claims : draft;
     if (Date.parse(claims.expiresAt) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519') {
       throw new Error('signing_claims_or_key');
     }
     const bytes = runRenewalBytes(claims);
+    if ('claims' in draft && !Buffer.from(draft.signingBytesBase64, 'base64').equals(bytes)) throw new Error('renewal_draft_bytes');
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

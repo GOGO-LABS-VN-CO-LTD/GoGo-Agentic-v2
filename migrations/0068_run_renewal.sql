@@ -32,8 +32,9 @@ CREATE POLICY renewal_lookup ON v2.request_revisions FOR SELECT TO v2_policy USI
 CREATE FUNCTION v2.run_renewal_tip(s text, goal text, plan_hash text, approval text,
   root_id text, root_revision bigint, root_epoch bigint) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
+  -- Output names differ from every parameter: a column wins over a parameter of the same name.
   WITH RECURSIVE decision AS (
-    SELECT a.body AS approval, p.body AS plan, h.workflow_key, h.recovery_generation, g.owner_actor, g.owner_id
+    SELECT a.body AS decided, p.body AS decided_plan, h.workflow_key, h.recovery_generation, g.owner_actor, g.owner_id
     FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
     JOIN v2.plan_versions p USING (scope_id,goal_id,plan_id)
     JOIN LATERAL (SELECT d.* FROM v2.approvals d
@@ -58,19 +59,20 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
   ), chain AS (
     SELECT n.* FROM nodes n CROSS JOIN decision d
     WHERE (n.grant_id,n.revision,n.revoke_epoch)=(root_id,root_revision,root_epoch)
-      AND n.issued_at <= (d.approval->>'decidedAt')::timestamptz
-      AND n.expires_at > (d.approval->>'decidedAt')::timestamptz
+      AND n.issued_at <= (d.decided->>'decidedAt')::timestamptz
+      AND n.expires_at > (d.decided->>'decidedAt')::timestamptz
       AND ((n.resource_kind='approval' AND n.approval_goal_id=goal AND n.approval_task_id IS NULL
           AND (n.grantee_actor,n.grantee_principal)=(d.owner_actor,d.owner_id)
           AND n.action='approve' AND n.purpose='owner-review'
-          AND (d.approval#>>'{authorization,grantId}',d.approval#>>'{authorization,revision}',d.approval#>>'{authorization,revokeEpoch}')
+          AND (d.decided#>>'{authorization,grantId}',d.decided#>>'{authorization,revision}',d.decided#>>'{authorization,revokeEpoch}')
             =(root_id,root_revision::text,root_epoch::text))
         OR (n.purpose='execution' AND (n.resource_kind,n.action) IN (('agent','use'),('repository','dispatch'))
-          AND (d.plan#>>'{requestedBy,actorId}',d.plan#>>'{requestedBy,principalId}')=(n.grantee_actor,n.grantee_principal)
-          AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.plan->'tasks') task
-            CROSS JOIN LATERAL jsonb_array_elements(task->'allowedActions') action
-            WHERE action->'capability'=n.body->'capability'
-              AND (action#>>'{grant,grantId}',action#>>'{grant,revision}',action#>>'{grant,revokeEpoch}')
+          AND (d.decided_plan#>>'{requestedBy,actorId}',d.decided_plan#>>'{requestedBy,principalId}')=(n.grantee_actor,n.grantee_principal)
+          -- Name each element column: a bare alias would resolve to the grant's own action column.
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.decided_plan->'tasks') AS plan_tasks(plan_task)
+            CROSS JOIN LATERAL jsonb_array_elements(plan_task->'allowedActions') AS plan_actions(allowed_action)
+            WHERE allowed_action->'capability'=n.body->'capability'
+              AND (allowed_action#>>'{grant,grantId}',allowed_action#>>'{grant,revision}',allowed_action#>>'{grant,revokeEpoch}')
                 =(root_id,root_revision::text,root_epoch::text))))
     UNION ALL
     SELECT n.* FROM chain p JOIN v2.run_renewals r
@@ -118,9 +120,10 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
   FROM v2.run_renewal_tip(s,goal,plan_hash,approval,root_id,root_revision,root_epoch) g
   WHERE (resource_kind,action) IN (('agent','use'),('repository','dispatch'))
     AND g->>'grantId' <> root_id
-    AND EXISTS (SELECT 1 FROM v2.plan_versions p CROSS JOIN LATERAL jsonb_array_elements(p.body->'tasks') task
-      CROSS JOIN LATERAL jsonb_array_elements(task->'allowedActions') allowed_action
-      WHERE (p.scope_id,p.goal_id,p.digest,task#>>'{path,taskId}')=(s,goal,plan_hash,task_id)
+    AND EXISTS (SELECT 1 FROM v2.plan_versions p
+      CROSS JOIN LATERAL jsonb_array_elements(p.body->'tasks') AS plan_tasks(plan_task)
+      CROSS JOIN LATERAL jsonb_array_elements(plan_task->'allowedActions') AS plan_actions(allowed_action)
+      WHERE (p.scope_id,p.goal_id,p.digest,plan_task#>>'{path,taskId}')=(s,goal,plan_hash,task_id)
         AND allowed_action->'capability'=g->'capability'
         AND (allowed_action#>>'{grant,grantId}',allowed_action#>>'{grant,revision}',allowed_action#>>'{grant,revokeEpoch}')
           =(root_id,root_revision::text,root_epoch::text))
@@ -132,6 +135,26 @@ ALTER FUNCTION v2.covered_builder_grant(text,text,text,text,text,text,bigint,big
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy;
 REVOKE ALL ON FUNCTION v2.covered_builder_grant(text,text,text,text,text,text,bigint,bigint,text,text,text,text,text,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.covered_builder_grant(text,text,text,text,text,text,bigint,bigint,text,text,text,text,text,text,text) TO v2_app,v2_owner;
+
+-- A successor is a live grant of its own. Revoking a root must reach every grant minted
+-- from it, including edges that no longer resolve through the tip.
+CREATE FUNCTION v2.run_renewal_successors(s text, goal text, root_id text) RETURNS SETOF jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
+  WITH RECURSIVE edges AS (
+    SELECT r.successor, r.successor_revision, r.successor_epoch FROM v2.run_renewals r
+    WHERE r.scope_id=s AND r.goal_id=goal AND r.predecessor=root_id AND v2.owned(s,'command')
+    UNION ALL
+    SELECT r.successor, r.successor_revision, r.successor_epoch FROM edges e JOIN v2.run_renewals r
+      ON r.scope_id=s AND r.goal_id=goal AND r.predecessor=e.successor
+  )
+  SELECT jsonb_build_object('grantId',e.successor::text,'revision',e.successor_revision,'revokeEpoch',e.successor_epoch)
+  FROM edges e
+$$;
+GRANT CREATE ON SCHEMA v2 TO v2_policy;
+ALTER FUNCTION v2.run_renewal_successors(text,text,text) OWNER TO v2_policy;
+REVOKE CREATE ON SCHEMA v2 FROM v2_policy;
+REVOKE ALL ON FUNCTION v2.run_renewal_successors(text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.run_renewal_successors(text,text,text) TO v2_app;
 
 -- Only the pinned control login can attest that it verified the Owner proof.
 CREATE FUNCTION v2.record_run_renewal(goal text, root jsonb, signed_proof jsonb) RETURNS void
@@ -254,10 +277,10 @@ BEGIN
             (approval.body#>>'{authorization,revokeEpoch}')::bigint,g.owner_actor,g.owner_id,c.plan_id,
             p.body->>'approvalCapabilityId',approval_policy))
         AND NOT EXISTS (
-          SELECT 1 FROM jsonb_array_elements(p.body->'tasks') task
-          CROSS JOIN LATERAL jsonb_array_elements(task->'allowedActions') action
-          CROSS JOIN LATERAL (SELECT action->'grant' AS ref, action->'capability' AS cap) b
-          WHERE task#>>'{path,taskId}'=c.task_id AND b.cap->>'purpose'='execution'
+          SELECT 1 FROM jsonb_array_elements(p.body->'tasks') AS plan_tasks(plan_task)
+          CROSS JOIN LATERAL jsonb_array_elements(plan_task->'allowedActions') AS plan_actions(allowed_action)
+          CROSS JOIN LATERAL (SELECT allowed_action->'grant' AS ref, allowed_action->'capability' AS cap) b
+          WHERE plan_task#>>'{path,taskId}'=c.task_id AND b.cap->>'purpose'='execution'
             AND (b.cap#>>'{resource,kind}',b.cap->>'action') IN (('agent','use'),('repository','dispatch'))
             AND NOT COALESCE(v2.control_grant(c.scope_id,b.ref->>'grantId',(b.ref->>'revision')::bigint,
               (b.ref->>'revokeEpoch')::bigint,v2.setting('actor'),v2.setting('principal'),b.cap#>>'{resource,kind}',

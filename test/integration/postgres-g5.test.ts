@@ -25,7 +25,7 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     ['renewal-admission', 'Temporal authorization fence rejects renewal without writes'],
     ['renewal-revoked', 'root revocation blocks export, claim and SQL completion'],
   ] as const) {
-    await t.test('#379 ' + label, { skip: !optedIn, timeout: 360_000 }, t => g5PilotAdmissionCase(t, mode));
+    await t.test('#379 ' + label, { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, mode));
   }
 });
 

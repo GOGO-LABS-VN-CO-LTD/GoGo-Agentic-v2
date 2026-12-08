@@ -32,6 +32,28 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   }
 });
 
+// PostgreSQL resolves a bare name to a column of an enclosing query before it considers a
+// set-returning function's alias. 0068 joins plan actions inside queries over v2.grants, whose
+// rows carry action, purpose and capability columns, so every element column has its own name.
+void test('#379 renewal SQL names each expanded JSON element instead of relying on a table alias', async () => {
+  const sql = await readFile(new URL('../../migrations/0068_run_renewal.sql', import.meta.url), 'utf8');
+  const expansions = [...sql.matchAll(/jsonb_array_elements\(([^()]*)\)([^\n,]*)/gu)];
+  assert.equal(expansions.length, 6);
+  const grantColumns = new Set(['action', 'purpose', 'capability', 'task', 'body', 'resource_kind', 'resource_id', 'grant_id']);
+  for (const [text, , alias] of expansions) {
+    const named = /^ AS (\w+)\((\w+)\)/u.exec(alias ?? '');
+    assert.ok(named, text);
+    assert.equal(grantColumns.has(named[1]!) || grantColumns.has(named[2]!), false, text);
+    assert.match(sql, new RegExp('\\b' + named[2] + '(?:->|#>>)', 'u'), text);
+  }
+  assert.doesNotMatch(sql, /(?<![\w.])(?:action|task)(?:->|#>>)/u);
+  // A column also wins over a function parameter, so no query may name an output after one.
+  const parameters = new Set([...sql.matchAll(/CREATE(?: OR REPLACE)? FUNCTION v2\.\w+\(([^)]*)\)/gu)]
+    .flatMap(([, list]) => (list ?? '').split(',').map(item => item.trim().split(/\s+/u)[0] ?? '')).filter(Boolean));
+  assert.ok(parameters.has('approval') && parameters.has('action'));
+  for (const [, name] of sql.matchAll(/\bAS (\w+)(?=[,\s)])(?!\s*\$\$)/gu)) assert.equal(parameters.has(name!), false, name);
+});
+
 void test('#290 stop authority forces RLS and scopes key access by environment', async () => {
   const sql = await readFile(new URL('../../migrations/0057_scheduler_claim_lifecycle.sql', import.meta.url), 'utf8');
   const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));

@@ -17,6 +17,7 @@ import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, verifyG5W
   workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
 import type { G5Manifest, G5WorkerClaims, G5WorkerProof } from '../src/entry/g5-attempt-contracts.ts';
 import { attemptCancellation } from '../src/execution/internal/attempt-cancellation.ts';
+import { PilotTurnInProgress } from '../src/persistence/effects.ts';
 import { readGoalOwner } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
@@ -115,7 +116,7 @@ async function withAttemptLock<T>(directory: string, work: () => Promise<T>) {
   } finally { lock.close(); }
 }
 
-async function writeOnce(directory: string, path: string, value: unknown, serialize = (input: unknown) => JSON.stringify(input) + '\n') {
+async function writeOnce<T>(directory: string, path: string, value: T, serialize = (input: T) => JSON.stringify(input) + '\n') {
   try { await lstat(path); return; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const temporary = path + '.' + randomUUID();
@@ -342,14 +343,13 @@ export async function preparedPilotCandidate(settings: Settings, goalId: string,
   const saved = await read();
   if (saved) return saved;
   const candidate = await build();
-  const temporary = path + '.' + randomUUID();
+  // Hold custody only for the atomic file publication. Provider work and validation run outside the lock.
   try {
-    await writeFile(temporary, candidate.canonicalBytes, { flag: 'wx', mode: 0o600, flush: true });
-    try { await link(temporary, path); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  } finally { await rm(temporary, { force: true }); }
-  const parent = await open(directory, constants.O_RDONLY);
-  try { await parent.sync(); } finally { await parent.close(); }
+    await withAttemptLock(directory, () => writeOnce(directory, path, candidate.canonicalBytes, bytes => bytes));
+  } catch (error) {
+    if (error instanceof PilotBlocked && error.message === 'attempt_in_progress') throw new PilotTurnInProgress(150);
+    throw error;
+  }
   const recorded = await read();
   requirePilot(recorded?.digest === candidate.digest, 'plan_candidate_custody');
   return recorded;

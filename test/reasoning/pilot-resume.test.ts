@@ -42,6 +42,16 @@ void test('an active critic lease is waitable, then becomes unknown when it expi
   assert.deepEqual(await store.readback(binding), { kind: 'unconfirmed' });
 });
 
+void test('a closed pending critic without authenticated start evidence requires reconciliation even after expiry', async () => {
+  const row = { ...criticRow(), dispatch_state: 'pending', lease_closed: true };
+  const store = new PilotCriticStore(broker(() => ({ rows: [row], rowCount: 1 })),
+    context, path, 1, planDigest, encryption, keyId);
+  for (const remaining of [42_000, 0]) {
+    row.lease_remaining_ms = remaining;
+    assert.deepEqual(await store.readback(binding), { kind: 'unconfirmed' });
+  }
+});
+
 void test('planner wait is derived from the active PG lease', async () => {
   const row = { revision: 1, envelope_digest: envelopeDigest, manifest_digest: manifestDigest,
     observation: null, dispatch_state: 'dispatched', lease_remaining_ms: 60_000 };
@@ -77,6 +87,7 @@ void test('authenticated critic never-started readback settles and retires the a
       settled = true;
     }
     if (sql.includes("SET dispatch_state='absent'")) {
+      assert.match(sql, /SET dispatch_state='absent'\s+WHERE/u);
       assert.equal(settled, true);
       row.dispatch_state = 'absent';
     }

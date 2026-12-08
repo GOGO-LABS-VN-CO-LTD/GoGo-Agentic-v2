@@ -11,7 +11,7 @@ import type { UsageInvocation } from '../../src/contracts/usage.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import type { EffectsPolicy } from '../../src/persistence/effects.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { runPilotPlannerActivity } from '../../src/reasoning/activity.ts';
+import { runPilotCriticActivity, runPilotPlannerActivity } from '../../src/reasoning/activity.ts';
 import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
@@ -114,7 +114,7 @@ void test('inventory 114: dispatch query denies an incomplete snapshot and accep
   assert.equal(queries.length, 2);
 });
 
-void test('pilot planner cannot start the provider while Temporal replays past the create receipt', async () => {
+void test('pilot planner cannot start the provider while Temporal replays past the create receipt', async t => {
   const clock = new Date();
   const created: Event = { version: 1, eventId: 'create', commandId: 'create', correlationId: 'create',
     path: { scope: gogo, goalId: planPath.goalId }, kind: 'goal_phase', sequence: 1, scopeEpoch: epoch,
@@ -215,6 +215,47 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   } }, () => assert.fail('A new recovery generation fenced this grant'), 'test prompt'), /pilot_planning_fence/u);
   await assert.rejects(run(), /fixture provider started/u);
   assert.equal(starts, 1);
+
+  await t.test('#381 final critic evidence refusal precedes dispatch, lost dispatch acknowledgement remains unknown', async () => {
+    const route = ROUTES.challenger;
+    const tool = launcherTool(route.provider);
+    const capability = { ...registered.capability, capabilityId: tool.capabilityId,
+      resource: { ...registered.capability.resource, resourceId: tool.manifestId } };
+    const criticManifest = { ...registered, manifestId: tool.manifestId, destination: tool.destination, capability };
+    const criticGrant = grant(worker, capability, plannerGrant.grantId);
+    const criticInvocation: UsageInvocation = { ...invocation, agentRole: 'challenger', phase: 'critique', route: route.ledger,
+      requested: { provider: route.provider, model: route.model, family: route.family } };
+    for (const evidenceAllowed of [false, true]) {
+      const failure = new Error(evidenceAllowed ? 'dispatch_ack_lost' : 'evidence_denied');
+      let atLaunch = false;
+      let dispatchWrites = 0;
+      const criticSql: Sql = { async query(statement, parameters) {
+        if (statement.includes('UPDATE v2.pilot_critic_turns')) { dispatchWrites++; throw failure; }
+        const rows = statement.includes('FROM v2.tool_manifests') ? [{ body: criticManifest, digest: canonicalDigest(criticManifest) }]
+          : statement.includes('v2.policy_caller_grants(') ? [{ body: criticGrant }]
+          : statement.includes('FROM v2.usage_reservations') ? [{ body: criticInvocation }]
+          : statement.includes('FROM v2.pilot_critique_runs') || statement.startsWith('SELECT 1 FROM v2.pilot_critic_turns') ? [{}]
+          : statement.includes('FROM v2.pilot_critic_turns') ? []
+          : statement.includes('INSERT INTO v2.pilot_critic_turns') ? [{ remaining: 1000 }] : undefined;
+        return rows ? { rows, rowCount: rows.length } : await sql.query(statement, parameters);
+      } };
+      const result = await runPilotCriticActivity({ ...input, invocation: criticInvocation,
+        broker: { async run(_context, _request, work) { try { return await work(criticSql); } finally { locked = false; } } },
+        beforeStart: () => atLaunch && !evidenceAllowed ? Promise.reject(failure) : Promise.resolve(),
+      }, { slot: 'ba', turnId: hash, planDigest: hash, requestDigest: hash }, {
+        async start(fence, signal) {
+          atLaunch = true;
+          await fence.beforeDispatch!(signal);
+          return assert.fail('provider must not start');
+        },
+        cleanup: () => Promise.resolve(true), didStart: () => false,
+      }, () => Promise.resolve());
+      assert.equal(result.error, failure);
+      assert.equal(dispatchWrites, Number(evidenceAllowed));
+      if (evidenceAllowed) assert.equal(result.observation, undefined);
+      else assert.partialDeepStrictEqual(result.observation, { neverStarted: true, startFenceDenied: true, output: null });
+    }
+  });
 });
 
 void test('inventory 115: parked visibility skips malformed rows before querying', async () => {

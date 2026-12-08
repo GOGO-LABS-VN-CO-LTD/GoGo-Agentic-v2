@@ -1437,8 +1437,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         }
         let result = await firstPrepare;
         if (concurrent) {
+          if (result instanceof Error) throw result;
           const winner = receipt.parse(result);
           for (const value of await concurrent) {
+            if (value instanceof Error) throw value;
             assert.deepEqual(requestIdentity.parse(value), requestIdentity.parse(winner));
           }
         }
@@ -1483,7 +1485,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(turn.observation, null);
           assert.equal(turn.author, null);
           assert.deepEqual(ledger.map(row => row.kind), ['reservation']);
-          await query(`UPDATE v2.pilot_planner_turns SET lease_expires_at=clock_timestamp()-interval '1 second'
+          await query(`UPDATE v2.pilot_planner_turns SET granted_at=granted_at-interval '181 seconds',
+            started_at=started_at-interval '181 seconds', lease_expires_at=lease_expires_at-interval '181 seconds'
             WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
           assert.match(String(await prepare()), /BLOCKED pilot_planning_reconciliation_required/u);
           assert.equal(requests.length, 1);
@@ -1527,7 +1530,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             });
             return { rows, trace };
           };
-          const effects = await readEffects();
+          let effects = await readEffects();
           const turns = mode === 'final-grant' || mode === 'final-evidence' ? 2 : mode === 'prestart-retry' ? 1 : starts;
           assert.deepEqual(effects.rows, [{ turns, charges, verdicts, notices, reservations: turns }], String(result));
           assert.deepEqual(effects.trace.trim().split('\n').filter(Boolean), ['ba', 'architecture', 'qa', 'security'].slice(0, starts));
@@ -1538,8 +1541,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               WHERE c.scope_id=$1 AND u.kind='settlement' ORDER BY c.started_at`, [key])).rows;
             const [absent] = await readAttempts();
             assert.partialDeepStrictEqual(absent, { slot: 'ba', dispatch_state: 'absent', outcome: 'failed' });
-            assert.equal(receipt.parse(await prepare({ G5_TEST_PILOT_CRITIC: 'pass' })).planDigest,
+            result = await prepare({ G5_TEST_PILOT_CRITIC: 'pass' });
+            assert.equal(receipt.parse(result).planDigest,
               z.object({ planDigest: digest }).parse(turn.author).planDigest);
+            effects = await readEffects();
+            assert.deepEqual(effects, { rows: [{ turns: 5, charges: 5, verdicts: 4, notices: 1, reservations: 5 }],
+              trace: 'ba\narchitecture\nqa\nsecurity\n' });
+            assert.deepEqual(await prepare(), result);
             const attempts = await readAttempts();
             assert.deepEqual(attempts[0], absent);
             assert.deepEqual(attempts.slice(1).map(row => [row.slot, Number(row.attempt), row.outcome]), [

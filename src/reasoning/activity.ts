@@ -557,7 +557,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
     if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
     try {
       await checkStart(signal, dispatch);
-      await lease.checkLease(signal, dispatch);
+      await lease.checkLease(signal, dispatch, () => { dispatchAttempted = true; });
     }
     catch (error) {
       startFenceDenied = true;
@@ -576,7 +576,6 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
     const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal),
       beforeDispatch: async signal => {
         // A lost reply from the dispatch fence is ambiguous, even if cleanup succeeds.
-        dispatchAttempted = true;
         await checkLease(signal, true);
       } }, signal);
     const parsed = readCli('challenger', response.output, lease.attemptId, response);

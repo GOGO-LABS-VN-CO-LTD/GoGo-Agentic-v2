@@ -5,11 +5,12 @@ BEGIN
   IF TG_OP='UPDATE' AND TG_TABLE_NAME='pilot_critic_turns' THEN
     IF OLD.dispatch_state IS DISTINCT FROM 'absent' AND NEW.dispatch_state='absent'
         AND OLD.lease_closed AND OLD.observation IS NOT NULL AND OLD.session_id IS NULL
-        AND NEW.attempt=COALESCE(OLD.attempt,1) AND NEW.granted_at=COALESCE(OLD.granted_at,OLD.started_at)
         AND EXISTS (SELECT 1 FROM v2.usage_ledger u
           WHERE (u.scope_id,u.invocation_id,u.kind)=(OLD.scope_id,OLD.invocation_id,'settlement')
             AND u.body->>'outcome'='failed' AND u.body->>'providerRequestId' IS NULL
             AND u.body->'raw' @> '[{"source":"unavailable","reason":"not_reported"}]'::jsonb) THEN
+      NEW.attempt := COALESCE(OLD.attempt,1);
+      NEW.granted_at := COALESCE(OLD.granted_at,OLD.started_at);
       RETURN NEW;
     END IF;
   END IF;
@@ -29,4 +30,3 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
-GRANT UPDATE (attempt,granted_at) ON v2.pilot_critic_turns TO v2_app;

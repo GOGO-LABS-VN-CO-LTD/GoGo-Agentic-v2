@@ -20,19 +20,14 @@ if (isMainThread) {
     const reservationWindow = process.env.G5_TEST_RESERVATION_WINDOW;
     const crossWindow = process.env.G5_TEST_CROSS_WINDOW;
     const crash = process.env.G5_TEST_PLANNING_CRASH;
-    if (crossWindow || crash === 'pending') {
+    if (crossWindow) {
       const { mock } = await import('node:test');
       const effects = await import('../../src/persistence/effects.ts');
-      const admin = crossWindow && postgresPool((await readFile(process.env.G5_TEST_RESERVATION_ADMIN_DSN_FILE!, 'utf8')).trim(), 1,
+      const admin = postgresPool((await readFile(process.env.G5_TEST_RESERVATION_ADMIN_DSN_FILE!, 'utf8')).trim(), 1,
         { allowExitOnIdle: true });
-      process.once('beforeExit', () => { if (admin) void admin.end(); });
+      process.once('beforeExit', () => { void admin.end(); });
       mock.module(new URL('../../src/persistence/effects.ts', import.meta.url).href, {
         namedExports: { ...effects, async startPilotPlanner(input: Parameters<typeof effects.startPilotPlanner>[0]) {
-          if (!crossWindow || !admin) {
-            await effects.startPilotPlanner(input);
-            process.kill(process.pid, 'SIGKILL');
-            throw new Error('fixture_process_survived');
-          }
           assert.equal(input.window, reservationWindow);
           await assert.rejects(effects.startPilotPlanner({ ...input, window: crossWindow }),
             { message: 'pilot_planner_envelope_changed' });
@@ -139,7 +134,15 @@ if (isMainThread) {
           Promise.resolve(keyId === 'pilot-artifact-key' ? Buffer.alloc(32, 71) : undefined)),
         keyId: 'pilot-artifact-key', ...(reservationWindow && { window: reservationWindow }), costCenterId: 'pilot', billingAccountId: 'pilot',
         skillDigest: canonicalDigest('pilot-critique-skill'),
-        enabled: () => Promise.resolve(process.env.G5_TEST_PLANNER_CLOSED !== '1'),
+        async enabled() {
+          if (crash === 'pending') {
+            assert.ok(fixtureAdmin);
+            const pending = await withConnection(fixtureAdmin, sql => sql.query(`SELECT 1 FROM v2.pilot_planner_turns
+              WHERE (scope_id,goal_id)=($1,$2) AND dispatch_state='pending'`, [scopeKey(host.scope), host.plan.goalId]));
+            if (pending.rowCount === 1) process.kill(process.pid, 'SIGKILL');
+          }
+          return process.env.G5_TEST_PLANNER_CLOSED !== '1';
+        },
         ...(critic && { critic }),
         effectiveConfig: () => Promise.resolve({ policy: config.policyDigest, route: loopback?.href ?? openRouterEndpoint }),
       }, async () => {

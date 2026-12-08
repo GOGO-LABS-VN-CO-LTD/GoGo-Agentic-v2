@@ -605,7 +605,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
       }
       if (previous.dispatch_state !== 'absent') {
         if (previous.observation !== null) throw new PilotTurnInProgress(0);
-        if (previous.dispatch_state == null || (critic && previous.dispatch_state === 'dispatched' && previous.lease_closed)) {
+        if (previous.dispatch_state == null || (critic && previous.lease_closed)) {
           return deny('pilot_planning_reconciliation_required');
         }
         const remaining = z.number().nonnegative().parse(previous.lease_remaining_ms);
@@ -697,7 +697,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
     });
   }, signal);
 
-  const checkLease = async (lifetime: AbortSignal, dispatch = false) => {
+  const checkLease = async (lifetime: AbortSignal, dispatch = false, onDispatchWrite?: () => void) => {
     lifetime.throwIfAborted();
     if (dispatch) await input.beforeStart?.(lifetime);
     const current = await checkWorkflow(lifetime);
@@ -714,6 +714,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         AND EXISTS (SELECT 1 FROM v2.reasoning_windows w JOIN v2.g3_reservations r USING (scope_id,window_id)
           WHERE (w.scope_id,w.window_id,r.invocation_id)=($1,$5,$2)
             AND w.lane='g3' AND clock_timestamp() >= w.starts_at AND clock_timestamp() < w.ends_at)`;
+      if (dispatch) onDispatchWrite?.();
       const result = await sql.query(dispatch
         ? `UPDATE ${table} SET dispatch_state='dispatched' ${live} AND dispatch_state='pending' RETURNING 1`
         : `SELECT 1 FROM ${table} ${live} AND dispatch_state IN ('pending','dispatched')`, bindings);

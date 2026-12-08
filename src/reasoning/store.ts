@@ -805,8 +805,8 @@ export class PilotCriticStore {
     const invocationId = pilotAttemptInvocation(binding.invocationId, Number(snapshot.attempt ?? 1));
     if (snapshot.plan_digest !== this.planDigest || snapshot.turn_id !== binding.turnId || snapshot.request_digest !== binding.requestDigest
         || snapshot.invocation_id !== invocationId || snapshot.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
-    if (snapshot.observation === null
-        && (snapshot.dispatch_state === 'pending' || (snapshot.dispatch_state === 'dispatched' && !snapshot.lease_closed))) {
+    if (snapshot.lease_closed && snapshot.observation === null) return { kind: 'unconfirmed' as const };
+    if (snapshot.observation === null && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
       const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
       if (remaining > 0) throw new PilotTurnInProgress(remaining);
     }
@@ -855,7 +855,7 @@ export class PilotCriticStore {
       if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
       if (neverStarted && row.dispatch_state !== 'absent') {
         const retired = await sql.query(`UPDATE v2.pilot_critic_turns
-          SET dispatch_state='absent',attempt=COALESCE(attempt,1),granted_at=COALESCE(granted_at,started_at)
+          SET dispatch_state='absent'
           WHERE (scope_id,invocation_id)=($1,$2)`, [goalKey(this.path)[0], invocationId]);
         if (retired.rowCount !== 1) return deny('critique_readback_mismatch');
       }

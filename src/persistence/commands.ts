@@ -30,7 +30,7 @@ import type { PolicyRequest } from '../contracts/policy.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
 import { DomainDenial, deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath, Product } from '../contracts/scope.ts';
-import { bindTenantSettings, scopeKey, tenantBinding, transactionIO } from './postgres.ts';
+import { bindTenantSettings, rollbackWith, scopeKey, tenantBinding, transactionIO } from './postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from './postgres.ts';
 import { goalResource, ingressRequest, operationRegistry } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
@@ -920,7 +920,7 @@ export class Commands {
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: IngressCommand, purpose: string,
     head: z.infer<typeof HeadSchema> | undefined, proof: OrderedProof | undefined, finishingReasoning: boolean,
-    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate) {
+    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate, checkCommandId?: () => Promise<void>) {
     const { path, expectedRevision, correlationId } = command;
     const prepared: PreparedCommand = {};
     const answer = command.kind === 'goal_control' && command.control.kind === 'answer' ? command.control : undefined;
@@ -966,6 +966,7 @@ export class Commands {
     let staleTicket: DomainDenial | undefined;
     await this.policy.gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId: command.commandId }, {
       ...(replay && { commandReplay: { requestHash } }),
+      ...(checkCommandId && { beforeCommandReceipt: checkCommandId }),
       recheck: async (_, decision) => {
         if (command.kind === 'answer_plan_question') return false;
         if (answer && (context.channel === 'gogo_telegram' || (replay
@@ -1131,17 +1132,6 @@ export class Commands {
         return deny('invalid_goal_binding');
       }
       await lockRequest(sql, identityKey);
-      const bound = await requestCreate(sql, identityKey);
-      const inputDigest = businessDigest(command.goal.objective);
-      if (bound) {
-        const goal = await readGoalOwner(sql, bound.body.path);
-        await this.#authorizeRequestReceipt(sql, context, goal, bound, purpose);
-        if (inputDigest !== businessDigest(goal.objective)) return deny('idempotency_conflict');
-        if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
-        await stageIntake?.(sql, bound.body);
-        return bound.body;
-      }
-      if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
     }
     if (sameTenant && command.kind === 'create_goal') {
       // There is no Goal head to lock on the first create. Serialize an exact command retry before recording its receipt.
@@ -1155,6 +1145,15 @@ export class Commands {
     const subject = context.principal.subject;
     const replay = saved?.request_hash === requestHash && saved.actor_id === subject.actorId && saved.principal_id === subject.principalId
       ? EventSchema.parse(saved.body) : undefined;
+    const checkCommandId = async () => {
+      if (!sameTenant || replay) return;
+      if (saved) return deny('command_id_conflict');
+      // Every committed command has an outbox row, including workflow blocks. Its scope-wide
+      // command index is visible under existing RLS. Only the inbox can supply a replay receipt.
+      const { rows } = await sql.query(`SELECT EXISTS (SELECT 1 FROM v2.outbox WHERE (scope_id,command_id)=($1,$2)
+        AND v2.owned(scope_id,'command')) AS used`, [keys[0], command.commandId]);
+      if (rows[0]?.used === true) return deny('command_id_conflict');
+    };
     if (command.kind === 'renew_run_authorization') {
       // Authenticate every submission before anything that depends on the command ID. A proof that is not the
       // Owner's gets the same refusal whether the ID is new, this principal's or another principal's.
@@ -1166,16 +1165,28 @@ export class Commands {
       await sql.query('SET LOCAL ROLE v2_app');
       if (claims.commandId !== command.commandId || claims.scopeId !== keys[0]
           || claims.logicalRunId !== opaqueWorkflowId(workflowKey(environmentId, command.path))) return deny('renewal_binding');
-      if (!replay) {
-        // The policy ledger keeps one allow per command ID in the scope, and inbox reads show a caller only its own
-        // receipts. Ask the ledger, so a used ID gets one answer without naming who recorded it.
-        const { rowCount } = await sql.query(`SELECT 1 FROM v2.policy_decisions
-          WHERE (scope_id,command_id)=($1,$2) AND outcome='allow' AND binding_kind='command' LIMIT 1`, [keys[0], command.commandId]);
-        if (saved || rowCount) return deny('command_id_conflict');
+    }
+    // The policy gate validates callback, ticket and order proofs before allowing the ID check.
+    const requiresOrder = operationRegistry.get(commandOperation(command) ?? '')?.order === 'workflow';
+    const checkInGate = !replay && (requiresOrder || proof !== undefined
+      || command.kind === 'record_decision' || command.kind === 'respond_owner_review');
+    if (!checkInGate && (command.kind !== 'create_goal' || validGoalCreation(context, command))) await checkCommandId();
+    if (request && identityKey && command.kind === 'create_goal' && !replay) {
+      const bound = await requestCreate(sql, identityKey);
+      const inputDigest = businessDigest(command.goal.objective);
+      if (bound) {
+        const goal = await readGoalOwner(sql, bound.body.path);
+        await this.#authorizeRequestReceipt(sql, context, goal, bound, purpose);
+        if (inputDigest !== businessDigest(goal.objective)) return deny('idempotency_conflict');
+        if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
+        await stageIntake?.(sql, bound.body);
+        return bound.body;
       }
+      if (request.inputDigest !== undefined && request.inputDigest !== inputDigest) return deny('input_digest_mismatch');
     }
     const prepared = command.kind === 'workflow_block' ? undefined
-      : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash, telegramUpdate);
+      : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash,
+        telegramUpdate, checkInGate ? checkCommandId : undefined);
     requireContext(context, command.path.scope, context.scopeEpoch);
     if (environmentId && (command.kind === 'create_goal' ? command.goal.environmentId !== environmentId
       : (await sql.query(`SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)=($1,$2) AND body->>'environmentId'=$3`,
@@ -1183,8 +1194,7 @@ export class Commands {
     if (environmentId && head?.workflow_key && head.workflow_key !== workflowKey(environmentId, command.path)) {
       return deny('workflow_identity_mismatch');
     }
-    if (saved) {
-      if (!replay) return deny('command_id_conflict');
+    if (replay) {
       await stageIntake?.(sql, replay);
       if (telegramUpdate) await recordTelegramUpdate(sql, context, telegramUpdate, replay);
       return replay;
@@ -1222,8 +1232,16 @@ export class Commands {
       occurredAt: await databaseTime(sql), reference: EvidenceRefSchema.parse(mutation.reference),
     });
     const { actorId, principalId } = context.principal.subject;
-    await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
+    try {
+      await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, command.commandId, event.eventId, actorId, principalId, requestHash, event]);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === '23505'
+          && 'constraint' in error && error.constraint === 'inbox_pkey') {
+        return rollbackWith(sql, new DomainDenial('command_id_conflict'));
+      }
+      throw error;
+    }
     const incidentId = command.kind === 'workflow_block' && command.block.generation !== undefined ? command.block.id
       : command.kind === 'reasoning_notice' && command.code === 'reconciliation_required' ? command.recoveryIncident : undefined;
     const canonical = incidentId ? await recoveryNotice(sql, command.path, incidentId,

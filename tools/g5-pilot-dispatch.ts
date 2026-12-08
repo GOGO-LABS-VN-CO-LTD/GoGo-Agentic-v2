@@ -38,7 +38,7 @@ import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, PilotBlocked, pilotDispatchBinding, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
@@ -103,7 +103,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const [verb, goalId, reviewId, confirmation] = args;
   const settings = config.dispatch;
   requirePilot(settings, 'dispatch_config');
-  pilotPlanningWindow(settings.runId, process.env.G5_PILOT_WINDOW);
+  assertPilotWindowHint(settings.runId, process.env.G5_PILOT_WINDOW);
   const path = pilotPlanPath(config, settings.runId);
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const deployment = pilotDispatchBinding();
@@ -1059,6 +1059,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const head = await readGoalHead(sql, goalPath, config.environmentId);
       requirePilot(head.plan_id === path.planId && head.scope_epoch === queue.scopeEpoch, 'pilot_queue_binding');
       requirePilot(!head.workflow_fenced && !head.recovery_readback, 'workflow_fenced');
+      // A terminal Goal never reopens admission. Refuse before starting a worker or waiting.
+      requirePilot(!['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? ''), 'goal_terminal');
       if (!isDispatchableGoalHead(head, path.planId, queue.scopeEpoch)) return null;
       await checkClaimGrants(sql);
       return true;

@@ -745,6 +745,23 @@ void test('F-01 blocks admission when repository dispatch is revoked between cla
   assert.equal(pilot.claimCount(), 1);
 });
 
+for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {
+  void test('#384 await-claim refuses a ' + phase + ' Goal without waiting for admission', async t => {
+    const pilot = fixture(t, 'ordered');
+    const claim = await pilot.claim();
+    pilot.finishGoal(phase);
+    const started = Date.now();
+    // Terminal wins over a later revoke. The same request cannot replay its claim.
+    await assert.rejects(pilot.claim(), blocked('goal_terminal'));
+    pilot.revoke();
+    await assert.rejects(pilot.claim(), blocked('goal_terminal'));
+    await assert.rejects(pilot.claim('pilot-dispatch-after-terminal'), blocked('goal_terminal'));
+    assert.ok(Date.now() - started < 5_000);
+    assert.equal(pilot.claimCount(), 1);
+    assert.ok(claim);
+  });
+}
+
 void test('await-claim checks repository revocation even when the claim cannot replay', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();

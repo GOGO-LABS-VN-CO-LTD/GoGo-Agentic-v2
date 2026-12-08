@@ -169,6 +169,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let builderExpired = false;
   let builderRenewed = false;
   let authorizationFenced = false;
+  let terminalPhase: 'completed' | 'cancelled' | 'abandoned' | undefined;
   let revokedGrantId: string | undefined;
   let mutationLocked = false;
   // One recorded command of the scope: the ledger row is scope-wide, the inbox row is visible to its recorder only.
@@ -285,9 +286,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
             && recordedCommand.subject.actorId === subject.actorId && recordedCommand.subject.principalId === subject.principalId
             ? [{ request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId }] : [];
         }
-        if (statement.includes('FROM v2.policy_decisions')) {
+        if (statement.includes('FROM v2.outbox WHERE (scope_id,command_id)=($1,$2)')) {
           ledgerLookups++;
-          return recordedCommand && parameters?.[1] === recordedCommand.commandId ? [{}] : [];
+          return [{ used: Boolean(recordedCommand && parameters?.[1] === recordedCommand.commandId) }];
         }
         if (statement.includes("AND body->>'environmentId'=$3")) return [{ matched: true }];
         if (statement.includes('FROM v2.outbox') && statement.includes('event_id=$3')) {
@@ -405,8 +406,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
-          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced, workflow_sequence: 3,
-          workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval',
+          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: 3,
+          workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
@@ -603,6 +604,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,
     expireClaim: () => { saved!.unexpired = false; },
     fenceGoal: () => { authorizationFenced = true; },
+    finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };

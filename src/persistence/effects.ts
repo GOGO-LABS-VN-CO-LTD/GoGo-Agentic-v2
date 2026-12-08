@@ -575,6 +575,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
       const existing = await sql.query('SELECT 1 FROM v2.pilot_planner_turns WHERE scope_id=$1 AND goal_id=$2', [...keys]);
       if (existing.rowCount) return deny('pilot_planning_reconciliation_required');
     }
+    await input.recheck(sql, signal, input.window);
     const manifest = await sql.query(`SELECT t.body, t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
       USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled`,
     [keys[0], tool.manifestId, tool.manifestVersion]);
@@ -585,7 +586,6 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         || registered.capability.action !== 'read' || !registered.capability.exportAllowed
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
-    await input.recheck(sql, signal, input.window);
     await reserveG3(sql, input.window, invocation, reserve);
     const grant = request.grant;
     const readGrant = async () => {

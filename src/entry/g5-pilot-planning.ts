@@ -10,7 +10,7 @@ import type { Collected } from '../context/collection.ts';
 import type { SafeQuestion } from '../context/assessment.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import type { Approval, PlanTask, PlanVersion } from '../contracts/domain.ts';
-import { GrantSchema } from '../contracts/expansion.ts';
+import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
 import { id, DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -299,20 +299,27 @@ export function composePilotPlanning(host: PilotPlanningHost,
         }
       }
     }
-    const manifestPin = async (tool: ReturnType<typeof launcherTool>, selected: string) => {
-      const registered = (await sql.query(`SELECT t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
+    const readManifest = async (tool: ReturnType<typeof launcherTool>, selected: string) =>
+      (await sql.query(`SELECT t.digest,t.body FROM v2.tool_manifests t JOIN v2.tool_enablement e
         USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled
           AND t.body->>'budgetScopeId'=$4`,
-      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion, selected])).rows[0]?.digest;
+      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion, selected])).rows[0];
+    const manifestPin = async (tool: ReturnType<typeof launcherTool>) => {
+      const registered = (await readManifest(tool, authorityWindowId))?.digest;
       requirePilot(typeof registered === 'string', 'pilot_planner_manifest');
+      if (windowId !== authorityWindowId) {
+        const successor = launcherTool(tool.destination, windowId);
+        const row = await readManifest(successor, windowId);
+        const body = ToolManifestSchema.safeParse(row?.body).data;
+        requirePilot(body && canonicalDigest(body) === row?.digest && body.manifestVersion === successor.manifestVersion
+          && body.rateScopeId === windowId && body.budgetScopeId === windowId
+          && canonicalDigest({ ...body, manifestVersion: tool.manifestVersion,
+            rateScopeId: authorityWindowId, budgetScopeId: authorityWindowId }) === registered, 'pilot_planner_manifest');
+      }
       return registered;
     };
-    const registered = await manifestPin(plannerTool, authorityWindowId);
-    const criticManifest = options.critic && await manifestPin(criticTool, authorityWindowId);
-    if (windowId !== authorityWindowId) {
-      await manifestPin(launcherTool(route.provider, windowId), windowId);
-      if (options.critic) await manifestPin(launcherTool(ROUTES.challenger.provider, windowId), windowId);
-    }
+    const registered = await manifestPin(plannerTool);
+    const criticManifest = options.critic && await manifestPin(criticTool);
     return { windowId, digests: {
       effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: await options.effectiveConfig(authorityWindowId), environmentId: host.environmentId,
         brief, evidence: artifact.evidence, origin: artifact.origin, skillDigest: options.skillDigest, authorModel, criticModel }),

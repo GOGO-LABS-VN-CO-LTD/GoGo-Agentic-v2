@@ -171,6 +171,8 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
     version: 1, enabled: true, approvalClass: 'read_only', secretRef: '/fixtures/pilot', workspace: gogo,
     rateScopeId: successor.window_id, budgetScopeId: successor.window_id, capability,
   };
+  const predecessorManifest = { ...successorManifest, manifestVersion: launcherTool('openrouter', predecessor.window_id).manifestVersion,
+    rateScopeId: predecessor.window_id, budgetScopeId: predecessor.window_id };
   const direct = (value: Grant) => {
     assert.equal(value.kind, 'direct');
     return value;
@@ -195,7 +197,7 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
     }
     else if (statement.includes('control_grant')) rows = [{ allowed: true }];
     else if (statement.includes('tool_manifests')) rows = args?.[2] === successorTool.manifestVersion
-      ? [{ body: successorManifest, digest: canonicalDigest(successorManifest) }] : [{ digest: hash }];
+      ? [{ body: successorManifest, digest: canonicalDigest(successorManifest) }] : [{ body: predecessorManifest, digest: canonicalDigest(predecessorManifest) }];
     else if (statement.includes('INSERT INTO v2.pilot_planning_envelopes')) {
       envelopeRow = { revision: args?.[4], envelope_digest: args?.[5], manifest_digest: args?.[6] };
     } else if (statement.includes('FROM v2.pilot_planning_envelopes')) rows = [envelopeRow];
@@ -239,6 +241,11 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
   });
   await assert.rejects(launch(), /pilot_planner/u);
   assert.deepEqual(reserved, [successor.window_id]);
+  successorManifest.secretRef = '/fixtures/rotated';
+  const denied = await launch().catch((error: unknown) => error);
+  assert.deepEqual(reserved, [successor.window_id]);
+  assert.ok(denied instanceof Error && denied.message === 'pilot_planner_manifest');
+  successorManifest.secretRef = predecessorManifest.secretRef;
   planId = plan.path.planId;
   await assert.rejects(launch(), /pilot_planning_fence/u);
   planId = null;

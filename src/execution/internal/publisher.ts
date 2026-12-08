@@ -20,6 +20,7 @@ import type { MutationGuard, SavedWorkManifest, SavedWorkStore, StoppedDenialRea
 import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
+import { publishQuarantined } from './publish-quarantine.ts';
 
 export type PublishTarget = Readonly<{ repositoryId: number; installationId: number; owner: string; repo: string }>;
 export type Pull = { number: number; url: string; sha: string };
@@ -49,10 +50,7 @@ export function hasLocalPublishConflict(db: DatabaseSync, actionId: string): boo
     && !!db.prepare('SELECT 1 FROM g5_publish_conflicts WHERE action_id=?').get(actionId);
 }
 
-export async function publishQuarantined(sql: Sql, task: readonly unknown[], actionId: string) {
-  return (await sql.query(`SELECT 1 FROM v2.g5_publish_quarantines
-    WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`, [task[0], task[1], task[3], actionId])).rowCount !== 0;
-}
+export { publishQuarantined } from './publish-quarantine.ts';
 
 export function publishIntentDigest(write: ExecutionWrite, target: PublishTarget, planDigest: string, approvedInputDigest: string) {
   const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });

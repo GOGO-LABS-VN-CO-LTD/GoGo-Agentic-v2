@@ -272,6 +272,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
         if (statement.includes('FROM v2.g5_publish_adopted_receipts')) return [];
+        if (statement.includes('FROM v2.g5_publish_quarantine_resolutions')) return [];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
           cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
           return [cancellation];

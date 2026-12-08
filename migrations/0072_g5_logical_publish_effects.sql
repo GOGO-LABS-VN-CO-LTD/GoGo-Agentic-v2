@@ -118,7 +118,8 @@ CREATE TABLE v2.g5_publish_quarantines (
   task_id v2.id NOT NULL,
   action_id v2.id NOT NULL,
   evidence_digest v2.digest NOT NULL,
-  PRIMARY KEY (scope_id,goal_id,task_id,action_id),
+  -- A later conflict with different evidence is a new quarantine.
+  PRIMARY KEY (scope_id,goal_id,task_id,action_id,evidence_digest),
   FOREIGN KEY (scope_id,goal_id) REFERENCES v2.goals
 );
 
@@ -162,6 +163,62 @@ CREATE POLICY pull_successor_owner_disposition_read ON v2.g5_publish_pull_succes
     AND v2.setting('purpose')='execution' AND EXISTS (SELECT 1 FROM v2.goals g
       WHERE (g.scope_id,g.goal_id,g.owner_actor,g.owner_id)=
         (g5_publish_pull_successors.scope_id,g5_publish_pull_successors.goal_id,v2.setting('actor'),v2.setting('principal'))));
+
+-- The Owner reads quarantines of exactly its own Goal, to resolve them and
+-- for the terminal disposition check.
+CREATE POLICY quarantine_owner_disposition_read ON v2.g5_publish_quarantines FOR SELECT TO v2_app,v2_owner
+  USING (v2.owned(scope_id,'command') AND v2.setting('role')='owner' AND v2.setting('channel')='cli'
+    AND v2.setting('purpose')='execution' AND EXISTS (SELECT 1 FROM v2.goals g
+      WHERE (g.scope_id,g.goal_id,g.owner_actor,g.owner_id)=
+        (g5_publish_quarantines.scope_id,g5_publish_quarantines.goal_id,v2.setting('actor'),v2.setting('principal'))));
+
+-- One Owner decision closes one quarantine. Rows are append-only. A quarantine
+-- is open while no resolution names its evidence.
+CREATE TABLE v2.g5_publish_quarantine_resolutions (
+  scope_id text NOT NULL,
+  goal_id v2.id NOT NULL,
+  task_id v2.id NOT NULL,
+  action_id v2.id NOT NULL,
+  evidence_digest v2.digest NOT NULL,
+  disposition text NOT NULL CHECK (disposition IN ('adopt','reject')),
+  command_id v2.id NOT NULL,
+  reason_digest v2.digest NOT NULL,
+  reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 512),
+  readback_digest v2.digest,
+  receipt_digest v2.digest,
+  actor_id text NOT NULL,
+  principal_id text NOT NULL,
+  grant_id v2.id NOT NULL,
+  grant_revision v2.counter NOT NULL,
+  grant_epoch v2.counter NOT NULL,
+  resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (scope_id,goal_id,task_id,action_id,evidence_digest),
+  UNIQUE (scope_id,goal_id,command_id),
+  FOREIGN KEY (scope_id,goal_id,task_id,action_id,evidence_digest) REFERENCES v2.g5_publish_quarantines,
+  -- Only an adoption carries the readback that proved the remote effect.
+  CHECK ((disposition='adopt') = (readback_digest IS NOT NULL AND receipt_digest IS NOT NULL)),
+  CHECK ((readback_digest IS NULL) = (receipt_digest IS NULL))
+);
+ALTER TABLE v2.g5_publish_quarantine_resolutions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.g5_publish_quarantine_resolutions FORCE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT ON v2.g5_publish_quarantine_resolutions TO v2_app;
+-- Every reader of a quarantine can read its resolution. A hidden resolution leaves the quarantine open.
+CREATE POLICY recovery_read ON v2.g5_publish_quarantine_resolutions FOR SELECT TO v2_app,v2_owner USING (
+  v2.owned(scope_id,'dispatch') AND v2.setting('role')='service' AND v2.setting('channel')='worker'
+  AND v2.setting('purpose') IN ('dispatch','execution'));
+CREATE POLICY quarantine_resolution_owner_read ON v2.g5_publish_quarantine_resolutions FOR SELECT TO v2_app,v2_owner
+  USING (v2.owned(scope_id,'command') AND v2.setting('role')='owner' AND v2.setting('channel')='cli'
+    AND v2.setting('purpose')='execution' AND EXISTS (SELECT 1 FROM v2.goals g
+      WHERE (g.scope_id,g.goal_id,g.owner_actor,g.owner_id)=
+        (g5_publish_quarantine_resolutions.scope_id,g5_publish_quarantine_resolutions.goal_id,v2.setting('actor'),v2.setting('principal'))));
+CREATE POLICY quarantine_resolution_owner_insert ON v2.g5_publish_quarantine_resolutions FOR INSERT TO v2_app
+  WITH CHECK (v2.owned(scope_id,'command') AND v2.setting('role')='owner' AND v2.setting('channel')='cli'
+    AND v2.setting('purpose')='execution' AND (actor_id,principal_id)=(v2.setting('actor'),v2.setting('principal'))
+    AND EXISTS (SELECT 1 FROM v2.goals g
+      WHERE (g.scope_id,g.goal_id,g.owner_actor,g.owner_id)=
+        (g5_publish_quarantine_resolutions.scope_id,g5_publish_quarantine_resolutions.goal_id,v2.setting('actor'),v2.setting('principal')))
+    AND EXISTS (SELECT 1 FROM v2.policy_caller_grants(scope_id, grant_id, grant_revision, grant_epoch,
+      'goal', goal_id, 'goal.control.owner')));
 
 -- Only the trusted control reader may re-attest legacy inventory. The caller
 -- verifies the stopped inventory and rechecks SQLite under the Goal/lease lock.
@@ -273,7 +330,10 @@ BEGIN
     (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.request_id,p.request_digest,p.attempt_id)=
     (claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id,claim.request_id,claim.request_digest,claim.attempt_id))
     OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id,q.task_id)=
-      (claim.scope_id,claim.goal_id,claim.task_id))
+      (claim.scope_id,claim.goal_id,claim.task_id) AND NOT EXISTS (
+        SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
+        WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest)=
+          (q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest)))
     OR EXISTS (SELECT 1 FROM v2.task_fences f WHERE (f.scope_id,f.goal_id,f.plan_id,f.task_id)=
       (claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id))
     OR EXISTS (SELECT 1 FROM v2.g5_attempt_cancellations x WHERE (x.scope_id,x.goal_id,x.plan_id,x.task_id,x.attempt_id)=
@@ -418,6 +478,8 @@ BEGIN
   IF (session_user='g5_control' AND pg_has_role(session_user,'v2_runtime_admin','SET')
       AND v2.owned(target_scope,'command') AND v2.setting('role')='owner' AND v2.setting('channel')='cli' AND v2.setting('purpose')='execution'
       AND v2.lock_open_gate(v2.setting('watermark'),v2.setting('head'))) IS NOT TRUE THEN RETURN false; END IF;
+  -- The quarantine policies are written for this definer. Another owner could read no rows.
+  IF current_user <> 'v2_owner' THEN RETURN false; END IF;
 
   PERFORM 1 FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
     WHERE (h.scope_id,h.goal_id,g.owner_actor,g.owner_id)=
@@ -433,6 +495,11 @@ BEGIN
     OR EXISTS (SELECT 1 FROM v2.scheduler_claims c
       WHERE (c.scope_id,c.goal_id)=(target_scope,target_goal)
         AND c.disposition='leased' AND c.verified_stop_digest IS NULL)
+    -- A quarantine may exist before any delivery. It blocks every terminal disposition until the Owner resolves it.
+    OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id)=(target_scope,target_goal)
+      AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
+        WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest)=
+          (q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest)))
     OR EXISTS (SELECT 1 FROM v2.delivery_attempts d
       LEFT JOIN LATERAL (SELECT r.status FROM v2.effect_receipts r WHERE
         (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
@@ -440,6 +507,10 @@ BEGIN
         ORDER BY sequence DESC LIMIT 1) latest ON true
       WHERE (d.scope_id,d.goal_id)=(target_scope,target_goal)
         AND COALESCE(latest.status,'unknown') NOT IN ('confirmed','absent')
+        -- A rejected quarantine settles its delivery as not ours. An adopted one waits for the confirmed receipt.
+        AND NOT (latest.status='quarantined' AND EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
+          WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.disposition)=
+            (d.scope_id,d.goal_id,d.task_id,d.action_id,'reject')))
         AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
           SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
             USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)

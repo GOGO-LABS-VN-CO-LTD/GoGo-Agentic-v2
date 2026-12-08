@@ -175,7 +175,7 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
 }
 
 const logicalPublishTables = ['g5_logical_publish_effects', 'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches',
-  'g5_publish_absences', 'g5_publish_pull_successors', 'g5_publish_quarantines', 'g5_publish_adopted_receipts',
+  'g5_publish_absences', 'g5_publish_pull_successors', 'g5_publish_quarantines', 'g5_publish_quarantine_resolutions', 'g5_publish_adopted_receipts',
   'g5_publish_push_readbacks', 'g5_publish_pull_readbacks'] as const;
 const criticTables = ['pilot_critic_turns', 'pilot_critique_outbox', 'pilot_critique_runs'] as const;
 const pilotSubjectTables = ['pilot_planner_turns', 'pilot_planning_envelopes', ...criticTables];
@@ -197,7 +197,7 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
   'g5_logical_publish_effects.effect_kind': 'pull', 'g5_publish_effect_deliveries.effect_kind': 'pull',
   'g5_publish_effect_dispatches.effect_kind': 'pull', 'g5_publish_pull_successors.head_sha': 'a'.repeat(40),
-  'g5_publish_push_readbacks.head_sha': 'a'.repeat(40),
+  'g5_publish_push_readbacks.head_sha': 'a'.repeat(40), 'g5_publish_quarantine_resolutions.disposition': 'reject',
   'g5_attempt_cancellations.disposition': 'cancelled', 'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',

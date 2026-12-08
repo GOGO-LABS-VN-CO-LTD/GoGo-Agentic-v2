@@ -26,6 +26,7 @@ import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
+import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { JournalHeadSchema, scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -602,7 +603,7 @@ async function readHostPublication(settings: { attempt?: ReceiptSettings | undef
 }
 
 export async function readPublishEvidence(settings: { attempt?: ReceiptSettings | undefined },
-  manifest: G5Manifest, target: PublishTarget, sql: Sql, allowRecovery: boolean) {
+  manifest: G5Manifest, target: PublishTarget, sql: Sql, allowRecovery: boolean, adopting = false) {
   const { request, subject, agentId } = manifest;
   const { path, sessionId, invocationId, attemptId, leaseId, leaseEpoch, write } = request;
   requirePilot(write, 'receipt_write_binding');
@@ -655,7 +656,9 @@ export async function readPublishEvidence(settings: { attempt?: ReceiptSettings 
     const marker = await sql.query(`SELECT 1 FROM v2.g5_publish_dispatches
       WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
     [...runKey, key, attemptId]);
-    requirePilot(marker.rowCount === 1 && (delivery.status == null || delivery.status === 'unknown'), 'publish_dispatch_binding');
+    // A quarantined delivery is readable only for the Owner's adoption readback, or after the Owner adopted it.
+    const adoptable = delivery.status === 'quarantined' && (adopting || await publishAdoptionPending(sql, runKey, key));
+    requirePilot(marker.rowCount === 1 && (delivery.status == null || delivery.status === 'unknown' || adoptable), 'publish_dispatch_binding');
   }
   return {
     receipt: { attemptId, leaseId, leaseEpoch, writeKey: write.key, invocationId, sessionId, path,
@@ -678,6 +681,17 @@ export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, man
   const observed = await observePreparedPublish(settings, manifest, target, receipt, readRemote);
   requirePilot(observed.published, 'remote_receipt_binding');
   return { ...observed, published: observed.published };
+}
+
+// Fresh readback for an Owner adoption. It writes nothing and fails on any remote that is not this logical effect.
+export async function observeAdoption(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
+  evidence: PublishEvidence, readRemote: ControlReadback) {
+  // Reconciliation confirms only a pull this attempt dispatched. Refuse here, before the Owner's decision commits.
+  requirePilot(evidence.published || evidence.pullDispatched, 'publish_dispatch_binding');
+  const observed = await verifyRemoteReceipt(settings, manifest, target,
+    { ...evidence.receipt, published: evidence.published }, readRemote);
+  return { taskId: manifest.request.path.taskId, actionId: observed.key, readbackDigest: observed.readbackDigest,
+    receiptDigest: canonicalDigest(observed.published) };
 }
 
 function remoteConflict(error: unknown) {
@@ -780,8 +794,9 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId' | 'attem
   const pending = 'receipt' in evidence && (!evidence.released || evidence.status !== 'confirmed') ? evidence : undefined;
   if (pending) await writer(async sql => {
     const { delivery, latest } = await lockPublishDelivery(sql, manifest, pending);
-    requirePilot(!latest || latest.status === 'unknown' || latest.status === 'confirmed' && latest.evidence_digest === receiptDigest,
-      'delivery_receipt_binding');
+    requirePilot(!latest || latest.status === 'unknown' || latest.status === 'confirmed' && latest.evidence_digest === receiptDigest
+      || latest.status === 'quarantined' && await publishAdopted(sql, pending.runKey, pending.key, receiptDigest),
+    'delivery_receipt_binding');
     await sql.query(`INSERT INTO v2.g5_publish_pull_readbacks
       (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest,readback_digest)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, [...delivery, receiptDigest, readbackDigest]);
@@ -814,8 +829,9 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId' | 'attem
 async function recoverPublishReceipt(sql: Sql, manifest: G5Manifest, evidence: PublishEvidence, receiptDigest: string) {
   const { runKey, prepared } = evidence;
   const { delivery, lease, latest } = await lockPublishDelivery(sql, manifest, evidence);
-  requirePilot(!latest || latest.status === 'unknown' || latest.status === 'confirmed' && latest.evidence_digest === receiptDigest,
-    'delivery_receipt_binding');
+  requirePilot(!latest || latest.status === 'unknown' || latest.status === 'confirmed' && latest.evidence_digest === receiptDigest
+    || latest.status === 'quarantined' && await publishAdopted(sql, runKey, evidence.key, receiptDigest),
+  'delivery_receipt_binding');
   if (lease.state !== 'released') await releaseForReadback(sql, manifest, runKey, prepared.stopProof, prepared.stop);
   // Lease release may have appended an unknown receipt under this lock.
   if (latest?.status !== 'confirmed') await appendPublishObservation(sql, delivery, 'confirmed', receiptDigest);

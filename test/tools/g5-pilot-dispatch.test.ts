@@ -406,6 +406,7 @@ void test('receipt and reconcile still check stored evidence after main advances
 for (const [scenario, title] of [
   ['legacy', '0056 reads back an attempt published under 0055 using the original claim'],
   ['confirmed', '#384 reconcile CLI adopts the confirmed PR when the SQLite receipt is missing'],
+  ['quarantined', '#384 adoption readback accepts only the quarantined logical effect'],
   ['push', '#384 reconcile CLI records a matching push with the pull still pending'],
   ['expired-push', '#384 F-02 expired push grants PR-only succession'],
   ['released-push', '#384 F-02 released push grants PR-only succession'],
@@ -489,6 +490,26 @@ for (const [scenario, title] of [
       attempt_id: attemptId, status: pending ? null : 'confirmed', evidence_digest: canonicalDigest(published),
       body: { version: 1, kind: 'g5_publish', intent, sha } });
 
+    if (scenario === 'quarantined') {
+      const delivery = pilot.receiptRows.get('delivery_attempts');
+      pilot.receiptRows.set('delivery_attempts', { ...delivery, status: 'quarantined', evidence_digest: canonicalDigest({ conflict: true }) });
+      pilot.receiptRows.set('g5_publish_dispatches', { marker: true });
+      const readback = () => pilot.attemptFor(requestId, 'adopt-readback');
+      // Without an Owner adoption, reconciliation still refuses the quarantined delivery.
+      await assert.rejects(pilot.attemptFor(requestId, 'reconcile'), blocked('publish_dispatch_binding'));
+      // A different ref, a missing ref and a branch without its pull request are not this effect.
+      for (const remote of ['conflict', 'absent', 'push', 'offline'] as const) {
+        pilot.remoteState(remote);
+        await assert.rejects(readback(), blocked(remote === 'offline' ? 'remote_readback' : 'remote_receipt_binding'));
+      }
+      pilot.remoteState('published');
+      const proof = await readback() as Record<string, unknown>;
+      assert.deepEqual({ ...proof, readbackDigest: null }, { taskId: taskPath.taskId, actionId: publishKey, readbackDigest: null,
+        receiptDigest: canonicalDigest(published) });
+      assert.match(String(proof.readbackDigest), /^[a-f0-9]{64}$/u);
+      assert.deepEqual(await readback(), proof);
+      return;
+    }
     if (absent || pending) {
       let observations = 0;
       let successorProofs = 0;

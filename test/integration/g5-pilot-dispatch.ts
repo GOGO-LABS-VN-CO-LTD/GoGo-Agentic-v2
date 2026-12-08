@@ -592,6 +592,44 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       lateResume = cli('resume-claim', ...args, requestId, checkpoint.digest, String(head?.recovery_generation), 'late-resume');
     }
     const finish = () => mode === 'terminal-cancel' ? cli('finalize', ...args) : cli('abandon', ...args, reason);
+    // A publish quarantine recorded before any delivery blocks cancel and abandon.
+    const disposition = () => query(`SELECT c.disposition, h.workflow_phase,
+      (SELECT count(*)::int FROM v2.delivery_attempts d WHERE (d.scope_id,d.goal_id)=(c.scope_id,c.goal_id)) AS deliveries,
+      (SELECT count(*)::int FROM v2.g5_abandon_decisions a WHERE (a.scope_id,a.goal_id)=(c.scope_id,c.goal_id)) AS decisions
+      FROM v2.scheduler_claims c JOIN v2.goal_heads h USING (scope_id,goal_id)
+      WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [...keys, requestId]);
+    const quarantine = [...keys, path.taskId, 'fixture-publish-conflict'];
+    await query(`INSERT INTO v2.g5_publish_quarantines (scope_id,goal_id,task_id,action_id,evidence_digest)
+      VALUES ($1,$2,$3,$4,$5)`, [...quarantine, canonicalDigest(quarantine)]);
+    assert.deepEqual(await finish(), { status: 'reconciliation_required' });
+    assert.deepEqual((await disposition()).rows, [{ disposition: 'active',
+      workflow_phase: mode === 'terminal-cancel' ? 'cancelling' : 'executing', deliveries: 0, decisions: 0 }]);
+    // Only the Owner's resolution reopens the terminal path. The quarantine row itself is never removed.
+    const evidence = canonicalDigest(quarantine);
+    const open = [{ taskId: path.taskId, actionId: 'fixture-publish-conflict', evidenceDigest: evidence }];
+    const openQuarantines = async () => z.object({ open: z.array(z.unknown()) }).parse(await cli('quarantines', ...args)).open;
+    assert.deepEqual(await openQuarantines(), open);
+    const resolutions = () => query(`SELECT disposition,command_id,reason,readback_digest,receipt_digest
+      FROM v2.g5_publish_quarantine_resolutions WHERE (scope_id,goal_id)=($1,$2)`, keys);
+    // No attempt published this effect, so no readback can match it.
+    await assert.rejects(cli('quarantine-adopt', ...args, evidence, 'fixture-adopt', 'Adopt the remote branch.', requestId),
+      /BLOCKED quarantine_adopt_unproven/u);
+    assert.deepEqual((await resolutions()).rows, []);
+    const rejection = 'The remote branch is not from this pilot.';
+    const reject = (commandId = 'fixture-reject') => cli('quarantine-reject', ...args, evidence, commandId, rejection);
+    const [rejected, concurrent] = await Promise.all([reject(), reject()]);
+    assert.partialDeepStrictEqual(rejected, { status: 'rejected', taskId: path.taskId, actionId: 'fixture-publish-conflict',
+      evidenceDigest: evidence, commandId: 'fixture-reject', reasonDigest: canonicalDigest(rejection) });
+    assert.deepEqual(concurrent, rejected);
+    assert.deepEqual(await reject(), rejected);
+    await assert.rejects(reject('fixture-reject-again'), /BLOCKED quarantine_resolution_conflict/u);
+    assert.deepEqual((await resolutions()).rows, [{ disposition: 'reject', command_id: 'fixture-reject', reason: rejection,
+      readback_digest: null, receipt_digest: null }]);
+    assert.deepEqual(await openQuarantines(), []);
+    assert.equal((await query(`SELECT 1 FROM v2.g5_publish_quarantines
+      WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`, quarantine)).rowCount, 1);
+    assert.deepEqual((await disposition()).rows, [{ disposition: 'active',
+      workflow_phase: mode === 'terminal-cancel' ? 'cancelling' : 'executing', deliveries: 0, decisions: 0 }]);
     const [terminal, replay] = await Promise.all([finish(), finish()]);
     assert.partialDeepStrictEqual(terminal, { status: expected });
     assert.deepEqual(replay, terminal);

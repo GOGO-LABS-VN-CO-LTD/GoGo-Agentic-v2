@@ -1,3 +1,4 @@
+import { redactGithubTokens } from '../contracts/github.ts';
 import { createPublicKey, verify } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest, canonicalize } from '../contracts/digests.ts';
@@ -131,11 +132,11 @@ export function readFreeze(input: unknown, trust: BenchmarkKeys) {
 const redactions = [
   /-----BEGIN[^\n]*PRIVATE KEY-----[\s\S]*?(?:-----END[^\n]*PRIVATE KEY-----|$)/gi,
   /\b(?:https?|ssh|git|mailto):[^\s<>"']+/gi,
-  /\b(?:bearer|basic)\s+[a-z0-9+/._~=-]+/gi,
+  /\b(?:bearer|basic)\s+(?:[a-z0-9+/._~=-]|\[redacted\])+/gi,
   /\b(?:[\w.-]*(?:token|password|secret|api[_ -]?key|authorization|credential)[\w.-]*)["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi,
   /\b\d{8,}:[a-z0-9_-]{20,}\b/gi,
   /\b(?:chat[_ -]?id|user[_ -]?id|owner[_ -]?id|acl[_ -]?id)["']?\s*[:=]\s*["']?[-\w]+["']?/gi,
-  /\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|github_pat_[\w_]+|AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}|xox[baprs]-[\w-]+|eyJ[\w.-]{12,})\b/g,
+  /\b(?:sk-[\w-]{8,}|AKIA[A-Z0-9]{16}|ASIA[A-Z0-9]{16}|xox[baprs]-[\w-]+|eyJ[\w.-]{12,})\b/g,
   /[\p{L}\d.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\d.-]+\.[\p{L}]{2,}/gu,
   /(?<!\w)@[\w.-]+/g,
   /(?<!\w)(?:\+?\d[ .()-]*){8,}\d(?!\w)/g,
@@ -144,9 +145,10 @@ const redactions = [
 ];
 
 export function scrubGoal(input: string, sensitiveLiterals: readonly string[] = []): string {
-  let value = input.normalize('NFKC').replace(/[\p{Cf}\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/gu, '');
+  const normalized = input.normalize('NFKC').replace(/[\p{Cf}\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/gu, '');
+  let value = redactGithubTokens(normalized);
   for (const literal of [...sensitiveLiterals].sort((a, b) => b.length - a.length)) {
-    if (literal.trim()) value = value.replace(new RegExp(literal.normalize('NFKC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu'), '[redacted]');
+    if (literal.trim()) value = value.replace(new RegExp(redactGithubTokens(literal.normalize('NFKC')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu'), '[redacted]');
   }
   for (const pattern of redactions) value = value.replace(pattern, '[redacted]');
   return value.trim();

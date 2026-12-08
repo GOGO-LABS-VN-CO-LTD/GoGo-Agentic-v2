@@ -77,7 +77,7 @@ export function acceptImage(
   });
 }
 
-function packHead(repo: string, expected: string) {
+export function packHead(repo: string, expected: string) {
   const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD']).toString().trim();
   if (head !== expected) throw new Error('Checked-out HEAD is not the expected develop commit');
   const pack = execFileSync('git', ['-C', repo, 'pack-objects', '--stdout', '--revs'],
@@ -95,7 +95,7 @@ if (import.meta.main) {
     const input = packHead(resolve(repo), sha.parse(expected));
     // The URL is never fetched: localImageHost answers the download with the built file.
     const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: digest.parse(imageSha256) };
-    const results = acceptImage({ image, input: { head: input.head, pack: input.pack }, roster, host: localImageHost(resolve(qcow2)) });
+    const results = acceptImage({ image, input, roster, host: localImageHost(resolve(qcow2)) });
     mkdirSync(join(resolve(out), 'tap'), { recursive: true });
     for (const result of results) if (result.tap !== undefined) writeFileSync(join(resolve(out), 'tap', `${result.slot}.tap`), result.tap);
     const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed),

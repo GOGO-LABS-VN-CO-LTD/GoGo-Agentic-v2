@@ -8,12 +8,69 @@ import { MockActivityEnvironment } from '@temporalio/testing';
 import type { NativeConnection } from '@temporalio/worker';
 import { z } from 'zod';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities, restoreCancellation } from '../../src/temporal/activities.ts';
 import type { RunReasoning } from '../../src/temporal/activities.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { goalWorkerOptions } from '../../src/temporal/worker.ts';
 import { gogo } from '../contracts/fixtures.ts';
 import { pathFor, workerContext } from '../integration/temporal-fixture.ts';
+
+void test('#377 recovery store honors abandon receipts and yields expired admission to a committed command', async t => {
+  const ref = { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f7295293556e' };
+  const id = '417d4da7-ac7b-4a05-a616-adcae4dacdb0';
+  const head = { revision: 4, sequence: 4, scope_epoch: 1, plan_id: null, admission_open: false,
+    workflow_sequence: 3, workflow_lineage: ref.lineage };
+  const testOrder = (query: Sql['query']) => {
+    const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected connection'), end: () => Promise.resolve() },
+      { head: () => assert.fail('unexpected journal read') });
+    t.mock.method(broker, 'run', async (_context: unknown, _request: unknown, use: (sql: Sql) => Promise<unknown>) =>
+      use({ query }));
+    return new GoalOrder(broker, workerContext, gogo, new Commands(broker));
+  };
+  for (const legacy of [false, true]) {
+    await t.test(legacy ? 'recovers an existing abandon without a receipt pointer' : 'abandon releases readback', async () => {
+      const incident = { id, reason: 'GOAL_REASONING_RECONCILIATION_REQUIRED', mode: 'readback', generation: 1,
+        operation: 'reason', hold: true, notice: 'readback-notice' } as const;
+      let readback: string | null = id;
+      let resumeSequence: number | null = legacy ? null : 4;
+      const order = testOrder((statement, parameters) => {
+        if (statement.startsWith('SELECT goal_id')) return Promise.resolve({ rows: [{ goal_id: 'goal-a' }], rowCount: 1 });
+        if (statement.includes('FOR UPDATE')) return Promise.resolve({ rows: [{ ...head, workflow_block: {
+          id, reason: incident.reason, mode: incident.mode, generation: 1,
+        }, recovery_generation: 1, recovery_readback: readback, workflow_resume_sequence: resumeSequence,
+        workflow_terminal_pending: true }], rowCount: 1 });
+        if (statement.includes('SELECT body')) return Promise.resolve({ rows: [{ body: {
+          version: 1, path: { scope: gogo, goalId: 'goal-a' }, eventId: 'readback-notice', commandId: 'readback-notice',
+          correlationId: 'readback-notice', kind: 'goal_phase', sequence: 3, scopeEpoch: 1, occurredAt: '2026-11-20T00:00:00Z',
+          reference: { evidenceId: 'readback-notice', revision: 3, digest: ref.goal },
+        } }], rowCount: 1 });
+        if (statement.includes('SELECT sequence')) return Promise.resolve({ rows: [{ sequence: '4' }], rowCount: 1 });
+        if (statement.includes('SELECT workflow_control')) {
+          const reason = { evidenceId: 'reason', revision: 1, digest: ref.goal };
+          return Promise.resolve({ rows: [{ workflow_control: { kind: 'abandon', reason,
+            evidence: { ...reason, evidenceId: 'disposition' } } }], rowCount: 1 });
+        }
+        assert.match(statement, /SET workflow_fenced=false,recovery_readback=NULL,workflow_resume_sequence=\$3/);
+        readback = null;
+        resumeSequence = Number(parameters?.[2]);
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      });
+      assert.equal(await order.lookupRecovery(ref, incident), 4);
+      assert.equal(readback, null);
+      assert.equal(await order.lookupRecovery(ref, incident), 4, 'retry after a lost Activity reply');
+    });
+  }
+  await t.test('expiry yields without writing a fence', async () => {
+    const order = testOrder(statement => {
+      if (statement.startsWith('SELECT goal_id')) return Promise.resolve({ rows: [{ goal_id: 'goal-a' }], rowCount: 1 });
+      if (statement.includes('FOR UPDATE')) return Promise.resolve({ rows: [head], rowCount: 1 });
+      return assert.fail('expiry attempted to write a fence');
+    });
+    assert.deepEqual(await order.holdRecovery(ref, { id, reason: 'GOAL_AUTHORIZATION_EXPIRED', mode: 'hard', generation: 1,
+      operation: 'admit', hold: false, notice: null }), { kind: 'advanced', sequence: 4 });
+  });
+});
 
 void test('production Goal workers do not register the scheduler claim fixture activities', async () => {
   const broker = new ConnectionBroker({ connect: () => assert.fail('unexpected DB operation'), end: () => Promise.resolve() },

@@ -14,7 +14,7 @@ export const operationRegistry: ReadonlyMap<string, typeof OPERATION_REGISTRY[nu
 );
 
 export type IngressPolicy = {
-  gate: Pick<PolicyGate, 'authorize' | 'authorizeIn'>;
+  gate: Pick<PolicyGate, 'authorize' | 'authorizeIn'> & Partial<Pick<PolicyGate, 'checkIn'>>;
   // This port returns a reference from configured authority. PolicyGate resolves and verifies it against PostgreSQL.
   grant: (context: TenantContext, request: Readonly<PolicyRequest>) => Promise<GrantRef | undefined>;
 };

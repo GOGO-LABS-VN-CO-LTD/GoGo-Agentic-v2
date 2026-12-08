@@ -1,8 +1,11 @@
 """Offline tests for C-OPS, the read-only sampler and the dormant A3 revision 2 contract."""
 
+import hashlib
 import json
 import runpy
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -390,7 +393,8 @@ class Sampler(unittest.TestCase):
             if args[0] == "stats":
                 return "\n".join(json.dumps({"ID": cid[:12], "CPUPerc": "12.5%", "MemUsage": "512MiB / 6GiB"}) for cid in args[5:])
             if args[-1] in gone:
-                raise sampler.SamplerError("sampler_read_failed")
+                return sampler.docker_read(args, runner=lambda argv, **_: subprocess.CompletedProcess(
+                    argv, 1, stderr=f"Error: No such object: {args[-1]}\n"))
             return json.dumps(inspected or container(RUN))
         read.calls = calls
         return read
@@ -432,7 +436,7 @@ class Sampler(unittest.TestCase):
         self.assertTrue(records[1]["containers"]["cognee"]["running"])
         self.assertEqual(records[1]["containers"]["registry"], {"present": False})
         self.assertEqual(records[2]["containers"]["cognee"], {"present": False})
-        self.assertNotIn("error", records[2], "one removed container is not a daemon failure")
+        self.assertNotIn("error", records[2])
         self.assertEqual(records[3]["error"], "sampler_read_failed")
 
     def test_confirmation_f05_docker_timeouts_are_recorded_and_the_next_tick_runs(self):
@@ -460,7 +464,8 @@ class Sampler(unittest.TestCase):
 class Resources(unittest.TestCase):
     LIMITS = {"cognee": 6 * 1024 ** 3}
 
-    def item(self, at, running=True, present=True, components=("cognee",), error=None, metrics=True):
+    @staticmethod
+    def item(at, running=True, present=True, components=("cognee",), error=None, metrics=True):
         entry = {"present": present}
         if present:
             entry.update(id="a1" * 32, project=RUN, running=running, oomKilled=False)
@@ -487,6 +492,11 @@ class Resources(unittest.TestCase):
 
     def test_full_coverage_passes(self):
         self.check([self.item(t) for t in (100, 105, 110, 115, 120)])
+
+    def test_peak_memory_over_cap_is_refused(self):
+        samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
+        samples[2]["containers"]["cognee"]["memBytes"] = self.LIMITS["cognee"] + 1
+        self.refused("resources_cap_exceeded", samples)
 
     def test_confirmation_f02_measured_limits_must_match_control(self):
         samples = [self.item(t) for t in (100, 105, 110, 115, 120)]
@@ -555,6 +565,266 @@ class Resources(unittest.TestCase):
         self.refused("resources_other_run", foreign)
         self.refused("control_file_other_run", samples, mutate=lambda v: v.update(candidateSha="b" * 40))
         self.refused("resources_outside_run_window", samples, window=(110, 120), lifecycle={"cognee": [[110, 120]]})
+
+
+class ResourceCheckCLI(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        # Use the real CLI and Git status with a disposable reviewed control checkout.
+        self.checkout = self.root / "checkout"
+        self.control_root = shutil.copytree(here, self.checkout / "deploy" / "cognee",
+                                            ignore=shutil.ignore_patterns("__pycache__"))
+        topology_ts = self.checkout / "src" / "temporal" / "topology.ts"
+        topology_ts.parent.mkdir(parents=True)
+        shutil.copyfile(here.parent.parent / "src" / "temporal" / "topology.ts", topology_ts)
+        self.git("init", "--quiet")
+        self.snapshot_checkout()
+        evidence = self.root / "gate0-evidence"
+        evidence.mkdir()
+        (evidence / "run.json").write_text(json.dumps({"id": "fixture", "host": "mini", "sha": SHA, "pins": {}}))
+        for phase in "abcde":
+            (evidence / f"{phase}.json").write_text(json.dumps({"status": "MEASURED", "metrics": {}}))
+        self.report_path = evidence / "report.md"
+        with self.report_path.open("wb") as report:
+            subprocess.run([sys.executable, "-IB", self.control_root / "gate0.py", "--run", evidence, "report"],
+                           stdout=report, check=True)
+        self.report_digest = hashlib.sha256(self.report_path.read_bytes()).hexdigest()
+        head = {"version": 1, "runId": RUN, "candidateSha": SHA}
+        self.topology = contract["topology"].repository_digest()
+        self.control = {**head, "topologyDigest": self.topology, "window": [100, 120],
+                        "monotonicWindowMs": [50000, 70000],
+                        "lifecycle": {"cognee": [[105, 115]], "recorder": [[105, 115]]}, "marks": [], "down": []}
+        self.cap = {"topologyDigest": self.topology,
+                    "components": {name: {"cpuPct": 12.5, "memBytes": 512 * 1024 ** 2, "memLimit": 6 * 1024 ** 3}
+                                   for name in self.control["lifecycle"]},
+                    "stageMaxMs": {"ingest": 2000, "rebuild": 3000}}
+        self.samples = [Resources.item(at, present=100 < at < 120, components=self.control["lifecycle"])
+                        for at in (100, 105, 110, 115, 120)]
+        for item in self.samples:
+            item["mono"] = item["at"] - 50
+        self.samples[2]["error"] = "sampler_read_failed"
+        self.events = [{**head, "stage": stage, "event": edge, "monoMs": tick}
+                       for stage, edge, tick in (("ingest", "start", 56000), ("ingest", "end", 58000),
+                                                 ("rebuild", "start", 61000), ("rebuild", "end", 64000))]
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                        "-c", "user.name=Test", "-c", "user.email=test@example.test", *args],
+                       cwd=self.checkout, capture_output=True, check=True)
+
+    def snapshot_checkout(self):
+        self.git("add", ".")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "Fixture control")
+
+    def write_cap(self, approve=True, approval_overrides=None, decision_change=None):
+        raw = json.dumps(self.cap).encode()
+        (self.root / "cap.json").write_bytes(raw)
+        if approve:
+            registry_path = self.control_root / "owner-decisions.json"
+            registry = json.loads(registry_path.read_text())
+            record = "2026-12-04 FIXTURE-BR24 approves the BR-24 resource cap."
+            decision = {"id": "FIXTURE-BR24", "source": "decisions-log", "date": "2026-12-04",
+                        "signer": "Owner", "authorizes": {"rows": ["BR-24", "BR-25"]}, "record": record,
+                        "record_sha256": hashlib.sha256(record.encode()).hexdigest()}
+            if decision_change is not None:
+                decision_change(decision)
+            registry["decisions"] = [entry for entry in registry["decisions"] if entry["id"] != decision["id"]]
+            registry["decisions"].append(decision)
+            registry["br24CapApprovals"] = {hashlib.sha256(raw).hexdigest(): {
+                "topologyDigest": self.topology, "gate0ReportSha256": self.report_digest,
+                "ownerDecisionRef": "decisions-log 2026-12-04 FIXTURE-BR24", **(approval_overrides or {}),
+            }}
+            registry_path.write_text(json.dumps(registry))
+            self.snapshot_checkout()
+
+    def run_check(self, status=0, message="", *, report=True):
+        (self.root / "samples.jsonl").write_text("".join(json.dumps(item) + "\n" for item in self.samples))
+        (self.root / "control.json").write_text(json.dumps(self.control))
+        (self.root / "stages.json").write_text(json.dumps(self.events))
+        result = subprocess.run([sys.executable, "-IB", self.control_root / "sampler.py", "check", RUN, SHA,
+                                 "samples.jsonl", "control.json", "stages.json", "cap.json",
+                                 *(["--gate0-report", self.report_path] if report else [])],
+                                cwd=self.root, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertIn(message, result.stderr)
+        if status:
+            self.assertEqual(result.stdout, "")
+        else:
+            return json.loads(result.stdout)
+
+    def test_exact_caps_and_ten_seconds_between_successful_reads(self):
+        self.write_cap()
+        receipt = self.run_check()
+        self.assertEqual(receipt["peaks"], {name: {"cpuPct": 12.5, "memBytes": 536870912}
+                                           for name in ("cognee", "recorder")})
+        self.assertEqual(receipt["stageElapsedMs"], {"ingest": 2000, "rebuild": 3000})
+        self.assertEqual(receipt["capSha256"], hashlib.sha256((self.root / "cap.json").read_bytes()).hexdigest())
+        self.assertEqual(receipt["gate0ReportSha256"], self.report_digest)
+        metadata = {"topologyDigest": self.topology, "capSha256": receipt["capSha256"],
+                    "gate0ReportSha256": self.report_digest,
+                    "stageElapsedMs": self.cap["stageMaxMs"]}
+        self.replay(receipt, metadata)
+        for key, changed in (("capSha256", "f" * 64), ("stageElapsedMs", {"ingest": 1999, "rebuild": 3000})):
+            with self.subTest(key=key), self.assertRaises(Refused) as caught:
+                self.replay({**receipt, key: changed}, metadata)
+            self.assertEqual(caught.exception.code, "resources_receipt_metadata")
+
+    def replay(self, receipt, metadata=None):
+        limits = {name: budget["memLimit"] for name, budget in self.cap["components"].items()}
+        contract["validate_resources"](receipt, RUN, SHA, self.control["window"], self.control["lifecycle"],
+                                       limits, self.control["marks"], self.control["down"], caps=self.cap,
+                                       monotonic_window_ms=self.control["monotonicWindowMs"], receipt_metadata=metadata)
+
+    def test_replay_requires_metadata_and_enforces_stage_caps(self):
+        self.write_cap()
+        receipt = self.run_check()
+        with self.assertRaises(Refused) as caught:
+            self.replay(receipt)
+        self.assertEqual(caught.exception.code, "resources_receipt_metadata")
+        metadata = {key: receipt[key] for key in ("topologyDigest", "capSha256", "gate0ReportSha256", "stageElapsedMs")}
+        for stage in ("ingest", "rebuild"):
+            with self.subTest(stage=stage):
+                over_cap = {**metadata, "stageElapsedMs": {
+                    **metadata["stageElapsedMs"], stage: self.cap["stageMaxMs"][stage] + 1}}
+                with self.assertRaises(contract["ResourceRefused"]) as caught:
+                    self.replay({**receipt, **over_cap}, over_cap)
+                self.assertEqual(caught.exception.code, "resources_cap_exceeded")
+                self.assertIn(f"{stage} measured=", str(caught.exception))
+
+    def test_recorder_peak_survives_a_later_inspect_failure(self):
+        self.write_cap()
+        self.control["lifecycle"]["cognee"] = [[105, 109]]
+        self.samples[3]["containers"]["cognee"] = {"present": False}
+        recorder_id, cognee_id = "b2" * 32, "a1" * 32
+        recorder = container(RUN, cid=recorder_id)
+        recorder["Config"]["Labels"][sampler.SERVICE_LABEL] = "recorder"
+
+        for stderr in (f"Error: No such object: {cognee_id}\n", "Cannot connect to the Docker daemon\n"):
+            with self.subTest(stderr=stderr):
+                def runner(argv, **_):
+                    if argv[1] == "ps":
+                        return subprocess.CompletedProcess(argv, 0, stdout=f"{recorder_id}\n{cognee_id}\n")
+                    if argv[1] == "stats":
+                        row = {"ID": recorder_id, "CPUPerc": "12.5%", "MemUsage": "536870913B / 6GiB"}
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(row) + "\n")
+                    if argv[-1] == recorder_id:
+                        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(recorder))
+                    return subprocess.CompletedProcess(argv, 1, stderr=stderr)
+
+                self.samples[2] = sampler.sample(RUN, SHA, self.control["lifecycle"],
+                                                 read=lambda args: sampler.docker_read(args, runner),
+                                                 wall=lambda: 110, clock=lambda: 60)
+                self.run_check(1, "recorder.memBytes measured=536870913 bytes, cap=536870912 bytes")
+
+    def test_each_component_metric_and_stage_enforces_its_own_cap(self):
+        self.write_cap()
+        entry = self.samples[1]["containers"]["recorder"]
+        for metric, measured, diagnostic in (
+                ("memBytes", 536870913, "recorder.memBytes measured=536870913 bytes, cap=536870912 bytes"),
+                ("cpuPct", 13.5, "recorder.cpuPct measured=13.5 %, cap=12.5 %")):
+            with self.subTest(metric=metric):
+                original = entry[metric]
+                entry[metric] = measured
+                self.run_check(1, diagnostic)
+                entry[metric] = original
+        for index, stage, cap in ((1, "ingest", 2000), (3, "rebuild", 3000)):
+            with self.subTest(stage=stage):
+                self.events[index]["monoMs"] += 1
+                self.run_check(1, f"{stage} measured={cap + 1} ms, cap={cap} ms")
+                self.events[index]["monoMs"] -= 1
+
+    def test_independent_edges_and_elapsed_gap(self):
+        self.write_cap()
+        self.samples[3]["mono"] += 0.001
+        self.run_check(1, "resources_gap: 10001 ms between successful reads")
+        self.samples[3]["mono"] -= 0.001
+        for index in (0, -1):
+            with self.subTest(index=index):
+                self.samples[index]["error"] = "sampler_read_failed"
+                self.run_check(1, "resources_window_coverage")
+                del self.samples[index]["error"]
+
+    def test_identity_lifecycle_and_stage_events(self):
+        self.write_cap()
+        item = self.samples[1]
+        for key, foreign in (("runId", OTHER), ("candidateSha", "a" * 39)):
+            with self.subTest(key=key):
+                original = item[key]
+                item[key] = foreign
+                self.run_check(1, "resources_other_run")
+                item[key] = original
+        entries = item["containers"]
+        recorder = entries.pop("recorder")
+        entries["unapproved"] = recorder
+        self.run_check(1, "resources_inventory")
+        entries["recorder"] = entries.pop("unapproved")
+        entries["recorder"] = {"present": False}
+        self.run_check(1, "resources_component_missing: recorder")
+        entries["recorder"] = recorder
+        self.control["lifecycle"]["recorder"].append([116, 118])
+        self.run_check(1, "recorder lifecycle interval")
+        self.control["lifecycle"]["recorder"].pop()
+
+        last = self.events.pop()
+        self.run_check(1, "resources_stage_events_missing_or_extra")
+        self.events.append(last)
+        self.events[0], self.events[1] = self.events[1], self.events[0]
+        self.run_check(1, "expected ingest start")
+        self.events[0], self.events[1] = self.events[1], self.events[0]
+        last["candidateSha"] = "b" * 40
+        self.run_check(1, "control_file_other_run")
+
+    def test_missing_unapproved_or_mismatched_cap_blocks(self):
+        self.run_check(2, "BLOCKED: resources_cap_or_owner_approval_missing")
+        self.write_cap(approve=False)
+        self.run_check(2, "BLOCKED: resources_cap_or_owner_approval_missing")
+        self.write_cap(approval_overrides={"gate0ReportSha256": None})
+        self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
+        self.write_cap()
+        self.control["topologyDigest"] = "e" * 64
+        self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
+        self.control["topologyDigest"] = self.topology
+        del self.cap["stageMaxMs"]["rebuild"]
+        self.write_cap(approve=False)
+        self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
+        self.write_cap()
+        self.run_check(2, "BLOCKED: resources_cap_thresholds_missing_or_invalid")
+
+    def test_cap_requires_a_verified_br24_owner_decision(self):
+        for name, change in (
+                ("missing signer", lambda decision: decision.pop("signer")),
+                ("missing record", lambda decision: decision.pop("record")),
+                ("edited record", lambda decision: decision.update(record=decision["record"] + " edited")),
+                ("wrong scope", lambda decision: decision.update(authorizes={"rows": ["BR-23"]}))):
+            with self.subTest(name=name):
+                self.write_cap(decision_change=change)
+                self.run_check(2, "BLOCKED: resources_cap_owner_approval_unverified")
+
+    def test_gate0_report_must_exist_and_match_the_approved_digest(self):
+        self.write_cap(approval_overrides={"gate0ReportSha256": "e" * 64})
+        self.run_check(2, "BLOCKED: resources_gate0_report_digest_mismatch")
+        self.write_cap()
+        self.run_check(2, "BLOCKED: resources_gate0_report_missing", report=False)
+        self.report_path.unlink()
+        self.run_check(2, "BLOCKED: resources_gate0_report_missing")
+
+    def test_checkout_must_be_clean(self):
+        self.write_cap()
+        stray = self.checkout / "untracked"
+        stray.touch()
+        self.run_check(2, "Use a clean checkout at the reviewed SHA")
+        stray.unlink()
+        registry = self.control_root / "owner-decisions.json"
+        registry.write_text(registry.read_text() + "\n")
+        self.run_check(2, "Use a clean checkout at the reviewed SHA")
+
+    def test_topology_digest_must_match_the_checked_out_topology(self):
+        self.topology = "d" * 64
+        self.control["topologyDigest"] = self.cap["topologyDigest"] = self.topology
+        self.write_cap()
+        self.run_check(2, "topology digest mismatch")
 
 
 if __name__ == "__main__":

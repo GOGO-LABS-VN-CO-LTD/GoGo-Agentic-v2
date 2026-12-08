@@ -18,16 +18,16 @@ import { fixtureDeployment, fixturePolicyDigest, provision } from './pg-fixture.
 
 const exec = promisify(execFile);
 const scope = { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' } as const;
-const deployment = { ...fixtureDeployment, policyDigest: fixturePolicyDigest };
 const logins = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control', app: 'g5_exec_app',
   recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 
-export async function pilotFiles(t: TestContext, adminUrl: string) {
+export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId) {
+  const deployment = { ...fixtureDeployment, environmentId, policyDigest: fixturePolicyDigest };
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-pilot-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const inventory = await signedInventory();
+  const inventory = await signedInventory([], environmentId);
   t.after(inventory.close);
   async function file(name: string, content: string | Buffer) {
     const path = join(directory, name);
@@ -86,7 +86,7 @@ export async function pilotFiles(t: TestContext, adminUrl: string) {
     } : { temporal };
     const configPath = await file(command + '.json', JSON.stringify({ ...config, ...overrides, ...inputs }));
     const { stdout } = await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
-      pinPath, command, configPath], { timeout: 45_000 });
+      pinPath, command, configPath], { signal: t.signal });
     return JSON.parse(stdout) as Record<string, unknown>;
   } };
 }
@@ -179,10 +179,11 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  assert.deepEqual(original.rows.slice(-8).map(row => row.name), [
+  const expectedTail = [
     '0051_g5_owner_approval.sql', '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql',
-    '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql',
-  ]);
+    '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+  ];
+  assert.deepEqual(original.rows.slice(-expectedTail.length).map(row => row.name), expectedTail);
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);
   const gate = await state();
@@ -278,6 +279,13 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.equal(doctor.environmentId, config.environmentId);
   assert.equal(doctor.policyDigest, config.policyDigest);
   assert.deepEqual(doctor.scope, scope);
+  const lastMigration = original.rows.at(-1)!;
+  await inspect('DELETE FROM public.v2_migration_history WHERE ordinal=$1', [lastMigration.ordinal]);
+  try { await assert.rejects(run('doctor', temporal), /migration/u); }
+  finally {
+    await inspect('INSERT INTO public.v2_migration_history (ordinal,name,digest) VALUES ($1,$2,$3)',
+      [lastMigration.ordinal, lastMigration.name, lastMigration.digest]);
+  }
   assert.deepEqual(await run('doctor', temporal, {
     identities: { ...config.identities, owner: { ...config.identities.owner, publicKeyFile: undefined } },
   }), doctor);
@@ -331,7 +339,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   const app = postgresPool((await readFile(config.database.app, 'utf8')).trim(), 1);
   try {
     const journal = new FileDenialJournal(config.custody.directory, config.custody.witness, await readFile(config.custody.keyFile));
-    const broker = new PrincipalBroker(app, journal, deployment, (externalId: string) =>
+    const broker = new PrincipalBroker(app, journal, config, (externalId: string) =>
       Promise.resolve({ channel: 'cli', sessionId: 'owner-session', externalId }));
     await assert.rejects(broker.resolve('unbound-id', scope), /invalid_principal_binding/u);
   } finally { await app.end(); }

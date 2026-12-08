@@ -1,4 +1,4 @@
-import { appendFile } from 'node:fs/promises';
+import { appendFile, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { controlDeployment } from './worker-entry.ts';
 import { Commands } from '../../src/persistence/commands.ts';
@@ -21,11 +21,11 @@ import { runGoalWorkers } from '../../src/temporal/worker.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import type { ControlActivities } from '../../src/temporal/workflows/protocol.ts';
 import { evidence, gogo } from '../contracts/fixtures.ts';
-import { fastProcessHandoff, testWorkflowsPath } from '../fixtures/temporal-timing.ts';
+import { fastProcessHandoff } from '../fixtures/temporal-timing.ts';
 import { dependencies, environmentId, markers, namespace, pathFor, question, retryScope, retryWorkerContext,
   testEpoch, workerContext } from './temporal-fixture.ts';
 
-const { FIXTURE_APP_DB, FIXTURE_TEMPORAL, FIXTURE_MODE, FIXTURE_BUILD } = process.env;
+const { FIXTURE_APP_DB, FIXTURE_TEMPORAL, FIXTURE_MODE, FIXTURE_BUILD, FIXTURE_WORKFLOW_BUNDLE } = process.env;
 if (!FIXTURE_APP_DB || !FIXTURE_TEMPORAL || !FIXTURE_BUILD) throw new Error('missing Temporal process configuration');
 // The file watchdog can terminate the test runner before its child cleanup runs.
 const exitOnParentDisconnect = () => { process.exit(1); };
@@ -129,7 +129,9 @@ async function runFixture(connection: NativeConnection, buildId: string) {
       await runs;
       return;
     }
-    const control = await Worker.create({ ...common, taskQueue: queues.control, workflowsPath: testWorkflowsPath,
+    if (!FIXTURE_WORKFLOW_BUNDLE) throw new Error('missing Temporal fixture workflow bundle');
+    const control = await Worker.create({ ...common, taskQueue: queues.control,
+      workflowBundle: { code: await readFile(FIXTURE_WORKFLOW_BUNDLE, 'utf8') },
       activities: { ...activities, commit } });
     const runs = runGoalWorkers([control, reasoning]);
     process.send?.({ event: 'ready' });

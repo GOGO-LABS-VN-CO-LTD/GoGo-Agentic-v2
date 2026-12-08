@@ -3,10 +3,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { controllerEvent, hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
+import { controllerEvent, failureReceiptSchema, hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
   rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
-import type { Context, Evaluation, Evidence, RequestManifest, ResultManifest } from './contract.ts';
+import type { Context, Evaluation, Evidence, FailureReceipt, GuestFailure, RequestManifest, ResultManifest } from './contract.ts';
 import { fetchObjects, fetchTargetObjects, GitHub, git, isRetryableGitHubRead, numericId, ReadDeadlineReached, readTimeoutMs, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { newerRequest } from './ledger.ts';
@@ -30,8 +30,8 @@ export const hostGateLayouts: readonly (readonly string[])[] = [
   ['Set up job', 'Set up runner', suiteCheckoutStep, suiteNodeStep, suiteKvmStep, hostGateName],
 ];
 
-/** Number of the successful host gate step of one suite job; throws `Missing successful host gate`. */
-export function hostGateStep(job: Pick<Job, 'steps'>): number {
+/** Number of the suite host gate step with the expected conclusion. Earlier steps must succeed. */
+export function hostGateStep(job: Pick<Job, 'steps'>, conclusion: 'success' | 'failure' = 'success'): number {
   const numbers = job.steps.map(step => step.number);
   const gates = job.steps.filter(step => step.name === hostGateName);
   const gate = gates.length === 1 ? gates[0] : undefined;
@@ -39,8 +39,8 @@ export function hostGateStep(job: Pick<Job, 'steps'>): number {
   const layout = hostGateLayouts.find(names => names.length === prefix.length &&
     names.every((name, index) => prefix[index]?.name === name && prefix[index]?.number === index + 1));
   if (!gate || new Set(numbers).size !== numbers.length || !layout ||
-      prefix.some(step => step.status !== 'completed' || step.conclusion !== 'success')) {
-    throw new Error('Missing successful host gate');
+      prefix.some(step => step.status !== 'completed' || step.conclusion !== (step === gate ? conclusion : 'success'))) {
+    throw new Error(conclusion === 'success' ? 'Missing successful host gate' : 'Missing failed host gate');
   }
   return gate.number;
 }
@@ -480,13 +480,44 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
   return verified;
 }
 
+// Optional evidence can enrich a denial only through the authenticated failed attempt and its Jobs API.
+async function readGuestFailure(gh: GitHub, run: Run, request: RequestManifest, jobs: Job[],
+  requestArtifact: Evidence['request']['artifact'],
+): Promise<GuestFailure | undefined> {
+  if (new Set(jobs.map(job => job.id)).size !== jobs.length ||
+      new Set(jobs.map(job => job.check_run_url)).size !== jobs.length) return undefined;
+  for (const gate of request.roster) {
+    const named = suiteJobs(jobs, gate.slot);
+    const job = named.length === 1 ? named[0] : undefined;
+    if (!job || job.run_id !== run.id || (job.run_attempt !== undefined && job.run_attempt !== run.run_attempt) ||
+        job.head_sha !== run.head_sha || job.status !== 'completed' || job.conclusion !== 'failure') continue;
+    try {
+      hostGateStep(job, 'failure');
+      const { artifact: source, text } = await gh.artifact(run, `admission-failure-${run.run_attempt}-${gate.slot}`);
+      const failure = failureReceiptSchema.parse(JSON.parse(text));
+      if (source.runId !== run.id || source.attempt !== run.run_attempt ||
+          failure.executor.runId !== run.id || failure.executor.attempt !== run.run_attempt ||
+          failure.nonce !== request.nonce || JSON.stringify(failure.requestArtifact) !== JSON.stringify(requestArtifact) ||
+          failure.measuredSha !== request.binding.candidateSha || failure.diagnostic.slot !== gate.slot ||
+          job.check_run_url !== `${checksApi(gh)}/check-runs/${failure.checkRunId}`) continue;
+      if ((await gh.run(run.id)).run_attempt !== run.run_attempt ||
+          (await gh.run(request.controller.runId)).run_attempt !== request.controller.attempt) return undefined;
+      const { executor, checkRunId, diagnostic } = failure;
+      return { executor, checkRunId, diagnostic };
+    } catch {
+      // Missing or unreadable diagnostic evidence cannot prevent denial.
+    }
+  }
+  return undefined;
+}
+
 /**
  * Subject of an executor run whose receipt did not verify, so the publisher can publish a
  * denial that supersedes an older success. Only a request from the authenticated protected
  * controller names the subject. Binding failures yield null; transient reads propagate.
  */
 export async function executionSubject(gh: GitHub, revision: string,
-  event: Pick<Run, 'id' | 'run_attempt' | 'display_title'>) {
+  event: Pick<Run, 'id' | 'run_attempt' | 'display_title'>, failureReads = () => gh) {
   try {
     const run = await gh.run(event.id);
     if (run.id !== event.id || run.run_attempt !== 1 || event.run_attempt !== 1) return null;
@@ -501,10 +532,16 @@ export async function executionSubject(gh: GitHub, revision: string,
       if (run.display_title !== event.display_title) return null;
       const controller = await gh.run(numericId.parse(Number(parent[1])));
       if (controller.id !== Number(parent[1]) || controller.run_attempt !== Number(parent[2])) return null;
-      const { request } = await loadRequest(gh, revision, controller);
+      const { request, payload } = await loadRequest(gh, revision, controller);
       const subject = requestSubject(request);
-      const failedJob = await failedSuiteJob(gh, run, request);
-      return failedJob ? { ...subject, failedJob } : subject;
+      if (run.conclusion !== 'failure') return subject;
+      const executor = { runId: run.id, attempt: run.run_attempt };
+      const reads = failureReads();
+      // Missing optional job evidence must still publish a denial for the bound subject.
+      const jobs = await reads.jobs(run).catch(() => []);
+      const failedJob = failedSuiteJob(jobs, run, request);
+      const guestFailure = await readGuestFailure(reads, run, request, jobs, payload.artifact).catch(() => undefined);
+      return { ...subject, executor, ...(failedJob ? { failedJob } : {}), ...(guestFailure ? { guestFailure } : {}) };
     }
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
@@ -528,9 +565,7 @@ const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
 
 export type FailedSuiteJob = { slot: string; runId: number; attempt: number; jobId: number };
 
-async function failedSuiteJob(gh: GitHub, run: Run, request: RequestManifest): Promise<FailedSuiteJob | undefined> {
-  // Job details are optional once the subject is bound. A read failure must still publish a denial.
-  const jobs = await gh.jobs(run).catch(() => []);
+function failedSuiteJob(jobs: Job[], run: Run, request: RequestManifest): FailedSuiteJob | undefined {
   for (const { slot } of request.roster) {
     const named = suiteJobs(jobs, slot);
     const job = named[0];
@@ -545,9 +580,8 @@ async function failedSuiteJob(gh: GitHub, run: Run, request: RequestManifest): P
 
 /**
  * The request a protected executor attempt ran, whatever the attempt's conclusion. A failed gate
- * uploads no record and skips `collect`, so there is no receipt to name the subject. A gate that
- * did succeed left a record; the request it points at is authenticated as the protected
- * controller's and the record must bind this attempt to exactly that request.
+ * uploads no success record and skips `collect`. A successful gate record must point to the
+ * authenticated protected controller request and bind this exact attempt.
  */
 export async function executedRequest(gh: GitHub, revision: string, executorRunId: number) {
   const run = await gh.run(executorRunId);
@@ -678,6 +712,10 @@ export function gateInput() {
   return { request, slot, record: {
     executor: ownAttempt(), requestArtifact: source, nonce: request.nonce, checkRunId: ownCheckRun(), slot,
   } };
+}
+
+export function writeGateFailure(directory: string, receipt: FailureReceipt) {
+  manifest(join(directory, 'failure'), failureReceiptSchema.parse(receipt));
 }
 
 export function writeGateRecord(directory: string, record: JobRecord) {

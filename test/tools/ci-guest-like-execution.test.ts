@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
+const guestSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-launcher', 'integration-g5-stop'];
+const daemonSlots = ['integration-temporal-lifecycle', 'integration-temporal-workflow',
+  'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
 void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
@@ -27,9 +31,10 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     'commit-tree', tree, '-m', 'Guest-like fixture'], { cwd: fixture, encoding: 'utf8' }).trim();
   execFileSync('git', ['update-ref', 'HEAD', head], { cwd: fixture });
   const guestDisk = 'offline guest disk fixture';
-  writeFileSync(join(fixture, 'tools/trusted-admission/guest-image.json'), JSON.stringify({
-    url: 'https://images.example.test/guest.qcow2', sha256: createHash('sha256').update(guestDisk).digest('hex'),
-  }));
+  const guestDigest = createHash('sha256').update(guestDisk).digest('hex');
+  const pinPath = join(fixture, 'tools/trusted-admission/guest-image.json');
+  const guestPin = JSON.stringify({ url: 'https://images.example.test/guest.qcow2', sha256: guestDigest });
+  writeFileSync(pinPath, guestPin);
   const temp = join(bin, 'tmp');
   const probe = join(bin, 'probe');
   mkdirSync(temp);
@@ -114,6 +119,8 @@ function shell(shellArgs, env) {
 const mounts = args.filter((arg, index) => args[index - 1] === '--mount');
 const daemonSocketDir = mounts.find(mount => mount.endsWith(',dst=/ci-docker-socket'));
 if (args[0] === 'run' && args.includes('--privileged')) {
+  const sysctl = args.indexOf('--sysctl');
+  if (sysctl === -1 || args[sysctl + 1] !== 'net.ipv4.ip_local_port_range=10000 32767') process.exit(45);
   if (!daemonSocketDir || !args.includes('unix:///ci-docker-socket/docker.sock') ||
       !args.includes('XDG_RUNTIME_DIR=/ci-docker') || !args.includes('/ci-docker:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000')) process.exit(44);
   writeFileSync(join(daemonSocketDir.split(',')[1].slice(4), 'docker.sock'), 'socket fixture');
@@ -121,16 +128,17 @@ if (args[0] === 'run' && args.includes('--privileged')) {
 if (args.some(arg => arg.includes('node -v'))) {
   const { node } = JSON.parse(readFileSync('tools/trusted-admission/guest-image/inputs.lock.json'));
   process.stdout.write(node.version + '\\n' + node.npm + '\\n');
-  if (args.some(arg => arg.includes('/etc/passwd'))) {
-    const home = args.includes(process.env.GUEST_LIKE_RUNTIME_IMAGE) ? '/home/runner' : '/home/node';
-    const passwd = 'root:x:0:0:root:/root:/bin/sh\\nrunner:x:1000:1000:runtime:' + home + ':/bin/sh\\n';
-    const result = spawnSync('/bin/sh', ['-ec', args.at(-1).split('\\n').at(-1).replace('/etc/passwd', '')], {
-      input: passwd, stdio: ['pipe', 'inherit', 'inherit'],
-    });
-    if (result.status !== 0) process.exit(result.status ?? 99);
-  }
 }
 if (args[0] === 'exec' && args.some(arg => arg.includes('info --format'))) process.stdout.write('rootless\\n');
+if (args[0] === 'exec' && args[2] === 'cat' && args[3] === '/proc/sys/net/ipv4/ip_local_port_range') {
+  console.log('10000\\t32767');
+}
+if (args[0] === 'top' && args[2] === '-eo' && args[3] === 'pid,comm') {
+  console.log('PID COMMAND\\n101 rootlesskit\\n102 dockerd');
+}
+if (args[0] === 'exec' && args[5] === 'port' && args[6] === 'port-range-probe') {
+  console.log('127.0.0.1:32768');
+}
 if (args[0] === 'network' && args[1] === 'disconnect' && process.env.GUEST_TEST_TAP === 'online') process.exit(43);
 if (args[0] === 'exec' && args[2] === 'sh' && args.at(-1).includes('/sys/class/net')) {
   console.log('probe namespace ' + args[1]);
@@ -152,18 +160,15 @@ if (args[0] === 'run' && gate) {
   console.log('TAP namespace ' + network.slice('--network=container:'.length));
   const checkout = mounts.find(mount => mount.endsWith(',dst=/checkout,readonly')).split(',')[1].slice(4);
   const runtime = join(dirname(checkout), 'docker-runtime');
-  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-postgres-a') {
+  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-temporal-lifecycle') {
     const socket = join(runtime, 'docker.sock');
     unlinkSync(socket);
     symlinkSync('missing-fixture', socket);
   }
   if (mounts.includes('type=bind,src=' + runtime + ',dst=/run/user/1000,readonly') &&
       !mounts.some(mount => mount.includes('dst=/run/user/1000/docker.sock'))) console.log('runtime directory mounted');
-  const short = (process.env.GUEST_TEST_TAP === 'short' && gate.slot === 'integration-postgres-a') ||
-  (process.env.GUEST_TEST_TAP === 'short-b' && gate.slot === 'integration-postgres-b');
-  const count = gate.minimum - Number(short);
-  const cases = Array.from({ length: count }, (_, i) =>
-    'await t.test(' + JSON.stringify(i === 0 && process.env.GUEST_TEST_TAP !== 'missing' ?
+  const cases = Array.from({ length: gate.minimum }, (_, i) =>
+    'await t.test(' + JSON.stringify(i === 0 ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i) + ', () => {});').join('');
   const source = 'const {test} = require("node:test"); test(' + JSON.stringify(gate.title) +
     ', async t => {' + cases + '});';
@@ -174,32 +179,74 @@ if (args[0] === 'run' && gate) {
 `);
   chmodSync(command, 0o755);
   executable(join(bin, 'xorriso'), 'touch seed.iso');
-  executable(join(bin, 'curl'), "printf '%s' '" + guestDisk + "' > guest.qcow2");
+  executable(join(bin, 'curl'), `printf 'download\\n' >> "$(dirname "$0")/guest-events"
+  case "$(cat "$(dirname "$0")/guest-scenario")" in
+    download-error) exit 22 ;;
+    bad-digest) printf 'wrong disk' > guest.qcow2 ;;
+    *) printf '%s' '${guestDisk}' > guest.qcow2 ;;
+  esac`);
   executable(join(bin, 'sha256sum'), [
+    'printf "sha256\\n" >> "$(dirname "$0")/guest-events"',
     "node -e 'const { createHash } = require(\"node:crypto\");",
     'console.log(createHash("sha256").update(require("node:fs").readFileSync(process.argv[1])).digest("hex"));\' "$1"',
   ].join('\n'));
   executable(join(bin, 'qemu-img'), "printf '%s\\n' '{\"format\":\"qcow2\"}'");
-  writeFileSync(join(bin, 'qemu-system-x86_64'), '#!' + process.execPath + '\n' + [
-    "const assert = require('node:assert/strict');",
-    "const { readFileSync, writeFileSync } = require('node:fs');",
-    "const { join } = require('node:path');",
-    "const head = readFileSync('seed/head', 'utf8').trim();",
-    "assert.equal(readFileSync('seed/command', 'utf8'), 'test:g5-stop:it\\n');",
-    "assert.match(readFileSync('seed/g5-fixture-image', 'utf8'), /^node:.+@sha256:[a-f0-9]{64}\\n$/);",
-    "const measurements = readFileSync(join(__dirname, 'g5-measurements'), 'utf8');",
-    "writeFileSync('status', 'admission-v1 ' + head + ' 0' + measurements + '\\n');",
-    "const cases = Array.from({ length: 12 }, (_, i) =>",
-    "  '    ok ' + (i + 1) + ' - ' + (i === 0 ? 'VerifiedStopUnder20ContendedRuns' : 'fixture case ' + i));",
-    "console.log(['TAP version 13', '# Subtest: G5 supervised stop', ...cases, '    1..12',",
-    "  'ok 1 - G5 supervised stop', '1..1', '# tests 13', '# fail 0', '# skipped 0', '# todo 0',",
-    "  '# g5 fixture teardown containers=0 processes=0 cgroups=0',",
-    "  '# g5 suite teardown containers=0 cgroups=0 volume_set=unchanged suite_exit=0'].join('\\n'));",
-  ].join('\n'), { mode: 0o755 });
+  writeFileSync(join(bin, 'qemu-system-x86_64'), `#!${process.execPath}
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { appendFileSync, chmodSync, existsSync, readFileSync, statSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const head = readFileSync('seed/head', 'utf8').trim();
+assert.equal(head, ${JSON.stringify(head)});
+execFileSync('git', ['index-pack', 'seed/candidate.pack']);
+const objects = execFileSync('git', ['verify-pack', '-v', 'seed/candidate.idx'], { encoding: 'utf8' });
+assert.ok(objects.startsWith(head + ' commit '), objects);
+const script = readFileSync('seed/command', 'utf8').trim();
+const roster = JSON.parse(readFileSync(join(__dirname, 'checkout/tools/trusted-admission/policy.json'))).roster;
+const gate = roster.find(gate => gate.script === script);
+assert.ok(${JSON.stringify(guestSlots)}.includes(gate?.slot), script);
+const args = process.argv.slice(2);
+assert.equal(args[args.indexOf('-nic') + 1], 'none');
+assert.ok(args.includes('-snapshot'));
+assert.equal(args[args.indexOf('-drive') + 1], 'file=guest.qcow2,if=virtio,format=qcow2');
+assert.equal(statSync('guest.qcow2').mode & 0o777, 0o400);
+appendFileSync(join(__dirname, 'guest-events'), 'boot ' + gate.slot + '\\n');
+const g5 = gate.slot === 'integration-g5-stop';
+const fixturePath = 'seed/g5-fixture-image';
+assert.equal(existsSync(fixturePath), g5);
+const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
+let measurements = '';
+if (g5) {
+  assert.match(readFileSync(fixturePath, 'utf8'), /^node:.+@sha256:[a-f0-9]{64}\\n$/);
+  if (scenario !== 'no-fixture' && scenario !== 'legacy') measurements += ' g5-fixture=ok';
+  if (scenario !== 'no-residue' && scenario !== 'legacy') measurements += ' g5-residue=ok';
+}
+assert.equal(existsSync('seed/telegram-process-trace'), script === 'test:it:a');
+const postgresA = gate.slot === 'integration-postgres-a';
+if (postgresA && scenario === 'disk-changed') {
+  chmodSync('guest.qcow2', 0o600);
+  writeFileSync('guest.qcow2', 'changed between boots');
+  chmodSync('guest.qcow2', 0o400);
+}
+const receiptHead = postgresA && scenario === 'wrong-head' ? '0'.repeat(40) : head;
+const exit = postgresA && scenario === 'nonzero-exit' ? 1 : 0;
+writeFileSync('status', 'admission-v1 ' + receiptHead + ' ' + exit + measurements + '\\n');
+const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'short') ||
+  (gate.slot === 'integration-postgres-b' && scenario === 'short-b');
+const count = (g5 ? 12 : gate.minimum) - Number(short);
+const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
+const cases = Array.from({ length: count }, (_, i) =>
+  '    ok ' + (i + 1) + ' - ' + (i === 0 && requiredCase ? requiredCase : 'fixture case ' + i));
+console.log(['TAP version 13', '# script ' + script, '# Subtest: ' + gate.title, ...cases, '    1..' + count,
+  'ok 1 - ' + gate.title, '1..1', '# tests ' + (count + 1), '# fail 0', '# skipped 0', '# todo 0'].join('\\n'));
+`, { mode: 0o755 });
   writeFileSync(join(bin, 'sudo'), `#!${process.execPath}
 const { execFileSync } = require('node:child_process');
 const { lstatSync } = require('node:fs');
 const args = process.argv.slice(3);
+if (args.join(' ') === 'nsenter --target 102 --net -- cat /proc/sys/net/ipv4/ip_local_port_range') {
+  console.log(process.env.GUEST_TEST_TAP === 'overlap' ? '10000\\t32767' : '32768\\t60999');
+}
 if (args[0] === 'rm') execFileSync(args[0], args.slice(1));
 if (args[0] === 'stat') {
   if (args[1] !== '--format=%f:%u' || args[2] !== '--') process.exit(2);
@@ -211,62 +258,143 @@ if (args[0] === 'stat') {
   }
 }
 `, { mode: 0o755 });
-  const run = (scenario: string, image = '', kvmReady = '') => spawnSync(process.execPath, [
-    'tools/ci-guest-like.ts', fixture, fixture, head,
-  ], {
-    cwd: repository, encoding: 'utf8', env: {
-      ...process.env, PATH: `${bin}:${process.env.PATH}`,
-      GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
-      GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
-    },
-  });
-  const full = run('full');
-  assert.match(full.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
-  assert.doesNotMatch(full.stdout, /^\[integration-g5-stop\] run argv/m);
-  assert.equal(full.status, 1, full.stderr);
-  assert.equal(full.stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
-  for (const [name, measurements] of [
-    ['legacy receipt', ''],
-    ['missing fixture marker', ' g5-residue=ok'],
-    ['missing residue marker', ' g5-fixture=ok'],
-    ['both markers', ' g5-fixture=ok g5-residue=ok'],
-  ] as const) {
-    await t.test('G5 with 12 passing cases and ' + name, () => {
-      writeFileSync(join(bin, 'g5-measurements'), measurements);
-      const result = run('full', '', 'true');
-      assert.match(result.stdout, /^\[integration-g5-stop\]     1\.\.12$/m, result.stderr);
-      if (name === 'both markers') {
-        assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, /^integration-g5-stop PASS$/m);
-      } else {
-        assert.doesNotMatch(result.stdout, /^integration-g5-stop PASS$/m);
-        assert.equal(result.status, 1, result.stderr);
-        assert.match(result.stderr, /^integration-g5-stop FAIL: .*G5 fixture and residue/m);
-      }
+  const eventsPath = join(bin, 'guest-events');
+  const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
+  const run = (scenario: string, image = '', kvmReady = '') => {
+    // Host tools receive only PATH and HOME.
+    writeFileSync(join(bin, 'guest-scenario'), scenario);
+    writeFileSync(eventsPath, '');
+    return spawnSync(process.execPath, ['tools/ci-guest-like.ts', fixture, fixture, head], {
+      cwd: repository, encoding: 'utf8', env: {
+        ...process.env, PATH: `${bin}:${process.env.PATH}`,
+        GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
+        GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
+      },
     });
-  }
-  for (const [tap, slot] of [['short', 'integration-postgres-a'], ['short-b', 'integration-postgres-b'], ['missing', 'integration-launcher']] as const) {
-    const result = run(tap);
-    assert.equal(result.status, 1, result.stderr);
-    assert.ok(result.stderr.includes(`${slot} FAIL: Suite observation did not satisfy the policy`), result.stderr);
-  }
-  const online = run('online');
-  assert.equal(online.status, 1, online.stderr);
-  assert.match(online.stderr, /integration-postgres-a BLOCKED: .*daemon disconnect failed/);
-  assert.match(online.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
-  assert.doesNotMatch(online.stdout, /^\[integration-/m);
-  const symlink = run('symlink');
-  assert.equal(symlink.status, 1, symlink.stderr);
-  assert.match(symlink.stdout, /^integration-postgres-a PASS$/m);
-  assert.match(symlink.stderr, /^integration-postgres-b BLOCKED: .*socket/m);
-  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!postgres-a\])/m);
-  assert.match(full.stdout, /^\[integration-postgres-a\] runtime directory mounted$/m);
-
+  };
   const slotArgs = (stdout: string) => [...stdout.matchAll(/^\[([^\]]+)\] run argv (.+)$/gm)]
     .map(([, slot, argv]) => {
       assert.ok(slot && argv);
       return { slot, args: JSON.parse(argv) as string[] };
     });
+  const full = run('full');
+  await t.test('KVM unavailable blocks only VM slots without daemon fallback', () => {
+    assert.deepEqual(guestEvents(), []);
+    assert.equal(full.status, 1, full.stderr);
+    assert.doesNotMatch(full.stdout, /^guest-like \d+\/\d+ slots PASS$/m);
+    assert.deepEqual([...full.stderr.matchAll(/^(\S+) BLOCKED: KVM preparation did not complete$/gm)]
+      .map(([, slot]) => slot), guestSlots);
+    assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
+    for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
+  });
+  await t.test('guest-like runs the full ten-slot TA roster with four pinned offline VM callers', () => {
+    const result = run('full', '', 'true');
+    assert.equal(result.status, 0, result.stderr);
+    const { roster } = policySchema.parse(JSON.parse(readFileSync(
+      join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
+    )));
+    assert.equal(roster.length, 10);
+    assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
+    assert.deepEqual(guestEvents(), ['download', 'sha256',
+      ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
+    assert.deepEqual([...result.stdout.matchAll(/^\[(integration-\S+)\] # script (\S+)$/gm)]
+      .map(([, slot, script]) => [slot, script]), [
+      ['integration-postgres-a', 'test:it:a'],
+      ['integration-postgres-b', 'test:it:b'],
+      ['integration-launcher', 'test:launcher:it'],
+      ['integration-g5-stop', 'test:g5-stop:it'],
+    ]);
+    assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
+      roster.map(({ slot }) => slot));
+    assert.deepEqual(
+      slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
+      roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
+    );
+    assert.match(result.stdout, /^guest-like 10\/10 slots PASS$/m);
+    assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
+    assert.match(result.stdout, /published_port=32768/);
+    for (const slot of guestSlots) {
+      const markers = slot === 'integration-g5-stop' ? ' g5-fixture=ok g5-residue=ok' : '';
+      assert.ok(result.stdout.includes(`${slot} qcow2_sha256=${guestDigest}\n`), slot);
+      assert.ok(result.stdout.includes(`[${slot}] receipt admission-v1 ${head} 0${markers}\n`), slot);
+      assert.ok(!result.stdout.includes(`[${slot}] run argv`), slot);
+    }
+  });
+  for (const [scenario, diagnostic] of [
+    ['download-error', 'Admission guest host command failed'],
+    ['bad-digest', 'Admission guest image digest mismatch'],
+    ['missing-pin', 'Admission guest image is awaiting an approved pin'],
+  ] as const) {
+    await t.test(`VM prerequisite ${scenario} blocks only the VM slots`, () => {
+      if (scenario === 'missing-pin') writeFileSync(pinPath, 'null');
+      try {
+        const result = run(scenario, '', 'true');
+        assert.equal(result.status, 1, result.stderr);
+        assert.deepEqual(guestEvents(), scenario === 'missing-pin' ? [] :
+          scenario === 'download-error' ? ['download'] : ['download', 'sha256']);
+        assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
+        for (const slot of guestSlots) {
+          assert.ok(result.stderr.includes(`${slot} BLOCKED: ${diagnostic}`), result.stderr);
+          assert.ok(!result.stdout.includes(`[${slot}]`), slot);
+        }
+      } finally {
+        if (scenario === 'missing-pin') writeFileSync(pinPath, guestPin);
+      }
+    });
+  }
+  await t.test('changing the shared qcow2 after one boot blocks the remaining boots', () => {
+    const result = run('disk-changed', '', 'true');
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres-a', 'sha256', 'sha256', 'sha256']);
+    assert.deepEqual([...result.stderr.matchAll(/^(\S+) BLOCKED: Admission guest image digest mismatch$/gm)]
+      .map(([, slot]) => slot), guestSlots.slice(1));
+    assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
+      ['v2', 'integration-postgres-a', ...daemonSlots]);
+    assert.deepEqual(readdirSync(temp), []);
+  });
+  for (const [scenario, slot, diagnostic] of [
+    ['wrong-head', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
+    ['nonzero-exit', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
+    ['short', 'integration-postgres-a', 'Suite observation did not satisfy the policy'],
+    ['short-b', 'integration-postgres-b', 'Suite observation did not satisfy the policy'],
+    ['missing', 'integration-launcher', 'Suite observation did not satisfy the policy'],
+    ['legacy', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
+    ['no-fixture', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
+    ['no-residue', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
+    ['g5-short', 'integration-g5-stop', 'G5 requires all 12 supervised stop subtests'],
+  ] as const) {
+    await t.test(`VM rejects ${scenario} for ${slot}`, () => {
+      const result = run(scenario, '', 'true');
+      assert.equal(result.status, 1, result.stderr);
+      assert.ok(result.stderr.includes(`${slot} FAIL: ${diagnostic}`), result.stderr);
+      if (slot === 'integration-g5-stop' && scenario !== 'g5-short') {
+        assert.match(result.stdout, /^\[integration-g5-stop\]     1\.\.12$/m);
+      }
+      assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, passed]) => passed).sort(),
+        ['v2', ...daemonSlots, ...guestSlots].filter(expected => expected !== slot).sort());
+      assert.ok(!result.stdout.includes(`[${slot}] run argv`), slot);
+    });
+  }
+  const online = run('online');
+  assert.equal(online.status, 1, online.stderr);
+  for (const slot of daemonSlots) assert.ok(online.stderr.includes(`${slot} BLOCKED: isolated daemon preparation failed`));
+  assert.match(online.stderr, /daemon disconnect failed/);
+  assert.match(online.stderr, /^integration-g5-stop BLOCKED: KVM preparation did not complete$/m);
+  assert.doesNotMatch(online.stdout, /^\[integration-/m);
+  const overlap = run('overlap');
+  assert.equal(overlap.status, 1, overlap.stderr);
+  assert.match(overlap.stderr, /Unexpected RootlessKit client or dockerd allocator range/);
+  for (const slot of daemonSlots) assert.ok(overlap.stderr.includes(`${slot} BLOCKED: isolated daemon preparation failed`));
+  assert.doesNotMatch(overlap.stdout, /^\[integration-/m);
+  const symlink = run('symlink');
+  assert.equal(symlink.status, 1, symlink.stderr);
+  assert.match(symlink.stdout, /^integration-temporal-lifecycle PASS$/m);
+  for (const slot of daemonSlots.slice(1)) {
+    assert.ok(symlink.stderr.includes(`${slot} BLOCKED: invalid isolated daemon runtime or socket`));
+  }
+  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!temporal-lifecycle\])/m);
+  for (const slot of daemonSlots) assert.ok(full.stdout.includes(`[${slot}] runtime directory mounted\n`), slot);
+
   const tmpfsMounts = (args: string[]) => args.filter((_, index) => args[index - 1] === '--tmpfs');
   await t.test('v2 uses one executable /tmp for the shim, SWC and check', () => {
     const { args } = slotArgs(full.stdout).find(({ slot }) => slot === 'v2') ?? assert.fail('missing v2');
@@ -276,32 +404,20 @@ if (args[0] === 'stat') {
     assert.deepEqual(readdirSync(temp), []);
   });
 
-  await t.test('only the launcher slot mounts a private Docker CLI directory', () => {
-    const assertDockerMounts = (stdout: string, home: string) => {
+  await t.test('the five daemon slots keep their Docker mounts', () => {
+    const assertDockerMounts = (stdout: string) => {
       const slots = slotArgs(stdout).filter(({ slot }) => slot.startsWith('integration-'));
-      assert.equal(slots.length, 8);
+      assert.deepEqual(slots.map(({ slot }) => slot), daemonSlots);
       for (const { slot, args } of slots) {
-        const mounts = ['/tmp:rw,nosuid,nodev,mode=1777'];
-        if (slot === 'integration-launcher') {
-          mounts.push(`${home}/.docker:rw,noexec,nosuid,nodev,uid=1000,gid=1000,mode=0700`);
-        }
-        assert.deepEqual(tmpfsMounts(args), mounts, slot);
+        assert.deepEqual(tmpfsMounts(args), ['/tmp:rw,nosuid,nodev,mode=1777'], slot);
         assert.ok(args.includes('HOME=/home/admission'), slot);
+        assert.ok(!args.includes('V2_TELEGRAM_PROCESS_TRACE=1'), slot);
       }
     };
-    assertDockerMounts(full.stdout, '/home/node');
+    assertDockerMounts(full.stdout);
     const override = run('full', `node@sha256:${'b'.repeat(64)}`);
     assert.equal(override.status, 1, override.stderr);
-    assertDockerMounts(override.stdout, '/home/runner');
-  });
-
-  await t.test('only test:it:a traces the real Telegram caller without a wrapper', () => {
-    const slots = slotArgs(full.stdout);
-    assert.deepEqual(slots.filter(({ args }) => args.includes('V2_TELEGRAM_PROCESS_TRACE=1')).map(({ slot }) => slot),
-      ['integration-postgres-a']);
-    const postgres = slots.find(({ slot }) => slot === 'integration-postgres-a')?.args ?? assert.fail('missing postgres');
-    const command = postgres.slice(postgres.indexOf('-i') + 1).filter(arg => !/^[A-Z_][A-Z_0-9]*=/.test(arg));
-    assert.deepEqual(command, ['npm', '--ignore-scripts', 'run', '--silent', 'test:it:a']);
+    assertDockerMounts(override.stdout);
   });
 
   for (const [scenario, diagnostic] of [
@@ -330,9 +446,9 @@ if (args[0] === 'stat') {
   const assertTapsInProbeNamespace = (stdout: string) => {
     const namespace = stdout.match(/^\[daemon offline\] probe namespace (\S+)$/m)?.[1];
     assert.ok(namespace);
-    assert.deepEqual([...stdout.matchAll(/^\[integration-.+\] TAP namespace (\S+)$/gm)].map(match => match[1]),
-      Array(8).fill(namespace));
-    assert.equal(stdout.match(/^integration-.+ PASS$/gm)?.length, 8);
+    assert.deepEqual([...stdout.matchAll(/^\[(integration-\S+)\] TAP namespace (\S+)$/gm)]
+      .map(([, slot, observedNamespace]) => [slot, observedNamespace]), daemonSlots.map(slot => [slot, namespace]));
+    assert.deepEqual([...stdout.matchAll(/^(integration-\S+) PASS$/gm)].map(([, slot]) => slot), daemonSlots);
   };
   await t.test('daemon accepts loopback with addresses in the namespace shared by all TAP callers', () => {
     assertProbe(full.stdout);
@@ -373,7 +489,8 @@ if (args[0] === 'stat') {
       assertProbe(result.stdout);
       assert.ok(result.stdout.includes(`[daemon offline] ${measurement} ${diagnostic}`), result.stdout);
       assert.ok(result.stdout.includes(`[daemon offline] ${measurement} verdict=${verdict}\n`), result.stdout);
-      assert.equal(result.stderr.match(/^integration-.+ BLOCKED: .*daemon offline failed/gm)?.length, 8);
+      assert.deepEqual([...result.stderr.matchAll(/^(integration-\S+) BLOCKED: .*daemon offline failed/gm)]
+        .map(([, slot]) => slot), daemonSlots);
       assert.doesNotMatch(result.stdout, /^\[integration-/m);
     });
   }

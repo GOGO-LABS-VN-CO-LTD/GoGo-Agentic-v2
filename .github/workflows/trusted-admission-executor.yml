@@ -76,6 +76,7 @@ jobs:
             test -w /dev/kvm
           fi
       - name: Admission host gate
+        id: host-gate
         env:
           GH_TOKEN: ${{ github.token }}
           ADMISSION_CHECK_RUN_ID: ${{ job.check_run_id }}
@@ -94,6 +95,14 @@ jobs:
           name: admission-job-${{ github.run_attempt }}-${{ matrix.slot }}
           path: ${{ runner.temp }}/admission-job/manifest.json
           if-no-files-found: error
+          retention-days: 3
+      - name: Upload guest failure receipt
+        if: ${{ failure() && steps.host-gate.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: admission-failure-${{ github.run_attempt }}-${{ matrix.slot }}
+          path: ${{ runner.temp }}/admission-job/failure/manifest.json
+          if-no-files-found: ignore
           retention-days: 3
   collect:
     needs: [plan, suite]

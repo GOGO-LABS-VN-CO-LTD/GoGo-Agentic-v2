@@ -10,6 +10,7 @@ import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
+import { rootlessPublishPortCase } from './rootless-publish-port.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -70,7 +71,7 @@ import { g5EntryMigrationCut, g5EntryVariants } from './g5-entry.ts';
 import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
-import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, requestIdentityCliCase, runCheckpointCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
@@ -347,10 +348,19 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   return { lineage, sequence, token: orderState.cursor.token };
 }
 
+const optedIn = process.env.V2_PG_IT === '1';
+const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
+  process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
+if (admissionGuest) {
+  void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
+    skip: !optedIn,
+    timeout: 150_000,
+  }, rootlessPublishPortCase);
+}
+
 void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
-const optedIn = process.env.V2_PG_IT === '1';
 void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
@@ -437,6 +447,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
   let recoveryPool = pool('test', 'recovery');
   let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
+  await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await requestIdentityCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
+  await t.test('#378 verifiable pilot run checkpoints through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
   let broker = fixtureBroker(app, journal);
@@ -1456,7 +1476,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G5 start through the admitted execution caller', async suite => {
     const pilotPassword = randomBytes(24).toString('hex');
     await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
-    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app')));
+    const controlPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_control LOGIN NOINHERIT IN ROLE v2_app,v2_runtime_admin PASSWORD '${controlPassword}'`));
+    const doctorPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_doctor LOGIN PASSWORD '${doctorPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control,g5_doctor')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1469,6 +1493,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
           if (cut) await applyHistoricalMigrations(database, cut);
           else await migrate(database);
           await seedDeployment(database);
+          if (variant === 'completion_dependency') {
+            await inspect(database, sql => sql.query(`
+              GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+              GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required,
+                brain_inventory_proof_id, registry_incarnation) ON v2.recovery_gate TO g5_doctor
+            `));
+          }
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
             execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
             stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
@@ -1478,11 +1509,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const exited = once(worker, 'close');
           try {
             const appUrl = new URL(databaseUri(name, 'app'));
-            if (variant.startsWith('host_preload')) {
+            if (variant.startsWith('host_preload') || variant === 'completion_dependency') {
               appUrl.username = 'g5_exec_app';
               appUrl.password = pilotPassword;
             }
-            worker.send({ admin: databaseUri(name), app: appUrl.href, variant } satisfies G5EntryInput);
+            const controlUrl = new URL(appUrl);
+            controlUrl.username = 'g5_control';
+            controlUrl.password = controlPassword;
+            const doctorUrl = new URL(appUrl);
+            doctorUrl.username = 'g5_doctor';
+            doctorUrl.password = doctorPassword;
+            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant,
+              ...(variant === 'completion_dependency' && { doctor: doctorUrl.href }),
+              ...((variant === 'completion_readback_upgrade' || variant === 'completion_dependency') && { restore: {
+                recovery: databaseUri(name, 'recovery'), verifier: databaseUri(name, 'brain_inventory_verifier'),
+              } }),
+            } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();
@@ -4987,7 +5029,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const proofs: ReplanCompletion[] = [];
     for (const savedTask of old.tasks) {
       const path = { ...savedTask.path, executionRunId: 'completed-' + savedTask.path.taskId };
-      await broker.run(contexts.gogo, control, sql => sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
+      // Historical completed executions still require independent carry-forward verification.
+      await withConnection(admin, sql => sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
         [scopeKey(gogo), path.goalId, path.planId, path.taskId, path.executionRunId,
           { ...observed.execution, path, state: 'succeeded' }]));
       // The verifier cannot revalidate the stale task at the successor's revision.

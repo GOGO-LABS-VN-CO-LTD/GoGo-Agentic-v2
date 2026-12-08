@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, rmSync, writeSync } from 'node:fs';
@@ -34,6 +34,7 @@ export const CredentialInventoryRecordSchema = z.strictObject({
   helperId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentCommand: z.array(z.string().max(200)).min(1).max(32),
+  pilotCriticMode: z.literal('canary').optional(), // Recovery of records from the initial canary implementation.
   dispatched: z.strictObject({ volume: z.boolean(), holder: z.boolean(), helper: z.boolean(), agent: z.boolean() }),
   volumeRemovalWitness: z.literal(true).optional(),
   agentIdentityVerified: z.literal(true).optional(),
@@ -68,6 +69,7 @@ const maxOwnerLockBackoffMs = 20;
 const ownerLockSleep = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 function acquireOwner(path: string): DatabaseSync {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const deadline = performance.now() + ownerLockRetryBudgetMs;
   let backoffMs = 1;
 
@@ -152,6 +154,8 @@ export class CredentialInventory {
 
   write(input: CredentialInventoryRecord, first = false) {
     const record = CredentialInventoryRecordSchema.parse(input);
+    // Keep new records and completed recoveries readable by the original strict v1 reader.
+    if (first || record.phase === 'released') delete record.pilotCriticMode;
     const temporary = join(this.directory, `.${record.slotNonce}.${randomUUID()}.tmp`);
     const descriptor = openSync(temporary, 'wx', 0o600);
     try {

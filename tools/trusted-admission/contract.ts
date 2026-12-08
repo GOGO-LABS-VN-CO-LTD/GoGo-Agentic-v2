@@ -112,7 +112,9 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
-  'integration-temporal-lifecycle': ['temporal.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts'],
+  'integration-temporal-lifecycle': [
+    'temporal.test.ts', 'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+  ],
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],
   'integration-temporal-br20': ['br20-stock.test.ts'],

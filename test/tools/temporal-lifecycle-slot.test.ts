@@ -6,6 +6,14 @@ import policy from '../../tools/trusted-admission/policy.json' with { type: 'jso
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
 
+const dispatchCases = [
+  '#245 G5 approved pilot task reaches durable dispatchability',
+  '#327 production dispatch preload keeps the off-host attempt bound through replay',
+  '#382 Temporal replacement worker recovers claim and custody receipts',
+  'F-06 G5 exported manifest denies out-of-scope workload changes',
+  'G5 worker proof is denied on an upgraded deployment before explicit commission',
+];
+
 // Top-level TAP names from the lane before the planner cases moved.
 const originalNames = [
   'Temporal server container builder receives 1 vCPU and 1 GiB',
@@ -17,11 +25,7 @@ const originalNames = [
   'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
   '#244 Temporal schema resume and frontend readiness',
   suite,
-  '#245 G5 approved pilot task reaches durable dispatchability',
-  '#327 production dispatch preload keeps the off-host attempt bound through replay',
-  '#382 Temporal replacement worker recovers claim and custody receipts',
-  'F-06 G5 exported manifest denies out-of-scope workload changes',
-  'G5 worker proof is denied on an upgraded deployment before explicit commission',
+  ...dispatchCases,
   '#331 G5 prepare binds a loopback planner settlement before critique',
   '#331 G5 Owner approval rejects a revoked planner grant snapshot',
   '#331 G5 restart retains an ambiguous planner reservation without a second call',
@@ -45,20 +49,30 @@ void test('Temporal lifecycle files register each original top-level case exactl
   assert.match(script, /^V2_TEMPORAL_IT=1 /u);
   assert.match(script, / --test-concurrency=1 --test-timeout=540000 /u);
   const files = script.split(' ').filter(arg => arg.endsWith('.test.ts'));
-  assert.deepEqual(files, [
-    'test/integration/temporal.test.ts',
-    'test/integration/temporal-pilot-planner.test.ts',
-    'test/integration/temporal-pilot-critique.test.ts',
-  ]);
   for (const entry of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
     assert.deepEqual(entry.split(' ').filter(arg => files.includes(arg)), files);
   }
 
-  const tap = execFileSync('sh', ['-ec', script.replace(/^V2_TEMPORAL_IT=1 /u, 'V2_TEMPORAL_IT=0 ')], {
-    cwd: new URL('../../', import.meta.url), encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  // Node applies --test-timeout to each file, including its completed top-level cases.
+  const names = files.flatMap(file => {
+    const offline = script.replace('V2_TEMPORAL_IT=1', 'V2_TEMPORAL_IT=0').replace(files.join(' '), file);
+    const tap = execFileSync('sh', ['-ec', offline], {
+      cwd: new URL('../../', import.meta.url), encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    });
+    const registered = [...tap.matchAll(/^# Subtest: (.+)$/gmu)]
+      .map(([, name = '']) => name.replaceAll('\\#', '#'));
+    if (registered.includes(suite)) {
+      assert.deepEqual(registered.filter(name => dispatchCases.includes(name)), [], 'dispatch shares the lifecycle file deadline');
+    }
+    if (file.endsWith('/temporal-pilot-dispatch.test.ts')) assert.deepEqual(registered, dispatchCases);
+    return registered;
   });
-  const names = [...tap.matchAll(/^# Subtest: (.+)$/gmu)]
-    .map(([, name = '']) => name.replaceAll('\\#', '#'));
+  assert.deepEqual(files, [
+    'test/integration/temporal.test.ts',
+    'test/integration/temporal-pilot-dispatch.test.ts',
+    'test/integration/temporal-pilot-planner.test.ts',
+    'test/integration/temporal-pilot-critique.test.ts',
+  ]);
   assert.deepEqual(names.sort(), [...originalNames].sort());
 });

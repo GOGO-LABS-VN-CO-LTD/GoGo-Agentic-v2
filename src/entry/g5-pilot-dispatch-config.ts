@@ -122,6 +122,12 @@ export function pilotPlanningWindow(runId: string | undefined, ...assertions: (s
   return window;
 }
 
+export function assertPilotWindowHint(runId: string | undefined, ...hints: (string | undefined)[]) {
+  const root = pilotPlanningWindow(runId);
+  requirePilot(hints.every(value => value === undefined || value === root || value === 'g5-pilot'
+    || /^bw-[a-f0-9]{64}$/u.test(value)), 'pilot_window_binding');
+}
+
 export async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {
   try { return await run(); }
   catch (error) {

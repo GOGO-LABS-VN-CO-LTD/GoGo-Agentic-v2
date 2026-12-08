@@ -563,7 +563,7 @@ const registryRecoveryCuts = {
   'recovery/067': { names: recovery067Migrations, manifest: recovery067Manifest, failure: 'recovery_067' },
   'recovery/068': { names: recovery068Migrations, manifest: recovery068Manifest, failure: 'recovery_068' },
   'recovery/069': { names: migrations, manifest: new Map([...recovery068Manifest,
-    ['0069_command_id_conflicts.sql', '9bc9ca9ed7dc3fafe6182372d58b02a4d85b91ec2e031652a07dfb7992f374ec']]), failure: 'recovery_069' },
+    ['0069_command_id_conflicts.sql', 'd32be29a2760073f94641c85631dc549ef7444ed8cb99917cb53f53ee8a04d61']]), failure: 'recovery_069' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

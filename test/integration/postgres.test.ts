@@ -16,7 +16,8 @@ import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
 import { OwnerReview as PolicyOwnerReview } from '../../src/planning/review-ingress.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
-import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
+import { goalResource, ingressRequest, operationRegistry } from '../../src/persistence/ingress-policy.ts';
+import { readTrace } from '../../src/persistence/trace-readback.ts';
 import { mapV1Acl, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import assert from 'node:assert/strict';
 import type { Client } from '@temporalio/client';
@@ -332,8 +333,8 @@ function initialOrder(target: GoalPath): Snapshot {
 const mainOrder = initialOrder(path);
 const checkMainDispatch = fixtureDispatchCheck(mainOrder);
 
-async function orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, orderState = mainOrder) {
-  const order = new GoalOrder(broker, contexts.worker, gogo, commands);
+async function orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, orderState = mainOrder, workerContext = contexts.worker) {
+  const order = new GoalOrder(broker, workerContext, gogo, commands);
   const lineage = orderState.lineage ?? assert.fail('missing fixture lineage');
   const ref = { goal: orderState.goal, lineage };
   while (orderState.cursor.sequence < sequence) {
@@ -501,34 +502,50 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await migrate(admin);
     await seedDeployment(admin);
     await seed(admin);
-    await issueFixtureContext(contexts.worker, admin);
     await restoreEmptyFixture(recovery, verifier, journal);
+    const workflowWorker = await issueFixtureContext(contexts.worker, admin);
 
-    async function caller(label: string, role: 'owner' | 'service') {
+    async function caller(label: string, role: 'owner' | 'service', privileges = ['command']) {
       const channel = role === 'owner' ? 'api' : 'worker';
       const subject = { actorId: label, principalId: label };
       await provision(admin, async sql => {
         await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-          VALUES ($1,$2,$2,$3,$4,ARRAY['planning','execution','access-control']::v2.id[],ARRAY['command'])`,
-        [scopeKey(gogo), label, role, epoch]);
+          VALUES ($1,$2,$2,$3,$4,ARRAY['planning','execution','access-control']::v2.id[],$5)`,
+        [scopeKey(gogo), label, role, epoch, privileges]);
       });
       return issueFixtureContext(createTrustedAdapter(() => ({ version: 1, channel, scopeEpoch: epoch, sessionId: label,
         boundScope: gogo, authenticatedActorId: label, selectedPrincipal: { version: 1, role, scope: gogo, subject },
       }))(null), admin);
     }
 
-    const ownerA = await caller('cmdid-394-owner-a', 'owner');
+    const ownerA = await caller('cmdid-394-owner-a', 'owner', ['command', 'goal_read']);
     const ownerB = await caller('cmdid-394-owner-b', 'owner');
     const workerA = await caller('cmdid-394-worker-a', 'service');
     const workerB = await caller('cmdid-394-worker-b', 'service');
     const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => Promise.reject(new Error('fixture context already verified')));
     const broker = principals.transactions;
-    const commands = new PolicyCommands(broker, { gate: new PolicyGate(principals), grant: () => Promise.resolve(undefined) }, emptyGoalIntake);
+    const grants = new Map<string, GrantRef>();
+    const grantKey = (context: TenantContext, operation: string, goalId: string) =>
+      `${context.principal.subject.principalId}:${operation}:${goalId}`;
+    const policy: IngressPolicy = { gate: new PolicyGate(principals), grant: (context, request) =>
+      Promise.resolve(grants.get(grantKey(context, request.operation, request.resource.resourceId))) };
+    const commands = new PolicyCommands(broker, policy, emptyGoalIntake);
     const environmentId = fixtureDeployment.environmentId;
     const collision = { message: 'command_id_conflict' };
 
-    function create(owner: TenantContext, label: string) {
+    async function grantFor(context: TenantContext, path: GoalPath, operation: 'goal.create' | 'goal.read' | 'goal.control.worker') {
+      const row = operationRegistry.get(operation)!;
+      const key = grantKey(context, operation, path.goalId);
+      const grantId = 'cmdid-394-' + sha256(key);
+      const entry = direct(grantId, ownerA, context, { version: 1, capabilityId: grantId, action: row.action,
+        purpose: row.purposes[0]!, resource: goalResource(path), exportAllowed: false });
+      await provision(admin, sql => storeGrant(sql, entry, ownerA));
+      grants.set(key, { grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch });
+    }
+
+    async function create(owner: TenantContext, label: string) {
       const target = { scope: gogo, goalId: 'cmdid-394-' + label };
+      await grantFor(owner, target, 'goal.create');
       return { ...commandFields(target.goalId + '-create', 0), kind: 'create_goal' as const, path: target,
         goal: { ...goal, path: target, owner: owner.principal.subject },
         request: { requestNamespace: 'cmdid-394', requestId: label, requestRevision: 1 as const } };
@@ -543,16 +560,30 @@ void test('PostgreSQL + pgvector persistence and restore', {
       });
     }
 
+    await suite.test('goal.read records a read receipt and returns the trace', async () => {
+      const input = await create(ownerA, 'read');
+      const event = await commands.execute(ownerA, input, environmentId);
+      await grantFor(ownerA, input.path, 'goal.read');
+      const { events } = await readTrace(policy, ownerA, environmentId, input.path, input.correlationId);
+      assert.deepEqual(events.map(item => item.eventId), [event.eventId]);
+      await withConnection(admin, async sql => {
+        const { rowCount } = await sql.query(`SELECT 1 FROM v2.policy_decisions
+          WHERE principal_id=$1 AND operation='goal.read' AND outcome='allow' AND binding_kind='read'`,
+        [ownerA.principal.subject.principalId]);
+        assert.equal(rowCount, 1);
+      });
+    });
+
     await suite.test('request retry checks command ID before returning the bound receipt', async () => {
-      const own = create(ownerB, 'request-b');
-      const other = create(ownerA, 'request-a');
+      const own = await create(ownerB, 'request-b');
+      const other = await create(ownerA, 'request-a');
       await commands.execute(ownerA, other, environmentId);
       await assertHidden(ownerB, 'planning', other.commandId);
       const receipt = await commands.execute(ownerB, own, environmentId);
       assert.equal(receipt.commandId, own.commandId);
       assert.deepEqual(await commands.execute(ownerB, own, environmentId), receipt);
       assert.deepEqual(await commands.execute(ownerB, { ...own, commandId: 'cmdid-394-request-retry' }, environmentId), receipt);
-      const fresh = create(ownerB, 'request-fresh');
+      const fresh = await create(ownerB, 'request-fresh');
       await assert.rejects(commands.execute(ownerB, { ...fresh, commandId: other.commandId }, environmentId), collision);
       await assert.rejects(commands.execute(ownerB, { ...fresh, commandId: own.commandId }, environmentId), collision);
       await assert.rejects(commands.execute(ownerB, { ...own, commandId: other.commandId }, environmentId), collision);
@@ -560,11 +591,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
 
     async function ordered(label: string) {
-      const input = create(ownerA, label);
+      const input = await create(ownerA, label);
       await commands.execute(ownerA, input, environmentId);
-      const proof = await orderThrough(broker, commands, 1, initialOrder(input.path));
-      const command = { ...commandFields(input.path.goalId + '-start', 1), path: input.path,
-        kind: 'goal_control' as const, control: { kind: 'start_reasoning' as const } };
+      await grantFor(workerA, input.path, 'goal.control.worker');
+      await grantFor(workerB, input.path, 'goal.control.worker');
+      const proof = await orderThrough(broker, commands, 1, initialOrder(input.path), workflowWorker);
+      const command = { ...commandFields(input.path.goalId + '-stall', 1), path: input.path,
+        kind: 'goal_control' as const, control: { kind: 'stall' as const } };
       return { command, proof };
     }
 
@@ -580,6 +613,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const foreignId = { ...foreign.command, commandId: other.command.commandId };
       const changedBytes = { ...changed.command, commandId: own.command.commandId };
       const invalid = { name: 'Error', message: 'denied', code: 'workflow_order_required' };
+      await assertPolicyDenial(admin, commands.execute(workerB, unused.command, environmentId), invalid.code);
+      for (const command of [foreignId, changedBytes, own.command]) {
+        await assert.rejects(commands.execute(workerB, command, environmentId), invalid);
+      }
       for (const [command, proof] of [[unused.command, unused.proof], [foreignId, foreign.proof],
         [changedBytes, changed.proof], [own.command, own.proof]] as const) {
         await assert.rejects(commands.ordered(workerB, command, { ...proof, token: sha256('invalid-394-proof') }), invalid);
@@ -627,11 +664,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
     await suite.test('workflow block occupies the same command ID namespace', async () => {
       const blocked = await ordered('blocked');
-      const order = new GoalOrder(broker, contexts.worker, gogo, commands);
+      const order = new GoalOrder(broker, workflowWorker, gogo, commands);
       const block = { id: randomUUID(), reason: 'GOAL_REASONING_FENCED' as const };
       assert.equal(await order.block({ goal: workflowKey(environmentId, blocked.command.path), lineage: blocked.proof.lineage }, block), 'recorded');
       const commandId = canonicalDigest({ path: blocked.command.path, block });
-      const input = create(ownerB, 'after-block');
+      const input = await create(ownerB, 'after-block');
       await assert.rejects(commands.execute(ownerB, { ...input, commandId }, environmentId), collision);
     });
   });

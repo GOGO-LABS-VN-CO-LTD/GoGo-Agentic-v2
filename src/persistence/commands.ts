@@ -1166,7 +1166,9 @@ export class Commands {
           || claims.logicalRunId !== opaqueWorkflowId(workflowKey(environmentId, command.path))) return deny('renewal_binding');
     }
     // The policy gate validates callback, ticket and order proofs before allowing the ID check.
-    const checkInGate = !replay && (proof !== undefined || command.kind === 'record_decision' || command.kind === 'respond_owner_review');
+    const requiresOrder = operationRegistry.get(commandOperation(command) ?? '')?.order === 'workflow';
+    const checkInGate = !replay && (requiresOrder || proof !== undefined
+      || command.kind === 'record_decision' || command.kind === 'respond_owner_review');
     if (!checkInGate && (command.kind !== 'create_goal' || validGoalCreation(context, command))) await checkCommandId();
     if (request && identityKey && command.kind === 'create_goal' && !replay) {
       const bound = await requestCreate(sql, identityKey);

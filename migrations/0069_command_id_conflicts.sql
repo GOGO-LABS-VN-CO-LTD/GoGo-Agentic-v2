@@ -2,6 +2,10 @@
 CREATE OR REPLACE FUNCTION v2.append_policy_decision(receipt jsonb, operation text, outcome text, code text,
   binding jsonb, grant_ref jsonb) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  conflict_schema text;
+  conflict_table text;
+  conflict_constraint text;
 BEGIN
   INSERT INTO v2.policy_decisions (decision_id, scope_id, actor_id, principal_id, role, session_id, channel,
     environment_id, operation, outcome, code, policy_digest, request_digest, target_digest,
@@ -13,9 +17,12 @@ BEGIN
     grant_ref->>'grantId', (grant_ref->>'revision')::bigint, (grant_ref->>'revokeEpoch')::bigint,
     v2.setting('watermark')::bigint, receipt->>'correlationId', binding->>'kind', binding->>'goalId',
     binding->>'commandId', binding->>'attemptId', binding->>'leaseId', (binding->>'leaseEpoch')::bigint,
-    binding->>'invocationId')
-  ON CONFLICT (decision_id) DO NOTHING;
-  IF NOT FOUND AND outcome = 'allow' THEN
-    RAISE EXCEPTION 'duplicate_policy_allow' USING ERRCODE = '23505';
+    binding->>'invocationId');
+EXCEPTION WHEN unique_violation THEN
+  GET STACKED DIAGNOSTICS conflict_schema = SCHEMA_NAME, conflict_table = TABLE_NAME,
+    conflict_constraint = CONSTRAINT_NAME;
+  IF outcome IS DISTINCT FROM 'deny' OR (conflict_schema, conflict_table, conflict_constraint)
+    IS DISTINCT FROM ('v2', 'policy_decisions', 'policy_decisions_pkey') THEN
+    RAISE;
   END IF;
 END $$;

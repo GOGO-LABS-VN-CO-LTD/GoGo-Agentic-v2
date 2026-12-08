@@ -43,6 +43,12 @@ export function publishDeliveryKey(action: string, attemptId: string) {
   return canonicalDigest({ action, attemptId });
 }
 
+export function hasLocalPublishConflict(db: DatabaseSync, actionId: string): boolean {
+  // Older ledgers only have g5_publish. The control reader opens them read-only.
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='g5_publish_conflicts'").get()
+    && !!db.prepare('SELECT 1 FROM g5_publish_conflicts WHERE action_id=?').get(actionId);
+}
+
 export async function publishQuarantined(sql: Sql, task: readonly unknown[], actionId: string) {
   return (await sql.query(`SELECT 1 FROM v2.g5_publish_quarantines
     WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`, [task[0], task[1], task[3], actionId])).rowCount !== 0;
@@ -190,6 +196,7 @@ export class SandboxPublisher {
         : { status: 'blocked' as const, reason };
     };
     const assertUnquarantined = async (sql: Sql) => {
+      if (existsSync(this.ledgerPath) && this.#ledger(db => hasLocalPublishConflict(db, key))) throw new Error('publish_readback_conflict');
       if (logical && await publishQuarantined(sql, delivery, key)) throw new Error('publish_readback_conflict');
     };
     const readAttempt = async (sql: Sql, sha: string) => {
@@ -256,11 +263,21 @@ export class SandboxPublisher {
         || error.cause instanceof Error && error.cause.message === 'github_publish_timeout';
     };
     const connect = () => readRemote(() => this.connect(target), 'connect');
+    const conflict = (sha: string, actual: string | null, pulls?: Pull[]): never => {
+      this.#ledger(db => {
+        db.exec('CREATE TABLE IF NOT EXISTS g5_publish_conflicts (action_id TEXT PRIMARY KEY, evidence_digest TEXT NOT NULL)');
+        db.prepare('INSERT INTO g5_publish_conflicts VALUES (?, ?) ON CONFLICT DO NOTHING')
+          .run(key, canonicalDigest({ intent, sha, actual, ...(pulls && { pulls }) }));
+      });
+      throw new Error('publish_readback_conflict');
+    };
     const observe = async (remote: PublishRemote, sha: string) => {
       const actual = await readRemote(() => remote.readRef(ref));
+      if (actual !== null && actual !== sha) conflict(sha, actual);
       const pulls = await readRemote(() => remote.findPulls(head, base));
-      if ((actual !== null && actual !== sha) || pulls.length > 1 || pulls.some(pull => pull.sha !== sha)
-          || (pulls.length > 0 && actual !== sha)) throw new Error('publish_readback_conflict');
+      if (pulls.length > 1 || pulls.some(pull => pull.sha !== sha) || (pulls.length > 0 && actual !== sha)) {
+        conflict(sha, actual, pulls);
+      }
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
@@ -605,7 +622,9 @@ export class SandboxPublisher {
       if (!observation.result) {
         branchPresent = observation.actual === sha;
         await assertBase();
-        if (await readRemote(() => remote.readRef(ref)) !== sha) throw new Error('publish_readback_conflict');
+        const actual = await readRemote(() => remote.readRef(ref));
+        if (actual !== null && actual !== sha) conflict(sha, actual);
+        if (actual === null) throw new Error('publish_readback_conflict');
         this.#ledger(db => db.prepare(`UPDATE g5_publish SET prepared=json_set(prepared,'$.branchObserved',json('true'))
           WHERE key=? AND push_dispatched=1 AND pull_dispatched=0`).run(ledgerKey));
         if (!await claimDispatch('pull')) return recoveryRequired;

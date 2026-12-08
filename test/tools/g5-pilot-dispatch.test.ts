@@ -1,5 +1,7 @@
 import { configureExecution } from '../../src/execution/adapter.ts';
 import { submitExecution } from '../../src/execution/index.ts';
+import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
+import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
@@ -11,7 +13,7 @@ import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'nod
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
-import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
+import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -409,12 +411,13 @@ for (const [scenario, title] of [
   ['released-push', '#384 F-02 released push grants PR-only succession'],
   ['legacy-prepare', '#384 F-03 baseline prepare gets trusted stop proof'],
   ['conflict', '#384 F-04 pre-delivery ref conflict stays quarantined'],
+  ['worker-conflict', '#384 F-04 worker retry sees a conflicting ref before deletion and CLI reconciliation'],
   ['absent', '#384 reconcile CLI proves absence after SQLite prepare without a PG delivery'],
   ['discarded', '#384 reconcile CLI uses the preserved binding of a discarded SQLite prepare'],
 ] as const) {
   void test(title, async t => {
     const legacy = scenario === 'legacy';
-    const absent = ['absent', 'discarded', 'legacy-prepare', 'conflict'].includes(scenario);
+    const absent = ['absent', 'discarded', 'legacy-prepare', 'conflict', 'worker-conflict'].includes(scenario);
     const successor = scenario === 'expired-push' || scenario === 'released-push';
     const pending = scenario === 'push' || successor;
     const pilot = fixture(t, 'ordered');
@@ -491,7 +494,7 @@ for (const [scenario, title] of [
       let successorProofs = 0;
       let quarantined = false;
       let released = false;
-      pilot.remoteState(scenario === 'conflict' ? 'conflict' : absent ? 'absent' : 'push');
+      pilot.remoteState(scenario === 'conflict' || scenario === 'worker-conflict' ? 'conflict' : absent ? 'absent' : 'push');
       if (pending) pilot.receiptRows.set('g5_publish_dispatches', { marker: true });
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _options: unknown, work: (sql: Sql) => Promise<unknown>) => work({
         query(statement: string, parameters?: unknown[]) {
@@ -527,6 +530,35 @@ for (const [scenario, title] of [
           return answer([]);
         },
       }));
+      if (scenario === 'worker-conflict') {
+        let refSha: string | null = 'f'.repeat(40);
+        const restart = () => new SandboxPublisher(attempt.ledgerPath, () => Promise.resolve({
+          readRef: ref => { assert.equal(ref, 'refs/heads/g5/' + publishKey); return Promise.resolve(refSha); },
+          findPulls: () => Promise.resolve([]),
+          push: () => assert.fail('unexpected push'), createPull: () => assert.fail('unexpected pull'),
+        }));
+        const sql: Sql = { query: statement => {
+          if (statement.includes('FROM v2.goal_heads') || statement.includes('FROM v2.leases')) {
+            return Promise.resolve({ rows: [{}], rowCount: 1 });
+          }
+          assert.match(statement, /FROM v2.(scheduler_claim_successions|g5_publish_quarantines|delivery_attempts)/u);
+          return Promise.resolve({ rows: [], rowCount: 0 });
+        } };
+        const retry = () => restart().publish({ write, target: pilotTarget, binding, attemptId,
+          logical: { runId: dispatch.runId, requestId, planDigest: request.planDigest,
+            approvedInputDigest: sandboxPublishArguments(write, pilotTarget.repositoryId) },
+          store: new SavedWorkStore(root, gogo, new TrustedWorkspaceRegistry([manifest.workspace]), { assertCurrent: () => assert.fail('unexpected stop check') }),
+          runSql: work => work(sql), assertApproval: () => assert.fail('unexpected approval check'),
+          leases: { withMutation: () => assert.fail('unexpected mutation'), recordStop: () => assert.fail('unexpected release') },
+        });
+        await assert.rejects(retry(), /publish_readback_conflict/u);
+        refSha = null;
+        pilot.remoteState('absent');
+        await assert.rejects(pilot.attemptFor(requestId, 'reconcile'), blocked('publish_readback_conflict'));
+        await assert.rejects(retry(), /publish_readback_conflict/u);
+        assert.deepEqual([observations, successorProofs], [0, 0]);
+        return;
+      }
       if (scenario === 'conflict') {
         await assert.rejects(pilot.attemptFor(requestId, 'reconcile'), blocked('publish_absence_unproven'));
         pilot.remoteState('absent');

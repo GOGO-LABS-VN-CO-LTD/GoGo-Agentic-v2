@@ -25,7 +25,7 @@ import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
+import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { JournalHeadSchema, scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -593,6 +593,7 @@ async function readHostPublication(settings: { attempt?: ReceiptSettings | undef
   const ledger = new DatabaseSync(attempt.ledgerPath, { readOnly: true });
   let row;
   try {
+    requirePilot(!hasLocalPublishConflict(ledger, key), 'publish_readback_conflict');
     const lookup = ledger.prepare('SELECT * FROM g5_publish WHERE key = ?');
     row = lookup.get(publishDeliveryKey(key, attemptId)) ?? lookup.get(key);
   }

@@ -198,8 +198,10 @@ const { appendFileSync, chmodSync, existsSync, readFileSync, statSync, writeFile
 const { join } = require('node:path');
 const head = readFileSync('seed/head', 'utf8').trim();
 assert.equal(head, ${JSON.stringify(head)});
-execFileSync('git', ['index-pack', 'seed/candidate.pack']);
-const objects = execFileSync('git', ['verify-pack', '-v', 'seed/candidate.idx'], { encoding: 'utf8' });
+// Keep Git's host warnings out of the fixture's QEMU stderr.
+const packStdio = ['ignore', 'pipe', 'pipe'];
+execFileSync('git', ['index-pack', 'seed/candidate.pack'], { stdio: packStdio });
+const objects = execFileSync('git', ['verify-pack', '-v', 'seed/candidate.idx'], { encoding: 'utf8', stdio: packStdio });
 assert.ok(objects.startsWith(head + ' commit '), objects);
 const script = readFileSync('seed/command', 'utf8').trim();
 const roster = JSON.parse(readFileSync(join(__dirname, 'checkout/tools/trusted-admission/policy.json'))).roster;
@@ -215,6 +217,13 @@ const g5 = gate.slot === 'integration-g5-stop';
 const fixturePath = 'seed/g5-fixture-image';
 assert.equal(existsSync(fixturePath), g5);
 const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
+if (gate.slot === 'integration-postgres-a' && scenario === 'qemu-boot-error') {
+  writeFileSync(2, 'qemu fixture: successful boot warning\\n');
+}
+if (gate.slot === 'integration-postgres-b' && scenario === 'qemu-boot-error') {
+  writeFileSync(2, 'qemu fixture: boot\\x00 failed\\x1b\\u202e' + '.'.repeat(600) + 'truncated tail\\nsecond line\\n');
+  process.exit(1);
+}
 let measurements = '';
 if (g5) {
   assert.match(readFileSync(fixturePath, 'utf8'), /^node:.+@sha256:[a-f0-9]{64}\\n$/);
@@ -342,6 +351,18 @@ if (args[0] === 'stat') {
       }
     });
   }
+  await t.test('guest-like reports bounded QEMU stderr when B fails to boot after A', () => {
+    const result = run('qemu-boot-error', '', 'true');
+    assert.equal(result.status, 1, result.stderr);
+    assert.ok(result.stdout.includes(`[integration-postgres-a] receipt admission-v1 ${head} 0\n`));
+    assert.match(result.stdout, /^integration-postgres-a PASS$/m);
+    assert.match(result.stderr, /^integration-postgres-b FAIL: Admission guest host command failed$/m);
+    const excerpt = 'qemu fixture: boot failed'.padEnd(512, '.');
+    assert.ok(result.stderr.includes(`[integration-postgres-b] QEMU exitStatus=1 stderr=${excerpt}\n`), result.stderr);
+    assert.doesNotMatch(result.stderr, /successful boot warning|truncated tail|second line/);
+    assert.doesNotMatch(result.stdout, /qemu fixture|^\[integration-postgres-b\] receipt |^integration-postgres-b PASS$/m);
+    assert.deepEqual(guestEvents().filter(event => event.startsWith('boot ')), guestSlots.map(slot => `boot ${slot}`));
+  });
   await t.test('changing the shared qcow2 after one boot blocks the remaining boots', () => {
     const result = run('disk-changed', '', 'true');
     assert.equal(result.status, 1, result.stderr);

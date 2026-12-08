@@ -1048,8 +1048,13 @@ void test('GOGO-82 T2 executor enables KVM in its own step before the host gate 
 });
 
 void test('#281 fail-fast is enabled for the executor suite matrix', () => {
-  const { jobs } = parse(workflowText('executor')) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
-  assert.equal(jobs.suite.strategy['fail-fast'], true);
+  const assertFailFast = (yaml: string) => {
+    const { jobs } = parse(yaml) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
+    assert.equal(jobs.suite.strategy['fail-fast'], true);
+  };
+  const executor = workflowText('executor');
+  assertFailFast(executor);
+  assert.throws(() => assertFailFast(executor.replace('fail-fast: true', 'fail-fast: false')), { code: 'ERR_ASSERTION' });
 });
 
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {

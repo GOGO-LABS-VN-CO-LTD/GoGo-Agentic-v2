@@ -142,7 +142,11 @@ export class SandboxPublisher {
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean };
   }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
-    const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped, cancellation, logical } = input;
+    const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped, cancellation } = input;
+    // Historical releases can finish their fenced deliveries before the logical effect schema is installed.
+    const schema = input.logical && await runSql(sql => sql.query(
+      "SELECT to_regclass('v2.g5_logical_publish_effects') IS NOT NULL AS ready"));
+    const logical = schema?.rows[0]?.ready === false ? undefined : input.logical;
     const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
     const ref = 'refs/heads/g5/' + key;
     const base = write.baseRef.slice('refs/heads/'.length);
@@ -203,7 +207,7 @@ export class SandboxPublisher {
       await assertUnquarantined(sql);
       const { rows: [row] } = await sql.query(`SELECT body, lease_id, lease_epoch::text, g5_publish_fenced,
           EXISTS (SELECT 1 FROM v2.effect_receipts WHERE ${deliveryKey} AND status='quarantined') AS quarantined,
-          EXISTS (SELECT 1 FROM v2.g5_publish_effect_deliveries WHERE ${deliveryKey} AND effect_kind='pull') AS logical_pull
+          ${logical ? `EXISTS (SELECT 1 FROM v2.g5_publish_effect_deliveries WHERE ${deliveryKey} AND effect_kind='pull')` : 'false'} AS logical_pull
         FROM v2.delivery_attempts WHERE ${deliveryKey}`, delivery);
       if (!row) return undefined;
       if (row.quarantined === true) throw new Error('publish_readback_conflict');

@@ -88,6 +88,7 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
+  if (['publish', 'interrupted_cleanup', 'expired_publish'].includes(variant)) return '0069_scheduler_claim_successions.sql';
   if (variant === 'completion_readback_upgrade') return '0059_scheduler_claim_completion.sql';
   if (variant === 'legacy_claim_upgrade') return '0054_g5_worker_key_pin.sql';
   if (variant === 'abandoned_claim_upgrade' || Object.hasOwn(claimUpgradeDispositions, variant)) {
@@ -1804,6 +1805,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(await first, { status: 'blocked', reason: 'publish_recovery_required' });
   }
 
+  // Replay the committed legacy dispatch with the current schema and no logical effect marker.
+  await migrate(admin);
   if (variant === 'expired_publish') await expire();
   const result = await submitExecution(request);
   if (variant === 'expired_publish') {

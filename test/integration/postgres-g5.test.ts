@@ -13,7 +13,7 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     });
   }
 
-  const { g5PilotDispatchCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
+  const { g5PilotDispatchCase, g5PilotAdmissionCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
   for (const boundary of slotBPublicationCases) {
     await t.test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
       skip: !optedIn, timeout: 240_000,
@@ -26,9 +26,8 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
       await t.test('live lease keeps the pending pull on the original attempt',
         { timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack'));
       await t.test('expired lease hands the pending pull to one successor',
-        { timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack-expired'));
+        { timeout: 240_000 }, t => g5PilotAdmissionCase(t, 'post-push-successor'));
     });
-  const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
   await t.test('#384 G5 prepare without delivery recovers one successor',
     { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-lease-successor'));
   for (const [mode, label] of [

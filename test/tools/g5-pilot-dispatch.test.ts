@@ -538,6 +538,9 @@ for (const [scenario, title] of [
           push: () => assert.fail('unexpected push'), createPull: () => assert.fail('unexpected pull'),
         }));
         const sql: Sql = { query: statement => {
+          if (statement === "SELECT to_regclass('v2.g5_logical_publish_effects') IS NOT NULL AS ready") {
+            return Promise.resolve({ rows: [{ ready: true }], rowCount: 1 });
+          }
           if (statement.includes('FROM v2.goal_heads') || statement.includes('FROM v2.leases')) {
             return Promise.resolve({ rows: [{}], rowCount: 1 });
           }

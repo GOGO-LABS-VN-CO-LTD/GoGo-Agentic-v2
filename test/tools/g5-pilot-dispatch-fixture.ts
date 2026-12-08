@@ -344,6 +344,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [];
         }
         if (statement.includes('FROM v2.executions') && execution) return [execution];
+        if (statement.includes("to_regclass('v2.g5_logical_publish_effects')")) return [{ ready: true }];
         if (statement.startsWith('SELECT s.successor_lease_epoch')) return [];
         if (statement.includes('INSERT INTO v2.g5_logical_publish_effects')
           || statement.includes('INSERT INTO v2.g5_publish_effect_deliveries')) return [];

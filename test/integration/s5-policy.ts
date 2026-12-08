@@ -174,6 +174,9 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
     WHERE ${where} ORDER BY operation,outcome,command_id`, params))).rows;
 }
 
+const logicalPublishTables = ['g5_logical_publish_effects', 'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches',
+  'g5_publish_absences', 'g5_publish_pull_successors', 'g5_publish_quarantines', 'g5_publish_adopted_receipts',
+  'g5_publish_push_readbacks', 'g5_publish_pull_readbacks'] as const;
 const criticTables = ['pilot_critic_turns', 'pilot_critique_outbox', 'pilot_critique_runs'] as const;
 const pilotSubjectTables = ['pilot_planner_turns', 'pilot_planning_envelopes', ...criticTables];
 const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
@@ -183,7 +186,7 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
   'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
+  'g3_reservations', ...logicalPublishTables, 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -192,6 +195,9 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
+  'g5_logical_publish_effects.effect_kind': 'pull', 'g5_publish_effect_deliveries.effect_kind': 'pull',
+  'g5_publish_effect_dispatches.effect_kind': 'pull', 'g5_publish_pull_successors.head_sha': 'a'.repeat(40),
+  'g5_publish_push_readbacks.head_sha': 'a'.repeat(40),
   'g5_attempt_cancellations.disposition': 'cancelled', 'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
@@ -498,6 +504,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
   // These tables grant SELECT and INSERT, but both policies require execution purpose. The matrix binds command.
+  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]), insert([]))])),
+  g5_abandon_decisions: rule(none, insert([])),
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
   g5_readback_attestations: rule(schedulerRead),
   // The named pilot logins are outside the v2_app principal matrix.

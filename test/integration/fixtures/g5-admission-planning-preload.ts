@@ -49,3 +49,5 @@ mock.method(DockerLauncher.prototype, 'prepare', (turn: { request: string }, _ro
 });
 
 await import('../../../src/entry/g5-pilot-planning-services.ts');
+
+if (process.env.G5_GITHUB_READ_TOKEN_FILE && process.env.G5_TEST_EFFECTS) await import('./g5-admission-readback.ts');

@@ -217,6 +217,15 @@ const g5 = gate.slot === 'integration-g5-stop';
 const fixturePath = 'seed/g5-fixture-image';
 assert.equal(existsSync(fixturePath), g5);
 const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
+if (scenario === 'full') {
+  const previousSlot = join(__dirname, 'postgres-a-directory');
+  if (gate.slot === 'integration-postgres-a') writeFileSync(previousSlot, process.cwd());
+  if (gate.slot === 'integration-postgres-b') {
+    const directory = readFileSync(previousSlot, 'utf8');
+    assert.notEqual(directory, process.cwd());
+    assert.equal(existsSync(directory), false, 'Postgres A slot directory still exists at B boot');
+  }
+}
 if (gate.slot === 'integration-postgres-a' && scenario === 'qemu-boot-error') {
   writeFileSync(2, 'qemu fixture: successful boot warning\\n');
 }

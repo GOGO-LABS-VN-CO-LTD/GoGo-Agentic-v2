@@ -1,0 +1,21 @@
+-- Preserve denial deduplication by decision ID. Keep the command uniqueness constraint name on collision.
+CREATE OR REPLACE FUNCTION v2.append_policy_decision(receipt jsonb, operation text, outcome text, code text,
+  binding jsonb, grant_ref jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
+BEGIN
+  INSERT INTO v2.policy_decisions (decision_id, scope_id, actor_id, principal_id, role, session_id, channel,
+    environment_id, operation, outcome, code, policy_digest, request_digest, target_digest,
+    grant_id, grant_revision, grant_epoch, deny_watermark, correlation_id,
+    binding_kind, goal_id, command_id, attempt_id, lease_id, lease_epoch, invocation_id)
+  VALUES (receipt->>'decisionId', v2.selected_scope(), v2.setting('actor'), v2.setting('principal'),
+    v2.setting('role'), v2.setting('session'), v2.setting('channel'), v2.setting('environment'), operation,
+    outcome, code, v2.setting('policy'), receipt->>'requestDigest', receipt->>'targetDigest',
+    grant_ref->>'grantId', (grant_ref->>'revision')::bigint, (grant_ref->>'revokeEpoch')::bigint,
+    v2.setting('watermark')::bigint, receipt->>'correlationId', binding->>'kind', binding->>'goalId',
+    binding->>'commandId', binding->>'attemptId', binding->>'leaseId', (binding->>'leaseEpoch')::bigint,
+    binding->>'invocationId')
+  ON CONFLICT (decision_id) DO NOTHING;
+  IF NOT FOUND AND outcome = 'allow' THEN
+    RAISE EXCEPTION 'duplicate_policy_allow' USING ERRCODE = '23505';
+  END IF;
+END $$;

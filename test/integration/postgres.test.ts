@@ -485,6 +485,157 @@ void test('PostgreSQL + pgvector persistence and restore', {
     contexts[name] = await issueFixtureContext(contexts[name]);
   }
 
+  await t.test('#394 scope-wide command IDs through the application broker', async suite => {
+    const database = 'v2_cmdid_394';
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${database}`));
+    const admin = pool(database);
+    const app = pool(database, 'app', 2);
+    const recovery = pool(database, 'recovery');
+    const verifier = pool(database, 'brain_inventory_verifier');
+    suite.after(async () => {
+      await Promise.all([admin, app, recovery, verifier].map(close));
+      await inspect(host, sql => sql.query(`DROP DATABASE ${database}`));
+    });
+    await inspect(admin, sql => sql.query(`GRANT CREATE ON DATABASE ${database} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(admin);
+    await seedDeployment(admin);
+    await seed(admin);
+    await issueFixtureContext(contexts.worker, admin);
+    await restoreEmptyFixture(recovery, verifier, journal);
+
+    async function caller(label: string, role: 'owner' | 'service') {
+      const channel = role === 'owner' ? 'api' : 'worker';
+      const subject = { actorId: label, principalId: label };
+      await provision(admin, async sql => {
+        await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+          VALUES ($1,$2,$2,$3,$4,ARRAY['planning','execution','access-control']::v2.id[],ARRAY['command'])`,
+        [scopeKey(gogo), label, role, epoch]);
+      });
+      return issueFixtureContext(createTrustedAdapter(() => ({ version: 1, channel, scopeEpoch: epoch, sessionId: label,
+        boundScope: gogo, authenticatedActorId: label, selectedPrincipal: { version: 1, role, scope: gogo, subject },
+      }))(null), admin);
+    }
+
+    const ownerA = await caller('cmdid-394-owner-a', 'owner');
+    const ownerB = await caller('cmdid-394-owner-b', 'owner');
+    const workerA = await caller('cmdid-394-worker-a', 'service');
+    const workerB = await caller('cmdid-394-worker-b', 'service');
+    const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => Promise.reject(new Error('fixture context already verified')));
+    const broker = principals.transactions;
+    const commands = new PolicyCommands(broker, { gate: new PolicyGate(principals), grant: () => Promise.resolve(undefined) }, emptyGoalIntake);
+    const environmentId = fixtureDeployment.environmentId;
+    const collision = { message: 'command_id_conflict' };
+
+    function create(owner: TenantContext, label: string) {
+      const target = { scope: gogo, goalId: 'cmdid-394-' + label };
+      return { ...commandFields(target.goalId + '-create', 0), kind: 'create_goal' as const, path: target,
+        goal: { ...goal, path: target, owner: owner.principal.subject },
+        request: { requestNamespace: 'cmdid-394', requestId: label, requestRevision: 1 as const } };
+    }
+
+    async function assertHidden(context: TenantContext, purpose: 'planning' | 'execution', commandId: string) {
+      await broker.run(context, { purpose, action: 'read' }, async sql => {
+        for (const table of ['inbox', 'policy_decisions']) {
+          assert.equal((await sql.query(`SELECT 1 FROM v2.${table} WHERE scope_id=$1 AND command_id=$2`,
+            [scopeKey(gogo), commandId])).rowCount, 0, table);
+        }
+      });
+    }
+
+    await suite.test('request retry checks command ID before returning the bound receipt', async () => {
+      const own = create(ownerB, 'request-b');
+      const other = create(ownerA, 'request-a');
+      await commands.execute(ownerA, other, environmentId);
+      await assertHidden(ownerB, 'planning', other.commandId);
+      const receipt = await commands.execute(ownerB, own, environmentId);
+      assert.equal(receipt.commandId, own.commandId);
+      assert.deepEqual(await commands.execute(ownerB, own, environmentId), receipt);
+      assert.deepEqual(await commands.execute(ownerB, { ...own, commandId: 'cmdid-394-request-retry' }, environmentId), receipt);
+      const fresh = create(ownerB, 'request-fresh');
+      await assert.rejects(commands.execute(ownerB, { ...fresh, commandId: other.commandId }, environmentId), collision);
+      await assert.rejects(commands.execute(ownerB, { ...fresh, commandId: own.commandId }, environmentId), collision);
+      await assert.rejects(commands.execute(ownerB, { ...own, commandId: other.commandId }, environmentId), collision);
+      await assert.rejects(commands.execute(ownerB, { ...own, eventId: 'cmdid-394-changed-event' }, environmentId), collision);
+    });
+
+    async function ordered(label: string) {
+      const input = create(ownerA, label);
+      await commands.execute(ownerA, input, environmentId);
+      const proof = await orderThrough(broker, commands, 1, initialOrder(input.path));
+      const command = { ...commandFields(input.path.goalId + '-start', 1), path: input.path,
+        kind: 'goal_control' as const, control: { kind: 'start_reasoning' as const } };
+      return { command, proof };
+    }
+
+    await suite.test('ordered proof precedes collision and exact replay returns the original event', async () => {
+      const other = await ordered('ordered-a');
+      await commands.ordered(workerA, other.command, other.proof);
+      await assertHidden(workerB, 'execution', other.command.commandId);
+      const own = await ordered('ordered-b');
+      const unused = await ordered('ordered-unused');
+      const receipt = await commands.ordered(workerB, own.command, own.proof);
+      const foreign = await ordered('ordered-foreign');
+      const changed = await ordered('ordered-changed');
+      const foreignId = { ...foreign.command, commandId: other.command.commandId };
+      const changedBytes = { ...changed.command, commandId: own.command.commandId };
+      const invalid = { name: 'Error', message: 'denied', code: 'workflow_order_required' };
+      for (const [command, proof] of [[unused.command, unused.proof], [foreignId, foreign.proof],
+        [changedBytes, changed.proof], [own.command, own.proof]] as const) {
+        await assert.rejects(commands.ordered(workerB, command, { ...proof, token: sha256('invalid-394-proof') }), invalid);
+      }
+      assert.deepEqual(await commands.ordered(workerB, own.command, own.proof), receipt);
+      assert.equal((await commands.ordered(workerB, unused.command, unused.proof)).commandId, unused.command.commandId);
+      await assert.rejects(commands.ordered(workerB, foreignId, foreign.proof), collision);
+      await assert.rejects(commands.ordered(workerB, changedBytes, changed.proof), collision);
+    });
+
+    await suite.test('concurrent commands on separate Goals commit one inbox and one outbox row', async () => {
+      const a = await ordered('race-a');
+      const b = await ordered('race-b');
+      const commandId = 'cmdid-394-race';
+      const submitBoth = () => Promise.allSettled([
+        commands.ordered(workerA, { ...a.command, commandId }, a.proof),
+        commands.ordered(workerB, { ...b.command, commandId }, b.proof),
+      ]);
+      let pending: ReturnType<typeof submitBoth> | undefined;
+      await withConnection(admin, client => transaction(client, async sql => {
+        // Park both transactions at the policy write, after each has checked the command ID.
+        await sql.query('LOCK TABLE v2.policy_decisions IN SHARE MODE');
+        pending = submitBoth();
+        for (let poll = 0; poll < 200; poll++) {
+          const { rowCount } = await sql.query(`SELECT 1 FROM pg_locks
+            WHERE relation = 'v2.policy_decisions'::regclass
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND mode = 'RowExclusiveLock' AND NOT granted`);
+          if (rowCount === 2) return;
+          await delay(25);
+        }
+        assert.fail('both callers must reach the policy receipt write concurrently');
+      }));
+      assert.ok(pending);
+      const results = await pending;
+      assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+      assert.deepEqual(results.flatMap(result => result.status === 'rejected' ? [(result.reason as Error).message] : []), [collision.message]);
+      await withConnection(admin, async sql => {
+        for (const table of ['inbox', 'outbox']) {
+          assert.equal((await sql.query(`SELECT 1 FROM v2.${table} WHERE scope_id=$1 AND command_id=$2`,
+            [scopeKey(gogo), commandId])).rowCount, 1, table);
+        }
+      });
+    });
+
+    await suite.test('workflow block occupies the same command ID namespace', async () => {
+      const blocked = await ordered('blocked');
+      const order = new GoalOrder(broker, contexts.worker, gogo, commands);
+      const block = { id: randomUUID(), reason: 'GOAL_REASONING_FENCED' as const };
+      assert.equal(await order.block({ goal: workflowKey(environmentId, blocked.command.path), lineage: blocked.proof.lineage }, block), 'recorded');
+      const commandId = canonicalDigest({ path: blocked.command.path, block });
+      const input = create(ownerB, 'after-block');
+      await assert.rejects(commands.execute(ownerB, { ...input, commandId }, environmentId), collision);
+    });
+  });
+
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
   await t.test('Pinned OpenRouter route usage replay', subtest => routeUsageCases(subtest, admin, app, journal));

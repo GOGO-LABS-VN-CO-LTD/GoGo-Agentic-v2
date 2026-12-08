@@ -213,9 +213,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
             && recordedCommand.subject.actorId === subject.actorId && recordedCommand.subject.principalId === subject.principalId
             ? [{ request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId }] : [];
         }
-        if (statement.includes('FROM v2.policy_decisions')) {
+        if (statement.includes('FROM v2.outbox WHERE (scope_id,command_id)=($1,$2)')) {
           ledgerLookups++;
-          return recordedCommand && parameters?.[1] === recordedCommand.commandId ? [{}] : [];
+          return [{ used: Boolean(recordedCommand && parameters?.[1] === recordedCommand.commandId) }];
         }
         if (statement.includes("AND body->>'environmentId'=$3")) return [{ matched: true }];
         if (statement.includes('FROM v2.outbox') && statement.includes('event_id=$3')) {

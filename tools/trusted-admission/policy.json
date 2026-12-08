@@ -15,7 +15,7 @@
       "kind": "tap",
       "script": "test:it:b",
       "title": "PostgreSQL G5 cancellation and publication",
-      "minimum": 16
+      "minimum": 17
     },
     {
       "slot": "integration-temporal-lifecycle",

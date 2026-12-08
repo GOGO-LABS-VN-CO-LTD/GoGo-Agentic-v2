@@ -520,8 +520,12 @@ void test('#320 QEMU exit 0 preserves supervisor failure and bounded TAP evidenc
   const unknown = {
     file: 'unknown', ordinal: 'unknown', name: 'unknown', failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown',
   };
-  const green = Buffer.from(header + Array.from({ length: 16 }, (_, index) => `    ok ${index + 1} - case ${index + 1}\n`).join('') +
-    `    1..16\nok 1 - ${pgTitle}\n# tests 17\n# pass 17\n# fail 0\n# skipped 0\n# todo 0\n`);
+  const observed = gateFixtureInput(head, pgSlot).request.roster.find(gate => gate.slot === pgSlot);
+  assert.ok(observed?.kind === 'tap');
+  const direct = observed.minimum;
+  const passed = direct + 1;
+  const green = Buffer.from(header + Array.from({ length: direct }, (_, index) => `    ok ${index + 1} - case ${index + 1}\n`).join('') +
+    `    1..${direct}\nok 1 - ${pgTitle}\n# tests ${passed}\n# pass ${passed}\n# fail 0\n# skipped 0\n# todo 0\n`);
   const truncated = Buffer.from(header + `    not ok 1 - ${pgCase}\n      ---\n      failureTy`);
   const unsafe = Buffer.concat([
     Buffer.from(header + '    not ok 1 - SecretAlpha739\x1b'),
@@ -532,7 +536,7 @@ void test('#320 QEMU exit 0 preserves supervisor failure and bounded TAP evidenc
   ]);
   const cases = [
     { tap: green, status: '0', measured: head },
-    { tap: green, status: 'fail:gate:1', measured: head, details: { ...unknown, pass: 17, fail: 0, skip: 0 } },
+    { tap: green, status: 'fail:gate:1', measured: head, details: { ...unknown, pass: passed, fail: 0, skip: 0 } },
     { tap: truncated, status: 'fail:gate:1', measured: head, details: { ...unknown, ordinal: 1, name: pgCase } },
     { tap: unsafe, status: 'fail:gate:1', measured: head, details: { ...unknown, ordinal: 1 } },
     { tap: unsafe, status: 'fail:gate:1', measured: 'c'.repeat(40) },

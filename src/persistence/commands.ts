@@ -19,7 +19,7 @@ import { goalEdges } from '../temporal/workflows/goal-edges.ts';
 import { applyReplan, ReplanAuthoritySchema } from '../contracts/transitions.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import { verifyG5RunRenewalSignature } from './g5-owner-key.ts';
-import { SignedRunRenewalSchema } from '../contracts/run-renewal.ts';
+import { RenewRunAuthorizationSchema, SignedRunRenewalSchema } from '../contracts/run-renewal.ts';
 import { opaqueWorkflowId } from '../temporal/wire.ts';
 import { GrantSchema, matchesApprovalResource } from '../contracts/expansion.ts';
 import type { Grant } from '../contracts/expansion.ts';
@@ -153,6 +153,7 @@ type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['re
 type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
 export type CommandAuthority = {
   resolvePlanDigests: ResolvePlanDigests;
+  resolveRenewalDigests?: ResolvePlanDigests;
   resolveDecision(context: TenantContext, callbackId: string, live: PlanAuthority): Promise<DecisionAuthority>;
   authorizeReviewDecision?(context: TenantContext, callback: Callback, live: PlanAuthority):
     Promise<Pick<DecisionAuthority, 'grants' | 'authorization'>>;
@@ -344,6 +345,41 @@ export async function controlGrantCurrent(sql: Sql, grant: Grant, approvalTarget
     approvalTarget?.taskId ?? null,
   ]);
   return result.rows[0]?.allowed === true;
+}
+
+async function renewalDecision(sql: Sql, context: TenantContext, path: GoalPath, head: z.infer<typeof HeadSchema>) {
+  if (head.workflow_fenced || head.recovery_readback || head.workflow_needs_reconciliation || head.workflow_terminal_pending
+      || head.intake_digest || head.scope_epoch !== context.scopeEpoch || !head.plan_id
+      || !head.admission_open || head.workflow_phase !== 'executing' || head.sequence !== head.workflow_sequence) {
+    return deny('renewal_admission');
+  }
+  const { plan, owner } = await loadPlan(sql, context, path, head);
+  const approval = await latestPlanDecision(sql, plan.path);
+  if (!approval || approval.decision !== 'approve' || approval.taskId !== null
+      || !sameSubject(owner, context.principal.subject) || !sameSubject(owner, approval.owner)
+      || approval.scopeEpoch !== plan.scopeEpoch || plan.scopeEpoch !== head.scope_epoch
+      || approval.planDigest !== planDigest(plan) || approval.planRevision !== plan.revision
+      || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
+      || approval.effectiveConfigDigest !== plan.effectiveConfigDigest) return deny('renewal_binding');
+  const roots = [{ kind: 'approval', ref: approval.authorization }, ...plan.tasks.flatMap(task => task.allowedActions
+    .filter(({ capability: c }) => c.purpose === 'execution'
+      && ((c.resource.kind === 'agent' && c.action === 'use') || (c.resource.kind === 'repository' && c.action === 'dispatch')))
+    .map(({ capability, grant }) => ({ kind: capability.resource.kind, ref: grant })))];
+  return { plan, owner, approval, roots };
+}
+
+async function renewalRequestRevision(sql: Sql, environmentId: string, path: GoalPath) {
+  const { rows: [row] } = await sql.query(`SELECT max(request_revision)::text AS revision FROM v2.request_bindings b
+    JOIN v2.request_revisions r USING(environment_id,scope_id,request_namespace,request_id)
+    WHERE (b.environment_id,b.scope_id,b.goal_id)=($1,$2,$3)`, [environmentId, ...goalKey(path)]);
+  if (row?.revision == null) return deny('renewal_request_revision');
+  return revision.parse(Number(row.revision));
+}
+
+async function renewalTip(sql: Sql, path: GoalPath, approval: Approval, root: Approval['authorization']) {
+  const { rows } = await sql.query('SELECT v2.run_renewal_tip($1,$2,$3,$4,$5,$6,$7) AS body',
+    [...goalKey(path), approval.planDigest, approval.approvalId, root.grantId, root.revision, root.revokeEpoch]);
+  return GrantSchema.safeParse(rows[0]?.body).data;
 }
 
 async function insertGoal(sql: Sql, goal: Goal, epoch: number) {
@@ -684,6 +720,37 @@ export class Commands {
 
   async execute(context: TenantContext, input: unknown, environmentId?: string): Promise<Event> {
     return this.#submit(context, CommandSchema.parse(input), undefined, environmentId);
+  }
+
+  async exportRunRenewal(context: TenantContext, path: GoalPath, environmentId: string,
+    terms: { kind: 'approval' | 'agent' | 'repository'; successorId: string; commandId: string; nonce: string; ttlSeconds: number }) {
+    if (context.channel !== 'cli' || context.principal.role !== 'owner') return deny('goal_owner_required');
+    const target = GoalPathSchema.parse(path);
+    return this.broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+      const head = await readGoalHead(sql, target, environmentId);
+      const { plan, approval, roots } = await renewalDecision(sql, context, target, head);
+      const refs = roots.filter(root => root.kind === terms.kind).map(root => root.ref);
+      const unique = [...new Map(refs.map(ref => [canonicalDigest(ref), ref])).values()];
+      const root = unique.length === 1 ? unique[0] : undefined;
+      if (!root) return deny('renewal_binding');
+      const previous = await renewalTip(sql, target, approval, root);
+      const now = await databaseTime(sql);
+      if (!previous || Date.parse(previous.expiresAt) > Date.parse(now)
+          || !Number.isSafeInteger(terms.ttlSeconds) || terms.ttlSeconds < 1 || terms.ttlSeconds > 86_400) return deny('renewal_binding');
+      const requestRevision = await renewalRequestRevision(sql, environmentId, target);
+      const { rows: [gate] } = await sql.query("SELECT v2.setting('watermark') AS watermark");
+      return RenewRunAuthorizationSchema.parse({
+        version: 1, environmentId, scopeId: scopeKey(target.scope), logicalRunId: opaqueWorkflowId(workflowKey(environmentId, target)),
+        requestRevision, planDigest: approval.planDigest, approvalId: approval.approvalId,
+        predecessorGrantRef: { grantId: previous.grantId, revision: previous.revision, revokeEpoch: previous.revokeEpoch },
+        successorGrantRef: { grantId: terms.successorId, revision: 1, revokeEpoch: 0 }, grantee: previous.grantee,
+        capabilityDigest: canonicalDigest(previous.capability), resourceDigest: canonicalDigest(previous.capability.resource),
+        allowedActionsDigest: canonicalDigest(plan.tasks.map(task => task.allowedActions)), policyVersion: previous.policyVersion,
+        scopeEpoch: head.scope_epoch, denyWatermark: Number(gate?.watermark), budgetLimitRef: plan.budgetPolicyDigest,
+        notBefore: now, expiresAt: new Date(Date.parse(now) + terms.ttlSeconds * 1000).toISOString(),
+        nonce: terms.nonce, commandId: terms.commandId, expectedGeneration: head.recovery_generation,
+      });
+    });
   }
 
   async renewRunAuthorization(context: TenantContext, path: GoalPath, input: unknown, environmentId: string) {
@@ -1123,9 +1190,9 @@ export class Commands {
     const cancellingIntake = Boolean(head.intake_digest) && command.kind === 'goal_control' && command.control.kind === 'cancel';
     if (head.intake_digest && !cancellingIntake) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
-    const renewalWait = command.kind === 'renew_run_authorization' && head.workflow_fenced
-      && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED';
-    const resuming = renewalWait || (command.kind === 'goal_control' && command.control.kind === 'resume_blocked');
+    if (command.kind === 'renew_run_authorization' && head.workflow_fenced
+        && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED') return deny('renewal_admission');
+    const resuming = command.kind === 'goal_control' && command.control.kind === 'resume_blocked';
     const cancellingAuthorizationWait = command.kind === 'goal_control' && command.control.kind === 'cancel'
       && head.workflow_fenced && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED'
       && head.workflow_resume_sequence == null && Boolean(await workflowBlockRecorded(sql, command.path, head.workflow_block));
@@ -1193,51 +1260,35 @@ export class Commands {
     switch (command.kind) {
       case 'renew_run_authorization': {
         const c = command.proof.claims;
-        const block = head.workflow_fenced ? head.workflow_block : null;
         if (head.recovery_generation !== c.expectedGeneration) return deny('stale_goal_recovery_generation');
-        if (head.recovery_readback || head.workflow_needs_reconciliation || head.scope_epoch !== c.scopeEpoch
-            || context.scopeEpoch !== c.scopeEpoch || !head.plan_id
-            || (block ? block.reason !== 'GOAL_AUTHORIZATION_EXPIRED' || block.inspectRequired
-              || head.workflow_resume_sequence != null || !await workflowBlockRecorded(sql, command.path, block)
-              : !head.admission_open || head.workflow_phase !== 'executing' || head.sequence !== head.workflow_sequence)) {
-          return deny('renewal_admission');
-        }
-        const { plan, owner } = await loadPlan(sql, context, command.path, head);
-        const approval = await latestPlanDecision(sql, plan.path);
-        if (!approval || approval.decision !== 'approve' || approval.approvalId !== c.approvalId
-            || !sameSubject(owner, context.principal.subject) || !sameSubject(owner, c.grantee)
-            || !sameSubject(owner, approval.owner) || approval.scopeEpoch !== c.scopeEpoch || approval.taskId !== null
-            || planDigest(plan) !== c.planDigest || approval.planDigest !== c.planDigest || approval.planRevision !== plan.revision
-            || plan.scopeEpoch !== c.scopeEpoch || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
-            || approval.effectiveConfigDigest !== plan.effectiveConfigDigest || plan.budgetPolicyDigest !== c.budgetLimitRef
+        const { plan, owner, approval, roots } = await renewalDecision(sql, context, command.path, head);
+        if (approval.approvalId !== c.approvalId || approval.planDigest !== c.planDigest
+            || plan.scopeEpoch !== c.scopeEpoch || plan.budgetPolicyDigest !== c.budgetLimitRef
             || canonicalDigest(plan.tasks.map(task => task.allowedActions)) !== c.allowedActionsDigest) return deny('renewal_binding');
         const current = await resolvePlanBindings(context, plan.path,
-          this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'));
+          this.authority?.resolveRenewalDigests ?? this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'));
         if (current.digests.effectiveConfigDigest !== plan.effectiveConfigDigest
             || current.digests.grantSnapshotDigest !== plan.grantSnapshotDigest
             || current.digests.budgetPolicyDigest !== plan.budgetPolicyDigest) return deny('stale_plan_binding');
-        const revisions = await sql.query(`SELECT max(request_revision)::text AS revision FROM v2.request_bindings b
-          JOIN v2.request_revisions r USING(environment_id,scope_id,request_namespace,request_id)
-          WHERE (b.environment_id,b.scope_id,b.goal_id)=($1,$2,$3)`, [c.environmentId,...keys]);
-        if (revisions.rows[0]?.revision !== String(c.requestRevision)) return deny('renewal_request_revision');
-        const root = approval.authorization;
-        const result = await sql.query('SELECT v2.approval_renewal_tip($1,$2,$3,$4,$5,$6,$7) AS body',
-          [...keys,c.planDigest,c.approvalId,root.grantId,root.revision,root.revokeEpoch]);
-        const previous = GrantSchema.safeParse(result.rows[0]?.body).data;
-        if (!previous || previous.kind !== 'direct' || !sameGrant(previous, c.predecessorGrantRef)
-            || !sameSubject(previous.grantor, owner) || !sameSubject(previous.grantee, owner)
-            || !matchesApprovalResource(previous.capability.resource, plan.path, null)
-            || previous.policyVersion !== c.policyVersion || previous.capability.capabilityId !== plan.approvalCapabilityId
-            || canonicalDigest(previous.capability) !== c.capabilityDigest
-            || canonicalDigest(previous.capability.resource) !== c.resourceDigest
-            || (sameGrant(previous, root) && (Date.parse(previous.issuedAt) > Date.parse(approval.decidedAt)
-              || Date.parse(previous.expiresAt) <= Date.parse(approval.decidedAt)))
-            || Date.parse(c.expiresAt) - Date.parse(c.notBefore) > 86_400_000) return deny('renewal_binding');
-        await sql.query('SELECT v2.record_run_renewal($1,$2)', [command.path.goalId, command.proof]);
-        const evidence = reference(command.commandId, command.proof);
-        return { ...state, kind: 'goal_phase', reference: evidence, ...(block && { control: {
-          kind: 'resume_blocked' as const, blockId: block.id, expectedGeneration: c.expectedGeneration, evidence,
-        } }) };
+        if (await renewalRequestRevision(sql, c.environmentId, command.path) !== c.requestRevision) return deny('renewal_request_revision');
+        let root: typeof approval.authorization | undefined;
+        for (const candidate of roots) {
+          const previous = await renewalTip(sql, command.path, approval, candidate.ref);
+          if (!previous || !sameGrant(previous, c.predecessorGrantRef)) continue;
+          if (previous.kind !== 'direct' || !sameSubject(previous.grantor, owner) || !sameSubject(previous.grantee, c.grantee)
+              || previous.policyVersion !== c.policyVersion || previous.capability.resource.kind !== candidate.kind
+              || (candidate.kind === 'approval' && (!sameSubject(previous.grantee, owner)
+                || !matchesApprovalResource(previous.capability.resource, plan.path, null)
+                || previous.capability.capabilityId !== plan.approvalCapabilityId))
+              || canonicalDigest(previous.capability) !== c.capabilityDigest
+              || canonicalDigest(previous.capability.resource) !== c.resourceDigest
+              || Date.parse(c.expiresAt) - Date.parse(c.notBefore) > 86_400_000) return deny('renewal_binding');
+          root = candidate.ref;
+          break;
+        }
+        if (!root) return deny('renewal_binding');
+        await sql.query('SELECT v2.record_run_renewal($1,$2,$3)', [command.path.goalId, root, command.proof]);
+        return { ...state, kind: 'goal_phase', reference: reference(command.commandId, command.proof) };
       }
       case 'create_goal':
         return { ...state, kind: 'goal_phase', control: { kind: 'create' }, reference: reference(command.path.goalId, command.goal) };

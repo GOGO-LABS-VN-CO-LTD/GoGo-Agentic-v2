@@ -722,6 +722,47 @@ quyền `SELECT` trên các cột `ordinal`, `name` và `digest` của
 `doctor` trả **BLOCKED** ở bước `migration`. Chạy `doctor` sau khi
 `commission` thành công và xác nhận **READY** trước khi tiếp tục pilot.
 
+### Gia hạn quyền sau ordered admission (LC-T4)
+
+Chạy các lệnh host từ release đã duyệt, với migration 0068 và config gốc của
+pilot. Kiểm tra Goal đang `executing`, admission đã mở và projection đã bắt
+kịp. Nếu Goal đang fenced chờ admission và CLI trả `renewal_admission`,
+chuyển sang scoped reapproval trên cùng Goal.
+
+Với Goal legacy chưa có `request_bindings` và `request_revisions`, chạy bước
+prepare chỉ ghi binding cho Goal và plan đã có. Kiểm receipt trả về giữ nguyên
+`goalId`, `logicalRunId`, `planDigest` và create receipt.
+
+```sh
+./deploy/g5/host/g5-pilot.sh prepare "$CONFIG" --bind-legacy
+```
+
+Xuất một bộ claims cho mỗi grant đã hết hạn cần gia hạn. Dùng kind
+`approval`, `agent` hoặc `repository`, cùng successor ID, command ID và nonce
+riêng cho từng proof. Chọn TTL đủ cho handoff và các thao tác còn lại, tối đa
+86.400 giây tính từ giờ PostgreSQL lúc xuất.
+
+```sh
+umask 077
+./deploy/g5/host/g5-pilot.sh renew-export "$CONFIG" "$GOAL_ID" "$GRANT_KIND" \
+  "$SUCCESSOR_ID" "$COMMAND_ID" "$NONCE" 1200 > "$DRAFT"
+```
+
+Chuyển file draft qua kênh custody đến máy Owner. Owner kiểm binding và cửa sổ
+thời gian trong `claims`, giải mã `signingBytesBase64` thành bytes và ký các
+bytes đó bằng Ed25519 với key đã pin cho environment. Trả về JSON gồm
+`claims` nguyên vẹn và `signature` dạng base64url không padding. Đặt file proof
+mode `0600` trên host rồi nộp trước khi hết TTL.
+
+```sh
+./deploy/g5/host/g5-pilot.sh renew "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF"
+```
+
+Lưu receipt theo từng command ID. Khi retry cùng proof, dùng lại nguyên file
+để nhận đúng receipt đã ghi. Đợi projection xử lý event renewal, rồi tiếp tục
+`await-claim`, `export` và `reconcile` theo request ID và plan digest đã duyệt.
+Nếu còn grant đã hết hạn, hoàn tất renewal tương ứng trước khi chạy tiếp.
+
 ### Nâng cấp 0059 → 0060
 
 1. Tạm dừng scheduler, execution caller và pilot đang dùng checkout 0059.

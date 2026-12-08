@@ -39,7 +39,7 @@ type PilotAuthorities = {
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;
   authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>>
-    & Pick<CommandAuthority, 'reviewExecutionAtDecision'> & {
+    & Pick<CommandAuthority, 'reviewExecutionAtDecision' | 'resolveRenewalDigests'> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
   };
   planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;

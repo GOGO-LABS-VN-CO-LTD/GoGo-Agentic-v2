@@ -36,7 +36,9 @@ const caseNames = [
   '#365 production dispatch and planning: queued',
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
-  '#379 signed renewal resumes expired admission through SQL completion',
+  '#379 all three expired grants renew through SQL completion',
+  '#379 Temporal authorization fence rejects renewal without writes',
+  '#379 root revocation blocks export, claim and SQL completion',
   '#372 G5 pilot launcher manifests bind each run to its G3 window',
 ];
 const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
@@ -68,7 +70,9 @@ void test('PostgreSQL A and B register each original case exactly once', () => {
   ]);
   // TAP writes the parent footer after its direct subtests. CI counts only the first suite in slot B.
   const countedSuiteEnd = slotB.findIndex(({ depth }) => depth === 0);
-  assert.equal(slotB.slice(0, countedSuiteEnd).filter(({ depth, name }) => depth === 4 && name.startsWith('#379 ')).length, 1);
+  const renewalCases = slotB.slice(0, countedSuiteEnd).filter(({ depth, name }) => depth === 4 && name.startsWith('#379 '))
+    .map(({ name }) => name).sort();
+  assert.deepEqual(renewalCases, caseNames.filter(name => name.startsWith('#379 ')).sort());
   const names = [
     ...slotA.filter(({ depth }) => depth === 0),
     ...slotB.filter(({ depth }) => depth === 4),

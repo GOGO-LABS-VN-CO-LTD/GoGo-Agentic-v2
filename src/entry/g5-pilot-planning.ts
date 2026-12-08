@@ -230,7 +230,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
         sameGoal(goal, path) && canonicalDigest(item) === canonicalDigest(artifact.evidence) ? artifact.origin : undefined) },
     });
   };
-  const resolveDigests = async (context: TenantContext, sql: Sql) => {
+  const resolveDigests = async (context: TenantContext, sql: Sql, mode: 'planning' | 'renewal' = 'planning') => {
     const { rows } = await sql.query(`SELECT window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane
       FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2 AND lane='g3'`, [scopeKey(path.scope), windowId]);
     const window = rows[0];
@@ -250,24 +250,27 @@ export function composePilotPlanning(host: PilotPlanningHost,
         && (operation === 'evidence.read' || grant.capability.exportAllowed), 'pilot_planning_grant');
       return { operation, resource, grant };
     });
-    for (const grant of host.builderGrants) await assertControlGrant(sql, grant);
-    for (const { operation, resource, grant } of grantPins) {
-      // Review checks the pinned worker grant for liveness without using it as the Owner's caller grant.
-      await permitted('pilot_planning_grant', () => assertControlGrant(sql, grant));
-      if (sameSubject(context.principal.subject, brief.owner)) continue;
-      const binding = operation === 'evidence.export' ? tenantBinding(sql) : undefined;
-      if (operation === 'evidence.export') {
-        requirePilot(binding, 'pilot_planning_principal');
-        await bindTenantSettings(sql, context, { purpose: 'verify', action: 'export' }, binding.head, binding.deployment);
-      }
-      try {
-        const result = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
-          [scopeKey(path.scope), grant.grantId, grant.revision, grant.revokeEpoch, resource.kind, resource.resourceId, operation]);
-        const stored = GrantSchema.safeParse(result.rows[0]?.body);
-        requirePilot(result.rows.length === 1 && stored.success && canonicalDigest(stored.data) === canonicalDigest(grant),
-          'pilot_planning_grant');
-      } finally {
-        if (binding) await bindTenantSettings(sql, context, binding.request, binding.head, binding.deployment);
+    // Renewal revalidates pinned inputs for a committed decision without opening planning authority.
+    if (mode === 'planning') {
+      for (const grant of host.builderGrants) await assertControlGrant(sql, grant);
+      for (const { operation, resource, grant } of grantPins) {
+        // Review checks the pinned worker grant for liveness without using it as the Owner's caller grant.
+        await permitted('pilot_planning_grant', () => assertControlGrant(sql, grant));
+        if (sameSubject(context.principal.subject, brief.owner)) continue;
+        const binding = operation === 'evidence.export' ? tenantBinding(sql) : undefined;
+        if (operation === 'evidence.export') {
+          requirePilot(binding, 'pilot_planning_principal');
+          await bindTenantSettings(sql, context, { purpose: 'verify', action: 'export' }, binding.head, binding.deployment);
+        }
+        try {
+          const result = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
+            [scopeKey(path.scope), grant.grantId, grant.revision, grant.revokeEpoch, resource.kind, resource.resourceId, operation]);
+          const stored = GrantSchema.safeParse(result.rows[0]?.body);
+          requirePilot(result.rows.length === 1 && stored.success && canonicalDigest(stored.data) === canonicalDigest(grant),
+            'pilot_planning_grant');
+        } finally {
+          if (binding) await bindTenantSettings(sql, context, binding.request, binding.head, binding.deployment);
+        }
       }
     }
     const manifestPin = async (tool: ReturnType<typeof launcherTool>) => {
@@ -287,6 +290,11 @@ export function composePilotPlanning(host: PilotPlanningHost,
         ends_at: z.date().parse(window.ends_at).toISOString(), reserve: reasoningApiReserveMicros(route),
         account: options.billingAccountId, costCenter: options.costCenterId }),
     };
+  };
+  const resolveRenewalDigests: NonNullable<PilotPlanningServices['authority']['resolveRenewalDigests']> = async (context, requested) => {
+    requirePilot(samePlan(requested, path) && context.channel === 'cli' && sameSubject(context.principal.subject, brief.owner), 'pilot_plan_binding');
+    requirePilot(await options.enabled(), 'pilot_planning_disabled');
+    return host.principal(context).broker.run(context, ownerRead, sql => resolveDigests(context, sql, 'renewal'));
   };
   const resolvePlanDigests: PilotPlanningServices['authority']['resolvePlanDigests'] = async (context, requested) => {
     requirePilot(samePlan(requested, path), 'pilot_plan_binding');
@@ -432,7 +440,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     } }),
     intake,
     authority: {
-      resolvePlanDigests,
+      resolvePlanDigests, resolveRenewalDigests,
       reviewExecution: (goal, plan, approval) => executionReadiness(goal, plan, approval, true),
       reviewExecutionAtDecision: (goal, plan, approval) => executionReadiness(goal, plan, approval, false),
     },

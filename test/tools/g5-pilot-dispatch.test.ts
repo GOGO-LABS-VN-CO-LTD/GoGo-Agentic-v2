@@ -9,9 +9,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
+import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
@@ -56,6 +58,38 @@ void test('#379 claim and export resume the same approval with signed successor 
   await assert.rejects(pilot.claim(), blocked('approve/owner-review'));
   pilot.revoke(repo.grantId);
   await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+});
+
+void test('#379 claim and export cover both expired builder grants for the committed approval', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.claim();
+  pilot.expireBuilders();
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  pilot.renewBuilders();
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.ok(await pilot.attempt('export'));
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+});
+
+void test('#379 exports the exact unsigned bytes for Owner renewal of the committed agent action', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims, signingBytesBase64 } = z.object({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.string() })
+    .parse(await pilot.draftRenewal('agent'));
+  assert.partialDeepStrictEqual(claims, {
+    planDigest: approval.planDigest, approvalId: approval.approvalId, predecessorGrantRef: ref(agent),
+    successorGrantRef: { grantId: 'new-grant', revision: 1, revokeEpoch: 0 }, commandId: 'renew-command', nonce: 'renew-nonce',
+  });
+  assert.equal(Date.parse(claims.expiresAt) - Date.parse(claims.notBefore), 1_200_000);
+  assert.deepEqual(Buffer.from(signingBytesBase64, 'base64'), runRenewalBytes(claims));
+  assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewWhileFenced(claims), blocked('renewal_admission'));
 });
 
 void test('#365 F-02 await-claim checks cross-Goal capacity under the turn lock and preserves replay', async t => {

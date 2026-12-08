@@ -20,9 +20,13 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
   const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
-  await t.test('#379 signed renewal resumes expired admission through SQL completion', {
-    skip: !optedIn, timeout: 360_000,
-  }, t => g5PilotAdmissionCase(t, 'expired'));
+  for (const [mode, label] of [
+    ['expired', 'all three expired grants renew through SQL completion'],
+    ['renewal-admission', 'Temporal authorization fence rejects renewal without writes'],
+    ['renewal-revoked', 'root revocation blocks export, claim and SQL completion'],
+  ] as const) {
+    await t.test('#379 ' + label, { skip: !optedIn, timeout: 360_000 }, t => g5PilotAdmissionCase(t, mode));
+  }
 });
 
 void test('PostgreSQL G5 ordered pilot admission', async t => {

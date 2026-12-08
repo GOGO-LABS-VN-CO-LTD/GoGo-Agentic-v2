@@ -1,3 +1,4 @@
+import { runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,7 +12,7 @@ import type { Grant, Resource } from '../src/contracts/expansion.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
 import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
-import { digest, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
+import { digest, DomainDenial, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
@@ -210,9 +211,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
               || principal.context.scopeEpoch !== approval.scopeEpoch || head.workflow_fenced
               || head.recovery_readback || head.workflow_terminal_pending) return false;
           const current = await latestPlanDecision(sql, path);
-          if (!current || canonicalDigest(approval) !== canonicalDigest(current)
-              || canonicalDigest(grantRef(grant)) !== canonicalDigest(approval.authorization)) return false;
-          await assertControlGrant(sql, grant, { path, taskId: null });
+          if (!current || canonicalDigest(approval) !== canonicalDigest(current)) return false;
+          if (isDispatchableGoalHead(head, path.planId, approval.scopeEpoch)) {
+            await checkCoveredGrant(sql, approval, grant);
+          } else {
+            if (canonicalDigest(grantRef(grant)) !== canonicalDigest(approval.authorization)) return false;
+            await assertControlGrant(sql, grant, { path, taskId: null });
+          }
           return true;
         }).catch(() => false);
       },
@@ -255,8 +260,19 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         config.rolePolicy.policyId, exact ? null : grantRef(grant)]);
     if (rows[0]?.allowed !== true) throw new Error('grant_unavailable');
   }
+  async function checkBuilderGrant(sql: Sql, approval: Approval, grant: Grant) {
+    if (await controlGrantCurrent(sql, grant)) return;
+    const { capability, grantee } = grant;
+    const { rows } = await sql.query(`SELECT v2.covered_builder_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS body`,
+      [...goalKey(path), approval.planDigest, approval.approvalId, taskPath.taskId, grant.grantId, grant.revision,
+        grant.revokeEpoch, grantee.actorId, grantee.principalId, capability.resource.kind, capability.resource.resourceId,
+        capability.action, capability.capabilityId, grant.policyVersion]);
+    if (!GrantRefSchema.safeParse(rows[0]?.body).success) throw new Error('grant_unavailable');
+  }
+
   const authority: CommandAuthority = {
     resolvePlanDigests: runtime.authority.resolvePlanDigests,
+    ...(runtime.authority.resolveRenewalDigests && { resolveRenewalDigests: runtime.authority.resolveRenewalDigests }),
     reviewExecution: runtime.authority.reviewExecution,
     ...(runtime.authority.reviewExecutionAtDecision && {
       reviewExecutionAtDecision: runtime.authority.reviewExecutionAtDecision,
@@ -383,16 +399,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     requirePilot(approval?.decision === 'approve', 'owner_approval');
     const grant = await ownerGrant();
     requirePilot(grant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
-    const scheduler = new Scheduler(db, sql => permitted('attempt_live_grants', async () => {
+    const checkAttemptGrants = (sql: Sql) => permitted('attempt_live_grants', async () => {
       await checkCoveredGrant(sql, approval, grant);
-      for (const builderGrant of builderGrants) await assertControlGrant(sql, builderGrant);
+      for (const builderGrant of builderGrants) await checkBuilderGrant(sql, approval, builderGrant);
       const { rowCount } = await sql.query('SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)',
         [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId]);
       requirePilot(rowCount === 0, 'attempt_task_fenced');
-    }));
+    });
+    const scheduler = new Scheduler(db, checkAttemptGrants);
     const admit = () => scheduler.admit(context, { ...queue, path: taskPath, approvalId: approval.approvalId,
       requestId });
-    requirePilot(await admit(), 'scheduler_admit');
+    if (!await admit()) {
+      // A bound or expired claim may fail before the scheduler reaches its grant callback.
+      await db.run(context, dispatchRead, checkAttemptGrants);
+      throw new PilotBlocked('scheduler_admit');
+    }
     const manifest = buildManifest(approval.approvalId, grant.policyVersion);
     const bound = () => db.run(context, dispatchRead, sql => checkExecutionBinding(sql, manifest));
     if (verb === 'export') return permitted('attempt_export', () => exportAttempt(settings, manifest, async () => {
@@ -447,8 +468,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const task = requirePlan(plan).tasks[0]!;
       const exactDigest = planDigest(plan);
       if (exactDigest !== planDigest(expected)) return;
-      await assertControlGrant(sql, agentGrant);
-      await assertControlGrant(sql, repositoryGrant);
+      if (isDispatchableGoalHead(head, path.planId, plan.scopeEpoch)) {
+        const approval = await latestPlanDecision(sql, path);
+        if (approval?.decision !== 'approve' || approval.planDigest !== exactDigest || approval.scopeEpoch !== plan.scopeEpoch) return;
+        await checkCoveredGrant(sql, approval, await ownerGrant());
+        for (const builderGrant of builderGrants) await checkBuilderGrant(sql, approval, builderGrant);
+      } else {
+        for (const builderGrant of builderGrants) await assertControlGrant(sql, builderGrant);
+      }
       const busy = await executionRouteBusy(sql, path);
       if (busy === undefined) return;
       return { workflowKey: head.workflow_key, environmentId: config.environmentId, path: plan.path, planDigest: exactDigest,
@@ -464,6 +491,19 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   const commandDb = verb === 'renew' ? new ConnectionBroker(await host.control(), host.journal, true, config) : db;
   const commands = new Commands(commandDb, policy, runtime.intake, authority);
+  async function renewalResult<T>(run: () => Promise<T>) {
+    try { return await run(); }
+    catch (error) {
+      if (error instanceof DomainDenial) throw new PilotBlocked(error.message);
+      const failure = z.object({ code: z.string(), constraint: z.string().optional() }).safeParse(error).data;
+      if (failure?.code === '23505' && failure.constraint === 'run_renewals_environment_id_nonce_key') {
+        throw new PilotBlocked('renewal_nonce_reused');
+      }
+      if (error instanceof Error && ['renewal_authority_denied', 'g5_owner_renewal_environment',
+        'g5_owner_renewal_signature'].includes(error.message)) throw new PilotBlocked(error.message);
+      throw error;
+    }
+  }
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
   async function control<T>(run: () => Promise<T>) {
     const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
@@ -639,10 +679,26 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
   }
   try {
+    if (verb === 'renew-export') {
+      const [, , kind, successorId, commandId, nonce, ttlSeconds] = args;
+      const claims = await renewalResult(() => commands.exportRunRenewal(owner!.context, goalPath, config.environmentId, {
+        kind: z.enum(['approval', 'agent', 'repository']).parse(kind), successorId: id.parse(successorId),
+        commandId: id.parse(commandId), nonce: id.parse(nonce), ttlSeconds: z.coerce.number().int().min(1).max(86_400).parse(ttlSeconds),
+      }));
+      return { claims, signingBytesBase64: runRenewalBytes(claims).toString('base64') };
+    }
     await permitted('temporal_frontend', () => connection.ensureConnected());
     if (verb === 'renew') {
       const proof: unknown = JSON.parse(await readFile(z.string().min(1).parse(reviewId), 'utf8'));
-      return ingress.renewRunAuthorization(owner!.context, goalPath, proof);
+      return renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof));
+    }
+    if (verb === 'prepare' && goalId === '--bind-legacy') {
+      const { head, plan: existing } = await read(owner!);
+      requirePilot(!head.intake_digest, 'incomplete_goal_intake');
+      const plan = requirePlan(existing);
+      const createReceipt = await commands.bindLegacyPilotRequest(owner!.context, goalPath, config.environmentId, settings.runId);
+      return { ...info, goalId: path.goalId, logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
+        legacyPilotRunId: settings.runId, createReceipt, planDigest: planDigest(plan), scopeEpoch: plan.scopeEpoch };
     }
     if (verb === 'prepare') return await prepare(worker!, owner!);
 
@@ -703,8 +759,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       requirePilot(approval?.decision === 'approve' && approval.planDigest === exactDigest
         && approval.scopeEpoch === queue.scopeEpoch && approvalGrant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
       await permitted('approve/owner-review', () => checkCoveredGrant(sql, approval, approvalGrant));
-      await permitted('use/agent', () => assertControlGrant(sql, agentGrant));
-      await permitted('dispatch/repository', () => assertControlGrant(sql, repositoryGrant));
+      await permitted('dispatch/repository', () => checkBuilderGrant(sql, approval, repositoryGrant));
+      await permitted('use/agent', () => checkBuilderGrant(sql, approval, agentGrant));
     };
     await ingress.wake(context, goalPath);
     const dispatchable = () => db.run(context, dispatchRead, async sql => {

@@ -4,15 +4,18 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { ContextCollector } from '../../src/context/collection.ts';
+import type { Collected } from '../../src/context/collection.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import '../../src/entry/g5-pilot-planning-services.ts';
 import { pilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotPlanningHost } from '../../src/entry/g5-pilot-dispatch-config.ts';
-import { createPilotPlanning, parsePilotDraft, readPilotOpenRouterKey, requirePilotCandidate } from '../../src/entry/g5-pilot-planning.ts';
+import { composePilotPlanning, createPilotPlanning, parsePilotDraft, pilotBriefEvidence, readPilotOpenRouterKey,
+  requirePilotCandidate } from '../../src/entry/g5-pilot-planning.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { launcherTool } from '../../src/reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest } from '../../src/reasoning/routes.ts';
 import { pilotAdmissionKeys, pilotExecutionProbeIO, pilotPlanningHostIO } from '../fixtures/g5-planning-host.ts';
 import { authenticate, gogo, grant, hash, owner, planAuthority, planPath, start, end, worker } from '../contracts/fixtures.ts';
 
@@ -137,6 +140,118 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   revoked.delete(builder.grantId);
   revoked.add(modelGrant.grantId);
   await assert.rejects(authority.resolvePlanDigests(context, planPath), /pilot_planning_grant/u);
+});
+
+void test('#380 planner passes the predecessor envelope through launcher recheck for an authorized successor', async t => {
+  const context = authenticate('owner');
+  const { plan } = planAuthority();
+  const task = { ...plan.tasks[0]!, allowedPaths: ['g5-proof.txt'] };
+  const brief = { runId: 'pilot', content: 'pilot\n', file: 'g5-proof.txt' as const,
+    baseSha: task.baseRevision, repositoryId: task.repositoryId, createdAt: start, expiresAt: end, owner };
+  const artifact = pilotBriefEvidence(plan.path, brief);
+  const collected: Collected = { ref: artifact.evidence.ref, bytes: artifact.bytes, provenance: {
+    ref: artifact.evidence.ref, origin: artifact.origin, collector: 'fixture', collectedAt: start, freshUntil: end,
+    corpusRevision: 'fixture', brainAclRevision: hash, contentDigest: artifact.evidence.ref.digest,
+    lineage: [], ownershipRoot: { version: 1, kind: 'organization', organizationId: 'gogo' }, brain: artifact.evidence.brain,
+  } };
+  const collect: ContextCollector['use'] = async (_context, _path, _items, _stage, signal, consume) =>
+    consume([collected], signal);
+  t.mock.method(ContextCollector.prototype, 'use', collect);
+
+  const window = (window_id: string, starts_at: Date, ends_at: Date) =>
+    ({ window_id, starts_at, ends_at, max_calls: 7, openrouter_cap_micros: 675_984, lane: 'g3' as const });
+  const predecessor = window('run-' + canonicalDigest(brief.runId), new Date(start), new Date(end));
+  const successor = window('bw-' + hash, new Date(end), new Date(Date.parse(end) + 60_000));
+  const historical = pilotBudgetDigest(predecessor, 'pilot', 'pilot');
+  const successorTool = launcherTool('openrouter', successor.window_id);
+  const capability = { version: 1 as const, capabilityId: successorTool.capabilityId, purpose: 'reason', action: 'read',
+    resource: { scope: gogo, kind: 'tool' as const, resourceId: successorTool.manifestId }, exportAllowed: true };
+  const { manifestId, manifestVersion, argumentSchemaVersion, destination } = successorTool;
+  const successorManifest = { manifestId, manifestVersion, argumentSchemaVersion, destination,
+    version: 1, enabled: true, approvalClass: 'read_only', secretRef: '/fixtures/pilot', workspace: gogo,
+    rateScopeId: successor.window_id, budgetScopeId: successor.window_id, capability,
+  };
+  const predecessorManifest = { ...successorManifest, manifestVersion: launcherTool('openrouter', predecessor.window_id).manifestVersion,
+    rateScopeId: predecessor.window_id, budgetScopeId: predecessor.window_id };
+  const direct = (value: Grant) => {
+    assert.equal(value.kind, 'direct');
+    return value;
+  };
+  const builder = direct(grant(worker, { ...capability, resource: { scope: gogo, kind: 'agent', resourceId: 'builder' } }, 'builder'));
+  const modelGrant = direct(grant(worker, capability, 'planner'));
+  const evidenceRead = direct(grant(worker, { ...capability,
+    resource: { scope: gogo, kind: 'brain', resourceId: artifact.evidence.brain } }, 'brief-read'));
+  const evidenceExport = direct(grant(worker, { ...evidenceRead.capability, purpose: 'verify', action: 'export' }, 'brief-export'));
+  let issued = false;
+  let capRef = historical;
+  let planId: string | null = null;
+  let envelopeRow: Record<string, unknown> = {};
+  let invocation: unknown;
+  const reserved: unknown[] = [];
+  const sql: Sql = { query(statement, args) {
+    let rows: Record<string, unknown>[] = [];
+    if (statement.includes('reasoning_windows')) {
+      rows = [{ ...predecessor, generation: 0, account_id: 'pilot', cost_center_id: 'pilot', historical_digest: historical }];
+      if (issued) rows.unshift({ ...successor, generation: 1, authorized_cap_ref: capRef,
+        account_id: 'pilot', cost_center_id: 'pilot', historical_digest: historical });
+    }
+    else if (statement.includes('control_grant')) rows = [{ allowed: true }];
+    else if (statement.includes('tool_manifests')) rows = args?.[2] === successorTool.manifestVersion
+      ? [{ body: successorManifest, digest: canonicalDigest(successorManifest) }] : [{ body: predecessorManifest, digest: canonicalDigest(predecessorManifest) }];
+    else if (statement.includes('INSERT INTO v2.pilot_planning_envelopes')) {
+      envelopeRow = { revision: args?.[4], envelope_digest: args?.[5], manifest_digest: args?.[6] };
+    } else if (statement.includes('FROM v2.pilot_planning_envelopes')) rows = [envelopeRow];
+    else if (statement.includes('FROM v2.goal_heads')) rows = [{
+      revision: plan.revision, sequence: plan.revision, scope_epoch: plan.scopeEpoch, plan_id: planId, admission_open: false,
+      workflow_phase: 'intake', workflow_sequence: plan.revision, workflow_key: hash,
+      workflow_lineage: '11111111-1111-4111-8111-111111111111', workflow_token: hash,
+    }];
+    else if (statement.includes('FROM v2.outbox')) rows = [{ deadline: new Date(Date.now() + 60_000) }];
+    else if (statement.includes('clock_timestamp')) rows = [{ now: new Date() }];
+    else if (statement.includes('FROM v2.pilot_planner_turns')) rows = [];
+    else if (statement.includes('INSERT INTO v2.usage_reservations')) invocation = args?.[8];
+    else if (statement.includes('SELECT body FROM v2.usage_reservations')) rows = [{ body: invocation }];
+    else if (statement.includes('INSERT INTO v2.usage_ledger')) return Promise.resolve({ rows, rowCount: 1 });
+    else if (statement.includes('v2.reserve_g3')) {
+      reserved.push(args?.[0]);
+      // Stop at the reservation boundary. PostgreSQL run residuals are covered by C07.
+      rows = [{ allowed: false }];
+    } else assert.fail(statement);
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } };
+  const stop = () => assert.fail('unexpected authorization after reservation');
+  const planning = composePilotPlanning({
+    scope: gogo, environmentId: 'dev', plan: plan.path, brief, builderGrants: [builder],
+    plannerGrants: { 'effect.preplan_read': modelGrant, 'evidence.read': evidenceRead, 'evidence.export': evidenceExport },
+    briefCurrent: () => Promise.resolve(true), approvalCurrent: () => Promise.resolve(true),
+    grant: () => Promise.resolve(undefined),
+    principal: () => ({ broker: { run: (_caller, _request, work) => work(sql) },
+      gate: { authorize: stop, authorizeIn: stop, checkIn: stop, withAuthorizedIn: stop, requireAuthorizedOperation: stop } }),
+  }, {
+    artifactPool: { connect: stop, end: stop }, encryption: new ArtifactEncryption(stop), keyId: 'pilot-key',
+    costCenterId: 'pilot', billingAccountId: 'pilot', skillDigest: hash, window: successor.window_id,
+    enabled: () => Promise.resolve(true), effectiveConfig: selected => Promise.resolve({ selected }),
+  }, () => Promise.resolve(stop));
+  const digests = await planning.authority.resolveRenewalDigests!(context, plan.path);
+  assert.equal(digests.budgetPolicyDigest, historical);
+  issued = true;
+  const launch = () => planning.planCandidate(context, {
+    envelope: { plan: { ...plan, ...digests }, task, checks: plan.planning.checks, installationId: 'fixture-install' },
+    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve(true),
+  });
+  await assert.rejects(launch(), /pilot_planner/u);
+  assert.deepEqual(reserved, [successor.window_id]);
+  successorManifest.secretRef = '/fixtures/rotated';
+  const denied = await launch().catch((error: unknown) => error);
+  assert.deepEqual(reserved, [successor.window_id]);
+  assert.ok(denied instanceof Error && denied.message === 'pilot_planner_manifest');
+  successorManifest.secretRef = predecessorManifest.secretRef;
+  planId = plan.path.planId;
+  await assert.rejects(launch(), /pilot_planning_fence/u);
+  planId = null;
+  capRef = 'b'.repeat(64);
+  await assert.rejects(launch(), /plan_authority/u);
+  assert.deepEqual(reserved, [successor.window_id]);
 });
 
 void test('planner credential requires private directory, private file and the same non-symlink path', async t => {

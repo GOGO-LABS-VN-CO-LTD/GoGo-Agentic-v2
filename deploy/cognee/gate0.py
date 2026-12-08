@@ -849,12 +849,13 @@ def record_blocked(path, reason, samples, evidence):
 DECISIONS = Path(__file__).with_name("owner-decisions.json")
 
 
-def owner_decision(reference, registry=None):
-    """Resolve `<source> <YYYY-MM-DD> <ID>` against the registry entry that authorizes a zero-worker phase a.
+def owner_decision(reference, registry=None, *, row=None):
+    """Resolve a registered Owner decision authorizing the given row or a zero-worker phase a.
 
     Returns the registry fields recorded as evidence, or raises ValueError.
     """
-    match = re.fullmatch(r"([a-z0-9-]+) (\d{4}-\d{2}-\d{2}) ([A-Z0-9-]+)", reference or "")
+    match = re.fullmatch(r"([a-z0-9-]+) (\d{4}-\d{2}-\d{2}) ([A-Z0-9-]+)",
+                         reference if isinstance(reference, str) else "")
     if not match:
         raise ValueError("--owner-decision-ref must be '<source> <YYYY-MM-DD> <ID>' of a registered Owner decision")
     source, decided, identifier = match.groups()
@@ -862,6 +863,8 @@ def owner_decision(reference, registry=None):
     try:
         raw = path.read_bytes()
         entries = json.loads(raw)["decisions"]
+        if type(entries) is not list:
+            raise ValueError("Owner decisions must be a list")
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError("Owner decision registry is unreadable") from None
     found = [entry for entry in entries if isinstance(entry, dict) and entry.get("id") == identifier]
@@ -876,10 +879,20 @@ def owner_decision(reference, registry=None):
     if (not isinstance(record, str) or hashlib.sha256(record.encode("utf-8")).hexdigest() != entry.get("record_sha256")
             or decided not in record or identifier not in record):
         raise ValueError(f"Registered decision {identifier} record does not match its digest, date and ID")
-    if entry.get("authorizes") != {"command": "gate0", "phase": "a", "baseline_workers": 0}:
+    scope = entry.get("authorizes")
+    if row is None and scope != {"command": "gate0", "phase": "a", "baseline_workers": 0}:
         raise ValueError(f"Registered decision {identifier} does not authorize a zero-worker phase a")
+    if row is not None:
+        rows = scope.get("rows") if type(scope) is dict else None
+        if type(rows) is not list or row not in rows:
+            raise ValueError(f"Registered decision {identifier} does not authorize {row}")
     return {"id": identifier, "source": source, "date": decided, "signer": "Owner",
             "record_sha256": entry["record_sha256"], "registry_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def require_clean_checkout():
+    if run(["git", "status", "--porcelain", "--untracked-files=normal"], "checkout status").strip():
+        raise Blocked("Use a clean checkout at the reviewed SHA")
 
 
 def phase_order_error(directory, phase):
@@ -906,8 +919,7 @@ def measure(directory, host, command, phase, *, baseline_workers=DEFAULT_BASELIN
             if rejection:
                 keep_project = True
                 raise Blocked(rejection)
-        if run(["git", "status", "--porcelain", "--untracked-files=normal"], "checkout status").strip():
-            raise Blocked("Use a clean checkout at the reviewed SHA")
+        require_clean_checkout()
         expected = {"host": host, "pins": pins(),
                     "sha": run(["git", "rev-parse", "HEAD"], "Checkout SHA").strip()}
         meta_path = directory / "run.json"

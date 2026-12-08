@@ -1,6 +1,7 @@
 import { createPrivateKey, sign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { githubToken } from '../../src/contracts/github.ts';
 import { canonicalDifferences, canonicalExternalId, canonicalRun, checkRunSchema, parseDecision } from './ledger.ts';
 import type { CheckRun } from './ledger.ts';
 
@@ -71,7 +72,7 @@ export async function installationToken(
   const installation = z.object({ id, app_id: z.literal(appId) })
     .parse(await call(fetcher, `${api}/repos/${repository}/installation`, jwt));
   const granted = z.object({
-    token: z.string().min(1),
+    token: githubToken,
     permissions: z.strictObject({ checks: z.literal('write'), metadata: z.literal('read').optional() }),
     repositories: z.array(z.object({ id: z.literal(repositoryId) })).length(1),
   }).parse(await call(fetcher, `${api}/app/installations/${installation.id}/access_tokens`, jwt, {

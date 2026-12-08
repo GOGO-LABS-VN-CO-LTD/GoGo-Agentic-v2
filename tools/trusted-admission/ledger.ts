@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { digest, evaluationSchema, policyUnchanged, scopeSchema, sha, target } from './contract.ts';
-import type { Evaluation } from './contract.ts';
+import { digest, evaluationSchema, guestFailureSchema, policyUnchanged, scopeSchema, sha, target } from './contract.ts';
+import type { Evaluation, GuestFailure } from './contract.ts';
 
 /**
  * Phase 1 approval ledger (design §3, O-4, O-8): every approval and revoke tombstone is an
@@ -73,6 +73,7 @@ export const decisionSchema = z.strictObject({
   schemaVersion: z.literal(ledgerSchemaVersion),
   generation: id,
   admit: z.boolean(),
+  guestFailure: guestFailureSchema.optional(),
   reason: label,
   repositoryId: id,
   target,
@@ -89,7 +90,7 @@ export const decisionSchema = z.strictObject({
     .nullable(),
   invalidateBy: instant.nullable(),
   decidedAt: instant,
-});
+}).refine(decision => !decision.guestFailure || !decision.admit);
 export type Decision = z.infer<typeof decisionSchema>;
 
 export const canonicalName = (name: z.infer<typeof target>) => `trusted-admission/${name}`;
@@ -261,6 +262,7 @@ export function newerRequest(a: Attempt | null | undefined, b: Attempt | null | 
 
 export type DecideOptions = {
   denial?: string;
+  guestFailure?: GuestFailure;
   // Newest controller request recorded for the subject (pending marks and earlier decisions).
   latestRequest?: Attempt | null;
   request?: Attempt | null;
@@ -286,7 +288,7 @@ export function decide(
     ...base, admit: false, reason, evaluation, executor: evaluation ? executor : null, proofJobIds: [],
     approval: null, invalidateBy: null,
   });
-  if (denial) return deny(denial);
+  if (denial) return { ...deny(denial), ...(options.guestFailure ? { guestFailure: options.guestFailure } : {}) };
   if (!receipt) return deny('no verified receipt');
   const evaluation = evaluationSchema.parse(Object.fromEntries(
     Object.entries(receipt.binding).filter(([key]) => key !== 'repositoryId' && key !== 'pullRequest')));

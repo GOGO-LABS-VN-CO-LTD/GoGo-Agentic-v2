@@ -5,22 +5,16 @@ import type { UserInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
-import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
+import { rolePolicyDigest } from '../src/contracts/policy.ts';
+import { sameScope, sameSubject } from '../src/contracts/scope.ts';
 import { g5WorkerSpkiDigest, parseG5WorkerPublicKey } from '../src/persistence/g5-owner-key.ts';
 import { postgresPool, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../src/persistence/postgres.ts';
 import { loopbackAddressHost, parsePilotDsn } from './g5-loopback.ts';
-import { pilotDispatchSchema } from './g5-pilot-dispatch.ts';
-import { readPilotSecret, requirePilotCustody } from './g5-pilot.ts';
+import { configSchema as pilotConfigSchema, readPilotSecret, requirePilotCustody } from './g5-pilot.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import { temporalSchema } from './g5-pilot-temporal.ts';
 
-const pathField = z.string().min(1);
-const binding = z.strictObject({
-  subject: SubjectSchema, externalId: z.string().min(1).max(512), epoch: revision,
-  proofFile: pathField, publicKeyFile: pathField,
-});
 const logins = {
   bootstrap: undefined, migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
@@ -29,18 +23,10 @@ type DsnName = keyof typeof logins;
 const dsnNames = Object.keys(logins) as DsnName[];
 const stores = ['persistence', 'visibility'] as const;
 
-// The pilot's top-level schema is private. Reuse its exported sub-schemas.
-const configSchema = z.strictObject({
-  environmentId: id, rolePolicy: RolePolicySchema, policyDigest: digest, scope: ProductSchema,
-  identities: z.strictObject({ owner: binding.partial({ publicKeyFile: true }), worker: binding }),
-  database: z.strictObject({
-    bootstrap: pathField.optional(), migrator: pathField.optional(), provision: pathField.optional(), control: pathField.optional(),
-    app: pathField, recovery: pathField.optional(), verifier: pathField.optional(), doctor: pathField,
-  }),
-  custody: z.strictObject({ directory: pathField, witness: pathField, keyFile: pathField }),
-  inventory: z.strictObject({ artifact: pathField, signature: pathField }),
+// Preflight requires dispatch and reports Temporal validation as a separate check.
+const configSchema = pilotConfigSchema.extend({
   temporal: z.unknown(),
-  dispatch: pilotDispatchSchema,
+  dispatch: pilotConfigSchema.shape.dispatch.unwrap(),
 });
 
 type Status = 'PASS' | 'FAIL' | 'BLOCKED';
@@ -215,16 +201,8 @@ async function workRootTarget(path: string): Promise<string> {
   }
 }
 
-export async function preflight(args: string[], probe = probePostgres): Promise<Result[]> {
-  const [commissionPath, doctorPath, vmDiskPath] = args;
-  if (!commissionPath || !doctorPath || args.length > 3) return [fail('usage', 'expected_commission_doctor_host_pgdata')];
-
-  const account = userInfo();
-  if (account.username !== 'gogo-runtime' || account.uid !== process.getuid?.()) {
-    return [fail('runtime_user', 'requires_gogo_runtime')];
-  }
-  const results = [pass('runtime_user')];
-  async function check<T>(name: string, reason: string, run: () => T | Promise<T>): Promise<T | undefined> {
+function recordChecks(results: Result[]) {
+  return async function check<T>(name: string, reason: string, run: () => T | Promise<T>): Promise<T | undefined> {
     try {
       const value = await run();
       results.push(pass(name));
@@ -233,15 +211,19 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
       results.push(fail(name, reason));
       return undefined;
     }
-  }
+  };
+}
 
+export async function checkStaticConfigPair(commissionPath: string, doctorPath: string, uid: number) {
+  const results: Result[] = [];
+  const check = recordChecks(results);
   const configs = await check('config', 'invalid_config_or_permissions', () =>
-    Promise.all([readConfig(commissionPath, account.uid), readConfig(doctorPath, account.uid)]));
-  if (!configs) return results;
+    Promise.all([readConfig(commissionPath, uid), readConfig(doctorPath, uid)]));
+  if (!configs) return { results };
   const [commissionInput, doctorInput] = configs;
   const temporal = await check('temporal', 'invalid_temporal_settings', () =>
     [temporalSchema.parse(commissionInput.temporal), temporalSchema.parse(doctorInput.temporal)] as const);
-  if (!temporal) return results;
+  if (!temporal) return { results };
   const [a, b] = temporal;
   const commission = { ...commissionInput, temporal: a };
   const doctor = { ...doctorInput, temporal: b };
@@ -265,6 +247,24 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
       && a.frontendAddress.replace(/^localhost:/u, '127.0.0.1:') === b.frontendAddress.replace(/^localhost:/u, '127.0.0.1:')
       && resolve(a.configFile) === resolve(b.configFile) && stores.every(store => a[store].version === b[store].version));
   });
+
+  return { results, configs: [commission, doctor] as const };
+}
+
+export async function preflight(args: string[], probe = probePostgres): Promise<Result[]> {
+  const [commissionPath, doctorPath, vmDiskPath] = args;
+  if (!commissionPath || !doctorPath || args.length > 3) return [fail('usage', 'expected_commission_doctor_host_pgdata')];
+
+  const account = userInfo();
+  if (account.username !== 'gogo-runtime' || account.uid !== process.getuid?.()) {
+    return [fail('runtime_user', 'requires_gogo_runtime')];
+  }
+  const pair = await checkStaticConfigPair(commissionPath, doctorPath, account.uid);
+  const results = [pass('runtime_user'), ...pair.results];
+  const { configs } = pair;
+  if (!configs) return results;
+  const [commission, doctor] = configs;
+  const check = recordChecks(results);
 
   // Colima keeps Docker volumes on the attached data disk, alongside the separate OS disk.
   const colimaHome = join(account.homedir, '.colima');
@@ -326,7 +326,8 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
       const admin = first.get('bootstrap')!;
       requireValid([...first.values(), ...second.values()].every(url =>
         url.host === admin.host && url.pathname === admin.pathname));
-      requireValid(admin.hostname === loopbackAddressHost(a.probeDbHost) && Number(admin.port) === a.probeDbPort);
+      requireValid(admin.hostname === loopbackAddressHost(commission.temporal.probeDbHost)
+        && Number(admin.port) === commission.temporal.probeDbPort);
       return admin;
     });
     if (target && results.every(result => result.status === 'PASS')) results.push(await probe(target));

@@ -1,3 +1,4 @@
+import { redactGithubTokens } from '../../src/contracts/github.ts';
 import { LauncherError } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
 import type { CredentialInventoryRecord } from '../../src/launcher/credential-inventory.ts';
@@ -12,16 +13,15 @@ const agentPaths = new Set(['/run/turn-login/provider-auth', '/run/turn-login/pr
 export interface AgentErrorFields { exit: number | null; code?: string; errno?: number; syscall?: string; path?: string }
 
 const secretPatterns = [
-  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /\bBearer\s+(?:[A-Za-z0-9._~+/-]|\[redacted\])+=*/gi,
   /\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g,
   /\b[A-Za-z0-9_.:-]*canary[A-Za-z0-9_.:=+/-]*\b/gi,
 ];
 
 function scrubSecrets(value: string) {
-  return secretPatterns.reduce((safe, pattern) => safe.replace(pattern, '[redacted]'), value)
+  return secretPatterns.reduce((safe, pattern) => safe.replace(pattern, '[redacted]'), redactGithubTokens(value))
     .replace(/^\s*(?:actual|expected):.*$/gim, '[redacted]')
     .replace(/(['"`])[^\n'"`]{1,240}\1/g, '[redacted]')
     .replace(/[^A-Za-z0-9 .,:;_/@%+=?()[\]{}'"^$*|<>!\-\n]/g, '?');

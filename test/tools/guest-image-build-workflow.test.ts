@@ -83,7 +83,6 @@ void test('GOGO-82 guest image build binds the publish environment to the build 
   assert.equal((text.match(/secrets\./g) ?? []).length, 5);
   assert.equal((block.match(/secrets\./g) ?? []).length, 5);
   assert.match(block, /\n {8}run: bash tools\/trusted-admission\/guest-image\/publish\.sh "\$RUNNER_TEMP\/guest-image"$/);
-  // The only token use is the read-only blob fetch of the optional extra lockfile.
   assert.equal((text.match(/github\.token/g) ?? []).length, 1);
   assert.match(step('Read extra lockfile blobs'), /GH_TOKEN: \$\{\{ github\.token \}\}/);
   // Expressions reach scripts only through env, never interpolated into a run line.
@@ -492,6 +491,32 @@ void test('GOGO-82 the extra lockfile reader refuses anything but a full commit 
     assert.equal(result.status, 1);
     assert.match(result.stdout, /extra_lock_sha must be a full 40-character lowercase commit SHA/);
   }
+});
+
+void test('#391 provisioning enters the detached netns through the RootlessKit child root', t => {
+  const checks = /^client_range=.*\n[\s\S]*?^\[\[ \$client_low .* \]\]$/m.exec(source('provision.sh'))?.[0];
+  assert.ok(checks);
+  const work = mkdtempSync(join(tmpdir(), 'guest-rootless-netns-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const state = 'run/user/1000/dockerd-rootless';
+  const childState = join('proc/1234/root', work, state);
+  for (const path of [state, childState]) mkdirSync(join(work, path), { recursive: true });
+  writeFileSync(join(work, state, 'child_pid'), '1234');
+  writeFileSync(join(work, state, 'netns'), '');
+  writeFileSync(join(work, childState, 'netns'), '32768 60999\n');
+  const result = spawnSync('bash', ['-eu', '-c', [
+    'uid=1000',
+    'port_range=net.ipv4.ip_local_port_range',
+    'sysctl() { echo "10000 32767"; }',
+    'nsenter() {',
+    '  if [[ ! -s ${1#--net=} ]]; then echo "nsenter: Invalid argument" >&2; return 1; fi',
+    '  cat "${1#--net=}"',
+    '}',
+    checks.replaceAll('/run/user/', '$WORK_DIR/run/user/').replaceAll('/proc/', '$WORK_DIR/proc/'),
+  ].join('\n')], { cwd: work, encoding: 'utf8', env: { ...process.env, WORK_DIR: work } });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^KVM client_range=10000-32767 allocator_range=32768-60999$/m);
 });
 
 // GOGO-82 A6: the guest boots the locked kernel, never the cloud image kernel it replaced.

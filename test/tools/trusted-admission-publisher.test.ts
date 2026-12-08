@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { fixtureToken, invalidInstallationTokens } from '../integration/fixtures/g5-token.ts';
 import { appJwt, installationToken, RestChecks } from '../../tools/trusted-admission/app.ts';
 import type { ChecksApi, CheckWrite } from '../../tools/trusted-admission/app.ts';
 import { hash, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest } from '../../tools/trusted-admission/contract.ts';
 import { controllerSubject, isLatestController, requireProtectedPolicy, requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
-import type { Evaluation } from '../../tools/trusted-admission/contract.ts';
+import type { Evaluation, GuestFailure } from '../../tools/trusted-admission/contract.ts';
 import { runSchema } from '../../tools/trusted-admission/github.ts';
 import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
@@ -453,8 +454,8 @@ void test('S3 App JWT is RS256 from a throwaway key and the installation token i
     const body = url.endsWith('/installation') ? { id: 184311075, app_id: installationApp } : granted;
     return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
   };
-  const good = { token: 'ghs_throwaway', permissions: { checks: 'write', metadata: 'read' }, repositories: [{ id: 819 }] };
-  assert.equal(await installationToken(respond(good), appId, pem, 'example/repository', 819, t0), 'ghs_throwaway');
+  const good = { token: fixtureToken, permissions: { checks: 'write', metadata: 'read' }, repositories: [{ id: 819 }] };
+  assert.equal(await installationToken(respond(good), appId, pem, 'example/repository', 819, t0), fixtureToken);
   assert.deepEqual(calls[1], { url: 'https://api.github.com/app/installations/184311075/access_tokens',
     body: { repository_ids: [819], permissions: { checks: 'write' } } });
   const missing: string[] = [];
@@ -464,6 +465,9 @@ void test('S3 App JWT is RS256 from a throwaway key and the installation token i
   }, appId, pem, 'example/repository', 819, t0), /GitHub App request failed \(404\)/);
   assert.deepEqual(missing, [`${repoApi}/installation`]);
   await assert.rejects(installationToken(respond(good, 1), appId, pem, 'example/repository', 819, t0));
+  for (const token of Object.values(invalidInstallationTokens)) {
+    await assert.rejects(installationToken(respond({ ...good, token }), appId, pem, 'example/repository', 819, t0));
+  }
   await assert.rejects(installationToken(respond({ ...good, permissions: { checks: 'write', contents: 'write' } }),
     appId, pem, 'example/repository', 819, t0));
   await assert.rejects(installationToken(respond({ ...good, repositories: [{ id: 1 }] }),
@@ -1678,13 +1682,19 @@ void test('#138 F-08 verification denial retains request identity and preserves 
   await onExecutorCompletion(() => Promise.resolve(verified), () => Promise.resolve(null), settle);
   const green = structuredClone(checks.canonical());
   assert.equal(green[0]?.conclusion, 'success');
+  const guestFailure: GuestFailure = {
+    executor: { runId: 910, attempt: 1 }, checkRunId: 911,
+    diagnostic: { slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 3, name: 'unknown',
+      failureType: 'testCodeFailure', pass: 10, fail: 2, skip: 0, tapBytes: 500 },
+  };
   const fail = () => Promise.reject(new Error('temporary verification failure'));
-  await onExecutorCompletion(fail, () => Promise.resolve(binding(old)), settle);
+  await onExecutorCompletion(fail, () => Promise.resolve({ ...binding(old), guestFailure }), settle);
   assert.deepEqual(checks.canonical(), green);
   assert.deepEqual(checks.writeLog, ['success']);
-  const newer = { ...subject, pullRequest: 7, request: { runId: 803, attempt: 1 } };
+  const newer = { ...subject, pullRequest: 7, request: { runId: 803, attempt: 1 }, guestFailure };
   await onExecutorCompletion(fail, () => Promise.resolve(newer), settle);
   const denied = decisionOf(checks.canonical()[0]);
+  assert.deepEqual(denied.guestFailure, guestFailure);
   assert.equal(denied.reason, 'receipt verification failed');
   assert.deepEqual([denied.request, denied.pullRequest], [newer.request, 7]);
   assert.deepEqual(history(await readOps(ctx)).latestRequest, newer.request);

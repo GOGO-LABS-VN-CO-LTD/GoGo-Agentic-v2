@@ -24,7 +24,9 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    timeout-minutes: 30
+    # PostgreSQL A/B, launcher and G5 stop run sequentially in KVM, with 18 minutes each
+    # to boot and run. Leave time for host setup, the shared download and the six container slots.
+    timeout-minutes: 110
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
       TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}
@@ -71,7 +73,7 @@ jobs:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
-      - name: Prepare KVM for the G5 guest
+      - name: Prepare KVM for guest-like VM slots
         id: g5-kvm
         continue-on-error: true
         run: |

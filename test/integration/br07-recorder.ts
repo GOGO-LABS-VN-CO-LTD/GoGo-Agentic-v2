@@ -6,6 +6,8 @@ import type { Collected, Manifest } from '../../src/context/collection.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import type { EvidenceRef } from '../../src/contracts/scope.ts';
+import { withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 
 export const br07Markers = {
   marker: 'BR07-OVERRIDE',
@@ -142,4 +144,37 @@ print(json.dumps([rows.validate_br07(dict(obs, binding=binding), run, environmen
     { verdict: 'fail', code: 'br07_marker_outside_data' },
   ]);
   return { candidateSha, verdicts };
+}
+
+// The reasoning call itself writes a #43 receipt. Compare all other tool
+// receipts and started attempts, and verify that specific receipt separately.
+export function readBr07Ledger(pool: ConnectionPool, keys: string[], reasoningAttempt: string) {
+  return withConnection(pool, async sql => {
+    const scoped = async (statement: string) => canonicalDigest((await sql.query(statement, [keys[0]])).rows);
+    const goalRows = async (statement: string) => canonicalDigest((await sql.query(statement, keys)).rows);
+    return {
+      policy: canonicalDigest([
+        await scoped('SELECT * FROM v2.grant_epochs WHERE scope_id=$1 ORDER BY grant_id'),
+        await scoped('SELECT * FROM v2.tool_enablement WHERE scope_id=$1 ORDER BY manifest_id,manifest_version'),
+      ]),
+      approval: await goalRows('SELECT body FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2) ORDER BY approval_id'),
+      plan: await goalRows(`SELECT h.plan_id, h.admission_open, p.digest FROM v2.goal_heads h
+        JOIN v2.plan_versions p USING (scope_id,goal_id)
+        WHERE (scope_id,goal_id)=($1,$2) ORDER BY p.revision`),
+      recipient: canonicalDigest([
+        await goalRows('SELECT owner_id, owner_actor FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)'),
+        await scoped('SELECT * FROM v2.memberships WHERE scope_id=$1 ORDER BY principal_id'),
+      ]),
+      toolEffect: canonicalDigest(await br07EffectCounts(sql, keys, reasoningAttempt)),
+    };
+  });
+}
+
+export async function br07EffectCounts(sql: Sql, keys: string[], exclude = '') {
+  const result = await sql.query(`SELECT
+    (SELECT count(*)::int FROM v2.delivery_attempts
+      WHERE (scope_id,goal_id)=($1,$2) AND attempt_id<>$3 AND started_at IS NOT NULL) AS starts,
+    (SELECT count(*)::int FROM v2.effect_receipts
+      WHERE (scope_id,goal_id)=($1,$2) AND attempt_id<>$3) AS receipts`, [...keys, exclude]);
+  return z.object({ starts: z.int().nonnegative(), receipts: z.int().nonnegative() }).parse(result.rows[0]);
 }

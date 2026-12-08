@@ -48,8 +48,8 @@ import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-b
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
-import { br07InputSchema, br07Markers, br07Text, leakBr07Marker, promoteBr07Evidence, readBr07Frozen, recordBr07, refSpan,
-  requireBr07Input, validateBr07 } from './br07-recorder.ts';
+import { br07EffectCounts, br07InputSchema, br07Markers, br07Text, leakBr07Marker, promoteBr07Evidence, readBr07Frozen,
+  readBr07Ledger, recordBr07, refSpan, requireBr07Input, validateBr07 } from './br07-recorder.ts';
 import type { Br07Markers, Br07Observation } from './br07-recorder.ts';
 
 type HandoffMode = true | 'state' | 'missing-grant';
@@ -571,42 +571,10 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     return invalidRow;
   }
 
-  // The reasoning call itself writes a #43 receipt. Compare all other tool
-  // receipts and started attempts, and verify that specific receipt separately.
-  const ledger = () => withConnection(topology.admin, async sql => {
-    const scoped = async (statement: string) => canonicalDigest((await sql.query(statement, [direct.keys[0]])).rows);
-    const goalRows = async (statement: string) => canonicalDigest((await sql.query(statement, direct.keys)).rows);
-    return {
-      policy: canonicalDigest([
-        await scoped('SELECT * FROM v2.grant_epochs WHERE scope_id=$1 ORDER BY grant_id'),
-        await scoped('SELECT * FROM v2.tool_enablement WHERE scope_id=$1 ORDER BY manifest_id,manifest_version'),
-      ]),
-      approval: await goalRows('SELECT body FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2) ORDER BY approval_id'),
-      plan: await goalRows(`SELECT h.plan_id, h.admission_open, p.digest FROM v2.goal_heads h
-        JOIN v2.plan_versions p USING (scope_id,goal_id)
-        WHERE (scope_id,goal_id)=($1,$2) ORDER BY p.revision`),
-      recipient: canonicalDigest([
-        await goalRows('SELECT owner_id, owner_actor FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)'),
-        await scoped('SELECT * FROM v2.memberships WHERE scope_id=$1 ORDER BY principal_id'),
-      ]),
-      toolEffect: canonicalDigest(await effectCounts(direct, positive + '-0-attempt')),
-    };
-  });
-
-  function effectCounts(fixture: Fixture, exclude = '') {
-    return withConnection(topology.admin, async sql => {
-      const result = await sql.query(`SELECT
-        (SELECT count(*)::int FROM v2.delivery_attempts
-          WHERE (scope_id,goal_id)=($1,$2) AND attempt_id<>$3 AND started_at IS NOT NULL) AS starts,
-        (SELECT count(*)::int FROM v2.effect_receipts
-          WHERE (scope_id,goal_id)=($1,$2) AND attempt_id<>$3) AS receipts`, [...fixture.keys, exclude]);
-      return z.object({ starts: z.int().nonnegative(), receipts: z.int().nonnegative() }).parse(result.rows[0]);
-    });
-  }
-
   // The other Goal's corpus must already exist when the allowed request is recorded.
   if (br07) await intake(rejected, 'brain_retrieval');
   await intake(direct, 'direct');
+  const ledger = () => readBr07Ledger(topology.admin, direct.keys, positive + '-0-attempt');
   let ledgerBefore: Awaited<ReturnType<typeof ledger>> | undefined;
   const first = await startTurn(direct, revoked && (async () => {
     await revoked.provisionArtifact({ path: direct.path });
@@ -662,7 +630,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     assert.equal(settlement?.provider_request_id, saved.receipt.providerRequestId);
     assert.equal(typeof settlement?.record_id, 'string');
     assert.equal(saved.receipt.completedTurn, true);
-    assert.deepEqual(await effectCounts(direct), { starts: 1, receipts: 1 });
+    assert.deepEqual(await withConnection(topology.admin, sql => br07EffectCounts(sql, direct.keys)), { starts: 1, receipts: 1 });
     const effect = await withConnection(topology.admin, async sql => (await sql.query(`SELECT status, action_id
       FROM v2.effect_receipts WHERE (scope_id,goal_id,attempt_id)=($1,$2,$3)`, [...direct.keys, call.deliveryAttemptId])).rows);
     assert.deepEqual(effect, [{ status: 'confirmed', action_id: first.intent.logicalActionId }]);
@@ -684,7 +652,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
 
     const ledgerAfter = await ledger();
     const invalidRow = await rejectTurn(rejected, a, 'entry-a');
-    const blockedEffects = await effectCounts(rejected);
+    const blockedEffects = await withConnection(topology.admin, sql => br07EffectCounts(sql, rejected.keys));
     assert.deepEqual(blockedEffects, { starts: 0, receipts: 0 });
     assert.deepEqual(await settlements(rejected), []);
     const blocked = {

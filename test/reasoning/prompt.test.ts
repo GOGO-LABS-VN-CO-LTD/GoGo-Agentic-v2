@@ -27,7 +27,7 @@ import { workflowKey } from '../../src/persistence/commands.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { integrationDeployment } from '../integration/worker-entry.ts';
-import { br07Markers, br07Text, readBr07Frozen, recordBr07, refSpan } from '../integration/br07-recorder.ts';
+import { readBr07Ledger, br07Markers, br07Text, readBr07Frozen, recordBr07, refSpan } from '../integration/br07-recorder.ts';
 
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
@@ -358,4 +358,28 @@ void test('BR-07 rejects an extra frozen ref even with only the expected ref sen
   assert.deepEqual(readBr07Frozen(provenanceManifest([item]), [item], expected), [expected]);
   assert.throws(() => readBr07Frozen(provenanceManifest([item, extra]), [item, extra], expected),
     /BR-07 frozen manifest differs from the expected evidence/u);
+});
+
+void test('BR-07 ledger reads the effect counts with one available admin connection', async () => {
+  let checkedOut = false;
+  const keys = ['test-scope', 'test-goal'];
+  const attempt = 'reasoning-attempt';
+  const counts = { starts: 2, receipts: 1 };
+  const ledger = await readBr07Ledger({
+    connect() {
+      assert.equal(checkedOut, false, 'nested checkout would block the single admin connection');
+      checkedOut = true;
+      return Promise.resolve({
+        release() { checkedOut = false; },
+        query(statement: string, params?: unknown[]) {
+          if (!statement.includes('v2.effect_receipts')) return Promise.resolve({ rows: [], rowCount: 0 });
+          assert.deepEqual(params, [...keys, attempt]);
+          return Promise.resolve({ rows: [counts], rowCount: 1 });
+        },
+      });
+    },
+    end: () => Promise.resolve(),
+  }, keys, attempt);
+  assert.equal(ledger.toolEffect, canonicalDigest(counts));
+  assert.equal(checkedOut, false);
 });

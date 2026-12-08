@@ -621,6 +621,17 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         /BLOCKED renewal_authority_denied/u],
     ];
     for (const [send, reason] of invalid) await assert.rejects(send, reason);
+    // Under real RLS the Owner cannot read a worker's inbox receipt, yet that command ID is taken in the scope's
+    // policy ledger. A proof the Owner did not sign is refused exactly as under a new ID, and a signed one
+    // gets the conflict instead of a failed second allow.
+    const { rows: [taken] } = await query(`SELECT i.command_id FROM v2.inbox i JOIN v2.policy_decisions d USING (scope_id,command_id)
+      WHERE i.scope_id=$1 AND d.outcome='allow' AND d.binding_kind='command' AND (i.actor_id,i.principal_id)<>($2,$3)
+      ORDER BY i.command_id LIMIT 1`, [scopeId, claims.grantee.actorId, claims.grantee.principalId]);
+    assert.ok(taken, 'ordered admission leaves a worker command with a policy allow in this scope');
+    const workerCommandId = id.parse(taken.command_id);
+    await assert.rejects(submit({ ...claims, commandId: workerCommandId }, generateKeyPairSync('ed25519').privateKey),
+      /BLOCKED g5_owner_renewal_signature/u);
+    await assert.rejects(submit({ ...claims, commandId: workerCommandId }), /BLOCKED command_id_conflict/u);
     // Control for the two direct calls below: valid claims pass every authority check in this same session and
     // stop only at commit, where the edge has no command receipt. Nothing from that transaction remains.
     await assert.rejects(recordInSql(claims), /violates foreign key constraint/u);

@@ -647,19 +647,40 @@ void test('#379 revoke reaches a successor that a renewal committed while the ro
   assert.deepEqual(revoke.mock.calls.map(call => (call.arguments[1] as { grant: unknown }).grant), expected);
 });
 
-void test('#379 changed bytes under a recorded renewal command ID are refused before a second policy allow', async t => {
-  const pilot = fixture(t, 'ordered');
-  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
-  const before = pilot.authorizations();
-  // The policy ledger admits one allow per command ID. Reaching the gate again would fail on that index.
-  await assert.rejects(pilot.renewAfterOtherBytes(claims), blocked('command_id_conflict'));
-  assert.equal(pilot.authorizations(), before);
-});
+// inbox_read shows a caller only its own receipts, while the policy ledger holds one allow per command ID for the
+// whole scope. These cases keep that split: the Owner never sees another principal's inbox row.
+const otherPrincipal = workerContext.principal.subject;
 
-void test('#379 a command ID recorded by another principal does not disclose the conflict', async t => {
+for (const [label, recordedBy] of [['a new ID', undefined], ["another principal's ID", otherPrincipal],
+  ["the Owner's own ID", ownerContext.principal.subject]] as const) {
+  void test('#379 a renewal the Owner did not sign gets one refusal for ' + label + ', before any ledger read or allow', async t => {
+    const pilot = fixture(t, 'ordered');
+    const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+    const [lookups, allows] = [pilot.ledgerLookups(), pilot.authorizations()];
+    await assert.rejects(pilot.renewAgainstLedger(claims, { key: generateKeyPairSync('ed25519').privateKey,
+      ...(recordedBy && { recordedBy }) }), blocked('g5_owner_renewal_signature'));
+    assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups, allows]);
+  });
+}
+
+for (const [label, recordedBy] of [["another principal's ID", otherPrincipal], ["the Owner's own ID", ownerContext.principal.subject]] as const) {
+  void test('#379 an Owner-signed renewal under ' + label + ' is a command ID conflict before a second policy allow', async t => {
+    const pilot = fixture(t, 'ordered');
+    const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+    const allows = pilot.authorizations();
+    // The ledger admits one allow per command ID. Reaching the gate again would fail on that index.
+    await assert.rejects(pilot.renewAgainstLedger(claims, { recordedBy }), blocked('command_id_conflict'));
+    assert.equal(pilot.authorizations(), allows);
+  });
+}
+
+void test('#379 an Owner-signed renewal under a new ID passes the ledger check and reaches the policy gate', async t => {
   const pilot = fixture(t, 'ordered');
   const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
-  await assert.rejects(pilot.renewAfterOtherBytes(claims, workerContext.principal.subject), blocked('goal_owner_required'));
+  const [lookups, allows] = [pilot.ledgerLookups(), pilot.authorizations()];
+  // The admission fence stops it after the gate, so nothing else is written.
+  await assert.rejects(pilot.renewAgainstLedger(claims, { fenced: true }), blocked('renewal_admission'));
+  assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups + 1, allows + 1]);
 });
 
 void test('#379 renew waits its turn behind another grant mutation of the same Goal', async t => {

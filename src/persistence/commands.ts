@@ -1154,8 +1154,10 @@ export class Commands {
     const subject = context.principal.subject;
     const replay = saved?.request_hash === requestHash && saved.actor_id === subject.actorId && saved.principal_id === subject.principalId
       ? EventSchema.parse(saved.body) : undefined;
-    const authenticateRenewal = async () => {
-      if (command.kind !== 'renew_run_authorization') return;
+    if (command.kind === 'renew_run_authorization') {
+      // Authenticate every submission before anything that depends on the command ID. A proof that is not the
+      // Owner's gets the same refusal whether the ID is new, this principal's or another principal's.
+      requireContext(context, command.path.scope, context.scopeEpoch);
       if (!environmentId || context.channel !== 'cli' || context.principal.role !== 'owner') return deny('goal_owner_required');
       // Read the existing control-login-only pin under the same transaction.
       await sql.query('SET LOCAL ROLE NONE');
@@ -1163,14 +1165,13 @@ export class Commands {
       await sql.query('SET LOCAL ROLE v2_app');
       if (claims.commandId !== command.commandId || claims.scopeId !== keys[0]
           || claims.logicalRunId !== opaqueWorkflowId(workflowKey(environmentId, command.path))) return deny('renewal_binding');
-    };
-    if (command.kind === 'renew_run_authorization' && saved && !replay) {
-      // The policy ledger keeps one allow per command ID, so changed bytes under a used ID can never be
-      // authorized again. Only the principal that recorded the ID, presenting Owner-signed bytes, learns of the conflict.
-      requireContext(context, command.path.scope, context.scopeEpoch);
-      if (saved.actor_id !== subject.actorId || saved.principal_id !== subject.principalId) return deny('goal_owner_required');
-      await authenticateRenewal();
-      return deny('command_id_conflict');
+      if (!replay) {
+        // The policy ledger keeps one allow per command ID in the scope, and inbox reads show a caller only its own
+        // receipts. Ask the ledger, so a used ID gets one answer without naming who recorded it.
+        const { rowCount } = await sql.query(`SELECT 1 FROM v2.policy_decisions
+          WHERE (scope_id,command_id)=($1,$2) AND outcome='allow' AND binding_kind='command' LIMIT 1`, [keys[0], command.commandId]);
+        if (saved || rowCount) return deny('command_id_conflict');
+      }
     }
     const prepared = command.kind === 'workflow_block' ? undefined
       : await this.#authorizeCommand(sql, context, command, purpose, head, proof, finishingReasoning, replay, requestHash, telegramUpdate);
@@ -1181,7 +1182,6 @@ export class Commands {
     if (environmentId && head?.workflow_key && head.workflow_key !== workflowKey(environmentId, command.path)) {
       return deny('workflow_identity_mismatch');
     }
-    await authenticateRenewal();
     if (saved) {
       if (!replay) return deny('command_id_conflict');
       await stageIntake?.(sql, replay);

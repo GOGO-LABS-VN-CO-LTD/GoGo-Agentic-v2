@@ -169,7 +169,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let authorizationFenced = false;
   let revokedGrantId: string | undefined;
   let mutationLocked = false;
-  let recordedCommand: Record<string, unknown> | undefined;
+  // One recorded command of the scope: the ledger row is scope-wide, the inbox row is visible to its recorder only.
+  let recordedCommand: { commandId: string; subject: { actorId: string; principalId: string } } | undefined;
+  let ledgerLookups = 0;
   let authorizations = 0;
   const renewalSuccessors = new Map<string, { grantId: string; revision: number; revokeEpoch: number }[]>();
   let revokeAfterClaim = false;
@@ -204,7 +206,17 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('FROM v2.g5_attempt_cancellations')) return cancellation ? [cancellation] : [];
         if (statement.includes('FROM v2.effect_receipts')) return [];
         if (/^SET LOCAL ROLE (?:NONE|v2_app)$/u.test(statement)) return [];
-        if (statement.includes('FROM v2.inbox')) return recordedCommand ? [recordedCommand] : [];
+        if (statement.includes('FROM v2.inbox')) {
+          // inbox_read (0003): the caller's own receipts only.
+          const { subject } = ownerSession.principal;
+          return recordedCommand && parameters?.[1] === recordedCommand.commandId
+            && recordedCommand.subject.actorId === subject.actorId && recordedCommand.subject.principalId === subject.principalId
+            ? [{ request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId }] : [];
+        }
+        if (statement.includes('FROM v2.policy_decisions')) {
+          ledgerLookups++;
+          return recordedCommand && parameters?.[1] === recordedCommand.commandId ? [{}] : [];
+        }
         if (statement.includes("AND body->>'environmentId'=$3")) return [{ matched: true }];
         if (statement.includes('FROM v2.outbox') && statement.includes('event_id=$3')) {
           return [{ body: { version: 1, path: goal.path, eventId: 'blocked', commandId: 'blocked', kind: 'goal_phase',
@@ -456,16 +468,25 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
       return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
     },
-    // The command ID already has a receipt for other bytes, recorded by this Owner unless another subject is named.
-    renewAfterOtherBytes(claims: z.infer<typeof RenewRunAuthorizationSchema>, subject = ownerSession.principal.subject) {
-      recordedCommand = { request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId };
+    // Submit a renewal through the real command path. `recordedBy` puts the proof's command ID in the ledger first.
+    renewAgainstLedger(claims: z.infer<typeof RenewRunAuthorizationSchema>,
+      options: { recordedBy?: { actorId: string; principalId: string }; key?: typeof ownerKey.privateKey; fenced?: boolean } = {}) {
+      if (options.recordedBy) recordedCommand = { commandId: claims.commandId, subject: options.recordedBy };
+      authorizationFenced = options.fenced === true;
+      t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
+        effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+        budgetPolicyDigest: plan.budgetPolicyDigest,
+        review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
+          readEvidence: () => assert.fail('unexpected review readback') },
+      }));
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
         work(sql));
-      const proofFile = join(root, 'conflicting-renewal.json');
-      const signature = sign(null, runRenewalBytes(claims), ownerKey.privateKey).toString('base64url');
+      const proofFile = join(root, 'ledger-renewal-' + randomUUID() + '.json');
+      const signature = sign(null, runRenewalBytes(claims), options.key ?? ownerKey.privateKey).toString('base64url');
       writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
       return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
     },
+    ledgerLookups: () => ledgerLookups,
     authorizations: () => authorizations,
     renewWhileLocked(claims: z.infer<typeof RenewRunAuthorizationSchema>) {
       mutationLocked = true;

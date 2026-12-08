@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { downloadMaxTime, downloadTimeout, guestResult, hostTimeout, observeSuite, parseGuestFailure,
+import { captureGuestTapBuffer, downloadMaxTime, downloadTimeout, guestResult, hostTimeout, observeSuite, parseGuestFailure,
   requireGuestImage, runGuest, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
@@ -371,7 +371,9 @@ function runGuestSlot(gate: z.infer<typeof policySchema>['roster'][number], getG
       boot(directory) {
         bootAttempted = true;
         console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
-        return host.boot(directory);
+        return captureGuestTapBuffer(directory, undefined, (exitStatus, stderr) => {
+          console.error(`[${gate.slot}] QEMU exitStatus=${exitStatus} stderr=${stderr || '(empty)'}`);
+        });
       },
     });
     if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));

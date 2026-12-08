@@ -226,14 +226,15 @@ export function captureGuestTap(directory: string, timeout = guestTimeout): stri
   return captureGuestTapBuffer(directory, timeout).toString('utf8');
 }
 
-function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffer {
+export function captureGuestTapBuffer(directory: string, timeout = guestTimeout,
+  reportBootFailure?: (exitStatus: number | null, stderr: string) => void): Buffer {
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > guestTimeout) {
     throw new RangeError(`Guest timeout must be an integer between 1 and ${guestTimeout} ms`);
   }
   // The untrusted TAP port reaches a bounded host pipe and never opens a host file.
   const options: SpawnSyncOptionsWithBufferEncoding = {
     cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout,
-    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', reportBootFailure ? 'pipe' : 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
   };
   const started = performance.now();
   const result = spawnSync('qemu-system-x86_64', [
@@ -254,6 +255,12 @@ function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffe
   else outcome = exitStatus === 0 ? 'success' : 'nonzero-exit';
   console.error(`Admission QEMU: outcome=${outcome} qemuElapsedMs=${qemuElapsedMs} exitStatus=${exitStatus} signal=${signal}`);
 
+  if (reportBootFailure && outcome !== 'success') {
+    // Keep the CI diagnostic on one line and strip terminal control and Unicode formatting codes.
+    const stderr = result.stderr?.toString('utf8').replace(/[\r\n\u2028\u2029]+/g, ' ')
+      .replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 512) ?? '';
+    reportBootFailure(exitStatus, stderr);
+  }
   if (errorCode === 'ENOBUFS') {
     throw new Error('Guest TAP exceeded the receipt limit');
   }

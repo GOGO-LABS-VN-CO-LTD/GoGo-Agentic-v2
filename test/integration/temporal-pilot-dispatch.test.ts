@@ -1,0 +1,22 @@
+import { test } from 'node:test';
+import { g5PilotAdmissionCase, g5PilotDispatchCase, g5PilotLegacyRequestCase } from './g5-pilot-dispatch.ts';
+
+void test('#245 G5 approved pilot task reaches durable dispatchability', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotLegacyRequestCase(t));
+
+void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
+
+void test('#382 Temporal replacement worker recovers claim and custody receipts', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
+}, t => g5PilotAdmissionCase(t, 'claim-successor-restart'));
+
+void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, true));
+
+void test('G5 worker proof is denied on an upgraded deployment before explicit commission', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, true));

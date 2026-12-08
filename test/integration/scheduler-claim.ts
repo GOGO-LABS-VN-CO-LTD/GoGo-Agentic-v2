@@ -213,8 +213,8 @@ export async function schedulerFixture(admin: ConnectionPool, app: ConnectionPoo
 type Fixture = Awaited<ReturnType<typeof schedulerFixture>>;
 
 // Observe the server's lock graph so the test releases the barrier only after both sessions arrive.
-export async function blockedSessions(sql: Sql, expected: number) {
-  const deadline = Date.now() + 5_000;
+export async function blockedSessions(sql: Sql, expected: number, timeout = 5_000) {
+  const deadline = Date.now() + timeout;
   let count: number;
   do {
     await sql.query('SELECT pg_stat_clear_snapshot()');
@@ -230,6 +230,23 @@ export async function blockedSessions(sql: Sql, expected: number) {
     await delay(20);
   } while (Date.now() < deadline);
   assert.fail(`expected ${expected} blocked PostgreSQL sessions, observed ${count}`);
+}
+
+export async function claimSuccessorRace(admin: ConnectionPool, scope: string, resume: (commandId: string) => Promise<unknown>) {
+  const contenders: Promise<unknown>[] = [];
+  try {
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SELECT 1 FROM v2.scheduler_turns WHERE scope_id=$1 FOR UPDATE', [scope]);
+      contenders.push(resume('resume-a'), resume('resume-b'));
+      for (const contender of contenders) void contender.catch(() => undefined);
+      await blockedSessions(sql, 2, 12_000);
+    }));
+  } finally {
+    await Promise.allSettled(contenders);
+  }
+  const [winner, retry] = await Promise.all(contenders);
+  assert.deepEqual(retry, winner);
+  return winner;
 }
 
 async function raceCases(t: TestContext, admin: ConnectionPool, f: Fixture) {

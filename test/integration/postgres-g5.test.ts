@@ -27,6 +27,13 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
   ] as const) {
     await t.test('#379 ' + label, { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, mode));
   }
+  const { g5BudgetContinuityCase } = await import('./g5-pilot-dispatch.ts');
+  await t.test('#380 C07 successor preserves the run budget and late settlement', { skip: !optedIn, timeout: 240_000 },
+    t => g5BudgetContinuityCase(t, 'C07'));
+  await t.test('#380 C21 overlapping windows and shared account reservations', { skip: !optedIn, timeout: 240_000 },
+    t => g5BudgetContinuityCase(t, 'C21'));
+  await t.test('#382 G5 pre-lease resume after signed renewal and competing commands',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'claim-successor'));
 });
 
 void test('PostgreSQL G5 ordered pilot admission', async t => {

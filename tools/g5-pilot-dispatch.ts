@@ -358,7 +358,22 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
               (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
             ORDER BY sequence DESC LIMIT 1
           ) latest ON true WHERE (d.scope_id,d.goal_id)=($1,$2)
-            AND latest.status IS DISTINCT FROM 'confirmed' AND latest.status IS DISTINCT FROM 'absent')
+            AND latest.status IS DISTINCT FROM 'confirmed' AND latest.status IS DISTINCT FROM 'absent'
+            AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
+              SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
+                USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)
+              WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
+                (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
+                AND c.disposition='stopped_for_successor')))
+          OR ($6 AND (EXISTS (SELECT 1 FROM v2.g5_publish_quarantines WHERE (scope_id,goal_id)=($1,$2)) OR EXISTS (
+            SELECT 1 FROM v2.scheduler_claims c LEFT JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+            WHERE (c.scope_id,c.goal_id,c.plan_id,c.plan_digest,c.approval_id)=($1,$2,$3,$4,$5)
+              AND c.disposition='succeeded' AND NOT EXISTS (
+                SELECT 1 FROM v2.usage_reservations u JOIN v2.usage_ledger l
+                  ON (l.scope_id,l.invocation_id,l.account_id,l.kind)=(u.scope_id,u.invocation_id,u.account_id,'settlement')
+                WHERE (u.scope_id,u.goal_id,u.plan_id,u.task_id,u.run_id,u.invocation_id)=
+                  (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,e.body->>'invocationId')
+                  AND l.body->>'outcome' IN ('succeeded','failed') AND l.body#>>'{cost,kind}' IS DISTINCT FROM 'unknown'))))
           OR EXISTS (SELECT 1 FROM v2.usage_reservations u WHERE (u.scope_id,u.goal_id)=($1,$2) AND NOT EXISTS (
             SELECT 1 FROM v2.usage_ledger l WHERE (l.scope_id,l.invocation_id,l.account_id,l.kind)=
               (u.scope_id,u.invocation_id,u.account_id,'settlement') AND l.body->>'outcome' IN ('succeeded','failed')
@@ -885,10 +900,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const { scheduler } = schedulerFor(request);
       let result = await scheduler.resume(context, request, () => noPriorPublication(attempt.ledgerPath, write, pilotTarget));
       if (result.status === 'reconcile_required') {
-        const observedAbsent = () => db.run(context, dispatchRead, async sql => (await sql.query(`SELECT 1
-          FROM v2.g5_publish_absences WHERE (scope_id,goal_id,plan_id,task_id,request_id)=($1,$2,$3,$4,$5)`,
+        const observedSuccessorProof = () => db.run(context, dispatchRead, async sql => (await sql.query(`SELECT 1
+          FROM v2.g5_publish_absences WHERE (scope_id,goal_id,plan_id,task_id,request_id)=($1,$2,$3,$4,$5)
+          UNION SELECT 1 FROM v2.g5_publish_pull_successors WHERE (scope_id,goal_id,plan_id,task_id,request_id)=($1,$2,$3,$4,$5)`,
         [...goalKey(taskPath), taskPath.planId, taskPath.taskId, request.predecessorRequestId])).rowCount === 1);
-        if (!await observedAbsent()) {
+        if (!await observedSuccessorProof()) {
           // Reuse the predecessor's request and host custody before considering a new writer.
           const reconciled: unknown = await runPilotDispatch(config, host, [
             'reconcile', path.goalId, request.planDigest, String(request.scopeEpoch), request.predecessorRequestId,
@@ -897,11 +913,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             return undefined;
           });
           if (reconciled !== undefined && !z.object({ status: z.literal('absent') }).safeParse(reconciled).success) {
-            const pending = z.object({ status: z.literal('pull_pending') }).safeParse(reconciled);
-            return { status: pending.success ? 'pull_pending' : 'reconciled', requestId: request.predecessorRequestId, receipt: reconciled };
+            const pending = z.object({ status: z.literal('pull_pending'), successorRequired: z.boolean().optional() }).safeParse(reconciled);
+            if (!pending.success || !pending.data.successorRequired) {
+              return { status: pending.success ? 'pull_pending' : 'reconciled', requestId: request.predecessorRequestId, receipt: reconciled };
+            }
           }
         }
-        if (await observedAbsent()) {
+        if (await observedSuccessorProof()) {
           result = await schedulerFor(request, await controlBroker()).scheduler.resume(context, request, undefined, true);
         } else {
           // Another caller may have committed the succession while readback was in flight.

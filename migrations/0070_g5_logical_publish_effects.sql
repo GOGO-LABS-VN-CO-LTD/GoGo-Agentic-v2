@@ -28,7 +28,7 @@ CREATE TABLE v2.g5_publish_effect_deliveries (
   PRIMARY KEY (scope_id, goal_id, plan_id, task_id, run_id, action_id, attempt_id, effect_kind),
   FOREIGN KEY (scope_id, goal_id, plan_id, task_id, run_id, action_id, attempt_id) REFERENCES v2.delivery_attempts,
   FOREIGN KEY (scope_id, goal_id, logical_run_id, task_id, effect_kind, target_digest, intent_digest)
-    REFERENCES v2.g5_logical_publish_effects
+    REFERENCES v2.g5_logical_publish_effects (scope_id,goal_id,logical_run_id,task_id,effect_kind,target_digest,intent_digest)
 );
 
 CREATE TABLE v2.g5_publish_effect_dispatches (
@@ -90,6 +90,100 @@ CREATE POLICY publish_absence_write ON v2.g5_publish_absences FOR INSERT TO v2_a
   WITH CHECK (session_user='g5_control' AND pg_has_role(session_user,'v2_runtime_admin','SET')
     AND v2.owned(scope_id,'dispatch') AND v2.setting('role')='service'
     AND v2.setting('channel')='worker' AND v2.setting('purpose')='execution');
+
+-- A push already verified by the independent reader can be inherited by a
+-- successor after the predecessor stops. The predecessor keeps its receipts.
+CREATE TABLE v2.g5_publish_pull_successors (
+  scope_id text NOT NULL,
+  goal_id v2.id NOT NULL,
+  plan_id v2.id NOT NULL,
+  task_id v2.id NOT NULL,
+  request_id v2.id NOT NULL,
+  request_digest v2.digest NOT NULL,
+  run_id v2.id NOT NULL,
+  action_id v2.id NOT NULL,
+  attempt_id v2.id NOT NULL,
+  logical_intent v2.digest NOT NULL,
+  head_sha text NOT NULL CHECK (head_sha ~ '^[a-f0-9]{40}$'),
+  PRIMARY KEY (scope_id,goal_id,plan_id,task_id,request_id),
+  FOREIGN KEY (scope_id,goal_id,plan_id,task_id,request_id) REFERENCES v2.scheduler_claims,
+  FOREIGN KEY (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) REFERENCES v2.g5_publish_dispatches
+);
+
+-- The action identifies the logical repository/ref within the task, even
+-- when SQLite prepare never acquired a PostgreSQL delivery.
+CREATE TABLE v2.g5_publish_quarantines (
+  scope_id text NOT NULL,
+  goal_id v2.id NOT NULL,
+  task_id v2.id NOT NULL,
+  action_id v2.id NOT NULL,
+  evidence_digest v2.digest NOT NULL,
+  PRIMARY KEY (scope_id,goal_id,task_id,action_id),
+  FOREIGN KEY (scope_id,goal_id) REFERENCES v2.goals
+);
+
+CREATE TABLE v2.g5_publish_adopted_receipts (
+  scope_id text NOT NULL,
+  goal_id v2.id NOT NULL,
+  plan_id v2.id NOT NULL,
+  task_id v2.id NOT NULL,
+  run_id v2.id NOT NULL,
+  action_id v2.id NOT NULL,
+  attempt_id v2.id NOT NULL,
+  receipt_digest v2.digest NOT NULL,
+  receipt jsonb NOT NULL,
+  PRIMARY KEY (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id),
+  FOREIGN KEY (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) REFERENCES v2.g5_publish_dispatches
+);
+
+DO $$
+DECLARE relation text;
+BEGIN
+  FOREACH relation IN ARRAY ARRAY['g5_publish_pull_successors','g5_publish_quarantines','g5_publish_adopted_receipts']
+  LOOP
+    EXECUTE format('ALTER TABLE v2.%I ENABLE ROW LEVEL SECURITY', relation);
+    EXECUTE format('ALTER TABLE v2.%I FORCE ROW LEVEL SECURITY', relation);
+    EXECUTE format('GRANT SELECT, INSERT ON v2.%I TO v2_app', relation);
+    EXECUTE format('CREATE POLICY recovery_read ON v2.%I FOR SELECT TO v2_app,v2_owner USING (
+      v2.owned(scope_id,''dispatch'') AND v2.setting(''role'')=''service'' AND v2.setting(''channel'')=''worker''
+      AND v2.setting(''purpose'') IN (''dispatch'',''execution''))', relation);
+    EXECUTE format('CREATE POLICY recovery_append ON v2.%I FOR INSERT TO v2_app WITH CHECK (
+      session_user=''g5_control'' AND pg_has_role(session_user,''v2_runtime_admin'',''SET'')
+      AND v2.owned(scope_id,''dispatch'') AND v2.setting(''role'')=''service''
+      AND v2.setting(''channel'')=''worker'' AND v2.setting(''purpose'')=''execution'')', relation);
+  END LOOP;
+END
+$$;
+CREATE POLICY pull_successor_checkpoint_read ON v2.g5_publish_pull_successors FOR SELECT TO v2_app
+  USING (v2.run_checkpoint_owner(scope_id,goal_id));
+
+CREATE POLICY pull_successor_owner_disposition_read ON v2.g5_publish_pull_successors FOR SELECT TO v2_owner
+  USING (v2.owned(scope_id,'command') AND v2.setting('role')='owner' AND v2.setting('channel')='cli'
+    AND v2.setting('purpose')='execution' AND EXISTS (SELECT 1 FROM v2.goals g
+      WHERE (g.scope_id,g.goal_id,g.owner_actor,g.owner_id)=
+        (g5_publish_pull_successors.scope_id,g5_publish_pull_successors.goal_id,v2.setting('actor'),v2.setting('principal'))));
+
+-- Only the trusted control reader may re-attest legacy inventory. The caller
+-- verifies the stopped inventory and rechecks SQLite under the Goal/lease lock.
+CREATE FUNCTION v2.attest_g5_inventory_stop(target_scope text, target_goal v2.id, target_request v2.id,
+  target_digest v2.digest, verified_stop v2.digest)
+RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT encode(v2_stop_crypto.hmac(
+    convert_to('g5-scheduler-stop-v1:' || a.environment_id || ':' || c.request_digest || ':' || verified_stop,'UTF8'),
+    a.secret,'sha256'),'hex')
+  FROM v2.g5_stop_authority a
+  JOIN v2.scheduler_claims c ON (c.scope_id,c.goal_id,c.request_id,c.request_digest)=
+    (target_scope,target_goal,target_request,target_digest)
+  JOIN v2.leases l ON (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch,l.worktree_id,l.launch_intent)=
+    (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,c.lease_id,c.lease_epoch,c.worktree_id,c.attempt_id)
+  WHERE session_user='g5_control' AND pg_has_role(session_user,'v2_runtime_admin','SET')
+    AND v2.owned(target_scope,'dispatch') AND v2.setting('role')='service' AND v2.setting('channel')='worker'
+    AND v2.setting('purpose')='execution' AND c.session_id=v2.setting('session') AND c.disposition='leased'
+    AND a.environment_id=v2.setting('environment') AND l.state='released' AND l.launch_started
+    AND l.xmin=pg_current_xact_id()::xid;
+$$;
+REVOKE ALL ON FUNCTION v2.attest_g5_inventory_stop(text,v2.id,v2.id,v2.digest,v2.digest) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.attest_g5_inventory_stop(text,v2.id,v2.id,v2.digest,v2.digest) TO v2_app;
 
 ALTER TABLE v2.scheduler_claims DROP CONSTRAINT scheduler_claim_disposition,
   ADD CONSTRAINT scheduler_claim_disposition CHECK (
@@ -174,7 +268,12 @@ BEGIN
 
   IF NOT EXISTS (SELECT 1 FROM v2.g5_publish_absences a WHERE
     (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id,a.request_digest,a.attempt_id)=
+    (claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id,claim.request_id,claim.request_digest,claim.attempt_id)
+    UNION ALL SELECT 1 FROM v2.g5_publish_pull_successors p WHERE
+    (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.request_id,p.request_digest,p.attempt_id)=
     (claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id,claim.request_id,claim.request_digest,claim.attempt_id))
+    OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id,q.task_id)=
+      (claim.scope_id,claim.goal_id,claim.task_id))
     OR EXISTS (SELECT 1 FROM v2.task_fences f WHERE (f.scope_id,f.goal_id,f.plan_id,f.task_id)=
       (claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id))
     OR EXISTS (SELECT 1 FROM v2.g5_attempt_cancellations x WHERE (x.scope_id,x.goal_id,x.plan_id,x.task_id,x.attempt_id)=
@@ -196,11 +295,18 @@ BEGIN
   WHERE (d.scope_id,d.goal_id,d.plan_id,d.task_id)=(claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id)
   FOR UPDATE;
   IF EXISTS (SELECT 1 FROM v2.delivery_attempts d
+    LEFT JOIN LATERAL (SELECT r.status FROM v2.effect_receipts r WHERE
+      (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
+      (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
+      ORDER BY r.sequence DESC LIMIT 1) latest ON true
     WHERE (d.scope_id,d.goal_id,d.plan_id,d.task_id)=(claim.scope_id,claim.goal_id,claim.plan_id,claim.task_id)
-      AND ((SELECT r.status FROM v2.effect_receipts r WHERE
-        (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
+      AND latest.status IS DISTINCT FROM 'absent'
+      AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
+        SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
+          USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)
+        WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
           (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
-        ORDER BY r.sequence DESC LIMIT 1) IS DISTINCT FROM 'absent')) THEN RETURN NULL; END IF;
+          AND (c.request_id=claim.request_id OR c.disposition='stopped_for_successor')))) THEN RETURN NULL; END IF;
 
   SELECT COALESCE(MAX(l.epoch),0)+1 INTO next_epoch FROM v2.leases l
     WHERE l.scope_id=claim.scope_id AND (l.worktree_id=claim.worktree_id
@@ -292,7 +398,7 @@ CREATE TABLE v2.g5_abandon_decisions (
   reason_digest v2.digest NOT NULL,
   reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 512),
   PRIMARY KEY (scope_id,goal_id,command_id),
-  FOREIGN KEY (scope_id,goal_id,command_id) REFERENCES v2.inbox DEFERRABLE INITIALLY DEFERRED
+  FOREIGN KEY (scope_id,goal_id,command_id) REFERENCES v2.inbox (scope_id,goal_id,command_id) DEFERRABLE INITIALLY DEFERRED
 );
 ALTER TABLE v2.g5_abandon_decisions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v2.g5_abandon_decisions FORCE ROW LEVEL SECURITY;
@@ -327,11 +433,19 @@ BEGIN
     OR EXISTS (SELECT 1 FROM v2.scheduler_claims c
       WHERE (c.scope_id,c.goal_id)=(target_scope,target_goal)
         AND c.disposition='leased' AND c.verified_stop_digest IS NULL)
-    OR EXISTS (SELECT 1 FROM v2.delivery_attempts d WHERE (d.scope_id,d.goal_id)=(target_scope,target_goal)
-      AND COALESCE((SELECT r.status FROM v2.effect_receipts r WHERE
+    OR EXISTS (SELECT 1 FROM v2.delivery_attempts d
+      LEFT JOIN LATERAL (SELECT r.status FROM v2.effect_receipts r WHERE
         (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
           (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
-        ORDER BY sequence DESC LIMIT 1),'unknown') NOT IN ('confirmed','absent')) THEN
+        ORDER BY sequence DESC LIMIT 1) latest ON true
+      WHERE (d.scope_id,d.goal_id)=(target_scope,target_goal)
+        AND COALESCE(latest.status,'unknown') NOT IN ('confirmed','absent')
+        AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
+          SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
+            USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)
+          WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
+            (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
+            AND c.disposition='stopped_for_successor'))) THEN
     RETURN false;
   END IF;
 

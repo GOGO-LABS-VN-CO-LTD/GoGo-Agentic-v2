@@ -405,13 +405,18 @@ for (const [scenario, title] of [
   ['legacy', '0056 reads back an attempt published under 0055 using the original claim'],
   ['confirmed', '#384 reconcile CLI adopts the confirmed PR when the SQLite receipt is missing'],
   ['push', '#384 reconcile CLI records a matching push with the pull still pending'],
+  ['expired-push', '#384 F-02 expired push grants PR-only succession'],
+  ['released-push', '#384 F-02 released push grants PR-only succession'],
+  ['legacy-prepare', '#384 F-03 baseline prepare gets trusted stop proof'],
+  ['conflict', '#384 F-04 pre-delivery ref conflict stays quarantined'],
   ['absent', '#384 reconcile CLI proves absence after SQLite prepare without a PG delivery'],
   ['discarded', '#384 reconcile CLI uses the preserved binding of a discarded SQLite prepare'],
 ] as const) {
   void test(title, async t => {
     const legacy = scenario === 'legacy';
-    const absent = scenario === 'absent' || scenario === 'discarded';
-    const pending = scenario === 'push';
+    const absent = ['absent', 'discarded', 'legacy-prepare', 'conflict'].includes(scenario);
+    const successor = scenario === 'expired-push' || scenario === 'released-push';
+    const pending = scenario === 'push' || successor;
     const pilot = fixture(t, 'ordered');
     await pilot.claim();
     const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
@@ -472,7 +477,8 @@ for (const [scenario, title] of [
       planDigest: request.planDigest, scopeEpoch: epoch, leaseEpoch, state: 'succeeded', sessionId,
       isolation: { version: 1, scope: gogo, queueId, credentialId: credentialRef, repositoryId, worktreeId, leaseId },
       invocationId, fixRoundId: null, requestedModel: model, servedModel: model } });
-    const leaseState = pending ? 'held' : 'released';
+    const leaseState = pending && scenario !== 'released-push' || scenario === 'legacy-prepare' ? 'held' : 'released';
+    const expired = scenario === 'expired-push';
     pilot.receiptRows.set('leases', { state: leaseState, launch_intent: attemptId, launch_started: true,
       body: { version: 1, path: request.path, leaseId, holder: worker, worktreeId, epoch: leaseEpoch, scopeEpoch: epoch,
         state: leaseState, acquiredAt: start, expiresAt: now } });
@@ -482,14 +488,36 @@ for (const [scenario, title] of [
 
     if (absent || pending) {
       let observations = 0;
-      pilot.remoteState(absent ? 'absent' : 'push');
+      let successorProofs = 0;
+      let quarantined = false;
+      let released = false;
+      pilot.remoteState(scenario === 'conflict' ? 'conflict' : absent ? 'absent' : 'push');
       if (pending) pilot.receiptRows.set('g5_publish_dispatches', { marker: true });
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _options: unknown, work: (sql: Sql) => Promise<unknown>) => work({
         query(statement: string, parameters?: unknown[]) {
           const answer = (rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
           if (statement.includes('FROM v2.goal_heads')) return answer([{}]);
           if (statement.includes('FROM v2.scheduler_claims')) return answer([{ disposition: 'leased', verified_stop_digest: intent }]);
-          if (statement.includes('FROM v2.leases')) return answer([{ state: leaseState }]);
+          if (statement.includes('FROM v2.leases')) return answer([{ state: leaseState, expired }]);
+          if (statement.includes('FROM v2.g5_publish_quarantines')) return answer(quarantined ? [{}] : []);
+          if (statement.includes('INSERT INTO v2.g5_publish_quarantines')) {
+            quarantined = true;
+            return answer([]);
+          }
+          if (statement.includes('UPDATE v2.leases')) { released = true; return answer([{}]); }
+          if (statement.includes('v2.attest_g5_inventory_stop')) {
+            assert.equal(released, true);
+            assert.deepEqual(parameters?.slice(2), [requestId, canonicalDigest(request), canonicalDigest({ stop, binding })]);
+            return answer([{ attestation: intent }]);
+          }
+          if (statement.includes('v2.reconcile_scheduler_claim')) return answer([{ reconciled: true }]);
+          if (statement.includes('FROM v2.g5_publish_effect_dispatches WHERE')) return answer([]);
+          if (statement.includes('INSERT INTO v2.g5_publish_pull_successors')) {
+            assert.deepEqual(parameters?.slice(5, 9), [publishKey, attemptId, requestId, canonicalDigest(request)]);
+            assert.equal(parameters?.[10], sha);
+            successorProofs++;
+            return answer([{}]);
+          }
           if (statement.includes('FROM v2.delivery_attempts d')) return answer(pending ? [{}] : []);
           if (statement.includes('FROM v2.effect_receipts')) return answer([]);
           const table = pending ? 'g5_publish_push_readbacks' : 'g5_publish_absences';
@@ -499,14 +527,40 @@ for (const [scenario, title] of [
           return answer([]);
         },
       }));
-      assert.partialDeepStrictEqual(await pilot.attemptFor(requestId, 'reconcile'), { status: pending ? 'pull_pending' : 'absent' });
+      if (scenario === 'conflict') {
+        await assert.rejects(pilot.attemptFor(requestId, 'reconcile'), blocked('publish_absence_unproven'));
+        pilot.remoteState('absent');
+        await assert.rejects(pilot.attemptFor(requestId, 'reconcile'), blocked('publish_readback_conflict'));
+        assert.equal(observations, 0);
+        return;
+      }
+      assert.partialDeepStrictEqual(await pilot.attemptFor(requestId, 'reconcile'),
+        { status: pending ? 'pull_pending' : 'absent', ...(successor && { successorRequired: true }) });
+      assert.equal(released, expired || scenario === 'legacy-prepare');
+      assert.equal(successorProofs, Number(successor));
       assert.equal(observations, 1);
       return;
     }
 
     if (!legacy) {
+      let adopted: unknown;
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _options: unknown, work: (sql: Sql) => Promise<unknown>) => work({
         query(statement: string, parameters?: unknown[]) {
+          if (statement.includes('FROM v2.g5_publish_quarantines') || statement.includes('FROM v2.effect_receipts')) {
+            return Promise.resolve({ rows: [], rowCount: 0 });
+          }
+          if (statement.includes('FROM v2.goal_heads') || statement.includes('FROM v2.delivery_attempts d')) {
+            return Promise.resolve({ rows: [{}], rowCount: 1 });
+          }
+          if (statement.includes('FROM v2.leases')) return Promise.resolve({ rows: [{ state: 'released' }], rowCount: 1 });
+          if (statement.includes('INSERT INTO v2.g5_publish_adopted_receipts')) {
+            adopted = parameters?.[8];
+            pilot.receiptRows.set('g5_publish_adopted_receipts', { receipt: adopted });
+            return Promise.resolve({ rows: [], rowCount: 0 });
+          }
+          if (statement.includes('FROM v2.g5_publish_adopted_receipts')) {
+            return Promise.resolve({ rows: [{ receipt: adopted }], rowCount: 1 });
+          }
           assert.match(statement, /v2.attest_g5_readback/u);
           assert.equal(parameters?.[4], publishKey);
           assert.equal(parameters?.[5], canonicalDigest(published));
@@ -515,6 +569,8 @@ for (const [scenario, title] of [
       }));
       assert.partialDeepStrictEqual(await pilot.attemptFor(requestId, 'reconcile'),
         { path: request.path, attemptId, leaseId, preparedSha: sha, published, ref: 'refs/heads/g5/' + publishKey });
+      pilot.remoteState('offline');
+      assert.partialDeepStrictEqual(await pilot.attemptFor(requestId, 'receipt'), { attemptId, published });
       return;
     }
     const receipt = await pilot.attemptFor(requestId, 'receipt') as Record<string, unknown>;

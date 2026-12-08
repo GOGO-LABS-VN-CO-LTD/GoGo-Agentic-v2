@@ -259,7 +259,8 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     resume = { resumeDisposition: 'terminal' };
   } else if (claim?.disposition === 'leased'
       && (await sql.query("SELECT to_regclass('v2.g5_publish_absences') IS NOT NULL AS ready")).rows[0]?.ready === true
-      && (await sql.query(`SELECT 1 FROM v2.g5_publish_absences a WHERE (a.scope_id,a.goal_id,a.request_id)=($1,$2,$3)`,
+      && (await sql.query(`SELECT 1 FROM v2.g5_publish_absences a WHERE (a.scope_id,a.goal_id,a.request_id)=($1,$2,$3)
+        UNION SELECT 1 FROM v2.g5_publish_pull_successors p WHERE (p.scope_id,p.goal_id,p.request_id)=($1,$2,$3)`,
         [...goalKey(path), claim.request_id])).rowCount === 1) {
     resume = { resumeFrom: 'claim_successor', expectedGeneration: head.recovery_generation };
   } else if (claim && (claim.disposition !== 'active' || executionSources.some(source => read(source).length > 0))) {

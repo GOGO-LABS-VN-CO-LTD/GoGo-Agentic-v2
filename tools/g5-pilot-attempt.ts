@@ -25,7 +25,7 @@ import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, publishDeliveryKey, publishIntentDigest, type PublishTarget } from '../src/execution/internal/publisher.ts';
+import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { JournalHeadSchema, scopeKey, withConnection } from '../src/persistence/postgres.ts';
@@ -606,10 +606,9 @@ export async function readPublishEvidence(settings: { attempt?: ReceiptSettings 
   const { path, sessionId, invocationId, attemptId, leaseId, leaseEpoch, write } = request;
   requirePilot(write, 'receipt_write_binding');
   const { key, intent, root, stop, identity, record, row } = await readHostPublication(settings, manifest, target);
-  requirePilot(row?.prepared && (row.receipt || allowRecovery && row.push_dispatched === 1),
-    'publish_ledger_receipt');
+  requirePilot(row?.prepared && (row.receipt || row.push_dispatched === 1 || row.pull_dispatched === 1), 'publish_ledger_receipt');
   const prepared = PreparedPublishSchema.parse(JSON.parse(String(row.prepared)));
-  const published = row.receipt ? PublishReceiptSchema.parse(JSON.parse(String(row.receipt))) : undefined;
+  let published = row.receipt ? PublishReceiptSchema.parse(JSON.parse(String(row.receipt))) : undefined;
   requirePilot(prepared.intent === intent && prepared.root === root && (!published || prepared.sha === published.sha)
     && canonicalDigest(prepared.stop) === canonicalDigest(stop), 'publish_receipt_binding');
 
@@ -641,6 +640,16 @@ export async function readPublishEvidence(settings: { attempt?: ReceiptSettings 
       version: 1, kind: 'g5_publish', intent, sha: prepared.sha,
     }), 'delivery_receipt_binding');
 
+  if (!published && delivery.status === 'confirmed') {
+    const { rows: [adopted] } = await sql.query(`SELECT receipt FROM v2.g5_publish_adopted_receipts
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest)=($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [...runKey, key, attemptId, delivery.evidence_digest]);
+    if (adopted) {
+      published = PublishReceiptSchema.parse(adopted.receipt);
+      requirePilot(published.sha === prepared.sha && canonicalDigest(published) === delivery.evidence_digest, 'delivery_receipt_binding');
+    }
+  }
+  requirePilot(published || allowRecovery, 'publish_ledger_receipt');
   if (!published && delivery.status !== 'confirmed') {
     const marker = await sql.query(`SELECT 1 FROM v2.g5_publish_dispatches
       WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`,
@@ -670,6 +679,13 @@ export async function verifyRemoteReceipt(settings: Pick<Settings, 'runId'>, man
   return { ...observed, published: observed.published };
 }
 
+function remoteConflict(error: unknown) {
+  const cause = error instanceof PilotBlocked && error.cause instanceof Error ? error.cause : error;
+  if (cause instanceof RemoteReceiptConflict || cause instanceof Error && [
+    'github_pr_binding_mismatch', 'github_commit_files_mismatch', 'github_content_binding_mismatch',
+  ].includes(cause.message)) return cause.message;
+}
+
 async function observePreparedPublish(settings: Pick<Settings, 'runId'>, manifest: G5Manifest, target: PublishTarget,
   receipt: Omit<Receipt, 'published'> & { published?: Receipt['published'] | undefined }, readRemote: ControlReadback) {
   const write = manifest.request.write!;
@@ -695,31 +711,64 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId' | 'attem
   const receipt = 'receipt' in evidence ? { ...evidence.receipt, published: evidence.published } : evidence;
   const { ref, key, published, readbackDigest } = await observePreparedPublish(settings, manifest, target, receipt, readRemote)
     .catch(async (error: unknown) => {
-      const conflict = error instanceof PilotBlocked && error.cause instanceof Error ? error.cause : error;
-      if ('receipt' in evidence && conflict instanceof Error && (conflict instanceof RemoteReceiptConflict || [
-        'github_pr_binding_mismatch', 'github_commit_files_mismatch', 'github_content_binding_mismatch',
-      ].includes(conflict.message))) {
+      const conflict = remoteConflict(error);
+      if ('receipt' in evidence && conflict) {
         await writer(async sql => {
           const { delivery, latest } = await lockPublishDelivery(sql, manifest, evidence, evidence.pullDispatched ? 'pull' : 'push');
-          if (!latest || ['unknown', 'confirmed'].includes(String(latest.status))) await appendPublishObservation(sql, delivery, 'quarantined',
-            canonicalDigest({ binding: evidence.prepared.intent, sha: evidence.prepared.sha, conflict: conflict.message }));
+          const observation = canonicalDigest({ binding: evidence.prepared.intent, sha: evidence.prepared.sha, conflict });
+          await quarantinePublish(sql, evidence.runKey, evidence.key, observation);
+          if (!latest || ['unknown', 'confirmed'].includes(String(latest.status))) {
+            await appendPublishObservation(sql, delivery, 'quarantined', observation);
+          }
         });
       }
       throw error;
     });
   if (!published) {
     requirePilot('receipt' in evidence && !evidence.pullDispatched, 'remote_receipt_binding');
+    let successorRequired = false;
     await writer(async sql => {
       const { delivery, lease, latest } = await lockPublishDelivery(sql, manifest, evidence, 'push');
-      requirePilot(lease.state === 'held' && (!latest || latest.status === 'unknown'), 'publish_dispatch_binding');
+      requirePilot(!latest || latest.status === 'unknown', 'publish_dispatch_binding');
       const current = await readHostPublication(settings, manifest, target);
       requirePilot(current.row?.push_dispatched === 1 && current.row.pull_dispatched === 0
-        && current.row.receipt === null, 'publish_dispatch_binding');
+        && current.row.receipt === null && canonicalDigest(PreparedPublishSchema.parse(JSON.parse(String(current.row.prepared)))) === canonicalDigest(evidence.prepared), 'publish_dispatch_binding');
+      // A PostgreSQL-only pull marker is also an uncertain POST.
+      const pull = await sql.query(`SELECT 1 FROM v2.g5_publish_effect_dispatches WHERE
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7) AND effect_kind='pull'`, delivery);
+      requirePilot(pull.rowCount === 0, 'publish_dispatch_binding');
       await sql.query(`INSERT INTO v2.g5_publish_push_readbacks
         (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,head_sha,readback_digest)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, [...delivery, evidence.prepared.sha, readbackDigest]);
+      successorRequired = lease.state === 'released' || lease.expired === true;
+      if (!successorRequired) return;
+
+      const { request } = manifest;
+      const write = request.write!;
+      const requestDigest = canonicalDigest(request);
+      const logicalIntent = publishIntentDigest(write, target, request.planDigest, sandboxPublishArguments(write, target.repositoryId));
+      if (lease.state === 'held') await releaseForReadback(sql, manifest, evidence.runKey, evidence.prepared.stopProof, current.stop);
+      const saved = await sql.query(`INSERT INTO v2.g5_publish_pull_successors
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,request_id,request_digest,logical_intent,head_sha)
+        SELECT p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id,$8::v2.id,$9::v2.digest,$10::v2.digest,p.head_sha
+        FROM v2.g5_publish_push_readbacks p JOIN v2.scheduler_claims c
+          USING (scope_id,goal_id,plan_id,task_id,run_id,attempt_id)
+        WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=($1,$2,$3,$4,$5,$6,$7)
+          AND (c.request_id,c.request_digest,c.session_id)=($8,$9,v2.setting('session'))
+          AND c.disposition IN ('leased','stopped_for_successor') AND c.verified_stop_digest IS NOT NULL
+          AND p.head_sha=$11 AND p.readback_digest=$12
+        ON CONFLICT DO NOTHING RETURNING 1`, [...delivery, request.claimRequestId, requestDigest, logicalIntent,
+        evidence.prepared.sha, readbackDigest]);
+      if (saved.rowCount !== 1) {
+        const replay = await sql.query(`SELECT 1 FROM v2.g5_publish_pull_successors
+          WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,request_id,request_digest,logical_intent,head_sha)=
+            ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [...delivery, request.claimRequestId, requestDigest,
+          logicalIntent, evidence.prepared.sha]);
+        requirePilot(replay.rowCount === 1, 'publish_readback_conflict');
+      }
     });
-    return { status: 'pull_pending' as const, attemptId: receipt.attemptId, ref, preparedSha: receipt.preparedSha };
+    return { status: 'pull_pending' as const, attemptId: receipt.attemptId, ref, preparedSha: receipt.preparedSha,
+      ...(successorRequired ? { successorRequired: true } : {}) };
   }
   if ('receipt' in evidence) requirePilot(evidence.published || evidence.pullDispatched, 'publish_dispatch_binding');
   const receiptDigest = canonicalDigest(published);
@@ -741,6 +790,17 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId' | 'attem
     requirePilot(saved.rowCount === 1, 'publish_readback_conflict');
   });
   await writer(async sql => {
+    if ('receipt' in evidence && !evidence.published) {
+      await lockPublishDelivery(sql, manifest, evidence);
+      const delivery = [...evidence.runKey, key, request.attemptId];
+      await sql.query(`INSERT INTO v2.g5_publish_adopted_receipts
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest,receipt)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, [...delivery, receiptDigest, published]);
+      const { rows: [saved] } = await sql.query(`SELECT receipt FROM v2.g5_publish_adopted_receipts
+        WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest)=($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [...delivery, receiptDigest]);
+      requirePilot(saved && canonicalDigest(saved.receipt) === receiptDigest, 'publish_readback_conflict');
+    }
     if (pending) await recoverPublishReceipt(sql, manifest, pending, receiptDigest);
     const { rows } = await sql.query('SELECT v2.attest_g5_readback($1,$2,$3,$4,$5,$6,$7,$8) AS completed',
       [1, environmentId, request, canonicalDigest(request), key, receiptDigest,
@@ -755,22 +815,30 @@ async function recoverPublishReceipt(sql: Sql, manifest: G5Manifest, evidence: P
   const { delivery, lease, latest } = await lockPublishDelivery(sql, manifest, evidence);
   requirePilot(!latest || latest.status === 'unknown' || latest.status === 'confirmed' && latest.evidence_digest === receiptDigest,
     'delivery_receipt_binding');
-  if (lease.state !== 'released') await releaseForReadback(sql, manifest, runKey, prepared.stopProof);
+  if (lease.state !== 'released') await releaseForReadback(sql, manifest, runKey, prepared.stopProof, prepared.stop);
   // Lease release may have appended an unknown receipt under this lock.
   if (latest?.status !== 'confirmed') await appendPublishObservation(sql, delivery, 'confirmed', receiptDigest);
 }
 
 async function releaseForReadback(sql: Sql, manifest: G5Manifest, runKey: readonly unknown[],
-  stopProof: z.infer<typeof PreparedPublishSchema>['stopProof']) {
+  stopProof: z.infer<typeof PreparedPublishSchema>['stopProof'], stop: unknown) {
   const { request } = manifest;
-  requirePilot(stopProof, 'scheduler_stop_evidence_denied');
   const updated = await sql.query(`UPDATE v2.leases SET state='released',body=jsonb_set(body,'{state}','"released"')
     WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch)=($1,$2,$3,$4,$5,$6,$7) AND state='held'`,
   [...runKey, request.leaseId, request.leaseEpoch]);
   requirePilot(updated.rowCount === 1, 'scheduler_stop_evidence_denied');
+  const requestDigest = canonicalDigest(request);
+  if (!stopProof) {
+    const stopDigest = canonicalDigest({ stop, binding: bindingFor(manifest) });
+    const { rows: [signed] } = await sql.query('SELECT v2.attest_g5_inventory_stop($1,$2,$3,$4,$5) AS attestation',
+      [...runKey.slice(0, 2), request.claimRequestId, requestDigest, stopDigest]);
+    const attestation = digest.safeParse(signed?.attestation).data;
+    requirePilot(attestation, 'scheduler_stop_evidence_denied');
+    stopProof = { digest: stopDigest, attestation };
+  }
   const { rows: [proof] } = await sql.query(
     'SELECT v2.reconcile_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS reconciled',
-    [...runKey.slice(0, 4), request.claimRequestId, canonicalDigest(request), request.path.executionRunId,
+    [...runKey.slice(0, 4), request.claimRequestId, requestDigest, request.path.executionRunId,
       request.attemptId, request.leaseId, request.leaseEpoch, request.worktreeId, stopProof.digest, stopProof.attestation]);
   requirePilot(proof?.reconciled === true, 'scheduler_stop_evidence_denied');
 }
@@ -789,9 +857,17 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
   const { path, write } = request;
   requirePilot(write, 'receipt_write_binding');
   const ref = 'refs/heads/g5/' + key;
-  const remote = await readRemote(target, ref, write.file, 'sha' in prepared ? prepared.sha : write.baseSha,
-    write.baseRef.slice('refs/heads/'.length));
-  requirePilot(remote.refSha === null && remote.pulls.length === 0, 'publish_absence_unproven');
+  const expectedSha = 'sha' in prepared ? prepared.sha : undefined;
+  const remote = await readRemote(target, ref, write.file, expectedSha ?? write.baseSha,
+    write.baseRef.slice('refs/heads/'.length)).catch((error: unknown) => {
+      const conflict = remoteConflict(error);
+      if (!conflict) throw error;
+      return { conflict };
+    });
+  const absent = 'refSha' in remote && remote.refSha === null && remote.pulls.length === 0;
+  const conflict = 'conflict' in remote || remote.refSha !== null && remote.refSha !== expectedSha
+    || remote.pulls.length > 1 || remote.pulls.some(pull => pull.sha !== expectedSha);
+  requirePilot(absent || conflict, 'publish_absence_unproven');
   const logicalIntent = publishIntentDigest(write, target, request.planDigest, sandboxPublishArguments(write, target.repositoryId));
   const requestDigest = canonicalDigest(request);
   const observation = canonicalDigest({ intent, requestDigest, target, ref, observation: 'absent' });
@@ -805,6 +881,11 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AND disposition IN ('leased','stopped_for_successor')`,
     [...taskKey, request.claimRequestId, requestDigest, request.attemptId, request.sessionId, request.leaseId, request.leaseEpoch]);
     requirePilot(claim, 'receipt_scheduler_claim');
+    if (!absent) {
+      await quarantinePublish(sql, taskKey, key, canonicalDigest({ logicalIntent, requestDigest, remote }));
+      return;
+    }
+    requirePilot(!await publishQuarantined(sql, taskKey, key), 'publish_readback_conflict');
     if (claim.disposition === 'stopped_for_successor') {
       const replay = await sql.query(`SELECT 1 FROM v2.g5_publish_absences
         WHERE (scope_id,goal_id,plan_id,task_id,request_id,observation_digest)=($1,$2,$3,$4,$5,$6)`,
@@ -817,7 +898,7 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
       WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4,$5,$6,$7,$8)
         AND launch_started FOR UPDATE`, [...runKey, request.leaseId, request.leaseEpoch, request.attemptId]);
     requirePilot(lease?.state === 'released' && claim.verified_stop_digest
-      || lease?.state === 'held' && 'stopProof' in prepared && prepared.stopProof, 'scheduler_stop_evidence_denied');
+      || lease?.state === 'held' && !('status' in prepared), 'scheduler_stop_evidence_denied');
     const latest = await readHostPublication(settings, manifest, target);
     requirePilot(canonicalDigest(latest.row) === canonicalDigest(row), 'publish_absence_unproven');
     const { rows: deliveries } = await sql.query(`SELECT d.action_id,d.attempt_id,d.body,d.g5_publish_fenced,
@@ -834,7 +915,8 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
     requirePilot(deliveries.length <= 1 && (!delivery || delivery.action_id === key && delivery.attempt_id === request.attemptId
       && z.object({ intent: digest }).safeParse(delivery.body).data?.intent === intent && delivery.g5_publish_fenced === true && delivery.dispatched === false
       && (delivery.status == null || delivery.status === 'unknown' || delivery.status === 'absent')), 'publish_absence_unproven');
-    if (lease.state === 'held') await releaseForReadback(sql, manifest, runKey, 'stopProof' in prepared ? prepared.stopProof : undefined);
+    if (lease.state === 'held') await releaseForReadback(sql, manifest, runKey,
+      'stopProof' in prepared ? prepared.stopProof : undefined, latest.stop);
     if (delivery && delivery.status !== 'absent') {
       await appendPublishObservation(sql, [...runKey, key, request.attemptId], 'absent', observation);
     }
@@ -843,7 +925,13 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
     [...taskKey, request.claimRequestId, requestDigest, request.attemptId, intent, logicalIntent, observation]);
   });
+  requirePilot(absent, 'publish_absence_unproven');
   return { status: 'absent' as const, requestId: request.claimRequestId, ref, observation };
+}
+
+async function quarantinePublish(sql: Sql, taskKey: readonly unknown[], key: string, observation: string) {
+  await sql.query(`INSERT INTO v2.g5_publish_quarantines (scope_id,goal_id,task_id,action_id,evidence_digest)
+    VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [taskKey[0], taskKey[1], taskKey[3], key, observation]);
 }
 
 async function lockPublishDelivery(sql: Sql, manifest: G5Manifest, evidence: PublishEvidence, kind: 'push' | 'pull' = 'pull') {
@@ -853,7 +941,8 @@ async function lockPublishDelivery(sql: Sql, manifest: G5Manifest, evidence: Pub
   const { rowCount: locked } = await sql.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE',
     runKey.slice(0, 2));
   requirePilot(locked === 1, 'claim_completion_denied');
-  const { rows: [lease] } = await sql.query(`SELECT state,body FROM v2.leases
+  requirePilot(!await publishQuarantined(sql, runKey, key), 'publish_readback_conflict');
+  const { rows: [lease] } = await sql.query(`SELECT state,body,expires_at <= clock_timestamp() AS expired FROM v2.leases
     WHERE (scope_id,goal_id,plan_id,task_id,run_id,lease_id,epoch,launch_intent)=($1,$2,$3,$4,$5,$6,$7,$8)
       AND launch_started FOR UPDATE`, [...runKey, request.leaseId, request.leaseEpoch, request.attemptId]);
   requirePilot(lease?.state === 'held' || lease?.state === 'released', 'delivery_receipt_binding');

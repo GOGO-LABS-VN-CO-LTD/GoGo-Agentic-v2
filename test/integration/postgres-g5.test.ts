@@ -22,7 +22,12 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
   await t.test('#384 G5 lost PR acknowledgement reconciles the original attempt',
     { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack'));
   await t.test('#384 G5 lost push acknowledgement runs only the pending pull',
-    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack'));
+    { skip: !optedIn, timeout: 480_000 }, async t => {
+      await t.test('live lease keeps the pending pull on the original attempt',
+        { timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack'));
+      await t.test('expired lease hands the pending pull to one successor',
+        { timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack-expired'));
+    });
   const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
   await t.test('#384 G5 prepare without delivery recovers one successor',
     { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-lease-successor'));

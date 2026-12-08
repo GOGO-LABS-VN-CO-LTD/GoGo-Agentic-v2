@@ -620,8 +620,12 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       await query(`CREATE TRIGGER interrupt_publish_delivery BEFORE INSERT ON v2.delivery_attempts
         FOR EACH ROW EXECUTE FUNCTION public.interrupt_publish_delivery()`, []);
       await complete(args, { async recoverAbsence(reconcile) {
-        const ledger = new DatabaseSync(config.dispatch!.attempt!.ledgerPath, { readOnly: true });
-        try { preserved = ledger.prepare('SELECT * FROM g5_publish').get(); } finally { ledger.close(); }
+        const ledger = new DatabaseSync(config.dispatch!.attempt!.ledgerPath);
+        try {
+          // Baseline writers persisted the stopped inventory but omitted stopProof.
+          ledger.exec("UPDATE g5_publish SET prepared=json_remove(prepared,'$.stopProof')");
+          preserved = ledger.prepare('SELECT * FROM g5_publish').get();
+        } finally { ledger.close(); }
         assert.partialDeepStrictEqual(preserved, { receipt: null, push_dispatched: 0, pull_dispatched: 0 });
         assert.equal((await query('SELECT 1 FROM v2.delivery_attempts WHERE scope_id=$1', keys.slice(0, 1))).rowCount, 0);
         assert.deepEqual((await query('SELECT disposition FROM v2.scheduler_claims WHERE scope_id=$1 AND request_id=$2',
@@ -938,7 +942,7 @@ export function assertPilotWindowPrepare(result: unknown, window: string, otherW
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'lost-push-ack-expired', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -2128,7 +2132,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const guarded = publication.startsWith('cancel-before-') || publication.startsWith('revoke-before-');
           const controlDuringPull = publication === 'cancel-during-pull' || publication === 'revoke-during-pull';
           const stage = guarded ? publication.slice(publication.indexOf('-') + 1)
-            : publication === 'two-workers' || publication === 'lost-push-ack' ? 'push' : controlDuringPull || publication === 'lost-pull-ack' ? 'pull' : publication;
+            : publication === 'two-workers' || publication.startsWith('lost-push-ack') ? 'push' : controlDuringPull || publication === 'lost-pull-ack' ? 'pull' : publication;
           const gone = { status: 'blocked', reason: 'publish_recovery_required' };
           const env = { G5_TEST_REMOTE_LOG: remoteLog, ...(!guarded && { G5_TEST_HIDE_READBACK: hide }) };
           const workerOutcome = (overrides: NodeJS.ProcessEnv = {}) => runEntry({ ...env, ...overrides })
@@ -2252,6 +2256,38 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.deepEqual(await claimDisposition(), [{ disposition: 'succeeded' }]);
                 assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
               }
+              if (publication === 'lost-push-ack-expired') {
+                await rm(hide);
+                const expiresAt = new Date(Date.now() - 1_000).toISOString();
+                assert.equal((await query(`UPDATE v2.leases SET expires_at=$3::text::timestamptz,
+                  body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,lease_id)=($1,$2)`,
+                [key, exported.leaseId, expiresAt])).rowCount, 1);
+                const recover = (...input: string[]) => invoke(['--import', driver], { ...hostEnv, ...env }, 'reconcile', ...input);
+                const pushedSha = calls[0]?.sha;
+                assert.partialDeepStrictEqual(await recover(...args), { status: 'pull_pending', successorRequired: true,
+                  preparedSha: pushedSha });
+                const checkpoint = z.object({ digest, projection: z.object({
+                  resumeFrom: z.literal('claim_successor'), expectedGeneration: revision,
+                }) }).parse(await cli('resume-checkpoint', path.goalId));
+                const resume = (command: string) => cli('resume-claim', ...args, checkpoint.digest,
+                  String(checkpoint.projection.expectedGeneration), command);
+                const [first, duplicate] = await Promise.all([resume('resume-adopted-push-1'), resume('resume-adopted-push-2')]);
+                assert.deepEqual(duplicate, first);
+                const successor = z.object({ status: z.literal('resumed'), admitted: z.literal(true),
+                  requestId: id, leaseEpoch: revision }).parse(first);
+                assert.ok(successor.leaseEpoch > exported.leaseEpoch);
+                const next = [...args.slice(0, 3), successor.requestId];
+                const files = z.object({ requestFile: z.string(), manifestFile: z.string(), worktree: z.string() })
+                  .parse(await cli('export', ...next));
+                const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...next, expiry));
+                assert.partialDeepStrictEqual(await runEntry({ ...env, G5_TEST_TREE: files.worktree,
+                  G5_TEST_REQUEST: files.requestFile, G5_MANIFEST_PATH: files.manifestFile, G5_WORKER_PROOF: proofFile }, files.requestFile),
+                { status: 'published', number: 7, sha: pushedSha });
+                assert.partialDeepStrictEqual(await recover(...next), { published: { number: 7, sha: pushedSha } });
+                assert.deepEqual(await claimDisposition(), [{ disposition: 'stopped_for_successor' }]);
+                assert.deepEqual((await readCalls()).map(call => call.kind), ['push', 'pull']);
+                assert.partialDeepStrictEqual(await readJson(effects), { launches: 2, pushes: 1, pulls: 1 });
+              }
               if (publication === 'lost-pull-ack') {
                 // The fixture commits the remote POST before withholding its acknowledgement.
                 // The recovery process has its own GitHub reader and never runs the writer entry.
@@ -2265,6 +2301,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 const [firstReadback, replay] = await Promise.all([recover(), recover()]);
                 assert.deepEqual(replay, firstReadback);
                 assert.partialDeepStrictEqual(firstReadback, { attemptId: exported.attemptId,
+                  published: { status: 'published', number: 7, sha: calls[0]?.sha } });
+                assert.partialDeepStrictEqual(await cli('receipt', ...args), { attemptId: exported.attemptId,
                   published: { status: 'published', number: 7, sha: calls[0]?.sha } });
                 assert.deepEqual(await statuses(), ['unknown', 'confirmed']);
                 assert.deepEqual(await claimDisposition(), [{ disposition: 'succeeded' }]);
@@ -2281,6 +2319,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
                   WHERE scope_id=$1 AND attempt_id=$2 ORDER BY effect_kind`, [key, exported.attemptId])).rows,
                 [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
+                assert.deepEqual(await finalize(), { status: 'reconciliation_required' });
                 const recordedAt = new Date().toISOString();
                 const invocation = { version: 1, invocationId: exported.invocationId, scope: path.scope,
                   costCenterId: 'pilot', brainId: null, issueId: null, phase: 'execute', agentRole: 'builder',

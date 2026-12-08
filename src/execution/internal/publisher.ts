@@ -43,6 +43,11 @@ export function publishDeliveryKey(action: string, attemptId: string) {
   return canonicalDigest({ action, attemptId });
 }
 
+export async function publishQuarantined(sql: Sql, task: readonly unknown[], actionId: string) {
+  return (await sql.query(`SELECT 1 FROM v2.g5_publish_quarantines
+    WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`, [task[0], task[1], task[3], actionId])).rowCount !== 0;
+}
+
 export function publishIntentDigest(write: ExecutionWrite, target: PublishTarget, planDigest: string, approvedInputDigest: string) {
   const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
   return canonicalDigest({ planDigest, approvedInputDigest, target, baseRef: write.baseRef, baseSha: write.baseSha,
@@ -143,24 +148,33 @@ export class SandboxPublisher {
     const logicalIntent = logical && publishIntentDigest(write, target, logical.planDigest, logical.approvedInputDigest);
     const ownLedgerKey = publishDeliveryKey(key, attemptId);
     const historical = this.#read(key);
-    const carried = logical && (await runSql(sql => sql.query(`SELECT s.successor_lease_epoch,a.attempt_id,a.local_intent,a.logical_intent
+    const carried = logical && (await runSql(sql => sql.query(`SELECT s.successor_lease_epoch,a.attempt_id,a.local_intent,
+        COALESCE(p.logical_intent,a.logical_intent) AS logical_intent,p.head_sha,p.action_id
       FROM v2.scheduler_claim_successions s LEFT JOIN v2.g5_publish_absences a
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id)
+      LEFT JOIN v2.g5_publish_pull_successors p
+        ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(p.scope_id,p.goal_id,p.plan_id,p.task_id,p.request_id)
       WHERE (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)=($1,$2,$3,$4,$5)
         AND s.successor_lease_epoch IS NOT NULL`, [...delivery.slice(0, 4), logical.requestId]))).rows[0];
     const ledgerKey = carried ? ownLedgerKey : key;
+    const adoptedHead = carried && typeof carried.head_sha === 'string' ? carried.head_sha : undefined;
     if (carried) {
-      const predecessor = this.#read(publishDeliveryKey(key, String(carried.attempt_id))) ?? historical;
       if (Number(carried.successor_lease_epoch) !== binding.leaseEpoch || carried.logical_intent !== logicalIntent
-          || !predecessor || predecessor.value.intent !== carried.local_intent
-          || predecessor.pushDispatched || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+          || adoptedHead && carried.action_id !== key) throw new Error('publish_key_conflict');
+      if (!adoptedHead) {
+        const predecessor = this.#read(publishDeliveryKey(key, String(carried.attempt_id))) ?? historical;
+        if (!predecessor || predecessor.value.intent !== carried.local_intent
+            || predecessor.pushDispatched || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+      }
     }
     const prior = this.#read(ledgerKey);
     if (!prior && !stopped) {
       const disposition = cancellation && await runSql(cancellation.readDisposition);
       return disposition === 'publish_recovery_required' || disposition === 'published' ? recoveryRequired : undefined;
     }
-    if (prior && prior.value.intent !== intent) throw new Error('publish_key_conflict');
+    if (prior && (prior.value.intent !== intent || adoptedHead && (prior.discarded || prior.value.sha !== adoptedHead))) {
+      throw new Error('publish_key_conflict');
+    }
     if (prior?.discarded) return finished;
     const finishDenial = async (stop: StopResult, reason: StoppedDenialReason, preparedAbsent = false) => {
       await leases.recordStop(binding, stop, () => {
@@ -175,7 +189,11 @@ export class SandboxPublisher {
         ? { status: 'denied' as const, reason }
         : { status: 'blocked' as const, reason };
     };
+    const assertUnquarantined = async (sql: Sql) => {
+      if (logical && await publishQuarantined(sql, delivery, key)) throw new Error('publish_readback_conflict');
+    };
     const readAttempt = async (sql: Sql, sha: string) => {
+      await assertUnquarantined(sql);
       const { rows: [row] } = await sql.query(`SELECT body, lease_id, lease_epoch::text, g5_publish_fenced,
           EXISTS (SELECT 1 FROM v2.effect_receipts WHERE ${deliveryKey} AND status='quarantined') AS quarantined,
           EXISTS (SELECT 1 FROM v2.g5_publish_effect_deliveries WHERE ${deliveryKey} AND effect_kind='pull') AS logical_pull
@@ -426,7 +444,7 @@ export class SandboxPublisher {
           throw new Error('publish_readback_missing');
         }
         if (observation.result) return saveReceipt(observation.result, prior.value, 'reconcile');
-        if (durable && observation.actual === null && !prior.pushDispatched && !prior.pullDispatched) {
+        if (!adoptedHead && durable && observation.actual === null && !prior.pushDispatched && !prior.pullDispatched) {
           const absent = await lockedReadback(async sql => !!(await lockLease(sql, true)).rowCount && await recordAbsence(sql, prior.value));
           if (absent) return finishDenial(prior.value.stop, 'execution_attempt_finished', true);
         }
@@ -443,6 +461,7 @@ export class SandboxPublisher {
     try {
       current = prior && durable ? prior.value : await leases.withMutation(binding, async (_guard, sql) => {
         await assertNotCancelled(sql);
+        await assertUnquarantined(sql);
         if (store.readDiffDenial(binding, attemptId)) throw new Error('publish_recovery_required');
         const existing = this.#read(ledgerKey);
         if (existing?.discarded || existing && existing.value.intent !== intent) throw new Error('publish_key_conflict');
@@ -462,7 +481,7 @@ export class SandboxPublisher {
           await assertApproval(sql);
           const stopProof = cancellation?.proveStop(canonicalDigest({ receipt, evidence: saved.evidenceRef }));
           work = PreparedPublishSchema.parse({ intent, root, stop: receipt, stopProof,
-            sha: commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
+            sha: adoptedHead ?? commitSavedFile(root, write, saved, dirname(this.ledgerPath)) });
           this.#ledger(db => db.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)').run(ledgerKey, JSON.stringify(work)));
         } else if (work && !await readAttempt(sql, work.sha)) {
           await assertApproval(sql);
@@ -477,7 +496,7 @@ export class SandboxPublisher {
           (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
           VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11)`, [...delivery, body, binding.leaseId, binding.leaseEpoch, Boolean(cancellation)]);
         if (logical && logicalIntent) {
-          for (const effectKind of ['push', 'pull']) {
+          for (const effectKind of adoptedHead ? ['pull'] : ['push', 'pull']) {
             const targetDigest = canonicalDigest({ repositoryId: target.repositoryId, ref,
               ...(effectKind === 'pull' && { base: write.baseRef }) });
             const fields = [delivery[0], path.goalId, logical.runId, path.taskId, effectKind, targetDigest];
@@ -576,6 +595,7 @@ export class SandboxPublisher {
         if (await readRemote(() => remote.readRef(write.baseRef)) !== write.baseSha) throw new PublishDenied('publish_base_changed');
       };
       if (!observation.actual) {
+        if (adoptedHead) return recoveryRequired;
         await assertBase();
         if (!await claimDispatch('push')) return recoveryRequired;
         await dispatchResponse(() => githubPublishDeadline(() => remote.push(root, ref, null, sha), 'push'));

@@ -132,7 +132,7 @@ const signed = (claims: typeof decision & { action?: 'run' } = decision, key = o
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 let planningAvailable = true;
-let remoteState: 'published' | 'push' | 'absent' = 'published';
+let remoteState: 'published' | 'push' | 'absent' | 'conflict' | 'offline' = 'published';
 const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
@@ -147,8 +147,8 @@ const ports: PilotDispatchPorts = {
       signatures++;
       return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
     },
-    readRemote: (_target, _ref, _file, sha) => Promise.resolve({
-      refSha: remoteState === 'absent' ? null : sha,
+    readRemote: (_target, _ref, _file, sha) => remoteState === 'offline' ? Promise.reject(new Error('offline')) : Promise.resolve({
+      refSha: remoteState === 'absent' ? null : remoteState === 'conflict' ? 'f'.repeat(40) : sha,
       pulls: remoteState === 'published' ? [{ number: 1, url: 'https://example.invalid/pull/1', sha }] : [],
       parents: [baseSha], content: dispatch.runId + '\n',
     }),
@@ -220,7 +220,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
-        if (statement.includes('FROM v2.g5_publish_absences')) return [];
+        if (['g5_publish_absences', 'g5_publish_quarantines'].some(table => statement.includes('FROM v2.' + table))) return [];
         if (statement.includes('AS needs_reconcile')) return [{ needs_reconcile: !!lease || !!execution || !!publishDisposition }];
         if (statement.includes('SELECT v2.claim_successor_dispatch')) return [{ allowed: true }];
         if (statement.includes('FROM v2.run_checkpoints c JOIN v2.run_checkpoint_outbox')) {
@@ -270,6 +270,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ replaced: true }];
         }
         for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
+        if (statement.includes('FROM v2.g5_publish_adopted_receipts')) return [];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
           cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
           return [cancellation];

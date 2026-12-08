@@ -172,8 +172,9 @@ CREATE POLICY quarantine_owner_disposition_read ON v2.g5_publish_quarantines FOR
       WHERE (g.scope_id,g.goal_id,g.owner_actor,g.owner_id)=
         (g5_publish_quarantines.scope_id,g5_publish_quarantines.goal_id,v2.setting('actor'),v2.setting('principal'))));
 
--- One Owner decision closes one quarantine. Rows are append-only. A quarantine
--- is open while no resolution names its evidence.
+-- An Owner decision closes one quarantine. Rows are append-only. A quarantine
+-- is open while no resolution names its evidence. A rejection may follow an
+-- adoption that reconciliation could not confirm. Nothing follows a rejection.
 CREATE TABLE v2.g5_publish_quarantine_resolutions (
   scope_id text NOT NULL,
   goal_id v2.id NOT NULL,
@@ -192,7 +193,7 @@ CREATE TABLE v2.g5_publish_quarantine_resolutions (
   grant_revision v2.counter NOT NULL,
   grant_epoch v2.counter NOT NULL,
   resolved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  PRIMARY KEY (scope_id,goal_id,task_id,action_id,evidence_digest),
+  PRIMARY KEY (scope_id,goal_id,task_id,action_id,evidence_digest,disposition),
   UNIQUE (scope_id,goal_id,command_id),
   FOREIGN KEY (scope_id,goal_id,task_id,action_id,evidence_digest) REFERENCES v2.g5_publish_quarantines,
   -- Only an adoption carries the readback that proved the remote effect.
@@ -501,16 +502,27 @@ BEGIN
         WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest)=
           (q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest)))
     OR EXISTS (SELECT 1 FROM v2.delivery_attempts d
-      LEFT JOIN LATERAL (SELECT r.status FROM v2.effect_receipts r WHERE
+      LEFT JOIN LATERAL (SELECT r.status,r.evidence_digest FROM v2.effect_receipts r WHERE
         (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
           (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
         ORDER BY sequence DESC LIMIT 1) latest ON true
       WHERE (d.scope_id,d.goal_id)=(target_scope,target_goal)
         AND COALESCE(latest.status,'unknown') NOT IN ('confirmed','absent')
-        -- A rejected quarantine settles its delivery as not ours. An adopted one waits for the confirmed receipt.
-        AND NOT (latest.status='quarantined' AND EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
-          WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.disposition)=
-            (d.scope_id,d.goal_id,d.task_id,d.action_id,'reject')))
+        -- Only the rejection of this delivery's own quarantined receipt settles it as not ours. A delivery
+        -- without a receipt stays outstanding, and so does one whose action has an unconfirmed adoption.
+        AND NOT (latest.status IS NOT DISTINCT FROM 'quarantined'
+          AND EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
+            WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest,r.disposition)=
+              (d.scope_id,d.goal_id,d.task_id,d.action_id,latest.evidence_digest,'reject'))
+          AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions a
+            WHERE (a.scope_id,a.goal_id,a.task_id,a.action_id,a.disposition)=
+              (d.scope_id,d.goal_id,d.task_id,d.action_id,'adopt')
+              AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions s
+                WHERE (s.scope_id,s.goal_id,s.task_id,s.action_id,s.evidence_digest,s.disposition)=
+                  (a.scope_id,a.goal_id,a.task_id,a.action_id,a.evidence_digest,'reject'))
+              AND NOT EXISTS (SELECT 1 FROM v2.effect_receipts c
+                WHERE (c.scope_id,c.goal_id,c.task_id,c.action_id,c.status,c.evidence_digest)=
+                  (a.scope_id,a.goal_id,a.task_id,a.action_id,'confirmed',a.receipt_digest))))
         AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
           SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
             USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)

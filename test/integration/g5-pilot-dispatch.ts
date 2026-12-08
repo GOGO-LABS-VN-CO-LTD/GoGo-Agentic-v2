@@ -606,7 +606,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       workflow_phase: mode === 'terminal-cancel' ? 'cancelling' : 'executing', deliveries: 0, decisions: 0 }]);
     // Only the Owner's resolution reopens the terminal path. The quarantine row itself is never removed.
     const evidence = canonicalDigest(quarantine);
-    const open = [{ taskId: path.taskId, actionId: 'fixture-publish-conflict', evidenceDigest: evidence }];
+    const open = [{ taskId: path.taskId, actionId: 'fixture-publish-conflict', evidenceDigest: evidence, status: 'open' }];
     const openQuarantines = async () => z.object({ open: z.array(z.unknown()) }).parse(await cli('quarantines', ...args)).open;
     assert.deepEqual(await openQuarantines(), open);
     const resolutions = () => query(`SELECT disposition,command_id,reason,readback_digest,receipt_digest
@@ -630,6 +630,51 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`, quarantine)).rowCount, 1);
     assert.deepEqual((await disposition()).rows, [{ disposition: 'active',
       workflow_phase: mode === 'terminal-cancel' ? 'cancelling' : 'executing', deliveries: 0, decisions: 0 }]);
+    if (mode === 'terminal-abandon') {
+      // No attempt runs in this case, so the publish rows are fixture rows written without their foreign keys.
+      const fixture = (work: (sql: Sql) => Promise<unknown>) => withConnection(admin, connection => transaction(connection, async sql => {
+        await sql.query('SET LOCAL session_replication_role = replica');
+        await work(sql);
+      }));
+      const { rows: [claimed] } = await query('SELECT plan_id FROM v2.scheduler_claims WHERE (scope_id,goal_id,request_id)=($1,$2,$3)',
+        [...keys, requestId]);
+      const delivery = [...keys, claimed?.plan_id, path.taskId, 'fixture-run', 'fixture-publish-conflict', 'fixture-attempt'];
+      await fixture(sql => sql.query(`INSERT INTO v2.delivery_attempts
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,'fixture-lease',1,true)`,
+      [...delivery, { version: 1, kind: 'g5_publish', intent: canonicalDigest(delivery), sha: 'a'.repeat(40) }]));
+      // The earlier rejection names other evidence. It cannot settle a delivery that has no receipt.
+      assert.deepEqual(await finish(), { status: 'reconciliation_required' });
+
+      const later = canonicalDigest({ delivery, conflict: 'later' });
+      const adoptedReceipt = canonicalDigest({ delivery, receipt: 'adopted' });
+      const { subject } = config.identities.owner;
+      await fixture(async sql => {
+        await sql.query(`INSERT INTO v2.g5_publish_quarantines (scope_id,goal_id,task_id,action_id,evidence_digest)
+          VALUES ($1,$2,$3,$4,$5)`, [...quarantine, later]);
+        await sql.query(`INSERT INTO v2.effect_receipts
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,1,'quarantined',$7,1,$8)`, [...delivery, later]);
+        await sql.query(`INSERT INTO v2.g5_publish_quarantine_resolutions
+          (scope_id,goal_id,task_id,action_id,evidence_digest,disposition,command_id,reason_digest,reason,
+           readback_digest,receipt_digest,actor_id,principal_id,grant_id,grant_revision,grant_epoch)
+          VALUES ($1,$2,$3,$4,$5,'adopt','fixture-adopt-later',$6,'fixture adoption',$7,$7,$8,$9,'fixture-grant',1,0)`,
+        [...quarantine, later, canonicalDigest('fixture adoption'), adoptedReceipt, subject.actorId, subject.principalId]);
+      });
+      // Both quarantines are closed. The first rejection must not hide the adoption that is still unconfirmed.
+      assert.deepEqual(await openQuarantines(), [{ ...open[0], evidenceDigest: later, status: 'adopted' }]);
+      assert.deepEqual(await finish(), { status: 'reconciliation_required' });
+      assert.deepEqual((await disposition()).rows, [{ disposition: 'active', workflow_phase: 'executing', deliveries: 1, decisions: 0 }]);
+      // Reconciliation cannot confirm this fixture adoption. The Owner withdraws it with the real command.
+      const withdrawal = 'The adopted pull request cannot be confirmed.';
+      const withdraw = () => cli('quarantine-reject', ...args, later, 'fixture-withdraw', withdrawal);
+      const withdrawn = await withdraw();
+      assert.partialDeepStrictEqual(withdrawn, { status: 'rejected', evidenceDigest: later, commandId: 'fixture-withdraw',
+        withdrawnAdoption: 'fixture-adopt-later' });
+      assert.deepEqual(await withdraw(), withdrawn);
+      assert.deepEqual(await openQuarantines(), []);
+      assert.equal((await resolutions()).rowCount, 3);
+    }
     const [terminal, replay] = await Promise.all([finish(), finish()]);
     assert.partialDeepStrictEqual(terminal, { status: expected });
     assert.deepEqual(replay, terminal);

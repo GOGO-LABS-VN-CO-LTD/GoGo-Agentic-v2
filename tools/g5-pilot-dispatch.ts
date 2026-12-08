@@ -15,7 +15,7 @@ import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, DomainDenial, EvidenceRefSchema, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
-import { listOpenQuarantines, openPublishQuarantine, QuarantineProofSchema, QuarantineResolutionDenied, readQuarantineResolution, resolvePublishQuarantine } from '../src/execution/internal/publish-quarantine.ts';
+import { listOpenQuarantines, openPublishQuarantine, rejectedPublishDelivery, QuarantineProofSchema, QuarantineResolutionDenied, readQuarantineResolution, resolvePublishQuarantine } from '../src/execution/internal/publish-quarantine.ts';
 import type { QuarantineCommand } from '../src/execution/internal/publish-quarantine.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, lockGoal, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
@@ -357,15 +357,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             AND status NOT IN ('complete','reconciled'))
           OR EXISTS (SELECT 1 FROM v2.pilot_critic_turns WHERE (scope_id,goal_id)=($1,$2) AND NOT lease_closed)
           OR EXISTS (SELECT 1 FROM v2.delivery_attempts d LEFT JOIN LATERAL (
-            SELECT status FROM v2.effect_receipts r WHERE
+            SELECT status,evidence_digest FROM v2.effect_receipts r WHERE
               (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id)=
               (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
             ORDER BY sequence DESC LIMIT 1
           ) latest ON true WHERE (d.scope_id,d.goal_id)=($1,$2)
             AND latest.status IS DISTINCT FROM 'confirmed' AND latest.status IS DISTINCT FROM 'absent'
-            AND NOT (latest.status='quarantined' AND EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
-              WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.disposition)=
-                (d.scope_id,d.goal_id,d.task_id,d.action_id,'reject')))
+            AND NOT ${rejectedPublishDelivery}
             AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
               SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
                 USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)

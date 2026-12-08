@@ -732,7 +732,9 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId' | 'attem
           const { delivery, latest } = await lockPublishDelivery(sql, manifest, evidence, evidence.pullDispatched ? 'pull' : 'push');
           const observation = canonicalDigest({ binding: evidence.prepared.intent, sha: evidence.prepared.sha, conflict });
           await quarantinePublish(sql, evidence.runKey, evidence.key, observation);
-          if (!latest || ['unknown', 'confirmed'].includes(String(latest.status))) {
+          // The latest receipt always names the quarantine that currently holds this delivery.
+          if (!latest || ['unknown', 'confirmed'].includes(String(latest.status))
+              || latest.status === 'quarantined' && latest.evidence_digest !== observation) {
             await appendPublishObservation(sql, delivery, 'quarantined', observation);
           }
         });

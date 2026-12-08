@@ -2388,13 +2388,22 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
     await files.run('commission', temporal);
     const pool = postgresPool((await readPilotSecret(files.config.database.app)).toString().trim(), 2);
     try {
+      if (testCase === 'C21') {
+        await withConnection(pool, async sql => {
+          const { rows: [privileges] } = await sql.query(`SELECT
+            has_function_privilege(current_user, 'v2.g3_budget_usage(text,text,text)', 'EXECUTE') AS usage,
+            has_function_privilege(current_user, 'v2.has_g3_budget_history(text,text)', 'EXECUTE') AS history`);
+          assert.deepEqual(privileges, { usage: false, history: false });
+        });
+      }
       const query = (statement: string, args: unknown[] = []) => withConnection(admin, sql => sql.query(statement, args));
       const dbTime = async () => z.date().parse((await query('SELECT clock_timestamp() AS now')).rows[0]?.now).getTime();
       const config = { ...files.config, temporal };
       const { environmentId } = config;
       const accountId = 'shared-account';
       const costCenterId = 'pilot';
-      const account = { accountId, costCenterId, accountMaxCalls: 20, accountCapMicros: 675_984 };
+      const account = { accountId, costCenterId, accountMaxCalls: 20,
+        accountCapMicros: testCase === 'C07' ? 1_000_000 : 675_984 };
       const pathFor = (scope: PlanPath['scope'], runId: string) => pilotPlanPath({ scope }, runId);
       const branchA = pathFor(gogo, 'pilot-budget-a');
       const branchB = pathFor(productB, 'pilot-budget-b');

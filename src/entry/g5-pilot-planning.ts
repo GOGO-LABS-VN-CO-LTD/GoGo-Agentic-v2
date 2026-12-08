@@ -231,7 +231,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
   };
   const resolveDigests = async (context: TenantContext, sql: Sql, mode: 'planning' | 'renewal' | 'dispatch' = 'planning') => {
     const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
-      b.account_id,b.cost_center_id,p.body->>'budgetPolicyDigest' AS historical_digest
+      b.account_id,b.cost_center_id,b.generation,b.authorized_cap_ref,p.body->>'budgetPolicyDigest' AS historical_digest
       FROM v2.reasoning_windows w
       LEFT JOIN v2.budget_window_bindings b USING (scope_id,window_id)
       LEFT JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(w.scope_id,$3,$4)
@@ -240,19 +240,27 @@ export function composePilotPlanning(host: PilotPlanningHost,
           OR (w.window_id='g5-pilot' AND p.plan_id IS NOT NULL AND v2.owns_legacy_pilot_window(w.scope_id,$3,$5)))))
       ORDER BY b.generation DESC NULLS LAST`, [scopeKey(path.scope), rootWindow, path.goalId, path.planId, options.billingAccountId]);
     const budgetDigest = (row: unknown) => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), options.billingAccountId, options.costCenterId);
-    const historical = mode === 'dispatch' ? undefined : rows[0]?.historical_digest;
+    const historical = rows[0]?.historical_digest;
     const matched = historical ? rows.filter(row => budgetDigest(row) === historical) : rows.slice(0, 1);
     requirePilot(matched.length === 1, 'pilot_planning_budget');
     const window = matched[0]!;
     requirePilot(window.account_id == null || (window.account_id === options.billingAccountId
       && window.cost_center_id === options.costCenterId), 'pilot_planning_budget');
-    const windowId = id.parse(window.window_id);
-    if (mode !== 'renewal' && !historical) {
+    const authorityWindowId = id.parse(window.window_id);
+    const dispatchWindow = mode === 'dispatch' ? rows[0]! : window;
+    const windowId = id.parse(dispatchWindow.window_id);
+    if (mode === 'dispatch' && (Number(dispatchWindow.generation) > 0 || windowId !== authorityWindowId)) {
+      // Issuance binds each successor to the original Owner-approved budget reference.
+      requirePilot(historical && Number(dispatchWindow.generation) > 0 && dispatchWindow.authorized_cap_ref === historical
+        && dispatchWindow.account_id === options.billingAccountId
+        && dispatchWindow.cost_center_id === options.costCenterId, 'plan_authority');
+    }
+    if (mode === 'dispatch' || (mode === 'planning' && !historical)) {
       requirePilot([options.window, process.env.G5_PILOT_WINDOW].every(value => value === undefined || value === windowId),
         'pilot_window_binding');
     }
-    const plannerTool = launcherTool(route.provider, windowId);
-    const criticTool = launcherTool(ROUTES.challenger.provider, windowId);
+    const plannerTool = launcherTool(route.provider, authorityWindowId);
+    const criticTool = launcherTool(ROUTES.challenger.provider, authorityWindowId);
     const grantPins = ([
       ['effect.preplan_read', 'tool', plannerTool.manifestId, 'reason', 'read'],
       ['evidence.read', 'brain', brain, 'reason', 'read'],
@@ -291,18 +299,22 @@ export function composePilotPlanning(host: PilotPlanningHost,
         }
       }
     }
-    const manifestPin = async (tool: ReturnType<typeof launcherTool>) => {
+    const manifestPin = async (tool: ReturnType<typeof launcherTool>, selected: string) => {
       const registered = (await sql.query(`SELECT t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
         USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled
           AND t.body->>'budgetScopeId'=$4`,
-      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion, windowId])).rows[0]?.digest;
+      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion, selected])).rows[0]?.digest;
       requirePilot(typeof registered === 'string', 'pilot_planner_manifest');
       return registered;
     };
-    const registered = await manifestPin(plannerTool);
-    const criticManifest = options.critic && await manifestPin(criticTool);
+    const registered = await manifestPin(plannerTool, authorityWindowId);
+    const criticManifest = options.critic && await manifestPin(criticTool, authorityWindowId);
+    if (windowId !== authorityWindowId) {
+      await manifestPin(launcherTool(route.provider, windowId), windowId);
+      if (options.critic) await manifestPin(launcherTool(ROUTES.challenger.provider, windowId), windowId);
+    }
     return { windowId, digests: {
-      effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: await options.effectiveConfig(windowId), environmentId: host.environmentId,
+      effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: await options.effectiveConfig(authorityWindowId), environmentId: host.environmentId,
         brief, evidence: artifact.evidence, origin: artifact.origin, skillDigest: options.skillDigest, authorModel, criticModel }),
       grantSnapshotDigest: canonicalDigest([...host.builderGrants, ...grantPins.map(({ grant }) => grant)]),
       budgetPolicyDigest: budgetDigest(window),

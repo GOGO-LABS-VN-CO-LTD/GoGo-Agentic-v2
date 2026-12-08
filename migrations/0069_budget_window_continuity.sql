@@ -110,6 +110,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
   SELECT EXISTS (SELECT 1 FROM v2.g3_reservations r JOIN v2.usage_reservations u USING (scope_id,invocation_id)
     WHERE (u.scope_id,u.goal_id)=(scope_key,goal_key))
 $$;
+REVOKE EXECUTE ON FUNCTION v2.has_g3_budget_history(text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.has_g3_budget_history(text,text) TO v2_provision;
 
 -- Issuance and reservation call this after taking the account and run locks.
@@ -130,6 +131,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
     WHERE u.account_id=account_key
   ) meter
 $$;
+REVOKE EXECUTE ON FUNCTION v2.g3_budget_usage(text,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.g3_budget_usage(text,text,text) TO v2_provision;
 
 CREATE OR REPLACE FUNCTION v2.reserve_g3(window_key text, invocation_key text, ceiling_micros integer) RETURNS boolean

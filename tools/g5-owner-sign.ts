@@ -1,19 +1,25 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { link, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
 import { canonicalDigest } from '../src/contracts/digests.ts';
+import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
+import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
 import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
+import { g5OwnerApprovalClaims, g5OwnerRunClaims } from '../src/persistence/g5-owner-key.ts';
 
 const proofClaims = z.strictObject({
   channel: z.enum(['cli', 'worker']), externalId: z.string().min(1).max(512),
   sessionId: id, subject: SubjectSchema, scope: ProductSchema, environmentId: id,
   policyDigest: digest, expiresAt: z.iso.datetime(),
 });
-const approvalClaims = z.strictObject({ goalId: id, reviewId: id, planDigest: digest, expiresAt: z.iso.datetime() });
+
+const renewalDraft = z.union([RenewRunAuthorizationSchema,
+  z.strictObject({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.base64() })]);
 
 async function readPrivateKey(path: string) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -41,14 +47,48 @@ async function publish(path: string, artifact: string | Buffer) {
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 
+async function signAttempt(privatePath: string, publicPath: string, inputPath: string, outputPath: string) {
+  const evidencePath = process.env.G5_ATTEMPT_EVIDENCE;
+  if (!evidencePath) throw new Error('attempt_evidence_required');
+  const [inputStat, evidenceStat] = await Promise.all([stat(inputPath), stat(evidencePath)]);
+  if (!inputStat.isFile() || !evidenceStat.isFile()
+      || (inputStat.dev === evidenceStat.dev && inputStat.ino === evidenceStat.ino)) throw new Error('attempt_evidence_required');
+  const review = G5AttemptReviewSchema.parse(JSON.parse(await readFile(inputPath, 'utf8')));
+  const evidence = G5AttemptReviewSchema.parse(JSON.parse(await readFile(evidencePath, 'utf8')));
+  const { claims, request, attemptId, scope } = review;
+  const ttl = Date.parse(claims.expiresAt) - Date.now();
+  if (canonicalDigest(review) !== canonicalDigest(evidence) || claims.requestDigest !== canonicalDigest(request)
+      || claims.sessionId !== request.sessionId || attemptId !== request.attemptId
+      || canonicalDigest(scope) !== canonicalDigest(request.path.scope) || ttl <= 0 || ttl > workerProofMaxTtlMs) {
+    throw new Error('attempt_evidence_mismatch');
+  }
+  const hash = canonicalDigest(claims);
+  process.stderr.write(JSON.stringify({ environmentId: review.environmentId, attemptId, scope, claims }, null, 2) + '\n');
+  const confirmation = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    if (await confirmation.question('Confirm the reviewed claims digest ' + hash + '\n') !== hash) {
+      throw new Error('attempt_not_confirmed');
+    }
+  } finally { confirmation.close(); }
+  if (Date.parse(claims.expiresAt) <= Date.now()) throw new Error('attempt_expired');
+  const pem = await readFile(publicPath, 'utf8');
+  if (!pem.startsWith('-----BEGIN PUBLIC KEY-----')) throw new Error('public_key_format');
+  const key = await readPrivateKey(privatePath);
+  const signature = sign(null, Buffer.from(hash, 'ascii'), key).toString('base64url');
+  const proof = { claims, signature };
+  if (!verifyG5WorkerSignature(proof, createPublicKey(pem))) throw new Error('signature_verification');
+  await publish(outputPath, JSON.stringify(proof) + '\n');
+}
+
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
+  if (command === 'attempt') return signAttempt(privatePath, verificationPath, inputPath, outputPath);
   const key = await readPrivateKey(privatePath);
   const input = await readFile(inputPath);
   if (command === 'inventory') {
@@ -62,7 +102,21 @@ async function main(args: string[]) {
   const publicPem = await readFile(verificationPath, 'utf8');
   if (!publicPem.startsWith('-----BEGIN PUBLIC KEY-----')) throw new Error('public_key_format');
   const publicKey = createPublicKey(publicPem);
-  const claims = (command === 'proof' ? proofClaims : approvalClaims).parse(JSON.parse(input.toString('utf8')));
+  if (command === 'renew') {
+    // Accept the host's renew-export draft as is. Its byte copy must equal what these claims canonicalize to.
+    const draft = renewalDraft.parse(JSON.parse(input.toString('utf8')));
+    const claims = 'claims' in draft ? draft.claims : draft;
+    if (Date.parse(claims.expiresAt) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519') {
+      throw new Error('signing_claims_or_key');
+    }
+    const bytes = runRenewalBytes(claims);
+    if ('claims' in draft && !Buffer.from(draft.signingBytesBase64, 'base64').equals(bytes)) throw new Error('renewal_draft_bytes');
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  const claims = (command === 'proof' ? proofClaims : command === 'run' ? g5OwnerRunClaims : g5OwnerApprovalClaims).parse(JSON.parse(input.toString('utf8')));
   const ttl = Date.parse(claims.expiresAt) - Date.now();
   const maxTtl = (command === 'proof' ? 30 : 5) * 60_000;
   if (ttl <= 0 || ttl > maxTtl || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');

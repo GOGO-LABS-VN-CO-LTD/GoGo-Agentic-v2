@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { integrationShards } from '../../tools/ci-shards.ts';
 import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
-import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
 
@@ -408,4 +408,19 @@ void test('S4 master requires dispatch by the protected controller, with the mas
   f.evidence.controller.event = 'workflow_dispatch';
   f.context.binding.baseSha = sha('b');
   assert.throws(() => verifyReceipt(f.context, f.evidence), /does not match/);
+});
+
+
+void test('#320 a bound guest failure receipt cannot substitute for a success manifest', () => {
+  const f = fixture();
+  const failure = failureReceiptSchema.parse({
+    schemaVersion, executor: f.result.executor, requestArtifact: f.result.controllerArtifact, nonce: f.request.nonce,
+    checkRunId: 12, measuredSha: f.request.binding.candidateSha,
+    diagnostic: { slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 2, name: 'unknown',
+      failureType: 'testCodeFailure', pass: 0, fail: 2, skip: 0, tapBytes: 500 },
+  });
+  assert.doesNotThrow(() => verifyReceipt(f.context, f.evidence));
+  const text = JSON.stringify(failure);
+  f.evidence.result = { text, artifact: { ...f.evidence.result.artifact, contentDigest: hash(text) } };
+  assert.throws(() => verifyReceipt(f.context, f.evidence), /proofs/);
 });

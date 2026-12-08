@@ -1,4 +1,3 @@
-import { verify as verifySignature } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
@@ -12,7 +11,7 @@ import { PrincipalBroker } from '../persistence/policy.ts';
 import type { ExecutionHostDeployment } from './execution-config.ts';
 import { postgresPool, withConnection } from '../persistence/postgres.ts';
 import { requireG5AppLogin } from './g5-app-login.ts';
-import { G5ManifestSchema, G5WorkerProofSchema } from './g5-attempt-contracts.ts';
+import { G5ManifestSchema, G5WorkerProofSchema, verifyG5WorkerSignature } from './g5-attempt-contracts.ts';
 import { configureExecutionDeployment, g5HostHome, privatePath, readPrivateFile } from './execution-config.ts';
 
 const policySchema = z.strictObject({ environmentId: id, rolePolicy: RolePolicySchema });
@@ -46,12 +45,10 @@ async function load(): Promise<void> {
   ]);
   if (stopAuthorityKey.length !== 32 || stopAuthorityKey.equals(journalKey)) return;
   const { claims } = proof;
-  const authentic = () => publicKey.asymmetricKeyType === 'ed25519'
-    && Date.parse(claims.expiresAt) > Date.now()
-    && claims.sessionId === manifest.request.sessionId
+  const authentic = () => claims.sessionId === manifest.request.sessionId
     && canonicalDigest(claims.subject) === canonicalDigest(manifest.subject)
     && claims.requestDigest === canonicalDigest(manifest.request)
-    && verifySignature(null, Buffer.from(canonicalDigest(claims), 'ascii'), publicKey, Buffer.from(proof.signature, 'base64url'));
+    && verifyG5WorkerSignature(proof, publicKey);
   if (!authentic() || canonicalDigest(manifest.request.path.scope) !== config.G5_CREDENTIAL_TENANT
       || manifest.workspace.credentialRef !== config.G5_CREDENTIAL_REF
       || manifest.request.write?.file !== 'g5-proof.txt') return;

@@ -91,11 +91,14 @@ JSON supplies only the invocation to match against that binding.
 export G5_GITHUB_APP_ID=5992876
 export G5_GITHUB_INSTALLATION_ID=187497840
 export G5_GITHUB_REPOSITORY_ID=1476144936
-export G5_GITHUB_PRIVATE_KEY_PATH=/Users/gogo-exec/.config/gogo/sandbox-app.pem
+unset G5_GITHUB_PRIVATE_KEY_PATH
+export G5_GITHUB_TOKEN_PATH=/Users/gogo-exec/.config/gogo/g5-installation.json
+export G5_GITHUB_RECEIPT_PUBLIC_KEY=/Users/gogo-exec/.config/gogo/g5-receipt.pub
 export G5_DOCKER_SOCKET=unix:///Users/gogo-exec/.colima/g5/docker.sock
 node --import tsx --import /path/to/trusted-g5-deployment.mjs src/entry/execution.ts /path/to/request.json
 ```
 
-Keep the PEM at mode `0600` on the host outside the Colima mount. The entry
-keeps its default deny policy until the preload, host settings and key are
-available.
+Mint on the Owner machine with `tools/g5-owner-mint-token.ts`. The host
+uses a private token bundle and an independently provisioned Ed25519 public
+key. The entry checks custody, the signed installation binding, remaining TTL,
+and the repository scope before launch. See the [G5 host runbook](docs/g5-host-runbook.md).

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, existsSync, fchownSync, fsyncSync, fstatSync, mkdirSync, openSync,
   statfsSync, symlinkSync, writeSync } from 'node:fs';
 import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, readClaudeToken, runClaudeWithToken } from './claude-token.ts';
-import { PRE_TURN_AUTH_EXIT } from './pins.ts';
+import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY, PRE_TURN_AUTH_EXIT } from './pins.ts';
 import { once } from 'node:events';
 import { BRIDGE_PORT, bridge, PROXY_SOCKET, serveProxy } from './egress.ts';
 import { createConnection } from 'node:net';
@@ -16,6 +16,7 @@ function parseEntry([mode, ...args]: string[]) {
   const [value, ...argv] = args;
   switch (mode) {
     case 'credential-hold':
+    case 'custody-canary-version':
     case 'probe':
       if (args.length !== 0) throw new Error('invalid_container_arity');
       return [mode] as const;
@@ -114,16 +115,31 @@ if (mode === 'credential-hold') {
   serveProxy(value);
 } else if (mode === 'probe') {
   await probeProxy();
+} else if (mode === 'custody-canary-version') {
+  process.stdout.write(CUSTODY_CANARY_PROTOCOL);
 } else if (mode === 'agent' || mode === 'g5-agent') {
   const binary = value;
+  const criticMode = process.env[CUSTODY_CANARY_ENV];
+  const canary = criticMode === 'canary' && mode === 'agent' && binary === 'claude';
   let token: string | undefined;
   try {
+    if (criticMode !== undefined && !canary) throw new Error('invalid_pilot_critic_mode');
     const credential = binary === 'claude' && existsSync(CLAUDE_TOKEN_MOUNT) ? 'provider-token' : 'provider-auth';
-    verifyCredential(credential);
-    if (credential === 'provider-token') token = readClaudeToken(CLAUDE_TOKEN_MOUNT);
-    else accessSync(PROVIDER_AUTH_MOUNT, constants.R_OK);
+    if (canary && credential !== 'provider-token') throw new Error('unsafe_provider_login');
+    const verified = verifyCredential(credential);
+    if (credential === 'provider-token') {
+      token = readClaudeToken(CLAUDE_TOKEN_MOUNT, actual => {
+        if (verified.dev !== actual.dev || verified.ino !== actual.ino || verified.gid !== actual.gid
+            || verified.size !== actual.size) throw new Error('unsafe_delivered_credential');
+      }, canary ? 'canary' : 'provider');
+    } else accessSync(PROVIDER_AUTH_MOUNT, constants.R_OK);
   }
   catch { process.exit(PRE_TURN_AUTH_EXIT); }
+  if (canary) {
+    setInterval(() => {}, 1000);
+    process.stdout.write(CUSTODY_CANARY_READY);
+    await new Promise<never>(() => {});
+  }
   const server = bridge();
   await once(server, 'listening');
   mkdirSync('/scratch/codex');

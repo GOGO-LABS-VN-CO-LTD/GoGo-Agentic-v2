@@ -114,13 +114,15 @@ function docker() {
         return { Type: type?.slice(5), Name: volume, Source: '/vm/volumes/' + volume,
           Destination: dst?.slice(4), RW: !options.includes('readonly') };
       });
-      const env = args.flatMap((arg, i) => arg === '-e' ? [args[i + 1]!] : []);
+      const image = postgres ? 'sha256:pg-image' : 'sha256:temporal-image';
+      const env = args.slice(0, args.indexOf(image))
+        .flatMap((arg, i) => arg === '-e' || arg === '--env' ? [args[i + 1]!] : []);
       const config = postgres ? { User: '', Entrypoint: ['docker-entrypoint.sh'], Cmd: ['postgres'], Env: env } : {
-        User: option('--user'), Entrypoint: ['temporal-server'], Cmd: ['--root', '/etc/temporal', '--env', 'production', 'start'],
+        User: option('--user'), Entrypoint: ['temporal-server'], Cmd: ['--root', '/etc/temporal', '--env', 'production', 'start'], Env: env,
       };
       if (postgres) assert.ok(args.includes('sha256:pg-image') && !args.includes('--user') && !args.includes('--entrypoint'));
       writeFileSync(state(name + '.json'), JSON.stringify([{
-        Image: postgres ? 'sha256:pg-image' : 'sha256:temporal-image', State: { Running: false },
+        Image: image, State: { Running: false },
         HostConfig: { NetworkMode: network, Privileged: false, PublishAllPorts: false, PortBindings: port },
         Config: config, Mounts: mounts, NetworkSettings: { Networks: { [network]: {} }, Ports: port },
       }]));

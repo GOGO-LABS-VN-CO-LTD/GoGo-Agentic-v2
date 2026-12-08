@@ -14,10 +14,11 @@ import type { ConnectionPool, DenialAuthority, DeploymentPolicy, Sql } from '../
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { ProviderSlots } from '../launcher/slots.ts';
 import { g5CodexArgs } from '../reasoning/routes.ts';
-import { completedTasks, isDispatchableGoalHead } from '../scheduler/claim.ts';
+import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { ExecutionInventory } from './internal/inventory.ts';
-import { githubInstallationTokens, sandboxGitHub } from './internal/github-publish.ts';
+import { sandboxGitHub } from './internal/github-publish.ts';
+import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
 import { SandboxPublisher } from './internal/publisher.ts';
@@ -82,9 +83,9 @@ export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 
   docker: { binary: string; socket: string };
   launcher: ConstructorParameters<typeof DockerLauncher>[1];
   slotPath: string;
-  github: { appId: string; privateKey(): Promise<string> };
+  github: InstallationTokens;
 }): void {
-  const { runtime, github, launcher } = deployment;
+  const { runtime, github, launcher, ...execution } = deployment;
   const credential = launcher.g5Credential;
   if (!credential || credential.tenant !== canonicalDigest(deployment.request.path.scope)
       || credential.credentialRef !== deployment.workspace.credentialRef || process.getuid?.() !== 502
@@ -95,7 +96,7 @@ export function configureSandboxExecution(deployment: Omit<ExecutionDeployment, 
   const docker = dockerClient(deployment.docker.binary, deployment.docker.socket);
   let launcherRuntime: DockerLauncher | undefined;
   const getLauncher = () => launcherRuntime ??= new DockerLauncher(docker, launcher);
-  configureExecution({ ...deployment, connect: sandboxGitHub(githubInstallationTokens(github.appId, () => github.privateKey())),
+  configureExecution({ ...execution, connect: sandboxGitHub(github),
     createLifecycle: inventory => new ProcessLifecycle(docker, new ProviderSlots(deployment.slotPath), inventory, {
       ...runtime, workspaceLauncher: {
         stageG5: async (...args) => getLauncher().stageG5(...args),
@@ -154,8 +155,19 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   const contexts = new WeakMap<Admission, TenantContext>();
 
   const currentApprovalIn = async (sql: Sql, context: TenantContext, mode: 'live' | 'replay' | 'lease' = 'live') => {
+    const builder = context.principal.subject;
+    const covered = async (root: typeof agentGrant, kind: 'agent' | 'repository', resourceId: string, action: string,
+      capability: string | null) => {
+      const { rows } = await sql.query(`SELECT v2.covered_builder_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) AS body`,
+        [scope, path.goalId, expected.planDigest, expected.approvalId, path.taskId, root.grantId, root.revision,
+          root.revokeEpoch, builder.actorId, builder.principalId, kind, resourceId, action, capability]);
+      return GrantRefSchema.safeParse(rows[0]?.body).data;
+    };
+    const { rows: exactAgent } = await sql.query(`SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,'agent',$5,'agent.use')`,
+      [scope, agentGrant.grantId, agentGrant.revision, agentGrant.revokeEpoch, agentId]);
+    const liveAgent = exactAgent.length ? agentGrant : await covered(agentGrant, 'agent', agentId, 'use', null);
     const request = { version: 1 as const, operation: 'agent.use' as const, purpose: 'execution',
-      resource: { kind: 'agent' as const, resourceId: agentId, scope: path.scope }, grant: agentGrant, correlationId: expected.attemptId };
+      resource: { kind: 'agent' as const, resourceId: agentId, scope: path.scope }, grant: liveAgent ?? agentGrant, correlationId: expected.attemptId };
     let projectionLag = false;
     await gate.checkIn(sql, context, request, { kind: 'explain' }, { load: async (_sql, _request, { now }) => {
       if (mode === 'replay') return {};
@@ -180,12 +192,12 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         && sameScope(action.capability.resource.scope, path.scope) && !action.capability.exportAllowed);
       if (!publishAction) return fail();
       const repositoryGrant = publishAction.grant;
-      const builder = context.principal.subject;
       const repositoryAllowed = await sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'repository',$7,
         'dispatch','execution',$8,NULL,NULL,NULL,NULL) AS allowed`, [scope, repositoryGrant.grantId,
         repositoryGrant.revision, repositoryGrant.revokeEpoch, builder.actorId, builder.principalId, bound.repositoryId,
         publishAction.capability.capabilityId]);
-      if (repositoryAllowed.rows[0]?.allowed !== true) fail();
+      if (repositoryAllowed.rows[0]?.allowed !== true
+          && !await covered(repositoryGrant, 'repository', bound.repositoryId, 'dispatch', publishAction.capability.capabilityId)) fail();
       const approvals = (await sql.query(`SELECT DISTINCT ON (task_id) body FROM v2.approvals
         WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) AND (task_id IS NULL OR task_id=$4)
           AND body->>'decision' IN ('approve','reject') ORDER BY task_id, decision_sequence DESC`,
@@ -201,7 +213,12 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       const live = await sql.query(`SELECT v2.control_grant($1,$2,$3,$4,$5,$6,'approval',$7,'approve','owner-review',$8,$9,$10,$7,NULL)
         AS allowed`, [scope, grant.grantId, grant.revision, grant.revokeEpoch, owner.actorId, owner.principalId, path.planId,
         plan.approvalCapabilityId, grantPolicyVersion, path.goalId]);
-      if (live.rows[0]?.allowed !== true) fail();
+      if (live.rows[0]?.allowed !== true) {
+        const coverage = await sql.query('SELECT v2.covered_approval_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) AS allowed',
+          [scope, path.goalId, approval.planDigest, approval.approvalId, grant.grantId, grant.revision, grant.revokeEpoch,
+            owner.actorId, owner.principalId, path.planId, plan.approvalCapabilityId, grantPolicyVersion]);
+        if (coverage.rows[0]?.allowed !== true) fail();
+      }
       if (mode === 'lease') {
         const { planDigest, scopeEpoch, approvalId, claimRequestId } = expected;
         const claim = await sql.query(`SELECT 1 FROM v2.scheduler_claims
@@ -209,7 +226,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
             AND (plan_digest,scope_epoch,approval_id,request_id)=($5,$6,$7,$8)
             AND disposition='active' AND expires_at > clock_timestamp()`,
         [scope, path.goalId, path.planId, path.taskId, planDigest, scopeEpoch, approvalId, claimRequestId]);
-        if (claim.rowCount !== 1 || (await completedTasks(sql, plan, planDigest, path.taskId)).has(path.taskId)) fail();
+        if (claim.rowCount !== 1 || !await taskReady(sql, plan, planDigest, path.taskId)) fail();
       }
       if (lag > 0) {
         // An unapplied control such as verify can invalidate the projected phase.
@@ -404,6 +421,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   });
 }
 
+export { verifyG5Installation } from './internal/github-publish.ts';
 export { WorkspaceManifestEntrySchema } from './internal/worktrees.ts';
 export { g5GuestProbe } from './internal/host-processes.ts';
 
@@ -411,3 +429,5 @@ export async function matchesExecutionDaemon(binary: string, socket: string, dae
   const info = await dockerClient(binary, socket)(['info', '--format', '{{.ID}}']);
   return !info.interrupted && info.code === 0 && info.output.trim() === daemonId;
 }
+
+export { sandboxGitHubReadback } from './internal/github-publish.ts';

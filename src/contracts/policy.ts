@@ -144,7 +144,7 @@ export function registryInvariantViolations(registry: readonly InvariantRow[]): 
 }
 if (registryInvariantViolations(OPERATION_REGISTRY).length > 0) throw new Error('invalid_operation_registry');
 const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
-  create_goal: 'goal.create', publish_plan: 'plan.publish',
+  renew_run_authorization: 'goal.control.owner', create_goal: 'goal.create', publish_plan: 'plan.publish',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
   resolve_replan_exhaustion: 'replan.resolve_exhaustion', apply_replan: 'replan.apply',
   record_replan_evidence: 'replan.record_evidence', admit_plan: 'plan.admit', checkpoint: 'reasoning.checkpoint',
@@ -224,6 +224,9 @@ const MembershipSchema = z.strictObject({
 });
 const ApprovalAuthoritySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('plan'), live: PlanAuthoritySchema, approval: ApprovalSchema }),
+  z.strictObject({ kind: z.literal('pilot_preplan'), path: PlanPathSchema, taskId: id,
+    revision, scopeEpoch: revision, envelopeDigest: digest, phase: z.enum(['plan', 'critique']),
+    role: z.enum(['synthesis', 'challenger']) }),
   z.strictObject({ kind: z.literal('effect'), effect: EffectAuthoritySchema, arguments: z.json(),
     verifiedBaseRevision: z.string().optional() }),
 ]);
@@ -264,6 +267,20 @@ function ownerApproval(context: TenantContext, request: PolicyRequest,
   const binding = request.approval;
   const evidence = authority.approval;
   if (!binding || !evidence) return deny('current_owner_approval_required');
+
+  if (evidence.kind === 'pilot_preplan') {
+    const planner = evidence.phase === 'plan' && evidence.role === 'synthesis';
+    const critic = evidence.phase === 'critique' && evidence.role === 'challenger';
+    if (request.operation !== 'effect.preplan_read' || request.purpose !== 'reason' || !(planner || critic)
+        || request.resource.kind !== 'tool' || request.resource.resourceId !==
+          (planner ? 'reasoning-launcher-openrouter' : 'reasoning-launcher-claude')
+        || !sameScope(evidence.path.scope, context.principal.scope) || evidence.scopeEpoch !== context.scopeEpoch
+        || !samePlan(binding.path, evidence.path) || binding.taskId !== evidence.taskId
+        || binding.planDigest !== evidence.envelopeDigest || request.expectedRevision !== evidence.revision) {
+      return deny('current_owner_approval_required');
+    }
+    return;
+  }
 
   if (evidence.kind === 'effect') {
     const prePlan = request.operation === 'effect.preplan_read';

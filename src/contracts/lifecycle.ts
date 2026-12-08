@@ -21,11 +21,12 @@ export const OwnerControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('stop') }),
   z.strictObject({ kind: z.literal('cancel'), reason: EvidenceRefSchema, confirmed: z.literal(true) }),
   z.strictObject({ kind: z.literal('resume'), evidence: EvidenceRefSchema }),
-  z.strictObject({ kind: z.literal('resume_blocked'), blockId: z.uuid(), evidence: EvidenceRefSchema }),
+  z.strictObject({ kind: z.literal('resume_blocked'), blockId: z.uuid(), expectedGeneration: revision.optional(), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('finish_cancel'), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('critique') }),
   z.strictObject({ kind: z.literal('verify') }),
   z.strictObject({ kind: z.literal('complete'), evidence: EvidenceRefSchema }),
+  z.strictObject({ kind: z.literal('abandon'), reason: EvidenceRefSchema, evidence: EvidenceRefSchema }),
 ]);
 export const WorkerControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('reasoned'), checkpoint: EvidenceRefSchema, wait: WaitSchema.nullable() }),
@@ -37,6 +38,7 @@ export const WorkerControlSchema = z.discriminatedUnion('kind', [
 export const LifecycleRecordSchema = z.discriminatedUnion('kind', [
   ...OwnerControlSchema.options,
   ...WorkerControlSchema.options,
+  z.strictObject({ kind: z.literal('resume_admission'), evidence: EvidenceRefSchema }),
   z.strictObject({ kind: z.literal('create') }),
   z.strictObject({ kind: z.literal('plan'), wait: WaitSchema.optional() }),
   z.strictObject({ kind: z.literal('approve'), approvalId: id }),

@@ -66,7 +66,7 @@ export async function fixtureGoalDeployment(
     postgresUri: config.postgresUri, temporal: config.temporal ?? { address: '127.0.0.1:1', namespace: 'default' },
     deployment: fixtureDeployment, intake: emptyGoalIntake, sessionPublicKey: config.sessionPublicKey,
     journal: { head: () => Promise.resolve(config.head) },
-    grant: (_context, request) => Promise.resolve(config.grants[request.operation]),
+    grant: (_context, request) => Promise.resolve(config.grants[request.operation + ':' + request.resource.resourceId] ?? config.grants[request.operation]),
     ...(authority && { authority }),
   });
   return config.offline ? { ...deployment, pool: offlinePool } : deployment;

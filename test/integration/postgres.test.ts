@@ -1,4 +1,5 @@
-import { schedulerClaimCases } from './scheduler-claim.ts';
+import { schedulerClaimCases, schedulerFixture } from './scheduler-claim.ts';
+import { Scheduler } from '../../src/scheduler/claim.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { PgContainer } from './pg-fixture.ts';
 import { sourceRevocationCases } from './source-revocation.ts';
@@ -9,6 +10,7 @@ import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
+import { rootlessPublishPortCase } from './rootless-publish-port.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
@@ -65,11 +67,11 @@ import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/jour
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
-import { g5EntryVariants } from './g5-entry.ts';
+import { g5EntryMigrationCut, g5EntryVariants } from './g5-entry.ts';
 import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
-import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, requestIdentityCliCase, runCheckpointCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
@@ -346,10 +348,19 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   return { lineage, sequence, token: orderState.cursor.token };
 }
 
+const optedIn = process.env.V2_PG_IT === '1';
+const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
+  process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
+if (admissionGuest) {
+  void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
+    skip: !optedIn,
+    timeout: 150_000,
+  }, rootlessPublishPortCase);
+}
+
 void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
-const optedIn = process.env.V2_PG_IT === '1';
 void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
@@ -436,6 +447,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
   let recoveryPool = pool('test', 'recovery');
   let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
+  await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await requestIdentityCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
+  await t.test('#378 verifiable pilot run checkpoints through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
   let broker = fixtureBroker(app, journal);
@@ -861,10 +882,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const replanGrantFor = (targetPlan: PlanVersion) => direct(targetPlan.path.planId + '-replan', contexts.gogo, contexts.gogo, {
       ...replanGrant.capability, resource: { kind: 'plan', scope: gogo, resourceId: targetPlan.path.planId },
     });
-    const grantFor = (targetPlan: PlanVersion, action: 'approve' | 'reject' | 'answer') => direct(
-      targetPlan.path.planId + '-' + action, contexts.gogo, contexts.gogo, {
+    const grantFor = (targetPlan: PlanVersion, action: 'approve' | 'reject' | 'answer', taskId: string | null = null) => direct(
+      targetPlan.path.planId + '-' + action + (taskId === null ? '' : '-' + taskId), contexts.gogo, contexts.gogo, {
         ...ownerGrant.capability, action,
-        resource: { ...targetPlan.path, kind: 'approval', resourceId: targetPlan.path.planId, taskId: null },
+        resource: { ...targetPlan.path, kind: 'approval', resourceId: taskId ?? targetPlan.path.planId, taskId },
       });
     await provision(admin, async sql => {
       await storeGrant(sql, replanGrantFor(candidate), contexts.gogo);
@@ -944,12 +965,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
       broker.run(contexts.gogo, control, async sql => (await sql.query(
         `SELECT body FROM v2.${table} WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(gogo), target.goalId])).rows);
     const successor = async (approvalId: string | null, expectedRevision: number, parent = candidate,
-      update: (draft: PlanVersion) => PlanVersion = draft => draft, finish = true, seed = true) => {
+      update: (draft: PlanVersion) => PlanVersion | Promise<PlanVersion> = draft => draft, finish = true, seed = true) => {
       predecessor = (await readRows('approvals')).map(row => ApprovalSchema.parse(row.body)).find(row => row.approvalId === approvalId) ?? null;
       const status = await reviews.status(cli, target);
       const triggers = status.replan?.triggers ?? [];
       const path = { ...target, planId: label + '-successor-' + expectedRevision };
-      const replacement: PlanVersion = update({ ...parent, path, revision: expectedRevision + 1, scopeEpoch: parent.scopeEpoch + 1,
+      const replacement = await update({ ...parent, path, revision: expectedRevision + 1, scopeEpoch: parent.scopeEpoch + 1,
         planning: { ...parent.planning, ownerQuestions: [], parent: {
           planId: parent.path.planId, digest: planDigest(parent), revision: parent.revision,
         } }, tasks: parent.tasks.map(task => ({ ...task, path: { ...path, taskId: task.path.taskId } })) });
@@ -1455,7 +1476,11 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('G5 start through the admitted execution caller', async suite => {
     const pilotPassword = randomBytes(24).toString('hex');
     await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
-    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app')));
+    const controlPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_control LOGIN NOINHERIT IN ROLE v2_app,v2_runtime_admin PASSWORD '${controlPassword}'`));
+    const doctorPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_doctor LOGIN PASSWORD '${doctorPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control,g5_doctor')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1464,9 +1489,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
         try {
           await inspect(database, sql => sql.query(`GRANT CREATE ON DATABASE ${name} TO v2_owner;
             GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
-          if (variant === 'legacy_claim_upgrade') await applyHistoricalMigrations(database, '0054_g5_worker_key_pin.sql');
+          const cut = g5EntryMigrationCut(variant);
+          if (cut) await applyHistoricalMigrations(database, cut);
           else await migrate(database);
           await seedDeployment(database);
+          if (variant === 'completion_dependency') {
+            await inspect(database, sql => sql.query(`
+              GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+              GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required,
+                brain_inventory_proof_id, registry_incarnation) ON v2.recovery_gate TO g5_doctor
+            `));
+          }
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
             execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
             stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
@@ -1476,11 +1509,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const exited = once(worker, 'close');
           try {
             const appUrl = new URL(databaseUri(name, 'app'));
-            if (variant.startsWith('host_preload')) {
+            if (variant.startsWith('host_preload') || variant === 'completion_dependency') {
               appUrl.username = 'g5_exec_app';
               appUrl.password = pilotPassword;
             }
-            worker.send({ admin: databaseUri(name), app: appUrl.href, variant } satisfies G5EntryInput);
+            const controlUrl = new URL(appUrl);
+            controlUrl.username = 'g5_control';
+            controlUrl.password = controlPassword;
+            const doctorUrl = new URL(appUrl);
+            doctorUrl.username = 'g5_doctor';
+            doctorUrl.password = doctorPassword;
+            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant,
+              ...(variant === 'completion_dependency' && { doctor: doctorUrl.href }),
+              ...((variant === 'completion_readback_upgrade' || variant === 'completion_dependency') && { restore: {
+                recovery: databaseUri(name, 'recovery'), verifier: databaseUri(name, 'brain_inventory_verifier'),
+              } }),
+            } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();
@@ -4737,6 +4781,152 @@ void test('PostgreSQL + pgvector persistence and restore', {
       kind: 'record_replan_evidence', source: trigger.source });
   }
 
+  async function supersessionCase(intermediate: 'task_approval' | 'rejected' | 'critique_revision' | null) {
+    const f = await reviewFixture('claim-' + (intermediate ?? 'supersession'));
+    const scheduler = new Scheduler(broker);
+    const queueFor = (plan: PlanVersion) => ({ path: plan.path, planDigest: planDigest(plan), scopeEpoch: plan.scopeEpoch });
+    const approve = (plan: PlanVersion, revision: number, taskId: string | null = null, fixture = f) => {
+      const id = plan.path.planId + (taskId === null ? '-approved' : '-task-approved');
+      return { ...commandFields(id, revision), path: fixture.target, kind: 'record_decision', callback: {
+        version: 1, ...queueFor(plan), callbackId: id, taskId, executionRunId: null,
+        subject: goal.owner, sessionId: fixture.cli.sessionId, expiresAt: future, action: 'approve', expectedRevision: revision,
+      } } as const;
+    };
+    const admit = async (approvalId: string, revision: number, fixture = f) => {
+      await fixture.commands.ordered(contexts.admission, { ...commandFields(approvalId + '-admit', revision),
+        path: fixture.target, kind: 'admit_plan', approvalId }, await orderThrough(broker, fixture.commands, revision, fixture.orderState));
+      await orderThrough(broker, fixture.commands, revision + 1, fixture.orderState);
+    };
+    const parent = approve(f.candidate, 2);
+    await f.commands.execute(f.cli, parent);
+    await admit(parent.callback.callbackId, 3);
+    const parentQueues = { queues: [queueFor(f.candidate)] };
+    const requestId = f.target.goalId + '-worker';
+    const claim = await scheduler.claim(contexts.admission, parentQueues, requestId);
+    assert.ok(claim);
+    const sibling = await reviewFixture(f.target.goalId + '-sibling');
+    const siblingApproval = approve(sibling.candidate, 2, null, sibling);
+    await sibling.commands.execute(sibling.cli, siblingApproval);
+    await admit(siblingApproval.callback.callbackId, 3, sibling);
+    const siblingQueues = { queues: [queueFor(sibling.candidate)] };
+    const siblingClaim = await scheduler.claim(contexts.admission, siblingQueues, sibling.target.goalId + '-worker');
+    assert.ok(siblingClaim);
+    const otherScope = await schedulerFixture(admin, app, journal, f.target.goalId + '-control');
+    const sameGoal = await otherScope.queue(f.target.goalId, [[]]);
+    await sameGoal.approve();
+    assert.ok(await otherScope.claim([sameGoal.planBinding], requestId));
+    const readClaims = async (scope: Scope) => {
+      const readback = postgresPool(databaseUri('test'), 1);
+      try {
+        return (await withConnection(readback, sql => sql.query(`SELECT * FROM v2.scheduler_claims
+          WHERE (scope_id,request_id)=($1,$2)`, [scopeKey(scope), requestId]))).rows;
+      } finally { await readback.end(); }
+    };
+    const readClaim = () => readClaims(gogo);
+    const scopeControl = await readClaims(sameGoal.planBinding.path.scope);
+    const [original] = await readClaim();
+    assert.equal(original?.disposition, 'active');
+    const trigger = (plan: PlanVersion): ReplanEvidence => ({ kind: 'failed_verification', path: plan.path, planDigest: planDigest(plan),
+      taskIds: [claim.path.taskId], source: { evidenceId: plan.path.planId + '-failed', revision: 1, digest: sha256(plan.path.planId) } });
+    let revision = 4;
+    if (intermediate === 'task_approval') {
+      const task = f.candidate.tasks[0]!;
+      const source = { evidenceId: 'claim-neutral-base', revision: 1, digest: sha256('unrelated base move') };
+      await recordReplan(f, { kind: 'base_movement', path: f.candidate.path, planDigest: planDigest(f.candidate), source,
+        taskIds: [task.path.taskId], repositoryId: task.repositoryId, from: task.baseRevision, to: 'new-base', unrelated: true }, revision++);
+      const decision: ReplanDecision = { version: 1, impact: 'neutral', reason: 'outside_paths_and_contracts', refreshedRevision: 'new-base',
+        decisionId: 'claim-neutral-refresh', expectedRevision: revision, path: f.candidate.path, beforeDigest: planDigest(f.candidate),
+        scopeEpoch: f.candidate.scopeEpoch, affectedTaskIds: [task.path.taskId], previousApprovalId: parent.callback.callbackId,
+        evidence: [source], findingIds: [] };
+      f.decision(decision);
+      await f.commands.execute(contexts.gogo, { ...commandFields(decision.decisionId, revision++), path: f.target,
+        kind: 'apply_replan', decision, replacement: null });
+      assert.deepEqual(await readClaim(), [original]);
+    }
+    await recordReplan(f, trigger(f.candidate), revision++);
+    let { prepared } = await f.successor(parent.callback.callbackId, revision++, f.candidate, async replacement => {
+      if (intermediate !== 'critique_revision') return replacement;
+      const draft = { ...replacement, revision: replacement.revision - 1 };
+      await seedPlanCritique(admin, contexts.gogo, draft);
+      return { ...replacement, planning: { ...replacement.planning,
+        parent: { planId: draft.path.planId, digest: planDigest(draft), revision: draft.revision } } };
+    });
+    assert.deepEqual(await readClaim(), [original]);
+    assert.equal(await scheduler.admit(contexts.admission, claim), false);
+    if (intermediate === 'task_approval') {
+      const taskDecision = approve(prepared, revision, claim.path.taskId);
+      const taskGrant = f.grantFor(prepared, 'approve', claim.path.taskId);
+      await provision(admin, sql => storeGrant(sql, taskGrant, contexts.gogo));
+      const resolve = f.policy.resolveDecision.bind(f.policy);
+      f.policy.resolveDecision = async (context, id, live) => {
+        const authority = await resolve(context, id, live);
+        return id === taskDecision.callback.callbackId ? { ...authority, expected: { ...authority.expected, taskId: claim.path.taskId },
+          grants: { ...authority.grants, grants: [taskGrant] },
+          authorization: { capability: taskGrant.capability, grant: { grantId: taskGrant.grantId,
+            revision: taskGrant.revision, revokeEpoch: taskGrant.revokeEpoch } } } : authority;
+      };
+      await f.commands.execute(f.cli, taskDecision);
+      assert.deepEqual(await readClaim(), [original]);
+      await recordReplan(f, trigger(prepared), ++revision);
+      ({ prepared } = await f.successor(null, ++revision, prepared));
+      ++revision;
+    } else if (intermediate === 'rejected') {
+      await provision(admin, sql => storeGrant(sql, f.grantFor(prepared, 'reject'), contexts.gogo));
+      await orderThrough(broker, f.commands, revision, f.orderState);
+      const ticket = await f.reviews.open(f.cli, f.target);
+      await gogoGoal(f.reviews, f.cli, ['reject', f.target.goalId, ticket.reviewId, planDigest(prepared)]);
+      assert.deepEqual(await readClaim(), [original]);
+      const rejection = (await f.readRows('approvals')).map(row => ApprovalSchema.parse(row.body)).find(row =>
+        row.path.planId === prepared.path.planId && row.decision === 'reject');
+      assert.ok(rejection);
+      revision = ticket.status.revision + 1;
+      ({ prepared } = await f.successor(rejection.approvalId, revision++, prepared));
+    }
+    const successor = approve(prepared, revision);
+    const reviewExecution = f.policy.reviewExecution?.bind(f.policy);
+    assert.ok(reviewExecution);
+    f.policy.reviewExecution = () => Promise.reject(new Error('review_execution_unavailable'));
+    await assert.rejects(f.commands.execute(f.cli, successor), /review_execution_unavailable/);
+    f.policy.reviewExecution = reviewExecution;
+    assert.deepEqual(await readClaim(), [original]);
+    let successorApprovalId: string;
+    if (intermediate) {
+      await orderThrough(broker, f.commands, revision, f.orderState);
+      const ticket = await f.reviews.open(f.cli, f.target);
+      const submit = () => gogoGoal(f.reviews, f.cli, ['approve', f.target.goalId, ticket.reviewId, planDigest(prepared)]);
+      await submit();
+      await assert.rejects(submit(), /owner_review_unavailable_or_consumed/);
+      const approvals = (await f.readRows('approvals')).map(row => ApprovalSchema.parse(row.body)).filter(row =>
+        row.path.planId === prepared.path.planId && row.taskId === null && row.decision === 'approve');
+      assert.equal(approvals.length, 1);
+      successorApprovalId = approvals[0]!.approvalId;
+      revision = ticket.status.revision;
+    } else {
+      const event = await f.commands.execute(f.cli, successor);
+      successorApprovalId = successor.callback.callbackId;
+      assert.deepEqual(await f.commands.execute(f.cli, successor), event);
+    }
+    assert.equal((await readClaim())[0]?.disposition, 'superseded');
+    assert.deepEqual(await readClaim(), [{ ...original, disposition: 'superseded' }]);
+    assert.deepEqual(await readClaims(sameGoal.planBinding.path.scope), scopeControl);
+    assert.deepEqual(await scheduler.claim(contexts.admission, siblingQueues, siblingClaim.requestId), siblingClaim);
+    assert.equal(await scheduler.claim(contexts.admission, parentQueues, requestId), null);
+    assert.equal(await scheduler.claim(contexts.admission, parentQueues, 'stale-parent-queue'), null);
+    const successorQueues = { queues: [queueFor(prepared)] };
+    assert.equal(await scheduler.claim(contexts.admission, successorQueues, 'before-successor-admission'), null);
+    await admit(successorApprovalId, revision + 1);
+    const winners = (await Promise.all(['a', 'b'].map(id =>
+      scheduler.claim(contexts.admission, successorQueues, f.target.goalId + '-successor-worker-' + id)))).filter(item => item !== null);
+    assert.equal(winners.length, 1);
+    assert.deepEqual(winners[0], { ...queueFor(prepared), path: { ...prepared.path, taskId: claim.path.taskId },
+      approvalId: successorApprovalId, requestId: winners[0]?.requestId });
+  }
+
+  await t.test('#308 successor approval supersedes the parent pre-lease claim', () => supersessionCase(null));
+  await t.test('#308 approval of a critique-revised successor supersedes the live parent claim', () => supersessionCase('critique_revision'));
+  await t.test('#308 supersession crosses an unapproved intermediate plan', () => supersessionCase('task_approval'));
+  await t.test('#308 rejection leaves the ancestor claim active until a successor is approved', () => supersessionCase('rejected'));
+
   await t.test('G4S4A-F-05 PostgreSQL authorizes Owner scope and constraint evidence and worker verification evidence', async () => {
     const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => assert.fail('unexpected credential lookup'));
     for (const kind of ['owner_constraint', 'scope_change', 'failed_verification'] as const) {
@@ -4839,7 +5029,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const proofs: ReplanCompletion[] = [];
     for (const savedTask of old.tasks) {
       const path = { ...savedTask.path, executionRunId: 'completed-' + savedTask.path.taskId };
-      await broker.run(contexts.gogo, control, sql => sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
+      // Historical completed executions still require independent carry-forward verification.
+      await withConnection(admin, sql => sql.query('INSERT INTO v2.executions VALUES ($1,$2,$3,$4,$5,$6)',
         [scopeKey(gogo), path.goalId, path.planId, path.taskId, path.executionRunId,
           { ...observed.execution, path, state: 'succeeded' }]));
       // The verifier cannot revalidate the stale task at the successor's revision.

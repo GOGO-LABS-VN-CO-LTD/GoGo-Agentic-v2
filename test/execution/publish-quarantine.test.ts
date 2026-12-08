@@ -27,7 +27,12 @@ function database(quarantines: Row[] = [{ task_id: 'g5-proof', action_id: 'actio
     && saved.evidence_digest === row.evidence_digest);
   const withdrawn = (row: Row) => resolutions.some(saved => saved.disposition === 'reject' && saved.action_id === row.action_id
     && saved.evidence_digest === row.evidence_digest);
-  const confirmed = new Set<string>();
+  // Receipts of the one delivery, in sequence order.
+  const receipts: { status: string; digest: string }[] = [];
+  const confirmedAfter = (receiptDigest: unknown, evidenceDigest: unknown) => {
+    const quarantined = receipts.findIndex(row => row.status === 'quarantined' && row.digest === evidenceDigest);
+    return quarantined >= 0 && receipts.some((row, index) => index > quarantined && row.status === 'confirmed' && row.digest === receiptDigest);
+  };
   const answer = (rows: Row[]) => Promise.resolve({ rows, rowCount: rows.length });
   const sql: Sql = { query(statement: string, parameters: unknown[] = []) {
     if (statement.includes('FROM v2.goal_heads h JOIN v2.goals g')) {
@@ -45,14 +50,18 @@ function database(quarantines: Row[] = [{ task_id: 'g5-proof', action_id: 'actio
     if (statement.includes("'open' AS status FROM v2.g5_publish_quarantines q")) {
       assert.match(statement, /NOT EXISTS \(SELECT 1 FROM v2\.g5_publish_quarantine_resolutions r/u);
       return answer([...quarantines.filter(isOpen).map(row => ({ ...row, status: 'open' })),
-        ...resolutions.filter(row => row.disposition === 'adopt' && !withdrawn(row) && !confirmed.has(String(row.receipt_digest)))
+        ...resolutions.filter(row => row.disposition === 'adopt' && !withdrawn(row) && !confirmedAfter(row.receipt_digest, row.evidence_digest))
           .map(row => ({ task_id: row.task_id, action_id: row.action_id, evidence_digest: row.evidence_digest, status: 'adopted' }))]);
     }
     if (statement.includes('FROM v2.g5_publish_quarantines q')) {
       assert.match(statement, /NOT EXISTS \(SELECT 1 FROM v2\.g5_publish_quarantine_resolutions r/u);
       return answer(quarantines.filter(row => isOpen(row) && row.action_id === parameters[3]));
     }
-    if (statement.includes('FROM v2.effect_receipts c')) return answer(confirmed.has(String(parameters[4])) ? [{}] : []);
+    if (statement.includes('FROM v2.effect_receipts c JOIN v2.effect_receipts w')) {
+      assert.match(statement, /c\.sequence>w\.sequence/u);
+      return answer(resolutions.filter(row => row.disposition === 'adopt' && row.evidence_digest === parameters[4]
+        && confirmedAfter(row.receipt_digest, row.evidence_digest)));
+    }
     if (statement.includes('FROM v2.g5_publish_quarantines')) {
       return answer(quarantines.filter(row => row.evidence_digest === parameters[2]));
     }
@@ -73,7 +82,7 @@ function database(quarantines: Row[] = [{ task_id: 'g5-proof', action_id: 'actio
     }
     return assert.fail('unexpected statement: ' + statement);
   } };
-  return { sql, resolutions, quarantines, locks: () => locks, confirm: (receiptDigest: string) => { confirmed.add(receiptDigest); } };
+  return { sql, resolutions, quarantines, locks: () => locks, receipt: (status: 'quarantined' | 'confirmed', digest: string) => { receipts.push({ status, digest }); } };
 }
 
 const command = (overrides: Partial<QuarantineCommand> = {}): QuarantineCommand => ({ goal, evidenceDigest: evidence('conflict'),
@@ -193,11 +202,30 @@ void test('#384 a rejection withdraws an adoption that reconciliation has not co
   assert.deepEqual(adopted.status, 'adopted');
 });
 
-void test('#384 a confirmed adoption is final and adoption never follows a rejection', async () => {
+void test('#384 a confirmation older than the quarantine does not block withdrawing the adoption', async () => {
   const db = database();
+  // Sequence: confirmed(R), then the conflict quarantines the delivery. The Owner adopts with the same receipt R.
+  db.receipt('confirmed', proof.receiptDigest);
+  db.receipt('quarantined', evidence('conflict'));
   const adopt = command({ disposition: 'adopt', reason: 'The pull request is the pilot publication.' });
   await resolvePublishQuarantine(db.sql, context(), adopt, grant, proof);
-  db.confirm(proof.receiptDigest);
+  assert.deepEqual(await listOpenQuarantines(db.sql, context(), goal),
+    [{ taskId: 'g5-proof', actionId: 'action-a', evidenceDigest: evidence('conflict'), status: 'adopted' }]);
+  const rejected = await resolvePublishQuarantine(db.sql, context(), command({ commandId: 'withdraw-1' }), grant);
+  assert.partialDeepStrictEqual(rejected, { status: 'rejected', withdrawnAdoption: adopt.commandId });
+  assert.deepEqual(db.resolutions.map(row => row.disposition), ['adopt', 'reject']);
+  assert.deepEqual(await listOpenQuarantines(db.sql, context(), goal), []);
+});
+
+void test('#384 a confirmed adoption is final and adoption never follows a rejection', async () => {
+  const db = database();
+  db.receipt('quarantined', evidence('conflict'));
+  const adopt = command({ disposition: 'adopt', reason: 'The pull request is the pilot publication.' });
+  await resolvePublishQuarantine(db.sql, context(), adopt, grant, proof);
+  // The delivery was confirmed once, then a later readback quarantined it. That old confirmation is not the adoption's.
+  assert.deepEqual(await listOpenQuarantines(db.sql, context(), goal),
+    [{ taskId: 'g5-proof', actionId: 'action-a', evidenceDigest: evidence('conflict'), status: 'adopted' }]);
+  db.receipt('confirmed', proof.receiptDigest);
   assert.deepEqual(await listOpenQuarantines(db.sql, context(), goal), []);
   await assert.rejects(resolvePublishQuarantine(db.sql, context(), command({ commandId: 'withdraw-1' }), grant),
     denied('quarantine_resolution_conflict'));
@@ -220,6 +248,6 @@ void test('#384 the terminal SQL and the lifecycle proof settle a delivery by th
   // unconfirmed adoption on the action keeps the delivery outstanding.
   assert.match(rule, /latest\.status IS NOT DISTINCT FROM 'quarantined'/u);
   assert.match(rule, /r\.evidence_digest,r\.disposition\)= \(d\.scope_id,d\.goal_id,d\.task_id,d\.action_id,latest\.evidence_digest,'reject'\)/u);
-  assert.match(rule, /'confirmed',a\.receipt_digest/u);
+  assert.match(rule, /'confirmed',a\.receipt_digest\) AND \(w\.status,w\.evidence_digest\)=\('quarantined',a\.evidence_digest\) AND c\.sequence>w\.sequence/u);
   assert.match(migration, /SELECT r\.status,r\.evidence_digest FROM v2\.effect_receipts r/u);
 });

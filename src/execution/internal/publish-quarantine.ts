@@ -22,10 +22,19 @@ const notWithdrawn = `NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolut
   WHERE (s.scope_id,s.goal_id,s.task_id,s.action_id,s.evidence_digest,s.disposition)=
     (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest,'reject'))`;
 
-// An adoption aliased as r has no confirmed receipt yet.
-const unconfirmedAdoption = `NOT EXISTS (SELECT 1 FROM v2.effect_receipts c
+// An adoption is confirmed only by a receipt written after the quarantined receipt it resolves, on the same
+// delivery. A confirmation from before the quarantine proves nothing about the adoption.
+// The boundary check resolves SQL statically, so the two aliases are written out.
+const confirmedAdoptionR = `EXISTS (SELECT 1 FROM v2.effect_receipts c JOIN v2.effect_receipts w
+  USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
   WHERE (c.scope_id,c.goal_id,c.task_id,c.action_id,c.status,c.evidence_digest)=
-    (r.scope_id,r.goal_id,r.task_id,r.action_id,'confirmed',r.receipt_digest))`;
+    (r.scope_id,r.goal_id,r.task_id,r.action_id,'confirmed',r.receipt_digest)
+    AND (w.status,w.evidence_digest)=('quarantined',r.evidence_digest) AND c.sequence>w.sequence)`;
+const confirmedAdoptionA = `EXISTS (SELECT 1 FROM v2.effect_receipts c JOIN v2.effect_receipts w
+  USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
+  WHERE (c.scope_id,c.goal_id,c.task_id,c.action_id,c.status,c.evidence_digest)=
+    (a.scope_id,a.goal_id,a.task_id,a.action_id,'confirmed',a.receipt_digest)
+    AND (w.status,w.evidence_digest)=('quarantined',a.evidence_digest) AND c.sequence>w.sequence)`;
 
 // A delivery aliased as d with its latest receipt aliased as latest is settled as not ours only when the Owner
 // rejected that receipt's own evidence. A delivery without a receipt stays outstanding. So does one whose action
@@ -40,9 +49,7 @@ export const rejectedPublishDelivery = `(latest.status IS NOT DISTINCT FROM 'qua
       AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions s
         WHERE (s.scope_id,s.goal_id,s.task_id,s.action_id,s.evidence_digest,s.disposition)=
           (a.scope_id,a.goal_id,a.task_id,a.action_id,a.evidence_digest,'reject'))
-      AND NOT EXISTS (SELECT 1 FROM v2.effect_receipts c
-        WHERE (c.scope_id,c.goal_id,c.task_id,c.action_id,c.status,c.evidence_digest)=
-          (a.scope_id,a.goal_id,a.task_id,a.action_id,'confirmed',a.receipt_digest))))`;
+      AND NOT ${confirmedAdoptionA}))`;
 
 // The Owner adopted the remote effect with exactly this receipt. Reconciliation may then confirm the delivery.
 export async function publishAdopted(sql: Sql, task: readonly unknown[], actionId: string, receiptDigest: string) {
@@ -132,7 +139,7 @@ export async function listOpenQuarantines(sql: Sql, context: TenantContext, goal
   const { rows } = await sql.query(`SELECT q.task_id,q.action_id,q.evidence_digest,'open' AS status FROM v2.g5_publish_quarantines q
     WHERE (q.scope_id,q.goal_id)=($1,$2) AND ${openPublishQuarantine}
     UNION ALL SELECT r.task_id,r.action_id,r.evidence_digest,'adopted' AS status FROM v2.g5_publish_quarantine_resolutions r
-    WHERE (r.scope_id,r.goal_id,r.disposition)=($1,$2,'adopt') AND ${notWithdrawn} AND ${unconfirmedAdoption}
+    WHERE (r.scope_id,r.goal_id,r.disposition)=($1,$2,'adopt') AND ${notWithdrawn} AND NOT ${confirmedAdoptionR}
     ORDER BY 1,2,3`, [...goal]);
   return rows.map(row => ({ taskId: id.parse(row.task_id), actionId: id.parse(row.action_id),
     evidenceDigest: digest.parse(row.evidence_digest), status: z.enum(['open', 'adopted']).parse(row.status) }));
@@ -167,9 +174,9 @@ export async function resolvePublishQuarantine(sql: Sql, context: TenantContext,
 
   if (saved.adopted) {
     // Only a rejection reaches here. It withdraws the adoption unless its receipt is already confirmed.
-    const confirmed = await sql.query(`SELECT 1 FROM v2.effect_receipts c
-      WHERE (c.scope_id,c.goal_id,c.task_id,c.action_id,c.status,c.evidence_digest)=($1,$2,$3,$4,'confirmed',$5)`,
-    [...command.goal, taskId, actionId, saved.adopted.receipt_digest]);
+    const confirmed = await sql.query(`SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
+      WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest,r.disposition)=($1,$2,$3,$4,$5,'adopt')
+        AND ${confirmedAdoptionR}`, [...command.goal, taskId, actionId, evidenceDigest]);
     if (confirmed.rowCount !== 0) deny('quarantine_resolution_conflict');
   }
   // Adoption needs a fresh readback of this exact logical effect. A rejection records only the Owner's reason.

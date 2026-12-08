@@ -510,6 +510,7 @@ BEGIN
         AND COALESCE(latest.status,'unknown') NOT IN ('confirmed','absent')
         -- Only the rejection of this delivery's own quarantined receipt settles it as not ours. A delivery
         -- without a receipt stays outstanding, and so does one whose action has an unconfirmed adoption.
+        -- Only a confirmation written after the quarantined receipt confirms an adoption.
         AND NOT (latest.status IS NOT DISTINCT FROM 'quarantined'
           AND EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
             WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest,r.disposition)=
@@ -520,9 +521,11 @@ BEGIN
               AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantine_resolutions s
                 WHERE (s.scope_id,s.goal_id,s.task_id,s.action_id,s.evidence_digest,s.disposition)=
                   (a.scope_id,a.goal_id,a.task_id,a.action_id,a.evidence_digest,'reject'))
-              AND NOT EXISTS (SELECT 1 FROM v2.effect_receipts c
+              AND NOT EXISTS (SELECT 1 FROM v2.effect_receipts c JOIN v2.effect_receipts w
+                USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
                 WHERE (c.scope_id,c.goal_id,c.task_id,c.action_id,c.status,c.evidence_digest)=
-                  (a.scope_id,a.goal_id,a.task_id,a.action_id,'confirmed',a.receipt_digest))))
+                  (a.scope_id,a.goal_id,a.task_id,a.action_id,'confirmed',a.receipt_digest)
+                  AND (w.status,w.evidence_digest)=('quarantined',a.evidence_digest) AND c.sequence>w.sequence)))
         AND NOT (COALESCE(latest.status,'unknown')='unknown' AND EXISTS (
           SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
             USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)

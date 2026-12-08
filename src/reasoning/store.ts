@@ -806,7 +806,9 @@ export class PilotCriticStore {
     if (snapshot.plan_digest !== this.planDigest || snapshot.turn_id !== binding.turnId || snapshot.request_digest !== binding.requestDigest
         || snapshot.invocation_id !== invocationId || snapshot.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
     if (snapshot.lease_closed && snapshot.observation === null) return { kind: 'unconfirmed' as const };
-    if (snapshot.observation === null && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
+    // Only another caller waits on a live lease. The holder reads its own attempt after the activity has returned.
+    if (!attemptId && snapshot.observation === null
+        && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
       const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
       if (remaining > 0) throw new PilotTurnInProgress(remaining);
     }

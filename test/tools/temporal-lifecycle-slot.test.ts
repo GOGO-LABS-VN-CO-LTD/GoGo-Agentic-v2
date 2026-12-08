@@ -19,6 +19,7 @@ const originalNames = [
   suite,
   '#245 G5 approved pilot task reaches durable dispatchability',
   '#327 production dispatch preload keeps the off-host attempt bound through replay',
+  '#382 Temporal replacement worker recovers claim and custody receipts',
   'F-06 G5 exported manifest denies out-of-scope workload changes',
   'G5 worker proof is denied on an upgraded deployment before explicit commission',
   '#331 G5 prepare binds a loopback planner settlement before critique',

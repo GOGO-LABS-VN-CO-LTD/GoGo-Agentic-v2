@@ -342,8 +342,9 @@ const recovery067Migrations = [...recovery066Migrations, '0067_goal_authorizatio
 const recovery068Migrations = [...recovery067Migrations, '0068_run_renewal.sql'] as const;
 const recovery069Migrations = [...recovery068Migrations, '0069_scheduler_claim_successions.sql'] as const;
 const recovery070Migrations = [...recovery069Migrations, '0070_budget_window_continuity.sql'] as const;
-const recovery071Migrations = [...recovery070Migrations, '0071_pilot_reasoning_attempts.sql'] as const;
-export const migrations = [...recovery071Migrations, '0072_pilot_critic_prestart_retry.sql'] as const;
+const recovery071Migrations = [...recovery070Migrations, '0071_command_id_conflicts.sql'] as const;
+const recovery072Migrations = [...recovery071Migrations, '0072_pilot_reasoning_attempts.sql'] as const;
+export const migrations = [...recovery072Migrations, '0073_pilot_critic_prestart_retry.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -535,15 +536,15 @@ const recovery068Manifest: ReadonlyMap<string, string> = new Map([
   ['0068_run_renewal.sql', '54377a2063c1d90adc35da5d16371c24b76bb0f0690c935d57aa1d06a679dba6'],
 ]);
 
-const recovery069Manifest: ReadonlyMap<string, string> = new Map([
-  ...recovery068Manifest,
-  ['0069_scheduler_claim_successions.sql', '717c9c422c3775155155cee397575783e07e4e0cade028ec10955a5d7dc72100'],
-]);
+const recovery069Manifest = new Map([...recovery068Manifest,
+  ['0069_scheduler_claim_successions.sql', '717c9c422c3775155155cee397575783e07e4e0cade028ec10955a5d7dc72100']]);
 
 const recovery070Manifest = new Map([...recovery069Manifest,
   ['0070_budget_window_continuity.sql', '5309349c44e7d1d807fd16a39d4a132917a87338af64a8ff552852be59be9a48']]);
 const recovery071Manifest = new Map([...recovery070Manifest,
-  ['0071_pilot_reasoning_attempts.sql', '882d0d1b0c5372bf8c41467fc73032c69b369d67027a3f4319602cce8115044d']]);
+  ['0071_command_id_conflicts.sql', 'd32be29a2760073f94641c85631dc549ef7444ed8cb99917cb53f53ee8a04d61']]);
+const recovery072Manifest = new Map([...recovery071Manifest,
+  ['0072_pilot_reasoning_attempts.sql', '882d0d1b0c5372bf8c41467fc73032c69b369d67027a3f4319602cce8115044d']]);
 
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
@@ -580,8 +581,9 @@ const registryRecoveryCuts = {
   'recovery/069': { names: recovery069Migrations, manifest: recovery069Manifest, failure: 'recovery_069' },
   'recovery/070': { names: recovery070Migrations, manifest: recovery070Manifest, failure: 'recovery_070' },
   'recovery/071': { names: recovery071Migrations, manifest: recovery071Manifest, failure: 'recovery_071' },
-  'recovery/072': { names: migrations, manifest: new Map([...recovery071Manifest,
-    ['0072_pilot_critic_prestart_retry.sql', 'd543198ac0a434638ef4f7a06231d05e47ac342f6978530426a1806ae1aae208']]), failure: 'recovery_072' },
+  'recovery/072': { names: recovery072Migrations, manifest: recovery072Manifest, failure: 'recovery_072' },
+  'recovery/073': { names: migrations, manifest: new Map([...recovery072Manifest,
+    ['0073_pilot_critic_prestart_retry.sql', 'd543198ac0a434638ef4f7a06231d05e47ac342f6978530426a1806ae1aae208']]), failure: 'recovery_073' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

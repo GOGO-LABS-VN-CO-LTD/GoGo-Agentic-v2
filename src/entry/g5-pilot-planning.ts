@@ -10,8 +10,8 @@ import type { Collected } from '../context/collection.ts';
 import type { SafeQuestion } from '../context/assessment.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
 import type { Approval, PlanTask, PlanVersion } from '../contracts/domain.ts';
-import { GrantSchema } from '../contracts/expansion.ts';
-import { DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
+import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
+import { id, DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
@@ -26,13 +26,13 @@ import { critiqueEvidenceReader } from '../planning/critique-ledger.ts';
 import { runPilotPlannerActivity } from '../reasoning/activity.ts';
 import { openRouterTurn } from '../reasoning/api-turn.ts';
 import type { ApiTurn } from '../reasoning/api-turn.ts';
-import { launcherTool, MAX_PROMPT_BYTES, reasoningApiReserveMicros, ROUTES } from '../reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema, MAX_PROMPT_BYTES, ROUTES } from '../reasoning/routes.ts';
 import { PilotCriticStore, PilotPlannerStore } from '../reasoning/store.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotBrief, PilotPlanningHost, PilotPlanningServices, PilotPlanRequest } from './g5-pilot-dispatch-config.ts';
 import { pilotCritiqueDispatch, requirePilotStart } from './g5-pilot-critique.ts';
 import type { PilotCriticOptions } from './g5-pilot-critique.ts';
-import { permitted, pilotPlanningWindow, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
+import { assertPilotWindowHint, permitted, pilotPlanningWindow, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
 
 export { parsePilotDraft } from '../planning/candidates.ts';
 
@@ -194,7 +194,7 @@ export type PilotPlanningOptions = {
   forbiddenCredentialRoots: readonly string[];
   // These adapters read operator-owned state on every authority check.
   enabled(): Promise<boolean>;
-  effectiveConfig(): Promise<unknown>;
+  effectiveConfig(window: string): Promise<unknown>;
   critic?: PilotCriticOptions;
   ownerQuestions?: z.infer<typeof SafeQuestion>[];
   executionReady?(plan: PlanVersion): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
@@ -211,9 +211,8 @@ export function composePilotPlanning(host: PilotPlanningHost,
   options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
   prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
   const { plan: path, brief } = host;
-  const windowId = pilotPlanningWindow(brief.runId, options.window, process.env.G5_PILOT_WINDOW);
-  const plannerTool = launcherTool(route.provider, windowId);
-  const criticTool = launcherTool(ROUTES.challenger.provider, windowId);
+  const rootWindow = pilotPlanningWindow(brief.runId);
+  assertPilotWindowHint(brief.runId, options.window, process.env.G5_PILOT_WINDOW);
   const goalPath: GoalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(brief.content === brief.runId + '\n', 'pilot_brief');
   const artifact = pilotBriefEvidence(path, brief);
@@ -230,12 +229,39 @@ export function composePilotPlanning(host: PilotPlanningHost,
         sameGoal(goal, path) && canonicalDigest(item) === canonicalDigest(artifact.evidence) ? artifact.origin : undefined) },
     });
   };
-  const resolveDigests = async (context: TenantContext, sql: Sql, mode: 'planning' | 'renewal' = 'planning',
+  const resolveDigests = async (context: TenantContext, sql: Sql, mode: 'planning' | 'renewal' | 'dispatch' = 'planning',
     preparedConfig?: { config: unknown }) => {
-    const { rows } = await sql.query(`SELECT window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane
-      FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2 AND lane='g3'`, [scopeKey(path.scope), windowId]);
-    const window = rows[0];
-    requirePilot(window, 'pilot_planning_budget');
+    const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
+      b.account_id,b.cost_center_id,b.generation,b.authorized_cap_ref,p.body->>'budgetPolicyDigest' AS historical_digest
+      FROM v2.reasoning_windows w
+      LEFT JOIN v2.budget_window_bindings b USING (scope_id,window_id)
+      LEFT JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(w.scope_id,$3,$4)
+      WHERE w.scope_id=$1 AND w.lane='g3' AND
+        (b.goal_id=$3 OR (b.goal_id IS NULL AND (w.window_id=$2
+          OR (w.window_id='g5-pilot' AND p.plan_id IS NOT NULL AND v2.owns_legacy_pilot_window(w.scope_id,$3,$5)))))
+      ORDER BY b.generation DESC NULLS LAST`, [scopeKey(path.scope), rootWindow, path.goalId, path.planId, options.billingAccountId]);
+    const budgetDigest = (row: unknown) => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), options.billingAccountId, options.costCenterId);
+    const historical = rows[0]?.historical_digest;
+    const matched = historical ? rows.filter(row => budgetDigest(row) === historical) : rows.slice(0, 1);
+    requirePilot(matched.length === 1, 'pilot_planning_budget');
+    const window = matched[0]!;
+    requirePilot(window.account_id == null || (window.account_id === options.billingAccountId
+      && window.cost_center_id === options.costCenterId), 'pilot_planning_budget');
+    const authorityWindowId = id.parse(window.window_id);
+    const dispatchWindow = mode === 'dispatch' ? rows[0]! : window;
+    const windowId = id.parse(dispatchWindow.window_id);
+    if (mode === 'dispatch' && (Number(dispatchWindow.generation) > 0 || windowId !== authorityWindowId)) {
+      // Issuance binds each successor to the original Owner-approved budget reference.
+      requirePilot(historical && Number(dispatchWindow.generation) > 0 && dispatchWindow.authorized_cap_ref === historical
+        && dispatchWindow.account_id === options.billingAccountId
+        && dispatchWindow.cost_center_id === options.costCenterId, 'plan_authority');
+    }
+    if (mode === 'dispatch' || (mode === 'planning' && !historical)) {
+      requirePilot([options.window, process.env.G5_PILOT_WINDOW].every(value => value === undefined || value === windowId),
+        'pilot_window_binding');
+    }
+    const plannerTool = launcherTool(route.provider, authorityWindowId);
+    const criticTool = launcherTool(ROUTES.challenger.provider, authorityWindowId);
     const grantPins = ([
       ['effect.preplan_read', 'tool', plannerTool.manifestId, 'reason', 'read'],
       ['evidence.read', 'brain', brain, 'reason', 'read'],
@@ -252,7 +278,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
       return { operation, resource, grant };
     });
     // Renewal revalidates pinned inputs for a committed decision without opening planning authority.
-    if (mode === 'planning') {
+    if (mode !== 'renewal') {
       for (const grant of host.builderGrants) await assertControlGrant(sql, grant);
       for (const { operation, resource, grant } of grantPins) {
         // Review checks the pinned worker grant for liveness without using it as the Owner's caller grant.
@@ -274,37 +300,51 @@ export function composePilotPlanning(host: PilotPlanningHost,
         }
       }
     }
+    const readManifest = async (tool: ReturnType<typeof launcherTool>, selected: string) =>
+      (await sql.query(`SELECT t.digest,t.body FROM v2.tool_manifests t JOIN v2.tool_enablement e
+        USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled
+          AND t.body->>'budgetScopeId'=$4`,
+      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion, selected])).rows[0];
     const manifestPin = async (tool: ReturnType<typeof launcherTool>) => {
-      const registered = (await sql.query(`SELECT t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
-        USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled`,
-      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion])).rows[0]?.digest;
+      const registered = (await readManifest(tool, authorityWindowId))?.digest;
       requirePilot(typeof registered === 'string', 'pilot_planner_manifest');
+      if (windowId !== authorityWindowId) {
+        const successor = launcherTool(tool.destination, windowId);
+        const row = await readManifest(successor, windowId);
+        const body = ToolManifestSchema.safeParse(row?.body).data;
+        requirePilot(body && canonicalDigest(body) === row?.digest && body.manifestVersion === successor.manifestVersion
+          && body.rateScopeId === windowId && body.budgetScopeId === windowId
+          && canonicalDigest({ ...body, manifestVersion: tool.manifestVersion,
+            rateScopeId: authorityWindowId, budgetScopeId: authorityWindowId }) === registered, 'pilot_planner_manifest');
+      }
       return registered;
     };
     const registered = await manifestPin(plannerTool);
     const criticManifest = options.critic && await manifestPin(criticTool);
-    return {
-      effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: preparedConfig ? preparedConfig.config : await options.effectiveConfig(), environmentId: host.environmentId,
+    return { windowId, authorityWindowId, digests: {
+      effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: preparedConfig ? preparedConfig.config : await options.effectiveConfig(authorityWindowId), environmentId: host.environmentId,
         brief, evidence: artifact.evidence, origin: artifact.origin, skillDigest: options.skillDigest, authorModel, criticModel }),
       grantSnapshotDigest: canonicalDigest([...host.builderGrants, ...grantPins.map(({ grant }) => grant)]),
-      budgetPolicyDigest: canonicalDigest({ ...window, starts_at: z.date().parse(window.starts_at).toISOString(),
-        ends_at: z.date().parse(window.ends_at).toISOString(), reserve: reasoningApiReserveMicros(route),
-        account: options.billingAccountId, costCenter: options.costCenterId }),
-    };
+      budgetPolicyDigest: budgetDigest(window),
+    } };
   };
   const resolveRenewalDigests: NonNullable<PilotPlanningServices['authority']['resolveRenewalDigests']> = async (context, requested) => {
     requirePilot(samePlan(requested, path) && context.channel === 'cli' && sameSubject(context.principal.subject, brief.owner), 'pilot_plan_binding');
     requirePilot(await options.enabled(), 'pilot_planning_disabled');
-    return host.principal(context).broker.run(context, ownerRead, sql => resolveDigests(context, sql, 'renewal'));
+    return host.principal(context).broker.run(context, ownerRead, async sql => {
+      const { digests } = await resolveDigests(context, sql, 'renewal');
+      return digests;
+    });
   };
   const resolvePlanDigests: PilotPlanningServices['authority']['resolvePlanDigests'] = async (context, requested) => {
     requirePilot(samePlan(requested, path), 'pilot_plan_binding');
     requirePilot(await options.enabled(), 'pilot_planning_disabled');
     const collector = collectorFor(context);
     const { broker } = host.principal(context);
+    const { digests } = await broker.run(context,
+      sameSubject(context.principal.subject, brief.owner) ? ownerRead : authRead, sql => resolveDigests(context, sql));
     return {
-      ...await broker.run(context, sameSubject(context.principal.subject, brief.owner) ? ownerRead : authRead,
-        sql => resolveDigests(context, sql)),
+      ...digests,
       review: { requirements, ownerQuestions, readEvidence: critiqueEvidenceReader(collector) },
     };
   };
@@ -381,23 +421,24 @@ export function composePilotPlanning(host: PilotPlanningHost,
     const envelopeDigest = canonicalDigest({ authority, envelope: request.envelope, brief: artifact.evidence });
     const manifestDigest = canonicalDigest(output.manifest);
     const store = new PilotPlannerStore(broker, context, path, request.revision, envelopeDigest, manifestDigest, options.encryption, options.keyId);
+    const { windowId, authorityWindowId } = await broker.run(context, authRead, sql => resolveDigests(context, sql, 'dispatch'), signal);
     let checkedConfig: { config: unknown } | undefined;
     const checkExternal = async (signal: AbortSignal) => {
       await requirePilotStart(() => withTimeout(() => options.enabled(), 5_000, 'pilot_planning_switch_timeout'), signal);
       requirePilot(await withTimeout(() => host.briefCurrent(), 10_000, 'pilot_brief_check_timeout'), 'sandbox_base_moved');
       requirePilot(canonicalDigest((await exported(context, signal)).manifest) === manifestDigest, 'pilot_evidence_changed');
-      checkedConfig = { config: await withTimeout(() => options.effectiveConfig(), 5_000, 'pilot_config_check_timeout') };
+      checkedConfig = { config: await withTimeout(() => options.effectiveConfig(authorityWindowId), 5_000, 'pilot_config_check_timeout') };
     };
     const recheck = async (sql: Sql, signal: AbortSignal, window = windowId) => {
       signal.throwIfAborted();
       requirePilot(window === windowId, 'pilot_planner_envelope_changed');
       requirePilot(checkedConfig !== undefined, 'plan_authority');
-      const current = await resolveDigests(context, sql, 'planning', checkedConfig);
-      requirePilot(current.effectiveConfigDigest === authority.effectiveConfigDigest
-        && current.grantSnapshotDigest === authority.grantSnapshotDigest && current.budgetPolicyDigest === authority.budgetPolicyDigest,
+      const current = await resolveDigests(context, sql, 'dispatch', checkedConfig);
+      requirePilot(current.windowId === windowId && current.digests.effectiveConfigDigest === authority.effectiveConfigDigest
+        && current.digests.grantSnapshotDigest === authority.grantSnapshotDigest && current.digests.budgetPolicyDigest === authority.budgetPolicyDigest,
       'plan_authority');
     };
-    return { broker, gate, output, authority, store, envelopeDigest, manifestDigest, recheck, checkExternal };
+    return { broker, gate, output, authority, store, envelopeDigest, manifestDigest, recheck, checkExternal, windowId };
   }
 
   async function validateCandidate(context: TenantContext, request: PilotPlanRequest, candidate: PlanCandidate) {
@@ -450,7 +491,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     },
     async planCandidate(context, request) {
       return planningOperation(async () => {
-        const { broker, gate, authority, store, output, envelopeDigest, manifestDigest, recheck, checkExternal } = await prepare(context, request);
+        const { broker, gate, authority, store, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
         await store.pinEnvelope();
         let settled = await store.settle();
         if (!settled) {
@@ -494,11 +535,11 @@ export function composePilotPlanning(host: PilotPlanningHost,
       async authority(context, candidate, request) {
         const { head } = await validateCandidate(context, request, candidate);
         const { broker } = host.principal(context);
-        const digests = await broker.run(context, authRead, sql => resolveDigests(context, sql), request.signal);
+        const { digests } = await broker.run(context, authRead, sql => resolveDigests(context, sql), request.signal);
         const policy = { effectiveConfigDigest: digests.effectiveConfigDigest, ownerEnabledCompact: false,
           infrastructure: false, securitySensitive: false, skillDigest: options.skillDigest };
         if (options.critic) {
-          const { broker, gate, output, envelopeDigest, manifestDigest, recheck, checkExternal } = await prepare(context, request);
+          const { broker, gate, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
           const store = new PilotCriticStore(broker, context, path, request.revision, candidate.digest, options.encryption, options.keyId);
           await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({

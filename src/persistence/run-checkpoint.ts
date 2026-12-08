@@ -3,15 +3,16 @@ import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { EventSchema, PlanVersionSchema } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, GoalPathSchema, id, revision } from '../contracts/scope.ts';
+import type { TaskPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { UsageLedgerRecord } from '../contracts/usage.ts';
 import { disciplines } from '../planning/critique-ledger.ts';
-import { goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, workflowKey } from './commands.ts';
+import { databaseTime, goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, workflowKey } from './commands.ts';
 import { goalResource, ingressRequest } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 
-const access = { purpose: 'planning', action: 'read', snapshot: true } as const;
+type CheckpointPurpose = 'planning' | 'owner-review';
 type GoalPath = z.infer<typeof GoalPathSchema>;
 const positive = revision.min(1);
 const planningSteps = ['planner', ...disciplines] as const;
@@ -39,6 +40,7 @@ const sources = {
   effect_receipts: ['attempt_id', 'sequence'],
 } as const;
 type Source = keyof typeof sources;
+const executionSources = ['executions', 'leases', 'action_intents', 'delivery_attempts', 'effect_receipts'] as const;
 const reference = z.strictObject({
   scope: GoalPathSchema.shape.scope, version: z.literal(1), source: z.enum(Object.keys(sources) as Source[]),
   key: z.array(z.string()).min(1), digest, provenance: digest,
@@ -260,8 +262,18 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     if (author) phase = 'critiquing';
     else if (envelope) phase = 'planning';
   }
+  let resume: { resumeDisposition: 'terminal' | 'reconcile_required' }
+    | { resumeFrom: 'claim_successor'; expectedGeneration: number } | undefined;
+  if (head.workflow_terminal_pending || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(phase)) {
+    resume = { resumeDisposition: 'terminal' };
+  } else if (claim && (claim.disposition !== 'active' || executionSources.some(source => read(source).length > 0))) {
+    resume = { resumeDisposition: 'reconcile_required' };
+  } else if (claim && typeof claim.expires_at === 'string' && Date.parse(claim.expires_at) <= Date.parse(await databaseTime(sql))) {
+    resume = { resumeFrom: 'claim_successor', expectedGeneration: head.recovery_generation };
+  }
   return { state, projection: {
     phase,
+    ...resume,
     firstPendingStep: state.stepCursor,
     receipts: refs.filter(ref => ref.source === 'usage_ledger' && settlements.get(ref.key[0] ?? '')?.recordId === ref.key[1]),
     budget: { reservations: reservations.length, settlements: settlements.size,
@@ -328,8 +340,8 @@ function checkpointScope(context: TenantContext, inputAlias: string) {
 }
 
 function withCheckpointRead<T>(broker: Pick<ConnectionBroker, 'run'>, context: TenantContext, path: GoalPath,
-  use: (sql: Sql) => Promise<T>) {
-  return broker.run(context, access, async sql => {
+  purpose: CheckpointPurpose, use: (sql: Sql) => Promise<T>) {
+  return broker.run(context, { purpose, action: 'read', snapshot: true }, async sql => {
     await sql.query("SELECT set_config('v2.checkpoint_goal',$1,true)", [path.goalId]);
     await sql.query("SET LOCAL timezone = 'UTC'");
     return use(sql);
@@ -339,7 +351,7 @@ function withCheckpointRead<T>(broker: Pick<ConnectionBroker, 'run'>, context: T
 export function verifyPilotPlanningCheckpoint(broker: Pick<ConnectionBroker, 'run'>, context: TenantContext,
   environmentId: string, inputAlias: string) {
   const { path, alias } = checkpointScope(context, inputAlias);
-  return withCheckpointRead(broker, context, path, async sql => {
+  return withCheckpointRead(broker, context, path, 'planning', async sql => {
     const owner = await sql.query('SELECT v2.run_checkpoint_owner($1,$2) AS allowed', [...goalKey(path)]);
     if (owner.rows[0]?.allowed !== true) return unavailable();
     const rows = await readLineageRows(sql, path);
@@ -351,10 +363,10 @@ export function verifyPilotPlanningCheckpoint(broker: Pick<ConnectionBroker, 'ru
 }
 
 async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: IngressPolicy, context: TenantContext,
-  environmentId: string, inputAlias: string, expected?: Receipt) {
+  environmentId: string, inputAlias: string, purpose: CheckpointPurpose, expected?: Receipt) {
   const { path, alias } = checkpointScope(context, inputAlias);
-  const request = await ingressRequest(policy, context, 'goal.read', goalResource(path), access.purpose);
-  return withCheckpointRead(broker, context, path, async sql => {
+  const request = await ingressRequest(policy, context, 'goal.read', goalResource(path), purpose);
+  return withCheckpointRead(broker, context, path, purpose, async sql => {
     if (!policy.gate.checkIn) return unavailable();
     await policy.gate.checkIn(sql, context, request, { kind: 'read' });
     const { state, projection } = await readSources(sql, path, environmentId, alias);
@@ -388,19 +400,68 @@ async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: Ingress
 }
 
 export function readRunCheckpoint(broker: Pick<ConnectionBroker, 'run'>, policy: IngressPolicy, context: TenantContext,
-  environmentId: string, alias: string) {
-  return checkpoint(broker, policy, context, environmentId, alias);
+  environmentId: string, alias: string, purpose: CheckpointPurpose = 'planning') {
+  return checkpoint(broker, policy, context, environmentId, alias, purpose);
 }
 
 export async function commitRunCheckpoint(broker: Pick<ConnectionBroker, 'run'>, policy: IngressPolicy, context: TenantContext,
-  environmentId: string, alias: string, input: unknown) {
+  environmentId: string, alias: string, input: unknown, purpose: CheckpointPurpose = 'planning') {
   const expected = parseReceipt(input);
   try {
-    await checkpoint(broker, policy, context, environmentId, alias, expected);
+    await checkpoint(broker, policy, context, environmentId, alias, purpose, expected);
   } catch (error) {
     // Repeatable-read may lose the unique-key race before it can see the winner.
     if (typeof error !== 'object' || error === null || !('code' in error) || error.code !== '40001') throw error;
-    await checkpoint(broker, policy, context, environmentId, alias, expected);
+    await checkpoint(broker, policy, context, environmentId, alias, purpose, expected);
   }
   return expected;
+}
+
+const resumeSources = ['goal_heads', 'plan_versions', 'approvals', 'scheduler_claims',
+  'request_bindings', 'request_revisions'] as const;
+
+export async function checkClaimCheckpoint(sql: Sql, path: TaskPath, checkpointDigest: string,
+  predecessor: { requestId: string; planDigest: string; approvalId: string }) {
+  const goalPath = { scope: path.scope, goalId: path.goalId };
+  const keys = [...goalKey(path)];
+  await sql.query("SELECT set_config('v2.checkpoint_goal',$1,true)", [path.goalId]);
+  await sql.query("SET LOCAL timezone = 'UTC'");
+  const { rows: [row] } = await sql.query(`SELECT c.manifest,o.source_cutoff,v2.setting('environment') AS environment
+    FROM v2.run_checkpoints c JOIN v2.run_checkpoint_outbox o USING (scope_id,goal_id,sequence,manifest_digest)
+    WHERE (c.scope_id,c.goal_id,c.manifest_digest)=($1,$2,$3) AND NOT EXISTS (
+      SELECT 1 FROM v2.run_checkpoints newer WHERE (newer.scope_id,newer.goal_id)=(c.scope_id,c.goal_id)
+        AND newer.sequence>c.sequence)`, [...keys, checkpointDigest]);
+  if (!row) return null;
+  const { manifest } = parseReceipt({ manifest: row.manifest, digest: checkpointDigest });
+  const environmentId = id.parse(row.environment);
+  if (row.source_cutoff !== manifest.cutoff || canonicalDigest(manifest.goalPath) !== canonicalDigest(goalPath)
+    || manifest.logicalRunId !== 'goal-' + workflowKey(environmentId, goalPath)
+    || manifest.planDigest !== predecessor.planDigest || manifest.approvalId !== predecessor.approvalId
+    || manifest.claimRequestId !== predecessor.requestId || manifest.stepCursor !== null) return null;
+
+  const { rows } = await sql.query(`WITH binding AS (
+      SELECT * FROM v2.request_bindings WHERE (scope_id,goal_id,environment_id,request_namespace)=($1,$2,$6,$7)
+    )
+    SELECT 'goal_heads' AS source,to_jsonb(t) AS row FROM v2.goal_heads t WHERE (t.scope_id,t.goal_id)=($1,$2)
+    UNION ALL SELECT 'plan_versions',to_jsonb(t) FROM v2.plan_versions t WHERE (t.scope_id,t.goal_id,t.plan_id)=($1,$2,$3)
+    UNION ALL SELECT 'approvals',to_jsonb(t) FROM v2.approvals t WHERE (t.scope_id,t.goal_id,t.approval_id)=($1,$2,$4)
+    UNION ALL SELECT 'scheduler_claims',to_jsonb(t) FROM v2.scheduler_claims t WHERE (t.scope_id,t.goal_id,t.request_id)=($1,$2,$5)
+    UNION ALL SELECT 'request_bindings',to_jsonb(t) FROM binding t
+    UNION ALL SELECT 'request_revisions',to_jsonb(t) FROM v2.request_revisions t JOIN binding b
+      USING (scope_id,environment_id,request_namespace,request_id)`,
+  [...keys, path.planId, predecessor.approvalId, predecessor.requestId, environmentId, pilotRequestNamespace]);
+  const relevant = manifest.refs.filter(ref => resumeSources.some(source => source === ref.source)
+    && (ref.source !== 'approvals' || ref.key[0] === predecessor.approvalId)
+    && (ref.source !== 'scheduler_claims' || ref.key[0] === predecessor.requestId));
+  if (rows.length !== relevant.length || Math.max(1, rows.filter(row => row.source === 'request_revisions').length) !== manifest.requestRevision) return null;
+  const verified = rows.map(raw => {
+    const source = reference.shape.source.parse(raw.source);
+    const value = sourceRow.parse(raw.row);
+    const key = sources[source].map(column => String(keyPart.parse(value[column])));
+    return canonicalDigest({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(value),
+      provenance: canonicalDigest({ environmentId, goalPath, source, key }) });
+  });
+  if (new Set(verified).size !== rows.length || relevant.some(ref => !verified.includes(canonicalDigest(ref)))) return null;
+  return { logicalRunId: manifest.logicalRunId, requestRevision: manifest.requestRevision,
+    reconcileRequired: manifest.refs.some(ref => executionSources.some(source => source === ref.source)) };
 }

@@ -87,6 +87,17 @@ if (isMainThread) {
             assert.ok(window && typeof window.remaining_ms === 'number');
             await setTimeout(Math.max(0, Math.ceil(window.remaining_ms)) + 100, undefined, { signal });
           }
+          if (request.slot !== 'ba' && mode === 'long-run') {
+            // Age the finished turns and the run by 41 seconds per slot, so critique spans over 120 seconds
+            // of database time without sleeping.
+            await withConnection(fixtureAdmin, async sql => {
+              await sql.query(`UPDATE v2.pilot_critic_turns SET granted_at=granted_at-interval '41 seconds',
+                started_at=started_at-interval '41 seconds', lease_expires_at=lease_expires_at-interval '41 seconds'
+                WHERE scope_id=$1 AND goal_id=$2 AND lease_closed`, [scopeKey(host.scope), host.plan.goalId]);
+              await sql.query(`UPDATE v2.pilot_critique_runs SET deadline=deadline-interval '41 seconds'
+                WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(host.scope), host.plan.goalId]);
+            });
+          }
           if (request.slot === 'architecture' && mode === 'deadline') {
             await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.pilot_critique_runs SET deadline=clock_timestamp()-interval '1 second'
               WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(host.scope), host.plan.goalId]));
@@ -107,9 +118,9 @@ if (isMainThread) {
               await fence.beforeDispatch?.(lifetime);
               started = true;
               await appendFile(trace, request.slot + '\n', { mode: 0o600 });
-              if (mode === 'long-run' || (mode === 'concurrent' && request.slot === 'ba')) {
+              if (mode === 'concurrent' && request.slot === 'ba') {
                 const { setTimeout } = await import('node:timers/promises');
-                await setTimeout(mode === 'long-run' ? 31_000 : 12_000, undefined, { signal: lifetime });
+                await setTimeout(12_000, undefined, { signal: lifetime });
               }
               const citations = request.evidence.map(evidence => evidence.ref);
               const objections = mode === 'objection' && request.slot === 'security' ? [{

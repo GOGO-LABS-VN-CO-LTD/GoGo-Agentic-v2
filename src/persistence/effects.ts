@@ -656,9 +656,9 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         || registered.capability.action !== 'read' || !registered.capability.exportAllowed
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
+    await reserveG3(sql, input.window, invocation, reserve);
     const live = await readGrant(sql);
     if (canonicalDigest(live.capability) !== canonicalDigest(registered.capability)) return deny('pilot_planner_grant');
-    await reserveG3(sql, input.window, invocation, reserve);
     const decision = await gate.authorizeIn(sql, context, request,
       { kind: 'attempt', attemptId: invocationId, leaseId, leaseEpoch: 1 }, {
         load: () => Promise.resolve({ approval: { kind: 'pilot_preplan', path, taskId, revision, scopeEpoch: context.scopeEpoch,

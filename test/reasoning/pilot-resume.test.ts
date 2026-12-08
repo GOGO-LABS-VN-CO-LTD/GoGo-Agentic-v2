@@ -42,6 +42,15 @@ void test('an active critic lease is waitable, then becomes unknown when it expi
   assert.deepEqual(await store.readback(binding), { kind: 'unconfirmed' });
 });
 
+void test('the critic holder reads its own unclosed attempt as unknown without waiting on its lease', async () => {
+  const row = criticRow();
+  const store = new PilotCriticStore(broker(() => ({ rows: [row], rowCount: 1 })),
+    context, path, 1, planDigest, encryption, keyId);
+  // Cleanup failed after dispatch: the lease is still live, but the holder's activity has already returned.
+  assert.deepEqual(await store.readback(binding, binding.invocationId), { kind: 'unconfirmed' });
+  await assert.rejects(store.readback(binding), { message: 'pilot_planning_in_progress', retryAfterMs: 42_000 });
+});
+
 void test('a closed pending critic without authenticated start evidence requires reconciliation even after expiry', async () => {
   const row = { ...criticRow(), dispatch_state: 'pending', lease_closed: true };
   const store = new PilotCriticStore(broker(() => ({ rows: [row], rowCount: 1 })),

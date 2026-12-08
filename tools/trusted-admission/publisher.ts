@@ -711,7 +711,13 @@ export function sweepTargets(eventName: string | undefined, event: unknown, repo
   return closed.pull_request.merged ? ['master'] : [];
 }
 
-type ExecutionSubject = Subject & { request: Attempt; pullRequest: number; executor?: Attempt; guestFailure?: GuestFailure };
+type ExecutionSubject = Subject & {
+  request: Attempt;
+  pullRequest: number;
+  executor?: Attempt;
+  guestFailure?: GuestFailure;
+  failedJob?: control.FailedSuiteJob;
+};
 
 export function settleExecution(ctx: Ctx, subject: ExecutionSubject, receipt: Receipt | null, denial?: string) {
   const { request, pullRequest, executor, guestFailure } = subject;
@@ -735,7 +741,11 @@ export async function onExecutorCompletion(
   } catch {
     const subject = await subjectOf();
     if (!subject) return 'nothing';
-    await settle(subject, null, 'receipt verification failed');
+    const job = subject.failedJob;
+    const reason = job
+      ? `Admission slot ${job.slot} failed (executor run ${job.runId}, attempt ${job.attempt}, job ${job.jobId})`.slice(0, 200)
+      : 'receipt verification failed';
+    await settle(subject, null, reason);
     return 'denied';
   }
   // Real artifacts carry a digest and artifact ID. Only the attempt belongs in the strict ops schema.

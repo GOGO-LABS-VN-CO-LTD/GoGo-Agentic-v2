@@ -519,10 +519,9 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
 }
 
 // Optional evidence can enrich a denial only through the authenticated failed attempt and its Jobs API.
-async function readGuestFailure(gh: GitHub, run: Run, request: RequestManifest,
+async function readGuestFailure(gh: GitHub, run: Run, request: RequestManifest, jobs: Job[],
   requestArtifact: Evidence['request']['artifact'],
 ): Promise<GuestFailure | undefined> {
-  const jobs = await gh.jobs(run);
   if (new Set(jobs.map(job => job.id)).size !== jobs.length ||
       new Set(jobs.map(job => job.check_run_url)).size !== jobs.length) return undefined;
   for (const gate of request.roster) {
@@ -575,8 +574,12 @@ export async function executionSubject(gh: GitHub, revision: string,
       const subject = requestSubject(request);
       if (run.conclusion !== 'failure') return subject;
       const executor = { runId: run.id, attempt: run.run_attempt };
-      const guestFailure = await readGuestFailure(failureReads(), run, request, payload.artifact).catch(() => undefined);
-      return { ...subject, executor, ...(guestFailure ? { guestFailure } : {}) };
+      const reads = failureReads();
+      // Missing optional job evidence must still publish a denial for the bound subject.
+      const jobs = await reads.jobs(run).catch(() => []);
+      const failedJob = failedSuiteJob(jobs, run, request);
+      const guestFailure = await readGuestFailure(reads, run, request, jobs, payload.artifact).catch(() => undefined);
+      return { ...subject, executor, ...(failedJob ? { failedJob } : {}), ...(guestFailure ? { guestFailure } : {}) };
     }
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
@@ -597,6 +600,21 @@ function requestSubject(request: RequestManifest) {
 
 const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);
 const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
+
+export type FailedSuiteJob = { slot: string; runId: number; attempt: number; jobId: number };
+
+function failedSuiteJob(jobs: Job[], run: Run, request: RequestManifest): FailedSuiteJob | undefined {
+  for (const { slot } of request.roster) {
+    const named = suiteJobs(jobs, slot);
+    const job = named[0];
+    if (named.length === 1 && job?.status === 'completed' && job.conclusion === 'failure' &&
+        job.run_id === run.id && (job.run_attempt === undefined || job.run_attempt === run.run_attempt) &&
+        job.head_sha === run.head_sha) {
+      return { slot, runId: run.id, attempt: run.run_attempt, jobId: job.id };
+    }
+  }
+  return undefined;
+}
 
 /**
  * The request a protected executor attempt ran, whatever the attempt's conclusion. A failed gate

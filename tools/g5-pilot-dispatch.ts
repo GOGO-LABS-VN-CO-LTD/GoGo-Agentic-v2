@@ -15,7 +15,7 @@ import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, DomainDenial, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
-import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
+import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, lockGoal, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
@@ -84,6 +84,18 @@ const executionRead = { purpose: 'execution', action: 'read' } as const;
 const grantRef = (grant: Grant) => GrantRefSchema.parse({
   grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
 });
+
+class GrantUnavailable extends Error {}
+
+function requireClaimGrant(reason: string, check: () => Promise<void>) {
+  return permitted(reason, async () => {
+    try { await check(); }
+    catch (error) {
+      if (error instanceof GrantUnavailable) throw new PilotBlocked(reason, { cause: error });
+      throw error;
+    }
+  });
+}
 
 export async function runPilotDispatch(config: PilotConfig, host: Host, args: string[]) {
   const [verb, goalId, reviewId, confirmation] = args;
@@ -291,7 +303,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       [...goalKey(path), approval.planDigest, approval.approvalId, root.grantId, root.revision, root.revokeEpoch,
         approval.owner.actorId, approval.owner.principalId, path.planId, settings!.approvalCapabilityId,
         config.rolePolicy.policyId, exact ? null : grantRef(grant)]);
-    if (rows[0]?.allowed !== true) throw new Error('grant_unavailable');
+    if (rows[0]?.allowed !== true) throw new GrantUnavailable('grant_unavailable');
   }
   async function checkBuilderGrant(sql: Sql, approval: Approval, grant: Grant) {
     if (await controlGrantCurrent(sql, grant)) return;
@@ -300,7 +312,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       [...goalKey(path), approval.planDigest, approval.approvalId, taskPath.taskId, grant.grantId, grant.revision,
         grant.revokeEpoch, grantee.actorId, grantee.principalId, capability.resource.kind, capability.resource.resourceId,
         capability.action, capability.capabilityId, grant.policyVersion]);
-    if (!GrantRefSchema.safeParse(rows[0]?.body).success) throw new Error('grant_unavailable');
+    if (!GrantRefSchema.safeParse(rows[0]?.body).success) throw new GrantUnavailable('grant_unavailable');
   }
 
   const authority: CommandAuthority = {
@@ -406,6 +418,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           WHERE (scope_id,goal_id,plan_id,task_id,request_id,plan_digest,scope_epoch)=($1,$2,$3,$4,$5,$6,$7)`,
         [...goalKey(taskPath), taskPath.planId, taskPath.taskId, requestId, exactDigest, queue.scopeEpoch]);
         requirePilot(claim, 'scheduler_claim');
+        let source;
         if (verb === 'handover') {
           requirePilot(args[5] && isAbsolute(args[5]), 'claim_handover_source');
           const approval = await latestPlanDecision(sql, path);
@@ -413,9 +426,17 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             && approval.planDigest === exactDigest && approval.scopeEpoch === queue.scopeEpoch, 'owner_approval_binding');
           await checkCoveredGrant(sql, approval, await ownerGrant());
           for (const grant of builderGrants) await checkBuilderGrant(sql, approval, grant);
+          source = { directory: args[5], async checkCurrent() {
+            const head = await lockGoal(sql, taskPath);
+            requirePilot(isDispatchableGoalHead(head, taskPath.planId, queue.scopeEpoch), 'claim_handover_inactive');
+            const { rows } = await sql.query(`SELECT 1 FROM v2.scheduler_claims
+              WHERE (scope_id,request_id)=($1,$2) AND disposition='active' AND expires_at > clock_timestamp()`,
+            [scopeKey(taskPath.scope), requestId]);
+            requirePilot(rows.length === 1, 'claim_handover_inactive');
+          } };
         }
         return receiveClaimHandover(settings, buildManifest(id.parse(claim.approval_id), config.rolePolicy.policyId),
-          succession.checkpointDigest, sql, host.journal, verb === 'handover' ? args[5] : undefined);
+          succession.checkpointDigest, sql, host.journal, source);
       }));
     }
     const stored = verb === 'export' ? undefined : await permitted('attempt_export_required',
@@ -511,9 +532,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const approvalGrant = await ownerGrant();
       requirePilot(approval?.decision === 'approve' && approval.planDigest === queue.planDigest
         && approval.scopeEpoch === queue.scopeEpoch && approvalGrant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
-      await permitted('approve/owner-review', () => checkCoveredGrant(sql, approval, approvalGrant));
-      await permitted('dispatch/repository', () => checkBuilderGrant(sql, approval, repositoryGrant));
-      await permitted('use/agent', () => checkBuilderGrant(sql, approval, agentGrant));
+      await requireClaimGrant('approve/owner-review', () => checkCoveredGrant(sql, approval, approvalGrant));
+      await requireClaimGrant('dispatch/repository', () => checkBuilderGrant(sql, approval, repositoryGrant));
+      await requireClaimGrant('use/agent', () => checkBuilderGrant(sql, approval, agentGrant));
     };
     const scheduler = new Scheduler(db, checkClaimGrants,
       async (sql, goal) => await executionRouteBusy(sql, goal) === false);
@@ -758,7 +779,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const { scheduler } = schedulerFor(request);
       const result = await scheduler.resume(context, request, () => noPriorPublication(attempt.ledgerPath, write, pilotTarget));
       if (result.status !== 'resumed') return result;
-      const admitted = await scheduler.admit(context, result.claim);
+      const admitted = await scheduler.admit(context, result.claim).catch((error: unknown) => {
+        // The succession is already durable even if its grant is no longer current.
+        if (error instanceof PilotBlocked && error.cause instanceof GrantUnavailable) return false;
+        throw error;
+      });
       return { ...result, admitted };
     }
     if (verb === 'renew-export') {

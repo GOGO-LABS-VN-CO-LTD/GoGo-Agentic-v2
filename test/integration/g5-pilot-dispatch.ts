@@ -51,6 +51,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
@@ -580,6 +581,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   if (mode === 'expired' || mode === 'renewal-revoked' || usesClaimSuccessor(mode)) {
     const scopeId = keys[0]!;
     const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
+    if (usesClaimSuccessor(mode)) seedEmptyPublishLedger(config.dispatch!.attempt!.ledgerPath);
     const attemptFiles = z.object({ requestFile: z.string(), manifestFile: z.string() });
     const signAttempt = async (attemptArgs: string[], name: string) => {
       const handoff = join(config.dispatch!.tenantRoot, 'g5-attestation-handoff');
@@ -703,15 +705,12 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       const saved = await checkpoint();
       assert.deepEqual(saved.manifest, { logicalRunId: identity.logicalRunId, requestRevision: 1,
         planDigest: prepared.planDigest, approvalId, claimRequestId: requestId });
-      const resultSchema = z.object({ status: z.literal('resumed'), admitted: z.literal(true), resumeFrom: z.literal('claim_successor'),
-        requestId: id, commandId: id, predecessorRequestId: id, checkpointDigest: digest, logicalRunId: id,
-        requestRevision: revision, claim: z.object({ path: TaskPathSchema, approvalId: id, planDigest: digest, requestId: id }) });
       const verify = async (result: unknown) => {
-        const parsed = resultSchema.parse(result);
+        const parsed = admittedSuccessorSchema.parse(result);
         assert.notEqual(parsed.requestId, requestId);
         assert.partialDeepStrictEqual(parsed, { predecessorRequestId: requestId, checkpointDigest: saved.digest,
-          logicalRunId: identity.logicalRunId, requestRevision: 1,
-          claim: { path, approvalId, planDigest: prepared.planDigest, requestId: parsed.requestId } });
+          logicalRunId: identity.logicalRunId, requestRevision: 1, expectedGeneration: saved.projection.expectedGeneration,
+          claim: { path, approvalId, planDigest: prepared.planDigest, requestId: parsed.requestId, scopeEpoch: prepared.scopeEpoch } });
         const durable = (await query(`SELECT predecessor_request_id,successor_request_id,checkpoint_digest,command_id
           FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows;
         assert.deepEqual(durable, [{ predecessor_request_id: requestId, successor_request_id: parsed.requestId,
@@ -770,7 +769,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       assert.deepEqual(after.modelCalls, before.modelCalls);
       assert.deepEqual(after.binding, [{ ...before.binding[0], execution_bindings: 2 }]);
       await cli('revoke', path.goalId, prepared.repositoryId);
-      await assert.rejects(resume(saved, 'replay-resume'), /BLOCKED dispatch\/repository/u);
+      assert.deepEqual(await resume(saved, 'replay-resume'), { ...successor, admitted: false });
       await assert.rejects(cli('export', ...successorArgs(successor.requestId)), /BLOCKED attempt_live_grants/u);
       assert.deepEqual(await cli('status', ...successorArgs(successor.requestId)), received);
       if (mode === 'claim-successor') {

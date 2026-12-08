@@ -180,8 +180,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const noGoal = setup === 'empty' || setup === 'missing-acceptance';
   let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
-  let predecessor: Record<string, unknown> | undefined;
-  let succession: Record<string, unknown> | undefined;
+  const abandoned: Record<string, unknown>[] = [];
+  const successions: Record<string, unknown>[] = [];
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const checkpointSources = () => [
     { source: 'goal_heads', key: [path.goalId], row: { goal_id: path.goalId, sequence: 3 } },
@@ -229,10 +229,16 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('set_config(\'v2.checkpoint_goal\'') || statement === "SET LOCAL timezone = 'UTC'") return [];
         if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
           const side = statement.includes(',predecessor_request_id)=') ? 'predecessor_request_id' : 'successor_request_id';
-          return succession?.[side] === parameters?.[4] && succession ? [succession] : [];
+          return successions.filter(receipt => receipt[side] === parameters?.[4]);
         }
         if (statement.startsWith('SELECT approval_id FROM v2.scheduler_claims')) {
-          return saved?.request_id === parameters?.[4] && saved ? [{ approval_id: saved.approval_id }] : [];
+          return [saved, ...abandoned].filter(claim => claim?.request_id === parameters?.[4])
+            .map(claim => ({ approval_id: claim?.approval_id }));
+        }
+        if (statement.includes("AND disposition='active' AND expires_at > clock_timestamp()")) {
+          assert.equal(parameters?.[0], scopeKey(gogo));
+          return saved?.request_id === parameters?.[1] && saved?.disposition === 'active' && saved.unexpired === true
+            ? [{ '?column?': 1 }] : [];
         }
         if (statement === "SELECT v2.setting('watermark') AS watermark, v2.setting('head') AS hash") {
           return [{ watermark: String(genesis.sequence), hash: genesis.hash }];
@@ -241,14 +247,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('INSERT INTO v2.scheduler_claim_successions')) {
           const [, , , , predecessor_request_id, successor_request_id, checkpoint_digest, generation,
             command_id, logical_run_id, request_revision] = parameters!;
-          succession = { predecessor_request_id, successor_request_id, checkpoint_digest, generation,
-            command_id, logical_run_id, request_revision };
+          successions.push({ predecessor_request_id, successor_request_id, checkpoint_digest, generation,
+            command_id, logical_run_id, request_revision });
           return [];
         }
         if (statement.includes('v2.reassign_scheduler_claim')) {
           assert.equal(turnLocked, true);
           assert.equal(parameters?.[7], saved?.request_id);
-          predecessor = { ...saved, disposition: 'abandoned' };
+          abandoned.push({ ...saved, disposition: 'abandoned' });
           saved = { ...saved, request_id: parameters?.[8], unexpired: true };
           return [{ replaced: true }];
         }
@@ -316,7 +322,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ reconciled: true }];
         }
         if (statement.includes('AS pre_lease')) {
-          const claim = [saved, predecessor].find(claim => claim?.request_id === parameters?.[1]);
+          const claim = [saved, ...abandoned].find(claim => claim?.request_id === parameters?.[1]);
           return claim ? [{ ...claim, pre_lease: claim.disposition === 'active' && claim.unexpired === true && !lease,
             expired: claim.unexpired === false }] : [];
         }
@@ -578,6 +584,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,
     expireClaim: () => { saved!.unexpired = false; },
+    fenceGoal: () => { authorizationFenced = true; },
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };

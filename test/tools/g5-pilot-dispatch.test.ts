@@ -30,6 +30,7 @@ import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
+import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
@@ -64,6 +65,8 @@ void test('#379 claim and export resume the same approval with signed successor 
 
 void test('#382 pilot dispatch resumes an expired claim from a checkpoint', async t => {
   const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
   const predecessor = await pilot.claim();
   pilot.expireClaim();
   await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
@@ -79,9 +82,69 @@ void test('#382 pilot dispatch resumes an expired claim from a checkpoint', asyn
   const received = await pilot.attemptFor(receipt.requestId, 'handover', dirname(exported.manifestFile));
   assert.partialDeepStrictEqual(received, { requestId: receipt.requestId, checkpointDigest: checkpoint });
   assert.deepEqual(await pilot.attemptFor(receipt.requestId, 'status'), received);
+  pilot.expireClaim();
+  pilot.fenceGoal();
   pilot.revoke(repo.grantId);
-  await assert.rejects(pilot.resume(checkpoint), blocked('dispatch/repository'));
   assert.deepEqual(await pilot.attemptFor(receipt.requestId, 'status'), received);
+});
+
+void test('Astra F-01 resume requires publication evidence after ledger loss', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  rmSync(attempt.ledgerPath);
+  assert.deepEqual(await pilot.resume(checkpoint), { status: 'reconcile_required' });
+});
+
+for (const state of ['abandoned', 'expired', 'fenced'] as const) {
+  void test('Astra F-02 first handover rejects a successor that is ' + state, async t => {
+    const pilot = fixture(t, 'ordered');
+    const predecessor = 'astra-f02-' + state;
+    seedEmptyPublishLedger(attempt.ledgerPath);
+    t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+    await pilot.claim(predecessor);
+    pilot.expireClaim();
+    const checkpoint = pilot.persistResumeCheckpoint();
+    const { requestId } = admittedSuccessorSchema.parse(
+      await pilot.attemptFor(predecessor, 'resume-claim', checkpoint, '0', 'resume-command'));
+    await pilot.initializeJournal();
+    const exported = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor(requestId, 'export'));
+    if (state === 'fenced') pilot.fenceGoal();
+    else pilot.expireClaim();
+    if (state === 'abandoned') {
+      const nextCheckpoint = pilot.persistResumeCheckpoint();
+      const next = admittedSuccessorSchema.parse(await pilot.attemptFor(requestId, 'resume-claim', nextCheckpoint, '0', 'second-resume'));
+      assert.equal(next.predecessorRequestId, requestId);
+    }
+    await assert.rejects(pilot.attemptFor(requestId, 'handover', dirname(exported.manifestFile)), blocked('claim_handover_inactive'));
+    await assert.rejects(pilot.attemptFor(requestId, 'status'), PilotBlocked);
+  });
+}
+
+void test('Astra F-03 resume replay returns the committed successor after grant revocation', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const committed = admittedSuccessorSchema.parse(await pilot.resume(checkpoint));
+  pilot.revoke(repo.grantId);
+  assert.deepEqual(await pilot.resume(checkpoint), { ...committed, admitted: false });
+  await assert.rejects(pilot.attemptFor(committed.requestId, 'export'), blocked('attempt_live_grants'));
+});
+
+void test('Astra F-04 integration verifier preserves the full resume replay receipt', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const committed = admittedSuccessorSchema.parse(await pilot.resume(checkpoint));
+  assert.deepEqual(await pilot.resume(checkpoint), committed);
 });
 
 void test('#379 claim and export cover both expired builder grants for the committed approval', async t => {

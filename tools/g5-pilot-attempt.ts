@@ -149,14 +149,10 @@ export async function noPriorPublication(ledgerPath: string, write: ExecutionWri
       || stat.nlink !== 1 || await realpath(ledgerPath) !== ledgerPath) return false;
     const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
     try {
-      if (!ledger.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='g5_publish'").get()) return true;
       return !ledger.prepare('SELECT 1 FROM g5_publish WHERE key=?')
         .get(canonicalDigest({ repositoryId: target.repositoryId, key: write.key }));
     } finally { ledger.close(); }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
-    return lstat(ledgerPath + '-wal').then(() => false, (missing: NodeJS.ErrnoException) => missing.code === 'ENOENT');
-  }
+  } catch { return false; }
 }
 
 const handoverReceipt = z.strictObject({
@@ -165,7 +161,7 @@ const handoverReceipt = z.strictObject({
 });
 
 export async function receiveClaimHandover(settings: Settings, expected: G5Manifest, checkpointDigest: string,
-  sql: Sql, journal: Pick<FileDenialJournal, 'read'>, source?: string) {
+  sql: Sql, journal: Pick<FileDenialJournal, 'read'>, source?: { directory: string; checkCurrent(): Promise<void> }) {
   const { request } = expected;
   const { directory } = paths(settings, request.path.scope, request.claimRequestId);
   await checkPaths(settings, directory, source !== undefined);
@@ -190,11 +186,11 @@ export async function receiveClaimHandover(settings: Settings, expected: G5Manif
     const saved = await readOptionalJson(receiptFile);
     let received;
     if (source) {
-      requirePilot(source !== receiver && inside(settings.tenantRoot, source)
-        && !inside(settings.worktreeRoot, source), 'claim_handover_source');
-      await checkDirectory(source);
-      const sourceManifest = join(source, 'manifest.json');
-      const sourceRequest = join(source, 'request.json');
+      requirePilot(source.directory !== receiver && inside(settings.tenantRoot, source.directory)
+        && !inside(settings.worktreeRoot, source.directory), 'claim_handover_source');
+      await checkDirectory(source.directory);
+      const sourceManifest = join(source.directory, 'manifest.json');
+      const sourceRequest = join(source.directory, 'request.json');
       const before = await readArtifacts(sourceManifest, sourceRequest);
       await writeOnce(receiver, manifestFile, before.manifestBytes.toString(), String);
       await writeOnce(receiver, requestFile, before.requestBytes.toString(), String);
@@ -220,6 +216,8 @@ export async function receiveClaimHandover(settings: Settings, expected: G5Manif
       requirePilot(canonicalDigest(binding) === canonicalDigest(body) && hash === journalHead.hash, 'claim_handover_receipt');
       return receipt;
     }
+    requirePilot(source, 'claim_handover_receipt');
+    await source.checkCurrent();
     const receipt = { ...body, journalHead: head };
     await writeOnce(receiver, receiptFile, receipt);
     const parent = await open(directory, constants.O_RDONLY | constants.O_NOFOLLOW);

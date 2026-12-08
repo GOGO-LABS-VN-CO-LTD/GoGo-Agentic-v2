@@ -1336,7 +1336,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         }, signing.privateKey, async () => {
           const context = reviewer.context;
           const transactions = reviewer.broker.transactions;
-          const policy = { gate: new PolicyGate(reviewer.broker), grant: () => Promise.resolve(callerGrants['goal.control.owner']) };
+          const { grantId, revision: grantRevision, revokeEpoch } = callerGrants['goal.control.owner']!;
+          const policy = { gate: new PolicyGate(reviewer.broker), grant: () => Promise.resolve({ grantId, revision: grantRevision, revokeEpoch }) };
           const target = { scope: path.scope, goalId: path.goalId };
           const expectedRevision = revision.parse(Number((await query('SELECT revision FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)',
             [key, path.goalId])).rows[0]?.revision));
@@ -2282,10 +2283,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ state: 'released', launch_started: true }]);
           return;
         }
-        latestAttempt = 'pilot-dispatch-reassignment';
+        seedEmptyPublishLedger(attempt.ledgerPath);
         assert.equal((await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
           WHERE (scope_id,request_id)=($1,$2)`, [key, requestId])).rowCount, 1);
+        await assert.rejects(awaitClaim('pilot-dispatch-reassignment'), /BLOCKED scheduler_claim/u);
+        const saved = z.object({ digest, manifest: z.object({ stepCursor: z.literal('planner') }),
+          projection: z.object({ resumeFrom: z.literal('claim_successor'), expectedGeneration: revision }),
+        }).parse(await cli('resume-checkpoint', path.goalId));
+        // This legacy fixture has an approved plan but no metered planner receipts.
+        assert.deepEqual(await cli('resume-claim', ...args, saved.digest, String(saved.projection.expectedGeneration),
+          'resume-legacy-claim'), { status: 'stale_checkpoint' });
+        assert.deepEqual((await query('SELECT request_id,disposition FROM v2.scheduler_claims WHERE scope_id=$1', [key])).rows,
+          [{ request_id: requestId, disposition: 'active' }]);
+        // Exercise export and execution of a replacement already allocated by the legacy scheduler.
+        latestAttempt = 'pilot-dispatch-reassignment';
+        const allocated = await new Scheduler(service.broker.transactions).claim(service.context, { queues: [queue] }, latestAttempt);
         const replacement = { ...expected, requestId: latestAttempt };
+        assert.deepEqual(allocated, { ...queue, path: prepared.taskPath, approvalId, requestId: latestAttempt });
         assert.deepEqual(await awaitClaim(latestAttempt), replacement);
         assert.deepEqual(await awaitClaim(latestAttempt), replacement);
         await assert.rejects(awaitClaim(), /BLOCKED scheduler_claim/u);

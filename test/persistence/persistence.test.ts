@@ -32,6 +32,39 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   }
 });
 
+// PostgreSQL resolves a bare name to a column of an enclosing query before it considers a
+// set-returning function's alias. 0068 joins plan actions inside queries over v2.grants, whose
+// rows carry action, purpose and capability columns, so every element column has its own name.
+void test('#379 renewal SQL names each expanded JSON element instead of relying on a table alias', async () => {
+  const sql = await readFile(new URL('../../migrations/0068_run_renewal.sql', import.meta.url), 'utf8');
+  const expansions = [...sql.matchAll(/jsonb_array_elements\(([^()]*)\)([^\n,]*)/gu)];
+  assert.equal(expansions.length, 6);
+  const grantColumns = new Set(['action', 'purpose', 'capability', 'task', 'body', 'resource_kind', 'resource_id', 'grant_id']);
+  for (const [text, , alias] of expansions) {
+    const named = /^ AS (\w+)\((\w+)\)/u.exec(alias ?? '');
+    assert.ok(named, text);
+    assert.equal(grantColumns.has(named[1]!) || grantColumns.has(named[2]!), false, text);
+    assert.match(sql, new RegExp('\\b' + named[2] + '(?:->|#>>)', 'u'), text);
+  }
+  assert.doesNotMatch(sql, /(?<![\w.])(?:action|task)(?:->|#>>)/u);
+  // A column also wins over a function parameter, so no query may name an output after one.
+  const parameters = new Set([...sql.matchAll(/CREATE(?: OR REPLACE)? FUNCTION v2\.\w+\(([^)]*)\)/gu)]
+    .flatMap(([, list]) => (list ?? '').split(',').map(item => item.trim().split(/\s+/u)[0] ?? '')).filter(Boolean));
+  assert.ok(parameters.has('approval') && parameters.has('action'));
+  for (const [, name] of sql.matchAll(/\bAS (\w+)(?=[,\s)])(?!\s*\$\$)/gu)) assert.equal(parameters.has(name!), false, name);
+});
+
+void test('#379 renewal edges force RLS, stay inside the selected scope and are closed to v2_app', async () => {
+  const sql = await readFile(new URL('../../migrations/0068_run_renewal.sql', import.meta.url), 'utf8');
+  const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));
+  for (const mode of ['ENABLE', 'FORCE']) assert.ok(statements.includes(`ALTER TABLE v2.run_renewals ${mode} ROW LEVEL SECURITY`), mode);
+  const policies = statements.filter(statement => /^CREATE POLICY \w+ ON v2\.run_renewals /.test(statement));
+  assert.equal(policies.length, 2);
+  assert.ok(policies.includes('CREATE POLICY renewal_read ON v2.run_renewals FOR SELECT TO v2_policy USING (scope_id=v2.selected_scope())'));
+  assert.ok(policies.some(policy => policy.startsWith("CREATE POLICY renewal_write ON v2.run_renewals FOR INSERT TO v2_owner WITH CHECK (session_user='g5_control' AND v2.owned(scope_id,'command')")));
+  assert.deepEqual(statements.filter(statement => /^GRANT .* ON v2\.run_renewals /.test(statement)), ['GRANT SELECT ON v2.run_renewals TO v2_policy']);
+});
+
 void test('#290 stop authority forces RLS and scopes key access by environment', async () => {
   const sql = await readFile(new URL('../../migrations/0057_scheduler_claim_lifecycle.sql', import.meta.url), 'utf8');
   const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));
@@ -53,7 +86,7 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql', '0044_g5_execution_recovery.sql',
     '0045_scheduler_claims.sql', '0046_company_finance_totals.sql', '0047_handoff_reassignment.sql',
     '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
-    '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql']);
+    '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);

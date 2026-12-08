@@ -17,6 +17,8 @@ import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import type { PilotDispatchPorts } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotBriefEvidence, pilotProofAcceptance } from '../../src/entry/g5-pilot-planning.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
+import { runRenewalBytes, RenewRunAuthorizationSchema } from '../../src/contracts/run-renewal.ts';
+import type { z } from 'zod';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
@@ -160,7 +162,18 @@ configurePilotDispatch({
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance',
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
-  let revoked = false;
+  let approvalExpired = false;
+  let renewed = false;
+  let builderExpired = false;
+  let builderRenewed = false;
+  let authorizationFenced = false;
+  let revokedGrantId: string | undefined;
+  let mutationLocked = false;
+  // One recorded command of the scope: the ledger row is scope-wide, the inbox row is visible to its recorder only.
+  let recordedCommand: { commandId: string; subject: { actorId: string; principalId: string } } | undefined;
+  let ledgerLookups = 0;
+  let authorizations = 0;
+  const renewalSuccessors = new Map<string, { grantId: string; revision: number; revokeEpoch: number }[]>();
   let revokeAfterClaim = false;
   let competingClaim = false;
   let turnLocked = false;
@@ -192,7 +205,24 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('FROM v2.g5_attempt_cancellations')) return cancellation ? [cancellation] : [];
         if (statement.includes('FROM v2.effect_receipts')) return [];
-        if (statement.includes('SELECT clock_timestamp()')) return [{ now: new Date().toISOString() }];
+        if (/^SET LOCAL ROLE (?:NONE|v2_app)$/u.test(statement)) return [];
+        if (statement.includes('FROM v2.inbox')) {
+          // inbox_read (0003): the caller's own receipts only.
+          const { subject } = ownerSession.principal;
+          return recordedCommand && parameters?.[1] === recordedCommand.commandId
+            && recordedCommand.subject.actorId === subject.actorId && recordedCommand.subject.principalId === subject.principalId
+            ? [{ request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId }] : [];
+        }
+        if (statement.includes('FROM v2.policy_decisions')) {
+          ledgerLookups++;
+          return recordedCommand && parameters?.[1] === recordedCommand.commandId ? [{}] : [];
+        }
+        if (statement.includes("AND body->>'environmentId'=$3")) return [{ matched: true }];
+        if (statement.includes('FROM v2.outbox') && statement.includes('event_id=$3')) {
+          return [{ body: { version: 1, path: goal.path, eventId: 'blocked', commandId: 'blocked', kind: 'goal_phase',
+            sequence: 3, scopeEpoch: epoch, correlationId: 'blocked', occurredAt: now, reference: proof } }];
+        }
+        if (statement.includes('SELECT clock_timestamp()')) return [{ now: new Date() }];
         if (statement.includes('pg_advisory_xact_lock')) return [];
         if (statement.includes('MAX(epoch)')) return [{ epoch: lease?.epoch ?? 0 }];
         if (statement.includes('NOT launch_started AND')) {
@@ -253,12 +283,31 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           assert.deepEqual(parameters, [config.environmentId]);
           return [{ spki_digest: sha256(issuer.publicKey.export({ format: 'der', type: 'spki' })) }];
         }
-        if (statement.includes('pg_try_advisory_lock')) return [{ locked: true }];
+        if (statement.includes('pg_try_advisory_lock')) return [{ locked: !mutationLocked }];
         if (statement.includes('pg_advisory_unlock')) return [];
-        if (statement.includes('v2.control_grant')) return [{ allowed: !revoked || parameters?.[1] !== repo.grantId }];
+        if (statement.includes('v2.run_renewal_tip') || statement.includes('v2.approval_renewal_tip')) {
+          const grant = [approvalGrant, agent, repo].find(grant => grant.grantId === parameters?.[4]);
+          return grant ? [{ body: grant === approvalGrant
+            ? { ...grant, expiresAt: new Date(Date.parse(approval.decidedAt) + 1000).toISOString() } : grant }] : [];
+        }
+        if (statement.includes('v2.run_renewal_successors')) {
+          assert.deepEqual(parameters?.slice(0, 2), [scopeKey(gogo), path.goalId]);
+          return (renewalSuccessors.get(String(parameters?.[2])) ?? []).map(ref => ({ ref }));
+        }
+        if (statement.includes('max(request_revision)')) return [{ revision: '1' }];
+        if (statement === "SELECT v2.setting('watermark') AS watermark") return [{ watermark: '0' }];
+        if (statement.includes('v2.covered_approval_grant')) return [{ allowed: renewed && revokedGrantId !== approval.authorization.grantId
+          && parameters?.includes(approval.approvalId) && parameters.includes(approval.planDigest)
+          && parameters.includes(approval.authorization.grantId) }];
+        if (statement.includes('v2.covered_builder_grant')) return [{ body: builderRenewed
+          && [agent, repo].some(grant => parameters?.[5] === grant.grantId && revokedGrantId !== grant.grantId)
+          && parameters?.[3] === approval.approvalId ? { grantId: 'builder-successor', revision: 1, revokeEpoch: 0 } : null }];
+        if (statement.includes('v2.control_grant')) return [{ allowed: parameters?.[1] !== revokedGrantId
+          && !(approvalExpired && parameters?.[1] === approval.authorization.grantId)
+          && !(builderExpired && [agent.grantId, repo.grantId].includes(String(parameters?.[1]))) }];
         if (statement.includes('v2.policy_caller_grants')) {
           const grant = [agent, repo].find(grant => grant.grantId === parameters?.[1]);
-          return grant && !(revoked && grant === repo) ? [{ body: grant }] : [];
+          return grant && grant.grantId !== revokedGrantId ? [{ body: grant }] : [];
         }
         if (statement.includes('v2.owner_reviews')) {
           const current = setup === 'run' ? runTicket : ticket;
@@ -275,8 +324,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
-          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered', workflow_sequence: 3,
-          workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval' }];
+          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced, workflow_sequence: 3,
+          workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval',
+          ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
+            id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
+          } }) }];
         if (statement.includes('v2.plan_versions')) return [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
         if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
         if (statement.includes('FROM v2.owner_run_requirements')) {
@@ -324,7 +376,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     const prior = saved;
     try {
       const result = await work(sql);
-      if (revokeAfterClaim && !prior && saved) revoked = true;
+      if (revokeAfterClaim && !prior && saved) revokedGrantId = repo.grantId;
       return result;
     } finally {
       turnLocked = false;
@@ -362,7 +414,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       readEvidence: () => assert.fail('unexpected review readback') },
   }));
   t.mock.method(PolicyGate.prototype, 'checkIn', () => Promise.resolve());
-  t.mock.method(PolicyGate.prototype, 'authorizeIn', () => Promise.resolve());
+  t.mock.method(PolicyGate.prototype, 'authorizeIn', () => {
+    authorizations++;
+    return Promise.resolve();
+  });
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
@@ -396,7 +451,55 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
+    draftRenewal: (kind: 'approval' | 'agent' | 'repository') => runPilotDispatch(deployment, host,
+      ['renew-export', path.goalId, kind, 'new-grant', 'renew-command', 'renew-nonce', '1200']),
+    async renewWhileFenced(claims: z.infer<typeof RenewRunAuthorizationSchema>) {
+      authorizationFenced = true;
+      t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
+        effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+        budgetPolicyDigest: plan.budgetPolicyDigest,
+        review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
+          readEvidence: () => assert.fail('unexpected review readback') },
+      }));
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+        work(sql));
+      const proofFile = join(root, 'fenced-renewal.json');
+      const signature = sign(null, runRenewalBytes(claims), ownerKey.privateKey).toString('base64url');
+      writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
+      return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
+    },
+    // Submit a renewal through the real command path. `recordedBy` puts the proof's command ID in the ledger first.
+    renewAgainstLedger(claims: z.infer<typeof RenewRunAuthorizationSchema>,
+      options: { recordedBy?: { actorId: string; principalId: string }; key?: typeof ownerKey.privateKey; fenced?: boolean } = {}) {
+      if (options.recordedBy) recordedCommand = { commandId: claims.commandId, subject: options.recordedBy };
+      authorizationFenced = options.fenced === true;
+      t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
+        effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+        budgetPolicyDigest: plan.budgetPolicyDigest,
+        review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
+          readEvidence: () => assert.fail('unexpected review readback') },
+      }));
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+        work(sql));
+      const proofFile = join(root, 'ledger-renewal-' + randomUUID() + '.json');
+      const signature = sign(null, runRenewalBytes(claims), options.key ?? ownerKey.privateKey).toString('base64url');
+      writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
+      return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
+    },
+    ledgerLookups: () => ledgerLookups,
+    authorizations: () => authorizations,
+    renewWhileLocked(claims: z.infer<typeof RenewRunAuthorizationSchema>) {
+      mutationLocked = true;
+      const proofFile = join(root, 'locked-renewal.json');
+      const signature = sign(null, runRenewalBytes(claims), ownerKey.privateKey).toString('base64url');
+      writeFileSync(proofFile, JSON.stringify({ claims, signature }), { mode: 0o600 });
+      return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
+    },
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
+    bindLegacy: () => runPilotDispatch(deployment, host, ['prepare', '--bind-legacy']),
+    mintSuccessor: (rootId: string, grantId: string) => {
+      renewalSuccessors.set(rootId, [...renewalSuccessors.get(rootId) ?? [], { grantId, revision: 1, revokeEpoch: 0 }]);
+    },
     claim: (requestId = 'pilot-dispatch-attempt') =>
       runPilotDispatch(deployment, host, ['await-claim', path.goalId, approval.planDigest, String(epoch), requestId]),
     setCompetingClaim: (busy: boolean) => { competingClaim = busy; },
@@ -468,7 +571,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       });
     },
     endPilot: () => runPilotDispatch(deployment, host, ['revoke', path.goalId, repositoryId]),
-    revoke: () => { revoked = true; }, revokeOnClaim: () => { revokeAfterClaim = true; },
+    expireApproval: () => { approvalExpired = true; },
+    renewApproval: () => { renewed = true; },
+    expireBuilders: () => { builderExpired = true; },
+    renewBuilders: () => { builderRenewed = true; },
+    revoke: (grantId = repo.grantId) => { revokedGrantId = grantId; }, revokeOnClaim: () => { revokeAfterClaim = true; },
     goals: () => goals, claimCount: () => Number(Boolean(saved)), responses: () => responses, create,
   };
 }

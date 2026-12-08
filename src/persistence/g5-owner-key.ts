@@ -2,6 +2,7 @@ import { createPublicKey, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+import { runRenewalBytes, SignedRunRenewalSchema } from '../contracts/run-renewal.ts';
 import { digest, id } from '../contracts/scope.ts';
 import type { Sql } from './postgres.ts';
 
@@ -57,6 +58,17 @@ export async function readG5OwnerKey(sql: Sql, environmentId: string): Promise<K
   const key = createPublicKey({ key: row.spki, format: 'der', type: 'spki' });
   if (row.spki_digest !== g5OwnerSpkiDigest(key)) throw new Error('g5_owner_key_pin');
   return key;
+}
+
+// The ordered command handler checks current Owner authority, DB time and admission before accepting these claims.
+export async function verifyG5RunRenewalSignature(sql: Sql, environmentId: string, input: unknown) {
+  const { claims, signature } = SignedRunRenewalSchema.parse(input);
+  if (claims.environmentId !== environmentId) throw new Error('g5_owner_renewal_environment');
+  const key = await readG5OwnerKey(sql, environmentId);
+  if (!verify(null, runRenewalBytes(claims), key, Buffer.from(signature, 'base64url'))) {
+    throw new Error('g5_owner_renewal_signature');
+  }
+  return claims;
 }
 
 // Call at admission with the current goal, review and plan loaded by the caller.

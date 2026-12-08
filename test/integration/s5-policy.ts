@@ -532,6 +532,9 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   request_revisions: rule(rows(['command'], { goalOwner: true }), ownerOnly),
   // The matrix binds command purpose, outside an authorized checkpoint read.
   run_checkpoints: rule(rows([]), insert([])), run_checkpoint_outbox: rule(rows([]), insert([])),
+  // 0068 grants v2_app nothing on the edge table: definer functions read it as v2_policy inside the selected scope,
+  // and only v2.record_run_renewal writes it for the pinned control login.
+  run_renewals: rule(none),
   scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),

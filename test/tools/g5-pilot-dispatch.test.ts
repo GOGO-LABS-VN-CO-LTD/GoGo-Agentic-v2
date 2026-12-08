@@ -9,15 +9,19 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
+import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
@@ -42,6 +46,52 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   pilot.revoke();
   await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
   assert.equal(pilot.claimCount(), 1);
+});
+
+void test('#379 claim and export resume the same approval with signed successor coverage', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.claim();
+  pilot.expireApproval();
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  pilot.renewApproval();
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.ok(await pilot.attempt('export'));
+  pilot.revoke(approval.authorization.grantId);
+  await assert.rejects(pilot.claim(), blocked('approve/owner-review'));
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+});
+
+void test('#379 claim and export cover both expired builder grants for the committed approval', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.claim();
+  pilot.expireBuilders();
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  pilot.renewBuilders();
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.ok(await pilot.attempt('export'));
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+});
+
+void test('#379 exports the exact unsigned bytes for Owner renewal of the committed agent action', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims, signingBytesBase64 } = z.strictObject({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.base64() })
+    .parse(await pilot.draftRenewal('agent'));
+  assert.partialDeepStrictEqual(claims, {
+    planDigest: approval.planDigest, approvalId: approval.approvalId, predecessorGrantRef: ref(agent),
+    successorGrantRef: { grantId: 'new-grant', revision: 1, revokeEpoch: 0 }, commandId: 'renew-command', nonce: 'renew-nonce',
+  });
+  assert.equal(Date.parse(claims.expiresAt) - Date.parse(claims.notBefore), 1_200_000);
+  assert.deepEqual(Buffer.from(signingBytesBase64, 'base64'), runRenewalBytes(claims));
+  assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewWhileFenced(claims), blocked('renewal_admission'));
 });
 
 void test('#365 F-02 await-claim checks cross-Goal capacity under the turn lock and preserves replay', async t => {
@@ -432,6 +482,15 @@ function blocked(reason: string) {
   return (error: unknown) => error instanceof PilotBlocked && error.message === reason;
 }
 
+for (const [grantId, reason] of [[approval.authorization.grantId, 'approve/owner-review'], [agent.grantId, 'use/agent']] as const) {
+  void test('#379 await-claim checks ' + reason + ' before allocating an ordered task', async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.revoke(grantId);
+    await assert.rejects(pilot.claim(), blocked(reason));
+    assert.equal(pilot.claimCount(), 0);
+  });
+}
+
 void test('F-01 blocks the first claim when repository dispatch is revoked after ordered admission', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.revoke();
@@ -553,6 +612,98 @@ void test('Fable F-02 revokes the two run-bound builder grants via PolicyAdmin',
   assert.deepEqual(await pilot.endPilot(), { path, revoked: [ref(agent), ref(repo)] });
   assert.deepEqual(revoke.mock.calls.map(call => call.arguments.slice(0, 2)),
     [agent, repo].map(grant => [ownerContext, { grant: ref(grant), resource: grant.capability.resource }]));
+});
+
+void test('#379 revoke also ends every renewal successor of the two builder roots', async t => {
+  const pilot = fixture(t, 'review');
+  pilot.mintSuccessor(agent.grantId, 'agent-successor');
+  pilot.mintSuccessor(repo.grantId, 'repository-successor');
+  pilot.mintSuccessor(repo.grantId, 'repository-second-successor');
+  const revoke = t.mock.method(PolicyAdmin.prototype, 'revoke', () => Promise.resolve());
+  const successor = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  const expected = [
+    { grant: ref(agent), resource: agent.capability.resource }, { grant: ref(repo), resource: repo.capability.resource },
+    { grant: successor('agent-successor'), resource: agent.capability.resource },
+    { grant: successor('repository-successor'), resource: repo.capability.resource },
+    { grant: successor('repository-second-successor'), resource: repo.capability.resource },
+  ];
+  assert.deepEqual(await pilot.endPilot(), { path, revoked: expected.map(target => target.grant) });
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments.slice(0, 2)), expected.map(target => [ownerContext, target]));
+  assert.equal(new Set(revoke.mock.calls.map(call => call.arguments[2])).size, expected.length);
+});
+
+void test('#379 revoke reaches a successor that a renewal committed while the roots were being revoked', async t => {
+  const pilot = fixture(t, 'review');
+  const successor = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  // The edge does not exist when revoke starts. It commits after the first root is revoked, and a second
+  // one is listed only on a later pass. A read taken before the roots are revoked would miss both.
+  const revoke = t.mock.method(PolicyAdmin.prototype, 'revoke', (_context: unknown, input: { grant: { grantId: string } }) => {
+    if (input.grant.grantId === agent.grantId) pilot.mintSuccessor(repo.grantId, 'raced-successor');
+    if (input.grant.grantId === 'raced-successor') pilot.mintSuccessor(agent.grantId, 'late-listed-successor');
+    return Promise.resolve();
+  });
+  const expected = [ref(agent), ref(repo), successor('raced-successor'), successor('late-listed-successor')];
+  assert.deepEqual(await pilot.endPilot(), { path, revoked: expected });
+  assert.deepEqual(revoke.mock.calls.map(call => (call.arguments[1] as { grant: unknown }).grant), expected);
+});
+
+// inbox_read shows a caller only its own receipts, while the policy ledger holds one allow per command ID for the
+// whole scope. These cases keep that split: the Owner never sees another principal's inbox row.
+const otherPrincipal = workerContext.principal.subject;
+
+for (const [label, recordedBy] of [['a new ID', undefined], ["another principal's ID", otherPrincipal],
+  ["the Owner's own ID", ownerContext.principal.subject]] as const) {
+  void test('#379 a renewal the Owner did not sign gets one refusal for ' + label + ', before any ledger read or allow', async t => {
+    const pilot = fixture(t, 'ordered');
+    const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+    const [lookups, allows] = [pilot.ledgerLookups(), pilot.authorizations()];
+    await assert.rejects(pilot.renewAgainstLedger(claims, { key: generateKeyPairSync('ed25519').privateKey,
+      ...(recordedBy && { recordedBy }) }), blocked('g5_owner_renewal_signature'));
+    assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups, allows]);
+  });
+}
+
+for (const [label, recordedBy] of [["another principal's ID", otherPrincipal], ["the Owner's own ID", ownerContext.principal.subject]] as const) {
+  void test('#379 an Owner-signed renewal under ' + label + ' is a command ID conflict before a second policy allow', async t => {
+    const pilot = fixture(t, 'ordered');
+    const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+    const allows = pilot.authorizations();
+    // The ledger admits one allow per command ID. Reaching the gate again would fail on that index.
+    await assert.rejects(pilot.renewAgainstLedger(claims, { recordedBy }), blocked('command_id_conflict'));
+    assert.equal(pilot.authorizations(), allows);
+  });
+}
+
+void test('#379 an Owner-signed renewal under a new ID passes the ledger check and reaches the policy gate', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  const [lookups, allows] = [pilot.ledgerLookups(), pilot.authorizations()];
+  // The admission fence stops it after the gate, so nothing else is written.
+  await assert.rejects(pilot.renewAgainstLedger(claims, { fenced: true }), blocked('renewal_admission'));
+  assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups + 1, allows + 1]);
+});
+
+void test('#379 renew waits its turn behind another grant mutation of the same Goal', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewWhileLocked(claims), blocked('prepare_in_progress'));
+});
+
+void test('#379 prepare --bind-legacy returns the existing identity without a new Goal, plan or grant', async t => {
+  const pilot = fixture(t, 'ordered');
+  const goalPath = { scope: path.scope, goalId: path.goalId };
+  const createReceipt = { version: 1, eventId: 'create', path: goalPath, kind: 'goal_phase', commandId: 'create', sequence: 1 };
+  const bind = t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.resolve(createReceipt));
+  const issue = t.mock.method(PolicyAdmin.prototype, 'issueRootGrant', () => assert.fail('unexpected grant issue'));
+  const goals = pilot.goals();
+  const result = await pilot.bindLegacy();
+  assert.partialDeepStrictEqual(result, { goalId: path.goalId, legacyPilotRunId: dispatch.runId, createReceipt,
+    logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
+    planDigest: approval.planDigest, scopeEpoch: epoch });
+  assert.deepEqual(bind.mock.calls.map(call => call.arguments.slice(1)), [[goalPath, config.environmentId, dispatch.runId]]);
+  assert.equal(issue.mock.callCount(), 0);
+  assert.equal(pilot.goals(), goals);
+  assert.equal(pilot.claimCount(), 0);
 });
 
 void test('Fable F-03 review output strips callback data', async t => {

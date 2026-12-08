@@ -90,6 +90,11 @@ export class GoalIngress {
     return { ...result, delivery: await this.wake(context, result.event.path, 'requestReceipt' in result).catch(() => 'pending' as const) };
   }
 
+  async renewRunAuthorization(context: TenantContext, path: GoalPath, proof: unknown) {
+    const event = await this.commands.renewRunAuthorization(context, path, proof, this.environmentId);
+    return { event, delivery: await this.wake(context, event.path).catch(() => 'pending' as const) };
+  }
+
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
     const request = redriveSchema.parse(input);
     const target = GoalPathSchema.parse(path);

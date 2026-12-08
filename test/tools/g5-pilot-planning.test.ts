@@ -127,6 +127,14 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   assert.deepEqual(pins, [launcherTool('openrouter', 'run-' + canonicalDigest(host.brief.runId)).manifestVersion]);
   assert.equal(binding.grantSnapshotDigest, canonicalDigest([builder, modelGrant, evidenceRead, evidenceExport]));
   assert.deepEqual(checked, [builder.grantId, modelGrant.grantId, evidenceRead.grantId, evidenceExport.grantId]);
+  revoked.add(builder.grantId);
+  await assert.rejects(authority.resolvePlanDigests(context, planPath), /grant_unavailable/u);
+  checked.length = 0;
+  const renewed = await authority.resolveRenewalDigests!(context, planPath);
+  assert.deepEqual(renewed, { effectiveConfigDigest: binding.effectiveConfigDigest,
+    grantSnapshotDigest: binding.grantSnapshotDigest, budgetPolicyDigest: binding.budgetPolicyDigest });
+  assert.deepEqual(checked, []);
+  revoked.delete(builder.grantId);
   revoked.add(modelGrant.grantId);
   await assert.rejects(authority.resolvePlanDigests(context, planPath), /pilot_planning_grant/u);
 });

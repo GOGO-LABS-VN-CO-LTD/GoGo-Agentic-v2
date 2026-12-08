@@ -61,7 +61,7 @@ const loginNames = {
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
-const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
+const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
   attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6, 'relay-notices': 2 };
 
 class PilotFailure extends Error {}
@@ -496,7 +496,8 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   const lengths: Readonly<Record<string, number>> = {
     commission: 2, doctor: 2, 'provision-planning-window': 3, ...dispatchLengths,
   };
-  requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
+  const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
+  requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy) && configPath, 'usage');
   const account = userInfo();
   const productionUser = account.username === 'gogo-runtime';
   if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');

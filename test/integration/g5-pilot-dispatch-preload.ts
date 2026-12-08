@@ -86,6 +86,10 @@ if (isMainThread) {
               FROM v2.reasoning_windows WHERE scope_id=$1 AND lane='g3'`, [scopeKey(host.scope)]));
             assert.ok(window && typeof window.remaining_ms === 'number');
             await setTimeout(Math.max(0, Math.ceil(window.remaining_ms)) + 100, undefined, { signal });
+            const { rows: [after] } = await withConnection(fixtureAdmin, sql => sql.query(`SELECT
+              ends_at <= clock_timestamp() AS ended FROM v2.reasoning_windows WHERE scope_id=$1 AND lane='g3'`,
+            [scopeKey(host.scope)]));
+            assert.equal(after?.ended, true);
           }
           if (request.slot !== 'ba' && mode === 'long-run') {
             // Age the finished turns and the run by 41 seconds per slot, so critique spans over 120 seconds
@@ -173,6 +177,30 @@ if (isMainThread) {
           return fetch(loopback, init);
         });
       });
+      const waiterClock = process.env.G5_TEST_WAITER_CLOCK;
+      if (waiterClock) {
+        const build = planning.planCandidate;
+        let advanced = false;
+        planning.planCandidate = async (context, request) => {
+          try { return await build(context, request); }
+          catch (error) {
+            if (error instanceof Error && error.message === 'pilot_planning_in_progress'
+                && 'retryAfterMs' in error && typeof error.retryAfterMs === 'number') {
+              await appendFile(waiterClock, JSON.stringify({ retryAfterMs: error.retryAfterMs,
+                now: Date.now(), monotonic: performance.now() }) + '\n', { mode: 0o600 });
+              if (!advanced) {
+                // Move this caller's clocks 36 seconds ahead. A wait capped at 35 seconds would now give up.
+                advanced = true;
+                const wall = Date.now.bind(Date);
+                const monotonic = performance.now.bind(performance);
+                Date.now = () => wall() + 36_000;
+                performance.now = () => monotonic() + 36_000;
+              }
+            }
+            throw error;
+          }
+        };
+      }
       if (crash === 'author') {
         const build = planning.planCandidate;
         planning.planCandidate = async (context, request) => {

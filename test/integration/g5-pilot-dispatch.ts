@@ -1408,8 +1408,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 usage: { prompt_tokens: 123, completion_tokens: 45, cost: 0.001 },
                 choices: [{ message: { content: JSON.stringify(draft) } }] });
               if (critic?.[0] === 'concurrent') {
-                // Hold the turn open until the later callers have started. Its age comes from PostgreSQL below.
-                void delay(10_000, undefined, { signal: t.signal }).then(() => response.end(reply), () => response.destroy());
+                // Hold the turn open until the waiter has met it twice: once before and once after its own
+                // clock passed the former 35-second wait.
+                void waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(90_000)]),
+                  async () => (await readWaiterClock()).length >= 2, 100)
+                  .then(() => response.end(reply), () => response.destroy());
               } else response.end(reply);
             } catch { response.writeHead(400).end(); }
           });
@@ -1425,6 +1428,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           ...(critic && { G5_TEST_PILOT_CRITIC: critic[0], G5_TEST_PILOT_CRITIC_DSN: await dsn(config.database.bootstrap!),
             G5_TEST_PILOT_CRITIC_TRACE: join(tenantRoot, 'critic-starts.jsonl') }) };
         const prepare = (override: NodeJS.ProcessEnv = {}) => invoke([], { ...settings, ...override }, 'prepare').catch((error: unknown) => error);
+        const waiterClock = join(tenantRoot, 'waiter-clock.jsonl');
+        const readWaiterClock = async () => {
+          const lines = await readFile(waiterClock, 'utf8').catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+            return '';
+          });
+          // Ignore a line that is still being appended.
+          return lines.slice(0, lines.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => z.object({ retryAfterMs: z.number(), now: z.number(),
+            monotonic: z.number() }).parse(JSON.parse(line)));
+        };
         if (planner === 'preflight') {
           const badKey = join(dirname(keyFile), 'openrouter-link');
           await symlink(keyFile, badKey);
@@ -1582,12 +1595,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         let concurrent: Promise<unknown[]> | undefined;
         if (critic?.[0] === 'concurrent') {
           await waitForCondition(t.signal, () => Promise.resolve(requests.length === 1), 100);
-          // Age the open planner turn past the former 35-second wait. Its 180-second lease is still live.
-          assert.equal((await query(`UPDATE v2.pilot_planner_turns SET granted_at=granted_at-interval '40 seconds',
-            started_at=started_at-interval '40 seconds', lease_expires_at=lease_expires_at-interval '40 seconds'
-            WHERE (scope_id,goal_id)=($1,$2) AND dispatch_state='dispatched' AND observation IS NULL
-              AND lease_expires_at-interval '40 seconds' > clock_timestamp()`, keys.slice(0, 2))).rowCount, 1);
-          const plannerWaiter = prepare();
+          // The waiter advances its own clock by 36 seconds when it first meets the open turn.
+          const plannerWaiter = prepare({ G5_TEST_WAITER_CLOCK: waiterClock });
           await waitForCondition(t.signal, () => readFile(settings.G5_TEST_PILOT_CRITIC_TRACE!, 'utf8')
             .then(trace => trace.includes('ba\n'), () => false), 100);
           concurrent = Promise.all([plannerWaiter, prepare()]);
@@ -1601,6 +1610,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             if (value instanceof Error) throw value;
             assert.deepEqual(prepareReceipt.parse(value), winner);
           }
+          // The waiter met the live lease again after more than 35 seconds on its own clock, and did not give up.
+          const [first, later] = await readWaiterClock();
+          assert.ok(first && later && first.retryAfterMs > 0 && later.retryAfterMs > 0);
+          assert.ok(later.now - first.now > 35_000 && later.monotonic - first.monotonic > 35_000);
         }
         assert.equal(requests.length, 1, 'First prepare result: ' + String(result));
         if (planner === 'observed') {
@@ -1652,11 +1665,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           return;
         }
         const charge = UsageLedgerRecordSchema.parse(ledger[1]?.body);
-        if (critic?.[0] === 'concurrent') {
-          // The turn settled more than 35 seconds after its grant, and every caller still got the same receipt.
-          assert.ok(turn.granted_at instanceof Date);
-          assert.ok(Date.parse(charge.recordedAt) - turn.granted_at.getTime() > 35_000);
-        }
         assert.equal(charge.kind, 'settlement');
         assert.equal(charge.invocation.phase, 'plan');
         assert.equal(charge.invocation.agentRole, 'synthesis');
@@ -1794,6 +1802,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               const notice = await readFile(join(tenantRoot, 'notices', canonicalDigest(event_id) + '.json'), 'utf8');
               assert.partialDeepStrictEqual(z.object({ eventId: digest, reason: id }).parse(JSON.parse(notice)),
                 { eventId: event_id, reason });
+            }
+            if (mode === 'window-expired') {
+              // Only the window reservation produces this reason. A fixture or provider error reads provider_unavailable.
+              assert.deepEqual(events.map(event => event.reason), ['budget_exhausted']);
+              assert.deepEqual((await query(`SELECT ends_at < clock_timestamp() AS ended FROM v2.reasoning_windows
+                WHERE scope_id=$1 AND lane='g3'`, [key])).rows, [{ ended: true }]);
             }
           }
           assert.deepEqual(await readEffects(), effects);

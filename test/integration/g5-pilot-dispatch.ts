@@ -2432,6 +2432,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const sample = effectAuthority({ ...planAuthority(), plan: parent }, null);
         const completedRun = { ...completed.path, executionRunId: 'completed-a' };
         const pendingRun = { ...pending.path, executionRunId: 'pending-b' };
+        const pendingLease = { ...sample.lease, path: pendingRun, scopeEpoch: parent.scopeEpoch,
+          expiresAt: new Date(Date.now() + 300_000).toISOString() };
         const pendingKeys = [...runKeys, pending.path.planId, pending.path.taskId, pendingRun.executionRunId];
         const completedReceipt = { evidenceId: 'completed-a-check', revision: 1, digest: canonicalDigest(completedRun) };
         const verifier = makeGrant('verify-completed-a', owner.subject, 'verify', 'verify',
@@ -2450,11 +2452,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const invocationId = authorUsage.invocation.invocationId;
           await tx.query(`INSERT INTO v2.action_intents VALUES ($1,$2,$3,$4,$5,'pending-action',$6,$7)`,
             [...pendingKeys, invocationId, { ...sample.recordedIntent, path: pendingRun, logicalActionId: 'pending-action' }]);
-          await tx.query(`INSERT INTO v2.delivery_attempts (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body)
-            VALUES ($1,$2,$3,$4,$5,'pending-action','pending-attempt',1,$6,$7)`, [...pendingKeys, invocationId, { phase: 'dispatched' }]);
           await tx.query(`INSERT INTO v2.leases (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body)
-            VALUES ($1,$2,$3,$4,$5,'pending-worktree','pending-lease',1,$6,'held',now()+interval '5 minutes',$7)`,
-          [...pendingKeys, parent.scopeEpoch, { ...sample.lease, path: pendingRun }]);
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          [...pendingKeys, pendingLease.worktreeId, pendingLease.leaseId, pendingLease.epoch, pendingLease.scopeEpoch,
+            pendingLease.state, pendingLease.expiresAt, pendingLease]);
         }));
         const priorUsage = await usage();
         assert.equal(priorUsage.length, 10);
@@ -2473,7 +2474,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           VALUES ($1,$2,$3,$4,$5,'pending-action','pending-attempt',$6,$7,'pending-readback',$6,$8)`,
         [...pendingKeys, sequence, status, canonicalDigest({ sequence, status })]);
         await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /replan_effect_reconciliation_required/u);
-        await query(`UPDATE v2.leases SET state='released' WHERE (scope_id,lease_id)=($1,'pending-lease')`, [key]);
+        await query(`UPDATE v2.leases SET state='released', body=body || '{"state":"released"}'::jsonb
+          WHERE (scope_id,lease_id)=($1,$2)`, [key, pendingLease.leaseId]);
+        await query(`INSERT INTO v2.delivery_attempts (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,invocation_id,body)
+          VALUES ($1,$2,$3,$4,$5,'pending-action','pending-attempt',1,$6,$7)`,
+        [...pendingKeys, authorUsage.invocation.invocationId, { phase: 'dispatched' }]);
+        await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /replan_effect_reconciliation_required/u);
         await appendEffect(1, 'unknown');
         await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /replan_effect_reconciliation_required/u);
         await assert.rejects(cli('export', ...claimArgs(parent, 'revision-parent-b')), /scheduler_admit|pilot_queue_binding/u);

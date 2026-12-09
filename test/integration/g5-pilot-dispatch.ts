@@ -2461,6 +2461,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           WHERE (scope_id,invocation_id)=($1,$2) ORDER BY kind`, [key, exported.invocationId])).rows.map(row => ({
           kind: row.kind, body: UsageLedgerRecordSchema.parse(row.body),
         }));
+        const usageAllows = async () => (await query(`SELECT correlation_id FROM v2.policy_decisions
+          WHERE (scope_id,invocation_id)=($1,$2) AND operation='usage.append' AND outcome='allow' AND binding_kind='invocation'
+          ORDER BY correlation_id`, [key, exported.invocationId])).rows.map(row => row.correlation_id);
         const launchIntents = () => query('SELECT 1 FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL', [key]);
         if (missingPin) {
           await assert.rejects(runEntry(), denied('policy_unavailable'));
@@ -2544,6 +2547,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               await waitForMarker(subtest.signal, launchBarrier + '.entered', value => value === '', first);
               launchUsage = await usageRows(); // The worker is paused before creating the workload.
               assert.deepEqual(launchUsage.map(row => row.kind), ['reservation']);
+              assert.deepEqual(await usageAllows(), [launchUsage[0]?.body.recordId]);
               assert.partialDeepStrictEqual(launchUsage[0]?.body, { invocation: {
                 invocationId: exported.invocationId, scope: path.scope, billingAccountId, costCenterId,
                 requested: { provider: 'codex', family: 'gpt', model: 'gpt-6.2-sol' },
@@ -2672,6 +2676,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                   outcome: 'succeeded', served: null, raw, units: normalizeCliUsage(raw), cost: { kind: 'cli_without_bill' },
                 });
                 assert.deepEqual(ledger[1]?.body.invocation, ledger[0]?.body.invocation);
+                assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
                 const mismatchedBinding = await save('other-usage.json', JSON.stringify({
                   ...usageBinding, costCenterId: 'fixture-other-cost-center',
                 }));
@@ -2697,6 +2702,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.partialDeepStrictEqual(workerReplay, { status: 'published', number: 7, sha: calls[0]?.sha });
                 assert.deepEqual(readbackReplay, firstReadback);
                 assert.deepEqual(await usageRows(), ledger);
+                assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
                 assert.partialDeepStrictEqual(terminal, { status: 'completed' });
                 assert.deepEqual(duplicate, terminal);
                 assert.deepEqual(await finalize(), terminal);

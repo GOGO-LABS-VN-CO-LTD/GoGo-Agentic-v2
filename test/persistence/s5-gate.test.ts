@@ -49,8 +49,8 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   'brain/call.ts': { '.authorize(': 1 },
   'context/collection.ts': { 'ingressRequest(': 2, 'authorizeIn(': 2 },
   'execution/adapter.ts': { 'checkIn(': 1, '.authorize(': 1 },
-  // #411 checks the Worker metering grant and rejects a mismatched billing binding in the PostgreSQL B #384 case.
-  'execution/internal/builder-usage.ts': { 'checkIn(': 1 },
+  // #411 records Builder usage allows and rechecks the grant on replay.
+  'execution/internal/builder-usage.ts': { 'authorizeIn(': 1, 'checkIn(': 1 },
   'persistence/brain.ts': { 'ingressRequest(': 2, '.authorize(': 2 },
   'persistence/commands.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
   // #331 exercises the fresh-goal pre-plan start in the Temporal G5 caller lane.

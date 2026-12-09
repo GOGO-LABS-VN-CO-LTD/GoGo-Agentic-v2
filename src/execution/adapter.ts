@@ -320,7 +320,6 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
-      await usage.settle(prior);
       // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
       const recordGateStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
         receipt.outcome === 'verified_stopped' ? () => {
@@ -329,8 +328,16 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         } : undefined);
       if (prior?.gateProjectionLag && prior.phase === 'released' && prior.stop) {
         await recordGateStop(prior.stop, prior.worktreeGitLink);
+        await usage.settle(prior);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
+      // A refused launch can close its lease even when metering was denied.
+      if (prior?.phase === 'released' && prior.stop?.outcome === 'never_started') {
+        await leases.recordStop(bound, prior.stop);
+        await usage.settle(prior);
+        return await isCancelled(context) ? cancelled : { status: 'blocked', reason: 'execution_attempt_finished' };
+      }
+      await usage.settle(prior);
       const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
         : publish, 'reconcile');
@@ -340,13 +347,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           await leases.recordStop(bound, prior.stop);
           return { status: 'blocked', reason: 'stop_unconfirmed' };
         }
-        if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') await leases.recordStop(bound, prior.stop);
         if (!prior) await leases.releaseExpiredUnstarted(bound, expected.attemptId);
         return cancelled;
-      }
-      if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') {
-        await leases.recordStop(bound, prior.stop);
-        return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
       let gitLink!: string;
       const now = Date.now();
@@ -419,12 +421,13 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         receipt = stopped.result;
         completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';
       }
-      await usage.settle(recordedAttempt());
       if (receipt.outcome !== 'verified_stopped') {
         await leases.recordStop(bound, receipt);
+        await usage.settle(recordedAttempt());
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
+      await usage.settle(recordedAttempt());
       const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } }, 'reconcile');
       if (!published) throw new Error('publish_missing');
       return published;

@@ -1,5 +1,4 @@
-import { configureExecution } from '../../src/execution/adapter.ts';
-import { submitExecution } from '../../src/execution/index.ts';
+import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
 import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
 import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
@@ -19,6 +18,7 @@ import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
@@ -26,10 +26,10 @@ import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.t
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
-import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
-import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
@@ -336,14 +336,15 @@ void test('#288 Owner cancel replay returns reconciled publish with the original
   assert.deepEqual(await pilot.cancel(command), { ...recovery, status: 'published' });
 });
 
-void test('G5 cancellation after a negative poll prevents publish-ready inventory', async t => {
+async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
   const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
   const { request } = manifest;
   const command = ['cancel-attempt', path.goalId, request.attemptId, canonicalDigest(request), 'owner-cancel-running'];
-  const workerRoot = join(root, 'worker-execution');
+  const workerRoot = join(root, 'worker-execution-' + String(validGrant));
+  t.after(() => rmSync(join(worktree, write.file), { force: true }));
   mkdirSync(workerRoot, { mode: 0o700 });
   const slots = new ProviderSlots(join(workerRoot, 'slots.sqlite'));
   t.after(() => slots.close());
@@ -353,10 +354,35 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
   let naturalCompletion: boolean | undefined;
   t.mock.method(PrincipalBroker.prototype, 'resolve', () => Promise.resolve(workerContext));
   const ledger = new Map<string, UsageLedgerRecord>();
+  const usagePath = { scope: request.path.scope, goalId: request.path.goalId };
+  const billingAccountId = 'fixture-codex';
+  const costCenterId = 'fixture-builder';
+  const usageGrant = { ...agent, grantId: 'fixture-builder-usage',
+    capability: { ...agent.capability, action: 'append', purpose: 'metering',
+      resource: builderUsageResource(usagePath, billingAccountId, costCenterId) } };
+  const grant = validGrant ? ref(usageGrant) : manifest.agentGrant;
+  const committedMetering: string[][] = [];
+  let metering: string[] = [];
+  t.mock.method(PrincipalBroker.prototype, 'join', () => Promise.resolve(genesis));
+  t.mock.method(PrincipalBroker.prototype, 'recordDenial', () => Promise.resolve());
   let reservation: unknown;
   const rows = (...result: { body?: unknown }[]) => Promise.resolve({ rows: result, rowCount: result.length });
   const sql: Sql = { ...pilot.sql, query(statement, parameters) {
     if (statement.includes('pg_advisory_xact_lock')) return rows();
+    if (statement === 'BEGIN' || statement === 'ROLLBACK') { metering = []; return rows(); }
+    if (statement === 'COMMIT') { committedMetering.push(metering); return rows(); }
+    if (statement.includes('v2.policy_facts()')) return Promise.resolve({ rowCount: 1, rows: [{
+      role: 'service', active: true, epoch, purposes: ['metering'], privileges: ['finance'],
+      environment_id: config.environmentId, policy_digest: config.policyDigest, now: new Date(Date.parse(start) + 60_000),
+    }] });
+    if (statement.includes('v2.policy_caller_grants') && parameters?.[6] === 'usage.append') {
+      return parameters[1] === usageGrant.grantId ? rows({ body: usageGrant }) : rows();
+    }
+    if (statement.includes('v2.record_policy_allow')) {
+      assert.deepEqual(parameters?.slice(1, 4), ['usage.append', 'finance', { kind: 'invocation', invocationId: request.invocationId }]);
+      metering.push('allow');
+      return rows();
+    }
     if (statement.includes('INSERT INTO v2.usage_reservations')) {
       reservation ??= parameters?.[8];
       return rows({});
@@ -366,6 +392,7 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
       const record = UsageLedgerRecordSchema.parse(parameters?.[10]);
       if (ledger.has(record.kind)) return rows();
       ledger.set(record.kind, record);
+      metering.push(record.kind);
       return rows({});
     }
     if (statement.includes('SELECT body FROM v2.usage_ledger')) {
@@ -375,14 +402,14 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
     return pilot.sql.query(statement, parameters);
   } };
   t.mock.method(ConnectionBroker.prototype, 'run',
-    (_context: unknown, _operation: unknown, work: (connection: Sql) => Promise<unknown>) => work(sql));
-  configureExecution({ pool: pilot.pool, journal: pilot.journal, policy: config,
+    (_context: unknown, operation: { purpose: string }, work: (connection: Sql) => Promise<unknown>) =>
+      operation.purpose === 'metering' ? transaction({ ...sql, release() {} }, work) : work(sql));
+  const { submitExecution } = createExecutionBinding({ pool: pilot.pool, journal: pilot.journal, policy: config,
     credentials: { externalId: worker.actorId, sessionId: request.sessionId }, verify: () => assert.fail('fixture principal is provided by the broker'), subject: worker,
     request, workspace: manifest.workspace, agentId: manifest.agentId, agentGrant: manifest.agentGrant,
     queueId: manifest.queueId, approvalGrantPolicyVersion: manifest.approvalGrantPolicyVersion,
     prompt: manifest.prompt, timeoutMs: manifest.timeoutMs, target: pilotTarget,
-    usageBinding: { path: { scope: request.path.scope, goalId: request.path.goalId }, billingAccountId: 'fixture-codex',
-      costCenterId: 'fixture-builder', grant: manifest.agentGrant },
+    usageBinding: { path: usagePath, billingAccountId, costCenterId, grant },
     inventoryRoot: join(workerRoot, 'inventory'), artifactRoot: join(workerRoot, 'artifacts'),
     ledgerPath: attempt.ledgerPath, stopAuthorityKey,
     createLifecycle(inventory) {
@@ -428,8 +455,20 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
       createPull: () => { pulls++; return Promise.resolve(); },
     }),
   });
+  if (!validGrant) {
+    const first = await submitExecution(request);
+    assert.equal(pilot.leaseState(), 'released');
+    assert.deepEqual(first, { status: 'blocked', reason: 'never_started' });
+    assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'execution_attempt_finished' });
+    assert.equal(pilot.leaseState(), 'released');
+    assert.equal(ledger.size, 0);
+    assert.equal(fake.calls.filter(call => call[0] === 'start').length, 0);
+    return;
+  }
   const blocked = { status: 'blocked', reason: 'execution_attempt_cancelled' };
-  assert.deepEqual(await submitExecution(request), blocked);
+  const outcome = await submitExecution(request);
+  assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
+  assert.deepEqual(outcome, blocked);
   assert.equal(naturalCompletion, false);
   assert.equal(pilot.leaseState(), 'released');
   const settled = ledger.get('settlement');
@@ -440,7 +479,13 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
   assert.deepEqual(ledger.get('settlement'), settled);
   assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
   assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
-});
+  assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
+}
+
+void test('#411 F-01 builder records allow receipts and G5 cancellation prevents publish-ready inventory',
+  t => verifyBuilderUsage(t, true));
+void test('#411 F-02 denied builder usage leaves no launch or usage and releases the lease on submit and replay',
+  t => verifyBuilderUsage(t, false));
 
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
   const pilot = fixture(t, 'ordered');

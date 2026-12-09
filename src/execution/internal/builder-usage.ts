@@ -36,19 +36,28 @@ export function builderUsage(principals: Pick<PrincipalBroker<never>, 'transacti
     traceId: attemptId, correlationId, requested, phase: 'execute', agentRole: 'builder', route: 'codex_cli',
     work: { kind: 'execution', run, deliveryAttemptId: attemptId, fixRoundId: null },
   });
-  const runMetering = async (
+  const runMetering = async (kind: 'reservation' | 'settlement',
     work: (invocation: UsageInvocation | undefined, sql: Sql, account: BuilderUsageBinding) => Promise<void>,
   ) => {
     if (!binding || canonicalDigest(binding.path) !== canonicalDigest(path)) return deny('builder_usage_binding_required');
     const { billingAccountId, costCenterId, grant } = binding;
     await principals.transactions.run(context, { purpose: 'metering', action: 'read' }, async sql => {
-      await gate.checkIn(sql, context, { version: 1, operation: 'usage.append', purpose: 'metering',
-        resource: builderUsageResource(path, billingAccountId, costCenterId), grant, correlationId }, { kind: 'explain' });
       await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 411))', [canonicalDigest(keys)]);
       const { rows } = await sql.query(`SELECT body FROM v2.usage_ledger
-        WHERE scope_id=$1 AND invocation_id=$2 AND kind='reservation'`, keys);
-      const prior = rows[0] && UsageLedgerRecordSchema.parse(rows[0].body);
-      if (prior && (prior.kind !== 'reservation' || prior.recordId !== recordId('reservation')
+        WHERE scope_id=$1 AND invocation_id=$2 AND kind IN ('reservation', 'settlement')`, keys);
+      const records = rows.map(row => UsageLedgerRecordSchema.parse(row.body));
+      const prior = records.find(row => row.kind === 'reservation');
+      // A refused launch or a legacy attempt can stop without ever acquiring metering authority.
+      if (kind === 'settlement' && !prior) return;
+      const policyRequest = { version: 1, operation: 'usage.append', purpose: 'metering',
+        resource: builderUsageResource(path, billingAccountId, costCenterId), grant, correlationId: recordId(kind) };
+      const receiptBinding = { kind: 'invocation', invocationId } as const;
+      if (records.some(row => row.kind === kind)) {
+        await gate.checkIn(sql, context, policyRequest, receiptBinding);
+      } else {
+        await gate.authorizeIn(sql, context, policyRequest, receiptBinding);
+      }
+      if (prior && (prior.recordId !== recordId('reservation')
           || prior.recordedAt !== prior.invocation.reservedAt
           || canonicalDigest(prior.invocation) !== canonicalDigest(invocationFor(binding, prior.recordedAt)))) {
         return deny('builder_usage_reservation_mismatch');
@@ -58,7 +67,7 @@ export function builderUsage(principals: Pick<PrincipalBroker<never>, 'transacti
   };
 
   return {
-    reserve: () => runMetering(async (stored, sql, account) => {
+    reserve: () => runMetering('reservation', async (stored, sql, account) => {
       const invocation = stored ?? invocationFor(account, new Date().toISOString());
       await appendUsage(sql, { version: 1, kind: 'reservation', invocation, recordId: recordId('reservation'),
         recordedAt: invocation.reservedAt }, path);
@@ -67,8 +76,7 @@ export function builderUsage(principals: Pick<PrincipalBroker<never>, 'transacti
       const stop = record?.stop;
       if (!binding || record?.phase !== 'released' || !stop || stop.outcome === 'stop_unconfirmed') return;
       if (record.invocationId !== invocationId) return deny('builder_usage_receipt_mismatch');
-      await runMetering(async (invocation, sql) => {
-        // Legacy attempts and refusals before reservation have no usage to settle.
+      await runMetering('settlement', async (invocation, sql) => {
         if (!invocation) return;
         const evidence = record.exitObserved?.usage;
         const raw = evidence ?? { source: 'unavailable' as const,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,11 +12,12 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 type Job = {
   if: string;
+  strategy: unknown;
   'runs-on': string;
   'timeout-minutes': number;
-  env: { CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
+  env: { GUEST_LIKE_GROUP?: string; CANDIDATE_SHA: string; TRUSTED_SHA?: string; TRUSTED_REF?: string };
   steps: { uses?: string; with?: Record<string, unknown>; run?: string; id?: string;
-    env?: Record<string, string>; 'continue-on-error'?: boolean }[];
+    env?: Record<string, string>; 'continue-on-error'?: boolean | string }[];
   needs?: string | string[];
 };
 type Workflow = {
@@ -36,6 +37,14 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   const actions = ['opened', 'reopened', 'synchronize', 'converted_to_draft', 'labeled'];
   assert.deepEqual(definition.on.pull_request_target.types, actions);
   assert.deepEqual(definition.on.workflow_call.inputs.candidate_sha, { required: true, type: 'string' });
+  const required = { required: true, type: 'string' };
+  assert.deepEqual(definition.on.workflow_dispatch.inputs, {
+    candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
+  });
+  assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
+    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'],
+  } });
+  assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
   assert.equal(job['runs-on'], 'blacksmith-4vcpu-ubuntu-2604');
   const condition = job.if.trim().slice(3, -2)
@@ -86,11 +95,15 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
     writeFileSync(join(tools, 'ci-guest-like.ts'),
       "import { result } from './parser.ts'; console.log(result, process.argv.slice(2).join(' '));\n");
   }
-  const actual = execFileSync('bash', ['-ec', run], {
+  const execute = (group: string) => execFileSync('bash', ['-ec', run], {
     cwd: directory, encoding: 'utf8',
-    env: { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40) },
-  });
-  assert.equal(actual.trim(), `protected protected candidate ${'a'.repeat(40)}`);
+    env: { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40), GUEST_LIKE_GROUP: group },
+  }).trim();
+  const expected = `protected protected candidate ${'a'.repeat(40)}`;
+  assert.equal(execute('containers'), expected);
+  assert.equal(execute('integration-launcher'), '');
+  writeFileSync(join(directory, 'protected/tools/ci-guest-like-vm.ts'), '');
+  assert.equal(execute('integration-launcher'), expected);
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
@@ -98,13 +111,40 @@ void test('G5 KVM preparation uses the protected pin and leaves other slots runn
   const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
   const setup = job.steps.at(-2) ?? assert.fail('missing KVM preparation');
   assert.equal(setup.id, 'g5-kvm');
-  assert.equal(setup['continue-on-error'], true);
+  assert.equal(setup['continue-on-error'], "${{ matrix.group == 'containers' }}");
   for (const command of ['protected/tools/trusted-admission/guest-image.json', 'test -w /dev/kvm',
     'qemu-system-x86 qemu-utils xorriso', 'echo "ready=true" >> "$GITHUB_OUTPUT"']) {
     assert.ok(setup.run?.includes(command), command);
   }
   assert.equal(job.steps.at(-1)?.env?.GUEST_LIKE_KVM_READY, '${{ steps.g5-kvm.outputs.ready }}');
   assert.equal(job['timeout-minutes'], 110);
+});
+
+void test('KVM preflight rejects permission denied before marking the VM ready', t => {
+  const setup = workflow('ci-guest-like').jobs['guest-like']?.steps.find(step => step.id === 'g5-kvm')?.run;
+  assert.ok(setup);
+  const directory = mkdtempSync(join(tmpdir(), 'guest-kvm-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const output = join(directory, 'ready');
+  for (const missing of ['group', 'read', 'write', 'none']) {
+    writeFileSync(output, '');
+    const fixture = `sudo() { :; }
+dpkg-query() { :; }
+id() { case "$1" in -Gn) echo "$GROUPS_FIXTURE";; *) echo runner;; esac; }
+test() { case "$1" in -r) [[ "$MISSING" != read ]];; -w) [[ "$MISSING" != write ]];; *) return 0;; esac; }`;
+    const boot = `echo 'QEMU launched'
+if [[ "$MISSING" != none ]]; then
+  echo 'Could not access KVM kernel module: Permission denied' >&2
+  exit 1
+fi`;
+    const result: SpawnSyncReturns<string> = spawnSync('bash', ['-ec', [fixture, setup, boot].join('\n')], { encoding: 'utf8',
+      env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, MISSING: missing,
+        GROUPS_FIXTURE: missing === 'group' ? 'runner nokvm' : 'runner kvm' } });
+    assert.equal(result.status, missing === 'none' ? 0 : 1, missing);
+    assert.equal(readFileSync(output, 'utf8'), missing === 'none' ? 'ready=true\n' : '');
+    assert.equal(result.stdout.includes('QEMU launched'), missing === 'none', result.stderr);
+    if (missing !== 'none') assert.match(result.stderr, /Permission denied.*\/dev\/kvm.*kvm group/);
+  }
 });
 
 void test('KVM is granted only to the host runner and masked from the TAP daemon', () => {

@@ -16,6 +16,7 @@ import { ProviderSlots } from '../launcher/slots.ts';
 import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import type { ExecutionOutcome } from './index.ts';
+import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
 import { ExecutionInventory } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
@@ -64,6 +65,7 @@ export type ExecutionDeployment = {
   agentId: string;
   agentGrant: z.infer<typeof GrantRefSchema>;
   approvalGrantPolicyVersion: string;
+  usageBinding?: z.infer<typeof BuilderUsageBindingSchema>;
   prompt: string;
   timeoutMs: number;
   inventoryRoot: string;
@@ -128,6 +130,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   const agentId = id.parse(deployment.agentId);
   const grantPolicyVersion = id.parse(deployment.approvalGrantPolicyVersion);
   const argv = g5CodexArgs(deployment.prompt);
+  const requested = { provider: 'codex', model: argv[argv.indexOf('--model') + 1]!, family: 'gpt' } as const;
+  const usageBinding = BuilderUsageBindingSchema.optional().parse(deployment.usageBinding);
   const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
   const principals = new PrincipalBroker(deployment.pool, deployment.journal, deployment.policy, deployment.verify);
   const gate = new PolicyGate(principals);
@@ -280,6 +284,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
     } },
     async execute(admission): Promise<ExecutionOutcome> {
       const context = contexts.get(admission)!;
+      const usage = builderUsage(principals, gate, context, expected, requested, usageBinding);
       let launchProjectionLag = false;
       const assertApproval = async () => {
         try { await admission.check!(); } catch (error) {
@@ -315,6 +320,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
+      await usage.settle(prior);
       // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
       const recordGateStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
         receipt.outcome === 'verified_stopped' ? () => {
@@ -347,7 +353,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       const claim = await leases.claim({ binding: bound,
         execution: { version: 1, path, agentId, planDigest: expected.planDigest, scopeEpoch: expected.scopeEpoch,
           leaseEpoch: bound.leaseEpoch, state: 'running', sessionId: bound.sessionId, invocationId: expected.invocationId,
-          fixRoundId: null, requestedModel: { provider: 'codex', model: argv[argv.indexOf('--model') + 1]!, family: 'gpt' },
+          fixRoundId: null, requestedModel: requested,
           servedModel: null, isolation: { version: 1, scope: path.scope, queueId: bound.queueId,
             credentialId: bound.credentialRef, repositoryId: bound.repositoryId, worktreeId: bound.worktreeId, leaseId: bound.leaseId } },
         lease: { version: 1, path, leaseId: bound.leaseId, holder: context.principal.subject, worktreeId: bound.worktreeId,
@@ -374,6 +380,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           if (await isCancelled(context)) throw new AttemptCancelled();
           await assertApproval();
           await leases.beginLaunch(bound, expected.attemptId);
+          await usage.reserve();
         },
         assertHeld: async () => {
           if (await isCancelled(context)) throw new AttemptCancelled();
@@ -412,6 +419,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         receipt = stopped.result;
         completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';
       }
+      await usage.settle(recordedAttempt());
       if (receipt.outcome !== 'verified_stopped') {
         await leases.recordStop(bound, receipt);
         return receipt.outcome === 'never_started' && await isCancelled(context)
@@ -434,3 +442,5 @@ export async function matchesExecutionDaemon(binary: string, socket: string, dae
 }
 
 export { sandboxGitHubReadback } from './internal/github-publish.ts';
+
+export { builderUsageResource, BuilderUsageBindingSchema } from './internal/builder-usage.ts';

@@ -16,7 +16,7 @@ import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/dige
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { AgentExecutionSchema, ApprovalSchema, EventSchema, LeaseSchema } from '../../src/contracts/domain.ts';
 import { transitionExecution } from '../../src/contracts/transitions.ts';
-import { configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
+import { builderUsageResource, configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
 import type { ExecutionDeployment } from '../../src/execution/adapter.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
@@ -188,6 +188,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
   const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',
     exportAllowed: false, resource: { scope: gogo, kind: 'usage', resourceId: run.goalId } }, 'g5-usage-grant');
+  const usagePath = { scope: run.scope, goalId: run.goalId };
+  const usageBinding = { path: usagePath, billingAccountId: 'fixture-codex', costCenterId: 'fixture-builder',
+    grant: grantRef('g5-builder-usage-grant') };
+  const builderUsageGrant = grant(worker, { version: 1, capabilityId: 'g5-builder-usage', purpose: 'metering', action: 'append',
+    exportAllowed: false, resource: builderUsageResource(usagePath, usageBinding.billingAccountId, usageBinding.costCenterId) },
+  usageBinding.grant.grantId);
   const policyVersion = cliReadback ? fixtureDeployment.rolePolicy.policyId : ownerGrant.policyVersion;
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
@@ -276,10 +282,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [worker, 'service', ['command', 'dispatch', 'execution']]] as const) {
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
-        role === 'service' && (replanBeforeLease || leaseBeforeReplan) ? [...purposes, 'planning']
-          : usageLag && role === 'service' ? [...purposes, 'metering'] : cliReadback && role === 'service' ? [...purposes, 'jobs'] : purposes,
-        usageLag && role === 'service' ? ['command', 'dispatch', 'finance']
-          : cliReadback && role === 'service' ? ['command', 'dispatch', 'jobs'] : ['command', 'dispatch']]);
+        role === 'service' ? [...purposes, 'metering', ...(replanBeforeLease || leaseBeforeReplan ? ['planning'] : []),
+          ...(cliReadback ? ['jobs'] : [])] : purposes,
+        role === 'service' ? ['command', 'dispatch', 'finance', ...(cliReadback ? ['jobs'] : [])] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
     await sql.query('INSERT INTO v2.goals(scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
@@ -322,6 +327,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.ok(controlGrant.kind === 'direct');
       await storeGrant(sql, { ...controlGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     }
+    assert.equal(builderUsageGrant.kind, 'direct');
+    await storeGrant(sql, { ...builderUsageGrant, policyVersion, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     if (usageLag) {
       assert.ok(usageGrant.kind === 'direct');
       await storeGrant(sql, { ...usageGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
@@ -431,6 +438,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: appUri })),
       G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
       G5_STOP_AUTHORITY_KEY: save('stop-authority.key', stopAuthorityKey),
+      G5_USAGE_BINDING_PATH: save('usage.json', JSON.stringify(usageBinding)),
       G5_WORKER_PROOF: save('worker.json', JSON.stringify({ claims, signature })),
       G5_WORKER_PUBLIC_KEY: save('worker.pub', publicKey.export({ format: 'pem', type: 'spki' })),
       G5_INVENTORY_ROOT: inventoryRoot, G5_ARTIFACT_ROOT: folder(join(state, 'artifacts')),
@@ -921,7 +929,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const executionDeployment: ExecutionDeployment = { pool: executionPool, policy: fixtureDeployment, journal, credentials, verify, subject: worker,
     request, workspace: workspaceSpec, queueId: binding.queueId, agentId: 'g5-codex', agentGrant: {
       grantId: agentGrant.grantId, revision: agentGrant.revision, revokeEpoch: agentGrant.revokeEpoch },
-    approvalGrantPolicyVersion: policyVersion,
+    approvalGrantPolicyVersion: policyVersion, usageBinding,
     prompt: cliReadback ? 'Write exactly ' + JSON.stringify(runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.'
       : 'Update the approved README.md', timeoutMs: 60_000,
     inventoryRoot, artifactRoot, stopAuthorityKey: variant === 'stop_authority_mismatch' ? randomBytes(32) : stopAuthorityKey,

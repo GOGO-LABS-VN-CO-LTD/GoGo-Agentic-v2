@@ -40,7 +40,6 @@ import { goalResource, ingressRequest, operationRegistry } from '../../src/persi
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { ConnectionBroker, postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
-import { appendUsage } from '../../src/persistence/usage.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
@@ -1123,6 +1122,14 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       };
     }
     const { approval, callerGrants } = goalGrants(path);
+    const billingAccountId = 'fixture-codex-account';
+    const costCenterId = 'fixture-builder-cost-center';
+    const usageGrant = makeGrant('pilot-builder-usage', worker.subject, 'append', 'metering',
+      { kind: 'usage', scope: config.scope, resourceId: canonicalDigest({ path: goalPath, billingAccountId, costCenterId }) });
+    callerGrants['usage.append'] = usageGrant;
+    const usageBinding = { path: goalPath, billingAccountId, costCenterId, grant: {
+      grantId: usageGrant.grantId, revision: usageGrant.revision, revokeEpoch: usageGrant.revokeEpoch,
+    } };
     const nextRunId = runId + '-next';
     const nextPath = pilotPlanPath(config, nextRunId);
     const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
@@ -1267,8 +1274,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           [config.environmentId, stopAuthorityKey]);
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['access-control','command','planning','owner-review','execution']::v2.id[],
           privileges=privileges || ARRAY['command'] WHERE scope_id=$1 AND actor_id=$2`, [key, owner.subject.actorId]);
-        await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs']::v2.id[],
-          privileges=ARRAY['command','dispatch','jobs'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
+        await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs','metering']::v2.id[],
+          privileges=ARRAY['command','dispatch','jobs','finance'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
         await storeGrant(sql, approval, reviewer.context);
         for (const grant of Object.values(callerGrants)) await storeGrant(sql, grant, reviewer.context);
         if (nextGrants) {
@@ -1281,8 +1288,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason','verify']::v2.id[],
             privileges=privileges || ARRAY['read','export']::v2.id[] WHERE scope_id=$1 AND actor_id IN ($2,$3)`,
           [key, worker.subject.actorId, owner.subject.actorId]);
-          await sql.query(`UPDATE v2.memberships SET privileges=privileges || ARRAY['finance']::v2.id[]
-            WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
           const brain = { version: 1, kind: 'product', scope: path.scope, brainId: plannerBrain,
             ownerPrincipalId: owner.subject.principalId, keyId: 'pilot-artifact-key' };
           await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
@@ -1442,6 +1447,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           G5_PG_CONFIG_PATH: await saveHostFile('execution-pg.json', JSON.stringify({ url: appDsn })),
           G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
           G5_STOP_AUTHORITY_KEY: await saveHostFile('stop-authority.key', stopAuthorityKey),
+          G5_USAGE_BINDING_PATH: await saveHostFile('builder-usage.json', JSON.stringify(usageBinding)),
           G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
           G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
           G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
@@ -2451,6 +2457,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           return true;
         };
         const { claims } = G5WorkerProofSchema.parse(await readJson(proofFile));
+        const usageRows = async () => (await query(`SELECT kind, body FROM v2.usage_ledger
+          WHERE (scope_id,invocation_id)=($1,$2) ORDER BY kind`, [key, exported.invocationId])).rows.map(row => ({
+          kind: row.kind, body: UsageLedgerRecordSchema.parse(row.body),
+        }));
         const launchIntents = () => query('SELECT 1 FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL', [key]);
         if (missingPin) {
           await assert.rejects(runEntry(), denied('policy_unavailable'));
@@ -2475,7 +2485,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
         await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+        if (publication === 'lost-pull-ack') assert.deepEqual(await usageRows(), []);
         if (publication) {
+          const launchBarrier = join(hostRoot, 'usage-launch');
           const barrier = join(hostRoot, 'publish-barrier');
           const remoteLog = join(hostRoot, 'publish-remote.jsonl');
           const hide = join(hostRoot, 'publish-hidden');
@@ -2525,7 +2537,21 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           let first: Promise<unknown> | undefined;
           try {
             if (contender) await waitForMarker(subtest.signal, gate + '.ready', value => value === '', contender);
-            first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier });
+            first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier,
+              ...(publication === 'lost-pull-ack' && { G5_TEST_USAGE_LAUNCH_BARRIER: launchBarrier }) });
+            let launchUsage: Awaited<ReturnType<typeof usageRows>> | undefined;
+            if (publication === 'lost-pull-ack') {
+              await waitForMarker(subtest.signal, launchBarrier + '.entered', value => value === '', first);
+              launchUsage = await usageRows(); // The worker is paused before creating the workload.
+              assert.deepEqual(launchUsage.map(row => row.kind), ['reservation']);
+              assert.partialDeepStrictEqual(launchUsage[0]?.body, { invocation: {
+                invocationId: exported.invocationId, scope: path.scope, billingAccountId, costCenterId,
+                requested: { provider: 'codex', family: 'gpt', model: 'gpt-6.2-sol' },
+                work: { kind: 'execution', run: exported.path, deliveryAttemptId: exported.attemptId },
+                phase: 'execute', agentRole: 'builder', route: 'codex_cli',
+              } });
+              await writeFile(launchBarrier + '.release', '');
+            }
             await waitForMarker(subtest.signal, barrier + '.entered', value => value === stage, first);
             await withConnection(admin, connection => transaction(connection, async sql => {
               assert.equal((await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
@@ -2637,23 +2663,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
                   WHERE scope_id=$1 AND attempt_id=$2 ORDER BY effect_kind`, [key, exported.attemptId])).rows,
                 [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
-                assert.deepEqual(await finalize(), { status: 'reconciliation_required' });
-                const recordedAt = new Date().toISOString();
-                const invocation = { version: 1, invocationId: exported.invocationId, scope: path.scope,
-                  costCenterId: 'pilot', brainId: null, issueId: null, phase: 'execute', agentRole: 'builder',
-                  traceId: exported.attemptId, correlationId: exported.attemptId, requested: model, route: 'codex_cli',
-                  billingAccountId: 'pilot', reservedAt: recordedAt,
-                  work: { kind: 'execution', run: exported.path, deliveryAttemptId: exported.attemptId, fixRoundId: null } } as const;
-                await withConnection(admin, sql => transaction(sql, tx => appendUsage(tx,
-                  { version: 1, kind: 'reservation', invocation, recordedAt, recordId: 'pilot-execution-reservation' })));
-                assert.deepEqual(await finalize(), { status: 'reconciliation_required' });
                 const raw = [{ source: 'codex_turn_completed' as const, eventId: exported.invocationId,
-                  usage: { input_tokens: 100, output_tokens: 20 } }];
-                await withConnection(admin, sql => transaction(sql, tx => appendUsage(tx, {
-                  version: 1, kind: 'settlement', invocation, recordedAt, recordId: 'pilot-execution-settlement',
-                  outcome: 'succeeded', served: model, providerRequestId: null, raw, units: normalizeCliUsage(raw),
-                  cost: { kind: 'cli_without_bill' },
-                })));
+                  usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 } }];
+                const ledger = await usageRows();
+                assert.deepEqual(ledger.map(row => row.kind), ['reservation', 'settlement']);
+                assert.deepEqual(ledger[0], launchUsage?.[0]);
+                assert.partialDeepStrictEqual(ledger[1]?.body, {
+                  outcome: 'succeeded', served: null, raw, units: normalizeCliUsage(raw), cost: { kind: 'cli_without_bill' },
+                });
+                assert.deepEqual(ledger[1]?.body.invocation, ledger[0]?.body.invocation);
+                const mismatchedBinding = await save('other-usage.json', JSON.stringify({
+                  ...usageBinding, costCenterId: 'fixture-other-cost-center',
+                }));
+                await assert.rejects(runEntry({ G5_USAGE_BINDING_PATH: mismatchedBinding }), denied('approval_required'));
+                assert.deepEqual(await usageRows(), ledger);
                 const terminalBarrier = join(hostRoot, 'terminal-before-projection');
                 const terminalAbort = new AbortController();
                 const interrupted = invokeWithSignal(AbortSignal.any([subtest.signal, terminalAbort.signal]),
@@ -2668,7 +2691,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                   terminalAbort.abort();
                   await stopped;
                 }
-                const [terminal, duplicate] = await Promise.all([finalize(), finalize()]);
+                const [terminal, duplicate, workerReplay, readbackReplay] = await Promise.all([
+                  finalize(), finalize(), workerOutcome(), recover(),
+                ]);
+                assert.partialDeepStrictEqual(workerReplay, { status: 'published', number: 7, sha: calls[0]?.sha });
+                assert.deepEqual(readbackReplay, firstReadback);
+                assert.deepEqual(await usageRows(), ledger);
                 assert.partialDeepStrictEqual(terminal, { status: 'completed' });
                 assert.deepEqual(duplicate, terminal);
                 assert.deepEqual(await finalize(), terminal);
@@ -2700,6 +2728,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             subtest.diagnostic(JSON.stringify({ calls, receipts: await statuses() }));
           } finally {
             await writeFile(barrier + '.release', '');
+            if (publication === 'lost-pull-ack') await writeFile(launchBarrier + '.release', '');
             if (contender) await writeFile(gate + '.stop', '');
             await Promise.allSettled([first, contender]);
           }

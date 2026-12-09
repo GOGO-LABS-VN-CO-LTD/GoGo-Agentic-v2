@@ -15,6 +15,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
+import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
+import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
@@ -350,13 +352,37 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
   let pulls = 0;
   let naturalCompletion: boolean | undefined;
   t.mock.method(PrincipalBroker.prototype, 'resolve', () => Promise.resolve(workerContext));
+  const ledger = new Map<string, UsageLedgerRecord>();
+  let reservation: unknown;
+  const rows = (...result: { body?: unknown }[]) => Promise.resolve({ rows: result, rowCount: result.length });
+  const sql: Sql = { ...pilot.sql, query(statement, parameters) {
+    if (statement.includes('pg_advisory_xact_lock')) return rows();
+    if (statement.includes('INSERT INTO v2.usage_reservations')) {
+      reservation ??= parameters?.[8];
+      return rows({});
+    }
+    if (statement.includes('SELECT body FROM v2.usage_reservations')) return rows({ body: reservation });
+    if (statement.includes('INSERT INTO v2.usage_ledger')) {
+      const record = UsageLedgerRecordSchema.parse(parameters?.[10]);
+      if (ledger.has(record.kind)) return rows();
+      ledger.set(record.kind, record);
+      return rows({});
+    }
+    if (statement.includes('SELECT body FROM v2.usage_ledger')) {
+      const entries = statement.includes("kind='reservation'") ? [ledger.get('reservation')].filter(Boolean) : [...ledger.values()];
+      return rows(...entries.map(body => ({ body })));
+    }
+    return pilot.sql.query(statement, parameters);
+  } };
   t.mock.method(ConnectionBroker.prototype, 'run',
-    (_context: unknown, _operation: unknown, work: (sql: Sql) => Promise<unknown>) => work(pilot.sql));
+    (_context: unknown, _operation: unknown, work: (connection: Sql) => Promise<unknown>) => work(sql));
   configureExecution({ pool: pilot.pool, journal: pilot.journal, policy: config,
     credentials: { externalId: worker.actorId, sessionId: request.sessionId }, verify: () => assert.fail('fixture principal is provided by the broker'), subject: worker,
     request, workspace: manifest.workspace, agentId: manifest.agentId, agentGrant: manifest.agentGrant,
     queueId: manifest.queueId, approvalGrantPolicyVersion: manifest.approvalGrantPolicyVersion,
     prompt: manifest.prompt, timeoutMs: manifest.timeoutMs, target: pilotTarget,
+    usageBinding: { path: { scope: request.path.scope, goalId: request.path.goalId }, billingAccountId: 'fixture-codex',
+      costCenterId: 'fixture-builder', grant: manifest.agentGrant },
     inventoryRoot: join(workerRoot, 'inventory'), artifactRoot: join(workerRoot, 'artifacts'),
     ledgerPath: attempt.ledgerPath, stopAuthorityKey,
     createLifecycle(inventory) {
@@ -370,6 +396,7 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
         async supervise(...args) {
           const container = fake.containers.get(args[0].identity.containerId);
           assert.ok(container?.running && !container.gated);
+          assert.deepEqual([...ledger.keys()], ['reservation'], 'builder reservation must exist before workload release');
           writeFileSync(join(worktree, write.file), 'pilot output\n');
           const [process, signal, readCancellation, ...completionFence] = args;
           assert.ok(readCancellation);
@@ -405,7 +432,12 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
   assert.deepEqual(await submitExecution(request), blocked);
   assert.equal(naturalCompletion, false);
   assert.equal(pilot.leaseState(), 'released');
+  const settled = ledger.get('settlement');
+  assert.partialDeepStrictEqual(settled, { outcome: 'lost_response', raw: [{ source: 'unavailable', reason: 'pending_reconciliation' }],
+    cost: { kind: 'unknown', reason: 'pending_reconciliation' } });
   assert.deepEqual(await submitExecution(request), blocked);
+  assert.equal(ledger.size, 2);
+  assert.deepEqual(ledger.get('settlement'), settled);
   assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
   assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
 });
@@ -701,7 +733,7 @@ void test('F-02 attests the exported manifest, reaches the entry broker, and bin
   const { manifestFile, requestFile, worktree } = await pilot.attempt('export') as {
     manifestFile: string; requestFile: string; worktree: string;
   };
-  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8')) as { subject: typeof worker; request: unknown };
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
   assert.deepEqual(manifest.subject, worker);
   const expiry = new Date(Date.now() + 60_000).toISOString();
   const before = signatureCount();
@@ -728,6 +760,8 @@ void test('F-02 attests the exported manifest, reaches the entry broker, and bin
     G5_PG_CONFIG_PATH: save('entry-pg.json', { url: 'postgresql://fixture.invalid/g5' }),
     G5_JOURNAL_ROOT: journal, G5_JOURNAL_WITNESS: witness, G5_JOURNAL_KEY: save('journal.key', journalKey),
     G5_STOP_AUTHORITY_KEY: save('stop-authority.key', stopAuthorityKey),
+    G5_USAGE_BINDING_PATH: save('usage.json', { path: { scope: config.scope, goalId: manifest.request.path.goalId },
+      billingAccountId: 'fixture-codex', costCenterId: 'fixture-builder', grant: manifest.agentGrant }),
     G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_ARTIFACT_ROOT: join(root, 'artifacts'), G5_SLOT_PATH: join(root, 'slots.sqlite'),
     G5_LEDGER_PATH: attempt.ledgerPath, G5_CREDENTIAL_STATE: join(root, 'credentials'),
     G5_CREDENTIAL_REF: dispatch.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),

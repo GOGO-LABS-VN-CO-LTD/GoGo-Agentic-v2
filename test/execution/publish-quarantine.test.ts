@@ -35,16 +35,29 @@ function database(quarantines: Row[] = [{ task_id: 'g5-proof', action_id: 'actio
   };
   const answer = (rows: Row[]) => Promise.resolve({ rows, rowCount: rows.length });
   const sql: Sql = { query(statement: string, parameters: unknown[] = []) {
-    if (statement.includes('FROM v2.goal_heads h JOIN v2.goals g')) {
-      assert.match(statement, /FOR UPDATE OF h/u);
+    if (statement.startsWith('SELECT v2.resolve_g5_quarantine')) {
+      assert.equal(parameters.length, 13);
       locks++;
-      return answer(parameters[2] === owner.actorId && parameters[3] === owner.principalId ? [{}] : []);
-    }
-    if (statement.startsWith('INSERT INTO v2.g5_publish_quarantine_resolutions')) {
-      const [, , task_id, action_id, evidence_digest, disposition, command_id, reason_digest, reason,
-        readback_digest, receipt_digest, actor_id, principal_id, grant_id] = parameters;
-      resolutions.push({ task_id, action_id, evidence_digest, disposition, command_id, reason_digest, reason,
-        readback_digest, receipt_digest, actor_id, principal_id, grant_id });
+      const [, , evidence_digest, disposition, command_id, reason, proofTask, proofAction,
+        readback_digest, receipt_digest, grant_id] = parameters;
+      const quarantine = quarantines.find(row => row.evidence_digest === evidence_digest);
+      if (!quarantine) return Promise.reject(new Error('quarantine_not_found'));
+      const prior = resolutions.find(row => row.command_id === command_id);
+      if (prior && prior.evidence_digest !== evidence_digest) return Promise.reject(new Error('command_id_conflict'));
+      const sameEvidence = resolutions.filter(row => row.evidence_digest === evidence_digest);
+      if (prior && prior.disposition === disposition && prior.reason === reason && !withdrawn(prior)) return answer([{}]);
+      if (prior && disposition === 'reject' && prior.disposition === disposition && prior.reason === reason) return answer([{}]);
+      if (prior || sameEvidence.some(row => row.disposition === disposition || row.disposition === 'reject'
+        || confirmedAfter(row.receipt_digest, row.evidence_digest))) {
+        return Promise.reject(new Error('quarantine_resolution_conflict'));
+      }
+      const { task_id, action_id } = quarantine;
+      if (disposition === 'adopt' && (proofTask !== task_id || proofAction !== action_id
+          || readback_digest !== proof.readbackDigest || receipt_digest !== proof.receiptDigest)) {
+        return Promise.reject(new Error('quarantine_adopt_unproven'));
+      }
+      resolutions.push({ task_id, action_id, evidence_digest, disposition, command_id, reason_digest: canonicalDigest(reason), reason,
+        readback_digest, receipt_digest, actor_id: owner.actorId, principal_id: owner.principalId, grant_id });
       return answer([{}]);
     }
     if (statement.includes("'open' AS status FROM v2.g5_publish_quarantines q")) {
@@ -53,32 +66,19 @@ function database(quarantines: Row[] = [{ task_id: 'g5-proof', action_id: 'actio
         ...resolutions.filter(row => row.disposition === 'adopt' && !withdrawn(row) && !confirmedAfter(row.receipt_digest, row.evidence_digest))
           .map(row => ({ task_id: row.task_id, action_id: row.action_id, evidence_digest: row.evidence_digest, status: 'adopted' }))]);
     }
-    if (statement.includes('FROM v2.g5_publish_quarantines q')) {
-      assert.match(statement, /NOT EXISTS \(SELECT 1 FROM v2\.g5_publish_quarantine_resolutions r/u);
-      return answer(quarantines.filter(row => isOpen(row) && row.action_id === parameters[3]));
-    }
-    if (statement.includes('FROM v2.effect_receipts c JOIN v2.effect_receipts w')) {
-      assert.match(statement, /c\.sequence>w\.sequence/u);
-      return answer(resolutions.filter(row => row.disposition === 'adopt' && row.evidence_digest === parameters[4]
-        && confirmedAfter(row.receipt_digest, row.evidence_digest)));
-    }
-    if (statement.includes('FROM v2.g5_publish_quarantines')) {
-      return answer(quarantines.filter(row => row.evidence_digest === parameters[2]));
+    if (statement.includes('v2.g5_quarantine_fenced')) {
+      return answer(quarantines.filter(row => row.action_id === parameters[3] &&
+        !resolutions.some(saved => saved.evidence_digest === row.evidence_digest &&
+          (saved.disposition === 'reject' || confirmedAfter(saved.receipt_digest, saved.evidence_digest)))));
     }
     if (statement.includes('WHERE (scope_id,goal_id,evidence_digest)=')) {
       return answer(resolutions.filter(row => row.evidence_digest === parameters[2]));
     }
-    if (statement.includes('WHERE (scope_id,goal_id,command_id)=')) {
-      return answer(resolutions.filter(row => row.command_id === parameters[2]));
-    }
-    if (statement.includes("r.disposition,r.receipt_digest)=($1,$2,$3,$4,'adopt',$5)")) {
-      assert.match(statement, /NOT EXISTS \(SELECT 1 FROM v2\.g5_publish_quarantine_resolutions s/u);
+    if (statement.includes('FROM v2.g5_publish_quarantine_resolutions r')) {
+      assert.match(statement, /FROM v2\.g5_publish_adoption_proofs p/u);
       return answer(resolutions.filter(row => row.action_id === parameters[3] && row.disposition === 'adopt'
-        && row.receipt_digest === parameters[4] && !withdrawn(row)));
-    }
-    if (statement.includes("r.disposition)=($1,$2,$3,$4,'adopt')")) {
-      assert.match(statement, /NOT EXISTS \(SELECT 1 FROM v2\.g5_publish_quarantine_resolutions s/u);
-      return answer(resolutions.filter(row => row.action_id === parameters[3] && row.disposition === 'adopt' && !withdrawn(row)));
+        && row.evidence_digest === parameters[4] && !withdrawn(row)
+        && (parameters.length === 5 || row.receipt_digest === parameters[5] && row.readback_digest === parameters[6])));
     }
     return assert.fail('unexpected statement: ' + statement);
   } };
@@ -97,8 +97,6 @@ void test('#384 only the Goal Owner on the CLI resolves a quarantine', async () 
     await assert.rejects(readQuarantineResolution(db.sql, actor, command()), denied('quarantine_owner_required'));
     await assert.rejects(listOpenQuarantines(db.sql, actor, goal), denied('quarantine_owner_required'));
   }
-  const stranger = context('owner', 'cli', { actorId: 'other-actor', principalId: 'other-principal' });
-  await assert.rejects(resolvePublishQuarantine(db.sql, stranger, command(), grant), denied('quarantine_goal_binding'));
   assert.deepEqual(db.resolutions, []);
   assert.equal(await publishQuarantined(db.sql, task, 'action-a'), true);
 });
@@ -121,7 +119,7 @@ void test('#384 reject closes the quarantine once and replays the same receipt',
   assert.equal(db.quarantines.length, 1);
   assert.equal(await publishQuarantined(db.sql, task, 'action-a'), false);
   assert.deepEqual(await listOpenQuarantines(db.sql, context(), goal), []);
-  assert.equal(await publishAdoptionPending(db.sql, task, 'action-a'), false);
+  assert.equal(await publishAdoptionPending(db.sql, task, 'action-a', evidence('conflict')), false);
 });
 
 void test('#384 a resolved quarantine refuses any different decision', async () => {
@@ -165,14 +163,14 @@ void test('#384 adopt requires a readback of the quarantined logical effect', as
   const receipt = await resolvePublishQuarantine(db.sql, context(), adopt, grant, proof);
   assert.partialDeepStrictEqual(receipt, { status: 'adopted', readbackDigest: proof.readbackDigest, receiptDigest: proof.receiptDigest });
   // The replay returns the first receipt even when no fresh readback is supplied.
-  assert.deepEqual(await resolvePublishQuarantine(db.sql, context(), adopt, grant), receipt);
+  assert.deepEqual(await readQuarantineResolution(db.sql, context(), adopt), receipt);
   assert.equal(db.resolutions.length, 1);
-  assert.equal(await publishQuarantined(db.sql, task, 'action-a'), false);
-  assert.equal(await publishAdoptionPending(db.sql, task, 'action-a'), true);
+  assert.equal(await publishQuarantined(db.sql, task, 'action-a'), true);
+  assert.equal(await publishAdoptionPending(db.sql, task, 'action-a', evidence('conflict')), true);
   // Only the adopted receipt may confirm the delivery.
-  assert.equal(await publishAdopted(db.sql, task, 'action-a', proof.receiptDigest), true);
-  assert.equal(await publishAdopted(db.sql, task, 'action-a', evidence('another-receipt')), false);
-  assert.equal(await publishAdopted(db.sql, task, 'action-b', proof.receiptDigest), false);
+  assert.equal(await publishAdopted(db.sql, task, 'action-a', evidence('conflict'), proof.receiptDigest, proof.readbackDigest), true);
+  assert.equal(await publishAdopted(db.sql, task, 'action-a', evidence('conflict'), evidence('another-receipt'), proof.readbackDigest), false);
+  assert.equal(await publishAdopted(db.sql, task, 'action-b', evidence('conflict'), proof.receiptDigest, proof.readbackDigest), false);
 });
 
 void test('#384 a rejection withdraws an adoption that reconciliation has not confirmed', async () => {
@@ -191,8 +189,8 @@ void test('#384 a rejection withdraws an adoption that reconciliation has not co
   assert.deepEqual(await readQuarantineResolution(db.sql, context(), reject), rejected);
   assert.deepEqual(db.resolutions.map(row => row.disposition), ['adopt', 'reject']);
   // The withdrawn adoption can no longer confirm the delivery or replay, and nothing follows the rejection.
-  assert.equal(await publishAdopted(db.sql, task, 'action-a', proof.receiptDigest), false);
-  assert.equal(await publishAdoptionPending(db.sql, task, 'action-a'), false);
+  assert.equal(await publishAdopted(db.sql, task, 'action-a', evidence('conflict'), proof.receiptDigest, proof.readbackDigest), false);
+  assert.equal(await publishAdoptionPending(db.sql, task, 'action-a', evidence('conflict')), false);
   assert.equal(await publishQuarantined(db.sql, task, 'action-a'), false);
   await assert.rejects(resolvePublishQuarantine(db.sql, context(), adopt, grant, proof), denied('quarantine_resolution_conflict'));
   await assert.rejects(readQuarantineResolution(db.sql, context(), adopt), denied('quarantine_resolution_conflict'));
@@ -230,7 +228,7 @@ void test('#384 a confirmed adoption is final and adoption never follows a rejec
   await assert.rejects(resolvePublishQuarantine(db.sql, context(), command({ commandId: 'withdraw-1' }), grant),
     denied('quarantine_resolution_conflict'));
   assert.deepEqual(db.resolutions.map(row => row.disposition), ['adopt']);
-  assert.equal(await publishAdopted(db.sql, task, 'action-a', proof.receiptDigest), true);
+  assert.equal(await publishAdopted(db.sql, task, 'action-a', evidence('conflict'), proof.receiptDigest, proof.readbackDigest), true);
 
   const other = database();
   await resolvePublishQuarantine(other.sql, context(), command(), grant);
@@ -241,7 +239,7 @@ void test('#384 a confirmed adoption is final and adoption never follows a rejec
 
 void test('#384 the terminal SQL and the lifecycle proof settle a delivery by the same rule', async () => {
   const normalize = (text: string) => text.replace(/\s+/gu, ' ').trim();
-  const migration = normalize(await readFile(new URL('../../migrations/0072_g5_logical_publish_effects.sql', import.meta.url), 'utf8'));
+  const migration = normalize(await readFile(new URL('../../migrations/0075_g5_dml_authority.sql', import.meta.url), 'utf8'));
   const rule = normalize(rejectedPublishDelivery);
   assert.ok(migration.includes('AND NOT ' + rule), 'dispose_g5_terminal_claims must repeat rejectedPublishDelivery');
   // The rejection is bound to the latest receipt's own evidence, a missing receipt never matches, and an

@@ -44,4 +44,19 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     t => g5BudgetContinuityCase(t, 'C21'));
   await t.test('#382 G5 pre-lease resume after signed renewal and competing commands',
     { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'claim-successor'));
+  await t.test('#415/A-02 Owner quarantine resolution requires trusted proof',
+    { skip: !optedIn, timeout: 720_000 }, async t => {
+      await t.test('Owner decisions keep the no-delivery and legacy fences', t =>
+        g5PilotAdmissionCase(t, 'terminal-abandon', 'A-02'));
+      await t.test('Independent readback proves both digests before Owner adoption', t =>
+        g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack', false, false, undefined, false, 'A-02'));
+      await t.test('Stopped claim remains fenced after an unverified legacy adoption', t =>
+        g5PilotAdmissionCase(t, 'post-lease-successor', 'A-02'));
+    });
+  await t.test('#415/A-03 publication requires a bound publisher',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'expired', 'A-03'));
+  await t.test('#415/A-05 abandon decision belongs to its Owner command',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'terminal-abandon', 'A-05'));
+  await t.test('#415/A-06 publication evidence requires the independent reader',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-push-successor', 'A-06'));
 });

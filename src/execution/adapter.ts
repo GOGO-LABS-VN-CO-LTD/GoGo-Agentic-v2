@@ -295,7 +295,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       });
       const publish = { write, target, binding: bound,
         logical: { runId: 'goal-' + workflowKey(principals.environmentId, path), requestId: expected.claimRequestId, planDigest: expected.planDigest,
-          approvedInputDigest: sandboxPublishArguments(write, target.repositoryId) },
+          approvedInputDigest: sandboxPublishArguments(write, target.repositoryId), approvalPolicyVersion: grantPolicyVersion },
         attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };

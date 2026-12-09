@@ -21,7 +21,7 @@ const checkGate = z.strictObject({
 });
 const tapGate = z.strictObject({
   slot: slot.refine(value => value !== 'v2'), kind: z.literal('tap'), script,
-  title: label, minimum: id, requiredCase: label.optional(),
+  title: label, minimum: id, requiredCase: label.optional(), requiredCases: z.array(label).min(1).optional(),
 });
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 export const policySchema = z.strictObject({
@@ -64,7 +64,7 @@ export const observationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('tap'), script, title: label, minimum: id.optional(), suiteCount: count, suitePassed: z.boolean(),
     tests: count, directPassed: count, failed: count, skipped: count, todo: count,
-    requiredCase: label.optional(),
+    requiredCase: label.optional(), requiredCases: z.array(label).optional(),
   }),
 ]);
 export const supervisorStep = z.enum([
@@ -75,8 +75,16 @@ export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
 const caseLabels = {
-  'integration-postgres-a': ['#381 pilot checkpoint keeps legacy turn refs through attempt migration'],
+  'integration-postgres-a': [
+    '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
+    '#415/A-01 dispatched pilot turns keep their slot',
+    '#415/A-04 authenticated pre-start readback controls critic retirement',
+  ],
   'integration-postgres-b': [
+    '#415/A-02 Owner quarantine resolution requires trusted proof',
+    '#415/A-03 publication requires a bound publisher',
+    '#415/A-05 abandon decision belongs to its Owner command',
+    '#415/A-06 publication evidence requires the independent reader',
     ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
       .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
     ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']

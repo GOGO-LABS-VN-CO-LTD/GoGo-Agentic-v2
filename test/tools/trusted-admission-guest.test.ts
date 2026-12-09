@@ -584,7 +584,8 @@ void test('#320 QEMU exit 0 preserves supervisor failure and bounded TAP evidenc
   assert.ok(observed?.kind === 'tap');
   const direct = observed.minimum;
   const passed = direct + 1;
-  const green = Buffer.from(header + Array.from({ length: direct }, (_, index) => `    ok ${index + 1} - case ${index + 1}\n`).join('') +
+  const green = Buffer.from(header + Array.from({ length: direct }, (_, index) =>
+    `    ok ${index + 1} - ${observed.requiredCases?.[index] ?? 'case ' + (index + 1)}\n`).join('') +
     `    1..${direct}\nok 1 - ${pgTitle}\n# tests ${passed}\n# pass ${passed}\n# fail 0\n# skipped 0\n# todo 0\n`);
   const truncated = Buffer.from(header + `    not ok 1 - ${pgCase}\n      ---\n      failureTy`);
   const unsafe = Buffer.concat([

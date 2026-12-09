@@ -6,7 +6,7 @@ import { workflowKey } from '../../src/persistence/commands.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
 import { readRunCheckpoint, verifyPilotPlanningCheckpoint } from '../../src/persistence/run-checkpoint.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import type { Sql } from '../../src/persistence/postgres.ts';
+import { scopeKey, type Sql } from '../../src/persistence/postgres.ts';
 import { lost } from '../../src/reasoning/receipt.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
 import { PilotCriticStore, PilotPlannerStore } from '../../src/reasoning/store.ts';
@@ -71,41 +71,49 @@ void test('planner wait is derived from the active PG lease', async () => {
   await assert.rejects(store.settle(), { message: 'pilot_planning_reconciliation_required' });
 });
 
-void test('authenticated critic never-started readback settles and retires the attempt', async () => {
-  const bytes = Buffer.from(canonicalize(1, { output: null, neverStarted: true,
-    receipt: { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } } }));
-  const digest = sha256(bytes);
-  const invocationId = binding.invocationId;
-  const ciphertext = await encryption.seal(keyId, bytes, { scope: path.scope, brainId: 'reasoning-readback', reference: {
-    evidenceId: canonicalDigest({ scope: path.scope, goalId: path.goalId, invocation: invocationId }), revision: 1, digest,
-  } });
-  const { provider, model, family, ledger } = ROUTES.challenger;
-  const row = { ...criticRow(), lease_closed: true, observation: { keyId, digest, ciphertext: ciphertext.toString('base64') },
-    invocation: { version: 1, invocationId, scope: path.scope, costCenterId: 'pilot', brainId: null, issueId: '332',
-      work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId },
-      agentRole: 'challenger', phase: 'critique', traceId: invocationId, correlationId: invocationId,
-      requested: { provider, model, family }, route: ledger, billingAccountId: 'pilot', reservedAt: '2026-12-08T00:00:00Z' } };
-  let settled = false;
-  const store = new PilotCriticStore(broker((sql, parameters) => {
-    if (sql.startsWith('SELECT c.*')) return row.dispatch_state === 'absent' && parameters?.[3] !== invocationId
-      ? { rows: [], rowCount: 0 } : { rows: [row], rowCount: 1 };
-    if (sql.startsWith('SELECT body FROM v2.usage_reservations')) return { rows: [{ body: row.invocation }], rowCount: 1 };
-    if (sql.startsWith('SELECT body FROM v2.usage_ledger')) return { rows: [], rowCount: 0 };
-    if (sql.includes('INSERT INTO v2.usage_ledger')) {
-      assert.ok(parameters?.some(value => typeof value === 'object' && value && 'outcome' in value && value.outcome === 'failed'));
-      settled = true;
-    }
-    if (sql.includes("SET dispatch_state='absent'")) {
-      assert.match(sql, /SET dispatch_state='absent'\s+WHERE/u);
-      assert.equal(settled, true);
-      row.dispatch_state = 'absent';
-    }
-    return { rows: [], rowCount: 1 };
-  }), context, path, 1, planDigest, encryption, keyId);
-  assert.deepEqual(await store.readback(binding, invocationId), { kind: 'unavailable', reason: 'provider_unavailable' });
-  assert.deepEqual(await store.readback(binding), { kind: 'missing' });
-});
-
+for (const deniedStart of [false, true]) {
+  void test(deniedStart ? '#415/A-04 readback preserves pilot_critic_start_fence'
+    : 'authenticated critic never-started readback settles and retires the attempt', async () => {
+    const bytes = Buffer.from(canonicalize(1, { output: null, neverStarted: true, ...(deniedStart && { startFenceDenied: true }),
+      receipt: { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } } }));
+    const digest = sha256(bytes);
+    const invocationId = binding.invocationId;
+    const ciphertext = await encryption.seal(keyId, bytes, { scope: path.scope, brainId: 'reasoning-readback', reference: {
+      evidenceId: canonicalDigest({ scope: path.scope, goalId: path.goalId, invocation: invocationId }), revision: 1, digest,
+    } });
+    const { provider, model, family, ledger } = ROUTES.challenger;
+    const row = { ...criticRow(), lease_closed: true, observation: { keyId, digest, ciphertext: ciphertext.toString('base64') },
+      invocation: { version: 1, invocationId, scope: path.scope, costCenterId: 'pilot', brainId: null, issueId: '332',
+        work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId },
+        agentRole: 'challenger', phase: 'critique', traceId: invocationId, correlationId: invocationId,
+        requested: { provider, model, family }, route: ledger, billingAccountId: 'pilot', reservedAt: '2026-12-08T00:00:00Z' } };
+    let settled: unknown;
+    const db = broker((sql, parameters) => {
+      if (sql.startsWith('SELECT c.*')) return row.dispatch_state === 'absent' && parameters?.[3] !== invocationId
+        ? { rows: [], rowCount: 0 } : { rows: [row], rowCount: 1 };
+      if (sql.startsWith('SELECT body FROM v2.usage_reservations')) return { rows: [{ body: row.invocation }], rowCount: 1 };
+      if (sql.startsWith('SELECT body FROM v2.usage_ledger')) return { rows: settled ? [{ body: settled }] : [], rowCount: settled ? 1 : 0 };
+      if (sql.includes('INSERT INTO v2.usage_ledger')) {
+        settled = parameters?.find(value => typeof value === 'object' && value && 'outcome' in value && value.outcome === 'failed');
+        assert.ok(settled);
+      }
+      if (sql.startsWith('SELECT v2.retire_pilot_critic')) {
+        assert.deepEqual(parameters, [scopeKey(path.scope), path.goalId, invocationId, bytes.toString('utf8')]);
+        assert.ok(settled);
+        assert.equal(deniedStart, false);
+        row.dispatch_state = 'absent';
+        return { rows: [{ retired: true }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 1 };
+    });
+    const store = new PilotCriticStore(db, context, path, 1, planDigest, encryption, keyId, () => Promise.resolve(db));
+    const result = deniedStart ? { kind: 'invalid_input', code: 'pilot_critic_start_fence' }
+      : { kind: 'unavailable', reason: 'provider_unavailable' };
+    assert.deepEqual(await store.readback(binding, invocationId), result);
+    assert.deepEqual(await store.readback(binding), deniedStart ? result : { kind: 'missing' });
+    assert.equal(row.dispatch_state, deniedStart ? 'dispatched' : 'absent');
+  });
+}
 
 void test('checkpoint read rejects a restored snapshot without its committed planner source', async () => {
   const alias = 'pilot-run';

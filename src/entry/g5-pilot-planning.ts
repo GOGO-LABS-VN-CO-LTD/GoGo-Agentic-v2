@@ -540,7 +540,8 @@ export function composePilotPlanning(host: PilotPlanningHost,
           infrastructure: false, securitySensitive: false, skillDigest: options.skillDigest };
         if (options.critic) {
           const { broker, gate, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
-          const store = new PilotCriticStore(broker, context, path, request.revision, candidate.digest, options.encryption, options.keyId);
+          const store = new PilotCriticStore(broker, context, path, request.revision, candidate.digest, options.encryption, options.keyId,
+            host.criticReadback);
           await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({
             path, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,

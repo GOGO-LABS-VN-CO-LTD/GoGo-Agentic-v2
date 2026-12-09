@@ -3,12 +3,27 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { integrationShards } from '../../tools/ci-shards.ts';
-import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { observeSuite } from '../../tools/trusted-admission/gate.ts';
+import { requireObservation } from '../../tools/trusted-admission/verify.ts';
+import { policySchema, protectedCaseLabel } from '../../tools/trusted-admission/contract.ts';
 
 const root = new URL('../../', import.meta.url);
 const { scripts } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8')) as {
   scripts: Record<string, string>;
 };
+
+const authorityCases = {
+  a: [
+    '#415/A-01 dispatched pilot turns keep their slot',
+    '#415/A-04 authenticated pre-start readback controls critic retirement',
+  ],
+  b: [
+    '#415/A-02 Owner quarantine resolution requires trusted proof',
+    '#415/A-03 publication requires a bound publisher',
+    '#415/A-05 abandon decision belongs to its Owner command',
+    '#415/A-06 publication evidence requires the independent reader',
+  ],
+} as const;
 
 const slotACases = [
   '#244 PG17 blank runtime commission and read-only doctor',
@@ -22,6 +37,7 @@ const slotACases = [
   '#288 G5 publication via worker entry and Owner CLI: revoke-during-pull',
 ];
 const slotBCases = [
+  ...authorityCases.b,
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
   '#288 G5 publication via worker entry and Owner CLI: read-after-push',
@@ -87,7 +103,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b', b, 'PostgreSQL G5 cancellation and publication', 20, slotBCases],
+    ['b', b, 'PostgreSQL G5 cancellation and publication', 24, slotBCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix}`;
@@ -107,7 +123,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     for (const name of names) observedG5Cases.add(name);
   }
 
-  assert.equal(observedG5Cases.size, 25);
+  assert.equal(observedG5Cases.size, 29);
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
   const bEntry = b.split(' ').at(-1);
@@ -139,4 +155,38 @@ void test('Checkpoint cases run once in PostgreSQL A with matching trusted-admis
     return cases.filter(name => labels.some(label => label === name)).map(name => [name, shard.name]);
   });
   assert.deepEqual(registrations, labels.map(label => [label, 'integration-postgres-a']));
+});
+
+void test('#415 requires every authority case in exactly one PostgreSQL slot', () => {
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
+  const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
+    const file = scripts[shard.script]?.split(' ').at(-1);
+    assert.ok(file);
+    return [...readFileSync(new URL(file, root), 'utf8').matchAll(/await t\.test\('(#415\/[^']+)'/g)]
+      .map(([, label]) => [label, shard.name]);
+  });
+  assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>
+    labels.map(label => [label, `integration-postgres-${slot}`])));
+  for (const [slot, cases] of Object.entries(authorityCases)) {
+    const gate = policy.roster.find(entry => entry.slot === `integration-postgres-${slot}`);
+    const shard = integrationShards.find(entry => entry.name === gate?.slot);
+    assert.ok(gate?.kind === 'tap' && shard?.kind === 'postgres');
+    assert.deepEqual(gate.requiredCases, cases);
+    assert.deepEqual('requiredCases' in shard && shard.requiredCases, cases);
+    assert.equal(gate.minimum, shard.minimum);
+    const names = [...cases, ...Array.from({ length: gate.minimum - cases.length }, (_, i) => `other case ${i}`)];
+    const tap = (labels: string[], skipped = 0) => [
+      `# Subtest: ${gate.title}`,
+      ...labels.map((label, index) => `    ok ${index + 1} - ${label}`),
+      `    1..${labels.length}`, `ok 1 - ${gate.title}`, `# tests ${labels.length + 1}`,
+      '# fail 0', `# skipped ${skipped}`, '# todo 0',
+    ].join('\n');
+    requireObservation(observeSuite(gate, tap(names)), gate);
+    for (const label of cases) {
+      assert.equal(protectedCaseLabel(gate.slot, label), label);
+      const changed = (replacement: string) => names.map(name => name === label ? replacement : name);
+      assert.throws(() => requireObservation(observeSuite(gate, tap(changed('extra passing case'))), gate), /Suite observation/u);
+      assert.throws(() => observeSuite(gate, tap(changed(label + ' # SKIP'), 1)), /skipped/u);
+    }
+  }
 });

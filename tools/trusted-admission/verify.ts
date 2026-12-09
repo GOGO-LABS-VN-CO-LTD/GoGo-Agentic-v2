@@ -41,7 +41,8 @@ export function requireObservation(observation: Proof['observation'], gate: Gate
         observation.directPassed >= gate.minimum && observation.tests >= observation.directPassed;
     if (observation.title !== gate.title || (observation.minimum !== undefined && observation.minimum !== gate.minimum) ||
         !validCount || observation.failed !== 0 || observation.skipped !== 0 || observation.todo !== 0 ||
-        observation.requiredCase !== gate.requiredCase) {
+        observation.requiredCase !== gate.requiredCase ||
+        JSON.stringify(observation.requiredCases) !== JSON.stringify(gate.requiredCases)) {
       throw new Error(`Suite observation did not satisfy the policy for ${gate.slot}`);
     }
   }

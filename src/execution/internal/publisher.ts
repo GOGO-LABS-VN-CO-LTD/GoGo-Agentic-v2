@@ -136,7 +136,7 @@ export class SandboxPublisher {
     leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     cancellation?: ReturnType<typeof attemptCancellation>;
-    logical?: { runId: string; requestId: string; planDigest: string; approvedInputDigest: string };
+    logical?: { runId: string; requestId: string; planDigest: string; approvedInputDigest: string; approvalPolicyVersion: string };
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean };
   }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
@@ -154,6 +154,16 @@ export class SandboxPublisher {
     const delivery = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, key, attemptId];
     const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)';
     const logicalIntent = logical && publishIntentDigest(write, target, logical.planDigest, logical.approvedInputDigest);
+    const writeEffect = async (sql: Sql, kind: 'push' | 'pull', sha: string, dispatch: boolean) => {
+      if (!logical || !logicalIntent) return false;
+      const targetDigest = canonicalDigest({ repositoryId: target.repositoryId, ref,
+        ...(kind === 'pull' && { base: write.baseRef }) });
+      const { rows: [result] } = await sql.query(
+        'SELECT v2.write_g5_publish_effect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) AS written',
+        [...delivery, logical.requestId, intent, sha, write, target, logical.runId, kind, targetDigest,
+          logicalIntent, logical.approvedInputDigest, logical.approvalPolicyVersion, dispatch]);
+      return result?.written === true;
+    };
     const ownLedgerKey = publishDeliveryKey(key, attemptId);
     const historical = this.#read(key);
     const carried = logical && (await runSql(sql => sql.query(`SELECT s.successor_lease_epoch,a.attempt_id,a.local_intent,
@@ -515,20 +525,8 @@ export class SandboxPublisher {
           (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
           VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,$11)`, [...delivery, body, binding.leaseId, binding.leaseEpoch, Boolean(cancellation)]);
         if (logical && logicalIntent) {
-          for (const effectKind of adoptedHead ? ['pull'] : ['push', 'pull']) {
-            const targetDigest = canonicalDigest({ repositoryId: target.repositoryId, ref,
-              ...(effectKind === 'pull' && { base: write.baseRef }) });
-            const fields = [delivery[0], path.goalId, logical.runId, path.taskId, effectKind, targetDigest];
-            await sql.query(`INSERT INTO v2.g5_logical_publish_effects
-              (scope_id,goal_id,logical_run_id,task_id,effect_kind,target_digest,intent_digest)
-              VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [...fields, logicalIntent]);
-            const bound = await sql.query(`SELECT 1 FROM v2.g5_logical_publish_effects
-              WHERE (scope_id,goal_id,logical_run_id,task_id,effect_kind,target_digest,intent_digest)=($1,$2,$3,$4,$5,$6,$7)`,
-            [...fields, logicalIntent]);
-            if (bound.rowCount !== 1) throw new Error('publish_key_conflict');
-            await sql.query(`INSERT INTO v2.g5_publish_effect_deliveries
-              (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,logical_run_id,effect_kind,target_digest,intent_digest)
-              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [...delivery, logical.runId, effectKind, targetDigest, logicalIntent]);
+          for (const effectKind of adoptedHead ? ['pull'] as const : ['push', 'pull'] as const) {
+            if (!await writeEffect(sql, effectKind, work.sha, false)) throw new Error('publish_key_conflict');
           }
         }
         return work;
@@ -580,7 +578,7 @@ export class SandboxPublisher {
         }
         const saved = store.read(binding, attemptId);
         store.assertEvidence(binding, saved.evidenceRef, current.stop);
-        if (cancellation) {
+        if (cancellation && !logical) {
           const marker = await sql.query(`INSERT INTO v2.g5_publish_dispatches
             (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
             ON CONFLICT DO NOTHING`, delivery);
@@ -589,16 +587,7 @@ export class SandboxPublisher {
         }
         await assertApproval(sql);
         await guard.assertHeld();
-        if (logical) {
-          const marker = await sql.query(`INSERT INTO v2.g5_publish_effect_dispatches
-            (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,effect_kind)
-            SELECT scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,effect_kind
-              FROM v2.g5_publish_effect_deliveries
-            WHERE ${deliveryKey} AND effect_kind=$8
-            ON CONFLICT DO NOTHING`, [...delivery, step]);
-          if (marker.rowCount !== 1 && (await sql.query(`SELECT 1 FROM v2.g5_publish_effect_deliveries
-            WHERE ${deliveryKey}`, delivery)).rowCount) return false;
-        }
+        if (logical && !await writeEffect(sql, step, current.sha, true)) return false;
         // A failed PostgreSQL commit burns the SQLite marker. Only a successful commit authorizes I/O.
         const column = step === 'push' ? 'push_dispatched' : 'pull_dispatched';
         return this.#ledger(db => db.prepare(`UPDATE g5_publish SET ${column}=1 WHERE key=? AND ${column}=0`).run(ledgerKey).changes === 1);

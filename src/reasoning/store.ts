@@ -740,7 +740,8 @@ type PilotCriticObservation = z.infer<typeof PilotCriticObservation>;
 export class PilotCriticStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
     private readonly path: PlanPath, private readonly sequence: number, private readonly planDigest: string,
-    private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
+    private readonly encryption: ArtifactEncryption, private readonly keyId: string,
+    private readonly controlReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
     return this.broker.run(this.context, { purpose: 'reason', action: 'read' }, work);
@@ -836,7 +837,9 @@ export class PilotCriticStore {
     }
     const served = providerVerifiedModel(receipt);
     const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
-    return this.#run(async sql => {
+    const retire = neverStarted && !startFenceDenied && snapshot.dispatch_state !== 'absent';
+    const broker = retire ? await this.controlReadback?.() ?? deny('critique_readback_mismatch') : this.broker;
+    return broker.run(this.context, { purpose: 'reason', action: 'read' }, async sql => {
       const row = await rowFor(sql, invocationId, true);
       if (row?.invocation_id !== invocationId || canonicalDigest(row.observation) !== canonicalDigest(stored)) {
         return deny('critique_readback_mismatch');
@@ -856,10 +859,9 @@ export class PilotCriticStore {
       })) return deny('critique_readback_mismatch');
       if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
       if (neverStarted && row.dispatch_state !== 'absent') {
-        const retired = await sql.query(`UPDATE v2.pilot_critic_turns
-          SET dispatch_state='absent'
-          WHERE (scope_id,invocation_id)=($1,$2)`, [goalKey(this.path)[0], invocationId]);
-        if (retired.rowCount !== 1) return deny('critique_readback_mismatch');
+        const { rows: [result] } = await sql.query('SELECT v2.retire_pilot_critic($1,$2,$3,$4) AS retired',
+          [...goalKey(this.path), invocationId, Buffer.from(bytes).toString('utf8')]);
+        if (result?.retired !== true) return deny('critique_readback_mismatch');
       }
       if (neverStarted && !attemptId) return { kind: 'missing' as const };
       if (!exact) return { kind: 'unavailable' as const, reason: receipt.raw.source === 'claude_result'

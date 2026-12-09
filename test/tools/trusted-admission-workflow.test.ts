@@ -491,7 +491,7 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
             ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap())
             : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
-            requiredCase: gate.requiredCase };
+            requiredCase: gate.requiredCase, requiredCases: gate.requiredCases };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
           executor: { runId: run.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
           slot: gate.slot, checkRunId, measuredSha: candidate, observation,

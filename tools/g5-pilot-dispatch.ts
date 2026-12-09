@@ -15,7 +15,7 @@ import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, DomainDenial, EvidenceRefSchema, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
-import { listOpenQuarantines, openPublishQuarantine, rejectedPublishDelivery, QuarantineProofSchema, QuarantineResolutionDenied, readQuarantineResolution, resolvePublishQuarantine } from '../src/execution/internal/publish-quarantine.ts';
+import { listOpenQuarantines, rejectedPublishDelivery, QuarantineProofSchema, QuarantineResolutionDenied, readQuarantineResolution, resolvePublishQuarantine } from '../src/execution/internal/publish-quarantine.ts';
 import type { QuarantineCommand } from '../src/execution/internal/publish-quarantine.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, lockGoal, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
@@ -129,7 +129,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
-  // adopt-readback is the read-only half of quarantine-adopt. It has no CLI arity and is reached only from that verb.
+  // The internal adoption reader persists remote evidence before the Owner makes a decision.
   const readback = verb === 'receipt' || verb === 'reconcile' || verb === 'adopt-readback';
   const handover = verb === 'handover' || verb === 'status';
   const attemptVerb = ['export', 'attest', 'attest-export', 'attest-import'].includes(verb ?? '') || readback || handover;
@@ -251,6 +251,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       brief: brief!,
       builderGrants: [agentGrant, makeGrant('dispatch', 'repository', brief!.repositoryId)],
       readExecutionRoute,
+      criticReadback: controlBroker,
       briefCurrent: () => {
         const current = inspectRepository(settings.repository, 'refs/heads/main');
         return Promise.resolve(current.repositoryId === brief!.repositoryId && current.baseOid === brief!.baseSha);
@@ -372,7 +373,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
               WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
                 (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
                 AND c.disposition='stopped_for_successor')))
-          OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id)=($1,$2) AND ${openPublishQuarantine})
+          OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id)=($1,$2) AND v2.g5_quarantine_fenced(q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest))
           OR ($6 AND (EXISTS (
             SELECT 1 FROM v2.scheduler_claims c LEFT JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
             WHERE (c.scope_id,c.goal_id,c.plan_id,c.plan_digest,c.approval_id)=($1,$2,$3,$4,$5)
@@ -440,8 +441,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         if (control.kind === 'abandon') {
           if (!reason || control.reason.evidenceId !== commandId || control.reason.digest !== canonicalDigest(reason)
               || control.reason.revision !== 1) return false;
-          await sql.query(`INSERT INTO v2.g5_abandon_decisions (scope_id,goal_id,command_id,reason_digest,reason)
-            VALUES ($1,$2,$3,$4,$5)`, [...goalKey(path), commandId, control.reason.digest, reason]);
+          const request = await ingressRequest({ grant: runtime.grant }, context, 'goal.control.owner',
+            goalResource(target), executionRead.purpose, { correlationId: commandId });
+          if (!request.grant) return false;
+          const { grantId, revision, revokeEpoch } = request.grant;
+          await sql.query('SELECT v2.record_g5_abandon($1,$2,$3,$4,$5,$6,$7,$8)',
+            [...goalKey(path), commandId, reason, control.reason.digest, grantId, revision, revokeEpoch]);
         }
         return true;
       },
@@ -500,7 +505,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     requirePilot(current.plan && planDigest(current.plan) === digest.parse(reviewId), 'pilot_queue_binding');
     const goal = [scopeKey(path.scope), path.goalId] as const;
     const ownerRun = async <T>(work: (sql: Sql) => Promise<T>) => {
-      try { return await actor.broker.transactions.run(actor.context, executionRead, work); }
+      try { return await (await controlBroker()).run(actor.context, executionRead, work); }
       catch (error) {
         if (error instanceof QuarantineResolutionDenied) throw new PilotBlocked(error.reason, { cause: error });
         if (error instanceof PolicyDenied) throw new PilotBlocked('quarantine_owner_denied', { cause: error });
@@ -515,7 +520,18 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       runPilotDispatch(config, host, [step, path.goalId, reviewId!, confirmation, id.parse(args[7])]);
     // A crash after the resolution commits leaves the delivery quarantined. The resubmitted command finishes it.
     const confirmAdoption = async () => { if (adopt) await attempt('reconcile'); };
-    const replayed = await ownerRun(sql => readQuarantineResolution(sql, actor.context, command));
+    const request = await ingressRequest({ grant: runtime.grant }, actor.context, 'goal.control.owner', goalResource(path),
+      'execution', { correlationId: command.commandId });
+    requirePilot(request.grant, 'quarantine_control_grant');
+    const grant = request.grant;
+    const ownerGate = new PolicyGate(actor.broker, () => { throw new PilotBlocked('policy_receipt_unavailable'); });
+    const authorized = <T>(work: (sql: Sql) => Promise<T>) => ownerRun(async sql => {
+      await ownerGate.checkIn(sql, actor.context, request, { kind: 'explain' }, {
+        load: async () => ({ goalOwner: (await readGoalOwner(sql, path)).owner }),
+      });
+      return work(sql);
+    });
+    const replayed = await authorized(sql => readQuarantineResolution(sql, actor.context, command));
     if (replayed) {
       await confirmAdoption();
       return replayed;
@@ -527,16 +543,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }) : undefined;
     const proven = QuarantineProofSchema.safeParse(proof).data;
     requirePilot(!adopt || proven, 'quarantine_adopt_unproven');
-    const request = await ingressRequest({ grant: runtime.grant }, actor.context, 'goal.control.owner', goalResource(path),
-      'execution', { correlationId: command.commandId });
-    const ownerGate = new PolicyGate(actor.broker, () => { throw new PilotBlocked('policy_receipt_unavailable'); });
-    const resolved = await ownerRun(async sql => {
-      await ownerGate.checkIn(sql, actor.context, request, { kind: 'explain' }, {
-        load: async () => ({ goalOwner: (await readGoalOwner(sql, path)).owner }),
-      });
-      requirePilot(request.grant, 'quarantine_control_grant');
-      return resolvePublishQuarantine(sql, actor.context, command, request.grant, proven);
-    });
+    const resolved = await authorized(sql => resolvePublishQuarantine(sql, actor.context, command, grant, proven));
     await confirmAdoption();
     return resolved;
   }
@@ -631,12 +638,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
           return { ...receipt, ref };
         }
-        if (verb === 'adopt-readback') {
-          const quarantined = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true, true));
-          return permitted('remote_readback', () => observeAdoption(settings, previous, pilotTarget, quarantined, readRemote));
-        }
         const recordObservation = async (work: (sql: Sql) => Promise<void>) =>
           (await controlBroker()).run(context, executionRead, work);
+        if (verb === 'adopt-readback') {
+          const quarantined = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true, true));
+          return permitted('remote_readback', () => observeAdoption(settings, previous, pilotTarget, quarantined, readRemote, recordObservation));
+        }
         const evidence = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true))
           .catch((error: unknown) => {
             if (error instanceof PilotBlocked && error.message === 'publish_ledger_receipt') return undefined;

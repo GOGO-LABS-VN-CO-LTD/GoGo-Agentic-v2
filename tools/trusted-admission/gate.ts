@@ -8,6 +8,7 @@ import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervis
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, git } from './github.ts';
+import { observeTemporalPilot, temporalPilotSlot } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
@@ -134,6 +135,10 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
 
 export function observeSuite(gate: Gate, tap: string): Observation {
   if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
+  if (gate.slot === temporalPilotSlot) {
+    return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+      suiteCount: 0, suitePassed: false, ...observeTemporalPilot(tap, gate.minimum) };
+  }
   const lines = tap.split(/\r?\n/);
   const summary = (field: string) => {
     const matches = lines.flatMap(line => {
@@ -226,14 +231,15 @@ export function captureGuestTap(directory: string, timeout = guestTimeout): stri
   return captureGuestTapBuffer(directory, timeout).toString('utf8');
 }
 
-function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffer {
+export function captureGuestTapBuffer(directory: string, timeout = guestTimeout,
+  reportBootFailure?: (exitStatus: number | null, stderr: string) => void): Buffer {
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > guestTimeout) {
     throw new RangeError(`Guest timeout must be an integer between 1 and ${guestTimeout} ms`);
   }
   // The untrusted TAP port reaches a bounded host pipe and never opens a host file.
   const options: SpawnSyncOptionsWithBufferEncoding = {
     cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout,
-    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', reportBootFailure ? 'pipe' : 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
   };
   const started = performance.now();
   const result = spawnSync('qemu-system-x86_64', [
@@ -254,6 +260,12 @@ function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffe
   else outcome = exitStatus === 0 ? 'success' : 'nonzero-exit';
   console.error(`Admission QEMU: outcome=${outcome} qemuElapsedMs=${qemuElapsedMs} exitStatus=${exitStatus} signal=${signal}`);
 
+  if (reportBootFailure && outcome !== 'success') {
+    // Keep the CI diagnostic on one line and strip terminal control and Unicode formatting codes.
+    const stderr = result.stderr?.toString('utf8').replace(/[\r\n\u2028\u2029]+/g, ' ')
+      .replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 512) ?? '';
+    reportBootFailure(exitStatus, stderr);
+  }
   if (errorCode === 'ENOBUFS') {
     throw new Error('Guest TAP exceeded the receipt limit');
   }
@@ -271,9 +283,11 @@ export interface GuestInput {
 }
 export interface GuestHost {
   slotParent?: string;
+  hostBudget?: { remainingMs: number };
+  qemuBudget?: { remainingMs: number };
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
-  boot(directory: string): Buffer | string;
-  /** Clock for the shared host deadline; tests inject one. Defaults to Date.now. */
+  boot(directory: string, timeout?: number): Buffer | string;
+  /** Monotonic millisecond clock for shared budgets; tests inject one. */
   now?(): number;
 }
 
@@ -298,15 +312,25 @@ export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost =
 }
 
 function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
+  const now = () => host.now?.() ?? Math.floor(performance.now());
+  const started = now();
+  const shared = host.hostBudget;
+  const qemuBudget = host.qemuBudget;
+  if (shared && shared.remainingMs <= 0) throw new Error('Admission guest host deadline exceeded');
+  const bootTimeout = Math.min(guestTimeout, qemuBudget?.remainingMs ?? guestTimeout);
+  if (bootTimeout <= 0) throw new Error('Admission guest QEMU deadline exceeded');
   const directory = mkdtempSync(join(host.slotParent ?? tmpdir(), 'admission-guest-'));
-  const now = () => host.now?.() ?? Date.now();
   let hostLeft = hostTimeout;
+  let bootMs = 0;
+  const sharedLeft = () => shared ? shared.remainingMs - Math.max(0, now() - started) : Infinity;
   const runHost = (tool: string, args: string[]) => {
-    if (hostLeft <= 0) throw new Error('Admission guest host deadline exceeded');
-    const started = now();
-    try { return host.run(tool, args, { cwd: directory, timeout: hostLeft }); }
-    finally { hostLeft -= Math.max(0, now() - started); }
+    const timeout = Math.min(hostLeft, sharedLeft());
+    if (timeout <= 0) throw new Error('Admission guest host deadline exceeded');
+    const commandStarted = now();
+    try { return host.run(tool, args, { cwd: directory, timeout }); }
+    finally { hostLeft -= Math.max(0, now() - commandStarted); }
   };
+  let result: { status: string; tap: ReturnType<GuestHost['boot']> };
   try {
     const seed = join(directory, 'seed');
     mkdirSync(seed);
@@ -318,9 +342,11 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);
-    // The download keeps its own limit and does not draw on the shared host deadline.
-    host.run('curl', ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
-      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url], { cwd: directory, timeout: downloadTimeout });
+    const download = ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
+      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url];
+    // Self-acceptance links a local image. Per-PR admission downloads it under a separate timeout.
+    if (shared) runHost('curl', download);
+    else host.run('curl', download, { cwd: directory, timeout: downloadTimeout });
     if (runHost('sha256sum', ['guest.qcow2']).toString().split(/\s/, 1)[0] !== image.sha256) {
       throw new Error('Admission guest image digest mismatch');
     }
@@ -330,11 +356,22 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
       throw new Error('Guest image must be self-contained');
     }
     chmodSync(join(directory, 'guest.qcow2'), 0o400);
-    const tap = host.boot(directory);
-    return { status: boundedText(join(directory, 'status'), 512), tap };
+    if (sharedLeft() <= 0) throw new Error('Admission guest host deadline exceeded');
+    const bootStarted = now();
+    let tap: ReturnType<GuestHost['boot']>;
+    try { tap = host.boot(directory, bootTimeout); }
+    finally {
+      bootMs = Math.max(0, now() - bootStarted);
+      if (qemuBudget) qemuBudget.remainingMs -= bootMs;
+    }
+    if (qemuBudget && qemuBudget.remainingMs < 0) throw new Error('Admission guest QEMU deadline exceeded');
+    result = { status: boundedText(join(directory, 'status'), 512), tap };
   } finally {
     rmSync(directory, { recursive: true, force: true });
+    if (shared) shared.remainingMs -= Math.max(0, now() - started - bootMs);
   }
+  if (shared && shared.remainingMs <= 0) throw new Error('Admission guest host deadline exceeded');
+  return result;
 }
 
 function preparePack(request: RequestManifest) {

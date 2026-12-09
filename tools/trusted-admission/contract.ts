@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { temporalPilotCases, temporalPilotSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -74,33 +75,23 @@ export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
 const caseLabels = {
+  'integration-postgres-a': ['#381 pilot checkpoint keeps legacy turn refs through attempt migration'],
   'integration-postgres-b': [
     ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
       .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
     ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
       .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
   ],
+  'integration-postgres-c': [
+    ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
+    '#372 G5 pilot launcher manifests bind each run to its G3 window',
+  ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
     '#244 Temporal schema resume and frontend readiness',
-    '#245 G5 approved pilot task reaches durable dispatchability',
-    '#327 production dispatch preload keeps the off-host attempt bound through replay',
-    'F-06 G5 exported manifest denies out-of-scope workload changes',
-    'G5 worker proof is denied on an upgraded deployment before explicit commission',
     'owner cancellation immediately after the first workflow projection reaches cancelled',
-    ...[
-      'prepare binds a loopback planner settlement before critique',
-      'Owner approval rejects a revoked planner grant snapshot',
-      'restart retains an ambiguous planner reservation without a second call',
-      'rejects a different served model before candidate custody',
-      'credential and switch refusals happen before provider start',
-      'restart settles a retained authenticated planner response once',
-    ].map(name => `#331 G5 ${name}`),
-    ...[
-      'closed', 'pass', 'wrong-model', 'lost', 'busy', 'grant', 'evidence', 'kill', 'objection', 'publish',
-      'deadline', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
-    ].map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
   ],
+  [temporalPilotSlot]: [...temporalPilotCases],
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
@@ -112,7 +103,11 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
-  'integration-temporal-lifecycle': ['temporal.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
+  'integration-temporal-lifecycle': ['temporal.test.ts'],
+  [temporalPilotSlot]: [
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+  ],
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],
   'integration-temporal-br20': ['br20-stock.test.ts'],

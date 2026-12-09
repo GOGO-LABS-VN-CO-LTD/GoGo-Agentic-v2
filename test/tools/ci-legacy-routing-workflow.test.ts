@@ -277,8 +277,10 @@ function fixture(directory: string) {
   const head = () => git('rev-parse', 'HEAD');
   const tree = (sha: string) => git('rev-parse', `${sha}^{tree}`);
   mkdirSync(join(directory, 'src'));
-  mkdirSync(join(directory, 'tools'));
-  for (const tool of ['ci-scope.ts', 'ci-shards.ts']) copyFileSync(new URL(`tools/${tool}`, root), join(directory, 'tools', tool));
+  mkdirSync(join(directory, 'tools', 'trusted-admission'), { recursive: true });
+  for (const tool of ['ci-scope.ts', 'ci-shards.ts', 'trusted-admission/temporal-pilot.ts']) {
+    copyFileSync(new URL(`tools/${tool}`, root), join(directory, 'tools', tool));
+  }
   const source = join(directory, 'src', 'source.ts');
   writeFileSync(source, 'export const value = 1;\n');
   git('add', '.');

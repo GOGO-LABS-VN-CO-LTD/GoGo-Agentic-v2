@@ -30,6 +30,28 @@ export const hostGateLayouts: readonly (readonly string[])[] = [
   ['Set up job', 'Set up runner', suiteCheckoutStep, suiteNodeStep, suiteKvmStep, hostGateName],
 ];
 
+/** A matching host gate prefix can be incomplete while GitHub updates the Jobs API. */
+function hostGateReadiness(job: Pick<Job, 'steps'>): number | null {
+  const invalid = () => new Error('Missing successful host gate');
+  const steps = new Map(job.steps.map(step => [step.number, step]));
+  const gates = job.steps.filter(step => step.name === hostGateName);
+  if (steps.size !== job.steps.length || gates.length > 1) throw invalid();
+  const layout = hostGateLayouts.find(names => (gates.length === 0 || gates[0]?.number === names.length) &&
+    names.every((name, index) => !steps.has(index + 1) || steps.get(index + 1)?.name === name));
+  if (!layout) throw invalid();
+
+  let pending = false;
+  for (let number = 1; number <= layout.length; number++) {
+    const step = steps.get(number);
+    if (!step || (step.conclusion === null && ['queued', 'pending', 'in_progress', 'waiting'].includes(step.status))) {
+      pending = true;
+    } else if (step.status !== 'completed' || step.conclusion !== 'success') {
+      throw invalid();
+    }
+  }
+  return pending ? null : layout.length;
+}
+
 /** Number of the suite host gate step with the expected conclusion. Earlier steps must succeed. */
 export function hostGateStep(job: Pick<Job, 'steps'>, conclusion: 'success' | 'failure' = 'success'): number {
   const numbers = job.steps.map(step => step.number);
@@ -352,14 +374,28 @@ function readGateRecords(gh: GitHub, run: Run, request: RequestManifest,
   return Promise.all(slotsFor(request).map(slot => readGateRecord(gh, run, request, requestArtifact, slot)));
 }
 
-/** The one suite job named for this slot, its successful host gate, and nothing else of the attempt. */
-export function gateJob(jobs: Job[], job: Job | undefined, slot: string): { job: Job; gateStep: number } {
+/** The one suite job named for this slot, its host gate, and nothing else of the attempt. */
+export function gateJob(jobs: Job[], job: Job | undefined, slot: string): { job: Job; gateStep: number };
+export function gateJob(jobs: Job[], job: Job | undefined, slot: string, poll: true): { job: Job; gateStep: number | null };
+export function gateJob(jobs: Job[], job: Job | undefined, slot: string, poll = false) {
   if (!job) throw new Error('Missing successful host gate');
   const named = suiteJobs(jobs, slot);
   if (job.name !== `Admission / ${slot}` || named.length !== 1 || named[0]?.id !== job.id) {
     throw new Error('Executor gate artifact binding mismatch');
   }
-  return { job, gateStep: hostGateStep(job) };
+  return { job, gateStep: poll ? hostGateReadiness(job) : hostGateStep(job) };
+}
+
+async function collectGateJobs(gh: GitHub, run: Run, coordinator: number, records: JobRecord[]) {
+  const ids = [coordinator, ...records.map(record => record.checkRunId)];
+  for (const delay of [0, 1000, 2000, 4000, 8000]) {
+    if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay));
+    const snapshot = await gh.jobs(run);
+    const bound = bindJobs(checksApi(gh), run, snapshot, ids);
+    const gates = records.map(record => gateJob(snapshot, bound.get(record.checkRunId), record.slot, true));
+    if (gates.every((gate): gate is { job: Job; gateStep: number } => gate.gateStep !== null)) return gates;
+  }
+  throw new Error('Missing successful host gate');
 }
 
 function verifyGateRecord(record: JobRecord, request: RequestManifest) {
@@ -385,19 +421,21 @@ async function collect(gh: GitHub, directory: string) {
   if (request.controller.attempt !== parent.run_attempt) throw new Error('Controller attempt changed');
   const run = await gh.run(execution.runId);
   observedProducer(run, await workflow(gh, executorFile, revision), gh.context.id, 'workflow_run');
-  if (run.run_attempt !== 1 || execution.attempt !== 1) throw new Error('Executor requires a fresh controller request');
+  if (run.id !== execution.runId || run.run_attempt !== 1 || execution.attempt !== 1) {
+    throw new Error('Executor requires a fresh controller request');
+  }
 
   const records = await readGateRecords(gh, run, request, payload.artifact);
   const coordinator = numericId.parse(Number(process.env.ADMISSION_PLAN_CHECK_RUN_ID));
-  const attemptJobs = await gh.jobs(run);
-  const jobs = bindJobs(checksApi(gh), run, attemptJobs, [coordinator, ...records.map(record => record.checkRunId)]);
+  const measuredRecords = records.map(record => verifyGateRecord(record, request));
+  const gates = await collectGateJobs(gh, run, coordinator, records);
   const coordinatorCheckRunIds = [coordinator, ownCheckRun()];
   const policy = z.object({ gateVersion: numericId }).parse(
     JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
   const proofs: ResultManifest['proofs'] = [];
-  for (const record of records) {
-    const { job, gateStep } = gateJob(attemptJobs, jobs.get(record.checkRunId), record.slot);
-    const measured = verifyGateRecord(record, request);
+  for (const [index, record] of records.entries()) {
+    const { job, gateStep } = gates[index]!;
+    const measured = measuredRecords[index];
     if (!measured) {
       coordinatorCheckRunIds.push(record.checkRunId);
       continue;
@@ -481,10 +519,9 @@ export async function verifyExecution(gh: GitHub, revision: string, executorRunI
 }
 
 // Optional evidence can enrich a denial only through the authenticated failed attempt and its Jobs API.
-async function readGuestFailure(gh: GitHub, run: Run, request: RequestManifest,
+async function readGuestFailure(gh: GitHub, run: Run, request: RequestManifest, jobs: Job[],
   requestArtifact: Evidence['request']['artifact'],
 ): Promise<GuestFailure | undefined> {
-  const jobs = await gh.jobs(run);
   if (new Set(jobs.map(job => job.id)).size !== jobs.length ||
       new Set(jobs.map(job => job.check_run_url)).size !== jobs.length) return undefined;
   for (const gate of request.roster) {
@@ -537,8 +574,12 @@ export async function executionSubject(gh: GitHub, revision: string,
       const subject = requestSubject(request);
       if (run.conclusion !== 'failure') return subject;
       const executor = { runId: run.id, attempt: run.run_attempt };
-      const guestFailure = await readGuestFailure(failureReads(), run, request, payload.artifact).catch(() => undefined);
-      return { ...subject, executor, ...(guestFailure ? { guestFailure } : {}) };
+      const reads = failureReads();
+      // Missing optional job evidence must still publish a denial for the bound subject.
+      const jobs = await reads.jobs(run).catch(() => []);
+      const failedJob = failedSuiteJob(jobs, run, request);
+      const guestFailure = await readGuestFailure(reads, run, request, jobs, payload.artifact).catch(() => undefined);
+      return { ...subject, executor, ...(failedJob ? { failedJob } : {}), ...(guestFailure ? { guestFailure } : {}) };
     }
     const result = resultManifestSchema.parse(JSON.parse((await gh.artifact(run, `admission-result-${run.run_attempt}`)).text));
     const { request, payload } = await loadRequest(gh, revision, await gh.run(result.controllerArtifact.runId));
@@ -559,6 +600,21 @@ function requestSubject(request: RequestManifest) {
 
 const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);
 const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
+
+export type FailedSuiteJob = { slot: string; runId: number; attempt: number; jobId: number };
+
+function failedSuiteJob(jobs: Job[], run: Run, request: RequestManifest): FailedSuiteJob | undefined {
+  for (const { slot } of request.roster) {
+    const named = suiteJobs(jobs, slot);
+    const job = named[0];
+    if (named.length === 1 && job?.status === 'completed' && job.conclusion === 'failure' &&
+        job.run_id === run.id && (job.run_attempt === undefined || job.run_attempt === run.run_attempt) &&
+        job.head_sha === run.head_sha) {
+      return { slot, runId: run.id, attempt: run.run_attempt, jobId: job.id };
+    }
+  }
+  return undefined;
+}
 
 /**
  * The request a protected executor attempt ran, whatever the attempt's conclusion. A failed gate

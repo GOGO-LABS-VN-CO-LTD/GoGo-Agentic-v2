@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { downloadMaxTime, downloadTimeout, guestResult, hostTimeout, observeSuite, parseGuestFailure,
+import { captureGuestTapBuffer, downloadMaxTime, downloadTimeout, guestResult, hostTimeout, observeSuite, parseGuestFailure,
   requireGuestImage, runGuest, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
@@ -368,10 +368,12 @@ function runGuestSlot(gate: z.infer<typeof policySchema>['roster'][number], getG
       ...(g5 ? { g5FixtureImage: fixtureImage } : {}),
     }, {
       ...host,
-      boot(directory) {
+      boot(directory, timeout) {
         bootAttempted = true;
         console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
-        return host.boot(directory);
+        return captureGuestTapBuffer(directory, timeout, (exitStatus, stderr) => {
+          console.error(`[${gate.slot}] QEMU exitStatus=${exitStatus} stderr=${stderr || '(empty)'}`);
+        });
       },
     });
     if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
@@ -461,7 +463,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const getGuest = () => guest ??= prepareVmGuest(admission, work);
     for (const gate of roster) {
       if (gate.slot === 'integration-postgres-a' || gate.slot === 'integration-postgres-b' ||
-        gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
+        gate.slot === 'integration-postgres-c' || gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
         if (!runGuestSlot(gate, getGuest, candidate, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }

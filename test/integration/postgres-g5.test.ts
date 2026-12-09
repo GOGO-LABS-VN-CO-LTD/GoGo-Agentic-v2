@@ -13,13 +13,23 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     });
   }
 
-  const { g5PilotDispatchCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
+  const { g5PilotDispatchCase, g5PilotAdmissionCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
   for (const boundary of slotBPublicationCases) {
     await t.test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
       skip: !optedIn, timeout: 240_000,
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
-  const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
+  await t.test('#384 G5 lost PR acknowledgement reconciles the original attempt',
+    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack'));
+  await t.test('#384 G5 lost push acknowledgement runs only the pending pull',
+    { skip: !optedIn, timeout: 480_000 }, async t => {
+      await t.test('live lease keeps the pending pull on the original attempt',
+        { timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-push-ack'));
+      await t.test('expired lease hands the pending pull to one successor',
+        { timeout: 240_000 }, t => g5PilotAdmissionCase(t, 'post-push-successor'));
+    });
+  await t.test('#384 G5 prepare without delivery recovers one successor',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-lease-successor'));
   for (const [mode, label] of [
     ['expired', 'all three expired grants renew through SQL completion'],
     ['renewal-admission', 'Temporal authorization fence rejects renewal without writes'],
@@ -34,14 +44,4 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
     t => g5BudgetContinuityCase(t, 'C21'));
   await t.test('#382 G5 pre-lease resume after signed renewal and competing commands',
     { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'claim-successor'));
-});
-
-void test('PostgreSQL G5 ordered pilot admission', async t => {
-  const { g5PilotAdmissionCase, g5PilotWindowCase, pilotAdmissionCases } = await import('./g5-pilot-dispatch.ts');
-  for (const mode of pilotAdmissionCases) {
-    await t.test('#365 production dispatch and planning: ' + mode, { skip: !optedIn, timeout: 240_000 },
-      t => g5PilotAdmissionCase(t, mode));
-  }
-  await t.test('#372 G5 pilot launcher manifests bind each run to its G3 window', { skip: !optedIn, timeout: 240_000 },
-    g5PilotWindowCase);
 });

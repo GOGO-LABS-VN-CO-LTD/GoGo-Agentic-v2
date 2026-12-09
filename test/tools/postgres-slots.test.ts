@@ -10,38 +10,44 @@ const { scripts } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8
   scripts: Record<string, string>;
 };
 
-// The PostgreSQL case names across slots A and B.
-const caseNames = [
+const slotACases = [
   '#244 PG17 blank runtime commission and read-only doctor',
   '#270 Goal executable requires host binding and explicit scope',
   '#270 Goal release protects the compiled binding and reports private diagnostics',
   'PostgreSQL + pgvector persistence and restore',
   'PostgreSQL container builder receives 1 vCPU and 1 GiB',
-  '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
-  '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
   '#288 G5 publication via worker entry and Owner CLI: cancel-during-pull',
   '#288 G5 publication via worker entry and Owner CLI: pull',
   '#288 G5 publication via worker entry and Owner CLI: push',
+  '#288 G5 publication via worker entry and Owner CLI: revoke-during-pull',
+];
+const slotBCases = [
+  '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
+  '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
   '#288 G5 publication via worker entry and Owner CLI: read-after-push',
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-push',
-  '#288 G5 publication via worker entry and Owner CLI: revoke-during-pull',
   '#288 G5 publication via worker entry and Owner CLI: two-workers',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: before_launch',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: probe_lost',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: publish_dispatched',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: running',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: stop_before_cancel',
-  '#365 production dispatch and planning: ready',
-  '#365 production dispatch and planning: queued',
-  '#365 production dispatch and planning: revoked',
-  '#365 production dispatch and planning: fenced',
   '#379 all three expired grants renew through SQL completion',
   '#379 Temporal authorization fence rejects renewal without writes',
   '#379 root revocation blocks export, claim and SQL completion',
   '#380 C07 successor preserves the run budget and late settlement',
   '#380 C21 overlapping windows and shared account reservations',
   '#382 G5 pre-lease resume after signed renewal and competing commands',
+  '#384 G5 prepare without delivery recovers one successor',
+  '#384 G5 lost push acknowledgement runs only the pending pull',
+  '#384 G5 lost PR acknowledgement reconciles the original attempt',
+];
+const slotCCases = [
+  '#365 production dispatch and planning: ready',
+  '#365 production dispatch and planning: queued',
+  '#365 production dispatch and planning: revoked',
+  '#365 production dispatch and planning: fenced',
   '#372 G5 pilot launcher manifests bind each run to its G3 window',
 ];
 const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
@@ -62,37 +68,51 @@ function listCases(script: string, admissionGuest = false) {
     .map(([, indent, name = '']) => ({ depth: indent?.length, name: name.replaceAll('\\#', '#') }));
 }
 
-void test('PostgreSQL A and B register each original case exactly once', () => {
+void test('#409 CI matrix emits exactly one PostgreSQL slot C', () => {
+  const output = execFileSync(process.execPath, ['tools/ci-shards.ts'], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: '' },
+  });
+  const matrix = /^integration_matrix=(.+)$/m.exec(output)?.[1];
+  assert.ok(matrix);
+  const { include } = JSON.parse(matrix) as { include: { name: string }[] };
+  assert.equal(include.filter(({ name }) => name === 'integration-postgres-c').length, 1);
+});
+
+void test('#409 package entries register each PostgreSQL case once in its assigned slot', () => {
   const a = scripts['test:it:a'] ?? assert.fail('missing PostgreSQL slot A script');
   const b = scripts['test:it:b'] ?? assert.fail('missing PostgreSQL slot B script');
-  const slotA = listCases(a);
-  const slotB = listCases(b);
-  assert.deepEqual(slotB.filter(({ depth }) => depth === 0).map(({ name }) => name), [
-    'PostgreSQL G5 cancellation and publication',
-    'PostgreSQL G5 ordered pilot admission',
-  ]);
-  // TAP writes the parent footer after its direct subtests. CI counts only the first suite in slot B.
-  const countedSuiteEnd = slotB.findIndex(({ depth }) => depth === 0);
-  const lifecycleCases = slotB.slice(0, countedSuiteEnd).filter(({ depth, name }) => depth === 4 && /^#(?:379|380) /u.test(name))
-    .map(({ name }) => name).sort();
-  assert.deepEqual(lifecycleCases, caseNames.filter(name => /^#(?:379|380) /u.test(name)).sort());
-  const successor = caseNames.find(name => name.startsWith('#382 '));
-  assert.equal(slotA.filter(({ name }) => name === successor).length, 0);
-  assert.equal(slotB.slice(0, countedSuiteEnd).filter(({ name }) => name === successor).length, 1);
+  const c = scripts['test:it:c'] ?? assert.fail('missing PostgreSQL slot C script');
+  const slotA = listCases(a).filter(({ depth }) => depth === 0).map(({ name }) => name);
   const trusted = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const observed = trusted.roster.find(({ slot }) => slot === 'integration-postgres-b');
-  const shard = integrationShards.find(({ name }) => name === 'integration-postgres-b');
-  assert.ok(observed?.kind === 'tap' && shard?.kind === 'postgres');
-  assert.deepEqual([observed.script, observed.title, observed.minimum], [shard.script, shard.title, shard.minimum]);
-  assert.equal(slotB.slice(0, countedSuiteEnd).filter(({ depth }) => depth === 4).length, observed.minimum);
-  const names = [
-    ...slotA.filter(({ depth }) => depth === 0),
-    ...slotB.filter(({ depth }) => depth === 4),
-  ].map(({ name }) => name).sort();
-  assert.deepEqual(names, [...caseNames].sort());
+  const observedG5Cases = new Set<string>();
 
-  const [bEntry] = b.split(' ').slice(-1);
-  assert.equal(scripts['test:it'], `${a} ${bEntry}`);
+  for (const [suffix, script, title, minimum, expected] of [
+    ['b', b, 'PostgreSQL G5 cancellation and publication', 20, slotBCases],
+    ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
+  ] as const) {
+    const slot = `integration-postgres-${suffix}`;
+    const observed = trusted.roster.find(gate => gate.slot === slot);
+    const shard = integrationShards.find(({ name }) => name === slot);
+    assert.ok(observed?.kind === 'tap' && shard?.kind === 'postgres');
+    assert.deepEqual([shard.script, shard.title, shard.minimum], [`test:it:${suffix}`, title, minimum]);
+    assert.deepEqual([observed.script, observed.title, observed.minimum], [shard.script, shard.title, shard.minimum]);
+
+    // TAP emits the parent result after its direct children. Deeper results do not count.
+    const cases = listCases(script);
+    assert.deepEqual(cases.filter(({ depth }) => depth === 0).map(({ name }) => name), [title]);
+    assert.equal(cases.at(-1)?.name, title);
+    const names = cases.filter(({ depth }) => depth === 4).map(({ name }) => name);
+    assert.equal(names.length, minimum);
+    assert.deepEqual(names.sort(), [...expected].sort());
+    for (const name of names) observedG5Cases.add(name);
+  }
+
+  assert.equal(observedG5Cases.size, 25);
+  assert.deepEqual(slotA.sort(), [...slotACases].sort());
+
+  const bEntry = b.split(' ').at(-1);
+  const cEntry = c.split(' ').at(-1);
+  assert.equal(scripts['test:it'], `${a} ${bEntry} ${cEntry}`);
 });
 
 void test('PostgreSQL A registers #391 exactly once in the Linux admission guest', () => {
@@ -101,19 +121,22 @@ void test('PostgreSQL A registers #391 exactly once in the Linux admission guest
   assert.equal(cases.length, process.platform === 'linux' ? 1 : 0);
 });
 
-void test('#378 is a direct PostgreSQL A case with matching trusted-admission observation', () => {
+void test('Checkpoint cases run once in PostgreSQL A with matching trusted-admission observation', () => {
   // The containing suite is skipped when listing cases without Docker.
-  const label = '#378 verifiable pilot run checkpoints through Goal CLI';
+  const labels = [
+    '#378 verifiable pilot run checkpoints through Goal CLI',
+    '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
+  ];
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
     const entry = scripts[shard.script]?.split(' ').at(-1);
     assert.ok(entry);
     const source = readFileSync(new URL(entry, root), 'utf8');
-    const count = [...source.matchAll(/await t\.test\('([^']+)'/g)].filter(([, name]) => name === label).length;
+    const cases = [...source.matchAll(/await t\.test\('([^']+)'/g)].map(([, name]) => name);
     const gate = policy.roster.find(candidate => candidate.slot === shard.name);
     assert.ok(gate?.kind === 'tap');
     assert.deepEqual([gate.script, gate.title, gate.minimum], [shard.script, shard.title, shard.minimum]);
-    return Array<string>(count).fill(shard.name);
+    return cases.filter(name => labels.some(label => label === name)).map(name => [name, shard.name]);
   });
-  assert.deepEqual(registrations, ['integration-postgres-a']);
+  assert.deepEqual(registrations, labels.map(label => [label, 'integration-postgres-a']));
 });

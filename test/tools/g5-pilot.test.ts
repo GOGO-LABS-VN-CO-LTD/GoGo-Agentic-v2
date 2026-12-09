@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, pbkdf2Sync, sign } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { tmpdir, userInfo } from 'node:os';
@@ -11,11 +13,12 @@ import pg from 'pg';
 import { parse } from 'yaml';
 import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { verifyG5OwnerApproval } from '../../src/persistence/g5-owner-key.ts';
+import { postgresPool } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { PERSISTENCE_DB } from '../../src/temporal/topology.ts';
 import { parsePilotDsn } from '../../tools/g5-loopback.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
-import { bootstrapPilot, pilotGitHubReadback, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
+import { bootstrapPilot, pilotDispatchPools, pilotGitHubReadback, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
   verifiedIdentity } from '../../tools/g5-pilot.ts';
 import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
@@ -26,6 +29,22 @@ const temporal = {
   configFile: '/unused/production.yaml', serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
   frontendAddress: '127.0.0.1:7233', persistence: { version: '1.1' }, visibility: { version: '1.1' },
 };
+
+void test('#381 repeated critic attestations during prepare share the verified control pool', t => {
+  const opened: ConnectionPool[] = [];
+  t.after(() => Promise.all(opened.map(pool => pool.end())));
+  const acquire = pilotDispatchPools((dsn, max) => {
+    const pool = postgresPool(dsn, max);
+    opened.push(pool);
+    return pool;
+  });
+  const dsn = 'postgresql://g5_control:fixture@localhost/runtime';
+  const first = acquire(dsn, 2);
+  const retries = Array.from({ length: 16 }, () => acquire(dsn, 2));
+  assert.ok(retries.every(pool => pool === first));
+  assert.notEqual(acquire(dsn.replace('fixture', 'rotated'), 2), first);
+  assert.notEqual(acquire(dsn, 1), first);
+});
 
 void test('#372 Astra F-01 opens the provision login without a bootstrap DSN', async t => {
   const { config, file, testPinPath } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
@@ -98,6 +117,12 @@ void test('#331 host wrapper starts a workflow thread without reloading CLI serv
   assert.equal(result.stdout.trim(), 'worker ready', result.stderr);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /^usage$/mu);
+});
+
+void test('#384 workflow threads can start with the interrupted-finalize preload', async () => {
+  const worker = new Worker(new URL('data:text/javascript,0'), {
+    execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-terminal-before-projection.ts'] });
+  assert.deepEqual(await once(worker, 'exit'), [0]);
 });
 
 void test('#332 host wrapper refuses an exact-hash preload and a symlinked dependency outside the release', async t => {
@@ -469,7 +494,8 @@ void test('control readback requires exactly the sandbox ID and slug before repo
     return Promise.resolve(Response.json({ type: 'file', path: readbackArgs[2], encoding: 'base64',
       content: 'b2s=', size: 2 }));
   });
-  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: 'ok' });
+  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: '' });
+  assert.equal(requests.some(path => path.includes('/commits/') || path.includes('/contents/')), false);
   assert.deepEqual(requests.slice(0, 2), [scopePath, repoPath]);
 });
 

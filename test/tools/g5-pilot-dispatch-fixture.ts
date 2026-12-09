@@ -132,6 +132,7 @@ const signed = (claims: typeof decision & { action?: 'run' } = decision, key = o
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 let planningAvailable = true;
+let remoteState: 'published' | 'push' | 'absent' | 'conflict' | 'offline' = 'published';
 const ports: PilotDispatchPorts = {
   grant: (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref(controlGrant) : undefined), intake: emptyGoalIntake,
   authority: { approvalGrant: () => Promise.resolve(approvalGrant), reviewExecution: () => Promise.resolve('eligible'),
@@ -146,8 +147,9 @@ const ports: PilotDispatchPorts = {
       signatures++;
       return Promise.resolve(sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), issuer.privateKey).toString('base64url'));
     },
-    readRemote: (_target, _ref, _file, sha) => Promise.resolve({
-      refSha: sha, pulls: [{ number: 1, url: 'https://example.invalid/pull/1', sha }],
+    readRemote: (_target, _ref, _file, sha) => remoteState === 'offline' ? Promise.reject(new Error('offline')) : Promise.resolve({
+      refSha: remoteState === 'absent' ? null : remoteState === 'conflict' ? 'f'.repeat(40) : sha,
+      pulls: remoteState === 'published' ? [{ number: 1, url: 'https://example.invalid/pull/1', sha }] : [],
       parents: [baseSha], content: dispatch.runId + '\n',
     }),
   },
@@ -167,6 +169,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let builderExpired = false;
   let builderRenewed = false;
   let authorizationFenced = false;
+  let terminalPhase: 'completed' | 'cancelled' | 'abandoned' | undefined;
   let revokedGrantId: string | undefined;
   let mutationLocked = false;
   // One recorded command of the scope: the ledger row is scope-wide, the inbox row is visible to its recorder only.
@@ -218,6 +221,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const sql: Sql = {
     query(statement, parameters) {
       const rows = (): Record<string, unknown>[] => {
+        if (['g5_publish_absences', 'g5_publish_quarantines'].some(table => statement.includes('FROM v2.' + table))) return [];
         if (statement.includes('AS needs_reconcile')) return [{ needs_reconcile: !!lease || !!execution || !!publishDisposition }];
         if (statement.includes('SELECT v2.claim_successor_dispatch')) return [{ allowed: true }];
         if (statement.includes('FROM v2.run_checkpoints c JOIN v2.run_checkpoint_outbox')) {
@@ -230,6 +234,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
           const side = statement.includes(',predecessor_request_id)=') ? 'predecessor_request_id' : 'successor_request_id';
           return successions.filter(receipt => receipt[side] === parameters?.[4]);
+        }
+        if (statement.startsWith("SELECT to_jsonb(s)->>'successor_lease_epoch'")) {
+          if (missingCancelBinding === 'claim') return [];
+          return [saved, ...abandoned].filter(claim => claim?.request_id === parameters?.[7])
+            .map(claim => ({
+              successor_lease_epoch: successions.find(succession => succession.successor_request_id === claim?.request_id)
+                ?.successor_lease_epoch ?? null,
+            }));
         }
         if (statement.startsWith('SELECT approval_id FROM v2.scheduler_claims')) {
           return [saved, ...abandoned].filter(claim => claim?.request_id === parameters?.[4])
@@ -259,6 +271,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ replaced: true }];
         }
         for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
+        if (statement.includes('FROM v2.g5_publish_adopted_receipts')) return [];
+        if (statement.includes('FROM v2.g5_publish_quarantine_resolutions')) return [];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
           cancellation = { claim_request_id: parameters?.[10], command_id: parameters?.[11], disposition: parameters?.[12] };
           return [cancellation];
@@ -273,9 +287,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
             && recordedCommand.subject.actorId === subject.actorId && recordedCommand.subject.principalId === subject.principalId
             ? [{ request_hash: '0'.repeat(64), body: null, actor_id: subject.actorId, principal_id: subject.principalId }] : [];
         }
-        if (statement.includes('FROM v2.policy_decisions')) {
+        if (statement.includes('FROM v2.outbox WHERE (scope_id,command_id)=($1,$2)')) {
           ledgerLookups++;
-          return recordedCommand && parameters?.[1] === recordedCommand.commandId ? [{}] : [];
+          return [{ used: Boolean(recordedCommand && parameters?.[1] === recordedCommand.commandId) }];
         }
         if (statement.includes("AND body->>'environmentId'=$3")) return [{ matched: true }];
         if (statement.includes('FROM v2.outbox') && statement.includes('event_id=$3')) {
@@ -332,6 +346,12 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [];
         }
         if (statement.includes('FROM v2.executions') && execution) return [execution];
+        if (statement.includes("to_regclass('v2.g5_logical_publish_effects')")) return [{ ready: true }];
+        if (statement.startsWith('SELECT s.successor_lease_epoch')) return [];
+        if (statement.includes('INSERT INTO v2.g5_logical_publish_effects')
+          || statement.includes('INSERT INTO v2.g5_publish_effect_deliveries')) return [];
+        if (statement.includes('FROM v2.g5_logical_publish_effects')
+          || statement.includes('INSERT INTO v2.g5_publish_effect_dispatches')) return [{ '?column?': 1 }];
         if (statement.includes('INSERT INTO v2.action_intents') || statement.includes('INSERT INTO v2.delivery_attempts')) return [];
         if (statement.includes('FROM v2.delivery_attempts')) {
           return publishDisposition && statement.includes('v2.g5_publish_dispatches')
@@ -387,8 +407,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
-          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced, workflow_sequence: 3,
-          workflow_phase: setup === 'ordered' ? 'executing' : 'awaiting_approval',
+          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: 3,
+          workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
@@ -585,6 +605,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,
     expireClaim: () => { saved!.unexpired = false; },
     fenceGoal: () => { authorizationFenced = true; },
+    finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };
@@ -601,6 +622,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     loseOwnerProof: () => { ownerUnavailable = true; },
     setMissingCancelBinding: (binding?: typeof missingCancelBinding) => { missingCancelBinding = binding; },
     denials,
+    remoteState(value: typeof remoteState) {
+      remoteState = value;
+      t.after(() => { remoteState = 'published'; });
+    },
     observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),

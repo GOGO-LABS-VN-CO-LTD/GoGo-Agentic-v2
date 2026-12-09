@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { digest, evaluationSchema, guestFailureSchema, policyUnchanged, scopeSchema, sha, target } from './contract.ts';
 import type { Evaluation, GuestFailure } from './contract.ts';
@@ -112,6 +113,50 @@ export const checkRunSchema = z.object({
   output: z.object({ title: z.string().nullable(), summary: z.string().nullable() }),
 });
 export type CheckRun = z.infer<typeof checkRunSchema>;
+
+export const canonicalExternalId = 'canonical';
+export const draftPending = 'PR is a draft; waiting for ready_for_review';
+
+export function parseDecision(summary: string | null): Decision | null {
+  try {
+    return decisionSchema.parse(JSON.parse(summary ?? ''));
+  } catch {
+    return null;
+  }
+}
+
+export function canonicalBody(decision: Decision) {
+  const waiting = decision.reason === draftPending;
+  return {
+    name: canonicalName(decision.target), external_id: canonicalExternalId,
+    conclusion: decision.admit ? 'success' as const : waiting ? null : 'failure' as const,
+    title: decision.admit ? 'Admitted' : waiting ? 'Waiting for ready for review' : 'Denied',
+    summary: JSON.stringify(decisionSchema.parse(decision)),
+  };
+}
+
+export function canonicalRun(repoApi: string, appId: number, id: number, decision: Decision): CheckRun {
+  const { name, external_id, conclusion, title, summary } = canonicalBody(decision);
+  return { id, url: `${repoApi}/check-runs/${id}`, app: { id: appId }, name, external_id, conclusion,
+    head_sha: decision.candidateSha, status: conclusion === null ? 'queued' : 'completed', output: { title, summary } };
+}
+
+/** Match the full canonical envelope and Decision while ignoring JSON formatting. */
+export function canonicalDifferences(expected: CheckRun, observed: CheckRun): string[] {
+  const differences: string[] = (['id', 'url', 'name', 'head_sha', 'external_id', 'status', 'conclusion'] as const)
+    .filter(field => expected[field] !== observed[field]);
+  if (expected.app?.id !== observed.app?.id) differences.push('app.id');
+  if (expected.output.title !== observed.output.title) differences.push('output.title');
+  const before = parseDecision(expected.output.summary);
+  const after = parseDecision(observed.output.summary);
+  if (!before || !after) differences.push('output.summary');
+  else {
+    for (const field of Object.keys(before) as (keyof Decision)[]) {
+      if (!isDeepStrictEqual(before[field], after[field])) differences.push(`decision.${field}`);
+    }
+  }
+  return differences;
+}
 
 /** Reject anything not produced by the pinned App for exactly this repository, SHA and name. */
 export function authenticCheck(run: CheckRun, appId: number, subject: Subject, name: string, repoApi: string): boolean {

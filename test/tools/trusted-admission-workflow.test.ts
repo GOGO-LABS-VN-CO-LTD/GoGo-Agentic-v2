@@ -8,6 +8,8 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
+import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotTap } from './temporal-tap-fixtures.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -254,12 +256,30 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
 });
 
 type FakeArtifacts = Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }>;
-function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts) {
+function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts,
+  jobsSequence?: { url: string; snapshots: unknown[] }) {
   const preload = join(dir, 'fake-api.mjs');
   writeFileSync(preload, `import { GitHub } from ${JSON.stringify(import.meta.resolve('../../tools/trusted-admission/github.ts'))};
 const responses = ${JSON.stringify(responses)};
+const sequence = ${JSON.stringify(jobsSequence)};
+let reads = 0;
+if (sequence) {
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if ([1000, 2000, 4000, 8000].includes(ms)) {
+      process.stderr.write('jobs pause ' + ms + '\\n');
+      return timeout(callback, 0, ...args);
+    }
+    return timeout(callback, ms, ...args);
+  };
+}
 globalThis.fetch = async input => {
   const url = String(input);
+  if (url === sequence?.url) {
+    const snapshot = sequence.snapshots[Math.min(reads++, sequence.snapshots.length - 1)];
+    process.stderr.write('jobs read\\n');
+    return Response.json(snapshot);
+  }
   if (!(url in responses)) throw new Error('offline ' + url);
   return Response.json(responses[url]);
 };
@@ -321,9 +341,9 @@ function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
   const eventFile = join(dir, 'event.json');
   const artifacts: FakeArtifacts = {};
   function control(command: 'prepare' | 'collect' | 'observe' | 'e2e', event: unknown, runId: number,
-    extraEnv: NodeJS.ProcessEnv = {}) {
+    extraEnv: NodeJS.ProcessEnv = {}, jobsSequence?: Parameters<typeof fakeApiPreload>[3]) {
     writeFileSync(eventFile, JSON.stringify(event));
-    const preload = fakeApiPreload(dir, responses, artifacts);
+    const preload = fakeApiPreload(dir, responses, artifacts, jobsSequence);
     const file = { prepare: 'controller', collect: 'executor', observe: 'observe', e2e: 'e2e' }[command];
     const out = mkdtempSync(join(dir, command));
     const args = command === 'e2e' ? ['e2e.ts', out] : ['control.ts', command, out];
@@ -390,7 +410,7 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     responses[`${api}/actions/runs/${run.id}`] = run;
     responses[`${api}/actions/workflows/${basename(run.path)}`] = { id: run.workflow_id, path: run.path, state: 'active' };
   }
-  const jobs = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
+  const jobs: Job[] = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
     ...job(500 + i, 700 + i), name, run_id: executor.id, head_sha: revision,
     steps: name === 'Admission / v2' ? suiteSteps(blacksmithSuite) : [],
   }));
@@ -401,10 +421,34 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     slot: 'v2', checkRunId: 701, measuredSha: candidate,
     observation: { kind: 'check', script: 'check', checkPassed: true, buildPassed: true },
   }));
-  const collected = control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
-    ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+  const collect = (snapshots: { total_count: number; jobs: typeof jobs }[]) =>
+    control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
+      ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+    }, { url: `${api}/actions/runs/${executor.id}/attempts/1/jobs?per_page=100&page=1`, snapshots });
+  const suite = jobs[1]!;
+  const gate = suite.steps.find(step => step.name === 'Admission host gate')!;
+  const snapshot = (updated: typeof suite, count = jobs.length) => ({
+    total_count: count, jobs: [jobs[0]!, updated, ...jobs.slice(2), ...(count > jobs.length ? [updated] : [])],
   });
+  const pending = snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, status: 'in_progress', conclusion: null } : step) });
+  const collected = collect([pending, snapshot(suite)]);
   assert.equal(collected.status, 0, collected.stderr);
+  assert.equal(collected.stderr.trim(), 'jobs read\njobs pause 1000\njobs read');
+  for (const [invalid, reads, error] of [
+    [pending, 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.filter(step => step !== gate) }), 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, conclusion: 'skipped' } : step) }), 1,
+      /Missing successful host gate/],
+    [snapshot({ ...suite, name: 'Admission / another-slot' }), 1, /artifact binding mismatch/],
+    [snapshot({ ...suite, run_attempt: 2 }), 1, /foreign/],
+    [snapshot(suite, jobs.length + 1), 1, /Duplicate executor jobs/],
+  ] as const) {
+    const rejected = collect([invalid]);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr, error);
+    assert.equal(rejected.stderr.match(/jobs read/g)?.length, reads);
+    assert.throws(() => readFileSync(rejected.manifestFile), /ENOENT/);
+  }
   const receiptText = readFileSync(collected.manifestFile, 'utf8');
   const receipt = JSON.parse(receiptText) as ResultManifest;
   assert.deepEqual(receipt.proofs.map(({ slot, gateStep }) => ({ slot, gateStep })), [{ slot: 'v2', gateStep: 6 }]);
@@ -443,7 +487,9 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
       if (ok) {
         const observation = gate.kind === 'check'
           ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
-          : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
+          : gate.slot === temporalPilotSlot
+            ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap())
+            : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
             requiredCase: gate.requiredCase };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
@@ -1006,13 +1052,20 @@ void test('GOGO-82 T2 executor enables KVM in its own step before the host gate 
 });
 
 void test('#281 fail-fast is enabled for the executor suite matrix', () => {
-  const { jobs } = parse(workflowText('executor')) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
-  assert.equal(jobs.suite.strategy['fail-fast'], true);
+  const assertFailFast = (yaml: string) => {
+    const { jobs } = parse(yaml) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
+    assert.equal(jobs.suite.strategy['fail-fast'], true);
+  };
+  const executor = workflowText('executor');
+  assertFailFast(executor);
+  assert.throws(() => assertFailFast(executor.replace('fail-fast: true', 'fail-fast: false')), { code: 'ERR_ASSERTION' });
 });
 
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
+  assert.equal(all.length, 12);
+  assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.
   for (const missing of all) {
@@ -1055,10 +1108,14 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   const github = (manifest: RequestManifest, suites: Suite[], executor: Partial<Run>, controller: Partial<Run> = {}) => {
     const controllerRun = { ...realController, ...controller };
     const producer = { ...executorRun, ...executor };
+    const jobs = [
+      { ...suite(90, { slot: 'x', ok: suites.length > 0 }), name: 'plan', steps: [] },
+      ...suites.map((entry, index) => suite(index, entry)),
+    ].reverse().map(job => ({ ...job, run_id: producer.id }));
     const requestText = JSON.stringify(manifest);
     const controllerArtifact = { runId: controllerRun.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) };
     const records = new Map<string, string>(suites.flatMap((entry, index) => !entry.ok || entry.record === null ? [] : [[
-      `admission-job-1-${entry.slot}`, JSON.stringify({ executor: { runId: executorRun.id, attempt: 1 }, requestArtifact: controllerArtifact,
+      `admission-job-1-${entry.slot}`, JSON.stringify({ executor: { runId: producer.id, attempt: 1 }, requestArtifact: controllerArtifact,
         nonce: manifest.nonce, checkRunId: 700 + index, slot: entry.slot, measuredSha: null, observation: null, ...entry.record }),
     ] as const]));
     for (const entry of suites) {
@@ -1073,12 +1130,14 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
       json: (path: string) => {
         if (path === `actions/runs/${producer.id}`) return Promise.resolve(producer);
         if (path === `actions/runs/${controllerRun.id}`) return Promise.resolve(controllerRun);
+        if (path === `actions/runs/${producer.id}/attempts/1/jobs?per_page=100&page=1`) {
+          return Promise.resolve({ total_count: jobs.length, jobs });
+        }
         if (registered[path]) {
           return Promise.resolve({ id: registered[path], path: path.replace('actions/workflows/', '.github/workflows/'), state: 'active' });
         }
         return Promise.reject(new Error(`unexpected metadata read ${path}`));
       },
-      jobs: () => Promise.resolve([{ ...suite(90, { slot: 'x', ok: true }), name: 'plan' }, ...suites.map((entry, index) => ({ ...suite(index, entry), run_id: producer.id }))]),
       artifact: (run: Run, name: string) => {
         const text = run.id === controllerRun.id && name === 'admission-request-1' ? requestText :
           run.id === producer.id ? records.get(name) : undefined;
@@ -1117,28 +1176,46 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
     () => executionSubject(gh, revision, { ...executorRun, display_title, run_attempt: eventAttempt }),
     settle,
   );
-  const failFast = (green: boolean): Suite[] => slots.map((slot, index) => ({
-    slot, ok: index === 1 && green, ...(index >= (green ? 2 : 1) ? { cancelled: true } : {}),
+  const failFast = (sibling: 'cancelled' | 'success' | 'failure' = 'cancelled'): Suite[] => slots.map((slot, index) => ({
+    slot, ok: index === 0 && sibling === 'success',
+    ...(index >= (sibling === 'cancelled' ? 1 : 2) ? { cancelled: true } : {}),
   }));
   const approvalPolicy = approvalPolicySchema.parse(JSON.parse(readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8')));
   const subject = { repositoryId, target: 'develop', candidateSha: realController.head_sha } as const;
   const name = canonicalName(subject.target);
-  for (const [conclusion, green] of [['failure', true], ['failure', false], ['cancelled', false], ['timed_out', false]] as const) {
-    const gh = github(full, failFast(green), { display_title, conclusion });
+  const scenarios: { label: string; conclusion: string; suites: Suite[]; failedSlot?: string }[] = [
+    { label: 'all siblings cancelled', conclusion: 'failure', suites: failFast(), failedSlot: slots[0]! },
+    { label: 'one sibling succeeded', conclusion: 'failure', suites: failFast('success'), failedSlot: slots[1]! },
+    { label: 'two failures in reverse Jobs API order', conclusion: 'failure', suites: failFast('failure'), failedSlot: slots[0]! },
+    { label: 'plan failed before creating suite jobs', conclusion: 'failure', suites: [] },
+    ...['cancelled', 'timed_out'].map(conclusion => ({ label: conclusion, conclusion,
+      suites: slots.map((slot): Suite => ({ slot, ok: false, cancelled: true })) })),
+  ];
+  for (const { label, conclusion, suites, failedSlot } of scenarios) {
+    const gh = github(full, suites, { display_title, conclusion });
     const { ctx, list } = appCheckFixture(subject, approvalPolicy, () => new Date('2026-11-22T00:00:00.000Z'));
     assert.equal((await markPending(ctx, full.controller, 103))?.reason, 'admission request pending');
     await assert.rejects(verifyExecution(gh, revision, executorRun.id, 1), /Executor is not successful/);
+    const failedJob = failedSlot ? { slot: failedSlot, runId: executorRun.id, attempt: 1, jobId: 500 + slots.indexOf(failedSlot) } : undefined;
     const outcome = await completion(gh, async (bound, receipt, denial) => {
       assert.deepEqual(bound, { ...subject, pullRequest: 103, request: full.controller,
-        ...(conclusion === 'failure' ? { executor: { runId: executorRun.id, attempt: 1 } } : {}) });
+        ...(conclusion === 'failure' ? { executor: { runId: executorRun.id, attempt: 1 } } : {}),
+        ...(failedJob ? { failedJob } : {}) });
       await settleExecution(ctx, bound, receipt, denial);
     });
-    assert.equal(outcome, 'denied', `${conclusion}, green slot: ${green}`);
-    const [check] = list(subject.candidateSha, name);
-    assert.equal(check?.conclusion, 'failure');
+    assert.equal(outcome, 'denied', label);
+    const checks = list(subject.candidateSha, name);
+    assert.equal(checks.length, 1);
+    const [check] = checks;
+    assert.equal(check?.status, 'completed');
+    assert.equal(check.conclusion, 'failure');
     assert.ok(check.output.summary);
-    const { request, pullRequest, reason } = decisionSchema.parse(JSON.parse(check.output.summary));
-    assert.deepEqual([request, pullRequest, reason], [full.controller, 103, 'receipt verification failed']);
+    const { request, pullRequest, admit, reason } = decisionSchema.parse(JSON.parse(check.output.summary));
+    assert.deepEqual([request, pullRequest, admit], [full.controller, 103, false]);
+    assert.equal(reason, failedSlot
+      ? `Admission slot ${failedSlot} failed (executor run ${executorRun.id}, attempt 1, job ${500 + slots.indexOf(failedSlot)})`
+      : 'receipt verification failed', label);
+    assert.ok(reason.length <= 200);
   }
   const slot = 'integration-postgres-b';
   const runFailure = (manifest: RequestManifest, runId: number) => {
@@ -1234,19 +1311,19 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   const otherRequest = { ...full, controller: { ...full.controller, runId: otherController.id },
     binding: { ...full.binding, pullRequest: 104, candidateSha: otherController.head_sha } };
   const otherTitle = `admission-executor/${otherController.id}/1`;
-  const retitled = github(otherRequest, failFast(false), { display_title: otherTitle }, otherController);
+  const retitled = github(otherRequest, [], { display_title: otherTitle }, otherController);
   assert.deepEqual(await executionSubject(retitled, revision, { ...executorRun, display_title: otherTitle }),
     { ...subject, candidateSha: otherHead, pullRequest: 104, request: otherRequest.controller,
       executor: { runId: executorRun.id, attempt: 1 } });
   assert.equal(await completion(retitled, unexpectedSettle), 'nothing', 'changed title cannot deny another PR');
   for (const gh of [
-    github(full, failFast(false), { display_title, head_branch: 'feature/x' }),
-    github(full, failFast(false), { display_title, run_attempt: 2 }),
-    github(full, failFast(false), { display_title: `admission-executor/${realController.id}/2` }),
-    github(full, failFast(false), { display_title }, { workflow_id: 1 }),
-    github(full, failFast(false), { display_title }, { head_sha: 'c'.repeat(40) }),
+    github(full, failFast(), { display_title, head_branch: 'feature/x' }),
+    github(full, failFast(), { display_title, run_attempt: 2 }),
+    github(full, failFast(), { display_title: `admission-executor/${realController.id}/2` }),
+    github(full, failFast(), { display_title }, { workflow_id: 1 }),
+    github(full, failFast(), { display_title }, { head_sha: 'c'.repeat(40) }),
   ]) assert.equal(await completion(gh, unexpectedSettle), 'nothing');
-  assert.equal(await completion(github(full, failFast(false), { display_title }), unexpectedSettle, 2), 'nothing');
+  assert.equal(await completion(github(full, failFast(), { display_title }), unexpectedSettle, 2), 'nothing');
   // A record that names another request cannot stand in for the subject.
   await assert.rejects(negative(full, allBut(slots[0]!).map(entry => ({ ...entry, record: { nonce: hash('other') } }))),
     /Executor gate artifact binding mismatch/);

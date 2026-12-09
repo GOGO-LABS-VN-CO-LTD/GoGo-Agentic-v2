@@ -1,4 +1,5 @@
 import { appendFileSync } from 'node:fs';
+import { temporalPilotSlot } from './trusted-admission/temporal-pilot.ts';
 
 const temporalGate = 'Temporal integration';
 
@@ -9,7 +10,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 44,
+    minimum: 45,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },
@@ -18,7 +19,16 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b',
     title: 'PostgreSQL G5 cancellation and publication',
-    minimum: 17,
+    minimum: 20,
+    gate: 'Reject a skipped or empty integration run',
+    runner: 'blacksmith',
+  },
+  {
+    name: 'integration-postgres-c',
+    kind: 'postgres',
+    script: 'test:it:c',
+    title: 'PostgreSQL G5 ordered pilot admission',
+    minimum: 5,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },
@@ -28,7 +38,16 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
-    minimum: 29,
+    minimum: 39,
+    runner: 'blacksmith',
+  },
+  {
+    name: temporalPilotSlot,
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:temporal-pilot:it',
+    title: 'Temporal G5 pilot',
+    minimum: 33,
     runner: 'blacksmith',
   },
   {

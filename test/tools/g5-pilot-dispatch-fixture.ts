@@ -21,6 +21,7 @@ import { runRenewalBytes, RenewRunAuthorizationSchema } from '../../src/contract
 import type { z } from 'zod';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
+import type { Approval, PlanVersion } from '../../src/contracts/domain.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
@@ -103,7 +104,7 @@ const plan = { ...basePlan, planning: { ...planningMetadata(basePlan),
   repositories: [{ repositoryId, installationId: String(pilotTarget.installationId) }] } };
 const goal = { version: 1, path: { scope: gogo, goalId: path.goalId }, owner, environmentId: config.environmentId,
   phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt: start };
-const approval = { version: 1, canonicalizationVersion: 1, path, taskId: null, approvalId: 'pilot-approved',
+const approval: Approval = { version: 1, canonicalizationVersion: 1, path, taskId: null, approvalId: 'pilot-approved',
   commandId: 'pilot-approve', decidedAt: now, authorization: ref(approvalGrant), owner, decision: 'approve',
   planDigest: planDigest(plan), planRevision: plan.revision, scopeEpoch: epoch,
   effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest };
@@ -131,6 +132,7 @@ const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipE
 const signed = (claims: typeof decision & { action?: 'run' } = decision, key = ownerKey.privateKey) =>
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
+let fixtureSuccessorPlan: ((target: typeof path) => PlanVersion | undefined) | undefined;
 let planningAvailable = true;
 let remoteState: 'published' | 'push' | 'absent' | 'conflict' | 'offline' = 'published';
 const ports: PilotDispatchPorts = {
@@ -157,13 +159,17 @@ const ports: PilotDispatchPorts = {
 configurePilotDispatch({
   dispatch() {
     if (!planningAvailable) return Promise.reject(new PilotBlocked('planning_services'));
-    return Promise.resolve(ports);
+    return Promise.resolve({ ...ports, ...(fixtureSuccessorPlan && { successorPlan: fixtureSuccessorPlan }) });
   },
   cancelGrant: () => Promise.resolve(ports.grant),
 });
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance',
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
+  let verifiedRevision: string | undefined;
+  let currentPlan: PlanVersion = plan;
+  let currentApproval = approval;
+  let goalEpoch = epoch;
   let approvalExpired = false;
   let renewed = false;
   let builderExpired = false;
@@ -188,13 +194,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const goalPath = { scope: path.scope, goalId: path.goalId };
   const checkpointSources = () => [
     { source: 'goal_heads', key: [path.goalId], row: { goal_id: path.goalId, sequence: 3 } },
-    { source: 'plan_versions', key: [path.planId], row: { plan_id: path.planId, body: plan } },
-    { source: 'approvals', key: [approval.approvalId], row: { approval_id: approval.approvalId, body: approval } },
+    { source: 'plan_versions', key: [currentPlan.path.planId], row: { plan_id: currentPlan.path.planId, body: currentPlan } },
+    { source: 'approvals', key: [currentApproval.approvalId], row: { approval_id: currentApproval.approvalId, body: currentApproval } },
     { source: 'scheduler_claims', key: [String(saved?.request_id)], row: saved! },
   ];
   const checkpoint = () => {
     const state = { goalPath, logicalRunId: 'goal-' + workflowKey(config.environmentId, goalPath), requestRevision: 1,
-      planDigest: approval.planDigest, approvalId: approval.approvalId, claimRequestId: saved?.request_id, stepCursor: null,
+      planDigest: currentApproval.planDigest, approvalId: currentApproval.approvalId, claimRequestId: saved?.request_id, stepCursor: null,
       refs: checkpointSources().map(({ source, key, row }) => ({
         scope: path.scope, version: 1, source, key, digest: canonicalDigest(row),
         provenance: canonicalDigest({ environmentId: config.environmentId, goalPath, source, key }),
@@ -407,14 +413,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
-          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: 3,
+          scope_epoch: goalEpoch, plan_id: currentPlan.path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: 3,
           workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
-        if (statement.includes('FROM v2.replan_decisions')) return [];
-        if (statement.includes('v2.plan_versions')) return [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
-        if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
+        if (statement.includes('FROM v2.replan_decisions')) return verifiedRevision ? [{ revision: verifiedRevision }] : [];
+        if (statement.includes('v2.plan_versions')) return [{ plan: currentPlan, goal, digest: planDigest(currentPlan), canonical_bytes: planBytes(currentPlan) }];
+        if (statement.includes('FROM v2.approvals')) return [{ body: currentApproval }];
         if (statement.includes('FROM v2.owner_run_requirements')) {
           assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, approval.approvalId]);
           return [{ kind: 'approval', required: 'true' }, ...(responses ? [{ kind: 'run' }] : [])];
@@ -502,6 +508,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     authorizations++;
     return Promise.resolve();
   });
+  t.mock.method(ports.authority, 'approvalGrant', (target: typeof path) => Promise.resolve({
+    ...approvalGrant, capability: { ...approvalGrant.capability,
+      resource: { ...target, kind: 'approval' as const, taskId: null, resourceId: target.planId } },
+  }));
   const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
@@ -535,6 +545,22 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
+    verifyBase: (revision: string) => { verifiedRevision = revision; },
+    setSuccessor: (selected: PlanVersion, pinned: PlanVersion, requestId: string) => {
+      currentPlan = selected;
+      goalEpoch = selected.scopeEpoch;
+      fixtureSuccessorPlan = target => target.planId === pinned.path.planId ? pinned : undefined;
+      t.after(() => { fixtureSuccessorPlan = undefined; });
+      currentApproval = { ...currentApproval, path: selected.path, planDigest: planDigest(selected),
+        planRevision: selected.revision, scopeEpoch: selected.scopeEpoch };
+      saved = { goal_id: selected.path.goalId, plan_id: selected.path.planId, task_id: selected.tasks[0]!.path.taskId,
+        plan_digest: currentApproval.planDigest, scope_epoch: selected.scopeEpoch, approval_id: currentApproval.approvalId,
+        request_id: requestId, disposition: 'active', unexpired: false };
+    },
+    moveGoalEpoch: () => { goalEpoch++; },
+    resumeSuccessor: (selected: PlanVersion, requestId: string, checkpoint: string) =>
+      runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+        ['resume-claim', path.goalId, planDigest(selected), String(selected.scopeEpoch), requestId, checkpoint, '0', 'resume-command']),
     draftRenewal: (kind: 'approval' | 'agent' | 'repository') => runPilotDispatch(deployment, host,
       ['renew-export', path.goalId, kind, 'new-grant', 'renew-command', 'renew-nonce', '1200']),
     async renewWhileFenced(claims: z.infer<typeof RenewRunAuthorizationSchema>) {

@@ -411,6 +411,60 @@ void test('G5 cancellation after a negative poll prevents publish-ready inventor
   assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
 });
 
+void test('#383 Astra F-01 exports the verified execution base under the original plan digest', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim('neutral-export');
+  const git = (...args: string[]) => execFileSync('git', ['-C', repository, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  const next = git('commit-tree', baseSha + '^{tree}', '-p', baseSha, '-m', 'Advance verified fixture main');
+  git('update-ref', write.baseRef, next, baseSha);
+  t.after(() => { git('update-ref', write.baseRef, baseSha, next); });
+  pilot.verifyBase(next);
+  await pilot.claim('neutral-export');
+  const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor('neutral-export', 'export'));
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  assert.equal(manifest.request.planDigest, planDigest(plan));
+  assert.equal(manifest.request.write?.baseSha, next);
+  assert.equal(manifest.workspace.baseOid, next);
+});
+
+void test('#383 Astra F-02 resumes B using the successor claim and rejects a stale head', async t => {
+  const pilot = fixture(t, 'ordered');
+  const nextPath = { ...path, planId: 'resume-b-plan' };
+  const file = 'g5-proof-b.txt';
+  const nextTask = { ...plan.tasks[0]!, path: { ...nextPath, taskId: 'proof-b' }, allowedPaths: [file],
+    commands: plan.tasks[0]!.commands.map(command => ({ ...command, argv: ['test', '-s', file] })) };
+  const nextWrite = { ...write, file, key: canonicalDigest({ goal: { scope: path.scope, goalId: path.goalId },
+    taskId: nextTask.path.taskId, file }) };
+  nextTask.allowedActions = nextTask.allowedActions.map(action => ({ ...action, argumentsDigest: action.capability.action === 'dispatch'
+    ? sandboxPublishArguments(nextWrite, pilotTarget.repositoryId) : canonicalDigest({ write: nextWrite, agentId: dispatch.agentId }) }));
+  const pinned = PlanVersionSchema.parse({ ...plan, path: nextPath, revision: plan.revision + 1,
+    scopeEpoch: epoch + 1, tasks: [nextTask], planning: { ...plan.planning,
+      checks: plan.planning.checks.map(check => ({ ...check, taskId: nextTask.path.taskId })),
+      parent: { planId: path.planId, revision: plan.revision, digest: planDigest(plan) } } });
+  const successor = PlanVersionSchema.parse({ ...pinned, planning: { ...pinned.planning, replan: {
+    triggers: [{ path, planDigest: planDigest(plan), source: plan.evidence[0], taskIds: [taskPath.taskId], kind: 'scope_change' }],
+    rationale: 'paths', diff: { added: ['proof-b'], removed: [taskPath.taskId], changed: [], bindings: [], scope: [], dod: [] },
+    affected: ['proof-b'], carried: [], findings: [],
+  } } });
+  const requestId = 'resume-successor-b';
+  pilot.setSuccessor(successor, pinned, requestId);
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  const ledger = new DatabaseSync(attempt.ledgerPath);
+  try {
+    ledger.prepare('INSERT INTO g5_publish (key,prepared) VALUES (?,?)')
+      .run(canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key }), '{}');
+  } finally { ledger.close(); }
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const resumed = await pilot.resumeSuccessor(successor, requestId, checkpoint);
+  assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, predecessorRequestId: requestId,
+    claim: { path: nextTask.path, planDigest: planDigest(successor), scopeEpoch: epoch + 1 } });
+  assert.deepEqual(await pilot.resumeSuccessor(successor, requestId, checkpoint), resumed);
+  pilot.moveGoalEpoch();
+  await assert.rejects(pilot.resumeSuccessor(successor, requestId, checkpoint), blocked('pilot_queue_binding'));
+});
+
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();

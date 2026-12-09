@@ -47,13 +47,13 @@ import { taskInputDigest } from '../../src/planning/replan.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
-import { configurePilotDispatch, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
+import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import type { PilotIdentity } from '../../tools/g5-pilot-dispatch.ts';
 import { effectAuthority, evidence, hash, model, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
-import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
+import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, materialCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
@@ -287,9 +287,16 @@ export async function setupChild(path: string) {
         },
         critique: {
           collector: { use: async (_context, _path, items, _stage, signal, consume) => consume(items.map(x => collect(x.ref)), signal) },
-          dispatch: { run: (_context, request) => {
+          dispatch: { run: async (context, request) => {
             assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry dispatched critique again');
-            return Promise.resolve(confirmedCritique(request));
+            if (!request.plan.planning.replan || process.env.G5_TEST_MATERIAL_CRITIQUE !== '1') return confirmedCritique(request);
+            const { broker } = host.principal(context);
+            try {
+              return await materialCritique(work => broker.run(context, { purpose: 'command', action: 'read' }, work), runWindow, request);
+            } catch (error) {
+              if (error instanceof Error && error.message === 'g3_window_exhausted') throw new PilotBlocked(error.message, { cause: error });
+              throw error;
+            }
           },
             queueAndNotify: () => Promise.reject(new Error('critique queued')) },
           async authority(context, { plan }) {
@@ -1161,7 +1168,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       candidateFile, preparedFile, gateTrace, appDsn,
       ...(!production && { signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }) }));
     const env: NodeJS.ProcessEnv = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture, G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'notices'),
-      ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }) };
+      ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }),
+      ...(revisionCase === 'material' && { G5_TEST_MATERIAL_CRITIQUE: '1' }) };
     async function approveCustody(approvalGrant: DirectGrant, planPath = path, grants = callerGrants, replans?: unknown[],
       baseReviewer?: { subject: typeof owner.subject; publicKey: string }) {
       const proposal = { environmentId: config.environmentId, policyDigest: config.policyDigest, path: planPath,
@@ -2352,6 +2360,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(await cli('await-claim', ...claimArgs(candidate, 'initial-pilot-claim')),
             { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
               scopeEpoch: candidate.scopeEpoch, admitted: true });
+          const exported = z.object({ manifestFile: z.string() }).parse(await cli('export', ...claimArgs(candidate, 'initial-pilot-claim')));
+          const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
+          assert.equal(manifest.request.planDigest, planDigest(candidate));
+          assert.equal(manifest.request.write?.baseSha, target);
+          assert.equal(manifest.workspace.baseOid, target);
           const after = await history();
           assert.equal(after.runId, baseline.runId);
           assert.ok(after.events.length > baseline.events.length);
@@ -2401,6 +2414,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           };
           return { input, apply };
         };
+        await query(`UPDATE v2.memberships SET privileges=privileges || ARRAY['finance']::v2.id[]
+          WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
+        await query(`INSERT INTO v2.reasoning_windows
+          (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+          VALUES ($1,$2,clock_timestamp()-interval '1 minute',clock_timestamp()+interval '10 minutes',8,0,'g3')`,
+        [key, runWindow]);
         const b = taskFor('proof-b', 'g5-proof-b.txt', []);
         const c = taskFor('proof-c', 'g5-proof-c.txt', ['proof-b']);
         const dag = successor(candidate, (await head()).revision, 'pilot-dag', [b, c, candidate.tasks[0]!]);
@@ -2438,15 +2457,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           [...pendingKeys, parent.scopeEpoch, { ...sample.lease, path: pendingRun }]);
         }));
         const priorUsage = await usage();
-        assert.equal(priorUsage.length, 2);
+        assert.equal(priorUsage.length, 10);
         const proof = { path: completedRun, planDigest: planDigest(parent), inputDigest: taskInputDigest(parent, completed),
           exactRevision: baseSha, checks: [{ dodId: completed.dod[0]!.dodId, evidence: completedReceipt }] };
         const changed = taskFor('proof-b', 'g5-proof-b-revised.txt', []);
         changed.dod = changed.dod.map(dod => ({ ...dod, assertion: 'Verify the revised B proof' }));
         const next = successor(parent, (await head()).revision, 'pilot-dag-revised', [changed, c, completed]);
-        const staged = await stage(parent, next, parentApproval.approvalId, ['proof-b'], [{ proof, receipt: completedReceipt, readback: { revision: baseSha,
-          checks: [{ path: completedRun, verificationCheckId: completed.dod[0]!.verificationCheckId, exactRevision: baseSha,
-            evidence: completedReceipt, result: 'pass', verifiedBy: verifier.grantee, grant: verifier }] } }]);
+        const checkReceipt = { path: completedRun, verificationCheckId: completed.dod[0]!.verificationCheckId,
+          exactRevision: baseSha, evidence: completedReceipt, result: 'pass', verifiedBy: verifier.grantee, grant: verifier };
+        const staged = await stage(parent, next, parentApproval.approvalId, ['proof-b'],
+          [{ proof, receipt: completedReceipt, readback: { revision: baseSha, checks: [checkReceipt] } }]);
         assert.equal((await head()).admission_open, false);
         const appendEffect = (sequence: number, status: string) => query(`INSERT INTO v2.effect_receipts
           (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
@@ -2458,6 +2478,21 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /replan_effect_reconciliation_required/u);
         await assert.rejects(cli('export', ...claimArgs(parent, 'revision-parent-b')), /scheduler_admit|pilot_queue_binding/u);
         await appendEffect(2, 'absent');
+        await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /replan_completion_revision_unverified/u);
+        await provision(admin, async sql => {
+          await sql.query(`INSERT INTO v2.g5_verification_receipts
+            (scope_id,goal_id,plan_id,task_id,run_id,check_id,exact_revision,body) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [...runKeys, parent.path.planId, completed.path.taskId, completedRun.executionRunId,
+            checkReceipt.verificationCheckId, checkReceipt.exactRevision, checkReceipt]);
+        });
+        const budget = async () => (await query(`SELECT calls::int,
+          (SELECT count(*)::int FROM v2.g3_reservations WHERE (scope_id,window_id)=($1,$2)) AS reservations
+          FROM v2.reasoning_windows WHERE (scope_id,window_id)=($1,$2)`, [key, runWindow])).rows;
+        await query(`UPDATE v2.reasoning_windows SET max_calls=calls WHERE (scope_id,window_id)=($1,$2)`, [key, runWindow]);
+        await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /g3_window_exhausted/u);
+        assert.deepEqual(await budget(), [{ calls: 4, reservations: 4 }]);
+        assert.deepEqual(await usage(), priorUsage);
+        await query(`UPDATE v2.reasoning_windows SET max_calls=8 WHERE (scope_id,window_id)=($1,$2)`, [key, runWindow]);
         const applied = await staged.apply();
         assert.deepEqual(applied.planning.replan?.affected, ['proof-b', 'proof-c']);
         assert.deepEqual(applied.planning.replan?.carried, [proof]);
@@ -2504,7 +2539,21 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           [...runKeys, applied.path.planId])).rows.map(row => row.task_id).sort(), ['proof-b', 'proof-c']);
         assert.deepEqual((await query(`SELECT exit_receipt FROM v2.executions WHERE (scope_id,goal_id,task_id)=($1,$2,'g5-proof')`,
           runKeys)).rows, [{ exit_receipt: completedReceipt }]);
-        assert.deepEqual(await usage(), priorUsage);
+        const records = (await usage()).map(({ body }) => UsageLedgerRecordSchema.parse(body));
+        const successorRecords = records.filter(({ invocation }) =>
+          invocation.work.kind === 'planning' && invocation.work.planningWorkId === applied.path.planId);
+        assert.deepEqual(records.filter(record => !successorRecords.includes(record)), priorUsage.map(({ body }) => body));
+        const charges = successorRecords.filter(record => record.kind === 'settlement');
+        const reservations = successorRecords.filter(record => record.kind === 'reservation');
+        assert.equal(charges.length, 4);
+        assert.equal(reservations.length, 4);
+        assert.equal(new Set(charges.map(({ invocation }) => invocation.invocationId)).size, 4);
+        for (const charge of charges) {
+          assert.equal(charge.outcome, 'succeeded');
+          assert.equal(charge.invocation.phase, 'critique');
+          assert.ok(reservations.some(reservation => canonicalDigest(reservation.invocation) === canonicalDigest(charge.invocation)));
+        }
+        assert.deepEqual(await budget(), [{ calls: 8, reservations: 8 }]);
         const after = await history();
         assert.equal(after.runId, baseline.runId);
         assert.ok(after.events.length > baseline.events.length);

@@ -33,7 +33,7 @@ import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { requireReplanReconciliation, verifiedBase } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
-import { completedTasks, isDispatchableGoalHead, readClaimSuccession, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
+import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../src/temporal/wire.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
@@ -515,7 +515,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && plan.approvalCapabilityId === settings.approvalCapabilityId
       && sameSubject(plan.requestedBy, config.identities.worker.subject)
       && !plan.planning.parent && !plan.planning.replan
-      && task.repositoryId === repositoryId && task.baseRevision === write.baseSha
+      && task.repositoryId === repositoryId && task.baseRevision === defaultWrite.baseSha
       && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
       && canonicalDigest(task.allowedActions.map(canonicalDigest).sort()) === canonicalDigest(actions.map(canonicalDigest).sort())
       && plan.planning.repositories.length === 1
@@ -1070,8 +1070,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       'pilot_replan_command');
       if (verb === 'prepare-replan') {
         requirePilot(command.kind === 'apply_replan' && command.decision.impact === 'material', 'material_replan_required');
-        const replacement = requirePlan(await commands.prepareReplan(principal.context, command));
         await db.run(principal.context, dispatchRead, sql => requireReplanReconciliation(sql, goalPath));
+        const replacement = requirePlan(await commands.prepareReplan(principal.context, command));
         const { tasks, planning } = replacement;
         const task = tasks.find(task => planning.replan?.affected.includes(task.path.taskId)) ?? tasks[0]!;
         const request: PilotPlanRequest = { successor: replacement, revision: command.expectedRevision,
@@ -1102,9 +1102,19 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
     if (verb === 'resume-claim') {
       const context = worker!.context;
-      requirePilot(String(context.scopeEpoch) === confirmation, 'pilot_queue_binding');
-      const request = ResumeClaimSchema.parse({ path: taskPath, planDigest: reviewId, scopeEpoch: context.scopeEpoch,
-        predecessorRequestId: claimRequestId, checkpointDigest: args[5],
+      const { head, plan: current } = await read(principal);
+      const plan = requirePlan(current);
+      requirePilot(planDigest(plan) === reviewId && String(plan.scopeEpoch) === confirmation
+        && head.plan_id === plan.path.planId && head.scope_epoch === plan.scopeEpoch, 'pilot_queue_binding');
+      const predecessor = await db.run(context, dispatchRead, sql => readSchedulerClaim(sql, path.scope, claimRequestId!));
+      const claim = predecessor?.claim;
+      const task = claim && plan.tasks.find(task => sameTask(task.path, claim.path));
+      if (!task || !claim || claim.planDigest !== reviewId || claim.scopeEpoch !== head.scope_epoch) return { status: 'stale_checkpoint' };
+      path = plan.path;
+      taskPath = task.path;
+      write = taskWrite(task);
+      const request = ResumeClaimSchema.parse({ path: taskPath, planDigest: claim.planDigest, scopeEpoch: claim.scopeEpoch,
+        predecessorRequestId: claim.requestId, checkpointDigest: args[5],
         expectedGeneration: z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number).parse(args[6]), commandId: args[7] });
       const { noPriorPublication } = await import('./g5-pilot-attempt.ts');
       const attempt = settings.attempt;
@@ -1289,5 +1299,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && claim.scopeEpoch === queue.scopeEpoch && claim.requestId === requestId, 'scheduler_claim');
     requirePilot(await scheduler.admit(context, claim), 'scheduler_admit');
     return { ...claim, admitted: true };
+  } catch (error) {
+    if (replan && error instanceof DomainDenial) throw new PilotBlocked(error.message, { cause: error });
+    throw error;
   } finally { await connection.close(); }
 }

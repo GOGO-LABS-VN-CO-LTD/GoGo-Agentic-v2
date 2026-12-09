@@ -14,6 +14,7 @@ import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
 import { CompletionReadback, requireReplanReconciliation } from '../persistence/replan.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
+import type { Sql } from '../persistence/postgres.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
@@ -133,6 +134,27 @@ async function deliverNotice(host: PilotCustodyHost, path: Pick<PilotCustodyHost
   await acknowledgeNotice(inbox, canonicalDigest(eventId), Buffer.from(JSON.stringify(contents) + '\n'));
 }
 
+export async function readPilotCompletion(sql: Sql, observation: {
+  proof: z.infer<typeof ReplanCompletionSchema>;
+  receipt: z.infer<typeof EvidenceRefSchema>;
+  readback: z.infer<typeof CompletionReadback>;
+}) {
+  const { scope, goalId, planId, taskId, executionRunId } = observation.proof.path;
+  const keys = [scopeKey(scope), goalId, planId, taskId, executionRunId];
+  const { rows: [row] } = await sql.query(`SELECT exit_receipt FROM v2.executions
+    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, keys);
+  const receipt = EvidenceRefSchema.safeParse(row?.exit_receipt).data;
+  if (!receipt || canonicalDigest(observation.receipt) !== canonicalDigest(receipt)) return null;
+  const { rows } = await sql.query(`SELECT body FROM v2.g5_verification_receipts
+    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, keys);
+  const persisted = new Map(rows.map(({ body }) => [canonicalDigest(body), body]));
+  const readback = CompletionReadback.safeParse({
+    revision: observation.proof.exactRevision,
+    checks: observation.readback.checks.map(check => persisted.get(canonicalDigest(check))),
+  }).data;
+  return readback && readback.revision === observation.readback.revision ? readback : null;
+}
+
 async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   await requireSandboxHost(host);
   const { grants, replans = [], baseReviewer } = await permitted('grant_lookup', () => custodyGrants(host));
@@ -227,14 +249,8 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
         const observation = approvedCandidate(successor.path)?.completions
           ?.find(item => canonicalDigest(item.proof) === canonicalDigest(proof));
         if (!observation) return null;
-        const { scope, goalId, planId, taskId, executionRunId } = proof.path;
         const { broker } = host.planning.principal(context);
-        return broker.run(context, { purpose: 'execution', action: 'read' }, async sql => {
-          const { rows: [row] } = await sql.query(`SELECT exit_receipt FROM v2.executions
-            WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, [scopeKey(scope), goalId, planId, taskId, executionRunId]);
-          const receipt = EvidenceRefSchema.safeParse(row?.exit_receipt).data;
-          return receipt && canonicalDigest(observation.receipt) === canonicalDigest(receipt) ? observation.readback : null;
-        });
+        return broker.run(context, { purpose: 'execution', action: 'read' }, sql => readPilotCompletion(sql, observation));
       },
       validateReplanEvidence(context, replacement) {
         const pinned = approvedCandidate(replacement.path)?.candidate;

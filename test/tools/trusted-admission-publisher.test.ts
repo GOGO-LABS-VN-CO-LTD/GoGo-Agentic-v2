@@ -2535,33 +2535,38 @@ function nextSweepTick(cron: string, after: Date): Date {
   const [minutes, hours, ...calendar] = cron.split(/\s+/);
   assert.deepEqual(calendar, ['*', '*', '*']);
   assert.match(minutes ?? '', /^\d{1,2}(,\d{1,2})*$/);
-  assert.match(hours ?? '', /^(\*|\d{1,2})$/);
+  assert.match(hours ?? '', /^(\*|\d{1,2}|\*\/(?:[1-9]|1\d|2[0-3]))$/);
   const minuteList = minutes!.split(',').map(Number);
+  const hourStep = hours!.startsWith('*/') ? Number(hours!.slice(2)) : null;
   const tick = new Date((Math.floor(after.getTime() / 60_000) + 1) * 60_000);
   for (let minute = 0; minute < 24 * 60; minute++, tick.setUTCMinutes(tick.getUTCMinutes() + 1)) {
-    if (minuteList.includes(tick.getUTCMinutes()) &&
-        (hours === '*' || Number(hours) === tick.getUTCHours())) return tick;
+    const hour = tick.getUTCHours();
+    const hourMatches = hourStep === null ? hours === '*' || Number(hours) === hour : hour % hourStep === 0;
+    if (minuteList.includes(tick.getUTCMinutes()) && hourMatches) return tick;
   }
   assert.fail(`No tick found for ${cron}`);
 }
 
-void test('Fable240 F-02 scheduled publisher runs once every 60 minutes UTC', () => {
+void test('Fable240 F-02 scheduled publisher runs at :07 every 60 minutes UTC', () => {
   const cron = publisherCron();
   const dayStart = Date.UTC(2026, 10, 22);
   const dayEnd = Date.UTC(2026, 10, 23);
   let tick = nextSweepTick(cron, new Date(dayStart - 1));
+  const firstTick = tick;
+  const gaps: number[] = [];
 
   // The last tick of the day is compared with the first tick of the next day.
   while (tick.getTime() < dayEnd) {
     const next = nextSweepTick(cron, tick);
-    const gapMinutes = (next.getTime() - tick.getTime()) / 60_000;
-    assert.equal(gapMinutes, 60,
-      `Cron ${cron} leaves a ${gapMinutes}-minute gap from ${tick.toISOString()} to ${next.toISOString()}`);
+    gaps.push((next.getTime() - tick.getTime()) / 60_000);
     tick = next;
   }
+  assert.equal(gaps.length, 24, `Cron ${cron}: ticks per UTC day`);
+  assert.deepEqual(gaps, Array<number>(24).fill(60));
+  assert.equal(firstTick.toISOString(), '2026-11-22T00:07:00.000Z');
 });
 
-async function scheduledExpiry(t: import('node:test').TestContext) {
+async function scheduledExpiry(t: import('node:test').TestContext, deadline = new Date('2026-11-22T14:24:07.000Z')) {
   const cron = publisherCron();
   const checkout = publisherCheckout(t);
   const pinned = loadApprovalPolicy();
@@ -2571,7 +2576,6 @@ async function scheduledExpiry(t: import('node:test').TestContext) {
   const repositoryId = realController.repository.id;
   const { ctx, checks } = setup(t0, pinned);
   const bound = { ...ctx, subject: { ...ctx.subject, repositoryId } };
-  const deadline = new Date('2026-11-22T14:24:07.000Z');
   const entry = approval({ repositoryId, approverId, policySha: checkout.revision, policyDigest: digest,
     expiresAt: new Date(deadline.getTime() + pinned.invalidateMarginMinutes * 60_000).toISOString() });
   await append(bound, entry);
@@ -2630,6 +2634,27 @@ void test('#238 scheduled publisher sweeps the same canonical check within the c
   assert.ok(tick.getTime() - deadline.getTime() <= 60 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 60 minutes`);
   assert.ok(admitted.approval && tick.getTime() < Date.parse(admitted.approval.expiresAt));
   assert.equal(tick.toISOString(), '2026-11-22T15:07:00.000Z');
+});
+
+void test('#401 a deadline just after a scheduled tick still lowers the canonical check before expiry', async t => {
+  const deadline = new Date('2026-11-22T00:08:00.000Z');
+  const { run, canonical, admitted, tick } = await scheduledExpiry(t, deadline);
+  const prior = run(new Date('2026-11-22T00:07:00.000Z'));
+  assert.equal(prior.result.status, 0, prior.result.stderr);
+  assert.equal(prior.canonicalWrites.length, 0);
+  assert.equal(prior.runs.find(check => check.id === canonical.id)?.conclusion, 'success');
+
+  const swept = run(tick, prior.runs);
+  assert.equal(swept.result.status, 0, swept.result.stderr);
+  const lowered = swept.runs.find(check => check.id === canonical.id);
+  assert.equal(lowered?.conclusion, 'failure');
+  assert.equal(lowered.head_sha, canonical.head_sha);
+  const decision = decisionOf(lowered);
+  assert.equal(decision.reason, 'approval deadline reached');
+  assert.equal(decision.decidedAt, tick.toISOString());
+  assert.ok(admitted.approval);
+  assert.ok(Date.parse(decision.decidedAt) < Date.parse(admitted.approval.expiresAt),
+    `Canonical check lowered at ${decision.decidedAt}, approval expires at ${admitted.approval.expiresAt}`);
 });
 
 function seedSweepDuplicates(checks: FakeChecks, conclusion: 'success' | 'failure' = 'success') {

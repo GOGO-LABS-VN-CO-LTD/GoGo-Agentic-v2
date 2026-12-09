@@ -109,7 +109,7 @@ export function critiqueRequests(plan: PlanCandidate['plan'], policy: CritiqueAu
 }
 
 export class PlanCritic {
-  constructor(private readonly ledger: CritiqueLedger, private readonly collector: ContextCollector,
+  constructor(private readonly ledger: CritiqueLedger, private readonly collector: Pick<ContextCollector, 'use'>,
     private readonly dispatch: CritiqueDispatch, private readonly verify: Verify) {}
 
   #record(context: TenantContext, plan: PlanCandidate['plan'], entry: CritiqueEntry, grant?: Grant) {

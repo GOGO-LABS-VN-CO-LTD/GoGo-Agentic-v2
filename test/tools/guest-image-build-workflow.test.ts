@@ -8,7 +8,10 @@ import type { TestContext } from 'node:test';
 import { createHash } from 'node:crypto';
 import { guestTimeout, hostTimeout, runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
+import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotTap } from './temporal-tap-fixtures.ts';
+import { acceptImage, acceptanceHostTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 
 // GOGO-82 PR 3: the guest image build is a protected develop job; it never checks out or runs candidate code,
 // and the publish credentials reach exactly one step.
@@ -83,7 +86,6 @@ void test('GOGO-82 guest image build binds the publish environment to the build 
   assert.equal((text.match(/secrets\./g) ?? []).length, 5);
   assert.equal((block.match(/secrets\./g) ?? []).length, 5);
   assert.match(block, /\n {8}run: bash tools\/trusted-admission\/guest-image\/publish\.sh "\$RUNNER_TEMP\/guest-image"$/);
-  // The only token use is the read-only blob fetch of the optional extra lockfile.
   assert.equal((text.match(/github\.token/g) ?? []).length, 1);
   assert.match(step('Read extra lockfile blobs'), /GH_TOKEN: \$\{\{ github\.token \}\}/);
   // Expressions reach scripts only through env, never interpolated into a run line.
@@ -171,20 +173,77 @@ function worstHostMinutes() {
   }
 }
 
+const { roster } = policySchema.parse(JSON.parse(readFileSync(join(root, 'tools/trusted-admission/policy.json'), 'utf8')));
+
+void test('#405 self-acceptance shares the host deadline across the full roster', t => {
+  const work = mkdtempSync(join(tmpdir(), 'guest-roster-budget-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const qcow2 = join(work, 'image.qcow2');
+  writeFileSync(qcow2, 'qcow2 fixture');
+  const head = 'a'.repeat(40);
+  const image = { url: 'https://images.example.test/admission.qcow2', sha256: 'f'.repeat(64) };
+
+  const measure = (slotHostMs: number) => {
+    let clock = 0;
+    let hostMs = 0;
+    const booted: string[] = [];
+    const host = localImageHost(qcow2, {
+      now: () => clock,
+      run: (tool, _args, { timeout }) => {
+        if (tool === 'xorriso') {
+          hostMs += Math.min(slotHostMs, timeout);
+          clock += Math.min(slotHostMs, timeout);
+          if (timeout < slotHostMs) throw new Error('fixture host command timed out');
+        }
+        if (tool === 'sha256sum') return Buffer.from(image.sha256 + '  guest.qcow2\n');
+        if (tool === 'qemu-img') return Buffer.from('{"format":"qcow2"}');
+        return Buffer.alloc(0);
+      },
+      boot: directory => {
+        clock += guestTimeout;
+        const script = readFileSync(join(directory, 'seed/command'), 'utf8').trim();
+        const gate = roster.find(entry => entry.script === script);
+        assert.ok(gate);
+        booted.push(gate.slot);
+        writeFileSync(join(directory, 'status'), `admission-v1 ${head} 0\n`);
+        if (gate.kind === 'check') return '';
+        if (gate.slot === temporalPilotSlot) return pilotTap();
+        return [`# Subtest: ${gate.title}`, ...Array.from({ length: gate.minimum }, (_, i) =>
+          `    ok ${i + 1} - ${i === 0 && gate.requiredCase ? gate.requiredCase : 'case ' + (i + 1)}`),
+        `    1..${gate.minimum}`, `ok 1 - ${gate.title}`, `# tests ${gate.minimum}`,
+        '# fail 0', '# skipped 0', '# todo 0', ''].join('\n');
+      },
+    });
+    const results = acceptImage({ image, input: { head, pack: Buffer.alloc(0) }, roster, host, now: () => clock });
+    return { results, booted, hostMs };
+  };
+
+  const full = measure(90_000);
+  assert.equal(full.hostMs, 990_000);
+  assert.deepEqual(full.booted, roster.map(gate => gate.slot));
+  assert.ok(full.results.every(result => result.passed), JSON.stringify(full.results.filter(result => !result.passed)));
+
+  const exhausted = measure(100_000);
+  assert.equal(exhausted.hostMs, 17 * 60_000);
+  assert.deepEqual(exhausted.booted, roster.slice(0, -1).map(gate => gate.slot));
+  assert.equal(exhausted.results.filter(result => result.passed).length, 10);
+  assert.equal(exhausted.results.at(-1)?.error, 'fixture host command timed out');
+});
+
 void test('GOGO-82 guest image build fits the job timeout with the guest boot cap of every roster slot', () => {
   const slotMinutes = guestTimeout / 60_000;
   const hostMinutes = hostTimeout / 60_000;
   // The measured worst case of all host commands together, not one command's limit.
   const hostWorst = worstHostMinutes();
   assert.equal(hostWorst, hostMinutes, 'host commands of one slot share one deadline');
-  const roster = (JSON.parse(readFileSync(join(root, 'tools/trusted-admission/policy.json'), 'utf8')) as { roster: unknown[] }).roster;
   const timeout = Number((/\n {4}timeout-minutes: (\d+)\n {4}env:/.exec(build) ?? [])[1]);
   const vm = Number((/\n {6}BUILD_VM_TIMEOUT_MINUTES: '(\d+)'\n/.exec(build) ?? [])[1]);
   for (const value of [slotMinutes, hostMinutes, timeout, vm]) assert.ok(value > 0);
   // Owner 2026-11-25: preserve the 18-minute guest cap per slot.
   assert.equal(slotMinutes, 18);
   // Setup 5, inputs 15, convert 10, upload 15. SBOMs (15) and Grype (10) run alongside all roster slots.
-  const budget = 5 + 15 + vm + 10 + Math.max(15 + 10, roster.length * (slotMinutes + hostWorst)) + 15;
+  const rosterHostMinutes = Math.min(roster.length * hostWorst, acceptanceHostTimeout / 60_000);
+  const budget = 5 + 15 + vm + 10 + Math.max(15 + 10, roster.length * slotMinutes + rosterHostMinutes) + 15;
   assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);
   assert.equal(timeout, 310, 'preserve the guest image build cap');
   assert.ok(timeout <= 360, 'GitHub-hosted jobs stop at 6 hours');
@@ -492,6 +551,32 @@ void test('GOGO-82 the extra lockfile reader refuses anything but a full commit 
     assert.equal(result.status, 1);
     assert.match(result.stdout, /extra_lock_sha must be a full 40-character lowercase commit SHA/);
   }
+});
+
+void test('#391 provisioning enters the detached netns through the RootlessKit child root', t => {
+  const checks = /^client_range=.*\n[\s\S]*?^\[\[ \$client_low .* \]\]$/m.exec(source('provision.sh'))?.[0];
+  assert.ok(checks);
+  const work = mkdtempSync(join(tmpdir(), 'guest-rootless-netns-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const state = 'run/user/1000/dockerd-rootless';
+  const childState = join('proc/1234/root', work, state);
+  for (const path of [state, childState]) mkdirSync(join(work, path), { recursive: true });
+  writeFileSync(join(work, state, 'child_pid'), '1234');
+  writeFileSync(join(work, state, 'netns'), '');
+  writeFileSync(join(work, childState, 'netns'), '32768 60999\n');
+  const result = spawnSync('bash', ['-eu', '-c', [
+    'uid=1000',
+    'port_range=net.ipv4.ip_local_port_range',
+    'sysctl() { echo "10000 32767"; }',
+    'nsenter() {',
+    '  if [[ ! -s ${1#--net=} ]]; then echo "nsenter: Invalid argument" >&2; return 1; fi',
+    '  cat "${1#--net=}"',
+    '}',
+    checks.replaceAll('/run/user/', '$WORK_DIR/run/user/').replaceAll('/proc/', '$WORK_DIR/proc/'),
+  ].join('\n')], { cwd: work, encoding: 'utf8', env: { ...process.env, WORK_DIR: work } });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^KVM client_range=10000-32767 allocator_range=32768-60999$/m);
 });
 
 // GOGO-82 A6: the guest boots the locked kernel, never the cloud image kernel it replaced.

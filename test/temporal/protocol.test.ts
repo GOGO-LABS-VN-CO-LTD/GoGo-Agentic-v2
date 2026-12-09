@@ -4,14 +4,22 @@ import assert from 'node:assert/strict';
 import { WorkflowClient } from '@temporalio/client';
 import type { Client } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
-import { listParkedGoalWorkflows, workflowDispatchCheck } from '../../src/temporal/ingress.ts';
+import { listParkedGoalWorkflows, pilotPlanningFence, workflowDispatchCheck } from '../../src/temporal/ingress.ts';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
+import type { Event } from '../../src/contracts/domain.ts';
+import type { UsageInvocation } from '../../src/contracts/usage.ts';
+import { workflowKey } from '../../src/persistence/commands.ts';
+import type { EffectsPolicy } from '../../src/persistence/effects.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
+import { runPilotPlannerActivity } from '../../src/reasoning/activity.ts';
+import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
 import { allowsWorkflowDispatch, POLL_MS, RECOVERY_POLL_MS, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
 import type { Recovery, Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { activityDefaults } from '../../src/temporal/workflows/timing.ts';
-import { gogo, productB } from '../contracts/fixtures.ts';
+import { authenticate, epoch, evidence, gogo, grant, grantRef, hash, planPath, productB, taskPath, worker } from '../contracts/fixtures.ts';
 
 const initial: Snapshot = {
   goal: 'a'.repeat(64), reasoningQueue: 'reasoning', lineage: null, cursor: { sequence: 0, token: null },
@@ -104,6 +112,88 @@ void test('inventory 114: dispatch query denies an incomplete snapshot and accep
   reply = { ...initial, ...partial };
   assert.equal(await check(ref), true);
   assert.equal(queries.length, 2);
+});
+
+void test('pilot planner cannot start the provider while Temporal replays past the create receipt', async () => {
+  const clock = new Date();
+  const created: Event = { version: 1, eventId: 'create', commandId: 'create', correlationId: 'create',
+    path: { scope: gogo, goalId: planPath.goalId }, kind: 'goal_phase', sequence: 1, scopeEpoch: epoch,
+    occurredAt: clock.toISOString(), reference: evidence };
+  const goal = workflowKey('dev', created.path);
+  const lineage = '50acd9c5-395e-46d0-b82d-f729ca9356eb';
+  const pending = project(created, { kind: 'create' });
+  const token = canonicalDigest({ ref: { goal, lineage }, before: initial.cursor, pending,
+    phase: 'intake', wait: null, admission: false });
+  const fresh = { ...initial, goal, lineage, cursor: { sequence: 1, token } };
+  let reply: Snapshot = fresh;
+  const connection = {
+    withDeadline: (_deadline: number, work: () => Promise<unknown>) => work(),
+    workflowService: { queryWorkflow: () => Promise.resolve({
+      queryResult: { payloads: [defaultPayloadConverter.toPayload(reply)] },
+    }) },
+  } as unknown as Client['connection'];
+  const fence = pilotPlanningFence({ connection, workflow: new WorkflowClient({ connection }) } as Client, created, 'dev');
+  assert.equal(await fence(goal, lineage, 1, token), true);
+  reply = { ...fresh, cursor: { sequence: 1, token: hash } };
+  assert.equal(await fence(goal, lineage, 1, hash), false, 'matching snapshot with an unrelated token');
+
+  const { provider, model, family } = ROUTES.synthesis;
+  const tool = launcherTool(provider);
+  const capability = { version: 1, capabilityId: tool.capabilityId, purpose: 'reason', action: 'read', exportAllowed: true,
+    resource: { scope: gogo, kind: 'tool', resourceId: tool.manifestId } } as const;
+  const plannerGrant = grant(worker, capability, 'pilot-planner');
+  const registered = { version: 1, manifestId: tool.manifestId, manifestVersion: tool.manifestVersion,
+    argumentSchemaVersion: tool.argumentSchemaVersion, destination: tool.destination,
+    workspace: gogo, capability, enabled: true, approvalClass: 'read_only',
+    rateScopeId: 'pilot', budgetScopeId: 'pilot', secretRef: '/fixture' };
+  const invocation: UsageInvocation = { version: 1, invocationId: 'pilot-plan', scope: gogo, costCenterId: 'pilot', brainId: null,
+    issueId: '331', work: { kind: 'planning', planningWorkId: planPath.planId, goalId: planPath.goalId },
+    agentRole: 'synthesis', phase: 'plan', traceId: 'trace', correlationId: 'correlation', requested: { provider, model, family },
+    route: 'api', billingAccountId: 'pilot', reservedAt: clock.toISOString() };
+  const rowsFor = (statement: string): Record<string, unknown>[] => {
+    if (statement.includes('FROM v2.goal_heads')) return [{ revision: 1, sequence: 1, scope_epoch: epoch, plan_id: null, admission_open: false,
+      workflow_key: goal, workflow_token: token, workflow_lineage: lineage, workflow_phase: 'intake', workflow_sequence: 1 }];
+    if (statement.includes('FROM v2.outbox')) return [{ deadline: new Date(clock.getTime() + 180_000) }];
+    if (statement.includes('clock_timestamp() AS now')) return [{ now: clock }];
+    if (statement.includes('FROM v2.pilot_planning_envelopes')) return [{}];
+    if (statement.includes('FROM v2.pilot_planner_turns')) return [];
+    if (statement.includes('FROM v2.tool_manifests')) return [{ body: registered, digest: canonicalDigest(registered) }];
+    if (statement.includes('FROM v2.usage_reservations')) return [{ body: invocation }];
+    if (statement.includes('INSERT INTO v2.usage_')) return [{}];
+    if (statement.includes('v2.reserve_g3(') || statement.includes('v2.control_grant(')) return [{ allowed: true }];
+    if (statement.includes('v2.policy_caller_grants(')) return [{ body: plannerGrant }];
+    if (statement.includes('INSERT INTO v2.pilot_planner_turns')) return [{ remaining: 1000 }];
+    return assert.fail('unexpected planner SQL ' + statement);
+  };
+  const sql: Sql = { query(statement) {
+    const rows = rowsFor(statement);
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } };
+  const gate: EffectsPolicy['gate'] = {
+    authorizeIn: () => Promise.resolve({ epoch: { scopeEpoch: epoch } } as Awaited<ReturnType<EffectsPolicy['gate']['authorizeIn']>>),
+    checkIn: () => Promise.resolve(),
+    withAuthorizedIn: (_sql, _operation, _decision, work) => work({} as never),
+    requireAuthorizedOperation: () => {},
+  };
+  let starts = 0;
+  const input: Parameters<typeof runPilotPlannerActivity>[0] = {
+    broker: { run: (_context, _request, work) => work(sql) },
+    policy: { gate, grant: () => Promise.resolve(grantRef(plannerGrant.grantId)) },
+    context: authenticate('worker'), path: planPath, taskId: taskPath.taskId,
+    revision: 1, envelopeDigest: hash, manifestDigest: hash, invocation, window: 'pilot', signal: new AbortController().signal,
+    check: head => fence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!),
+    recheck: () => Promise.resolve(),
+  };
+  const run = () => runPilotPlannerActivity(input, () => {
+    starts++;
+    return Promise.reject(new Error('fixture provider started'));
+  }, 'test prompt');
+  reply = { ...fresh, recoveryThrough: 2 };
+  await assert.rejects(run(), /pilot_planning_fence/u);
+  assert.equal(starts, 0);
+  reply = fresh;
+  await assert.rejects(run(), /fixture provider started/u);
+  assert.equal(starts, 1);
 });
 
 void test('inventory 115: parked visibility skips malformed rows before querying', async () => {
@@ -322,4 +412,22 @@ void test('ApprovedReasoningStartRejectsStaleTriggerAndGeneration', async t => {
   await t.test('stale generation', () => {
     assert.equal(check(state, ref, 'approved_reasoning', { ...turn, generation: 3 }), false);
   });
+});
+
+void test('#377 stop after Owner approval retains the first pending ordered admission', () => {
+  const event: Event = { version: 1, eventId: 'transition', commandId: 'transition', correlationId: 'transition',
+    path: { scope: gogo, goalId: planPath.goalId }, kind: 'goal_phase', sequence: 1, scopeEpoch: epoch,
+    occurredAt: '2026-12-06T00:00:00Z', reference: evidence };
+  const apply = (state: Snapshot, record: Parameters<typeof project>[1]) => reduce(state, project(event, record).control);
+  const planned = apply(initial, { kind: 'plan' });
+  const approved = apply(planned, { kind: 'approve', approvalId: 'owner-approval' });
+  const paused = apply(approved, { kind: 'stop' });
+  assert.equal(paused.phase, 'paused');
+  assert.equal(paused.admission, false);
+  const resumed = apply(paused, { kind: 'resume', evidence });
+  assert.equal(resumed.phase, 'awaiting_approval');
+  assert.equal(resumed.admission, true, 'pending ordered admission lost after valid Owner resume');
+  const admitted = apply(resumed, { kind: 'admitted', approvalId: 'owner-approval' });
+  assert.equal(admitted.phase, 'executing');
+  assert.equal(admitted.admission, false);
 });

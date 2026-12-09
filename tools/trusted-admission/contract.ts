@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { temporalPilotCases, temporalPilotSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -66,6 +67,71 @@ export const observationSchema = z.discriminatedUnion('kind', [
     requiredCase: label.optional(),
   }),
 ]);
+export const supervisorStep = z.enum([
+  'start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'fixture', 'gate', 'residue', 'report',
+]);
+export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTimeoutFailure', 'subtestsFailed', 'cancelledByParent']);
+export const unknownEvidence = 'unknown';
+const unknown = z.literal(unknownEvidence);
+// Protected case labels. A candidate can select a label by exact match, never supply its text.
+const caseLabels = {
+  'integration-postgres-b': [
+    ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
+      .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
+    ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
+      .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
+  ],
+  'integration-temporal-lifecycle': [
+    'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+    '#244 Temporal schema resume and frontend readiness',
+    'owner cancellation immediately after the first workflow projection reaches cancelled',
+  ],
+  [temporalPilotSlot]: temporalPilotCases,
+  'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
+  'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
+  'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
+} satisfies Record<string, readonly string[]>;
+export function protectedCaseLabel(gateSlot: string, name: string) {
+  return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
+}
+
+const fileLabels = {
+  'integration-postgres-a': ['postgres.test.ts'],
+  'integration-postgres-b': ['postgres-g5.test.ts'],
+  'integration-temporal-lifecycle': ['temporal.test.ts'],
+  [temporalPilotSlot]: [
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+  ],
+  'integration-temporal-workflow': ['workflow.test.ts'],
+  'integration-temporal-brain': ['brain.test.ts'],
+  'integration-temporal-br20': ['br20-stock.test.ts'],
+  'integration-launcher': ['launcher.test.ts'],
+  'integration-g5-stop': ['execution-stop.test.ts'],
+  'integration-g5-workspace': ['workspace-leases.test.ts'],
+} satisfies Record<string, readonly string[]>;
+export function protectedFileLabel(gateSlot: string, name: string) {
+  return Object.entries(fileLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
+}
+
+const failureDiagnostic = z.strictObject({
+  slot, step: supervisorStep, exit: id.max(255), ordinal: id.or(unknown),
+  file: z.enum(Object.values(fileLabels).flat()).or(unknown).optional(),
+  name: z.enum([...Object.values(caseLabels).flat(), ...Object.values(fileLabels).flat()]).or(unknown),
+  failureType: testFailureType.or(unknown),
+  pass: count.or(unknown), fail: count.or(unknown), skip: count.or(unknown),
+  tapBytes: count.max(8 * 1024 * 1024).or(unknown),
+}).refine(({ slot, file, name }) =>
+  (file === undefined || protectedFileLabel(slot, file) === file) &&
+  (protectedCaseLabel(slot, name) === name || name === file));
+export const guestFailureSchema = z.strictObject({
+  executor: attempt, checkRunId: id, diagnostic: failureDiagnostic,
+});
+export const failureReceiptSchema = guestFailureSchema.extend({
+  schemaVersion: z.literal(schemaVersion), requestArtifact: artifact, nonce: digest, measuredSha: sha,
+});
+export type GuestFailure = z.infer<typeof guestFailureSchema>;
+export type FailureReceipt = z.infer<typeof failureReceiptSchema>;
+
 const proof = attempt.extend({
   slot, jobId: id, gateStep: id, gateVersion: id, inputDigest: digest,
   measuredSha: sha, executed: z.boolean(), exitCode: count, gateConclusion: label,

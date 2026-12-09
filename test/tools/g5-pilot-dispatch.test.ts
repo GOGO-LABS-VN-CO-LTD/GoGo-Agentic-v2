@@ -7,23 +7,31 @@ import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
+import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
+import { PlanVersionSchema } from '../../src/contracts/domain.ts';
+import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
-import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, ref, repo, repository,
+import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
@@ -41,13 +49,212 @@ void test('F-01 exports only a durable claim and reuses the same request and wor
   assert.equal(pilot.claimCount(), 1);
 });
 
-void test('G5 Owner cancels the exported scheduler attempt and replays the decision', async t => {
+void test('#379 claim and export resume the same approval with signed successor coverage', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.claim();
+  pilot.expireApproval();
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  pilot.renewApproval();
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.ok(await pilot.attempt('export'));
+  pilot.revoke(approval.authorization.grantId);
+  await assert.rejects(pilot.claim(), blocked('approve/owner-review'));
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+});
+
+void test('#382 pilot dispatch resumes an expired claim from a checkpoint', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  const predecessor = await pilot.claim();
+  pilot.expireClaim();
+  await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const resumed = await pilot.resume(checkpoint);
+  const receipt = z.object({ requestId: z.string() }).parse(resumed);
+  assert.notEqual(receipt.requestId, z.object({ requestId: z.string() }).parse(predecessor).requestId);
+  assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, checkpointDigest: checkpoint,
+    resumeFrom: 'claim_successor', claim: { ...z.object({ approvalId: z.string() }).parse(predecessor), requestId: receipt.requestId } });
+  assert.deepEqual(await pilot.resume(checkpoint), resumed);
+  await pilot.initializeJournal();
+  const exported = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor(receipt.requestId, 'export'));
+  const received = await pilot.attemptFor(receipt.requestId, 'handover', dirname(exported.manifestFile));
+  assert.partialDeepStrictEqual(received, { requestId: receipt.requestId, checkpointDigest: checkpoint });
+  assert.deepEqual(await pilot.attemptFor(receipt.requestId, 'status'), received);
+  pilot.expireClaim();
+  pilot.fenceGoal();
+  pilot.revoke(repo.grantId);
+  assert.deepEqual(await pilot.attemptFor(receipt.requestId, 'status'), received);
+});
+
+void test('Astra F-01 resume requires publication evidence after ledger loss', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  rmSync(attempt.ledgerPath);
+  assert.deepEqual(await pilot.resume(checkpoint), { status: 'reconcile_required' });
+});
+
+for (const state of ['abandoned', 'expired', 'fenced'] as const) {
+  void test('Astra F-02 first handover rejects a successor that is ' + state, async t => {
+    const pilot = fixture(t, 'ordered');
+    const predecessor = 'astra-f02-' + state;
+    seedEmptyPublishLedger(attempt.ledgerPath);
+    t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+    await pilot.claim(predecessor);
+    pilot.expireClaim();
+    const checkpoint = pilot.persistResumeCheckpoint();
+    const { requestId } = admittedSuccessorSchema.parse(
+      await pilot.attemptFor(predecessor, 'resume-claim', checkpoint, '0', 'resume-command'));
+    await pilot.initializeJournal();
+    const exported = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor(requestId, 'export'));
+    if (state === 'fenced') pilot.fenceGoal();
+    else pilot.expireClaim();
+    if (state === 'abandoned') {
+      const nextCheckpoint = pilot.persistResumeCheckpoint();
+      const next = admittedSuccessorSchema.parse(await pilot.attemptFor(requestId, 'resume-claim', nextCheckpoint, '0', 'second-resume'));
+      assert.equal(next.predecessorRequestId, requestId);
+    }
+    await assert.rejects(pilot.attemptFor(requestId, 'handover', dirname(exported.manifestFile)), blocked('claim_handover_inactive'));
+    await assert.rejects(pilot.attemptFor(requestId, 'status'), PilotBlocked);
+  });
+}
+
+void test('Astra F-03 resume replay returns the committed successor after grant revocation', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const committed = admittedSuccessorSchema.parse(await pilot.resume(checkpoint));
+  pilot.revoke(repo.grantId);
+  assert.deepEqual(await pilot.resume(checkpoint), { ...committed, admitted: false });
+  await assert.rejects(pilot.attemptFor(committed.requestId, 'export'), blocked('attempt_live_grants'));
+});
+
+void test('Astra F-04 integration verifier preserves the full resume replay receipt', async t => {
+  const pilot = fixture(t, 'ordered');
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  await pilot.claim();
+  pilot.expireClaim();
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const committed = admittedSuccessorSchema.parse(await pilot.resume(checkpoint));
+  assert.deepEqual(await pilot.resume(checkpoint), committed);
+});
+
+void test('#379 claim and export cover both expired builder grants for the committed approval', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claim = await pilot.claim();
+  pilot.expireBuilders();
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+  await assert.rejects(pilot.attempt('export'), blocked('attempt_live_grants'));
+  pilot.renewBuilders();
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.ok(await pilot.attempt('export'));
+  pilot.revoke(repo.grantId);
+  await assert.rejects(pilot.claim(), blocked('dispatch/repository'));
+});
+
+void test('#379 exports the exact unsigned bytes for Owner renewal of the committed agent action', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims, signingBytesBase64 } = z.strictObject({ claims: RenewRunAuthorizationSchema, signingBytesBase64: z.base64() })
+    .parse(await pilot.draftRenewal('agent'));
+  assert.partialDeepStrictEqual(claims, {
+    planDigest: approval.planDigest, approvalId: approval.approvalId, predecessorGrantRef: ref(agent),
+    successorGrantRef: { grantId: 'new-grant', revision: 1, revokeEpoch: 0 }, commandId: 'renew-command', nonce: 'renew-nonce',
+  });
+  assert.equal(Date.parse(claims.expiresAt) - Date.parse(claims.notBefore), 1_200_000);
+  assert.deepEqual(Buffer.from(signingBytesBase64, 'base64'), runRenewalBytes(claims));
+  assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewWhileFenced(claims), blocked('renewal_admission'));
+});
+
+void test('#365 F-02 await-claim checks cross-Goal capacity under the turn lock and preserves replay', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.setCompetingClaim(true);
+  await assert.rejects(pilot.claim(), blocked('scheduler_claim'));
+  assert.equal(pilot.claimCount(), 0);
+  pilot.setCompetingClaim(false);
+  const claim = await pilot.claim();
+  pilot.setCompetingClaim(true);
+  assert.deepEqual(await pilot.claim(), claim);
+  assert.equal(pilot.claimCount(), 1);
+});
+
+void test('off-host attempt imports a signed response and rechecks it before creating the proof', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.useImportedIssuer();
+  const requestId = 'off-host-attempt';
+  const invoke = (verb: string, ...args: string[]) => pilot.attemptFor(requestId, verb, ...args);
+  await pilot.claim(requestId);
+  const { manifestFile } = await invoke('export') as { manifestFile: string };
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const handoff = join(root, 'g5-attestation-handoff');
+  const reviewFile = join(handoff, 'transfer-review.json');
+  const proofFile = join(dirname(manifestFile), 'worker.json');
+  const response = join(handoff, 'transfer-response.json');
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  await assert.rejects(invoke('attest', expiresAt), blocked('worker_issuer_response_required'));
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', proofFile), blocked('attempt_handoff_custody'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', join(root, 'stray.json')), blocked('attempt_handoff_custody'));
+  symlinkSync(dirname(manifestFile), handoff, 'dir');
+  await assert.rejects(invoke('attest-export', expiresAt, '--out', join(handoff, 'worker.json')), blocked('attempt_directory_custody'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  rmSync(handoff);
+  mkdirSync(handoff, { mode: 0o700 });
+  await invoke('attest-export', expiresAt, '--out', reviewFile);
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  const review = G5AttemptReviewSchema.parse(JSON.parse(readFileSync(reviewFile, 'utf8')));
+  const evidencePath = join(root, 'trusted-review.json');
+  writeFileSync(evidencePath, JSON.stringify({
+    claims: { channel: 'worker', externalId: config.identities.worker.externalId, sessionId: workerContext.sessionId,
+      subject: worker, requestDigest: canonicalDigest(manifest.request), expiresAt },
+    request: manifest.request, attemptId: manifest.request.attemptId, scope: config.scope,
+    policyDigest: config.policyDigest, environmentId: config.environmentId, isolationDigest: canonicalDigest(isolationFor(manifest)),
+  }), { mode: 0o600 });
+  const issuerKey = join(root, 'issuer-for-owner-test.key');
+  writeFileSync(issuerKey, issuer.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  const signed = spawnSync(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', 'attempt',
+    issuerKey, workerProofPublicKey, reviewFile, response], {
+    input: canonicalDigest(review.claims) + '\n', encoding: 'utf8', env: { ...process.env, G5_ATTEMPT_EVIDENCE: evidencePath },
+  });
+  assert.equal(signed.status, 0, signed.stderr);
+  rmSync(issuerKey);
+  const parsed = G5WorkerProofSchema.parse(JSON.parse(readFileSync(response, 'utf8')));
+  const { responseFile } = await invoke('attest-import', '--in', response) as { responseFile: string };
+  assert.deepEqual(await invoke('attest-import', '--in', response), { responseFile });
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  writeFileSync(responseFile, JSON.stringify({ ...parsed, signature: 'B'.repeat(86) }));
+  await assert.rejects(invoke('attest', expiresAt), blocked('worker_proof_signature'));
+  assert.throws(() => readFileSync(proofFile), { code: 'ENOENT' });
+  writeFileSync(responseFile, JSON.stringify(parsed));
+  assert.deepEqual(await invoke('attest', expiresAt), { proofFile });
+  assert.deepEqual(await invoke('attest', expiresAt), { proofFile });
+  t.mock.method(Date, 'now', () => Date.parse(expiresAt) + 1);
+  await assert.rejects(invoke('attest-import', '--in', response), blocked('worker_proof_key'));
+  await assert.rejects(invoke('attest', expiresAt), blocked('worker_proof_key'));
+});
+
+void test('G5 Owner cancels the exported attempt and replays the decision during a planning outage', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { requestFile } = await pilot.attempt('export') as { requestFile: string };
   const request: unknown = JSON.parse(readFileSync(requestFile, 'utf8'));
   const manifestRequest = G5ManifestSchema.shape.request.parse(request);
   const command = ['cancel-attempt', path.goalId, manifestRequest.attemptId, canonicalDigest(request), 'owner-cancel'];
+  pilot.losePlanning();
+  await assert.rejects(pilot.prepare(), blocked('planning_services'));
   const assertDenial = async (args: string[], reason: string) => {
     const prior = pilot.denials.length;
     const result = await pilot.cancel(args);
@@ -71,7 +278,12 @@ void test('G5 Owner cancels the exported scheduler attempt and replays the decis
   assert.partialDeepStrictEqual(result, { status: 'cancelled', attemptId: manifestRequest.attemptId, correlationId: 'owner-cancel' });
   assert.deepEqual(await pilot.cancel(command), result);
   pilot.useWorkerProof();
+  const deployment = pilotDispatchBinding();
+  assert.ok(deployment && 'cancelGrant' in deployment);
+  const lookup = t.mock.method(deployment, 'cancelGrant', () => Promise.reject(new PilotBlocked('grant_lookup')));
   await assertDenial(command, 'cancel_owner_required');
+  await assertDenial(['cancel-attempt', 'foreign-goal', ...command.slice(2)], 'cancel_scope_binding');
+  assert.equal(lookup.mock.callCount(), 0);
   pilot.loseOwnerProof();
   const unresolved = await pilot.cancel(command);
   assert.ok('decisionId' in unresolved);
@@ -355,6 +567,15 @@ function blocked(reason: string) {
   return (error: unknown) => error instanceof PilotBlocked && error.message === reason;
 }
 
+for (const [grantId, reason] of [[approval.authorization.grantId, 'approve/owner-review'], [agent.grantId, 'use/agent']] as const) {
+  void test('#379 await-claim checks ' + reason + ' before allocating an ordered task', async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.revoke(grantId);
+    await assert.rejects(pilot.claim(), blocked(reason));
+    assert.equal(pilot.claimCount(), 0);
+  });
+}
+
 void test('F-01 blocks the first claim when repository dispatch is revoked after ordered admission', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.revoke();
@@ -397,10 +618,29 @@ void test('F-02 prepare blocks missing plan.admit with zero Goals', async t => {
   assert.equal(result.message, 'plan.admit');
 });
 
+void test('#334 prepare blocks a planning service that omits the pinned proof acceptance', async t => {
+  const pilot = fixture(t, 'missing-acceptance');
+  await assert.rejects(pilot.prepare(), blocked('pilot_brief_acceptance'));
+});
+
 void test('F-03 prepare refuses a shorter configured expiry for the same run', async t => {
   const pilot = fixture(t, 'retry');
   await assert.rejects(pilot.prepare(), pilot.create);
   await assert.rejects(pilot.prepare({ ...dispatch, grantExpiresAt: '2026-01-01T12:00:00Z' }), blocked('builder_grant_mismatch'));
+});
+
+void test('#327 review checks deployment repository binding after plan readback', async t => {
+  const pilot = fixture(t, 'review');
+  const parse = PlanVersionSchema.parse.bind(PlanVersionSchema);
+  let loaded: ReturnType<typeof parse> | undefined;
+  t.mock.method(PlanVersionSchema, 'parse', (value: unknown) => {
+    const parsed = parse(value);
+    // The schema binds task and planning repositories. Inject the mismatch after its readback.
+    if (loaded && value === loaded) loaded.planning.repositories[0]!.repositoryId = 'foreign-repository';
+    if (value === plan) loaded = parsed;
+    return parsed;
+  });
+  await assert.rejects(pilot.review(), blocked('pilot_plan_binding'));
 });
 
 void test('Fable F-01 requires an Owner signature bound to the goal, review, digest and expiry', async t => {
@@ -459,6 +699,98 @@ void test('Fable F-02 revokes the two run-bound builder grants via PolicyAdmin',
     [agent, repo].map(grant => [ownerContext, { grant: ref(grant), resource: grant.capability.resource }]));
 });
 
+void test('#379 revoke also ends every renewal successor of the two builder roots', async t => {
+  const pilot = fixture(t, 'review');
+  pilot.mintSuccessor(agent.grantId, 'agent-successor');
+  pilot.mintSuccessor(repo.grantId, 'repository-successor');
+  pilot.mintSuccessor(repo.grantId, 'repository-second-successor');
+  const revoke = t.mock.method(PolicyAdmin.prototype, 'revoke', () => Promise.resolve());
+  const successor = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  const expected = [
+    { grant: ref(agent), resource: agent.capability.resource }, { grant: ref(repo), resource: repo.capability.resource },
+    { grant: successor('agent-successor'), resource: agent.capability.resource },
+    { grant: successor('repository-successor'), resource: repo.capability.resource },
+    { grant: successor('repository-second-successor'), resource: repo.capability.resource },
+  ];
+  assert.deepEqual(await pilot.endPilot(), { path, revoked: expected.map(target => target.grant) });
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments.slice(0, 2)), expected.map(target => [ownerContext, target]));
+  assert.equal(new Set(revoke.mock.calls.map(call => call.arguments[2])).size, expected.length);
+});
+
+void test('#379 revoke reaches a successor that a renewal committed while the roots were being revoked', async t => {
+  const pilot = fixture(t, 'review');
+  const successor = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  // The edge does not exist when revoke starts. It commits after the first root is revoked, and a second
+  // one is listed only on a later pass. A read taken before the roots are revoked would miss both.
+  const revoke = t.mock.method(PolicyAdmin.prototype, 'revoke', (_context: unknown, input: { grant: { grantId: string } }) => {
+    if (input.grant.grantId === agent.grantId) pilot.mintSuccessor(repo.grantId, 'raced-successor');
+    if (input.grant.grantId === 'raced-successor') pilot.mintSuccessor(agent.grantId, 'late-listed-successor');
+    return Promise.resolve();
+  });
+  const expected = [ref(agent), ref(repo), successor('raced-successor'), successor('late-listed-successor')];
+  assert.deepEqual(await pilot.endPilot(), { path, revoked: expected });
+  assert.deepEqual(revoke.mock.calls.map(call => (call.arguments[1] as { grant: unknown }).grant), expected);
+});
+
+// inbox_read shows a caller only its own receipts, while the policy ledger holds one allow per command ID for the
+// whole scope. These cases keep that split: the Owner never sees another principal's inbox row.
+const otherPrincipal = workerContext.principal.subject;
+
+for (const [label, recordedBy] of [['a new ID', undefined], ["another principal's ID", otherPrincipal],
+  ["the Owner's own ID", ownerContext.principal.subject]] as const) {
+  void test('#379 a renewal the Owner did not sign gets one refusal for ' + label + ', before any ledger read or allow', async t => {
+    const pilot = fixture(t, 'ordered');
+    const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+    const [lookups, allows] = [pilot.ledgerLookups(), pilot.authorizations()];
+    await assert.rejects(pilot.renewAgainstLedger(claims, { key: generateKeyPairSync('ed25519').privateKey,
+      ...(recordedBy && { recordedBy }) }), blocked('g5_owner_renewal_signature'));
+    assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups, allows]);
+  });
+}
+
+for (const [label, recordedBy] of [["another principal's ID", otherPrincipal], ["the Owner's own ID", ownerContext.principal.subject]] as const) {
+  void test('#379 an Owner-signed renewal under ' + label + ' is a command ID conflict before a second policy allow', async t => {
+    const pilot = fixture(t, 'ordered');
+    const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+    const allows = pilot.authorizations();
+    // The ledger admits one allow per command ID. Reaching the gate again would fail on that index.
+    await assert.rejects(pilot.renewAgainstLedger(claims, { recordedBy }), blocked('command_id_conflict'));
+    assert.equal(pilot.authorizations(), allows);
+  });
+}
+
+void test('#379 an Owner-signed renewal under a new ID passes the ledger check and reaches the policy gate', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  const [lookups, allows] = [pilot.ledgerLookups(), pilot.authorizations()];
+  // The admission fence stops it after the gate, so nothing else is written.
+  await assert.rejects(pilot.renewAgainstLedger(claims, { fenced: true }), blocked('renewal_admission'));
+  assert.deepEqual([pilot.ledgerLookups(), pilot.authorizations()], [lookups + 1, allows + 1]);
+});
+
+void test('#379 renew waits its turn behind another grant mutation of the same Goal', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
+  await assert.rejects(pilot.renewWhileLocked(claims), blocked('prepare_in_progress'));
+});
+
+void test('#379 prepare --bind-legacy returns the existing identity without a new Goal, plan or grant', async t => {
+  const pilot = fixture(t, 'ordered');
+  const goalPath = { scope: path.scope, goalId: path.goalId };
+  const createReceipt = { version: 1, eventId: 'create', path: goalPath, kind: 'goal_phase', commandId: 'create', sequence: 1 };
+  const bind = t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.resolve(createReceipt));
+  const issue = t.mock.method(PolicyAdmin.prototype, 'issueRootGrant', () => assert.fail('unexpected grant issue'));
+  const goals = pilot.goals();
+  const result = await pilot.bindLegacy();
+  assert.partialDeepStrictEqual(result, { goalId: path.goalId, legacyPilotRunId: dispatch.runId, createReceipt,
+    logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
+    planDigest: approval.planDigest, scopeEpoch: epoch });
+  assert.deepEqual(bind.mock.calls.map(call => call.arguments.slice(1)), [[goalPath, config.environmentId, dispatch.runId]]);
+  assert.equal(issue.mock.callCount(), 0);
+  assert.equal(pilot.goals(), goals);
+  assert.equal(pilot.claimCount(), 0);
+});
+
 void test('Fable F-03 review output strips callback data', async t => {
   const pilot = fixture(t, 'review');
   t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
@@ -469,5 +801,41 @@ void test('Fable F-03 review output strips callback data', async t => {
   assert.partialDeepStrictEqual(card, {
     reviewId, planDigest: approval.planDigest,
   });
-  assert.deepEqual((card as { buttons: unknown }).buttons, [{ kind: 'approve', label: 'Approve' }]);
+  assert.ok('buttons' in card);
+  assert.deepEqual(card.buttons, [{ kind: 'approve', label: 'Approve' }]);
+});
+
+void test('#365 pilot dispatch accepts a separately signed Owner Run once', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  const signature = signed({ ...pilot.runDecision, action: 'run' });
+  assert.deepEqual(await run(signature), { event: { kind: 'approval' } });
+  assert.equal(pilot.responses(), 1);
+  await assert.rejects(run(signature), { message: 'owner_review_unavailable_or_consumed' });
+});
+
+void test('#365 pilot dispatch rejects an Approve signature for a Run card', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
+  assert.equal(pilot.responses(), 0);
+});
+
+void test('F-04 pilot CLI retrieves a Run card for the committed approval and reports confirmation', async t => {
+  const pilot = fixture(t, 'run');
+  const run = await pilot.runCli();
+  const open = t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
+    reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
+    buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+  }));
+  await assert.rejects(run.card('other-approval'), blocked('pilot_run_approval_binding'));
+  assert.partialDeepStrictEqual(await run.card(), {
+    status: 'signature_required', approvalId: approval.approvalId,
+    card: { reviewId: pilot.runDecision.reviewId, planDigest: approval.planDigest, buttons: [{ kind: 'run', label: 'Run' }] },
+  });
+  await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
+  await run(signed({ ...pilot.runDecision, action: 'run' }));
+  assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(pilot.claimCount(), 0);
 });

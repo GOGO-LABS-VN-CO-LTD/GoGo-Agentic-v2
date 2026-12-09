@@ -10,12 +10,14 @@ import { githubEffectGuardCases } from './github-effect-guard.ts';
 import { untrustedInputCases } from './untrusted-input.ts';
 import { findingClosureCases } from './finding-closure.ts';
 import { successorCriticCases } from './successor-critic.ts';
+import { rootlessPublishPortCase } from './rootless-publish-port.ts';
 import { LegacyContextCollectorFixture as ContextCollector, LegacyCommandsFixture as Commands, LegacyOwnerReviewFixture as OwnerReview, LegacyBrainQueriesFixture as BrainQueries, LegacyReasoningStoreFixture as ReasoningStore } from '../fixtures/legacy-ingress.ts';
 import { BrainQueries as PolicyBrainQueries } from '../../src/persistence/brain.ts';
 import { Commands as PolicyCommands } from '../../src/persistence/commands.ts';
 import { OwnerReview as PolicyOwnerReview } from '../../src/planning/review-ingress.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
-import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
+import { goalResource, ingressRequest, operationRegistry } from '../../src/persistence/ingress-policy.ts';
+import { readTrace } from '../../src/persistence/trace-readback.ts';
 import { mapV1Acl, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import assert from 'node:assert/strict';
 import type { Client } from '@temporalio/client';
@@ -70,7 +72,7 @@ import { g5EntryMigrationCut, g5EntryVariants } from './g5-entry.ts';
 import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 import { policyPool, policyServiceCases } from './policy-services.ts';
 import { assertRawGrantRefused, productBCliCase } from './s4a-ingress.ts';
-import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { goalCliReleaseCase, goalCliStartupCases, ownerGoalCliCase, productBGoalCliCase, requestIdentityCliCase, runCheckpointCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { s5PolicyCases } from './s5-policy.ts';
 import { toolEntitlementCases } from './tool-entitlement.ts';
 import { handoffBindPostgresCase } from './handoff-bind.ts';
@@ -331,8 +333,8 @@ function initialOrder(target: GoalPath): Snapshot {
 const mainOrder = initialOrder(path);
 const checkMainDispatch = fixtureDispatchCheck(mainOrder);
 
-async function orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, orderState = mainOrder) {
-  const order = new GoalOrder(broker, contexts.worker, gogo, commands);
+async function orderThrough(broker: ConnectionBroker, commands: Commands, sequence: number, orderState = mainOrder, workerContext = contexts.worker) {
+  const order = new GoalOrder(broker, workerContext, gogo, commands);
   const lineage = orderState.lineage ?? assert.fail('missing fixture lineage');
   const ref = { goal: orderState.goal, lineage };
   while (orderState.cursor.sequence < sequence) {
@@ -347,10 +349,19 @@ async function orderThrough(broker: ConnectionBroker, commands: Commands, sequen
   return { lineage, sequence, token: orderState.cursor.token };
 }
 
+const optedIn = process.env.V2_PG_IT === '1';
+const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
+  process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
+if (admissionGuest) {
+  void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
+    skip: !optedIn,
+    timeout: 150_000,
+  }, rootlessPublishPortCase);
+}
+
 void test('#270 Goal release protects the compiled binding and reports private diagnostics', { timeout: 40_000 }, goalCliReleaseCase);
 void test('#270 Goal executable requires host binding and explicit scope', { timeout: 20_000 }, goalCliStartupCases);
 
-const optedIn = process.env.V2_PG_IT === '1';
 void test('#244 PG17 blank runtime commission and read-only doctor', {
   skip: !optedIn, timeout: 180_000,
 }, t => withPilotTopology(t, ctx => pgPilotCases(t, ctx.admin, ctx.files, ctx.temporal)));
@@ -437,6 +448,16 @@ void test('PostgreSQL + pgvector persistence and restore', {
   let recoveryPool = pool('test', 'recovery');
   let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
+  await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await requestIdentityCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
+  await t.test('#378 verifiable pilot run checkpoints through Goal CLI', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis });
+    }, true));
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
   let broker = fixtureBroker(app, journal);
@@ -464,6 +485,193 @@ void test('PostgreSQL + pgvector persistence and restore', {
   for (const name of Object.keys(contexts) as (keyof typeof contexts)[]) {
     contexts[name] = await issueFixtureContext(contexts[name]);
   }
+
+  await t.test('#394 scope-wide command IDs through the application broker', async suite => {
+    const database = 'v2_cmdid_394';
+    await inspect(host, sql => sql.query(`CREATE DATABASE ${database}`));
+    const admin = pool(database);
+    const app = pool(database, 'app', 2);
+    const recovery = pool(database, 'recovery');
+    const verifier = pool(database, 'brain_inventory_verifier');
+    suite.after(async () => {
+      await Promise.all([admin, app, recovery, verifier].map(close));
+      await inspect(host, sql => sql.query(`DROP DATABASE ${database}`));
+    });
+    await inspect(admin, sql => sql.query(`GRANT CREATE ON DATABASE ${database} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(admin);
+    await seedDeployment(admin);
+    await seed(admin);
+    await restoreEmptyFixture(recovery, verifier, journal);
+    const workflowWorker = await issueFixtureContext(contexts.worker, admin);
+
+    async function caller(label: string, role: 'owner' | 'service', privileges = ['command']) {
+      const channel = role === 'owner' ? 'api' : 'worker';
+      const subject = { actorId: label, principalId: label };
+      await provision(admin, async sql => {
+        await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+          VALUES ($1,$2,$2,$3,$4,ARRAY['planning','execution','access-control']::v2.id[],$5)`,
+        [scopeKey(gogo), label, role, epoch, privileges]);
+      });
+      return issueFixtureContext(createTrustedAdapter(() => ({ version: 1, channel, scopeEpoch: epoch, sessionId: label,
+        boundScope: gogo, authenticatedActorId: label, selectedPrincipal: { version: 1, role, scope: gogo, subject },
+      }))(null), admin);
+    }
+
+    const ownerA = await caller('cmdid-394-owner-a', 'owner', ['command', 'goal_read']);
+    const ownerB = await caller('cmdid-394-owner-b', 'owner');
+    const workerA = await caller('cmdid-394-worker-a', 'service');
+    const workerB = await caller('cmdid-394-worker-b', 'service');
+    const principals = new PrincipalBroker(app, journal, fixtureDeployment, () => Promise.reject(new Error('fixture context already verified')));
+    const broker = principals.transactions;
+    const grants = new Map<string, GrantRef>();
+    const grantKey = (context: TenantContext, operation: string, goalId: string) =>
+      `${context.principal.subject.principalId}:${operation}:${goalId}`;
+    const policy: IngressPolicy = { gate: new PolicyGate(principals), grant: (context, request) =>
+      Promise.resolve(grants.get(grantKey(context, request.operation, request.resource.resourceId))) };
+    const commands = new PolicyCommands(broker, policy, emptyGoalIntake);
+    const environmentId = fixtureDeployment.environmentId;
+    const collision = { message: 'command_id_conflict' };
+
+    async function grantFor(context: TenantContext, path: GoalPath, operation: 'goal.create' | 'goal.read' | 'goal.control.worker') {
+      const row = operationRegistry.get(operation)!;
+      const key = grantKey(context, operation, path.goalId);
+      const grantId = 'cmdid-394-' + sha256(key);
+      const entry = direct(grantId, ownerA, context, { version: 1, capabilityId: grantId, action: row.action,
+        purpose: row.purposes[0]!, resource: goalResource(path), exportAllowed: false });
+      await provision(admin, sql => storeGrant(sql, entry, ownerA));
+      grants.set(key, { grantId, revision: entry.revision, revokeEpoch: entry.revokeEpoch });
+    }
+
+    async function create(owner: TenantContext, label: string) {
+      const target = { scope: gogo, goalId: 'cmdid-394-' + label };
+      await grantFor(owner, target, 'goal.create');
+      return { ...commandFields(target.goalId + '-create', 0), kind: 'create_goal' as const, path: target,
+        goal: { ...goal, path: target, owner: owner.principal.subject },
+        request: { requestNamespace: 'cmdid-394', requestId: label, requestRevision: 1 as const } };
+    }
+
+    async function assertHidden(context: TenantContext, purpose: 'planning' | 'execution', commandId: string) {
+      await broker.run(context, { purpose, action: 'read' }, async sql => {
+        for (const table of ['inbox', 'policy_decisions']) {
+          assert.equal((await sql.query(`SELECT 1 FROM v2.${table} WHERE scope_id=$1 AND command_id=$2`,
+            [scopeKey(gogo), commandId])).rowCount, 0, table);
+        }
+      });
+    }
+
+    await suite.test('goal.read records a read receipt and returns the trace', async () => {
+      const input = await create(ownerA, 'read');
+      const event = await commands.execute(ownerA, input, environmentId);
+      await grantFor(ownerA, input.path, 'goal.read');
+      const { events } = await readTrace(policy, ownerA, environmentId, input.path, input.correlationId);
+      assert.deepEqual(events.map(item => item.eventId), [event.eventId]);
+      await withConnection(admin, async sql => {
+        const { rowCount } = await sql.query(`SELECT 1 FROM v2.policy_decisions
+          WHERE principal_id=$1 AND operation='goal.read' AND outcome='allow' AND binding_kind='read'`,
+        [ownerA.principal.subject.principalId]);
+        assert.equal(rowCount, 1);
+      });
+    });
+
+    await suite.test('request retry checks command ID before returning the bound receipt', async () => {
+      const own = await create(ownerB, 'request-b');
+      const other = await create(ownerA, 'request-a');
+      await commands.execute(ownerA, other, environmentId);
+      await assertHidden(ownerB, 'planning', other.commandId);
+      const receipt = await commands.execute(ownerB, own, environmentId);
+      assert.equal(receipt.commandId, own.commandId);
+      assert.deepEqual(await commands.execute(ownerB, own, environmentId), receipt);
+      assert.deepEqual(await commands.execute(ownerB, { ...own, commandId: 'cmdid-394-request-retry' }, environmentId), receipt);
+      const fresh = await create(ownerB, 'request-fresh');
+      await assert.rejects(commands.execute(ownerB, { ...fresh, commandId: other.commandId }, environmentId), collision);
+      await assert.rejects(commands.execute(ownerB, { ...fresh, commandId: own.commandId }, environmentId), collision);
+      await assert.rejects(commands.execute(ownerB, { ...own, commandId: other.commandId }, environmentId), collision);
+      await assert.rejects(commands.execute(ownerB, { ...own, eventId: 'cmdid-394-changed-event' }, environmentId), collision);
+    });
+
+    async function ordered(label: string) {
+      const input = await create(ownerA, label);
+      await commands.execute(ownerA, input, environmentId);
+      await grantFor(workerA, input.path, 'goal.control.worker');
+      await grantFor(workerB, input.path, 'goal.control.worker');
+      const proof = await orderThrough(broker, commands, 1, initialOrder(input.path), workflowWorker);
+      const command = { ...commandFields(input.path.goalId + '-stall', 1), path: input.path,
+        kind: 'goal_control' as const, control: { kind: 'stall' as const } };
+      return { command, proof };
+    }
+
+    await suite.test('ordered proof precedes collision and exact replay returns the original event', async () => {
+      const other = await ordered('ordered-a');
+      await commands.ordered(workerA, other.command, other.proof);
+      await assertHidden(workerB, 'execution', other.command.commandId);
+      const own = await ordered('ordered-b');
+      const unused = await ordered('ordered-unused');
+      const receipt = await commands.ordered(workerB, own.command, own.proof);
+      const foreign = await ordered('ordered-foreign');
+      const changed = await ordered('ordered-changed');
+      const foreignId = { ...foreign.command, commandId: other.command.commandId };
+      const changedBytes = { ...changed.command, commandId: own.command.commandId };
+      const invalid = { name: 'Error', message: 'denied', code: 'workflow_order_required' };
+      await assertPolicyDenial(admin, commands.execute(workerB, unused.command, environmentId), invalid.code);
+      for (const command of [foreignId, changedBytes, own.command]) {
+        await assert.rejects(commands.execute(workerB, command, environmentId), invalid);
+      }
+      for (const [command, proof] of [[unused.command, unused.proof], [foreignId, foreign.proof],
+        [changedBytes, changed.proof], [own.command, own.proof]] as const) {
+        await assert.rejects(commands.ordered(workerB, command, { ...proof, token: sha256('invalid-394-proof') }), invalid);
+      }
+      assert.deepEqual(await commands.ordered(workerB, own.command, own.proof), receipt);
+      assert.equal((await commands.ordered(workerB, unused.command, unused.proof)).commandId, unused.command.commandId);
+      await assert.rejects(commands.ordered(workerB, foreignId, foreign.proof), collision);
+      await assert.rejects(commands.ordered(workerB, changedBytes, changed.proof), collision);
+    });
+
+    await suite.test('concurrent commands on separate Goals commit one inbox and one outbox row', async () => {
+      const a = await ordered('race-a');
+      const b = await ordered('race-b');
+      const commandId = 'cmdid-394-race';
+      const submitBoth = () => Promise.allSettled([
+        commands.ordered(workerA, { ...a.command, commandId }, a.proof),
+        commands.ordered(workerB, { ...b.command, commandId }, b.proof),
+      ]);
+      let pending: ReturnType<typeof submitBoth> | undefined;
+      await withConnection(admin, client => transaction(client, async sql => {
+        // Park both transactions at the policy write, after each has checked the command ID.
+        await sql.query('LOCK TABLE v2.policy_decisions IN SHARE MODE');
+        pending = submitBoth();
+        for (let poll = 0; poll < 200; poll++) {
+          const { rowCount } = await sql.query(`SELECT 1 FROM pg_locks
+            WHERE relation = 'v2.policy_decisions'::regclass
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND mode = 'RowExclusiveLock' AND NOT granted`);
+          if (rowCount === 2) return;
+          await delay(25);
+        }
+        assert.fail('both callers must reach the policy receipt write concurrently');
+      }));
+      assert.ok(pending);
+      const results = await pending;
+      assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+      assert.deepEqual(results.flatMap(result => result.status === 'rejected' ? [(result.reason as Error).message] : []), [collision.message]);
+      await withConnection(admin, async sql => {
+        for (const table of ['inbox', 'outbox']) {
+          assert.equal((await sql.query(`SELECT 1 FROM v2.${table} WHERE scope_id=$1 AND command_id=$2`,
+            [scopeKey(gogo), commandId])).rowCount, 1, table);
+        }
+      });
+    });
+
+    await suite.test('workflow block occupies the same command ID namespace', async () => {
+      const blocked = await ordered('blocked');
+      const order = new GoalOrder(broker, workflowWorker, gogo, commands);
+      const block = { id: randomUUID(), reason: 'GOAL_REASONING_FENCED' as const };
+      assert.equal(await order.block({ goal: workflowKey(environmentId, blocked.command.path), lineage: blocked.proof.lineage }, block), 'recorded');
+      const commandId = canonicalDigest({ path: blocked.command.path, block });
+      const input = await create(ownerB, 'after-block');
+      await assert.rejects(commands.execute(ownerB, { ...input, commandId }, environmentId), collision);
+    });
+  });
 
   await t.test('Scoped invocation ledger usage report', subtest =>
     usageReportCases(subtest, admin, fixtureBroker(app, journal, true), journal));
@@ -1458,7 +1666,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await inspect(host, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${pilotPassword}'`));
     const controlPassword = randomBytes(24).toString('hex');
     await inspect(host, sql => sql.query(`CREATE ROLE g5_control LOGIN NOINHERIT IN ROLE v2_app,v2_runtime_admin PASSWORD '${controlPassword}'`));
-    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control')));
+    const doctorPassword = randomBytes(24).toString('hex');
+    await inspect(host, sql => sql.query(`CREATE ROLE g5_doctor LOGIN PASSWORD '${doctorPassword}'`));
+    suite.after(() => inspect(host, sql => sql.query('DROP ROLE g5_exec_app,g5_control,g5_doctor')));
     for (const [index, variant] of g5EntryVariants.entries()) {
       await suite.test(variant, async () => {
         const name = `v2_g5_entry_${index}`;
@@ -1471,6 +1681,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
           if (cut) await applyHistoricalMigrations(database, cut);
           else await migrate(database);
           await seedDeployment(database);
+          if (variant === 'completion_dependency') {
+            await inspect(database, sql => sql.query(`
+              GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+              GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required,
+                brain_inventory_proof_id, registry_incarnation) ON v2.recovery_gate TO g5_doctor
+            `));
+          }
           const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
             execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
             stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
@@ -1480,14 +1697,22 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const exited = once(worker, 'close');
           try {
             const appUrl = new URL(databaseUri(name, 'app'));
-            if (variant.startsWith('host_preload')) {
+            if (variant.startsWith('host_preload') || variant === 'completion_dependency') {
               appUrl.username = 'g5_exec_app';
               appUrl.password = pilotPassword;
             }
             const controlUrl = new URL(appUrl);
             controlUrl.username = 'g5_control';
             controlUrl.password = controlPassword;
-            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant } satisfies G5EntryInput);
+            const doctorUrl = new URL(appUrl);
+            doctorUrl.username = 'g5_doctor';
+            doctorUrl.password = doctorPassword;
+            worker.send({ admin: databaseUri(name), app: appUrl.href, control: controlUrl.href, variant,
+              ...(variant === 'completion_dependency' && { doctor: doctorUrl.href }),
+              ...((variant === 'completion_readback_upgrade' || variant === 'completion_dependency') && { restore: {
+                recovery: databaseUri(name, 'recovery'), verifier: databaseUri(name, 'brain_inventory_verifier'),
+              } }),
+            } satisfies G5EntryInput);
             assert.deepEqual(await within(exited, `G5 entry worker stalled: ${variant}`, variant.startsWith('host_preload') ? 65_000 : 30_000), [0, null], output);
           } finally {
             worker.kill();

@@ -36,16 +36,20 @@ import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persis
 import { ConnectionBroker, migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
-import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run, start, task, worker, workspace } from '../contracts/fixtures.ts';
+import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run as fixtureRun, start, task, worker, workspace } from '../contracts/fixtures.ts';
 import { bootId, daemon, image, limits } from '../execution/fake-daemon.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
+import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
-import { readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
+import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
 import { fields } from './temporal-fixture.ts';
+import { pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
+import { g5CliReadback, prepareG5CliCustody } from './fixtures/g5-entry-readback.ts';
+import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 
 const claimUpgradeDispositions = {
   leased_claim_upgrade: 'leased', cancelled_claim_upgrade: 'cancelled', released_claim_upgrade: 'released',
@@ -55,7 +59,7 @@ const claimUpgradeVariants = Object.keys(claimUpgradeDispositions) as (keyof typ
 const schedulerGateVariants = ['verify_before_lease', 'verify_before_launch', 'verify_before_publish',
   'dependency_before_lease', 'verify_at_lease_transaction', 'verify_at_release', 'completed_before_lease',
   'usage_before_publish', 'usage_before_release', 'abandoned_before_lease', 'dependency_after_reassignment',
-  'completion_dependency', 'completion_cancelled', 'completion_released', 'completion_superseded',
+  'completion_dependency', 'completion_readback_upgrade', 'completion_cancelled', 'completion_released', 'completion_superseded',
   'legacy_claim_upgrade', 'abandoned_claim_upgrade', 'concurrent_claim_submissions', 'stop_authority_mismatch',
   'successor_approval_before_lease', 'lease_before_material_replan', ...claimUpgradeVariants] as const;
 
@@ -84,6 +88,7 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
+  if (variant === 'completion_readback_upgrade') return '0059_scheduler_claim_completion.sql';
   if (variant === 'legacy_claim_upgrade') return '0054_g5_worker_key_pin.sql';
   if (variant === 'abandoned_claim_upgrade' || Object.hasOwn(claimUpgradeDispositions, variant)) {
     return '0057_scheduler_claim_lifecycle.sql';
@@ -91,7 +96,8 @@ export function g5EntryMigrationCut(variant: G5EntryVariant) {
 }
 
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
-  variant: G5EntryVariant = 'publish', appUri?: string, adminUri?: string, controlUri?: string) {
+  variant: G5EntryVariant = 'publish', appUri?: string, adminUri?: string, controlConnection?: string | ConnectionPool,
+  restore?: { recovery: ConnectionPool; verifier: ConnectionPool }, doctorUri?: string) {
   const subprocess = variant.startsWith('host_preload');
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const concurrentSubmissions = variant === 'concurrent_claim_submissions';
@@ -101,7 +107,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const stopAuthorityKey = randomBytes(32);
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
-  const terminalRace = variant.startsWith('completion_') && variant !== 'completion_dependency' ? variant.slice('completion_'.length) : null;
+  const readbackUpgrade = variant === 'completion_readback_upgrade';
+  const cliReadback = variant === 'completion_dependency';
+  const readbackDependency = cliReadback || readbackUpgrade;
+  const terminalRace = variant.startsWith('completion_') && !readbackDependency ? variant.slice('completion_'.length) : null;
   const reassignedDependency = variant === 'dependency_after_reassignment' || variant.startsWith('completion_');
   const usageBeforePublish = variant === 'usage_before_publish';
   const usageBeforeRelease = variant === 'usage_before_release';
@@ -110,8 +119,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const slots = new ProviderSlots(join(root, 'slots.sqlite'));
   t.after(() => { slots.close(); rmSync(root, { recursive: true, force: true }); });
   const repository = join(root, 'repo');
-  const file = subprocess ? 'g5-proof.txt' : 'README.md';
-  execFileSync('git', ['init', '--quiet', '-b', 'sandbox-base', '--template=', repository]);
+  const runId = cliReadback ? 'control-readback-regression' : 'Approved README change';
+  const baseBranch = cliReadback ? 'main' : 'sandbox-base';
+  const file = subprocess || cliReadback ? 'g5-proof.txt' : 'README.md';
+  execFileSync('git', ['init', '--quiet', '-b', baseBranch, '--template=', repository]);
   execFileSync('git', ['-C', repository, 'config', 'user.name', 'G5 Fixture']);
   execFileSync('git', ['-C', repository, 'config', 'user.email', 'g5@example.test']);
   writeFileSync(join(repository, file), 'G5 fixture baseline\n');
@@ -121,28 +132,36 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const tenantRoot = subprocess ? root : join(root, 'tenant');
   const treeParent = subprocess ? join(root, 'work', 'tenant') : tenantRoot;
   mkdirSync(treeParent, { recursive: true });
-  const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: 'sandbox-base', tenantRoot,
-    worktreeRoot: join(treeParent, 'trees'), credentialRef: 'gogo-credential', allowedPaths: [file] });
+  const workspaceSpec = workspaceEntry({ scope: gogo, repository, ref: baseBranch, tenantRoot,
+    worktreeRoot: join(treeParent, 'trees'), credentialRef: subprocess ? 'g5-sandbox-app' : 'gogo-credential', allowedPaths: [file] });
   const { repositoryId, baseOid: baseSha, canonicalRef: baseRef, worktreeId } = workspaceSpec;
-  const write = { key: 'update-readme', baseSha, baseRef, file };
-  const target = subprocess
-    ? { repositoryId: 1476144936, installationId: 187497840, owner: 'GOGO-LABS-VN-CO-LTD', repo: 'GoGo-Agentic-v2-sandbox' }
+  const claimRequestId = 'g5-schedule';
+  const pilotPath = pilotPlanPath({ scope: gogo }, runId);
+  const { executionRunId, ...pilotIdentifiers } = attemptIds({ scope: gogo, requestId: claimRequestId });
+  const run = cliReadback ? { ...pilotPath, taskId: 'g5-proof', executionRunId } : fixtureRun;
+  const write = { key: cliReadback ? run.goalId : 'update-readme', baseSha, baseRef, file };
+  const target = subprocess || cliReadback
+    ? pilotTarget
     : { repositoryId: 123, installationId: 42, owner: 'gogo-fixture', repo: 'sandbox' };
   const publishGrant = grant(worker, { version: 1, capabilityId: 'g5-publish', purpose: 'execution', action: 'dispatch',
     exportAllowed: false, resource: { scope: gogo, kind: 'repository', resourceId: repositoryId } }, 'g5-repository-grant');
   const publishAction = { capability: publishGrant.capability, argumentsDigest: sandboxPublishArguments(write, target.repositoryId),
     grant: { grantId: publishGrant.grantId, revision: publishGrant.revision, revokeEpoch: publishGrant.revokeEpoch }, tool: null };
   const otherRef = 'sandbox-contender';
-  const otherWrite = { ...write, baseRef: 'refs/heads/' + otherRef };
+  const otherWrite = { ...write, baseRef: 'refs/heads/' + otherRef,
+    ...(readbackDependency && { key: 'update-successor' }) };
+  const otherAction = { ...publishAction, argumentsDigest: sandboxPublishArguments(otherWrite, target.repositoryId) };
   const allowedActions = concurrentSubmissions
-    ? [publishAction, { ...publishAction, argumentsDigest: sandboxPublishArguments(otherWrite, target.repositoryId) }]
+    ? [publishAction, otherAction]
     : [publishAction];
-  const writeTask = { ...task, repositoryId, baseRevision: baseSha, allowedPaths: [file], allowedActions };
+  const writeTask = { ...task, path: cliReadback ? { ...pilotPath, taskId: run.taskId } : task.path,
+    repositoryId, baseRevision: baseSha, allowedPaths: [file], allowedActions };
   const prerequisite = { ...writeTask, path: { ...task.path, taskId: 'prerequisite' }, allowedActions: [] };
   const plan = planAuthority(dependency
     ? [prerequisite, { ...writeTask, dependencies: [prerequisite.path.taskId] }]
-    : (reassignedDependency || interruptedClaim || variant === 'legacy_claim_upgrade') ? [writeTask, { ...writeTask, path: { ...task.path, taskId: 'successor' },
-      dependencies: [writeTask.path.taskId] }] : [writeTask]).plan;
+    : (reassignedDependency || interruptedClaim || variant === 'legacy_claim_upgrade') ? [writeTask, { ...writeTask, path: { ...writeTask.path, taskId: 'successor' },
+      dependencies: [writeTask.path.taskId], ...(readbackDependency && { allowedActions: [otherAction] }) }] : [writeTask]).plan;
+  if (cliReadback) plan.path = pilotPath;
   plan.planning.repositories[0]!.installationId = String(target.installationId);
   const digest = planDigest(plan);
   const approval = ApprovalSchema.parse({ version: 1, canonicalizationVersion: 1, approvalId: 'approval-1',
@@ -153,14 +172,22 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     eventId: approval.commandId, commandId: approval.commandId, correlationId: approval.commandId, sequence: 1,
     scopeEpoch: 3, occurredAt: start, reference: { evidenceId: approval.approvalId, revision: 1, digest: canonicalDigest(approval) } });
   const request = executionRequest({ planDigest: digest, repositoryId, worktreeId, write,
+    ...(cliReadback && { path: run, ...pilotIdentifiers }),
     ...(variant === 'legacy_claim_upgrade' && { leaseEpoch: 2 }),
-    claimRequestId: dependency ? 'g5-after-prerequisite-succeeds' : 'g5-schedule' });
+    claimRequestId: dependency ? 'g5-after-prerequisite-succeeds' : claimRequestId });
   const agentGrant = grant(worker, { version: 1, capabilityId: 'g5-codex', purpose: 'execution', action: 'use', exportAllowed: false,
-    resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } }, 'g5-codex-grant');
+    resource: { scope: gogo, kind: 'agent', resourceId: 'g5-codex' } },
+  cliReadback ? canonicalDigest({ path: pilotPath, action: 'use', kind: 'agent' }) : 'g5-codex-grant');
+  if (cliReadback) {
+    // reconcile reconstructs the pilot's initial grant reference when it verifies the manifest.
+    agentGrant.revision = 1;
+    agentGrant.revokeEpoch = 0;
+  }
   const controlGrant = grant(owner, { version: 1, capabilityId: 'g5-goal-control', purpose: 'execution', action: 'control',
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
   const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',
     exportAllowed: false, resource: { scope: gogo, kind: 'usage', resourceId: run.goalId } }, 'g5-usage-grant');
+  const policyVersion = cliReadback ? fixtureDeployment.rolePolicy.policyId : ownerGrant.policyVersion;
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
@@ -182,23 +209,63 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(current.slice(0, -1), upgraded);
     assert.equal(current.at(-1)?.name, '0059_scheduler_claim_completion.sql');
     await migrate(admin, undefined, 'recovery/059');
-    await migrate(admin);
     assert.deepEqual((await history()).rows, current);
+    await migrate(admin, undefined, 'recovery/060');
+    const attested = (await history()).rows;
+    assert.deepEqual(attested.slice(0, -1), current);
+    assert.equal(attested.at(-1)?.name, '0060_g5_readback_authority.sql');
+    await migrate(admin, undefined, 'recovery/060');
+    await migrate(admin, undefined, 'recovery/061');
+    const planned = (await history()).rows;
+    assert.deepEqual(planned.slice(0, -1), attested);
+    assert.equal(planned.at(-1)?.name, '0061_pilot_planner_turns.sql');
+    await migrate(admin, undefined, 'recovery/062');
+    const latest = (await history()).rows;
+    assert.deepEqual(latest.slice(0, -1), planned);
+    assert.equal(latest.at(-1)?.name, '0062_pilot_critic_turns.sql');
+    await migrate(admin, undefined, 'recovery/062');
+    await migrate(admin, undefined, 'recovery/063');
+    const currentHead = (await history()).rows;
+    assert.deepEqual(currentHead.slice(0, -1), latest);
+    assert.equal(currentHead.at(-1)?.name, '0063_g5_planning_window_readback.sql');
+    await migrate(admin, undefined, 'recovery/063');
+    assert.deepEqual((await history()).rows, currentHead);
+    await migrate(admin, undefined, 'recovery/064');
+    const withRequestIdentity = (await history()).rows;
+    assert.deepEqual(withRequestIdentity.slice(0, -1), currentHead);
+    assert.equal(withRequestIdentity.at(-1)?.name, '0064_request_identity.sql');
+    await migrate(admin, undefined, 'recovery/064');
+    assert.deepEqual((await history()).rows, withRequestIdentity);
+    await migrate(admin);
+    const currentHistory = (await history()).rows;
+    assert.deepEqual(currentHistory.slice(0, -7), withRequestIdentity);
+    assert.deepEqual(currentHistory.slice(-7).map(row => row.name),
+      ['0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+      '0071_command_id_conflicts.sql']);
+    await migrate(admin);
+    assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
     assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT is_open FROM v2.recovery_gate'))).rows,
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.equal((await history()).rows.at(-1)?.name, '0059_scheduler_claim_completion.sql');
+    assert.deepEqual((await history()).rows.slice(-13).map(row => row.name),
+      ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+      '0071_command_id_conflicts.sql']);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
   const order = { lineage, sequence: 1, token: canonicalDigest('g5-executing') };
-  const journal = { head: () => Promise.resolve(genesis) };
+  const cliCustody = cliReadback ? await prepareG5CliCustody(root) : undefined;
+  if (cliCustody) {
+    assert.ok(restore);
+    await restoreEmptyFixture(restore.recovery, restore.verifier, cliCustody.journal);
+  }
+  const journal = cliCustody?.journal ?? { head: () => Promise.resolve(genesis) };
   const verify = ({ externalId, sessionId }: { externalId: string; sessionId: string }) =>
     Promise.resolve({ externalId, channel: 'worker' as const, sessionId });
   const principals = new PrincipalBroker(app, journal, fixtureDeployment, verify);
-  const binding = { version: 1, scope: gogo, queueId: 'queue-1', credentialId: 'gogo-credential',
+  const binding = { version: 1, scope: gogo, queueId: 'queue-1', credentialId: workspaceSpec.credentialRef,
     repositoryId, worktreeId: request.worktreeId, leaseId: request.leaseId };
   await withConnection(admin, client => transaction(client, async sql => {
     for (const parent of [organization, workspace, gogo]) {
@@ -209,8 +276,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
         role === 'service' && (replanBeforeLease || leaseBeforeReplan) ? [...purposes, 'planning']
-          : usageLag && role === 'service' ? [...purposes, 'metering'] : purposes,
-        usageLag && role === 'service' ? ['command', 'dispatch', 'finance'] : ['command', 'dispatch']]);
+          : usageLag && role === 'service' ? [...purposes, 'metering'] : cliReadback && role === 'service' ? [...purposes, 'jobs'] : purposes,
+        usageLag && role === 'service' ? ['command', 'dispatch', 'finance']
+          : cliReadback && role === 'service' ? ['command', 'dispatch', 'jobs'] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
     await sql.query('INSERT INTO v2.goals(scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
@@ -241,7 +309,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     }
     await seedFixtureIdentity(sql, { ...seedWorker, channel: 'worker' });
     await seedFixtureIdentity(sql, seedOwner);
-    await storeGrant(sql, { ...ownerGrant, issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' } as Extract<typeof ownerGrant, { kind: 'direct' }>,
+    await storeGrant(sql, { ...ownerGrant, policyVersion, ...(cliReadback && ownerGrant.kind === 'direct' && {
+      capability: { ...ownerGrant.capability, resource: { ...ownerGrant.capability.resource, ...pilotPath, resourceId: pilotPath.planId } },
+    }), issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' } as Extract<typeof ownerGrant, { kind: 'direct' }>,
       seedOwner);
     assert.ok(publishGrant.kind === 'direct');
     await storeGrant(sql, { ...publishGrant, issuedAt: start, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
@@ -329,13 +399,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     folder(state);
     folder(join(root, '.codex'));
     writeFileSync(join(root, '.codex', 'auth.json'), '{"fixture":"codex-auth"}', { mode: 0o600 });
-    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const installation = fixtureInstallation();
     const { privateKey: signingKey, publicKey } = generateKeyPairSync('ed25519');
     await provision(admin, async sql => {
       await sql.query('INSERT INTO v2.g5_worker_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
         [fixtureDeployment.environmentId, g5WorkerSpkiDigest(publicKey), publicKey.export({ format: 'der', type: 'spki' })]);
     });
-    const key = save('app.pem', privateKey.export({ format: 'pem', type: 'pkcs8' }));
     const input = save('request.json', JSON.stringify(request));
     const effects = join(root, 'effects.json');
     const manifest = { request, workspace: workspaceSpec, subject: worker,
@@ -370,7 +439,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_DOCKER_BINARY: join(root, 'fixture-docker'), G5_COLIMA_BINARY: join(root, 'fixture-colima'),
       G5_DAEMON_ID: 'daemon-1', G5_BOOT_ID: bootId, G5_HOST_ID: 'g5-fixture', G5_EGRESS_PREFIX: 'g5-fixture',
       G5_WORKLOAD_IMAGE: image, G5_EGRESS_IMAGE: `sha256:${'b'.repeat(64)}`,
-      G5_GITHUB_PRIVATE_KEY_PATH: key, G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
+      G5_GITHUB_TOKEN_PATH: save('installation.json', installation.bundle()),
+      G5_GITHUB_RECEIPT_PUBLIC_KEY: save('installation.pub', installation.pin),
+      G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
       G5_GITHUB_REPOSITORY_ID: '1476144936', G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
     };
     const preload = './src/entry/g5-host-preload.ts';
@@ -385,6 +456,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.doesNotMatch(child.stdout + child.stderr, secret);
       const recorded = readFileSync(effects, 'utf8');
       assert.doesNotMatch(recorded, secret);
+      const journalData = readFileSync(join(journalRoot, 'denials.jsonl'), 'utf8') + readFileSync(journalWitness, 'utf8');
+      for (const output of [child.stdout + child.stderr, recorded, journalData, JSON.stringify([argv, childEnv])]) {
+        assert.equal(output.includes(fixtureToken) || output.includes(fixtureBasic), false, 'installation credential leaked');
+      }
       const { launches, pushes, pulls, sha, probeCounts, workload, workloadMounts } = JSON.parse(recorded) as {
         launches: number; pushes: number; pulls: number; sha: string; probeCounts: number;
         workload: string[]; workloadMounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
@@ -421,7 +496,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         G5_DAEMON_ID: 'daemon-other', G5_DOCKER_SOCKET: 'unix:///fixture/docker.sock', G5_CREDENTIAL_REF: 'other',
         G5_CREDENTIAL_TENANT: canonicalDigest(productB),
         G5_PG_CONFIG_PATH: save('bad-pg.json', JSON.stringify({ url: appUri.replace('g5_exec_app', 'v2_provision') })),
-        G5_GITHUB_PRIVATE_KEY_PATH: save('bad.pem', 'invalid pem'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
+        G5_GITHUB_TOKEN_PATH: save('bad-token.json', '{}'), G5_TEST_PROBE_UNAVAILABLE: '1', G5_TEST_SHARE_HOME: '1',
         G5_POLICY_PATH: save('wrong-policy.json', JSON.stringify({ ...fixtureDeployment, environmentId: 'other-environment' })) })) {
         expectedDenial(invoke({ [name]: value }), 'policy_unavailable');
       }
@@ -450,7 +525,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [{ Type: 'bind', Source: tree, Destination: '/repo', RW: true, Propagation: 'rprivate' }]);
     assert.deepEqual(result.workloadMounts.filter(mount => mount.Type === 'volume').map(mount => mount.Destination),
       ['/run/egress', '/run/turn-login']);
-    for (const mount of result.workloadMounts) assert.doesNotMatch(mount.Source + mount.Destination, /docker\.sock|app\.pem/u);
+    for (const mount of result.workloadMounts) assert.doesNotMatch(mount.Source + mount.Destination, /docker\.sock|installation\.(json|pub)/u);
     if (variant !== 'host_preload') {
       assert.deepEqual(result.receipt, variant === 'host_preload_unsafe_diff' ? { status: 'denied', reason: 'workspace_path_denied' }
         : { status: 'blocked', reason: 'stop_unconfirmed' });
@@ -570,8 +645,13 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -2), history057);
-    assert.equal(upgraded.at(-1)?.name, '0059_scheduler_claim_completion.sql');
+    assert.deepEqual(upgraded.slice(0, -14), history057);
+    assert.deepEqual(upgraded.slice(-14).map(row => row.name), [
+      '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql',
+      '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql',
+      '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+      '0071_command_id_conflicts.sql',
+    ]);
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
@@ -591,6 +671,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       sql.query('SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced',
         [...keys, leasedPath.taskId, legacy.planDigest, legacy.scopeEpoch, legacy.approvalId, leasedRequestId, 'cannot-replace']));
     assert.deepEqual(legacyFence, [{ replaced: false }]);
+    const { scope: leaseScope, goalId, planId, taskId } = leasedPath;
+    assert.deepEqual(await scheduler.resume(context, {
+      path: { scope: leaseScope, goalId, planId, taskId }, planDigest: legacy.planDigest, scopeEpoch: legacy.scopeEpoch,
+      predecessorRequestId: leasedRequestId, checkpointDigest: canonicalDigest(legacy),
+      expectedGeneration: 0, commandId: 'resume-after-released-lease',
+    }), { status: 'reconcile_required' });
+    assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.scheduler_claim_successions WHERE scope_id=$1',
+      [scope]))).rowCount, 0);
     assert.deepEqual((await savedClaims()).rows.filter(row => row.request_id === legacy.requestId),
       original.map(row => ({ ...row, expires_at: null, disposition: 'active',
       run_id: null, attempt_id: null, session_id: null, lease_id: null, lease_epoch: null, worktree_id: null,
@@ -700,7 +788,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     ...(variant === 'bad_identity' && { inspectFault: 'identity' as const }),
     exitAfterRelease: 0,
     onRelease: () => {
-      writeFileSync(join(tree, file), 'Approved README change\n');
+      writeFileSync(join(tree, file), runId + '\n');
       if (variant === 'unsafe_diff' || variant === 'stop_authority_mismatch') writeFileSync(join(tree, 'package.json'), '{}\n');
     },
     ...(['publish', 'interrupted_cleanup', 'expired_publish'].includes(variant) && { beforeRemove: async () => {
@@ -832,7 +920,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const executionDeployment: ExecutionDeployment = { pool: executionPool, policy: fixtureDeployment, journal, credentials, verify, subject: worker,
     request, workspace: workspaceSpec, queueId: binding.queueId, agentId: 'g5-codex', agentGrant: {
       grantId: agentGrant.grantId, revision: agentGrant.revision, revokeEpoch: agentGrant.revokeEpoch },
-    approvalGrantPolicyVersion: ownerGrant.policyVersion, prompt: 'Update the approved README.md', timeoutMs: 60_000,
+    approvalGrantPolicyVersion: policyVersion,
+    prompt: cliReadback ? 'Write exactly ' + JSON.stringify(runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.'
+      : 'Update the approved README.md', timeoutMs: 60_000,
     inventoryRoot, artifactRoot, stopAuthorityKey: variant === 'stop_authority_mismatch' ? randomBytes(32) : stopAuthorityKey,
     ledgerPath: join(tenantRoot, 'publish.sqlite'), target,
     createLifecycle: inventory => {
@@ -931,10 +1021,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         createPull: (head, base) => {
           assert.ok(branch);
           assert.match(head, /^g5\/[a-f0-9]{64}$/u);
-          assert.equal(base, 'sandbox-base');
+          assert.equal(base, baseBranch);
           creates++;
           readbackUnavailable = !schedulerGate;
-          pull = { number: 7, url: 'https://github.com/gogo-fixture/sandbox/pull/7', sha: branch };
+          pull = { number: 7, url: `https://github.com/${target.owner}/${target.repo}/pull/7`, sha: branch };
           return schedulerGate ? Promise.resolve() : Promise.reject(new Error('pull_response_lost'));
         },
       });
@@ -1309,24 +1399,164 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       WHERE (c.scope_id,c.request_id)=($1,$2)`, [scope, request.claimRequestId]));
     assert.deepEqual((await states()).rows, [{ disposition: 'leased', state: 'running' }]);
     assert.equal(await claim('after-local-receipt'), null);
-    assert.ok(controlUri);
-    const control = postgresPool(controlUri, 2);
-    t.after(() => control.end());
+    assert.ok(controlConnection);
+    const control = typeof controlConnection === 'string' ? postgresPool(controlConnection, 2) : controlConnection;
+    if (typeof controlConnection === 'string') t.after(() => control.end());
     const broker = new ConnectionBroker(control, journal, true, fixtureDeployment);
-    const readRemote = () => Promise.resolve({ refSha: branch, pulls: pull ? [pull] : [],
+    const readback = { refSha: branch, pulls: pull ? [pull] : [],
       parents: [execFileSync('git', ['-C', tree, 'rev-parse', receipt.preparedSha + '^'], { encoding: 'utf8' }).trim()],
-      content: execFileSync('git', ['-C', tree, 'show', receipt.preparedSha + ':' + file], { encoding: 'utf8' }) });
-    const reconcile = (authority = broker, workerContext = context) => reconcileAttempt({ runId: 'Approved README change' }, manifest, target,
-      receipt, readRemote, work => authority.run(workerContext, service, work));
-    if (variant === 'completion_dependency') {
-      await reconcile();
-      const after = (await states()).rows;
-      const successor = await claim('g5-after-remote-receipt');
-      assert.deepEqual({ after, successor: successor?.path.taskId ?? null },
-        { after: [{ disposition: 'succeeded', state: 'succeeded' }], successor: 'successor' });
-      assert.ok(successor);
-      assert.equal(await scheduler.admit(context, successor), true);
+      content: execFileSync('git', ['-C', tree, 'show', receipt.preparedSha + ':' + file], { encoding: 'utf8' }) };
+    const reconcile = (authority = broker, workerContext = context) => reconcileAttempt({ runId }, manifest, target,
+      receipt, () => Promise.resolve(readback), fixtureDeployment.environmentId, work => authority.run(workerContext, service, work));
+    const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+    const observedDigest = canonicalDigest({ target, ref: 'refs/heads/g5/' + action, file, baseRef, remote: readback });
+    const publishedDigest = canonicalDigest(receipt.published);
+    const completionArgs = [request, canonicalDigest(request), action, publishedDigest, observedDigest, policyVersion] as const;
+    const completeSql = 'SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed';
+    const attestSql = 'SELECT v2.attest_g5_readback($1,$2,$3,$4,$5,$6,$7,$8) AS completed';
+    const submitAttestation = (parameters: readonly unknown[]) => broker.run(context, service,
+      sql => sql.query(attestSql, [...parameters]));
+    if (readbackDependency) {
+      const successorTask = { ...scheduled.path, taskId: 'successor' };
+      const expectedSuccessor = { ...scheduled, path: successorTask, requestId: 'g5-after-remote-receipt' };
+      const successorLeases = () => withConnection(admin, async sql => (await sql.query(
+        `SELECT lease_id,run_id,epoch::int FROM v2.leases WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,'successor')`,
+        keys)).rows);
+      const attestations = () => withConnection(admin, async sql => (await sql.query(
+        'SELECT * FROM v2.g5_readback_attestations WHERE (scope_id,request_id)=($1,$2)', [scope, request.claimRequestId])).rows);
+      const valid = [1, fixtureDeployment.environmentId, ...completionArgs];
+      const waiting = [{ disposition: 'leased', state: 'running' }];
+      if (readbackUpgrade) {
+        // Create genuine pre-upgrade state through the 0059 DB entry point.
+        assert.deepEqual((await broker.run(context, service, sql => sql.query(completeSql, [...completionArgs]))).rows,
+          [{ completed: true }]);
+        const before = (await history()).rows;
+        const completed = await savedClaims();
+        const execution = await states();
+        await migrate(admin, undefined, 'recovery/060');
+        const after = (await history()).rows;
+        assert.deepEqual(after.slice(0, -1), before);
+        assert.equal(after.at(-1)?.name, '0060_g5_readback_authority.sql');
+        await migrate(admin, undefined, 'recovery/060');
+        await migrate(admin);
+        const upgraded = (await history()).rows;
+        assert.deepEqual(upgraded.slice(0, -11), after);
+        assert.deepEqual(upgraded.slice(-11).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+        '0071_command_id_conflicts.sql']);
+        assert.deepEqual((await savedClaims()).rows, completed.rows);
+        assert.deepEqual((await states()).rows, execution.rows);
+        assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
+        await assert.rejects(broker.run(context, service, sql => sql.query(completeSql, [...completionArgs])),
+          /denial_authority_unavailable/u);
+        assert.ok(restore);
+        const journalDir = join(root, 'restore-journal');
+        const witnessDir = join(root, 'restore-witness');
+        mkdirSync(journalDir, { mode: 0o700 });
+        mkdirSync(witnessDir, { mode: 0o700 });
+        const recoveryJournal = new FileDenialJournal(journalDir, join(witnessDir, 'head.json'), randomBytes(32));
+        await recoveryJournal.initialize();
+        await restoreEmptyFixture(restore.recovery, restore.verifier, recoveryJournal);
+        assert.equal(await claim(expectedSuccessor.requestId), null, 'restore leaves Goal admission closed');
+        // Re-establish the fixture's approved workflow projection after restore
+        // so the dependency assertion isolates the missing readback.
+        assert.equal((await principals.transactions.run(context, { purpose: 'command', action: 'read', order },
+          sql => sql.query(`UPDATE v2.goal_heads
+          SET admission_open=true, workflow_needs_reconciliation=false
+          WHERE (scope_id,goal_id)=($1,$2) AND NOT admission_open AND workflow_needs_reconciliation`,
+          keys.slice(0, 2)))).rowCount, 1);
+        assert.deepEqual((await broker.run(context, service, sql => sql.query(completeSql, [...completionArgs]))).rows,
+          [{ completed: false }], '0059 replay must not bypass the authority check');
+        assert.deepEqual((await submitAttestation(valid.with(6, canonicalDigest('wrong-legacy-readback')))).rows,
+          [{ completed: false }]);
+        assert.deepEqual(await attestations(), []);
+        assert.equal(await claim(expectedSuccessor.requestId), null);
+        assert.equal(await scheduler.admit(context, expectedSuccessor), false);
+        assert.deepEqual(await successorLeases(), []);
+      } else {
+        const { rows } = await broker.run(context, service, sql => sql.query(completeSql,
+          [...completionArgs.slice(0, 4), canonicalDigest('unattested-readback'), policyVersion]));
+        const observed = { completed: rows[0]?.completed, states: (await states()).rows, leases: await successorLeases() };
+        t.diagnostic(JSON.stringify(observed));
+        assert.deepEqual(observed, { completed: false, states: waiting, leases: [] });
+        await assert.rejects(principals.transactions.run(context, service, sql => sql.query(attestSql, valid)), { code: '42501' });
+        await assert.rejects(principals.transactions.run(context, service, sql =>
+          sql.query("INSERT INTO v2.g5_readback_attestations (proof_version) VALUES (1)")), { code: '42501' });
+      }
+
+      const assertDeniedAttestations = async () => {
+        const mismatches = [[0, 2], [1, 'wrong-environment'],
+          [2, { ...request, path: { ...request.path, scope: productB } }],
+          [2, { ...request, claimRequestId: 'wrong-request' }], [3, canonicalDigest('wrong-request')],
+          [2, { ...request, attemptId: 'wrong-attempt' }], [4, canonicalDigest('wrong-action')],
+          [5, canonicalDigest('wrong-receipt')]] as const;
+        for (const [field, value] of mismatches) {
+          assert.deepEqual((await submitAttestation(valid.with(field, value))).rows, [{ completed: false }]);
+          assert.deepEqual((await states()).rows, waiting);
+          assert.deepEqual(await attestations(), []);
+          assert.equal(await claim(expectedSuccessor.requestId), null);
+          assert.deepEqual(await successorLeases(), []);
+        }
+      };
+      if (!readbackUpgrade) await assertDeniedAttestations();
+      assert.equal(await scheduler.admit(context, expectedSuccessor), false);
+      assert.deepEqual(await successorLeases(), []);
+
+      execFileSync('git', ['-C', repository, 'branch', otherRef, baseSha]);
+      const workspace = workspaceEntry({ scope: gogo, repository, ref: otherRef, tenantRoot,
+        worktreeRoot: workspaceSpec.worktreeRoot, credentialRef: binding.credentialId, allowedPaths: [file] });
+      const nextRequest = { ...request, path: { ...successorTask, executionRunId: 'g5-successor-run' },
+        worktreeId: workspace.worktreeId, leaseId: 'g5-successor-lease', attemptId: 'g5-successor-attempt',
+        invocationId: 'g5-successor-invocation', claimRequestId: expectedSuccessor.requestId, write: otherWrite };
+      await provision(admin, async sql => {
+        await sql.query(`INSERT INTO v2.execution_bindings(scope_id,queue_id,credential_id,repository_id,worktree_id,lease_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [scope, binding.queueId, binding.credentialId, repositoryId, nextRequest.worktreeId,
+          nextRequest.leaseId, { ...binding, worktreeId: nextRequest.worktreeId, leaseId: nextRequest.leaseId }]);
+      });
+      createLinkedWorktree(repository, workspace, { version: 1, path: nextRequest.path, repositoryId,
+        canonicalRef: otherWrite.baseRef, baseOid: baseSha, queueId: binding.queueId, credentialRef: binding.credentialId,
+        worktreeId: nextRequest.worktreeId, sessionId: nextRequest.sessionId, leaseId: nextRequest.leaseId,
+        leaseEpoch: nextRequest.leaseEpoch, allowedPathsDigest: workspaceSpec.allowedPathsDigest });
+      const successor = createExecutionBinding({ ...executionDeployment, request: nextRequest, workspace,
+        createLifecycle: () => ({
+          start: () => { throw new Error('successor_lease_observed'); },
+          supervise: () => assert.fail('successor launch is outside this test'),
+          reconcileFinished: () => assert.fail('successor must have no prior launch'),
+        }),
+      });
+      assert.deepEqual(await successor.submitExecution(nextRequest), { status: 'denied', reason: 'approval_required' });
+      assert.deepEqual(await successorLeases(), []);
+
+      const complete = cliReadback ? await (async () => {
+        assert.ok(cliCustody && appUri && doctorUri && typeof controlConnection === 'string');
+        return g5CliReadback(t, { control: cliCustody, appUri, doctorUri, controlUri: controlConnection,
+          manifest: { request, workspace: workspaceSpec, subject: worker, queueId: binding.queueId,
+            agentId: executionDeployment.agentId, agentGrant: executionDeployment.agentGrant,
+            approvalGrantPolicyVersion: policyVersion, prompt: executionDeployment.prompt, timeoutMs: 60_000 },
+          attempt, runId, repository, target, remote: readback, preparedSha: receipt.preparedSha });
+      })() : reconcile;
+      const first = await complete();
+      assert.deepEqual(first, { ...receipt, ref: 'refs/heads/g5/' + action });
+      const succeeded = [{ disposition: 'succeeded', state: 'succeeded' }];
+      assert.deepEqual((await states()).rows, succeeded);
+      const proof = [{ proof_version: 1, environment_id: fixtureDeployment.environmentId, scope_id: scope,
+        request_id: request.claimRequestId, request_digest: canonicalDigest(request), attempt_id: request.attemptId,
+        action_id: action, receipt_digest: publishedDigest, readback_digest: observedDigest }];
+      assert.deepEqual(await attestations(), proof);
+      assert.deepEqual((await submitAttestation(valid.with(6, canonicalDigest('wrong-readback')))).rows, [{ completed: false }]);
+      assert.deepEqual(await attestations(), proof);
+      assert.deepEqual(await complete(), first);
+      assert.deepEqual(await attestations(), proof);
+      assert.deepEqual(await successorLeases(), []);
+
+      assert.deepEqual(await claim(expectedSuccessor.requestId), expectedSuccessor);
+      assert.equal(await scheduler.admit(context, expectedSuccessor), true);
       assert.equal(await scheduler.admit(context, scheduled), false);
+      await assert.rejects(successor.submitExecution(nextRequest), /successor_lease_observed/u);
+      const leases = [{ lease_id: nextRequest.leaseId, run_id: nextRequest.path.executionRunId, epoch: nextRequest.leaseEpoch }];
+      assert.deepEqual(await successorLeases(), leases);
+      assert.deepEqual(await complete(), first);
+      assert.deepEqual(await successorLeases(), leases);
+      assert.deepEqual(await attestations(), proof);
       return;
     }
     await assert.rejects(reconcile(principals.transactions), { code: '42501' });
@@ -1362,18 +1592,15 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     };
     const otherSession = await principals.resolve({ ...credentials, sessionId: 'another-session' }, gogo);
     await assert.rejects(reconcile(broker, otherSession), /claim_completion_denied/u);
-    const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
-    const readback = await readRemote();
-    const observedDigest = canonicalDigest({ target, ref: 'refs/heads/g5/' + action, file, baseRef, remote: readback });
-    const publishedDigest = canonicalDigest(receipt.published);
     const submitProof = (binding: ExecutionRequest, readbackDigest: string | null,
-      proofDigest = publishedDigest, policyVersion: string | null = ownerGrant.policyVersion) => broker.run(context, service,
-      sql => sql.query('SELECT v2.complete_claim($1,$2,$3,$4,$5,$6) AS completed',
-        [binding, canonicalDigest(request), action, proofDigest, readbackDigest, policyVersion]));
+      proofDigest = publishedDigest, policyVersion: string | null = ownerGrant.policyVersion) =>
+      submitAttestation([1, fixtureDeployment.environmentId, binding, canonicalDigest(request), action,
+        proofDigest, readbackDigest, policyVersion]);
     assert.deepEqual((await submitProof(request, null)).rows, [{ completed: false }]);
     assert.deepEqual((await submitProof({ ...request, scopeEpoch: request.scopeEpoch - 1 }, observedDigest)).rows,
       [{ completed: false }]);
-    await assert.rejects(submitProof({ ...request, path: { ...request.path, scope: productB } }, observedDigest), { code: '42501' });
+    await assert.rejects(broker.run(context, service, sql => sql.query(completeSql,
+      [{ ...request, path: { ...request.path, scope: productB } }, ...completionArgs.slice(1)])), { code: '42501' });
     const delivery = [...keys, run.taskId, run.executionRunId, action, request.attemptId];
     const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)';
     const match = deliveryKey + '=($1,$2,$3,$4,$5,$6,$7)';
@@ -1470,6 +1697,15 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(await submitExecution(request), published);
     assert.deepEqual((await states()).rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
     assert.deepEqual((await submitProof(request, canonicalDigest('different-readback'))).rows, [{ completed: false }]);
+    await withConnection(admin, sql => sql.query(`INSERT INTO v2.effect_receipts
+      SELECT scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence+1,'unknown',evidence_id,
+        evidence_revision,evidence_digest,recorded_at FROM v2.effect_receipts WHERE ` + match
+      + ' ORDER BY sequence DESC LIMIT 1', delivery));
+    assert.deepEqual((await broker.run(context, service, sql => sql.query(completeSql, [...completionArgs]))).rows,
+      [{ completed: false }]);
+    assert.deepEqual(await completionRows(), completed);
+    await withConnection(admin, sql => sql.query('DELETE FROM v2.effect_receipts WHERE ' + match
+      + ' AND sequence=(SELECT max(sequence) FROM v2.effect_receipts WHERE ' + match + ')', delivery));
     assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
     assert.deepEqual(await countPublishes(), [{ count: 1 }]);
     assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 1, creates: 1 });

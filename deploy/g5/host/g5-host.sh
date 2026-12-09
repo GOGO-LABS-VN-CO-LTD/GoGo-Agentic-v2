@@ -143,6 +143,10 @@ check_container() (
         "POSTGRES_USER=" + login,
       ]);
     }
+    if (name === "g5-temporal") {
+      const users = (c.Config.Env ?? []).filter(e => /^USER(?:=|$)/.test(e));
+      if (users.length !== 1 || users[0] !== "USER=temporal") process.exit(2);
+    }
     const sorted = rows => rows.map(row => JSON.stringify(row)).sort();
     assert.deepEqual(sorted(c.Mounts.map(m => [m.Type, m.Name, m.Source, m.Destination, m.RW])), sorted(JSON.parse(mounts)));
     if (running === "true" || c.State.Running) {
@@ -151,7 +155,10 @@ check_container() (
       assert.deepEqual(c.NetworkSettings.Ports, ports);
     }
   ' -- "$name" "$image" "$PG_NETWORK" "$port/tcp" "$binding" "$mounts" "$entrypoint" "$args" "$running" "${1:-}" "${2:-}" \
-    2>/dev/null || fail "$name image, network, port, mounts, user, entrypoint or state mismatch"
+    2>/dev/null || case $? in
+      2) fail 'g5-temporal environment mismatch (expected USER=temporal), remove g5-temporal and re-run' ;;
+      *) fail "$name image, network, port, mounts, user, entrypoint or state mismatch" ;;
+    esac
 )
 
 start() {
@@ -577,8 +584,9 @@ JS
       fail 'Temporal server UID cannot read the configs at mode 0600 or staged config differs'
   done
   if [ "$temporal_exists" = false ]; then
+    # The numeric UID may be absent from the image passwd file. Docker supplies HOME.
     d create --name g5-temporal --pull=never --network "$PG_NETWORK" -p 127.0.0.1:7233:7233 \
-      --user "$server_user" --mount "$config_mount" \
+      --user "$server_user" --env USER=temporal --mount "$config_mount" \
       --entrypoint temporal-server "$server_id" --root /etc/temporal --env production start >/dev/null
   fi
   check_container g5-temporal "$server_id" 7233 7233 "$temporal_mounts" "$entry" "$args" false "$server_user"

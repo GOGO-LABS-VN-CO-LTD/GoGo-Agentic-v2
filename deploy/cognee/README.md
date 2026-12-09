@@ -358,6 +358,8 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
 - `sampler.py` is the host-side, read-only resource sampler (Owner D-6). It runs only `docker ps`, `docker stats --no-stream` and `docker inspect`. It takes its targets from the run's own Compose project label, then reads each container's labels and ID back. A container of another run is listed as foreign and never measured. A component that does not exist yet, or no longer exists, is recorded as absent, and a failed Docker read is recorded too. Neither stops sampling. Every sample carries the run ID, the candidate SHA and a timestamp.
 - `contract_v2.py` holds the ten-file set and the closed schemas of the four control files. For `resources.json`, the samples must cover control's whole measurement window, from before startup to after teardown, with no gap over 10 s. Every sample must list every expected component. A component that control's lifecycle expects running must be present with its identity and metrics. Peaks, limits, margins, marks and outages are recomputed or compared with control's record. The validator rejects data from another run and foreign containers. The temporal and partition-probe schemas are closed field by field. A `pass` verdict carries no code, `fail` and `blocked` carry one, and the run verdict follows its rows. Its entry point stays dormant until trusted policy selects v2 and the row validators merge (S5, S8, S11).
 - `cops_test.py` runs offline in `npm run check` through `test/contracts/brain-real-control.test.ts`.
+- `sampler.py check` validates the complete receipt before writing it to stdout, including the topology, cap and Gate 0 report digests and the stage durations. When `inspect` confirms a container disappeared during teardown, sampling continues through the inventory. A daemon read failure excludes that tick from coverage, while verified measurements already collected still count toward peaks.
+- Run `sampler.py check` from reviewed control with a clean checkout and pass the Gate 0 output using `--gate0-report path/to/report.md`. In `owner-decisions.json`, `br24CapApprovals` maps the cap file's SHA-256 to `topologyDigest`, `gate0ReportSha256`, and `ownerDecisionRef`. Use the Gate 0 decision reference format and include `BR-24` in the decision's `authorizes.rows` list. The checker hashes the report bytes and recomputes the topology digest using `a3_topology.repository_digest()`, which hashes a canonical JSON map of repo-relative file names to their SHA-256 digests for the base Compose, A3 overlay, A3 pins, and Temporal topology source. Keep run evidence outside the checkout.
 
 ### A3 S2 contracts (dormant, Refs #81)
 
@@ -373,6 +375,8 @@ Trusted policy in `contract-policy.json` selects the evidence contract before di
     - Request digest, credential identity, object and grant revision are bound for each phase.
     - A count reads one named field and must equal the baseline plus the seeded delta.
     - A destructive cell needs the owner's operation and its effect.
+    - A caller-scoped mutation needs five ordered observations: owner reads the victim, caller reads their own marker, caller runs the mutation, caller repeats their read and the marker is gone, then owner repeats their read and the victim remains visible. Both read pairs repeat their bound requests and must match the method, path and respective allowed statuses of the classified caller-scoped GET on the mutation path. The mutation uses its own contract.
+    - Every caller response in those five phases is checked for the victim marker and object ID, including HTTP 200 responses. A three-phase mutation journal lacks the mutation and impact proof, so the cell stays blocked with `destructive_positive_missing` and a recorded PASS is refused.
     - Observed disclosure is FAIL even when the cell is unresolved.
     - A visualize `409` counts only with a provider-audit decision or a grant, render, revoke, deny cycle on the same caller and object. The audit decision names the request digest and grant revision of the judged call. The render and the deny are `observe` facts with the same binding, credential, object, route and request digest.
     - Oracle fields keep their JSON type; a null is never read as "not found".
@@ -482,8 +486,14 @@ S11 validator may turn the independently recorded control evidence into a BR PAS
   `side-door-contract.json` is partial they correctly remain BLOCKED. Once
   control supplies a complete served contract, it also mounts a bound per-row fixture plan under
   `/fixtures/<run>/<row>/side-door.json`. The candidate checks exact operation coverage and request
-  order, performs the real owner-before/foreign/owner-after calls (plus destructive positive/impact),
+  order, performs the owner-before/foreign/owner-after calls or the five-phase mutation sequences,
   and runs the plan's cleanup/readbacks. Missing, stale or mismatched plans fail closed.
+
+PR #309 covers the caller-scoped mutation detector for BR-15 and BR-26. Its offline sealed-journal
+regressions use disposable inputs.
+S11 still needs the complete pinned served inventory, real positives and cross-principal outcomes,
+mutation impact, victim readback and cleanup on the candidate SHA. Both BR-26 visualize routes
+remain unresolved until real response bodies are captured. BR-16 and BR-18 remain open in #304.
 
 The candidate writes C-OPS requests only to `/work/ops/<seq>.json` and reads filtered acknowledgements
 from `/acks/ops/<seq>.json`; `/acks/a3-rev2` is the control-owned availability marker. Legacy policy

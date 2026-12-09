@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { hash, scopeSchema, sha, target } from './contract.ts';
-import type { Evaluation } from './contract.ts';
+import type { Evaluation, GuestFailure } from './contract.ts';
 import { RetryableChecksError, installationToken, RestChecks } from './app.ts';
 import * as control from './control.ts';
 import { GitHub, runSchema } from './github.ts';
@@ -196,7 +196,7 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
  * run as the queue holder (`held`); `withLock` below is the normal entry.
  */
 export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, denial?: string,
-  meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {}): Promise<Decision | null> {
+  meta: Pick<DecideOptions, 'request' | 'pullRequest' | 'guestFailure'> & { executor?: Attempt } = {}): Promise<Decision | null> {
   const { canonical } = await canonicalChecks(ctx);
   if (canonical.length > 1 || canonical.some(entry => !entry.decision)) {
     await lower(ctx, 'ambiguous canonical check; reconcile required');
@@ -214,8 +214,16 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
     held.acknowledged = { run: current.run, decision: current.decision };
   }
   const entries = await ledger(ctx);
+  const { executor, guestFailure: incomingFailure, ...binding } = meta;
+  const previous = current?.decision;
+  const storedFailure = previous?.guestFailure;
+  // Failure artifacts can expire between deliveries of the same executor completion.
+  const guestFailure = incomingFailure ?? (storedFailure && incoming && !receipt && denial && current?.run.conclusion === 'failure' &&
+    previous?.pullRequest === binding.pullRequest && isDeepStrictEqual(previous?.request, incoming) &&
+    isDeepStrictEqual(storedFailure.executor, executor) ? storedFailure : undefined);
   const desired = decide(receipt, entries, ctx.policy, ctx.subject, ctx.now(), {
-    ...meta, ...(denial === undefined ? {} : { denial }), latestRequest: held.history.latestRequest,
+    ...binding, ...(guestFailure ? { guestFailure } : {}), ...(denial === undefined ? {} : { denial }),
+    latestRequest: held.history.latestRequest,
   });
   const unchanged = current?.decision && projection(current.decision) === projection(desired) &&
     current.run.conclusion === (desired.admit ? 'success' : 'failure') ? current : null;
@@ -629,11 +637,18 @@ export function sweepTargets(eventName: string | undefined, event: unknown, repo
   return closed.pull_request.merged ? ['master'] : [];
 }
 
-type ExecutionSubject = Subject & { request: Attempt; pullRequest: number };
+type ExecutionSubject = Subject & {
+  request: Attempt;
+  pullRequest: number;
+  executor?: Attempt;
+  guestFailure?: GuestFailure;
+  failedJob?: control.FailedSuiteJob;
+};
 
 export function settleExecution(ctx: Ctx, subject: ExecutionSubject, receipt: Receipt | null, denial?: string) {
-  const meta = { request: subject.request, pullRequest: subject.pullRequest };
-  return withLock(ctx, 'publish', subject.request, held => publish(ctx, held, receipt, denial, meta));
+  const { request, pullRequest, executor, guestFailure } = subject;
+  const meta = { request, pullRequest, ...(executor ? { executor } : {}), ...(guestFailure ? { guestFailure } : {}) };
+  return withLock(ctx, 'publish', request, held => publish(ctx, held, receipt, denial, meta));
 }
 
 /**
@@ -652,7 +667,11 @@ export async function onExecutorCompletion(
   } catch {
     const subject = await subjectOf();
     if (!subject) return 'nothing';
-    await settle(subject, null, 'receipt verification failed');
+    const job = subject.failedJob;
+    const reason = job
+      ? `Admission slot ${job.slot} failed (executor run ${job.runId}, attempt ${job.attempt}, job ${job.jobId})`.slice(0, 200)
+      : 'receipt verification failed';
+    await settle(subject, null, reason);
     return 'denied';
   }
   // Real artifacts carry a digest and artifact ID. Only the attempt belongs in the strict ops schema.
@@ -770,7 +789,8 @@ export async function main(appKey: string) {
   });
   const settle = async (subject: ExecutionSubject, receipt: Receipt | null, denial?: string) => {
     const ctx = ctxFor(subject.candidateSha, subject.target, subject.pullRequest, receipt?.binding.baseSha);
-    const meta = { request: subject.request, pullRequest: subject.pullRequest };
+    const meta = { request: subject.request, pullRequest: subject.pullRequest,
+      ...(subject.guestFailure ? { guestFailure: subject.guestFailure } : {}) };
     if (shadow) {
       const ops = history(await readOps(ctx));
       report('shadow decision (App key not provisioned, nothing published):', decide(receipt, await ledger(ctx), policy,
@@ -856,7 +876,8 @@ export async function main(appKey: string) {
     const subjectReads = new GitHub(jobDeadline - 1_000);
     const outcome = await onExecutorCompletion(
       () => control.verifyExecution(gh, revision, run.id, run.run_attempt),
-      () => retryRead(() => control.executionSubject(subjectReads, revision, run), sleep, jobDeadline),
+      () => retryRead(() => control.executionSubject(subjectReads, revision, run,
+        () => new GitHub(Math.min(Date.now() + 5_000, jobDeadline - retryReadReserveMs))), sleep, jobDeadline),
       settle,
     );
     if (outcome === 'nothing') report('nothing to publish:', { executorRunId: run.id });

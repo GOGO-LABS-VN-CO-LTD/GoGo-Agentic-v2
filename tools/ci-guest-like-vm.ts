@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import type { Policy } from './trusted-admission/contract.ts';
-import { guestResult, parseGuestFailure, runGuest } from './trusted-admission/gate.ts';
+import { captureGuestTapBuffer, guestResult, parseGuestFailure, runGuest } from './trusted-admission/gate.ts';
 import type { GuestHost, GuestImage } from './trusted-admission/gate.ts';
+import { temporalPilotSlot } from './trusted-admission/temporal-pilot.ts';
 
 export const vmSlots = new Set<string>([
-  'integration-postgres-a', 'integration-postgres-b', 'integration-launcher', 'integration-g5-stop',
+  'integration-postgres-a', 'integration-postgres-b', temporalPilotSlot, 'integration-launcher', 'integration-g5-stop',
 ]);
 
 export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { image: GuestImage; host: GuestHost } | { error: unknown },
@@ -30,7 +31,9 @@ export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { i
       boot(directory) {
         bootAttempted = true;
         console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
-        return host.boot(directory);
+        return captureGuestTapBuffer(directory, undefined, (exitStatus, stderr) => {
+          console.error(`[${gate.slot}] QEMU exitStatus=${exitStatus} stderr=${stderr || '(empty)'}`);
+        });
       },
     });
     if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));

@@ -42,7 +42,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
   });
   assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
-    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-launcher', 'integration-g5-stop'],
+    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-pilot', 'integration-launcher', 'integration-g5-stop'],
   } });
   assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
@@ -207,7 +207,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 9);
+  assert.equal(slots.length, 10);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {

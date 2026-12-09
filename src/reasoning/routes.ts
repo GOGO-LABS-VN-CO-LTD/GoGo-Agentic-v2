@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { canonicalDigest } from '../contracts/digests.ts';
 
 export const Role = z.enum(['supervisor', 'investigator', 'challenger', 'synthesis']);
 export type Role = z.infer<typeof Role>;
@@ -60,8 +61,23 @@ export function g5CodexArgs(prompt: string): string[] {
 
 // One registered provider destination per dedicated read-only launcher manifest.
 // #43 also checks the exact registered manifest hash and the live capability grant.
-export function launcherTool(provider: ReasoningProvider) {
+export function launcherTool(provider: ReasoningProvider, window?: string) {
   const manifestId = `reasoning-launcher-${provider}`;
-  return { manifestId, manifestVersion: 'launcher-v1', argumentSchemaVersion: 'reasoning-args-v1',
+  const manifestVersion = (window === undefined || window === 'g5-pilot') ? 'launcher-v1' : 'launcher-v1:' + canonicalDigest(window);
+  return { manifestId, manifestVersion, argumentSchemaVersion: 'reasoning-args-v1',
     capabilityId: manifestId, purpose: 'reasoning-launch', destination: provider };
+}
+
+// The digest shape is also the historical G5 plan's budgetLimitRef.
+export const PilotBudgetWindowSchema = z.object({
+  window_id: z.string(), starts_at: z.date(), ends_at: z.date(),
+  max_calls: z.int(), openrouter_cap_micros: z.int(), lane: z.literal('g3'),
+});
+
+export function pilotBudgetDigest(window: z.infer<typeof PilotBudgetWindowSchema>, account: string, costCenter: string) {
+  return canonicalDigest({
+    window_id: window.window_id, starts_at: window.starts_at.toISOString(), ends_at: window.ends_at.toISOString(),
+    max_calls: window.max_calls, openrouter_cap_micros: window.openrouter_cap_micros, lane: window.lane,
+    reserve: reasoningApiReserveMicros(ROUTES.synthesis), account, costCenter,
+  });
 }

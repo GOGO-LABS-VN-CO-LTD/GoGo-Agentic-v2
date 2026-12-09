@@ -5,6 +5,10 @@ export const CLAUDE_CLI = '2.1.328';
 // Reserved by the versioned container entrypoint before it spawns a CLI.
 export const PRE_TURN_AUTH_EXIT = 77;
 export const PRE_TURN_AUTH_LABEL = 'gogo.v2.pre-turn-auth';
+export const CUSTODY_CANARY_ENV = 'GOGO_V2_PILOT_CRITIC_MODE';
+export const CUSTODY_CANARY_READY = 'g5-custody-canary-ready\n';
+export const CUSTODY_CANARY_PROTOCOL = 'g5-custody-canary-v1\n';
+export const CUSTODY_CANARY_MAX_MS = 300_000;
 export const MAX_OUTPUT_BYTES = 256 * 1024;
 
 export const PROVIDER_HOSTS = {

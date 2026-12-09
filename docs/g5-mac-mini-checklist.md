@@ -78,6 +78,7 @@ toàn bộ giá trị trong dấu `<...>` bằng quyết định đã xác minh,
     "control": "<control-dsn-path>", "app": "<app-dsn-path>", "recovery": "<recovery-dsn-path>",
     "verifier": "<verifier-dsn-path>", "doctor": "<doctor-dsn-path>"
   },
+  "githubReadbackTokenFile": "<control-github-readback-token-path>",
   "custody": { "directory": "<journal-dir>", "witness": "<witness-path>", "keyFile": "<hmac-key-path>" },
   "inventory": { "signature": "<inventory-signature-path>" },
   "temporal": {
@@ -116,6 +117,42 @@ export COMMISSION_CONFIG="$G5_CONFIG_DIR/commission.json"
 export DOCTOR_CONFIG="$G5_CONFIG_DIR/doctor.json"
 export G5_PILOT_CONFIG="$G5_CONFIG_DIR/pilot.json"
 ```
+
+Generator ghi DSN `provision` vào `pilot.json` để production dispatch
+preload tạo execution binding. Với preload này, cấp bundle chỉ đọc qua
+`G5_GITHUB_READ_TOKEN_FILE` theo [runbook §5](g5-host-runbook.md#5-chạy-replay-và-lấy-receipt)
+và bỏ trường `githubReadbackTokenFile` khỏi decisions JSON. Với các port
+cấu hình trực tiếp, generator đưa đường dẫn đó vào `pilot.json`. Custodian
+đặt token chỉ đọc của sandbox trong file thuộc `gogo-runtime`, mode `0600`,
+ngoài worktree và vùng worker có thể đọc.
+
+### Chuyển policy digest cho planning pilot
+
+Ba operation bổ sung cho Product `gogo-labs/agentic-v2/g5-sandbox`.
+Hai row evidence chỉ cho phép cùng Product scope (`sharedRead: false`).
+
+| Operation | Principal · channel / role | Resource kind / ID | Purpose | Custody grant |
+| --- | --- | --- | --- | --- |
+| `effect.preplan_read` | `g5-worker` · `worker/service` | `tool` / `reasoning-launcher-openrouter` | `reason` | `effect.preplan_read` |
+| `effect.preplan_read` | `g5-worker` · `worker/service` | `tool` / `reasoning-launcher-claude` | `reason` | `criticPreplanRead` |
+| `evidence.read` | `g5-worker` · `worker/service` | `brain` / `g5-pilot-planning` | `reason` | `evidence.read` |
+| `evidence.read` | `g5-owner` · `cli/owner` | `brain` / `g5-pilot-planning` | `reason` | `ownerEvidenceRead` |
+| `evidence.export` | `g5-worker` · `worker/service` | `brain` / `g5-pilot-planning` | `verify` | `evidence.export` |
+| `evidence.export` | `g5-owner` · `cli/owner` | `brain` / `g5-pilot-planning` | `verify` | `ownerEvidenceExport` |
+
+1. Giữ gate gọi model đóng. Owner duyệt bảng 14 operation và digest mới
+   `49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f`
+   trước khi commission.
+2. Sinh bundle mới từ release đã duyệt. Đối chiếu digest trong
+   `commission.json`, `doctor.json`, `pilot.json` và cả hai file claims.
+3. Owner ký lại owner proof trên máy riêng, custodian ký lại worker proof.
+   Đối chiếu custody plan đã duyệt với digest mới. Dừng nếu proof hoặc
+   custody plan còn ghim digest cũ.
+4. Recommission theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini).
+   Deployment đã ghim digest cũ sẽ trả `deployment_binding`. Giữ gate đóng
+   và dừng chờ phương án chuyển deployment được Owner duyệt.
+5. Chỉ chạy pilot `prepare` sau khi `doctor` báo **READY** cho đúng deployment
+   với digest mới. Dừng nếu digest lệch hoặc `doctor` chưa **READY**.
 
 ### Ký và bàn giao artifact
 
@@ -310,6 +347,10 @@ read-only `g5rt-temporal-config`. Khi chạy lại, kit đối chiếu nội dun
 với bản đã chuyển vào volume. Lệnh chỉ báo thành công khi gRPC health của
 `WorkflowService` ở `127.0.0.1:7233` trả `SERVING` trong 60 giây.
 
+Nếu kit báo `remove g5-temporal and re-run` do thiếu hoặc sai `USER=temporal`,
+gỡ container đã dừng bằng `docker --context colima-g5rt rm g5-temporal`,
+giữ nguyên các volume rồi chạy lại lệnh bên dưới.
+
 ```sh
 deploy/g5/host/g5-host.sh start-temporal
 ```
@@ -441,6 +482,15 @@ lượt, admission vẫn mở và export/attest thành công. Đối chiếu cla
 request theo [§4](g5-host-runbook.md#4-đối-chiếu-claim-và-admission). Bàn giao
 manifest, request và proof theo [§3](g5-host-runbook.md#3-operator-xuất-manifest-và-chuẩn-bị-host).
 **BLOCKED** nếu route thiếu, claim rỗng, admission đóng hoặc binding lệch.
+
+**Bước 80 BLOCKED** cho tới khi custodian cập nhật kit ngoài repo
+`g5-pilot-80-execution.sh` theo release. Kit hiện export PEM của GitHub App.
+
+**Owner và custodian.** Mint trên máy Owner, pin public key receipt qua kênh
+độc lập và bàn giao token bundle riêng cho UID 502 theo §3 host runbook.
+Kiểm file `0600`, một hard link, ngoài share và state có thể ghi. Entry
+kiểm scope sandbox, receipt và TTL `deployment.timeoutMs + 120_000 ms` trước
+launch. Sau publish/replay, thu hồi token hoặc chờ hết hạn rồi dọn bundle.
 
 **`gogo-exec` UID 502.** Hoàn tất khối host preload của §3, có `REQ`,
 `G5_MANIFEST_PATH`, `G5_WORKER_PROOF`, checkout ngoài `~/work`, daemon/boot

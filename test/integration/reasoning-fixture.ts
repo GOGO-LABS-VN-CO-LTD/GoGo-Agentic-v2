@@ -94,6 +94,10 @@ export async function seedReasoningScope(admin: ConnectionPool, scope: Product, 
 
 type FixtureScope = Awaited<ReturnType<typeof seedReasoningScope>>;
 
+export function reasoningFixtureBrain(scope: Product, goalId: string): Brain {
+  return { version: 1, kind: 'product', scope, brainId: goalId + '-brain', ownerPrincipalId: worker.principalId, keyId: randomUUID() };
+}
+
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
   { approved = false, wrongTool = false, critique = false, investigator = false, envelopeRevision = 2, startSequence, orderState, legacyManifest,
     window = `${goalId}-window`, reconcileAdmission, production, workerEntry }: {
@@ -112,8 +116,8 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
   const encryption = new ArtifactEncryption(() => Promise.resolve(encryptionKey));
   const content = Buffer.from(production?.text ?? proofText(goalId));
   const ref = { evidenceId: 'proof', revision: 1, digest: sha256(content) };
-  const brainId = goalId + '-brain';
-  const brain: Brain = { version: 1, kind: 'product', scope, brainId, ownerPrincipalId: worker.principalId, keyId: goalId + '-key' };
+  const brain = reasoningFixtureBrain(scope, goalId);
+  const { brainId } = brain;
   const source: Source = { version: 1, scope, brainId, sourceId: goalId + '-source', sourceRevision: commit, aclRevision: 1,
     collectorPrincipalId: worker.principalId, observedAt: early, digest: ref.digest };
   const doc: Document = { version: 1, scope, brainId, documentId: goalId + '-document', classification: 'private',

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -11,6 +11,7 @@ import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { gogo, worker } from '../contracts/fixtures.ts';
 import { bootId, image, limits } from './fake-daemon.ts';
+import { fixtureBasic, fixtureInstallation, fixtureToken } from '../integration/fixtures/g5-token.ts';
 import { executionRequest } from './fixtures.ts';
 
 void test('G5 production entry composes only a fully configured trusted preload', async t => {
@@ -20,7 +21,8 @@ void test('G5 production entry composes only a fully configured trusted preload'
   for (const sub of ['work/trees', 'inventory', 'artifacts', 'credentials', '.codex']) {
     mkdirSync(join(directory, sub), { recursive: true, mode: 0o700 });
   }
-  writeFileSync(join(directory, '.codex', 'auth.json'), '{}', { mode: 0o600 });
+  const loginPath = join(directory, '.codex', 'auth.json');
+  writeFileSync(loginPath, '{}', { mode: 0o600 });
   const key = join(directory, 'app.pem');
   const preload = join(directory, 'deployment.mjs');
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -31,7 +33,7 @@ void test('G5 production entry composes only a fully configured trusted preload'
   const expected = executionRequest({ repositoryId, write });
   const workspace = { version: 1, scope: gogo, repositoryId, worktreeId: expected.worktreeId,
     canonicalRef: write.baseRef, baseOid: write.baseSha, tenantRoot: directory, worktreeRoot: join(directory, 'work/trees'),
-    credentialRef: 'g5-fixture', allowedPaths: [write.file], allowedPathsDigest: canonicalDigest([write.file]) };
+    credentialRef: 'g5-sandbox-app', allowedPaths: [write.file], allowedPathsDigest: canonicalDigest([write.file]) };
   const spec = { request: expected, workspace, subject: worker, queueId: 'g5-fixture', agentId: 'g5-fixture',
     policy: { environmentId: 'dev-fixture', rolePolicy: { version: 1, policyId: 'g5-fixture', operations: OPERATION_REGISTRY } },
     agentGrant: { grantId: 'g5-fixture', revision: 1, revokeEpoch: 0 }, approvalGrantPolicyVersion: 'g5-fixture',
@@ -58,87 +60,155 @@ const deployment = { ...spec, runtime: { ...spec.runtime, processProbe: probe },
 if (process.env.G5_TEST_MISSING) delete deployment[process.env.G5_TEST_MISSING]
 if (process.env.G5_TEST_LEDGER) deployment.ledgerPath = process.env.G5_TEST_LEDGER
 if (process.env.G5_TEST_INVENTORY) deployment.inventoryRoot = process.env.G5_TEST_INVENTORY
+if (process.env.G5_TEST_CREDENTIAL_REF) {
+  deployment.workspace.credentialRef = process.env.G5_TEST_CREDENTIAL_REF
+  deployment.launcher.g5Credential.credentialRef = process.env.G5_TEST_CREDENTIAL_REF
+}
 config.configureExecutionDeployment(deployment)
 `);
+  const now = Date.now();
+  const installation = fixtureInstallation(now);
+  const tokenPath = join(directory, 'installation.json');
+  const pinPath = join(directory, 'installation.pub');
+  writeFileSync(tokenPath, installation.bundle(), { mode: 0o600 });
+  writeFileSync(pinPath, installation.pin, { mode: 0o600 });
   const env = { PATH: process.env.PATH, G5_TEST_ROOT: directory, G5_TEST_TREE: workspace.worktreeRoot,
-    G5_TEST_EFFECTS: join(directory, 'effects.json'), G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840',
-    G5_GITHUB_REPOSITORY_ID: '1476144936', G5_GITHUB_PRIVATE_KEY_PATH: key,
-    G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock' };
-  const invoke = (environment: NodeJS.ProcessEnv, entryPreload?: string, postgresConnections = 0) => {
+    G5_TEST_EFFECTS: join(directory, 'effects.json'), G5_TEST_NOW: String(now),
+    G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840', G5_GITHUB_REPOSITORY_ID: '1476144936',
+    G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
+    G5_GITHUB_TOKEN_PATH: tokenPath, G5_GITHUB_RECEIPT_PUBLIC_KEY: pinPath };
+  const invoke = (environment: NodeJS.ProcessEnv, entryPreload?: string, postgresConnections = 0, installationChecks = 0) => {
     rmSync(env.G5_TEST_EFFECTS, { force: true });
-    const result = (() => {
-      try {
-        return execFileSync(process.execPath, ['--import', 'tsx', ...(entryPreload ? ['--import', './test/integration/fixtures/g5-preload-driver.ts', '--import', entryPreload] : []),
-          'src/entry/execution.ts', request], { env: environment, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      } catch (error) {
-        assert.ok(error instanceof Error && 'stdout' in error && 'status' in error);
-        assert.equal(error.status, 1);
-        return String(error.stdout);
+    const child = spawnSync(process.execPath, ['--import', 'tsx',
+      ...(entryPreload ? ['--import', './test/integration/fixtures/g5-preload-driver.ts', '--import', entryPreload] : []),
+      'src/entry/execution.ts', request], { env: environment, encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 1);
+    const absent = (output: string) => {
+      for (const secret of [fixtureToken, fixtureBasic, 'swapped-installation-token']) {
+        assert.equal(output.includes(secret), false, 'installation credential leaked');
       }
-    })();
+    };
+    absent(child.stdout + child.stderr);
     if (entryPreload) {
-      const effects = JSON.parse(readFileSync(env.G5_TEST_EFFECTS, 'utf8')) as {
-        launches: number; pushes: number; pulls: number; postgresConnections: number;
+      const recorded = readFileSync(env.G5_TEST_EFFECTS, 'utf8');
+      absent(recorded);
+      const effects = JSON.parse(recorded) as {
+        launches: number; pushes: number; pulls: number; postgresConnections: number; installationChecks: number; pemOpens: number;
       };
       assert.deepEqual([effects.launches, effects.pushes, effects.pulls], [0, 0, 0]);
       assert.equal(effects.postgresConnections, postgresConnections, 'PostgreSQL checkouts');
+      assert.equal(effects.installationChecks, installationChecks, 'GitHub installation preflights');
+      assert.equal(effects.pemOpens, 0, 'RSA PEM opens');
     }
-    return JSON.parse(result) as unknown;
+    return JSON.parse(child.stdout) as unknown;
   };
   const unavailable = { status: 'denied', reason: 'policy_unavailable' };
-  const invokeDeployment = (environment: NodeJS.ProcessEnv = env) => invoke(environment, preload);
+  const approval = { status: 'denied', reason: 'approval_required' };
+  const invokeDeployment = (overrides: NodeJS.ProcessEnv = {}, checks = 0) => invoke({ ...env, ...overrides }, preload, 0, checks);
   assert.deepEqual(invoke(env), unavailable);
+  await t.test('off-host token reaches the approval guard', () => {
+    assert.deepEqual(invokeDeployment({}, 1), approval);
+  });
+  await t.test('legacy PEM alone is refused', () => {
+    assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: undefined, G5_GITHUB_RECEIPT_PUBLIC_KEY: undefined,
+      G5_GITHUB_PRIVATE_KEY_PATH: key }), unavailable);
+  });
+  await t.test('PEM plus token is refused before opening the PEM', () => {
+    assert.deepEqual(invokeDeployment({ G5_GITHUB_PRIVATE_KEY_PATH: key }), unavailable);
+  });
+  await t.test('installation bundle at the Codex login path is refused', () => {
+    copyFileSync(tokenPath, loginPath);
+    try { assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: loginPath }), unavailable); }
+    finally { writeFileSync(loginPath, '{}'); }
+  });
   for (const name of Object.keys(env).filter(name => name.startsWith('G5_GITHUB_') || name === 'G5_DOCKER_SOCKET')) {
-    assert.deepEqual(invokeDeployment({ ...env, [name]: '' }), unavailable, name);
+    assert.deepEqual(invokeDeployment({ [name]: '' }), unavailable, name);
   }
-  assert.deepEqual(invokeDeployment({ ...env, G5_GITHUB_PRIVATE_KEY_PATH: join(directory, 'missing.pem') }), unavailable);
-  chmodSync(key, 0o644);
+  assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: join(directory, 'missing.json') }), unavailable);
+  chmodSync(tokenPath, 0o644);
   assert.deepEqual(invokeDeployment(), unavailable);
-  chmodSync(key, 0o600);
+  chmodSync(tokenPath, 0o600);
   for (const field of ['policy', 'pool', 'journal', 'verify', 'request', 'workspace', 'inventoryRoot',
     'artifactRoot', 'slotPath', 'ledgerPath', 'launcher', 'runtime', 'guest']) {
-    assert.deepEqual(invokeDeployment({ ...env, G5_TEST_MISSING: field, G5_TEST_PROBE_UNAVAILABLE: field === 'guest' ? '1' : '' }), unavailable, field);
+    assert.deepEqual(invokeDeployment({ G5_TEST_MISSING: field, G5_TEST_PROBE_UNAVAILABLE: field === 'guest' ? '1' : '' }), unavailable, field);
   }
-  assert.deepEqual(invokeDeployment({ ...env, G5_TEST_SHARE_HOME: '1' }), unavailable);
-  assert.deepEqual(invokeDeployment({ ...env, G5_TEST_SHARE_HOME: 'nfs4' }), unavailable);
-  assert.deepEqual(invokeDeployment(), { status: 'denied', reason: 'approval_required' });
+  assert.deepEqual(invokeDeployment({ G5_TEST_SHARE_HOME: '1' }), unavailable);
+  assert.deepEqual(invokeDeployment({ G5_TEST_SHARE_HOME: 'nfs4' }), unavailable);
+  assert.deepEqual(invokeDeployment({ G5_TEST_CREDENTIAL_REF: 'other-credential' }), unavailable);
 
-  const sharedKey = join(directory, 'work', 'app.pem');
+  const sharedToken = join(directory, 'work', 'installation.json');
   const sharedInventory = join(directory, 'work', 'inventory');
-  copyFileSync(key, sharedKey);
+  copyFileSync(tokenPath, sharedToken);
   mkdirSync(sharedInventory, { mode: 0o700 });
   const writableAncestor = join(directory, 'writable');
   mkdirSync(writableAncestor, { mode: 0o700 });
-  const writableKey = join(writableAncestor, 'app.pem');
-  copyFileSync(key, writableKey);
+  const writableToken = join(writableAncestor, 'installation.json');
+  copyFileSync(tokenPath, writableToken);
   const alias = join(directory, 'inventory-alias');
   symlinkSync(spec.inventoryRoot, alias);
-  const overlappingKey = join(spec.inventoryRoot, 'app.pem');
-  copyFileSync(key, overlappingKey);
+  const tokenAlias = join(directory, 'installation-alias');
+  symlinkSync(tokenPath, tokenAlias);
+  const overlappingToken = join(spec.inventoryRoot, 'installation.json');
+  copyFileSync(tokenPath, overlappingToken);
+  const sidecar = spec.ledgerPath + '-wal';
+  copyFileSync(tokenPath, sidecar);
 
   for (const [name, overrides] of [
-    ['PEM under ~/work', { G5_GITHUB_PRIVATE_KEY_PATH: sharedKey }],
+    ['token under ~/work', { G5_GITHUB_TOKEN_PATH: sharedToken }],
     ['ledger under ~/work', { G5_TEST_LEDGER: join(directory, 'work', 'publish.sqlite') }],
     ['inventory under ~/work', { G5_TEST_INVENTORY: sharedInventory }],
     // A trailing slash lets lstat see the target directory. The canonical path must still match.
     ['symlink inventory directory', { G5_TEST_INVENTORY: alias + '/' }],
-    ['PEM nested in inventory', { G5_GITHUB_PRIVATE_KEY_PATH: overlappingKey }],
+    ['symlink token', { G5_GITHUB_TOKEN_PATH: tokenAlias }],
+    ['token nested in inventory', { G5_GITHUB_TOKEN_PATH: overlappingToken }],
+    ['token at SQLite sidecar', { G5_GITHUB_TOKEN_PATH: sidecar }],
     ['ledger identical to slot path', { G5_TEST_LEDGER: spec.slotPath }],
   ] as const) {
-    await t.test(name, () => assert.deepEqual(invokeDeployment({ ...env, ...overrides }), unavailable));
+    await t.test(name, () => assert.deepEqual(invokeDeployment(overrides), unavailable));
   }
   for (const [name, mode] of [['group-writable ancestor', 0o720], ['world-writable ancestor', 0o702]] as const) {
     await t.test(name, () => {
       chmodSync(writableAncestor, mode);
-      assert.deepEqual(invokeDeployment({ ...env, G5_GITHUB_PRIVATE_KEY_PATH: writableKey }), unavailable);
+      assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: writableToken }), unavailable);
     });
   }
-  await t.test('hardlinked PEM', () => {
-    const linked = join(directory, 'linked.pem');
-    linkSync(key, linked);
-    try { assert.deepEqual(invokeDeployment({ ...env, G5_GITHUB_PRIVATE_KEY_PATH: linked }), unavailable); }
+  await t.test('hardlinked token', () => {
+    const linked = join(directory, 'linked.json');
+    linkSync(tokenPath, linked);
+    try { assert.deepEqual(invokeDeployment({ G5_GITHUB_TOKEN_PATH: linked }), unavailable); }
     finally { rmSync(linked); }
   });
+  for (const variant of ['wrong ID', 'wrong slug', 'extra repo', 'next page', 'unavailable']) {
+    await t.test('installation API: ' + variant, () => {
+      assert.deepEqual(invokeDeployment({ G5_TEST_INSTALLATION: variant }, 1), unavailable);
+    });
+  }
+
+  const iso = (ms: number) => new Date(ms).toISOString();
+  // Admission requires timeoutMs plus the 120-second publish/readback budget.
+  const minimumExpiry = now + spec.timeoutMs + 120_000;
+  const wrongPin = join(directory, 'wrong.pub');
+  writeFileSync(wrongPin, fixtureInstallation(now).pin, { mode: 0o600 });
+  await t.test('signature must match the independently configured pin', () => {
+    assert.deepEqual(invokeDeployment({ G5_GITHUB_RECEIPT_PUBLIC_KEY: wrongPin }), unavailable);
+  });
+  for (const [name, bundle, result, checks] of [
+    ['expired', installation.bundle({ expiresAt: iso(now) }), unavailable, 0],
+    ['remaining TTL below minimum by 1 ms', installation.bundle({ expiresAt: iso(minimumExpiry - 1) }), unavailable, 0],
+    ['remaining TTL exactly at minimum', installation.bundle({ expiresAt: iso(minimumExpiry) }), approval, 1],
+    ['lifetime exceeds 1 hour', installation.bundle({ expiresAt: iso(now + 3_600_001) }), unavailable, 0],
+    ['same repo, wrong App', installation.bundle({ appId: 5992877 }), unavailable, 0],
+    ['same repo, wrong installation', installation.bundle({ installationId: 187497841 }), unavailable, 0],
+    ['token swapped after signing', installation.bundle({}, 'swapped-installation-token'), unavailable, 0],
+    ['extra permission', installation.bundle({ permissions: { ...installation.claims.permissions, issues: 'write' } }), unavailable, 0],
+  ] as const) {
+    await t.test(name, () => {
+      writeFileSync(tokenPath, bundle);
+      assert.deepEqual(invokeDeployment({}, checks), result);
+    });
+  }
+  writeFileSync(tokenPath, installation.bundle());
 
   const save = (name: string, contents: string | Buffer) => {
     const file = join(directory, name);
@@ -162,8 +232,11 @@ config.configureExecutionDeployment(deployment)
   await new FileDenialJournal(journalRoot, journalWitness, journalKey).initialize();
   const manifest = { request: expected, workspace, subject: worker, queueId: spec.queueId, agentId: spec.agentId,
     agentGrant: spec.agentGrant, approvalGrantPolicyVersion: spec.approvalGrantPolicyVersion, prompt: spec.prompt, timeoutMs: spec.timeoutMs };
+  const privateParent = join(directory, 'private');
+  mkdirSync(privateParent, { mode: 0o700 });
+  const manifestPath = save('private/approved.json', JSON.stringify(manifest));
   const proofEnv = { ...env, G5_TEST_OFFLINE_POSTGRES: '1', G5_WORKER_PROOF: proofPath, G5_WORKER_PUBLIC_KEY: publicKeyPath,
-    G5_MANIFEST_PATH: save('approved.json', JSON.stringify(manifest)), G5_POLICY_PATH: save('policy.json', JSON.stringify(spec.policy)),
+    G5_MANIFEST_PATH: manifestPath, G5_POLICY_PATH: save('policy.json', JSON.stringify(spec.policy)),
     G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: 'postgresql://fixture.invalid/g5' })),
     G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
     G5_STOP_AUTHORITY_KEY: save('stop-authority.key', Buffer.alloc(32, 1)),
@@ -174,6 +247,92 @@ config.configureExecutionDeployment(deployment)
     G5_WORKLOAD_IMAGE: image, G5_EGRESS_IMAGE: spec.launcher.egressImage };
   const signature = workerSignature(claims);
   const badSignature = (signature[0] === 'A' ? 'B' : 'A') + signature.slice(1);
+  await t.test('exec-home custody', async t => {
+    writeFileSync(proofPath, JSON.stringify({ claims, signature }));
+    writeFileSync(publicKeyPath, ed25519.publicKey.export({ type: 'spki', format: 'pem' }));
+    const alias = join(directory, 'private-alias');
+    symlinkSync(privateParent, alias);
+    const aliasedManifest = join(alias, 'approved.json');
+    const allowDeleteChild = '1 64\n';
+    for (const [name, nodes, path, expected] of [
+      ['root-owned home', {}, manifestPath, 1],
+      ['read-only filesystem root', { '/': { accessError: 'EROFS' } }, manifestPath, 1],
+      ['read-only root ACL grants delete_child', { '/': { accessError: 'EROFS', acl: allowDeleteChild } }, manifestPath, 0],
+      ['home with xattr and no ACL', { [directory]: { readNativeAcl: true } }, manifestPath, 1],
+      ['home ACL permits listing and denies delete_child', { [directory]: { acl: '1 2\n2 64\n' } }, manifestPath, 1],
+      ['home ACL read fails', { [directory]: { aclReadError: true } }, manifestPath, 0],
+      ['home owned by UID 502', { [directory]: { uid: 502 } }, manifestPath, 0],
+      ['writable home parent', { [dirname(directory)]: { writable: true } }, manifestPath, 0],
+      ['home ACL grants delete_child', { [directory]: { acl: allowDeleteChild } }, manifestPath, 0],
+      ['symlink ancestor to the same manifest', {}, aliasedManifest, 0],
+      ['private parent owned by root', { [privateParent]: { uid: 0 } }, manifestPath, 0],
+    ] as const) {
+      await t.test(name, t => {
+        if (name === 'home with xattr and no ACL' && process.platform === 'darwin') {
+          const xattr = spawnSync('/usr/bin/xattr', ['-w', 'com.gogo.test-custody', 'fixture', directory], { encoding: 'utf8' });
+          assert.ifError(xattr.error);
+          assert.equal(xattr.status, 0, xattr.stderr);
+        }
+        rmSync(env.G5_TEST_EFFECTS, { force: true });
+        const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+          'src/entry/g5-host-preload.ts'], { encoding: 'utf8', timeout: 10_000,
+          env: { ...proofEnv, G5_TEST_CUSTODY: JSON.stringify(nodes), G5_MANIFEST_PATH: path } });
+        assert.ifError(child.error);
+        assert.equal(child.status, 0, child.stderr);
+        const { postgresConnections, manifestOpens } = JSON.parse(readFileSync(env.G5_TEST_EFFECTS, 'utf8')) as {
+          postgresConnections: number; manifestOpens: number;
+        };
+        t.diagnostic(`expected checkouts/manifest opens ${expected}/${expected}, actual ${postgresConnections}/${manifestOpens}`);
+        assert.deepEqual([postgresConnections, manifestOpens], [expected, expected]);
+      });
+    }
+    const stageScript = `
+      import assert from 'node:assert/strict';
+      import { DockerLauncher, dockerClient } from './src/launcher/docker.ts';
+      const { launcher: config, dockerBinary, workspace } = ${JSON.stringify(spec)};
+      const launcher = new DockerLauncher(dockerClient(dockerBinary, process.env.G5_DOCKER_SOCKET),
+        { ...config, egressImage: 'sha256:' + 'b'.repeat(64) });
+      const turn = { provider: 'codex', tenant: config.g5Credential.tenant, request: 'g5-stage-fixture',
+        nonce: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e' };
+      const stage = () => launcher.stageG5(turn, workspace.worktreeRoot, workspace.credentialRef,
+        { attemptId: 'g5-stage-attempt', leaseId: 'g5-stage-lease', leaseEpoch: 1 },
+        () => Promise.resolve(), AbortSignal.timeout(5000));
+      if (process.env.G5_TEST_STAGE_REFUSED === '1') {
+        await assert.rejects(stage, { message: 'unsafe_provider_login' });
+        assert.equal(launcher.inventory.read(turn.nonce), null);
+      } else {
+        const mount = await stage();
+        try {
+          assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'helper_removed');
+          assert.equal(launcher.inventory.read(turn.nonce)?.sourceBytes, 2);
+          assert.ok(mount.mounts.some(value => value.name === 'v2-login-' + turn.nonce && !value.rw));
+        } finally {
+          assert.equal(await mount.cleanup(), true);
+        }
+        assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'released');
+      }
+    `;
+    const traverseOnly = { mode: 0o711, directoryOpenDenied: true };
+    for (const [name, nodes, refused] of [
+      ['refuses a writable home parent', { [dirname(directory)]: { ...traverseOnly, writable: true } }, true],
+      ['refuses an ancestor ACL that grants delete_child', { [directory]: { ...traverseOnly, acl: allowDeleteChild } }, true],
+      ['refuses a replaced home inode', { [directory]: { ...traverseOnly, inodeChangesAfterLoginOpen: true } }, true],
+      ['requires an open directory FD for .codex', { [dirname(loginPath)]: { directoryOpenDenied: true } }, true],
+      ['refuses .codex when its path inode differs from the FD', { [dirname(loginPath)]: { inodeChangesAfterLoginOpen: true } }, true],
+      ['stages Codex credentials through a traverse-only root-owned home and parent', {}, false],
+    ] as const) {
+      await t.test('stageG5 ' + name, () => {
+        rmSync(env.G5_TEST_EFFECTS, { force: true });
+        const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+          '--input-type=module', '--eval', stageScript], { encoding: 'utf8', timeout: 10_000,
+          env: { ...env, G5_TEST_STAGE_REFUSED: refused ? '1' : '0', G5_TEST_CUSTODY: JSON.stringify({
+            [directory]: traverseOnly, [dirname(directory)]: traverseOnly, ...nodes,
+          }) } });
+        assert.ifError(child.error);
+        assert.equal(child.status, 0, child.stderr);
+      });
+    }
+  });
   for (const [name, payload, signed, keyPair, checkouts] of [
     ['valid worker proof reaches PostgreSQL', claims, signature, ed25519, 1],
     ['bad worker signature', claims, badSignature, ed25519, 0],
@@ -184,6 +343,8 @@ config.configureExecutionDeployment(deployment)
       writeFileSync(proofPath, JSON.stringify({ claims: payload, signature: signed }));
       writeFileSync(publicKeyPath, keyPair.publicKey.export({ type: 'spki', format: 'pem' }));
       assert.deepEqual(invoke(proofEnv, './src/entry/g5-host-preload.ts', checkouts), unavailable);
+      const journalData = readFileSync(join(journalRoot, 'denials.jsonl'), 'utf8') + readFileSync(journalWitness, 'utf8');
+      assert.equal(journalData.includes(fixtureToken) || journalData.includes(fixtureBasic), false, 'credential leaked into journal');
     });
   }
 });

@@ -22,6 +22,7 @@ import { PolicyDenied } from '../../src/persistence/policy.ts';
 import type { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import { EMPTY_SCRATCH, evaluate, Outcome } from '../../src/reasoning/graph.ts';
 import { epoch, gogo, personal, productB, worker } from '../contracts/fixtures.ts';
+import { fixtureToken } from '../integration/fixtures/g5-token.ts';
 
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
@@ -319,6 +320,16 @@ void test('#23/F-01 rejects a verified quote overlapping the source secret bytes
   for (const quote of [untrustedCanary, 'G6-CANARY\n', untrustedSecret]) {
     assert.throws(() => evaluate(untrustedGraph, { ...benignProposal, claims: [untrustedFact(quote)] }),
       { message: 'unverified_context_fact' });
+  }
+});
+
+void test('reasoning rejects evidence quotes of GitHub token segments after a dot', () => {
+  const quote = 'fixture-installation-token';
+  for (const prefix of ['ghs_', 'ghp_', 'github_pat_']) {
+    const proof = collected(file, prefix + fixtureToken.slice(4));
+    const graph = { ...untrustedGraph, allowed: [proof.ref], evidence: [proof] };
+    assert.throws(() => evaluate(graph, { ...benignProposal, citations: graph.allowed,
+      claims: [{ ...untrustedFact(quote), citation: proof.ref }] }), { message: 'unverified_context_fact' });
   }
 });
 

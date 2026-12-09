@@ -11,6 +11,7 @@ import type { BenchmarkPorts } from '../../src/planning/benchmark.ts';
 import { dimensions, freezeManifest, rubric, scrubPacket, scrubGoal, defect } from '../../src/planning/benchmark-corpus.ts';
 import type { CasePacket, Observations, Scores } from '../../src/planning/benchmark-corpus.ts';
 import { gogo } from '../contracts/fixtures.ts';
+import { fixtureToken } from '../integration/fixtures/g5-token.ts';
 
 const owner = generateKeyPairSync('ed25519');
 const custodian = generateKeyPairSync('ed25519');
@@ -302,7 +303,29 @@ void test('blocks work started by V2 when both arms declare abstain', async () =
   });
 });
 
+void test('B6 scrubs the entire stateless GitHub token in a chat_id value', () => {
+  assert.equal(scrubGoal(`received chat_id=${fixtureToken} from GitHub`),
+    'received chat_id=[redacted] from GitHub');
+});
+
+void test('B6 scrubs a stateless GitHub token after an underscore', () => {
+  assert.equal(scrubGoal(`received prefix_${fixtureToken} from GitHub`),
+    'received prefix_[redacted] from GitHub');
+});
+
+void test('B6 scrubs the entire GitHub token after a numeric ID', () => {
+  assert.equal(scrubGoal(`received 12345678:${fixtureToken} from GitHub`), 'received 12345678:[redacted] from GitHub');
+});
+
+void test('B6 scrubs the entire GitHub token before a sensitive prefix literal', () => {
+  assert.equal(scrubGoal(`received ${fixtureToken} from GitHub`, ['ghs_']), 'received [redacted] from GitHub');
+});
+
 void test('B6 secrets and PII are scrubbed before packet scoring or export', async () => {
+  for (const prefix of ['ghs_', 'ghp_', 'github_pat_']) {
+    assert.equal(scrubGoal(`received ${prefix}${fixtureToken.slice(4)}- from GitHub`),
+      'received [redacted] from GitHub');
+  }
   const raw = 'Call +84 (912) 345-678 or write alex@example.net. Contact A. Example and @handle. '
     + 'Open https://example.net/?token=private or /Users/example/docs. Authorization: Bearer top-secret. '
     + 'api_key=sk-abcdefghijklmnop and token="embedded value". {"password":"json-value"}';

@@ -91,8 +91,16 @@ jobs:
           dpkg-query -W qemu-system-x86 qemu-utils
           sudo chown root:root /dev/kvm
           sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm
-          if ! test -r /dev/kvm || ! test -w /dev/kvm || [[ " $(id -Gn) " != *" kvm "* ]]; then
-            echo 'Permission denied: /dev/kvm requires runner read/write access and active kvm group membership' >&2
+          if ! node - /dev/kvm <<'NODE'
+          const { closeSync, constants, openSync } = require('node:fs');
+          try {
+            closeSync(openSync(process.argv[2], constants.O_RDWR));
+          } catch (error) {
+            console.error(`/dev/kvm O_RDWR failed: ${error.code}: ${error.message}`);
+            process.exitCode = 1;
+          }
+          NODE
+          then
             id >&2
             exit 1
           fi

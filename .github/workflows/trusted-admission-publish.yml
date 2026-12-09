@@ -1,4 +1,5 @@
 name: Trusted admission publish
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'recover-sweep' && 'recover-sweep' || '' }}
 on:
   # Controller completion marks the new request pending; executor completion publishes.
   workflow_run:

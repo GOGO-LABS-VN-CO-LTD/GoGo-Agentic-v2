@@ -236,7 +236,7 @@ const proofDocuments = new Set([
   'docs/g5-mac-mini-checklist.md', 'docs/planning-benchmark.md',
 ]);
 
-/** Prove every commit since the signed base was confined to documentation outside the proof inputs. */
+/** Prove every commit since the signed base left the PR paths and evaluation inputs unchanged. */
 export function unchangedProofInputs(directory: string, original: Evaluation, base: string, develop: string): boolean {
   const { evaluation, changedPaths } = inspect(directory, original.target, original.baseSha, original.candidateSha, original.policySha);
   if (Object.entries(evaluation).some(([key, value]) => original[key as keyof Evaluation] !== value)) return false;
@@ -269,8 +269,10 @@ export function unchangedProofInputs(directory: string, original: Evaluation, ba
       const edge = `${parent}..${commit}`;
       if (checkedEdges.has(edge)) continue;
       const changes = changesBetween(git, parent, commit, tree(parent), tree(commit));
-      if (changes.some(({ path }) => prPaths.has(path) || isPolicyPath(path) || proofDocuments.has(path) || distPath.test(path) ||
-          !/^(?:(?:docs|dev)\/.+|[^/.][^/]*)\.md$/.test(path)) || !allPlainMarkdown(changes, git, true)) return false;
+      if (changes.some(({ path }) => prPaths.has(path) || isPolicyPath(path))) return false;
+      // An empty roster has no slot inputs beyond the signed evaluation.
+      if (original.scope !== 'none' && (changes.some(({ path }) => proofDocuments.has(path) || distPath.test(path) ||
+          !/^(?:(?:docs|dev)\/.+|[^/.][^/]*)\.md$/.test(path)) || !allPlainMarkdown(changes, git, true))) return false;
       checkedEdges.add(edge);
     }
   }

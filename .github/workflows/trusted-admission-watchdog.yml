@@ -1,15 +1,16 @@
 name: Trusted admission sweep watchdog
 on:
   schedule:
-    - cron: '17 */3 * * *'
+    - cron: '17 * * * *'
 permissions:
   actions: write
+  contents: read
 jobs:
   recover:
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
     steps:
-      - name: Recover a missing or unsuccessful scheduled sweep
+      - name: Recover a missing sweep for the current develop tip
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -18,8 +19,13 @@ jobs:
           slot=$(( ($(date +%s) - 420) / 10800 * 10800 + 420 ))
           since=$(date -u -d "@$slot" +%FT%TZ)
           workflow=trusted-admission-publish.yml
-          if count=$(gh run list --workflow "$workflow" --branch develop --event schedule --status success \
-            --created ">=$since" --limit 1 --json databaseId --jq 'length') && [[ "$count" == 1 ]]; then
+          # A successful sweep at an earlier tip cannot cover a push whose event was lost.
+          if tip=$(gh api "repos/$GH_REPO/git/ref/heads/develop" --jq '.object.sha') &&
+            [[ "$tip" =~ ^[0-9a-f]{40}$ ]] &&
+            count=$(gh run list --workflow "$workflow" --branch develop --commit "$tip" --status success \
+              --created ">=$since" --limit 100 --json event,displayTitle \
+              --jq '[.[] | select(.event == "schedule" or (.event == "workflow_dispatch" and .displayTitle == "recover-sweep"))] | length') &&
+            [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
             exit 0
           fi
           gh workflow run "$workflow" --ref develop -f operation=recover-sweep

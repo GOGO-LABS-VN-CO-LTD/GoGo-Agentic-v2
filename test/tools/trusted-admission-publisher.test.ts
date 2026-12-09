@@ -3090,14 +3090,44 @@ void test('#412 authenticated master push signal wakes the protected publisher f
   }
 });
 
+function watchdogStep() {
+  const path = new URL('../../.github/workflows/trusted-admission-watchdog.yml', import.meta.url);
+  const workflow = parse(readFileSync(path, 'utf8')) as {
+    on: { schedule: { cron: string }[] }; jobs: { recover: { steps: { run: string }[] } };
+  };
+  return { cron: workflow.on.schedule[0]!.cron, script: workflow.jobs.recover.steps[0]!.run };
+}
+
+const recoverSweepDispatch = 'workflow run trusted-admission-publish.yml --ref develop -f operation=recover-sweep';
+
+function runWatchdog(now: Date, slot: Date, develop: string, coveredTip?: string) {
+  return execFileSync('bash', ['-ec', `
+    date() {
+      if [[ "$*" == "+%s" ]]; then echo ${now.getTime() / 1000}
+      elif [[ "$*" == "-u -d @${slot.getTime() / 1000} +%FT%TZ" ]]; then echo ${slot.toISOString().replace('.000Z', 'Z')}
+      else exit 2; fi
+    }
+    gh() {
+      case "$1 $2" in
+        "api repos/"*) echo ${develop} ;;
+        "run list")
+          [[ "$*" == *"--created >=${slot.toISOString().replace('.000Z', 'Z')}"* ]] || exit 3
+          if [[ -n "${coveredTip ?? ''}" && ( "$*" == *"--commit ${coveredTip ?? ''} "* || "$*" != *"--commit "* ) ]]; then
+            echo 1
+          else
+            echo 0
+          fi ;;
+        *) echo "$*" ;;
+      esac
+    }
+    ${watchdogStep().script}
+  `], { encoding: 'utf8' }).trim();
+}
+
 void test('#412 watchdog recovers the dropped first eligible tick before expiry', async t => {
   const deadline = new Date('2026-11-22T00:08:00.000Z');
   const { run, canonical, admitted, tick: dropped } = await scheduledExpiry(t, deadline);
-  const watchdogPath = new URL('../../.github/workflows/trusted-admission-watchdog.yml', import.meta.url);
-  const watchdog = parse(readFileSync(watchdogPath, 'utf8')) as {
-    on: { schedule: { cron: string }[] }; jobs: { recover: { steps: { run: string }[] } };
-  };
-  const recovery = nextSweepTick(watchdog.on.schedule[0]!.cron, dropped);
+  const recovery = nextSweepTick(watchdogStep().cron, dropped);
   assert.ok(admitted.approval);
   const expiresAt = Date.parse(admitted.approval.expiresAt);
   assert.equal(dropped.toISOString(), '2026-11-22T03:07:00.000Z');
@@ -3108,24 +3138,9 @@ void test('#412 watchdog recovers the dropped first eligible tick before expiry'
   assert.equal(before.canonicalWrites.length, 0);
   assert.equal(before.runs.find(check => check.id === canonical.id)?.conclusion, 'success');
 
-  // Run the deployed step with a fixed clock and offline GitHub CLI responses.
-  const watchdogRun = (count: number) => execFileSync('bash', ['-ec', `
-    date() {
-      if [[ "$*" == "+%s" ]]; then echo ${recovery.getTime() / 1000}
-      elif [[ "$*" == "-u -d @${dropped.getTime() / 1000} +%FT%TZ" ]]; then echo ${dropped.toISOString().replace('.000Z', 'Z')}
-      else exit 2; fi
-    }
-    gh() {
-      if [[ "$1 $2" == "run list" ]]; then
-        [[ "$*" == "run list --workflow trusted-admission-publish.yml --branch develop --event schedule --status success --created >=2026-11-22T03:07:00Z --limit 1 --json databaseId --jq length" ]] || exit 3
-        echo ${count}
-      else echo "$*"; fi
-    }
-    ${watchdog.jobs.recover.steps[0]!.run}
-  `], { encoding: 'utf8' }).trim();
-  assert.equal(watchdogRun(1), '');
-  const dispatch = watchdogRun(0);
-  assert.equal(dispatch, 'workflow run trusted-admission-publish.yml --ref develop -f operation=recover-sweep');
+  assert.equal(runWatchdog(recovery, dropped, policySha, policySha), '');
+  const dispatch = runWatchdog(recovery, dropped, policySha);
+  assert.equal(dispatch, recoverSweepDispatch);
   const trigger = { eventName: 'workflow_dispatch', event: { inputs: { operation: dispatch.split('=').at(-1) } } };
   const missingKey = run(recovery, before.runs, { noAppKey: true }, trigger);
   assert.equal(missingKey.result.status, 1);
@@ -3140,6 +3155,71 @@ void test('#412 watchdog recovers the dropped first eligible tick before expiry'
   const decision = decisionOf(lowered);
   assert.equal(decision.reason, 'approval deadline reached');
   assert.ok(Date.parse(decision.decidedAt) < expiresAt, `Canonical lowered at ${decision.decidedAt}, expiry ${admitted.approval.expiresAt}`);
+});
+
+void test('#412 Astra F-01 watchdog recovers a lost develop push after a successful sweep', async t => {
+  const { checkout, git, write, commit, repo, base, head } = protectedMove(t);
+  const evaluation = inspect(repo, 'develop', base, head, base).evaluation;
+  const repositoryId = realController.repository.id;
+  const { ctx, checks } = setup();
+  const bound = { ...ctx, subject: { ...ctx.subject, repositoryId, candidateSha: head } };
+  assert.equal((await pub(bound, { ...receipt(false), binding: { ...evaluation, repositoryId, pullRequest: 7 } })).admit, true);
+  const canonical = checks.canonical()[0]!;
+  const slot = new Date('2026-11-22T00:07:00.000Z');
+  const push = new Date('2026-11-22T00:08:00.000Z');
+  const recovery = nextSweepTick(watchdogStep().cron, slot);
+  const options = { checkout: { ...checkout, revision: base }, gitRemote: repo, master: base,
+    open: { develop: [{ number: 7, head: { sha: head } }] } };
+  const before = publisherRun(t, [], {}, { ...options, seed: checks.runs, now: slot,
+    eventName: 'schedule', event: { schedule: publisherCron() } });
+  assert.equal(before.result.status, 0, before.result.stderr);
+  assert.equal(before.runs.find(check => check.id === canonical.id)?.conclusion, 'success');
+  write('docs/adr/product.md', 'Develop changes the product decision.\n');
+  const tip = commit('relevant push whose event was lost');
+  assert.equal(runWatchdog(recovery, slot, tip, base), recoverSweepDispatch);
+  assert.equal(recovery.toISOString(), '2026-11-22T00:17:00.000Z');
+  assert.ok(recovery.getTime() - push.getTime() < hour);
+  assert.ok(nextSweepTick(watchdogStep().cron, recovery).getTime() - recovery.getTime() <= hour);
+
+  git('checkout', '--quiet', '--detach', base);
+  const after = publisherRun(t, [], {}, { ...options, seed: before.runs, now: recovery,
+    eventName: 'workflow_dispatch', event: { inputs: { operation: 'recover-sweep' } },
+    reads: {
+      '/branches/develop': { status: 200, body: { protected: true, commit: { sha: tip } } },
+      [`/compare/${base}...${tip}`]: { status: 200, body: { status: 'ahead' } },
+    },
+  });
+  assert.equal(after.result.status, 0, after.result.stderr);
+  const lowered = after.runs.find(check => check.id === canonical.id);
+  assert.equal(lowered?.conclusion, 'failure');
+  assert.equal(decisionOf(lowered).generation, decisionOf(canonical).generation + 1);
+  const patch = after.log.indexOf(`PATCH ${canonical.url}`);
+  assert.ok(patch >= 0 && after.log.lastIndexOf(`GET ${canonical.url}`) > patch);
+});
+
+void test('#412 Astra F-02 scope none keeps the canonical across an unrelated source push', async t => {
+  const { checkout, write, commit, repo, base, head } = protectedMove(t);
+  const { evaluation, changedPaths } = inspect(repo, 'develop', base, head, base);
+  assert.equal(evaluation.scope, 'none');
+  assert.deepEqual(changedPaths, ['docs/adr/product.md']);
+  const repositoryId = realController.repository.id;
+  const { ctx, checks } = setup();
+  const bound = { ...ctx, subject: { ...ctx.subject, repositoryId, candidateSha: head } };
+  const admitted = await pub(bound, { ...receipt(false), verifiedJobs: [],
+    binding: { ...evaluation, repositoryId, pullRequest: 7 } });
+  assert.equal(admitted.admit, true, admitted.reason);
+  const canonical = checks.canonical()[0]!;
+  write('src/worker.ts', 'export const workerVersion = 2;\n');
+  const tip = commit('unrelated worker push');
+  const { result, runs, checkWrites } = publisherRun(t, [], {}, {
+    eventName: 'push', event: {}, now: at(1), seed: checks.runs, gitRemote: repo, master: base,
+    checkout: { ...checkout, revision: tip }, open: { develop: [{ number: 7, head: { sha: head } }] },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const check = runs.find(run => run.id === canonical.id);
+  assert.equal(check?.conclusion, 'success');
+  assert.deepEqual(decisionOf(check), admitted);
+  assert.equal(checkWrites, 0);
 });
 
 void test('#412 a queued sweep reads the newer protected tip even if its push event was lost', async t => {

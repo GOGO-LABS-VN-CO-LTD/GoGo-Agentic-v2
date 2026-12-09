@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { ZodError } from 'zod';
@@ -663,8 +664,34 @@ function publishReplayFixture(t: TestContext) {
       recordStop: () => Promise.resolve('released' as const),
     },
   };
-  return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } } };
+  return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } },
+    hasDispatch: () => dispatched };
 }
+
+void test('#415 G5 conflicting intent on a prepared logical key leaves dispatch and I/O untouched', async t => {
+  const { ledger, state, input, initial, hasDispatch } = publishReplayFixture(t);
+  const readLocal = () => {
+    const db = new DatabaseSync(ledger, { readOnly: true });
+    try {
+      return db.prepare('SELECT * FROM g5_publish').all();
+    } finally { db.close(); }
+  };
+  let connections = 0;
+  const publisher = new SandboxPublisher(ledger, () => {
+    connections++;
+    return Promise.reject(new Error('fixture_remote_unavailable'));
+  });
+
+  await assert.rejects(publisher.publish(initial), /fixture_remote_unavailable/u);
+  const prepared = readLocal();
+  assert.equal(prepared.length, 1);
+  assert.partialDeepStrictEqual({ ...prepared[0] }, { push_dispatched: 0, pull_dispatched: 0, receipt: null });
+  await assert.rejects(publisher.publish({ ...input, write: { ...input.write, file: 'different.txt' } }),
+    /publish_key_conflict/u);
+  assert.deepEqual(readLocal(), prepared);
+  assert.equal(hasDispatch(), false);
+  assert.deepEqual([connections, state.pushes, state.pulls], [1, 0, 0]);
+});
 
 void test('G5 F-01 replay of an unobserved push skips the expired mutation fence', async t => {
   const { ledger, state, input, initial } = publishReplayFixture(t);

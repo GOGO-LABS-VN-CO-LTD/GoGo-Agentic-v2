@@ -336,9 +336,20 @@ BEGIN
           AND action#>>'{capability,action}'='dispatch' AND action#>>'{capability,purpose}'='execution'
           AND action#>>'{capability,resource,kind}'='repository'
           AND action#>>'{capability,resource,resourceId}'=task->>'repositoryId'
+          AND v2.json_scope(action#>'{capability,resource,scope}')=target_scope
+          AND action#>'{capability,exportAllowed}'='false'::jsonb
           AND repository->>'repositoryId'=task->>'repositoryId'
           AND repository->>'installationId'=publish_target->>'installationId'
-          AND task->>'baseRevision'=publish_write->>'baseSha')
+          AND task->>'baseRevision'=publish_write->>'baseSha'
+          AND action#>>'{grant,grantId}' IS NOT NULL
+          AND action#>>'{capability,capabilityId}' IS NOT NULL
+          AND (v2.control_grant(target_scope,action#>>'{grant,grantId}',(action#>>'{grant,revision}')::bigint,
+            (action#>>'{grant,revokeEpoch}')::bigint,v2.setting('actor'),v2.setting('principal'),
+            'repository',task->>'repositoryId','dispatch','execution',action#>>'{capability,capabilityId}',NULL,NULL,NULL,NULL)
+            OR v2.covered_builder_grant(target_scope,target_goal,claim.plan_digest,claim.approval_id,target_task,
+              action#>>'{grant,grantId}',(action#>>'{grant,revision}')::bigint,(action#>>'{grant,revokeEpoch}')::bigint,
+              v2.setting('actor'),v2.setting('principal'),'repository',task->>'repositoryId','dispatch',
+              action#>>'{capability,capabilityId}') IS NOT NULL))
       AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q
         WHERE (q.scope_id,q.goal_id,q.task_id,q.action_id)=(target_scope,target_goal,target_task,target_action)
           AND v2.g5_quarantine_fenced(q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest))
@@ -449,6 +460,13 @@ BEGIN
     RAISE EXCEPTION 'publish_dispatch_binding' USING ERRCODE='23514';
   END IF;
 
+  -- Once pull dispatch is durable, push readback cannot authorize a successor.
+  IF evidence_kind='successor' AND EXISTS (SELECT 1 FROM v2.g5_publish_effect_dispatches m WHERE
+    (m.scope_id,m.goal_id,m.plan_id,m.task_id,m.run_id,m.action_id,m.attempt_id,m.effect_kind)=
+    (target_scope,target_goal,target_plan,target_task,claim.run_id,target_action,target_attempt,'pull')) THEN
+    RAISE EXCEPTION 'publish_readback_conflict' USING ERRCODE='23514';
+  END IF;
+
   -- A replay is bound to the same claim and delivery. It remains idempotent
   -- when a later stage has advanced the delivery. A new row must pass the
   -- stage checks below before it can commit.
@@ -526,7 +544,8 @@ BEGIN
       IF claim.verified_stop_digest IS NULL OR latest.status IS NOT NULL AND latest.status<>'unknown'
           OR NOT EXISTS (SELECT 1 FROM v2.g5_publish_push_readbacks p WHERE
             (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id,p.head_sha)=
-            (target_scope,target_goal,target_plan,target_task,claim.run_id,target_action,target_attempt,head_sha)) THEN
+            (target_scope,target_goal,target_plan,target_task,claim.run_id,target_action,target_attempt,
+              append_g5_publish_evidence.head_sha)) THEN
         RAISE EXCEPTION 'publish_readback_conflict' USING ERRCODE='23514';
       END IF;
     WHEN 'push' THEN
@@ -687,7 +706,10 @@ BEGIN
           USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)
         WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
           (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
-          AND (c.request_id=claim.request_id OR c.disposition='stopped_for_successor')))) THEN RETURN NULL; END IF;
+          AND (c.request_id=claim.request_id OR c.disposition='stopped_for_successor')
+          AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_effect_dispatches m WHERE
+            (m.scope_id,m.goal_id,m.plan_id,m.task_id,m.run_id,m.action_id,m.attempt_id,m.effect_kind)=
+            (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id,'pull'))))) THEN RETURN NULL; END IF;
 
   SELECT COALESCE(MAX(l.epoch),0)+1 INTO next_epoch FROM v2.leases l
     WHERE l.scope_id=claim.scope_id AND (l.worktree_id=claim.worktree_id

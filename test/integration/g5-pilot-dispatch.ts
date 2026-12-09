@@ -20,7 +20,7 @@ import { provenanceManifest } from '../../src/context/collection.ts';
 import type { Collected } from '../../src/context/collection.ts';
 import { ApprovalSchema, EventSchema, PlanVersionSchema } from '../../src/contracts/domain.ts';
 import type { PlanTask } from '../../src/contracts/domain.ts';
-import { ExecutionRequestSchema } from '../../src/contracts/execution.ts';
+import { ExecutionRequestSchema, sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
@@ -30,6 +30,7 @@ import { GrantSchema } from '../../src/contracts/expansion.ts';
 import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { PlanPath } from '../../src/contracts/scope.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
+import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -1651,12 +1652,57 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             return;
           }
           await hooks?.beforeRun?.(run);
-          const published: unknown = JSON.parse((await run()).stdout);
+          const barrier = join(hostRoot, 'publish-conflict-barrier');
+          const remoteLog = join(hostRoot, 'publish-conflict.jsonl');
+          const pending = finding === 'A-03'
+            ? run({ G5_TEST_PUBLISH_STAGE: 'read', G5_TEST_PUBLISH_BARRIER: barrier, G5_TEST_REMOTE_LOG: remoteLog })
+            : run();
+          if (authority?.finding === 'A-03') {
+            try {
+              await waitForMarker(t.signal, barrier + '.entered', value => value === 'read', pending);
+              const { write } = request;
+              assert.ok(write);
+              assert.equal(authority.worker.sessionId, request.sessionId);
+              const keys = [key, path.goalId, request.path.planId, request.path.taskId, request.path.executionRunId];
+              const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
+              const delivery = [...keys, action, request.attemptId];
+              const { rows: [prepared] } = await query(`SELECT a.body->>'intent' AS intent,a.body->>'sha' AS sha,
+                e.logical_run_id,e.target_digest,e.intent_digest
+                FROM v2.delivery_attempts a JOIN v2.g5_publish_effect_deliveries e
+                  USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
+                WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id)=($1,$2,$3,$4,$5,$6,$7)
+                  AND e.effect_kind='push'`, delivery);
+              const effect = z.object({ intent: digest, sha: z.string(), logical_run_id: id,
+                target_digest: digest, intent_digest: digest }).parse(prepared);
+              const approvedInput = sandboxPublishArguments(write, pilotTarget.repositoryId);
+              const changedTarget = { ...pilotTarget, repo: 'conflicting-fixture-intent' };
+              const changedIntent = publishIntentDigest(write, changedTarget, request.planDigest, approvedInput);
+              assert.notEqual(changedIntent, effect.intent_digest);
+              for (const dispatch of [false, true]) {
+                const result: Awaited<ReturnType<Sql['query']>> = await authority.workerBroker.run(authority.worker,
+                  { purpose: 'execution', action: 'read' },
+                  sql => sql.query('SELECT v2.write_g5_publish_effect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) AS written',
+                    [...delivery, request.claimRequestId, effect.intent, effect.sha, write, changedTarget, effect.logical_run_id,
+                      'push', effect.target_digest, changedIntent, approvedInput, manifest.approvalGrantPolicyVersion, dispatch]));
+                assert.deepEqual(result.rows, [{ written: false }]);
+                for (const table of ['g5_publish_dispatches', 'g5_publish_effect_dispatches']) {
+                  assert.equal((await query(`SELECT 1 FROM v2.${table} WHERE (scope_id,goal_id) = ($1,$2)`, [key, path.goalId])).rowCount, 0);
+                }
+                await assert.rejects(access(remoteLog), { code: 'ENOENT' });
+              }
+            } finally {
+              await writeFile(barrier + '.release', '');
+            }
+          }
+          const published: unknown = JSON.parse((await pending).stdout);
           assert.partialDeepStrictEqual(published, { status: 'published' });
           if (finding === 'A-03') {
             const replayed: unknown = JSON.parse((await run()).stdout);
             assert.deepEqual(replayed, published);
             assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 1, pushes: 1, pulls: 1 });
+            const calls = (await readFile(remoteLog, 'utf8')).trim().split('\n')
+              .map(line => z.object({ kind: z.string() }).parse(JSON.parse(line)).kind);
+            assert.deepEqual(calls, ['push', 'pull']);
             for (const table of ['g5_logical_publish_effects', 'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches']) {
               const { rows } = await query(`SELECT effect_kind FROM v2.${table} WHERE (scope_id,goal_id)=($1,$2) ORDER BY effect_kind`,
                 [key, path.goalId]);

@@ -2929,7 +2929,8 @@ function protectedMove(t: import('node:test').TestContext, branch: Subject['targ
   return { checkout, git, write, commit, docsBase, base, head, repo };
 }
 
-for (const movement of ['unrelated docs', 'unrelated docs merge', 'rename PR path', 'touch and revert PR path', 'shared dependency'] as const) {
+for (const movement of ['unrelated docs', 'unrelated docs merge', 'rename PR path', 'touch and revert PR path',
+  'shared dependency', 'tracked emit outside PR paths'] as const) {
   void test(`#412 push judges ${movement} from Git history through the publisher CLI`, async t => {
     const { checkout, git, write, commit, repo, docsBase, base, head } = protectedMove(t, 'develop', true);
     const evaluation = inspect(repo, 'develop', base, head, base).evaluation;
@@ -2953,6 +2954,7 @@ for (const movement of ['unrelated docs', 'unrelated docs merge', 'rename PR pat
     if (movement === 'rename PR path') git('mv', 'docs/adr/product.md', 'docs/adr/research.md');
     if (movement === 'touch and revert PR path') write('docs/adr/product.md', 'Conflicting product decision.\n');
     if (movement === 'shared dependency') write('package.json', '{"dependencies":{"yaml":"2.9.1"}}\n');
+    if (movement === 'tracked emit outside PR paths') write('dev/dist/note.md', 'Build output notes.\n');
     let tip = commit(movement);
     if (movement === 'unrelated docs merge') {
       git('checkout', '--quiet', 'develop');
@@ -2975,7 +2977,8 @@ for (const movement of ['unrelated docs', 'unrelated docs merge', 'rename PR pat
       assert.deepEqual(decisionOf(check), admitted);
     } else {
       assert.equal(check?.conclusion, 'failure');
-      assert.ok(log.lastIndexOf(`GET ${canonical.url}`) > log.indexOf(`PATCH ${canonical.url}`));
+      const patch = log.indexOf(`PATCH ${canonical.url}`);
+      assert.ok(patch >= 0 && log.lastIndexOf(`GET ${canonical.url}`) > patch);
       const ops = await readOps({ ...bound, checks: new FakeChecks(runs) });
       assert.ok(ops.some(({ op }) => op.type === 'done' && op.outcome === 'written' &&
         op.decision?.generation === admitted.generation + 1));
@@ -3086,16 +3089,31 @@ void test('#412 authenticated master push signal wakes the protected publisher f
   }
 });
 
-void test('#412 dropping the first eligible tick exceeds the 240-minute expiry margin', () => {
+void test('#412 dropping the first eligible tick leaves the canonical green past expiry', async t => {
   const deadline = new Date('2026-11-22T00:08:00.000Z');
-  const cron = publisherCron();
-  const expiresAt = deadline.getTime() + loadApprovalPolicy().invalidateMarginMinutes * 60_000;
-  const dropped = nextSweepTick(cron, deadline);
+  const { run, canonical, admitted, cron, tick: dropped } = await scheduledExpiry(t, deadline);
   const recovery = nextSweepTick(cron, dropped);
+  assert.ok(admitted.approval);
+  const expiresAt = Date.parse(admitted.approval.expiresAt);
   assert.equal(dropped.toISOString(), '2026-11-22T03:07:00.000Z');
   assert.equal(new Date(expiresAt).toISOString(), '2026-11-22T04:08:00.000Z');
   assert.equal(recovery.toISOString(), '2026-11-22T06:07:00.000Z');
-  assert.equal((recovery.getTime() - expiresAt) / 60_000, 119);
+
+  const before = run(new Date('2026-11-22T00:07:00.000Z'));
+  assert.equal(before.result.status, 0, before.result.stderr);
+  assert.equal(before.canonicalWrites.length, 0);
+  assert.equal(before.runs.find(check => check.id === canonical.id)?.conclusion, 'success');
+
+  // GitHub dropped the entire scheduled run. The next event is the recovery tick.
+  const after = run(recovery, before.runs);
+  assert.equal(after.result.status, 0, after.result.stderr);
+  const lowered = after.runs.find(check => check.id === canonical.id);
+  assert.equal(lowered?.conclusion, 'failure');
+  const patch = after.log.indexOf(`PATCH ${canonical.url}`);
+  assert.ok(patch >= 0 && after.log.lastIndexOf(`GET ${canonical.url}`) > patch);
+  const decision = decisionOf(lowered);
+  assert.equal(decision.reason, 'approval deadline reached');
+  assert.equal((Date.parse(decision.decidedAt) - expiresAt) / 60_000, 119);
 });
 
 void test('#412 a queued sweep reads the newer protected tip even if its push event was lost', async t => {

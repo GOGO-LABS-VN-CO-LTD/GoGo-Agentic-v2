@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { classify } from '../ci-scope.ts';
+import { distPath } from '../inputs.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
 
@@ -268,7 +269,7 @@ export function unchangedProofInputs(directory: string, original: Evaluation, ba
       const edge = `${parent}..${commit}`;
       if (checkedEdges.has(edge)) continue;
       const changes = changesBetween(git, parent, commit, tree(parent), tree(commit));
-      if (changes.some(({ path }) => prPaths.has(path) || isPolicyPath(path) || proofDocuments.has(path) ||
+      if (changes.some(({ path }) => prPaths.has(path) || isPolicyPath(path) || proofDocuments.has(path) || distPath.test(path) ||
           !/^(?:(?:docs|dev)\/.+|[^/.][^/]*)\.md$/.test(path)) || !allPlainMarkdown(changes, git, true)) return false;
       checkedEdges.add(edge);
     }

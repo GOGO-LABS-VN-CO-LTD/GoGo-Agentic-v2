@@ -55,6 +55,7 @@ const slotBCases = [
   '#380 C07 successor preserves the run budget and late settlement',
   '#380 C21 overlapping windows and shared account reservations',
   '#382 G5 pre-lease resume after signed renewal and competing commands',
+  '#411 builder usage survives execution worker death before settlement',
   '#384 G5 prepare without delivery recovers one successor',
   '#384 G5 lost push acknowledgement runs only the pending pull',
   '#384 G5 lost PR acknowledgement reconciles the original attempt',
@@ -103,7 +104,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b', b, 'PostgreSQL G5 cancellation and publication', 24, slotBCases],
+    ['b', b, 'PostgreSQL G5 cancellation and publication', 25, slotBCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix}`;
@@ -123,7 +124,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     for (const name of names) observedG5Cases.add(name);
   }
 
-  assert.equal(observedG5Cases.size, 29);
+  assert.equal(observedG5Cases.size, 30);
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
   const bEntry = b.split(' ').at(-1);

@@ -453,13 +453,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'lost', undefined, false, 'A-01');
     await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-lost', undefined, false, 'A-01');
     await withGoalCliDatabase(host, databaseUri('postgres'), async db => {
-      await applyHistoricalMigrations(db, '0074_pilot_critic_prestart_retry.sql');
+      await applyHistoricalMigrations(db, '0076_builder_usage_record_link.sql');
       const history = () => withConnection(db, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
       const before = (await history()).rows;
       await migrate(db);
       const after = (await history()).rows;
       assert.deepEqual(after.slice(0, -1), before);
-      assert.equal(after.at(-1)?.name, '0075_g5_dml_authority.sql');
+      assert.equal(after.at(-1)?.name, '0077_g5_dml_authority.sql');
       await migrate(db);
       assert.deepEqual((await history()).rows, after);
     }, true);

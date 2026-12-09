@@ -219,7 +219,15 @@ const g5 = gate.slot === 'integration-g5-stop';
 const fixturePath = 'seed/g5-fixture-image';
 assert.equal(existsSync(fixturePath), g5);
 const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
-if (scenario === 'full') {
+if (scenario === 'runner-reuse' && readFileSync(join(__dirname, 'guest-events'), 'utf8').split('boot ').length > 2) {
+  writeFileSync(2, 'second QEMU exited during startup');
+  process.exit(1);
+}
+if (scenario === 'postgres-timeout' && gate.slot === 'integration-postgres-a') {
+  setInterval(() => {}, 60_000);
+  return;
+}
+if (scenario === 'full-roster') {
   const previousSlot = join(__dirname, 'postgres-a-directory');
   if (gate.slot === 'integration-postgres-a') writeFileSync(previousSlot, process.cwd());
   if (gate.slot === 'integration-postgres-b') {
@@ -279,17 +287,29 @@ if (args[0] === 'stat') {
   }
 }
 `, { mode: 0o755 });
+  const clock = join(bin, 'timeout-clock.cjs');
+  writeFileSync(clock, `const cp = require('node:child_process');
+const spawn = cp.spawnSync;
+cp.spawnSync = function(tool, args, options) {
+  if (tool === 'qemu-system-x86_64') {
+    require('node:assert/strict').equal(options.timeout, 1_080_000);
+    const script = require('node:fs').readFileSync(require('node:path').join(options.cwd, 'seed/command'), 'utf8').trim();
+    if (script === 'test:it:a') return spawn(tool, args, { ...options, timeout: 300 });
+  }
+  return spawn(tool, args, options);
+};
+require('node:module').syncBuiltinESMExports();`);
   const eventsPath = join(bin, 'guest-events');
   const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
-  const run = (scenario: string, image = '', kvmReady = '') => {
+  const run = (scenario: string, image = '', kvmReady = '', group = '') => {
     // Host tools receive only PATH and HOME.
     writeFileSync(join(bin, 'guest-scenario'), scenario);
     writeFileSync(eventsPath, '');
     return spawnSync(process.execPath, ['tools/ci-guest-like.ts', fixture, fixture, head], {
       cwd: repository, encoding: 'utf8', env: {
-        ...process.env, PATH: `${bin}:${process.env.PATH}`,
+        ...process.env, ...(scenario === 'postgres-timeout' ? { NODE_OPTIONS: '--require=' + clock } : {}), PATH: `${bin}:${process.env.PATH}`,
         GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
-        GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
+        GUEST_LIKE_GROUP: group, GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
       },
     });
   };
@@ -298,6 +318,25 @@ if (args[0] === 'stat') {
       assert.ok(slot && argv);
       return { slot, args: JSON.parse(argv) as string[] };
     });
+  await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
+    const shared = run('runner-reuse', '', 'true');
+    assert.equal(shared.status, 1);
+    assert.match(shared.stdout, /^integration-postgres-a PASS$/m);
+    assert.match(shared.stderr, /integration-postgres-b.*stderr=second QEMU exited during startup/);
+    const independent = run('runner-reuse', '', 'true', 'integration-postgres-b');
+    assert.equal(independent.status, 0, independent.stderr);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-postgres-b']);
+  });
+  await t.test('postgres-a at the 18-minute deadline fails without a receipt and leaves B runnable', () => {
+    const timeout = run('postgres-timeout', '', 'true', 'integration-postgres-a');
+    assert.equal(timeout.status, 1);
+    assert.match(timeout.stderr, /Admission QEMU: outcome=ETIMEDOUT .*signal=SIGKILL/);
+    assert.match(timeout.stderr, /^integration-postgres-a FAIL:/m);
+    assert.doesNotMatch(timeout.stdout, / receipt | PASS$/m);
+    const next = run('postgres-timeout', '', 'true', 'integration-postgres-b');
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(next.stdout, /^integration-postgres-b PASS$/m);
+  });
   const full = run('full');
   await t.test('KVM unavailable blocks only VM slots without daemon fallback', () => {
     assert.deepEqual(guestEvents(), []);
@@ -309,7 +348,7 @@ if (args[0] === 'stat') {
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
   await t.test('guest-like runs the full twelve-slot TA roster with five pinned offline VM callers', () => {
-    const result = run('full', '', 'true');
+    const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
@@ -341,6 +380,27 @@ if (args[0] === 'stat') {
       assert.ok(result.stdout.includes(`[${slot}] receipt admission-v1 ${head} 0${markers}\n`), slot);
       assert.ok(!result.stdout.includes(`[${slot}] run argv`), slot);
     }
+  });
+  await t.test('matrix legs execute each roster slot once on the intended runner', () => {
+    const containers = run('full', '', '', 'containers');
+    assert.equal(containers.status, 0, containers.stderr);
+    assert.deepEqual(guestEvents(), []);
+    assert.deepEqual([...containers.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
+    assert.deepEqual(slotArgs(containers.stdout).filter(({ slot }) =>
+      slot === 'integration-temporal-lifecycle' || slot === temporalPilotSlot).map(({ slot, args }) => [slot, args.at(-1)]), [
+      ['integration-temporal-lifecycle', 'test:temporal-lifecycle:it'],
+      [temporalPilotSlot, 'test:temporal-pilot:it'],
+    ]);
+    for (const slot of guestSlots) {
+      const result = run('full', '', 'true', slot);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot ' + slot]);
+      assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, passed]) => passed), [slot]);
+      assert.doesNotMatch(result.stdout, /run argv/);
+    }
+    const failure = run('short-b', '', 'true', 'integration-postgres-b');
+    assert.equal(failure.status, 1);
+    assert.match(failure.stderr, /integration-postgres-b FAIL: Suite observation did not satisfy the policy/);
   });
   for (const [scenario, diagnostic] of [
     ['download-error', 'Admission guest host command failed'],

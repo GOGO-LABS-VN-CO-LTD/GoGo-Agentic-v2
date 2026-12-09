@@ -59,6 +59,7 @@ void test('#299 F-01 worker replay after Owner revokes the grants', async t => {
   let confirmed: unknown;
   let logicalSchema = true;
   let logicalPull = false;
+  let adopted: typeof published | undefined;
   const sql: Sql = { query(statement, args) {
     const result = (rows: Record<string, unknown>[] = []) => Promise.resolve({ rows, rowCount: rows.length });
     if (statement.includes("to_regclass('v2.g5_logical_publish_effects')")) return result([{ ready: logicalSchema }]);
@@ -70,6 +71,10 @@ void test('#299 F-01 worker replay after Owner revokes the grants', async t => {
     }
     if (statement.includes('SELECT body, lease_id')) return result([{ body: { version: 1, kind: 'g5_publish', intent, sha },
       lease_id: leaseId, lease_epoch: String(leaseEpoch), g5_publish_fenced: true, logical_pull: logicalPull }]);
+    if (statement.includes('FROM v2.g5_publish_adopted_receipts')) {
+      return result(adopted ? [{ receipt: adopted, receipt_digest: canonicalDigest(adopted),
+        status: confirmed ? 'confirmed' : 'unknown', evidence_digest: confirmed }] : []);
+    }
     if (statement.includes('SELECT 1 FROM v2.leases') || statement.includes('FROM v2.g5_publish_dispatches')) return result([{}]);
     if (statement.includes('INSERT INTO v2.effect_receipts')) {
       assert.equal(args?.[8], 'confirmed');
@@ -145,7 +150,13 @@ void test('#299 F-01 worker replay after Owner revokes the grants', async t => {
       assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'publish_recovery_required' });
       assert.equal(confirmed, undefined);
       assert.equal(connect.mock.callCount(), before);
-    } finally { logicalPull = false; }
+      adopted = published;
+      assert.deepEqual(await submitExecution(request), { status: 'blocked', reason: 'publish_recovery_required' });
+      confirmed = canonicalDigest('different receipt');
+      await assert.rejects(submitExecution(request), /publish_readback_conflict/);
+      confirmed = canonicalDigest(published);
+      assert.deepEqual(await submitExecution(request), published);
+    } finally { logicalPull = false; adopted = undefined; confirmed = undefined; }
   });
   await t.test('matching dispatch marker permits reconciliation and the receipt permits replay', async () => {
     seed(prepared, 1);

@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { digest } from '../../contracts/scope.ts';
 import { canonicalDigest } from '../../contracts/digests.ts';
 import { StopResultSchema } from '../../contracts/execution.ts';
-import type { ExecutionWrite, StopResult } from '../../contracts/execution.ts';
+import type { ExecutionRequest, ExecutionWrite, StopResult } from '../../contracts/execution.ts';
 import { dispatchResponse } from '../../persistence/effects.ts';
 import { PolicyDenied } from '../../persistence/policy.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
@@ -136,7 +136,7 @@ export class SandboxPublisher {
     leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     cancellation?: ReturnType<typeof attemptCancellation>;
-    logical?: { runId: string; requestId: string; planDigest: string; approvedInputDigest: string; approvalPolicyVersion: string };
+    logical?: { runId: string; request: ExecutionRequest; approvedInputDigest: string; approvalPolicyVersion: string };
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean };
   }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
@@ -153,14 +153,14 @@ export class SandboxPublisher {
     const { path } = binding;
     const delivery = [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, key, attemptId];
     const deliveryKey = '(scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)';
-    const logicalIntent = logical && publishIntentDigest(write, target, logical.planDigest, logical.approvedInputDigest);
+    const logicalIntent = logical && publishIntentDigest(write, target, logical.request.planDigest, logical.approvedInputDigest);
     const writeEffect = async (sql: Sql, kind: 'push' | 'pull', sha: string, dispatch: boolean) => {
       if (!logical || !logicalIntent) return false;
       const targetDigest = canonicalDigest({ repositoryId: target.repositoryId, ref,
         ...(kind === 'pull' && { base: write.baseRef }) });
       const { rows: [result] } = await sql.query(
         'SELECT v2.write_g5_publish_effect($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) AS written',
-        [...delivery, logical.requestId, intent, sha, write, target, logical.runId, kind, targetDigest,
+        [...delivery, logical.request.claimRequestId, intent, sha, logical.request, target, logical.runId, kind, targetDigest,
           logicalIntent, logical.approvedInputDigest, logical.approvalPolicyVersion, dispatch]);
       return result?.written === true;
     };
@@ -173,7 +173,7 @@ export class SandboxPublisher {
       LEFT JOIN v2.g5_publish_pull_successors p
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(p.scope_id,p.goal_id,p.plan_id,p.task_id,p.request_id)
       WHERE (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)=($1,$2,$3,$4,$5)
-        AND s.successor_lease_epoch IS NOT NULL`, [...delivery.slice(0, 4), logical.requestId]))).rows[0];
+        AND s.successor_lease_epoch IS NOT NULL`, [...delivery.slice(0, 4), logical.request.claimRequestId]))).rows[0];
     const ledgerKey = carried ? ownLedgerKey : key;
     const adoptedHead = carried && typeof carried.head_sha === 'string' ? carried.head_sha : undefined;
     if (carried) {
@@ -225,10 +225,6 @@ export class SandboxPublisher {
       }
       return { fenced: row.g5_publish_fenced === true, logicalPull: row.logical_pull === true };
     };
-    // The independent reader adopts interrupted logical pulls. Legacy markers keep 0060 worker reconciliation.
-    if (prior?.pullDispatched && !prior.receipt
-        && (await runSql(sql => readAttempt(sql, prior.value.sha)))?.logicalPull) return recoveryRequired;
-
     const fence = { lockGoal: cancellation?.lockGoal ?? ((sql: Sql) =>
       sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE', delivery.slice(0, 2))) };
     const readReceipts = (sql: Sql, status: 'confirmed' | 'absent') =>
@@ -293,6 +289,26 @@ export class SandboxPublisher {
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
+    // An interrupted logical pull needs the independent reader's confirmed receipt.
+    if (prior?.pullDispatched && !prior.receipt && (await runSql(sql => readAttempt(sql, prior.value.sha)))?.logicalPull) {
+      const { rows: [row] } = await runSql(sql => sql.query(`SELECT a.receipt,a.receipt_digest,r.status,r.evidence_digest
+        FROM v2.g5_publish_adopted_receipts a JOIN v2.effect_receipts r
+        USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
+        WHERE ${deliveryKey} ORDER BY r.sequence DESC LIMIT 1`, delivery));
+      if (row?.status !== 'confirmed') return recoveryRequired;
+      const receipt = PublishReceiptSchema.parse(row.receipt);
+      if (receipt.sha !== prior.value.sha || row.evidence_digest !== row.receipt_digest || canonicalDigest(receipt) !== row.receipt_digest) {
+        throw new Error('publish_readback_conflict');
+      }
+      try {
+        const { result } = await observe(await connect(), receipt.sha);
+        if (!result || canonicalDigest(result) !== row.receipt_digest) throw new Error('publish_readback_missing');
+        return receipt;
+      } catch (error) {
+        if (error instanceof PublishReadUnavailable) return recoveryRequired;
+        throw error;
+      }
+    }
     const reconcilePull = async (current: z.infer<typeof PreparedPublishSchema>, expected?: ExecutionSuccess):
       Promise<ExecutionSuccess | typeof recoveryRequired> => {
       try {

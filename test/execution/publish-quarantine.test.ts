@@ -239,7 +239,7 @@ void test('#384 a confirmed adoption is final and adoption never follows a rejec
 
 void test('#384 the terminal SQL and the lifecycle proof settle a delivery by the same rule', async () => {
   const normalize = (text: string) => text.replace(/\s+/gu, ' ').trim();
-  const migration = normalize(await readFile(new URL('../../migrations/0075_g5_dml_authority.sql', import.meta.url), 'utf8'));
+  const migration = normalize(await readFile(new URL('../../migrations/0077_g5_dml_authority.sql', import.meta.url), 'utf8'));
   const rule = normalize(rejectedPublishDelivery);
   assert.ok(migration.includes('AND NOT ' + rule), 'dispose_g5_terminal_claims must repeat rejectedPublishDelivery');
   // The rejection is bound to the latest receipt's own evidence, a missing receipt never matches, and an

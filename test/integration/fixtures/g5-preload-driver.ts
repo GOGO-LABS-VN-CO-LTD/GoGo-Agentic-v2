@@ -160,6 +160,8 @@ function container(args: string[], running: boolean) {
     effects.launches++;
     effects.workload = args;
     effects.workloadMounts = mount;
+    // The workload was created even if SIGKILL prevents the worker's exit handler from running.
+    fs.writeFileSync(state, JSON.stringify(effects));
   }
   return created;
 }
@@ -250,7 +252,9 @@ function dockerCall(args: string[], child: FakeChild) {
       return child.finish();
     }
     item.State = { ...item.State, Running: false, Pid: 0 };
-    item.attach?.finish('{"type":"fixture"}');
+    item.attach?.finish(process.env.G5_TEST_USAGE_LAUNCH_BARRIER ? JSON.stringify({
+      type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 },
+    }) + '\n' : '{"type":"fixture"}');
   } else if (args.includes('signal') && item.workloadReleased) {
     item.State = { ...item.State, Running: false, Pid: 0, ExitCode: 143 };
     item.attach?.finish('', '', 143);
@@ -265,7 +269,15 @@ childProcess.spawn = ((binary: string, args: string[], options: childProcess.Spa
   assert.doesNotMatch(args.join(' '), /PRIVATE KEY|fixture-installation-token|app\.pem/u);
   assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
   const child = createChild();
-  setImmediate(() => dockerCall(args, child));
+  setImmediate(() => {
+    const launchBarrier = process.env.G5_TEST_USAGE_LAUNCH_BARRIER;
+    if (!launchBarrier || args[0] !== 'create' || !args.includes('--init')) return dockerCall(args, child);
+    fs.writeFileSync(launchBarrier + '.entered', '');
+    void (async () => {
+      while (!fs.existsSync(launchBarrier + '.release')) await delay(10);
+      dockerCall(args, child);
+    })();
+  });
   return child;
 }) as typeof childProcess.spawn;
 

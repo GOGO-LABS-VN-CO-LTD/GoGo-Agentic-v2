@@ -23,7 +23,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b',
     title: 'PostgreSQL G5 cancellation and publication',
-    minimum: 24,
+    minimum: 25,
     requiredCases: [
       '#415/A-02 Owner quarantine resolution requires trusted proof',
       '#415/A-03 publication requires a bound publisher',

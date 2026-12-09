@@ -240,6 +240,8 @@ config.configureExecutionDeployment(deployment)
     G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: 'postgresql://fixture.invalid/g5' })),
     G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
     G5_STOP_AUTHORITY_KEY: save('stop-authority.key', Buffer.alloc(32, 1)),
+    G5_USAGE_BINDING_PATH: save('usage.json', JSON.stringify({ path: { scope: expected.path.scope, goalId: expected.path.goalId },
+      billingAccountId: 'fixture-codex', costCenterId: 'fixture-builder', grant: spec.agentGrant })),
     G5_INVENTORY_ROOT: spec.inventoryRoot, G5_ARTIFACT_ROOT: spec.artifactRoot, G5_SLOT_PATH: spec.slotPath, G5_LEDGER_PATH: spec.ledgerPath,
     G5_CREDENTIAL_STATE: spec.launcher.credentialState, G5_CREDENTIAL_REF: workspace.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(gogo),
     G5_DOCKER_BINARY: spec.dockerBinary, G5_COLIMA_BINARY: join(directory, 'fixture-colima'), G5_DAEMON_ID: spec.runtime.daemonId,

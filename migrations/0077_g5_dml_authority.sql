@@ -277,13 +277,14 @@ GRANT EXECUTE ON FUNCTION v2.control_grant(text,text,bigint,bigint,text,text,tex
 GRANT EXECUTE ON FUNCTION v2.brain_registry_canonical_json(jsonb) TO v2_owner;
 
 CREATE FUNCTION v2.write_g5_publish_effect(target_scope text,target_goal v2.id,target_plan v2.id,target_task v2.id,
-  target_run v2.id,target_action v2.id,target_attempt v2.id,target_request v2.id,local_intent v2.digest,head_sha text,publish_write jsonb,publish_target jsonb,
+  target_run v2.id,target_action v2.id,target_attempt v2.id,target_request v2.id,local_intent v2.digest,head_sha text,bound_request jsonb,publish_target jsonb,
   logical_run v2.id,target_kind text,target_hash v2.digest,logical_intent v2.digest,approved_input v2.digest,
   approval_policy text,dispatch boolean)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE claim v2.scheduler_claims;
 DECLARE logical v2.g5_logical_publish_effects;
 DECLARE delivery v2.g5_publish_effect_deliveries;
+DECLARE publish_write jsonb := bound_request->'write';
 DECLARE head_ref text := 'refs/heads/g5/' || target_action;
 BEGIN
   IF (v2.owned(target_scope,'dispatch') AND v2.setting('role')='service' AND v2.setting('channel')='worker'
@@ -292,7 +293,7 @@ BEGIN
   END IF;
   claim := v2.lock_g5_publication(target_scope,target_goal,target_plan,target_task,target_request,target_attempt,true);
   IF claim.run_id IS DISTINCT FROM target_run THEN RETURN false; END IF;
-  IF (publish_write->>'key'=target_goal AND
+  IF (v2.g5_canonical_digest(bound_request)=claim.request_digest AND
       v2.g5_canonical_digest(jsonb_build_object('repositoryId',publish_target->'repositoryId','key',publish_write->'key'))=target_action
       AND v2.g5_canonical_digest(jsonb_build_object('repositoryId',publish_target->'repositoryId',
         'file',publish_write->'file','baseSha',publish_write->'baseSha','baseRef',publish_write->'baseRef',

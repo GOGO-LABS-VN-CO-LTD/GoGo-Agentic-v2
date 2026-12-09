@@ -40,6 +40,10 @@ import { ownerContext, workerContext } from '../integration/temporal-fixture.ts'
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
 
+// Keep the real metering methods available while the other pilot operations use the fixture.
+const checkIn = Reflect.get(PolicyGate.prototype, 'checkIn');
+const authorizeIn = Reflect.get(PolicyGate.prototype, 'authorizeIn');
+
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'g5-dispatch-')));
 after(() => rmSync(root, { recursive: true, force: true }));
 const repository = join(root, 'repo');
@@ -501,8 +505,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
       readEvidence: () => assert.fail('unexpected review readback') },
   }));
-  t.mock.method(PolicyGate.prototype, 'checkIn', () => Promise.resolve());
-  t.mock.method(PolicyGate.prototype, 'authorizeIn', () => {
+  t.mock.method(PolicyGate.prototype, 'checkIn', function (this: PolicyGate, ...args: Parameters<PolicyGate['checkIn']>) {
+    return (args[2] as { operation?: string })?.operation === 'usage.append' ? checkIn.apply(this, args) : Promise.resolve();
+  });
+  t.mock.method(PolicyGate.prototype, 'authorizeIn', function (this: PolicyGate, ...args: Parameters<PolicyGate['authorizeIn']>) {
+    if ((args[2] as { operation?: string })?.operation === 'usage.append') return authorizeIn.apply(this, args);
     authorizations++;
     return Promise.resolve();
   });

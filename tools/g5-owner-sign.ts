@@ -10,6 +10,7 @@ import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } f
 import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
+import { verificationClaims } from '../src/persistence/g5-verification.ts';
 import { g5OwnerApprovalClaims, g5OwnerRunClaims } from '../src/persistence/g5-owner-key.ts';
 
 const proofClaims = z.strictObject({
@@ -83,8 +84,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -111,6 +112,14 @@ async function main(args: string[]) {
     }
     const bytes = runRenewalBytes(claims);
     if ('claims' in draft && !Buffer.from(draft.signingBytesBase64, 'base64').equals(bytes)) throw new Error('renewal_draft_bytes');
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'verification') {
+    const claims = verificationClaims.parse(JSON.parse(input.toString('utf8')));
+    const bytes = Buffer.from(canonicalDigest(claims), 'ascii');
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

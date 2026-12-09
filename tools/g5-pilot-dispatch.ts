@@ -21,6 +21,7 @@ import { inspectRepository, workspaceEntry } from '../src/execution/internal/wor
 import { assertControlGrant, controlGrantCurrent, CommandSchema, Commands, goalKey, latestPlanDecision, loadPlan, lockGoal, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { PilotTurnInProgress } from '../src/persistence/effects.ts';
+import { ingestPilotVerification } from '../src/persistence/g5-verification.ts';
 import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
 import { Recovery } from '../src/persistence/journal.ts';
@@ -28,7 +29,7 @@ import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { verifyPilotPlanningCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
-import { ConnectionBroker, scopeKey, withConnection } from '../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { requireReplanReconciliation, verifiedBase } from '../src/persistence/replan.ts';
@@ -130,6 +131,20 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     return { path, delivered };
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
+  if (verb === 'record-verification') {
+    const verifier = await host.resolve('owner');
+    const reader = await host.resolve('worker');
+    requirePilot(host.provision && reviewId, 'verification_input');
+    const provision = host.provision;
+    const input: unknown = JSON.parse(await readFile(reviewId, 'utf8'));
+    const key = await withConnection(await host.control(), sql => readG5OwnerKey(sql, config.environmentId));
+    return reader.broker.transactions.run(reader.context, executionRead, sql => ingestPilotVerification(input,
+      config.environmentId, goalPath, verifier.context.principal.subject, key, sql, async work =>
+        withConnection(await provision(), connection => transaction(connection, async tx => {
+          await tx.query('SET LOCAL ROLE v2_provision');
+          await work(tx);
+        }))));
+  }
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   // adopt-readback is the read-only half of quarantine-adopt. It has no CLI arity and is reached only from that verb.
   const readback = verb === 'receipt' || verb === 'reconcile' || verb === 'adopt-readback';

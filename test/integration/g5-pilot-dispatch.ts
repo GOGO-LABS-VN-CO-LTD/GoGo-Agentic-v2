@@ -2479,12 +2479,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await assert.rejects(cli('export', ...claimArgs(parent, 'revision-parent-b')), /scheduler_admit|pilot_queue_binding/u);
         await appendEffect(2, 'absent');
         await assert.rejects(cli('prepare-replan', path.goalId, staged.input), /replan_completion_revision_unverified/u);
-        await provision(admin, async sql => {
-          await sql.query(`INSERT INTO v2.g5_verification_receipts
-            (scope_id,goal_id,plan_id,task_id,run_id,check_id,exact_revision,body) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-          [...runKeys, parent.path.planId, completed.path.taskId, completedRun.executionRunId,
-            checkReceipt.verificationCheckId, checkReceipt.exactRevision, checkReceipt]);
-        });
+        const claims = { action: 'record-verification', environmentId: config.environmentId, check: checkReceipt };
+        const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url');
+        const signedCheck = await files.file('signed-verification.json', JSON.stringify({ claims, signature }));
+        const recorded = await cli('record-verification', path.goalId, signedCheck);
+        assert.deepEqual(await cli('record-verification', path.goalId, signedCheck), recorded);
         const budget = async () => (await query(`SELECT calls::int,
           (SELECT count(*)::int FROM v2.g3_reservations WHERE (scope_id,window_id)=($1,$2)) AS reservations
           FROM v2.reasoning_windows WHERE (scope_id,window_id)=($1,$2)`, [key, runWindow])).rows;

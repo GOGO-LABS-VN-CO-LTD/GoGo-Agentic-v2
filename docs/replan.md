@@ -10,6 +10,8 @@ An unrelated base movement can keep the current approval. The source resolver mu
 
 ## Operations
 
+- For the G5 pilot, the Owner acting as verifier signs each passing check with `g5-owner-sign verification PRIVATE_KEY PUBLIC_KEY CLAIMS OUTPUT`. The claims contain `action: "record-verification"`, the pilot `environmentId`, and the exact check from `CompletionReadback`. Import the signed file with `g5-pilot.sh record-verification CONFIG GOAL_ID OUTPUT` before preparing the successor. Replaying the same receipt is safe. A different receipt for the same run, check and revision is rejected.
+
 - Use the Goal's audit correlation ID and outbox sequence to trace the trigger, effect reconciliation, and successor. CLI status shows pending evidence and the successor report. The Owner-review outbox delivers explanations using the existing Goal topic binding and event ID.
 - For a material change, the first trigger closes predecessor admission. Reconcile pending attempts, including legacy attempts with no recorded start, through `Effects.reconcile` and record verified stops through the existing lease path. An ambiguous outcome remains quarantined, and an expired lease alone leaves the replacement blocked. Reconcile a quarantined attempt again when independent readback proves one match or absence.
 - Apply the independently critiqued candidate after reconciliation. The same transaction writes affected task fences, advances the scope epoch, and publishes the successor with admission closed. Order the fresh Owner approval through the existing workflow before reopening. A prepared candidate that lost a revision race needs a new report and critique.

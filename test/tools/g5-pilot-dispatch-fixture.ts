@@ -410,8 +410,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return goals > 0 ? [{ body: goal }] : [];
         }
         if (statement.includes('v2.goal_heads')) return noGoal
-          || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
-          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: 3,
+          || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: terminalPhase ? 4 : 3, sequence: terminalPhase ? 4 : 3,
+          scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: terminalPhase ? 4 : 3,
           workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
@@ -612,6 +612,15 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     attemptFor, scheduler: new Scheduler(transactions), receiptRows,
     expireClaim: () => { saved!.unexpired = false; },
     fenceGoal: () => { authorizationFenced = true; },
+    abandonDuringProofRead() {
+      t.mock.method(ConnectionBroker.prototype, 'run', (context: unknown, request: { snapshot?: boolean }, work: (sql: Sql) => Promise<unknown>) => {
+        assert.equal(context, workerSession);
+        assert.equal(request.snapshot, true);
+        terminalPhase = 'abandoned';
+        return work(sql);
+      });
+      return runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']);
+    },
     finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,

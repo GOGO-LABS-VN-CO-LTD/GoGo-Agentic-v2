@@ -1033,24 +1033,37 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     if (finalize) {
       const expectedDigest = digest.parse(reviewId);
       requirePilot(String(principal.context.scopeEpoch) === confirmation, 'pilot_queue_binding');
-      const initial = await read(principal);
-      requirePilot(initial.plan && planDigest(initial.plan) === expectedDigest, 'pilot_queue_binding');
-      if (['completed', 'cancelled', 'abandoned'].includes(initial.head.workflow_phase ?? '')) {
-        return { status: initial.head.workflow_phase, sequence: initial.head.workflow_sequence };
-      }
+      const readHead = async () => {
+        const { head, plan } = await read(principal);
+        requirePilot(plan && planDigest(plan) === expectedDigest, 'pilot_queue_binding');
+        return head;
+      };
+      const terminalResult = (head: Awaited<ReturnType<typeof readHead>>) =>
+        ['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? '')
+          ? { status: head.workflow_phase, sequence: head.workflow_sequence } : null;
+      // A concurrent caller can commit or project the terminal command between the Owner and worker reads.
+      const afterMissingProof = async (sequence: number) => {
+        const current = await readHead();
+        const projected = terminalResult(current);
+        if (projected) return projected;
+        if (current.sequence !== sequence || current.sequence !== current.workflow_sequence || current.workflow_terminal_pending) return null;
+        return { status: 'reconciliation_required' } as const;
+      };
+      const initial = await readHead();
+      const projected = terminalResult(initial);
+      if (projected) return projected;
       const disposition = (phase: string | null | undefined) => phase === 'cancelling' ? 'finish_cancel'
         : verb === 'abandon' ? 'abandon' : 'complete';
-      const completion = initial.head.workflow_terminal_pending ? undefined : await lifecycleEvidence(disposition(initial.head.workflow_phase));
-      if (!initial.head.workflow_terminal_pending && initial.head.sequence === initial.head.workflow_sequence && !completion) {
-        return { status: 'reconciliation_required' };
+      if (!initial.workflow_terminal_pending && initial.sequence === initial.workflow_sequence
+          && !await lifecycleEvidence(disposition(initial.workflow_phase))) {
+        const result = await afterMissingProof(initial.sequence);
+        if (result) return result;
       }
       await permitted('temporal_frontend', () => connection.ensureConnected());
       return await control(() => waitFor(async () => {
-        const { head, plan } = await read(principal);
-        requirePilot(plan && planDigest(plan) === expectedDigest, 'pilot_queue_binding');
-        if (['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? '')) {
-          return { status: head.workflow_phase, sequence: head.workflow_sequence };
-        }
+        const head = await readHead();
+        const projected = terminalResult(head);
+        if (projected) return projected;
         if (head.sequence !== head.workflow_sequence || head.workflow_terminal_pending) {
           await ingress.wake(principal.context, goalPath);
           return null;
@@ -1058,7 +1071,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         const terminal = disposition(head.workflow_phase);
         const proof = await lifecycleEvidence(terminal);
         if (!proof || proof.planDigest !== expectedDigest || proof.scopeEpoch !== head.scope_epoch) {
-          return { status: 'reconciliation_required' };
+          return afterMissingProof(head.sequence);
         }
         const kind = terminal === 'complete' && head.workflow_phase === 'executing' ? 'verify' : terminal;
         const commandFields = fields('pilot-' + kind, head.revision);
@@ -1068,7 +1081,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           await ingress.submit(principal.context, { ...commandFields, kind: 'goal_control', control });
         } catch (error) {
           if (!(error instanceof DomainDenial)) throw error;
-          if (error.message === 'reconciliation_required') return { status: 'reconciliation_required' };
+          if (error.message === 'reconciliation_required') return afterMissingProof(head.sequence);
           if (!['revision_conflict', 'goal_terminal', 'command_id_conflict'].includes(error.message)) throw error;
         }
         return null;

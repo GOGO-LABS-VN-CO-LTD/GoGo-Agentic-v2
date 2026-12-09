@@ -2,7 +2,7 @@ import { createPrivateKey, sign } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { githubToken } from '../../src/contracts/github.ts';
-import { checkRunSchema } from './ledger.ts';
+import { canonicalDifferences, canonicalExternalId, canonicalRun, checkRunSchema, parseDecision } from './ledger.ts';
 import type { CheckRun } from './ledger.ts';
 
 /**
@@ -94,7 +94,8 @@ export interface ChecksApi {
   readonly repoApi: string;
   /** Every check run of the pinned App with this name on the SHA (filter=all, full pagination). */
   list(sha: string, name: string): Promise<CheckRun[]>;
-  get(checkRunId: number): Promise<CheckRun>;
+  /** An acknowledged write can retry a read of a journaled predecessor within its visibility budget. */
+  get(checkRunId: number, isStale?: (run: CheckRun) => Promise<boolean>): Promise<CheckRun>;
   create(sha: string, body: CheckWrite): Promise<CheckRun>;
   update(checkRunId: number, body: CheckWrite, previous?: CheckRun): Promise<CheckRun>;
 }
@@ -134,7 +135,7 @@ export class RestChecks implements ChecksApi {
     throw new Error('Too many check runs for one SHA');
   }
 
-  async get(checkRunId: number): Promise<CheckRun> {
+  async get(checkRunId: number, isStale?: (run: CheckRun) => Promise<boolean>): Promise<CheckRun> {
     const url = `${this.repoApi}/check-runs/${id.parse(checkRunId)}`;
     const visibility = this.visibility.get(checkRunId);
     const deadline = visibility?.deadline ?? 0;
@@ -144,8 +145,11 @@ export class RestChecks implements ChecksApi {
           if (error instanceof GitHubNotFound) return error;
           throw error;
         });
-      // Only the exact pre-PATCH version can be explained by read-after-write lag.
-      if (!(result instanceof GitHubNotFound) && !isDeepStrictEqual(result, visibility?.previous)) return result;
+      if (!(result instanceof GitHubNotFound)) {
+        const previous = visibility?.previous;
+        const unchanged = previous && (isDeepStrictEqual(previous, result) || canonicalDifferences(previous, result).length === 0);
+        if (!unchanged && !(visibility && isStale && await isStale(result))) return result;
+      }
       if (performance.now() + delay < deadline) {
         await sleep(delay);
         if (performance.now() < deadline) continue;
@@ -168,16 +172,28 @@ export class RestChecks implements ChecksApi {
 
   private acknowledge(run: CheckRun, body: CheckWrite, sha: string | undefined, checkRunId?: number,
     previous?: CheckRun): CheckRun {
+    this.visibility.delete(checkRunId ?? run.id);
     if (run.app?.id === this.appId && run.url === `${this.repoApi}/check-runs/${run.id}` &&
         run.name === body.name && run.external_id === body.external_id &&
         (sha === undefined || run.head_sha === sha) && (checkRunId === undefined || run.id === checkRunId)) {
+      const decision = body.external_id === canonicalExternalId ? parseDecision(body.summary) : null;
+      if (body.external_id === canonicalExternalId &&
+          (!decision || canonicalDifferences(canonicalRun(this.repoApi, this.appId, run.id, decision), run).length)) {
+        return run;
+      }
       const deadline = performance.now() + checkVisibilityBudgetMs;
-      const before = previous && checkRunSchema.parse(previous);
-      const stale = before && before.id === run.id && before.url === run.url && before.app?.id === this.appId &&
-        before.head_sha === run.head_sha && run.status === (body.conclusion === null ? 'queued' : 'completed') &&
-        run.conclusion === body.conclusion && run.output.title === body.title && run.output.summary === body.summary &&
-        !isDeepStrictEqual(before, run);
-      this.visibility.set(run.id, { deadline, ...(stale ? { previous: before } : {}) });
+      const before = previous && parseDecision(previous.output.summary);
+      const stale = previous && before && decision && before.generation < decision.generation &&
+        before.repositoryId === decision.repositoryId && before.target === decision.target &&
+        previous.head_sha === run.head_sha && previous.name === run.name &&
+        canonicalDifferences(canonicalRun(this.repoApi, this.appId, run.id, before), previous).length === 0;
+      const retired = previous && body.external_id === 'retired' && body.conclusion === 'failure' &&
+        previous.id === run.id && previous.url === run.url && previous.app?.id === this.appId &&
+        previous.head_sha === run.head_sha && previous.name.startsWith('trusted-admission/') &&
+        run.name === previous.name.replace('trusted-admission/', 'trusted-admission-retired/') &&
+        run.status === 'completed' && run.conclusion === 'failure' &&
+        run.output.title === body.title && run.output.summary === body.summary;
+      this.visibility.set(run.id, { deadline, ...(stale || retired ? { previous: checkRunSchema.parse(previous) } : {}) });
     }
     return run;
   }

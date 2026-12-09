@@ -6,14 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { pilotTap } from './temporal-tap-fixtures.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { temporalPilotCases, temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
-const guestSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-launcher', 'integration-g5-stop'];
-const daemonSlots = ['integration-temporal-workflow',
+const guestSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'];
+const daemonSlots = ['integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
 void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
@@ -162,7 +161,7 @@ if (args[0] === 'run' && gate) {
   console.log('TAP namespace ' + network.slice('--network=container:'.length));
   const checkout = mounts.find(mount => mount.endsWith(',dst=/checkout,readonly')).split(',')[1].slice(4);
   const runtime = join(dirname(checkout), 'docker-runtime');
-  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-temporal-workflow') {
+  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-temporal-lifecycle') {
     const socket = join(runtime, 'docker.sock');
     unlinkSync(socket);
     symlinkSync('missing-fixture', socket);
@@ -172,8 +171,9 @@ if (args[0] === 'run' && gate) {
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
     'await t.test(' + JSON.stringify(i === 0 ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i) + ', () => {});').join('');
-  const source = 'const {test} = require("node:test");test(' + JSON.stringify(gate.title) +
-    ', async t => {' + cases + '});';
+  const source = 'const {test} = require("node:test");' + (gate.slot === ${JSON.stringify(temporalPilotSlot)}
+    ? ${JSON.stringify(temporalPilotCases)}.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
+    : 'test(' + JSON.stringify(gate.title) + ', async t => {' + cases + '});');
   process.stdout.write(execFileSync(process.execPath, ['--test-reporter=tap', '-e', source], {
     env: { PATH: process.env.PATH }
   }));
@@ -259,11 +259,6 @@ if (postgresA && scenario === 'disk-changed') {
 const receiptHead = postgresA && scenario === 'wrong-head' ? '0'.repeat(40) : head;
 const exit = postgresA && scenario === 'nonzero-exit' ? 1 : 0;
 writeFileSync('status', 'admission-v1 ' + receiptHead + ' ' + exit + measurements + '\\n');
-if (gate.slot === ${JSON.stringify(temporalPilotSlot)}) {
-  console.log('# script ' + script);
-  process.stdout.write(${JSON.stringify(pilotTap())});
-  process.exit(0);
-}
 const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'short') ||
   (gate.slot === 'integration-postgres-b' && scenario === 'short-b') ||
   (gate.slot === 'integration-postgres-c' && scenario === 'short-c');
@@ -323,12 +318,6 @@ require('node:module').syncBuiltinESMExports();`);
       assert.ok(slot && argv);
       return { slot, args: JSON.parse(argv) as string[] };
     });
-  await t.test('pilot matrix runner boots only the protected pilot command', () => {
-    const result = run('full', '', 'true', temporalPilotSlot);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot ' + temporalPilotSlot]);
-    assert.ok(result.stdout.includes(`[${temporalPilotSlot}] receipt admission-v1 ${head} 0\n`));
-  });
   await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
     const shared = run('runner-reuse', '', 'true');
     assert.equal(shared.status, 1);
@@ -358,7 +347,7 @@ require('node:module').syncBuiltinESMExports();`);
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full twelve-slot TA roster with seven pinned offline VM callers', () => {
+  await t.test('guest-like runs the full twelve-slot TA roster with five pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
@@ -373,8 +362,6 @@ require('node:module').syncBuiltinESMExports();`);
       ['integration-postgres-a', 'test:it:a'],
       ['integration-postgres-b', 'test:it:b'],
       ['integration-postgres-c', 'test:it:c'],
-      ['integration-temporal-lifecycle', 'test:temporal-lifecycle:it'],
-      [temporalPilotSlot, 'test:temporal-pilot:it'],
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
     ]);
@@ -399,6 +386,11 @@ require('node:module').syncBuiltinESMExports();`);
     assert.equal(containers.status, 0, containers.stderr);
     assert.deepEqual(guestEvents(), []);
     assert.deepEqual([...containers.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
+    assert.deepEqual(slotArgs(containers.stdout).filter(({ slot }) =>
+      slot === 'integration-temporal-lifecycle' || slot === temporalPilotSlot).map(({ slot, args }) => [slot, args.at(-1)]), [
+      ['integration-temporal-lifecycle', 'test:temporal-lifecycle:it'],
+      [temporalPilotSlot, 'test:temporal-pilot:it'],
+    ]);
     for (const slot of guestSlots) {
       const result = run('full', '', 'true', slot);
       assert.equal(result.status, 0, result.stderr);
@@ -491,11 +483,11 @@ require('node:module').syncBuiltinESMExports();`);
   assert.doesNotMatch(overlap.stdout, /^\[integration-/m);
   const symlink = run('symlink');
   assert.equal(symlink.status, 1, symlink.stderr);
-  assert.match(symlink.stdout, /^integration-temporal-workflow PASS$/m);
+  assert.match(symlink.stdout, /^integration-temporal-lifecycle PASS$/m);
   for (const slot of daemonSlots.slice(1)) {
     assert.ok(symlink.stderr.includes(`${slot} BLOCKED: invalid isolated daemon runtime or socket`));
   }
-  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!temporal-workflow\])/m);
+  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!temporal-lifecycle\])/m);
   for (const slot of daemonSlots) assert.ok(full.stdout.includes(`[${slot}] runtime directory mounted\n`), slot);
 
   const tmpfsMounts = (args: string[]) => args.filter((_, index) => args[index - 1] === '--tmpfs');
@@ -507,7 +499,7 @@ require('node:module').syncBuiltinESMExports();`);
     assert.deepEqual(readdirSync(temp), []);
   });
 
-  await t.test('the four daemon slots keep their Docker mounts', () => {
+  await t.test('the six daemon slots keep their Docker mounts', () => {
     const assertDockerMounts = (stdout: string) => {
       const slots = slotArgs(stdout).filter(({ slot }) => slot.startsWith('integration-'));
       assert.deepEqual(slots.map(({ slot }) => slot), daemonSlots);

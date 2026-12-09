@@ -2,11 +2,9 @@ import { execFileSync } from 'node:child_process';
 import type { Policy } from './trusted-admission/contract.ts';
 import { captureGuestTapBuffer, guestResult, parseGuestFailure, runGuest } from './trusted-admission/gate.ts';
 import type { GuestHost, GuestImage } from './trusted-admission/gate.ts';
-import { temporalPilotSlot } from './trusted-admission/temporal-pilot.ts';
 
 export const vmSlots = new Set<string>([
-  'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c',
-  'integration-temporal-lifecycle', temporalPilotSlot, 'integration-launcher', 'integration-g5-stop',
+  'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
 ]);
 
 export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { image: GuestImage; host: GuestHost } | { error: unknown },

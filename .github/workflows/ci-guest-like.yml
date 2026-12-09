@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [containers, integration-postgres-a, integration-postgres-b, integration-postgres-c, integration-temporal-lifecycle, integration-temporal-pilot, integration-launcher, integration-g5-stop]
+        group: [containers, integration-postgres-a, integration-postgres-b, integration-postgres-c, integration-launcher, integration-g5-stop]
     timeout-minutes: 110
     env:
       GUEST_LIKE_GROUP: ${{ matrix.group }}

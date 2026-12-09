@@ -42,7 +42,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
   });
   assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
-    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-temporal-lifecycle', 'integration-temporal-pilot', 'integration-launcher', 'integration-g5-stop'],
+    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'],
   } });
   assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });

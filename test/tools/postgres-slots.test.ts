@@ -55,11 +55,8 @@ const slotCCases = [
 ];
 const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
 
-function listCases(script: string, admissionGuest = false) {
-  // Keep the entry-point arguments and opt out of Docker. Node still reports
-  // the original suite and the G5 boundary names when their bodies are skipped.
-  assert.match(script, /^V2_PG_IT=1 /);
-  const tap = execFileSync('sh', ['-ec', script.replace(/^V2_PG_IT=1 /, 'V2_PG_IT=0 ')], {
+function readCases(command: string, admissionGuest = false) {
+  const tap = execFileSync('sh', ['-ec', command], {
     cwd: root, encoding: 'utf8', timeout: 60_000,
     env: {
       ...process.env, NODE_TEST_CONTEXT: undefined,
@@ -67,8 +64,17 @@ function listCases(script: string, admissionGuest = false) {
       DOCKER_HOST: admissionGuest ? 'unix:///run/user/1000/docker.sock' : '',
     },
   });
-  return [...tap.matchAll(/^( {0,4})ok \d+ - (.+?)(?: # SKIP(?: .*)?)?$/gm)]
-    .map(([, indent, name = '']) => ({ depth: indent?.length, name: name.replaceAll('\\#', '#') }));
+  return [...tap.matchAll(/^((?: {4}){0,2})ok \d+ - (.+?)( # SKIP(?: .*)?)?$/gm)]
+    .map(([, indent, name = '', skip]) => ({
+      depth: indent?.length, name: name.replaceAll('\\#', '#'), skipped: skip !== undefined,
+    }));
+}
+
+function listCases(script: string, admissionGuest = false) {
+  // Keep the entry-point arguments and opt out of Docker. Node still reports
+  // the original suite and the G5 boundary names when their bodies are skipped.
+  assert.match(script, /^V2_PG_IT=1 /);
+  return readCases(script.replace(/^V2_PG_IT=1 /, 'V2_PG_IT=0 '), admissionGuest);
 }
 
 void test('#420 CI matrix publishes both PostgreSQL B slots with their protected scripts', () => {
@@ -141,6 +147,24 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const unitFiles = scripts.test?.split(' ') ?? [];
   for (const file of files) assert.equal(unitFiles.filter(entry => entry === file).length, 1);
   assert.ok(!unitFiles.includes('test/integration/postgres-g5.test.ts'));
+});
+
+void test('#420 F-02 PostgreSQL B recovery registers both #384 lease subtests under the pending-pull case', () => {
+  const recovery = scripts['test:it:b:recovery'] ?? assert.fail('missing PostgreSQL recovery script');
+  const entryPrefix = 'V2_PG_IT=1 node --import tsx ';
+  assert.ok(recovery.startsWith(entryPrefix));
+  const cases = readCases(entryPrefix + '--experimental-test-module-mocks ' +
+    '--import ./test/fixtures/postgres-recovery-registration.ts ' + recovery.slice(entryPrefix.length));
+  // TAP completes each parent after its children. The preceding direct result bounds this subtree.
+  const parentName = '#384 G5 lost push acknowledgement runs only the pending pull';
+  const parent = cases.findIndex(({ depth, name }) => depth === 4 && name === parentName);
+  assert.ok(parent >= 0, parentName);
+  assert.equal(cases[parent]?.skipped, false);
+  const preceding = cases.slice(0, parent).findLastIndex(({ depth }) => depth !== 8);
+  assert.deepEqual(cases.slice(preceding + 1, parent), [
+    { depth: 8, name: 'live lease keeps the pending pull on the original attempt', skipped: false },
+    { depth: 8, name: 'expired lease hands the pending pull to one successor', skipped: false },
+  ]);
 });
 
 void test('PostgreSQL A registers #391 exactly once in the Linux admission guest', () => {

@@ -74,13 +74,18 @@ export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTim
 export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
+const legacyPostgresBCases = [
+  ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
+    .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
+  ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
+    .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
+];
 const caseLabels = {
   'integration-postgres-a': ['#381 pilot checkpoint keeps legacy turn refs through attempt migration'],
+  // Stored schema-v1 canonical decisions still carry this slot.
+  'integration-postgres-b': legacyPostgresBCases,
   'integration-postgres-b-publication': [
-    ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
-      .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
-    ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
-      .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
+    ...legacyPostgresBCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
   ],
@@ -114,6 +119,7 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
 
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
+  'integration-postgres-b': ['postgres-g5.test.ts'],
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],

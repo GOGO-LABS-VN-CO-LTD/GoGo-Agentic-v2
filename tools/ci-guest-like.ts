@@ -368,10 +368,10 @@ function runGuestSlot(gate: z.infer<typeof policySchema>['roster'][number], getG
       ...(g5 ? { g5FixtureImage: fixtureImage } : {}),
     }, {
       ...host,
-      boot(directory) {
+      boot(directory, timeout) {
         bootAttempted = true;
         console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
-        return captureGuestTapBuffer(directory, undefined, (exitStatus, stderr) => {
+        return captureGuestTapBuffer(directory, timeout, (exitStatus, stderr) => {
           console.error(`[${gate.slot}] QEMU exitStatus=${exitStatus} stderr=${stderr || '(empty)'}`);
         });
       },
@@ -463,7 +463,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const getGuest = () => guest ??= prepareVmGuest(admission, work);
     for (const gate of roster) {
       if (gate.slot === 'integration-postgres-a' || gate.slot === 'integration-postgres-b' ||
-        gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
+        gate.slot === 'integration-postgres-c' || gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
         if (!runGuestSlot(gate, getGuest, candidate, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }

@@ -24,6 +24,15 @@ export const integrationShards = [
     runner: 'blacksmith',
   },
   {
+    name: 'integration-postgres-c',
+    kind: 'postgres',
+    script: 'test:it:c',
+    title: 'PostgreSQL G5 ordered pilot admission',
+    minimum: 5,
+    gate: 'Reject a skipped or empty integration run',
+    runner: 'blacksmith',
+  },
+  {
     name: 'integration-temporal-lifecycle',
     kind: 'temporal',
     gate: temporalGate,

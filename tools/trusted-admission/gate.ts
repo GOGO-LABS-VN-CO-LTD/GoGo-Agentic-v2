@@ -284,9 +284,10 @@ export interface GuestInput {
 export interface GuestHost {
   slotParent?: string;
   hostBudget?: { remainingMs: number };
+  qemuBudget?: { remainingMs: number };
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
-  boot(directory: string): Buffer | string;
-  /** Clock for the shared host deadline; tests inject one. Defaults to Date.now. */
+  boot(directory: string, timeout?: number): Buffer | string;
+  /** Monotonic millisecond clock for shared budgets; tests inject one. */
   now?(): number;
 }
 
@@ -311,10 +312,13 @@ export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost =
 }
 
 function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
-  const now = () => host.now?.() ?? Date.now();
+  const now = () => host.now?.() ?? Math.floor(performance.now());
   const started = now();
   const shared = host.hostBudget;
+  const qemuBudget = host.qemuBudget;
   if (shared && shared.remainingMs <= 0) throw new Error('Admission guest host deadline exceeded');
+  const bootTimeout = Math.min(guestTimeout, qemuBudget?.remainingMs ?? guestTimeout);
+  if (bootTimeout <= 0) throw new Error('Admission guest QEMU deadline exceeded');
   const directory = mkdtempSync(join(host.slotParent ?? tmpdir(), 'admission-guest-'));
   let hostLeft = hostTimeout;
   let bootMs = 0;
@@ -355,8 +359,12 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
     if (sharedLeft() <= 0) throw new Error('Admission guest host deadline exceeded');
     const bootStarted = now();
     let tap: ReturnType<GuestHost['boot']>;
-    try { tap = host.boot(directory); }
-    finally { bootMs = Math.max(0, now() - bootStarted); }
+    try { tap = host.boot(directory, bootTimeout); }
+    finally {
+      bootMs = Math.max(0, now() - bootStarted);
+      if (qemuBudget) qemuBudget.remainingMs -= bootMs;
+    }
+    if (qemuBudget && qemuBudget.remainingMs < 0) throw new Error('Admission guest QEMU deadline exceeded');
     result = { status: boundedText(join(directory, 'status'), 512), tap };
   } finally {
     rmSync(directory, { recursive: true, force: true });

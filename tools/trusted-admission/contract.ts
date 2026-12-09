@@ -82,6 +82,10 @@ const caseLabels = {
     ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
       .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
   ],
+  'integration-postgres-c': [
+    ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
+    '#372 G5 pilot launcher manifests bind each run to its G3 window',
+  ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
     '#244 Temporal schema resume and frontend readiness',
@@ -99,6 +103,7 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',

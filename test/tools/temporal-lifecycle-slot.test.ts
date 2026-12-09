@@ -88,5 +88,5 @@ void test('#405 CI matrix CLI registers exactly one pilot slot', () => {
   assert.match(matrix, /^integration_matrix=/u);
   const { include } = JSON.parse(matrix.slice('integration_matrix='.length)) as { include: { name: string }[] };
   assert.equal(include.filter(({ name }) => name === 'integration-temporal-pilot').length, 1);
-  assert.equal(include.length, 10);
+  assert.equal(include.length, 11);
 });

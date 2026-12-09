@@ -18,6 +18,13 @@
       "minimum": 20
     },
     {
+      "slot": "integration-postgres-c",
+      "kind": "tap",
+      "script": "test:it:c",
+      "title": "PostgreSQL G5 ordered pilot admission",
+      "minimum": 5
+    },
+    {
       "slot": "integration-temporal-lifecycle",
       "kind": "tap",
       "script": "test:temporal-lifecycle:it",

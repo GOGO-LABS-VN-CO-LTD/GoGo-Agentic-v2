@@ -444,16 +444,26 @@ jobs:
           if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
           const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
           const matrix = JSON.parse(process.env.INTEGRATION_MATRIX).include;
+          const matrixNames = new Set(matrix.map(({ name }) => name));
           // A base predating #314 requires the original PostgreSQL gate. All
           // replacement jobs must complete that same gate on the candidate.
           const postgresSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c'];
           const legacyPostgresGate = expected.get('integration-postgres');
-          if (!matrix.some(({ name }) => name === 'integration-postgres')) {
-            const missingPostgres = postgresSlots.filter(slot => !matrix.some(({ name }) => name === slot));
+          if (matrixNames.has('integration-postgres')) {
+            if (!legacyPostgresGate || postgresSlots.some(slot => matrixNames.has(slot))) {
+              throw new Error('Unexpected legacy PostgreSQL shard');
+            }
+          } else {
+            const missingPostgres = postgresSlots.filter(slot => !matrixNames.has(slot));
             if (missingPostgres.length) throw new Error(`Missing integration shards: ${missingPostgres.join(', ')}`);
             if (legacyPostgresGate) {
               expected.delete('integration-postgres');
               for (const slot of postgresSlots) expected.set(slot, legacyPostgresGate);
+            } else if (!expected.has('integration-postgres-c')) {
+              // C inherits the protected gate of B, the shard it was split from.
+              const postgresGate = expected.get('integration-postgres-b');
+              if (!postgresGate) throw new Error('Missing protected PostgreSQL gate');
+              expected.set('integration-postgres-c', postgresGate);
             }
           }
           for (const { name, gate } of matrix) {

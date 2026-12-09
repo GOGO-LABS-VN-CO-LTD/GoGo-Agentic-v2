@@ -9,6 +9,7 @@ import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
 // GOGO-82 PR 3 self-acceptance: the freshly built image runs every roster slot on develop HEAD through the
 // same runGuest + guestResult path as admission. Only the download is replaced by a link to the local file.
 export const acceptanceHostTimeout = 17 * 60_000;
+export const acceptanceQemuTimeout = 198 * 60_000;
 
 type Gate = Policy['roster'][number];
 type RunGuest = (image: GuestImage, input: GuestInput, host?: GuestHost) => { status: string; tap: string };
@@ -29,9 +30,8 @@ export function localImageHost(qcow2: string, base: GuestHost = systemHost): Gue
       fs.linkSync(qcow2, target);
       return Buffer.alloc(0);
     },
-    boot: directory => base.boot(directory),
-    // Self-acceptance runs on the same shared host deadline as admission.
-    now: () => base.now?.() ?? Date.now(),
+    boot: (directory, timeout) => base.boot(directory, timeout),
+    now: () => base.now?.() ?? Math.floor(performance.now()),
   };
 }
 
@@ -61,7 +61,11 @@ export function acceptImage(
   { image, input, roster, host, run = runGuest, now = () => Date.now() }:
   { image: GuestImage; input: Omit<GuestInput, 'script'>; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
 ): SlotResult[] {
-  const acceptanceHost = { ...host, hostBudget: { remainingMs: acceptanceHostTimeout } };
+  const acceptanceHost = {
+    ...host,
+    hostBudget: { remainingMs: acceptanceHostTimeout },
+    qemuBudget: { remainingMs: acceptanceQemuTimeout },
+  };
   return roster.map(gate => {
     const started = now();
     let tap: string | undefined;

@@ -7,7 +7,7 @@ import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, sameGoal, sameRun, SubjectSchema, text } from '../contracts/scope.ts';
-import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
+import type { EvidenceRef, GoalPath, PlanPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
 import { SafeQuestion } from '../context/assessment.ts';
@@ -22,6 +22,7 @@ import { requireEnabledSkillVersions } from '../persistence/skill-versions.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { apiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
+import { PilotTurnInProgress, pilotAttemptInvocation } from '../persistence/effects.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { Outcome } from './graph.ts';
 import { Checkpoint, checkpointIsPublished, checkpointRef, contentBinding, ContentMetadata, LaunchArguments,
@@ -600,7 +601,7 @@ const PilotAuthor = z.strictObject({
 
 export class PilotPlannerStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly path: GoalPath, private readonly sequence: number, private readonly envelopeDigest: string,
+    private readonly path: PlanPath, private readonly sequence: number, private readonly envelopeDigest: string,
     private readonly manifestDigest: string, private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
@@ -621,11 +622,13 @@ export class PilotPlannerStore {
     });
   }
 
-  async #row(sql: Sql) {
-    const row = (await sql.query(`SELECT p.*,r.body AS invocation,l.body AS settlement
+  async #row(sql: Sql, lock = false) {
+    const row = (await sql.query(`SELECT p.*,r.body AS invocation,l.body AS settlement,
+        GREATEST(0, ceil(extract(epoch FROM (p.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM v2.pilot_planner_turns p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
       LEFT JOIN v2.usage_ledger l ON (l.scope_id,l.invocation_id,l.kind)=(p.scope_id,p.invocation_id,'settlement')
-      WHERE (p.scope_id,p.goal_id)=($1,$2)`, [...goalKey(this.path)])).rows[0];
+      WHERE (p.scope_id,p.goal_id)=($1,$2) AND p.dispatch_state IS DISTINCT FROM 'absent'
+      ${lock ? 'FOR UPDATE OF p' : ''}`, [...goalKey(this.path)])).rows[0];
     if (row && (row.envelope_digest !== this.envelopeDigest || row.manifest_digest !== this.manifestDigest
         || Number(row.revision) !== this.sequence)) return deny('pilot_planner_envelope_changed');
     return row;
@@ -642,30 +645,49 @@ export class PilotPlannerStore {
       const row = await this.#row(sql);
       if (row?.invocation_id !== id || row.observation !== null) return deny('pilot_planner_observation_conflict');
       const result = await sql.query(`UPDATE v2.pilot_planner_turns SET observation=$3
-        WHERE scope_id=$1 AND goal_id=$2 AND observation IS NULL`,
-      [...goalKey(this.path), { keyId: this.keyId, digest, ciphertext: ciphertext.toString('base64') }]);
+        WHERE scope_id=$1 AND goal_id=$2 AND observation IS NULL AND invocation_id=$4
+          AND dispatch_state IS DISTINCT FROM 'absent'`,
+      [...goalKey(this.path), { keyId: this.keyId, digest, ciphertext: ciphertext.toString('base64') }, id]);
       if (result.rowCount !== 1) return deny('pilot_planner_observation_conflict');
     });
   }
 
   async settle() {
+    const snapshot = await this.#run(sql => this.#row(sql));
+    if (!snapshot) return undefined;
+    if (snapshot.dispatch_state === 'pending' && snapshot.observation !== null) {
+      return deny('pilot_planning_reconciliation_required');
+    }
+    const stored = Envelope.safeParse(snapshot.observation).data;
+    if (!stored) {
+      if (snapshot.observation === null && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
+        const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+        if (remaining > 0) throw new PilotTurnInProgress(remaining);
+      }
+      if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) return undefined;
+      return deny('pilot_planning_reconciliation_required');
+    }
+    const invocation = UsageInvocationSchema.parse(snapshot.invocation);
+    if (invocation.invocationId !== snapshot.invocation_id || invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis'
+        || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
+        || invocation.work.planningWorkId !== this.path.planId
+        || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)) return deny('pilot_planner_turn_mismatch');
+    const bytes = await this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
+      receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest));
+    if (sha256(bytes) !== stored.digest) return deny('artifact_digest_mismatch');
+    const { receipt, output, billedUsd } = PilotObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+    if (!hasTerminalReceipt(receipt)) return deny('pilot_planning_reconciliation_required');
     return this.#run(async sql => {
-      const row = await this.#row(sql);
-      if (!row) return undefined;
-      const stored = Envelope.safeParse(row.observation).data;
-      if (!stored) return deny('pilot_planning_reconciliation_required');
-      const invocation = UsageInvocationSchema.parse(row.invocation);
-      if (invocation.invocationId !== row.invocation_id || invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis'
-          || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
-          || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)) return deny('pilot_planner_turn_mismatch');
-      const bytes = await transactionIO(() => this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
-        receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest)));
-      if (sha256(bytes) !== stored.digest) return deny('artifact_digest_mismatch');
-      const { receipt, output, billedUsd } = PilotObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
-      if (!hasTerminalReceipt(receipt)) return deny('pilot_planning_reconciliation_required');
+      const row = await this.#row(sql, true);
+      if (row?.invocation_id !== invocation.invocationId || canonicalDigest(row.observation) !== canonicalDigest(stored)) {
+        return deny('pilot_planner_observation_conflict');
+      }
       const expected = settlement(invocation, receipt, output !== null && billedUsd !== undefined, billedUsd);
-      const parsed = UsageLedgerRecordSchema.safeParse(row.settlement).data;
-      if (!parsed && row.settlement !== null) return deny('pilot_planner_settlement_mismatch');
+      const saved = (await sql.query(`SELECT body FROM v2.usage_ledger
+        WHERE (scope_id,invocation_id,kind)=($1,$2,'settlement')`,
+      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body;
+      const parsed = UsageLedgerRecordSchema.safeParse(saved).data;
+      if (!parsed && saved !== undefined) return deny('pilot_planner_settlement_mismatch');
       if (parsed && (parsed.kind !== 'settlement' || parsed.outcome !== expected.outcome
           || parsed.providerRequestId !== expected.providerRequestId || canonicalDigest(parsed.invocation) !== canonicalDigest(invocation)
           || canonicalDigest(parsed.raw) !== canonicalDigest(expected.raw) || canonicalDigest(parsed.units) !== canonicalDigest(expected.units)
@@ -695,11 +717,13 @@ export class PilotPlannerStore {
       if (!row || Envelope.parse(row.observation).digest !== observationDigest
           || canonicalDigest(row.settlement) !== canonicalDigest(usage)
           || (author && canonicalDigest(row.author) !== canonicalDigest(author))) return deny('pilot_planner_author_mismatch');
-      if (author) return;
+      if (row.author && canonicalDigest(row.author) === canonicalDigest(expected)) return;
       const result = await sql.query(`UPDATE v2.pilot_planner_turns SET author=$3
-        WHERE scope_id=$1 AND goal_id=$2 AND author IS NULL AND observation->>'digest'=$4`,
-      [...goalKey(this.path), expected, observationDigest]);
-      if (result.rowCount !== 1) return deny('pilot_planner_author_mismatch');
+        WHERE scope_id=$1 AND goal_id=$2 AND author IS NULL AND observation->>'digest'=$4 AND invocation_id=$5`,
+      [...goalKey(this.path), expected, observationDigest, usage.invocation.invocationId]);
+      if (result.rowCount !== 1 && canonicalDigest((await this.#row(sql))?.author ?? null) !== canonicalDigest(expected)) {
+        return deny('pilot_planner_author_mismatch');
+      }
     });
     return { planDigest, usage };
   }
@@ -715,7 +739,7 @@ type PilotCriticObservation = z.infer<typeof PilotCriticObservation>;
 
 export class PilotCriticStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly path: GoalPath, private readonly sequence: number, private readonly planDigest: string,
+    private readonly path: PlanPath, private readonly sequence: number, private readonly planDigest: string,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
@@ -730,10 +754,10 @@ export class PilotCriticStore {
         (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest,plan_digest)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id) DO NOTHING`,
       [...keys, actorId, principalId, this.sequence, envelopeDigest, manifestDigest, this.planDigest]);
-      const row = (await sql.query(`SELECT deadline FROM v2.pilot_critique_runs WHERE
+      const row = (await sql.query(`SELECT 1 FROM v2.pilot_critique_runs WHERE
         (scope_id,goal_id,revision,envelope_digest,manifest_digest,plan_digest)=($1,$2,$3,$4,$5,$6)`,
       [...keys, this.sequence, envelopeDigest, manifestDigest, this.planDigest])).rows[0];
-      return z.date().parse(row?.deadline).getTime();
+      if (!row) return deny('pilot_planner_author_mismatch');
     });
   }
 
@@ -762,55 +786,82 @@ export class PilotCriticStore {
     const session = input?.receipt.raw.source === 'claude_result' ? input.receipt.raw.eventId : null;
     await this.#run(async sql => {
       const result = await sql.query(`UPDATE v2.pilot_critic_turns SET lease_closed=true,observation=$6,session_id=$7
-        WHERE (scope_id,goal_id,plan_digest,invocation_id,lease_id)=($1,$2,$3,$4,$5) AND NOT lease_closed`,
+        WHERE (scope_id,goal_id,plan_digest,invocation_id,lease_id)=($1,$2,$3,$4,$5) AND NOT lease_closed AND dispatch_state IS DISTINCT FROM 'absent'`,
       [...goalKey(this.path), this.planDigest, invocationId, leaseId, encrypted ?? null, session]);
       if (result.rowCount !== 1) return deny('pilot_critique_lease_conflict');
     });
   }
 
-  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string }) {
+  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string },
+    attemptId?: string) {
+    const rowFor = async (sql: Sql, exactInvocation?: string, lock = false) => (await sql.query(`SELECT c.*,r.body AS invocation,
+        GREATEST(0, ceil(extract(epoch FROM (c.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
+      FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
+      WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3)
+        AND (${exactInvocation ? 'c.invocation_id=$4' : "c.dispatch_state IS DISTINCT FROM 'absent'"})
+      ${lock ? 'FOR UPDATE OF c' : ''}`, [...goalKey(this.path), binding.slot, ...(exactInvocation ? [exactInvocation] : [])])).rows[0];
+    const snapshot = await this.#run(sql => rowFor(sql, attemptId));
+    if (!snapshot) return { kind: 'missing' as const };
+    const invocationId = pilotAttemptInvocation(binding.invocationId, Number(snapshot.attempt ?? 1));
+    if (snapshot.plan_digest !== this.planDigest || snapshot.turn_id !== binding.turnId || snapshot.request_digest !== binding.requestDigest
+        || snapshot.invocation_id !== invocationId || snapshot.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
+    if (snapshot.lease_closed && snapshot.observation === null) return { kind: 'unconfirmed' as const };
+    // Only another caller waits on a live lease. The holder reads its own attempt after the activity has returned.
+    if (!attemptId && snapshot.observation === null
+        && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
+      const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+      if (remaining > 0) throw new PilotTurnInProgress(remaining);
+    }
+    if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) {
+      return { kind: 'missing' as const };
+    }
+    if (!snapshot.lease_closed || snapshot.observation === null) return { kind: 'unconfirmed' as const };
+    const stored = Envelope.parse(snapshot.observation);
+    const invocation = UsageInvocationSchema.parse(snapshot.invocation);
+    const route = ROUTES.challenger;
+    if (invocation.invocationId !== invocationId || invocation.phase !== 'critique'
+        || invocation.agentRole !== 'challenger' || invocation.route !== route.ledger
+        || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
+        || invocation.work.planningWorkId !== this.path.planId
+        || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)
+        || canonicalDigest(invocation.requested) !== canonicalDigest({ provider: route.provider, model: route.model, family: route.family })) {
+      return deny('critique_readback_mismatch');
+    }
+    const bytes = await this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
+      receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest));
+    if (sha256(bytes) !== stored.digest) return deny('critique_readback_mismatch');
+    const { receipt, output, neverStarted, startFenceDenied } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+    if (receipt.raw.source === 'claude_result' ? receipt.raw.eventId !== snapshot.session_id : snapshot.session_id !== null) {
+      return deny('critique_readback_mismatch');
+    }
+    const served = providerVerifiedModel(receipt);
+    const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
     return this.#run(async sql => {
-      const row = (await sql.query(`SELECT c.*,r.body AS invocation,u.body AS settlement
-        FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
-        LEFT JOIN v2.usage_ledger u ON (u.scope_id,u.invocation_id,u.kind)=(c.scope_id,c.invocation_id,'settlement')
-        WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3) FOR UPDATE OF c`,
-      [...goalKey(this.path), binding.slot])).rows[0];
-      if (!row) return { kind: 'missing' as const };
-      if (row.plan_digest !== this.planDigest || row.turn_id !== binding.turnId || row.request_digest !== binding.requestDigest
-          || row.invocation_id !== binding.invocationId || row.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
-      if (!row.lease_closed || row.observation === null) return { kind: 'unconfirmed' as const };
-      const stored = Envelope.parse(row.observation);
-      const invocation = UsageInvocationSchema.parse(row.invocation);
-      const route = ROUTES.challenger;
-      if (invocation.invocationId !== binding.invocationId || invocation.phase !== 'critique'
-          || invocation.agentRole !== 'challenger' || invocation.route !== route.ledger
-          || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
-          || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)
-          || canonicalDigest(invocation.requested) !== canonicalDigest({ provider: route.provider, model: route.model, family: route.family })) {
+      const row = await rowFor(sql, invocationId, true);
+      if (row?.invocation_id !== invocationId || canonicalDigest(row.observation) !== canonicalDigest(stored)) {
         return deny('critique_readback_mismatch');
       }
-      const bytes = await transactionIO(() => this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
-        receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest)));
-      if (sha256(bytes) !== stored.digest) return deny('critique_readback_mismatch');
-      const { receipt, output, neverStarted, startFenceDenied } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
-      if (receipt.raw.source === 'claude_result' ? receipt.raw.eventId !== row.session_id : row.session_id !== null) {
-        return deny('critique_readback_mismatch');
-      }
-      const served = providerVerifiedModel(receipt);
-      const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
       const expected = settlement(invocation, receipt, exact && output !== null);
       if (neverStarted || (receipt.raw.source === 'claude_result' && expected.outcome === 'lost_response')) {
         expected.outcome = 'failed';
       }
-      if (row.settlement === null) await appendUsage(sql, expected, this.path);
-      const record = UsageLedgerRecordSchema.parse((await sql.query(`SELECT body FROM v2.usage_ledger
+      const saved = (await sql.query(`SELECT body FROM v2.usage_ledger
         WHERE (scope_id,invocation_id,kind)=($1,$2,'settlement')`,
-      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body);
+      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body;
+      if (saved === undefined) await appendUsage(sql, expected, this.path);
+      const record = UsageLedgerRecordSchema.parse(saved ?? expected);
       if (record.kind !== 'settlement' || canonicalDigest(record) !== canonicalDigest({
         ...expected, recordedAt: record.recordedAt, cost: 'billingPeriod' in expected.cost
           ? { ...expected.cost, billingPeriod: record.recordedAt.slice(0, 7) } : expected.cost,
       })) return deny('critique_readback_mismatch');
       if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
+      if (neverStarted && row.dispatch_state !== 'absent') {
+        const retired = await sql.query(`UPDATE v2.pilot_critic_turns
+          SET dispatch_state='absent'
+          WHERE (scope_id,invocation_id)=($1,$2)`, [goalKey(this.path)[0], invocationId]);
+        if (retired.rowCount !== 1) return deny('critique_readback_mismatch');
+      }
+      if (neverStarted && !attemptId) return { kind: 'missing' as const };
       if (!exact) return { kind: 'unavailable' as const, reason: receipt.raw.source === 'claude_result'
         ? 'independent_family_unverified' as const : 'provider_unavailable' as const };
       if (record.outcome !== 'succeeded' || receipt.raw.source !== 'claude_result') {

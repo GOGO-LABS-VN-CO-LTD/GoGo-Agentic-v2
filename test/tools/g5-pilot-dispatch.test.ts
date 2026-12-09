@@ -10,13 +10,15 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
@@ -28,13 +30,36 @@ import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
-import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
+import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('#381 concurrent prepare reads the immutable candidate as soon as publication becomes visible', async t => {
+  const candidate = { plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) };
+  const goalId = plan.path.goalId;
+  const validate = (value: import('../../src/planning/candidates.ts').PlanCandidate) => Promise.resolve(value);
+  const replay = () => preparedPilotCandidate(dispatch, goalId, () => assert.fail('candidate already visible'), validate);
+  // Interleave the reader immediately after publication, before the writer can clean up.
+  let reads = 0;
+  for (const operation of ['link', 'rename'] as const) {
+    const publish = fs[operation];
+    t.mock.method(fs, operation, async (source: string, destination: string) => {
+      await publish(source, destination);
+      if (destination.endsWith('/candidate.json')) {
+        assert.deepEqual(await replay(), candidate);
+        reads++;
+      }
+    });
+  }
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.deepEqual(await preparedPilotCandidate(dispatch, goalId, () => Promise.resolve(candidate), validate), candidate);
+  assert.equal(reads, 1);
+});
 
 void test('F-01 exports only a durable claim and reuses the same request and worktree', async t => {
   const pilot = fixture(t, 'ordered');

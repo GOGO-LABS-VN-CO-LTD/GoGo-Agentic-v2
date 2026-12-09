@@ -591,6 +591,7 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
   if (table.name === 'scheduler_claims') delete fresh.expires_at;
   let keyBound = false;
   for (const key of table.uniques) {
+    if (key.includes('attempt') && fresh.attempt === null) continue;
     if (key.some(name => canonicalDigest(fresh[name] ?? null) !== canonicalDigest(base[name] ?? null))) continue;
     const name = key.find(column => column !== 'scope_id' && !table.foreignKeys.includes(column) && !ENUMS[`${table.name}.${column}`]);
     if (!name) {
@@ -790,8 +791,8 @@ async function matrixCase(f: Fixture, t: TestContext) {
   const subject = ['scope_id', 'goal_id', 'actor_id', 'principal_id'];
   assert.deepEqual(grants.rows, [
     { table_name: 'pilot_critic_turns', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'slot',
-      'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at'] },
-    { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id'] },
+      'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'] },
+    { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id', 'dispatch_state'] },
     { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'] },
     { table_name: 'pilot_critique_outbox', privilege_type: 'UPDATE', columns: ['delivered_at'] },
     { table_name: 'pilot_critique_runs', privilege_type: 'INSERT', columns: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },

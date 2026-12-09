@@ -545,7 +545,8 @@ async function providerLogin(operatorHome: string, provider: Turn['provider'], c
 }
 
 export type PreparedLaunch = {
-  start(token: EffectFenceToken & { checkLease: (signal: AbortSignal) => Promise<void> }, signal: AbortSignal,
+  start(token: EffectFenceToken & { checkLease: (signal: AbortSignal) => Promise<void>;
+    beforeDispatch?: (signal: AbortSignal) => Promise<void> }, signal: AbortSignal,
     onCanaryReady?: () => void): Promise<{ code: number; output: string; model: string; stderr: string;
       preTurnRefusal?: 'auth'; canaryAttachStopped?: true }>;
   cleanup(): Promise<boolean>;
@@ -1074,6 +1075,8 @@ export class DockerLauncher {
       }
       identityVerified = true;
       await dispatchFence(signal, checkLease);
+      await token.beforeDispatch?.(signal);
+      signal.throwIfAborted();
       update({ phase: 'agent_start_dispatched', agentIdentityVerified: true });
       let ready = false;
       let readyOutput = '';

@@ -547,7 +547,7 @@ async function seedCheckpointAdjustments(db: ConnectionPool, target: GoalPath) {
   }));
 }
 
-export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig) {
+export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig, upgradeLegacyTurns = false) {
   const alias = 'pilot-lifecycle-checkpoint';
   const goalId = 'g5-' + canonicalDigest({ scope: productB, runId: alias });
   const target = { scope: productB, goalId };
@@ -557,7 +557,8 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
   const created = receipt.parse(await succeed([...args, 'create', JSON.stringify({
     ...command, path: target, goal: { ...command.goal, path: target },
   })], config)).event;
-  await migrate(db);
+  if (upgradeLegacyTurns) await applyHistoricalMigrations(db, '0068_run_renewal.sql');
+  else await migrate(db);
   const status = statusReceipt.parse(await succeed([...args, 'status', goalId], config));
   assert.equal(status.goalId, goalId);
   assert.equal(status.legacyPilotRunId, null);
@@ -632,6 +633,14 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig)
     assert.deepEqual(await commit(initial), initial);
     assert.equal((await snapshot()).checkpoints, 2);
     assert.equal((await snapshot()).checkpoint_receipts, 2);
+
+    if (upgradeLegacyTurns) {
+      const beforeUpgrade = await read();
+      await migrate(db);
+      assert.deepEqual(await read(), beforeUpgrade);
+      assert.deepEqual(await commit(next), next);
+      return;
+    }
 
     await seedCheckpointTurns(db, target, plan, disciplines.slice(1));
     await seedCheckpointVerdicts(db, target, plan, disciplines.slice(1));

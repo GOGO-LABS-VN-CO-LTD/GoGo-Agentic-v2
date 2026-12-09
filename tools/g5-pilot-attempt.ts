@@ -18,6 +18,7 @@ import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, verifyG5W
   workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
 import type { G5Manifest, G5WorkerClaims, G5WorkerProof } from '../src/entry/g5-attempt-contracts.ts';
 import { attemptCancellation } from '../src/execution/internal/attempt-cancellation.ts';
+import { PilotTurnInProgress } from '../src/persistence/effects.ts';
 import { readGoalOwner } from '../src/persistence/commands.ts';
 import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
@@ -118,7 +119,7 @@ async function withAttemptLock<T>(directory: string, work: () => Promise<T>) {
   } finally { lock.close(); }
 }
 
-async function writeOnce(directory: string, path: string, value: unknown, serialize = (input: unknown) => JSON.stringify(input) + '\n') {
+async function writeOnce<T>(directory: string, path: string, value: T, serialize = (input: T) => JSON.stringify(input) + '\n') {
   try { await lstat(path); return; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const temporary = path + '.' + randomUUID();
@@ -435,7 +436,7 @@ async function checkHandoffDirectory(settings: Settings, file: string) {
   return path;
 }
 
-// The caller holds the per-Goal advisory lock across prepare and publish.
+// Concurrent callers can assemble the same candidate. Link it atomically after validation.
 export async function preparedPilotCandidate(settings: Settings, goalId: string, build: () => Promise<PlanCandidate>,
   validate: (candidate: PlanCandidate) => Promise<PlanCandidate>) {
   const directory = join(settings.tenantRoot, 'g5-attempts', 'plan-' + canonicalDigest(goalId));
@@ -450,7 +451,13 @@ export async function preparedPilotCandidate(settings: Settings, goalId: string,
   const saved = await read();
   if (saved) return saved;
   const candidate = await build();
-  await writeOnce(directory, path, candidate.canonicalBytes, bytes => String(bytes));
+  // Hold custody only for the atomic file publication. Provider work and validation run outside the lock.
+  try {
+    await withAttemptLock(directory, () => writeOnce(directory, path, candidate.canonicalBytes, bytes => bytes));
+  } catch (error) {
+    if (error instanceof PilotBlocked && error.message === 'attempt_in_progress') throw new PilotTurnInProgress(150);
+    throw error;
+  }
   const recorded = await read();
   requirePilot(recorded?.digest === candidate.digest, 'plan_candidate_custody');
   return recorded;

@@ -11,7 +11,7 @@ import type { UsageInvocation } from '../../src/contracts/usage.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import type { EffectsPolicy } from '../../src/persistence/effects.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { runPilotPlannerActivity } from '../../src/reasoning/activity.ts';
+import { runPilotCriticActivity, runPilotPlannerActivity } from '../../src/reasoning/activity.ts';
 import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
@@ -114,11 +114,11 @@ void test('inventory 114: dispatch query denies an incomplete snapshot and accep
   assert.equal(queries.length, 2);
 });
 
-void test('pilot planner cannot start the provider while Temporal replays past the create receipt', async () => {
+void test('pilot planner cannot start the provider while Temporal replays past the create receipt', async t => {
   const clock = new Date();
   const created: Event = { version: 1, eventId: 'create', commandId: 'create', correlationId: 'create',
     path: { scope: gogo, goalId: planPath.goalId }, kind: 'goal_phase', sequence: 1, scopeEpoch: epoch,
-    occurredAt: clock.toISOString(), reference: evidence };
+    occurredAt: new Date(clock.getTime() - 181_000).toISOString(), reference: evidence };
   const goal = workflowKey('dev', created.path);
   const lineage = '50acd9c5-395e-46d0-b82d-f729ca9356eb';
   const pending = project(created, { kind: 'create' });
@@ -150,10 +150,13 @@ void test('pilot planner cannot start the provider while Temporal replays past t
     issueId: '331', work: { kind: 'planning', planningWorkId: planPath.planId, goalId: planPath.goalId },
     agentRole: 'synthesis', phase: 'plan', traceId: 'trace', correlationId: 'correlation', requested: { provider, model, family },
     route: 'api', billingAccountId: 'pilot', reservedAt: clock.toISOString() };
+  let generation = 0;
+  let allowDispatch = true;
+  let locked = false;
   const rowsFor = (statement: string): Record<string, unknown>[] => {
     if (statement.includes('FROM v2.goal_heads')) return [{ revision: 1, sequence: 1, scope_epoch: epoch, plan_id: null, admission_open: false,
-      workflow_key: goal, workflow_token: token, workflow_lineage: lineage, workflow_phase: 'intake', workflow_sequence: 1 }];
-    if (statement.includes('FROM v2.outbox')) return [{ deadline: new Date(clock.getTime() + 180_000) }];
+      workflow_key: goal, workflow_token: token, workflow_lineage: lineage, workflow_phase: 'intake', workflow_sequence: 1, recovery_generation: generation }];
+    if (statement.includes('FROM v2.outbox')) return [{ deadline: new Date(Date.parse(created.occurredAt) + 180_000) }];
     if (statement.includes('clock_timestamp() AS now')) return [{ now: clock }];
     if (statement.includes('FROM v2.pilot_planning_envelopes')) return [{}];
     if (statement.includes('FROM v2.pilot_planner_turns')) return [];
@@ -163,25 +166,34 @@ void test('pilot planner cannot start the provider while Temporal replays past t
     if (statement.includes('v2.reserve_g3(') || statement.includes('v2.control_grant(')) return [{ allowed: true }];
     if (statement.includes('v2.policy_caller_grants(')) return [{ body: plannerGrant }];
     if (statement.includes('INSERT INTO v2.pilot_planner_turns')) return [{ remaining: 1000 }];
+    if (statement.includes('SELECT v2.lock_g2_window')) return [{ ends_at: new Date(clock.getTime() + 180_000) }];
+    if (statement.includes('UPDATE v2.pilot_planner_turns')) return allowDispatch ? [{}] : [];
     return assert.fail('unexpected planner SQL ' + statement);
   };
   const sql: Sql = { query(statement) {
+    if (statement.includes('FROM v2.goal_heads') && statement.includes('FOR UPDATE')) locked = true;
     const rows = rowsFor(statement);
     return Promise.resolve({ rows, rowCount: rows.length });
   } };
   const gate: EffectsPolicy['gate'] = {
-    authorizeIn: () => Promise.resolve({ epoch: { scopeEpoch: epoch } } as Awaited<ReturnType<EffectsPolicy['gate']['authorizeIn']>>),
+    authorizeIn: () => Promise.resolve({ epoch: { scopeEpoch: epoch }, grant: grantRef(plannerGrant.grantId) } as Awaited<ReturnType<EffectsPolicy['gate']['authorizeIn']>>),
     checkIn: () => Promise.resolve(),
     withAuthorizedIn: (_sql, _operation, _decision, work) => work({} as never),
     requireAuthorizedOperation: () => {},
   };
   let starts = 0;
   const input: Parameters<typeof runPilotPlannerActivity>[0] = {
-    broker: { run: (_context, _request, work) => work(sql) },
+    broker: { async run(_context, _request, work) {
+      try { return await work(sql); }
+      finally { locked = false; }
+    } },
     policy: { gate, grant: () => Promise.resolve(grantRef(plannerGrant.grantId)) },
     context: authenticate('worker'), path: planPath, taskId: taskPath.taskId,
     revision: 1, envelopeDigest: hash, manifestDigest: hash, invocation, window: 'pilot', signal: new AbortController().signal,
-    check: head => fence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!),
+    check: head => {
+      assert.equal(locked, false, 'Temporal query must run outside the Goal lock');
+      return fence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!);
+    },
     recheck: () => Promise.resolve(),
   };
   const run = () => runPilotPlannerActivity(input, () => {
@@ -192,8 +204,58 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   await assert.rejects(run(), /pilot_planning_fence/u);
   assert.equal(starts, 0);
   reply = fresh;
+  allowDispatch = false;
+  await assert.rejects(run(), /pilot_planning_deadline/u);
+  assert.equal(starts, 0, 'An expired persisted lease or window cannot launch');
+  allowDispatch = true;
+  await assert.rejects(runPilotPlannerActivity({ ...input, async check(head) {
+    const allowed = await input.check(head);
+    generation++;
+    return allowed;
+  } }, () => assert.fail('A new recovery generation fenced this grant'), 'test prompt'), /pilot_planning_fence/u);
   await assert.rejects(run(), /fixture provider started/u);
   assert.equal(starts, 1);
+
+  await t.test('#381 final critic evidence refusal precedes dispatch, lost dispatch acknowledgement remains unknown', async () => {
+    const route = ROUTES.challenger;
+    const tool = launcherTool(route.provider);
+    const capability = { ...registered.capability, capabilityId: tool.capabilityId,
+      resource: { ...registered.capability.resource, resourceId: tool.manifestId } };
+    const criticManifest = { ...registered, manifestId: tool.manifestId, destination: tool.destination, capability };
+    const criticGrant = grant(worker, capability, plannerGrant.grantId);
+    const criticInvocation: UsageInvocation = { ...invocation, agentRole: 'challenger', phase: 'critique', route: route.ledger,
+      requested: { provider: route.provider, model: route.model, family: route.family } };
+    for (const evidenceAllowed of [false, true]) {
+      const failure = new Error(evidenceAllowed ? 'dispatch_ack_lost' : 'evidence_denied');
+      let atLaunch = false;
+      let dispatchWrites = 0;
+      const criticSql: Sql = { async query(statement, parameters) {
+        if (statement.includes('UPDATE v2.pilot_critic_turns')) { dispatchWrites++; throw failure; }
+        const rows = statement.includes('FROM v2.tool_manifests') ? [{ body: criticManifest, digest: canonicalDigest(criticManifest) }]
+          : statement.includes('v2.policy_caller_grants(') ? [{ body: criticGrant }]
+          : statement.includes('FROM v2.usage_reservations') ? [{ body: criticInvocation }]
+          : statement.includes('FROM v2.pilot_critique_runs') || statement.startsWith('SELECT 1 FROM v2.pilot_critic_turns') ? [{}]
+          : statement.includes('FROM v2.pilot_critic_turns') ? []
+          : statement.includes('INSERT INTO v2.pilot_critic_turns') ? [{ remaining: 1000 }] : undefined;
+        return rows ? { rows, rowCount: rows.length } : await sql.query(statement, parameters);
+      } };
+      const result = await runPilotCriticActivity({ ...input, invocation: criticInvocation,
+        broker: { async run(_context, _request, work) { try { return await work(criticSql); } finally { locked = false; } } },
+        beforeStart: () => atLaunch && !evidenceAllowed ? Promise.reject(failure) : Promise.resolve(),
+      }, { slot: 'ba', turnId: hash, planDigest: hash, requestDigest: hash }, {
+        async start(fence, signal) {
+          atLaunch = true;
+          await fence.beforeDispatch!(signal);
+          return assert.fail('provider must not start');
+        },
+        cleanup: () => Promise.resolve(true), didStart: () => false,
+      }, () => Promise.resolve());
+      assert.equal(result.error, failure);
+      assert.equal(dispatchWrites, Number(evidenceAllowed));
+      if (evidenceAllowed) assert.equal(result.observation, undefined);
+      else assert.partialDeepStrictEqual(result.observation, { neverStarted: true, startFenceDenied: true, output: null });
+    }
+  });
 });
 
 void test('inventory 115: parked visibility skips malformed rows before querying', async () => {

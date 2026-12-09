@@ -668,6 +668,18 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
     owner: owner.context.principal.subject, worker: worker.context.principal.subject };
 }
 
+export function pilotDispatchPools(open: (dsn: string, max: number) => ConnectionPool) {
+  const pools = new Map<string, ConnectionPool>();
+  return (dsn: string, max: number) => {
+    const key = JSON.stringify([dsn, max]);
+    const existing = pools.get(key);
+    if (existing) return existing;
+    const pool = open(dsn, max);
+    pools.set(key, pool);
+    return pool;
+  };
+}
+
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
   const loopbackReadback = args[0] === '--test-loopback-readback';
   if (loopbackReadback) args = args.slice(1);
@@ -729,6 +741,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     if (command !== 'commission') {
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
+      const dispatchPool = command === 'prepare' ? pilotDispatchPools(pool) : pool;
       const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
         if (name === 'control') {
           requireCheck(config.database.control, 'control_dsn');
@@ -736,7 +749,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         }
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
-        return pool(url.href, max);
+        return dispatchPool(url.href, max);
       });
       return await runPilotDispatch(config, {
         resolve: identityResolver(config, app, journal, observer), journal, observer,

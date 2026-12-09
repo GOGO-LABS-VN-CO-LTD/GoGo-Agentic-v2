@@ -207,8 +207,8 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
       workflow_lineage: '11111111-1111-4111-8111-111111111111', workflow_token: hash,
     }];
     else if (statement.includes('FROM v2.outbox')) rows = [{ deadline: new Date(Date.now() + 60_000) }];
-    else if (statement.includes('clock_timestamp')) rows = [{ now: new Date() }];
     else if (statement.includes('FROM v2.pilot_planner_turns')) rows = [];
+    else if (statement.includes('clock_timestamp')) rows = [{ now: new Date() }];
     else if (statement.includes('INSERT INTO v2.usage_reservations')) invocation = args?.[8];
     else if (statement.includes('SELECT body FROM v2.usage_reservations')) rows = [{ body: invocation }];
     else if (statement.includes('INSERT INTO v2.usage_ledger')) return Promise.resolve({ rows, rowCount: 1 });

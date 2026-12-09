@@ -75,6 +75,7 @@ export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
 const caseLabels = {
+  'integration-postgres-a': ['#381 pilot checkpoint keeps legacy turn refs through attempt migration'],
   'integration-postgres-b': [
     ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
       .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
@@ -90,7 +91,7 @@ const caseLabels = {
     '#244 Temporal schema resume and frontend readiness',
     'owner cancellation immediately after the first workflow projection reaches cancelled',
   ],
-  [temporalPilotSlot]: temporalPilotCases,
+  [temporalPilotSlot]: [...temporalPilotCases],
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],

@@ -6,12 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { temporalPilotCases, temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
 const guestSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-launcher', 'integration-g5-stop'];
-const daemonSlots = ['integration-temporal-lifecycle', 'integration-temporal-workflow',
+const daemonSlots = ['integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
 void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
@@ -170,8 +171,9 @@ if (args[0] === 'run' && gate) {
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
     'await t.test(' + JSON.stringify(i === 0 ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i) + ', () => {});').join('');
-  const source = 'const {test} = require("node:test"); test(' + JSON.stringify(gate.title) +
-    ', async t => {' + cases + '});';
+  const source = 'const {test} = require("node:test");' + (gate.slot === ${JSON.stringify(temporalPilotSlot)}
+    ? ${JSON.stringify(temporalPilotCases)}.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
+    : 'test(' + JSON.stringify(gate.title) + ', async t => {' + cases + '});');
   process.stdout.write(execFileSync(process.execPath, ['--test-reporter=tap', '-e', source], {
     env: { PATH: process.env.PATH }
   }));
@@ -305,13 +307,13 @@ if (args[0] === 'stat') {
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full ten-slot TA roster with four pinned offline VM callers', () => {
+  await t.test('guest-like runs the full eleven-slot TA roster with four pinned offline VM callers', () => {
     const result = run('full', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 10);
+    assert.equal(roster.length, 11);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
@@ -328,7 +330,7 @@ if (args[0] === 'stat') {
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 10\/10 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 11\/11 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -434,7 +436,7 @@ if (args[0] === 'stat') {
     assert.deepEqual(readdirSync(temp), []);
   });
 
-  await t.test('the five daemon slots keep their Docker mounts', () => {
+  await t.test('the six daemon slots keep their Docker mounts', () => {
     const assertDockerMounts = (stdout: string) => {
       const slots = slotArgs(stdout).filter(({ slot }) => slot.startsWith('integration-'));
       assert.deepEqual(slots.map(({ slot }) => slot), daemonSlots);

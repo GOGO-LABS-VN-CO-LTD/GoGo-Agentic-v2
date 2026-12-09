@@ -1892,7 +1892,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, keys)).rows, [{ task_id: prepared.taskPath.taskId,
         plan_digest: card.planDigest, scope_epoch: prepared.scopeEpoch, approval_id: approvalId, request_id: requestId }]);
       const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-      t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-lifecycle:it', verdict: '#245 dispatch passed',
+      t.diagnostic(JSON.stringify({ sha, command: 'npm run test:temporal-pilot:it', verdict: '#245 dispatch passed',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
       await t.test(unsafeDiff ? 'F-06 execution denies a path outside the exported manifest'
@@ -2388,7 +2388,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       grantIds.map(target_id => ({ kind: 'revoke_grant', target_id })));
       await assert.rejects(awaitClaim(latestAttempt), /BLOCKED dispatch\/repository/u);
       t.diagnostic(JSON.stringify({ sha: process.env.CANDIDATE_SHA ?? null, baseSha,
-        command: 'npm run test:temporal-lifecycle:it', verdict: 'PASS-after',
+        command: 'npm run test:temporal-pilot:it', verdict: 'PASS-after',
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
     } finally { await Promise.all([app.end(), observer.end()]); }

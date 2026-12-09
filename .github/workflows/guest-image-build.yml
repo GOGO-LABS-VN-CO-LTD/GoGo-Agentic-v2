@@ -35,7 +35,7 @@ jobs:
     # so the environment sits here and its secrets are referenced only by the upload step's env.
     environment: guest-image-publish
     # Budget: setup + apt 5, inputs 15, build VM 50, convert 10, upload + public check 15.
-    # SBOMs + Grype (25 min) overlap acceptance (10 slots x 21 min), for 305 of 310 min total.
+    # SBOMs + Grype (25 min) overlap acceptance (11 slots x 18 min + 17 min shared host), for 310 min total.
     timeout-minutes: 310
     env:
       BUILD_VM_TIMEOUT_MINUTES: '50'

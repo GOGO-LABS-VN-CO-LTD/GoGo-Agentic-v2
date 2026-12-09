@@ -8,6 +8,8 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
+import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotTap } from './temporal-tap-fixtures.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -443,7 +445,9 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
       if (ok) {
         const observation = gate.kind === 'check'
           ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
-          : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
+          : gate.slot === temporalPilotSlot
+            ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap())
+            : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
             requiredCase: gate.requiredCase };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({

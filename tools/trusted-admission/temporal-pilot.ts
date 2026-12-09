@@ -1,0 +1,60 @@
+import { readFileSync } from 'node:fs';
+
+export const temporalPilotSlot = 'integration-temporal-pilot';
+export const temporalPilotCases = [
+  '#245 G5 approved pilot task reaches durable dispatchability',
+  '#327 production dispatch preload keeps the off-host attempt bound through replay',
+  '#382 Temporal replacement worker recovers claim and custody receipts',
+  '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
+  'F-06 G5 exported manifest denies out-of-scope workload changes',
+  'G5 worker proof is denied on an upgraded deployment before explicit commission',
+  ...[
+    'prepare binds a loopback planner settlement before critique',
+    'Owner approval rejects a revoked planner grant snapshot',
+    'restart retains an ambiguous planner reservation without a second call',
+    'rejects a different served model before candidate custody',
+    'credential and switch refusals happen before provider start',
+    'restart settles a retained authenticated planner response once',
+  ].map(name => `#331 G5 ${name}`),
+  ...[
+    'closed', 'pass', 'wrong-model', 'lost', 'busy', 'grant', 'evidence', 'kill', 'objection', 'publish',
+    'deadline', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
+  ].map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
+] as const;
+
+export function observeTemporalPilot(tap: string, minimum: number) {
+  const invalid = 'Temporal pilot TAP did not report every expected top-level case exactly once';
+  const remaining = new Set<string>(temporalPilotCases);
+  const lines = tap.split(/\r?\n/);
+  const results = lines.filter(line => /^(?:ok|not ok) \d+ - /.test(line));
+  const expected = temporalPilotCases.length;
+  if (minimum !== expected || results.length !== expected) throw new Error(invalid);
+  for (const [index, line] of results.entries()) {
+    const prefix = `ok ${index + 1} - `;
+    if (!line.startsWith(prefix) || !remaining.delete(line.slice(prefix.length).replaceAll('\\#', '#'))) {
+      throw new Error(invalid);
+    }
+  }
+  const plans = lines.filter(line => /^1\.\./.test(line));
+  if (plans.length !== 1 || plans[0] !== `1..${expected}`) throw new Error(invalid);
+
+  const summary = (field: string) => {
+    const matches = lines.filter(line => line.startsWith(`# ${field} `));
+    const count = matches.length === 1 ? matches[0]?.slice(field.length + 3) : undefined;
+    return count !== undefined && /^\d+$/.test(count) ? Number(count) : NaN;
+  };
+  // Pilot parents may run subtests. Their summary counts are separate from the top-level roster.
+  const tests = summary('tests');
+  if (!Number.isSafeInteger(tests) || tests < expected || summary('pass') !== tests ||
+      ['fail', 'cancelled', 'skipped', 'todo'].some(field => summary(field) !== 0)) {
+    throw new Error('Temporal pilot TAP summary is missing or inconsistent');
+  }
+  return { tests, directPassed: results.length, failed: 0, skipped: 0, todo: 0 };
+}
+
+if (import.meta.main) {
+  const [file, minimum] = process.argv.slice(2);
+  if (!file || !minimum) throw new Error('Usage: temporal-pilot.ts <tap-log> <minimum>');
+  const { directPassed } = observeTemporalPilot(readFileSync(file, 'utf8'), Number(minimum));
+  console.log(`Temporal pilot cases passed: ${directPassed}`);
+}

@@ -1,4 +1,5 @@
 import { appendFileSync } from 'node:fs';
+import { temporalPilotSlot } from './trusted-admission/temporal-pilot.ts';
 
 const temporalGate = 'Temporal integration';
 
@@ -28,7 +29,16 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
-    minimum: 29,
+    minimum: 39,
+    runner: 'blacksmith',
+  },
+  {
+    name: temporalPilotSlot,
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:temporal-pilot:it',
+    title: 'Temporal G5 pilot',
+    minimum: 27,
     runner: 'blacksmith',
   },
   {

@@ -8,6 +8,8 @@ import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
 
 // GOGO-82 PR 3 self-acceptance: the freshly built image runs every roster slot on develop HEAD through the
 // same runGuest + guestResult path as admission. Only the download is replaced by a link to the local file.
+export const acceptanceHostTimeout = 17 * 60_000;
+
 type Gate = Policy['roster'][number];
 type RunGuest = (image: GuestImage, input: GuestInput, host?: GuestHost) => { status: string; tap: string };
 
@@ -59,12 +61,13 @@ export function acceptImage(
   { image, input, roster, host, run = runGuest, now = () => Date.now() }:
   { image: GuestImage; input: Omit<GuestInput, 'script'>; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
 ): SlotResult[] {
+  const acceptanceHost = { ...host, hostBudget: { remainingMs: acceptanceHostTimeout } };
   return roster.map(gate => {
     const started = now();
     let tap: string | undefined;
     let status: string | undefined;
     try {
-      const result = run(image, { ...input, script: gate.script }, host);
+      const result = run(image, { ...input, script: gate.script }, acceptanceHost);
       tap = result.tap;
       status = result.status;
       guestResult(input.head, gate, result.status, result.tap);

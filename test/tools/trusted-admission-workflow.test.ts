@@ -837,7 +837,7 @@ async function appExpiryFixture(t: TestContext) {
   };
   const owner = approvalPolicy.ownerIds![0]!;
   await approve(ctx, receipt.binding, { candidate_sha: sha, scope: 'full', proposed_digest: proposed,
-    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '3' }, owner,
+    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '6' }, owner,
   { runId: 700, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner,
     senderId: owner, actor: 'owner', triggeringActor: 'owner' });
   await withLock(ctx, 'publish', receipt.controllerArtifact, held => publish(ctx, held, receipt));
@@ -1662,6 +1662,29 @@ void test('TAS4-F-04 the publisher job starts only for its own producers, a merg
   }
   assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
   assert.equal(starts(completed(executor, title, 'skipped')), false, 'bound executor skipped');
+});
+
+void test('#412 master push uses a secret-free signal and the protected publisher job', () => {
+  const signal = parse(workflowText('master-signal')) as {
+    name: string; on: unknown; permissions: unknown; jobs: Record<string, unknown>;
+  };
+  assert.deepEqual(signal.on, { push: { branches: ['master'] } });
+  assert.deepEqual(signal.permissions, {});
+  assert.deepEqual(signal.jobs, { signal: { 'runs-on': 'ubuntu-24.04', steps: [{ run: 'true' }] } });
+  const publish = workflowText('publish');
+  const triggers = parse(publish) as { on: { workflow_run: { workflows: string[]; types: string[] } } };
+  assert.ok(triggers.on.workflow_run.workflows.includes(signal.name));
+  assert.deepEqual(triggers.on.workflow_run.types, ['completed']);
+  const starts = jobCondition(publish, 'publish');
+  const workflow_run = { path: '.github/workflows/trusted-admission-master-signal.yml@refs/heads/master',
+    event: 'push', head_branch: 'master', repository: { id: 819 }, head_repository: { id: 819 } };
+  const context = { repository_id: 819, ref: 'refs/heads/develop', event_name: 'workflow_run' };
+  assert.equal(starts({ ...context, event: { action: 'completed', workflow_run } }), true);
+  for (const different of [{ event: 'workflow_dispatch' }, { head_branch: 'develop' },
+    { repository: { id: 1 } }, { head_repository: { id: 1 } }, { path: workflow_run.path + '/other' }]) {
+    assert.equal(starts({ ...context, event: { action: 'completed', workflow_run: { ...workflow_run, ...different } } }), false);
+  }
+  assert.equal(starts({ ...context, ref: 'refs/heads/master', event: { action: 'completed', workflow_run } }), false);
 });
 
 void test('Fable240 F-03 a secret-free job reports failed, skipped and cancelled scheduled publishes', t => {

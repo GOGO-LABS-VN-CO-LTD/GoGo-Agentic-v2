@@ -329,7 +329,8 @@ export function stillValid(
     return { valid: false, reason: 'protected policy changed' };
   }
   if (!decision.approval) return { valid: true, reason: 'policy unchanged' };
-  if (!decision.invalidateBy || now.getTime() >= Date.parse(decision.invalidateBy)) {
+  const currentDeadline = Date.parse(decision.approval.expiresAt) - policy.invalidateMarginMinutes * 60_000;
+  if (!decision.invalidateBy || now.getTime() >= Math.min(Date.parse(decision.invalidateBy), currentDeadline)) {
     return { valid: false, reason: 'approval deadline reached' };
   }
   const subject = { repositoryId: decision.repositoryId, target: decision.target, candidateSha: decision.candidateSha };

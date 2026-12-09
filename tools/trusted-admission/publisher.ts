@@ -542,25 +542,34 @@ export function approvalFor(
 export function approve(ctx: Ctx, evaluation: Evaluation, input: z.input<typeof approveInputSchema>,
   approverId: number, dispatch: Dispatch, verify?: (executor: Attempt) => Promise<Receipt>) {
   const parsed = approveInputSchema.parse(input);
-  const record = async (entries: Entry[]) => {
+  const record = async (entries: Entry[], beforeAppend?: (effectiveId: string) => Promise<Decision | null>) => {
     const previous = latestApproval(entries, parsed.kind)?.approvalId ?? null;
     const proposed = approvalFor(evaluation, parsed, ctx.policy, ctx.subject, approverId, dispatch, ctx.now(), previous);
     const existing = entries.find((e): e is Approval => e.type === 'approval' && e.approvalId === proposed.approvalId);
     // A replay keeps the original issuance and chain link. append verifies the complete content.
     const approval = existing ? approvalFor(evaluation, parsed, ctx.policy, ctx.subject, approverId,
       dispatch, new Date(existing.issuedAt), existing.supersedes) : proposed;
+    const lowered = await beforeAppend?.(existing ? previous ?? approval.approvalId : approval.approvalId);
     await append(ctx, approval);
     report('approval recorded:', { approvalId: approval.approvalId, expiresAt: approval.expiresAt });
+    return lowered ?? null;
   };
   // GitHub serializes every publisher dispatch in one workflow concurrency group. Brain approval
   // deliberately bypasses the canonical writer queue so neither success nor recovery can mutate
   // the branch-protection check.
   if (parsed.kind === 'brain-real') return ledger(ctx).then(async entries => { await record(entries); return null; });
   return withLock(ctx, 'approve', null, async held => {
+    await ctx.fresh();
     const entries = await ledger(ctx);
-    await record(entries);
+    const lowered = await record(entries, async effectiveId => {
+      const { canonical } = await canonicalChecks(ctx);
+      const supersedesGreen = canonical.some(({ run, decision }) => run.conclusion === 'success' &&
+        (!decision || (decision.approval && decision.approval.approvalId !== effectiveId)));
+      // A crash after the ledger write must not leave success backed by the obsolete approval.
+      return supersedesGreen ? lower(ctx, 'approval superseded') : null;
+    });
     const executor = held.history.latestExecutor;
-    if (!executor) return null;
+    if (!executor) return lowered;
     if (!verify) throw new Error('CI policy approval requires receipt verification');
     return publish(ctx, held, await verify(executor));
   });
@@ -634,7 +643,9 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
 
 type SweepState = { result: 'kept' | 'absent' } | { result: 'lowered'; reason: string };
 
-async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<SweepState> {
+type SweepBinding = string | ((decision: Decision) => Promise<string | null>);
+
+async function inspectSweep(ctx: Ctx, activePolicyDigest: string, binding?: SweepBinding): Promise<SweepState> {
   const { canonical } = await canonicalChecks(ctx);
   const [current] = canonical;
   if (!current) return { result: 'absent' };
@@ -653,18 +664,22 @@ async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
   const { run, decision } = current;
   const waitingForReview = run.status === 'queued' && run.conclusion === null && decision.reason === draftPending;
   if (!decision.admit && (run.conclusion === 'failure' || waitingForReview)) return { result: 'kept' };
-  if (currentBase && decision.evaluation?.baseSha !== currentBase) {
-    return { result: 'lowered', reason: 'protected target tip moved' };
-  }
+  const bindingFailure = typeof binding === 'function' ? await binding(decision)
+    : binding && decision.evaluation?.baseSha !== binding ? 'protected target tip moved' : null;
+  if (bindingFailure) return { result: 'lowered', reason: bindingFailure };
   const entries = await ledger(ctx).catch(() => null);
   const check = entries ? stillValid(decision, entries, ctx.policy, activePolicyDigest, ctx.now()) : null;
-  if (check?.valid && run.conclusion === 'success') return { result: 'kept' };
+  if (check?.valid && run.conclusion === 'success') {
+    const back = await ctx.checks.get(run.id);
+    if (matchesCanonicalReadBack(expectedRun(ctx, run.id, decision), back)) return { result: 'kept' };
+    return ambiguous;
+  }
   return { result: 'lowered', reason: check?.reason ?? 'unreadable approval ledger' };
 }
 
 /** Recheck the canonical decision under the writer lock before lowering it. */
-export async function sweep(ctx: Ctx, activePolicyDigest: string, currentBase?: string): Promise<SweepState['result']> {
-  const inspect = () => inspectSweep(ctx, activePolicyDigest, currentBase);
+export async function sweep(ctx: Ctx, activePolicyDigest: string, binding?: SweepBinding): Promise<SweepState['result']> {
+  const inspect = () => inspectSweep(ctx, activePolicyDigest, binding);
   const preview = await inspect().then(state => ({ state }), (error: unknown) => ({ error }));
   // An interrupted writer still requires fail-closed recovery, even if the canonical looks valid.
   if ('state' in preview && preview.state.result !== 'lowered' &&
@@ -698,10 +713,8 @@ const executorPath = '.github/workflows/trusted-admission-executor.yml';
 
 /**
  * Targets whose open PRs an invalidation event re-judges, or null for any other event.
- * A push runs the pushed ref's own YAML, so no develop workflow hears a master push. A PR merged
- * into master is heard instead (pull_request_target closed runs the default branch's YAML), and a
- * recurring schedule covers a tip that moved any other way. The payload only routes: the sweep reads
- * the master tip from GitHub.
+ * Master push signals use workflow_run and require separate producer authentication.
+ * A merged PR also wakes the writer via the default branch's pull_request_target workflow.
  */
 export function sweepTargets(eventName: string | undefined, event: unknown, repositoryId: number): Subject['target'][] | null {
   if (eventName === 'push' || eventName === 'schedule') return ['develop', 'master'];
@@ -798,15 +811,6 @@ export async function publisherDeadline(gh: Pick<GitHub, 'json'>, runId: number,
   return Date.parse(startedAt) + jobTimeoutMinutes * 60_000;
 }
 
-export async function shouldSweep(gh: Pick<GitHub, 'context' | 'json'>, revision: string, pause: (ms: number) => Promise<void>) {
-  return retryRead(async () => {
-    const tip = await control.currentDevelop(gh);
-    if (tip === revision) return true;
-    z.object({ status: z.literal('ahead') }).parse(await gh.json(`compare/${revision}...${tip}`));
-    return false;
-  }, pause);
-}
-
 const retryReadReserveMs = 30_000;
 
 async function retryRead<T>(read: () => Promise<T>, pause: (ms: number) => Promise<void>,
@@ -884,21 +888,42 @@ export async function main(appKey: string) {
       console.error('Admission sweep error:', JSON.stringify({ target: branch, pullRequest, reason }));
     };
     const sweepBranch = async (branch: Subject['target']) => {
-      // Each target sweep verifies the protected develop tip before reading policy.
-      if (!await shouldSweep(gh, revision, sleep)) {
-        report('develop moved; the run for the newer tip sweeps:', { revision });
-        return;
-      }
-      const active = policyDigestAt(process.cwd(), revision);
-      const base = branch === 'develop' ? revision : await control.currentTarget(gh, branch);
+      // A queued run may start after a newer push, even if that push never produced its own run.
+      const developTip = await retryRead(() => control.currentDevelop(gh), sleep);
+      const active = developTip === revision ? { policy, digest: policyDigestAt(process.cwd(), revision) }
+        : control.protectedSweepPolicy(developTip);
+      if (active.policy.appId !== policy.appId) throw new Error('Protected App pin moved during sweep');
       for (let page = 1; page <= 10; page++) {
         const pulls = z.array(z.object({ number: z.number().int().positive(), head: z.object({ sha }) }))
           .parse(await gh.json(`pulls?state=open&base=${branch}&per_page=100&page=${page}`));
         for (const pull of pulls) {
           try {
-            const ctx = ctxFor(pull.head.sha, branch, pull.number);
+            const ctx = { ...ctxFor(pull.head.sha, branch, pull.number), policy: active.policy };
+            const binding = async ({ evaluation, pullRequest }: Decision) => {
+              if (!evaluation || !pullRequest) return 'canonical decision is missing its PR binding';
+              const readTips = async () => {
+                const develop = await control.currentDevelop(gh);
+                return { develop, base: branch === 'develop' ? develop : await control.currentTarget(gh, branch) };
+              };
+              try {
+                const { develop, base } = await readTips();
+                if (develop !== developTip) return 'protected develop moved during sweep';
+                const prHead = () => control.currentPR(gh, pullRequest, branch, true);
+                if (await prHead() !== ctx.subject.candidateSha) return 'PR binding moved';
+                if ((evaluation.baseSha !== base || evaluation.policySha !== develop) &&
+                    (evaluation.policyDigest !== active.digest ||
+                      !control.canKeepMovedBinding(evaluation, pullRequest, base, develop))) {
+                  return evaluation.baseSha !== base ? 'protected target tip moved' : 'protected policy moved';
+                }
+                const current = await readTips();
+                return current.base === base && current.develop === develop && await prHead() === ctx.subject.candidateSha
+                  ? null : 'PR binding moved during sweep';
+              } catch {
+                return 'PR or protected target binding could not be confirmed';
+              }
+            };
             if (shadow) report('shadow sweep:', ctx.subject);
-            else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active, base) });
+            else report('sweep:', { ...ctx.subject, result: await sweep(ctx, active.digest, binding) });
           } catch (error) {
             recordFailure(branch, error, pull.number);
           }
@@ -925,6 +950,11 @@ export async function main(appKey: string) {
   }
   if (eventName === 'workflow_run') {
     const run = z.object({ action: z.literal('completed'), workflow_run: runSchema }).parse(event).workflow_run;
+    if (control.isMasterSignal(run.path)) {
+      await control.requireMasterSignal(gh, run);
+      await sweepBranches(['master']);
+      return;
+    }
     if (run.path !== executorPath && !run.path.startsWith(`${executorPath}@`) &&
         run.path !== controllerPath && !run.path.startsWith(`${controllerPath}@`)) {
       throw new Error('Unsupported workflow_run producer');

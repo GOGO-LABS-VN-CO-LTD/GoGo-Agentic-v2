@@ -256,12 +256,30 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
 });
 
 type FakeArtifacts = Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }>;
-function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts) {
+function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts,
+  jobsSequence?: { url: string; snapshots: unknown[] }) {
   const preload = join(dir, 'fake-api.mjs');
   writeFileSync(preload, `import { GitHub } from ${JSON.stringify(import.meta.resolve('../../tools/trusted-admission/github.ts'))};
 const responses = ${JSON.stringify(responses)};
+const sequence = ${JSON.stringify(jobsSequence)};
+let reads = 0;
+if (sequence) {
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if ([1000, 2000, 4000, 8000].includes(ms)) {
+      process.stderr.write('jobs pause ' + ms + '\\n');
+      return timeout(callback, 0, ...args);
+    }
+    return timeout(callback, ms, ...args);
+  };
+}
 globalThis.fetch = async input => {
   const url = String(input);
+  if (url === sequence?.url) {
+    const snapshot = sequence.snapshots[Math.min(reads++, sequence.snapshots.length - 1)];
+    process.stderr.write('jobs read\\n');
+    return Response.json(snapshot);
+  }
   if (!(url in responses)) throw new Error('offline ' + url);
   return Response.json(responses[url]);
 };
@@ -323,9 +341,9 @@ function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
   const eventFile = join(dir, 'event.json');
   const artifacts: FakeArtifacts = {};
   function control(command: 'prepare' | 'collect' | 'observe' | 'e2e', event: unknown, runId: number,
-    extraEnv: NodeJS.ProcessEnv = {}) {
+    extraEnv: NodeJS.ProcessEnv = {}, jobsSequence?: Parameters<typeof fakeApiPreload>[3]) {
     writeFileSync(eventFile, JSON.stringify(event));
-    const preload = fakeApiPreload(dir, responses, artifacts);
+    const preload = fakeApiPreload(dir, responses, artifacts, jobsSequence);
     const file = { prepare: 'controller', collect: 'executor', observe: 'observe', e2e: 'e2e' }[command];
     const out = mkdtempSync(join(dir, command));
     const args = command === 'e2e' ? ['e2e.ts', out] : ['control.ts', command, out];
@@ -392,7 +410,7 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     responses[`${api}/actions/runs/${run.id}`] = run;
     responses[`${api}/actions/workflows/${basename(run.path)}`] = { id: run.workflow_id, path: run.path, state: 'active' };
   }
-  const jobs = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
+  const jobs: Job[] = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
     ...job(500 + i, 700 + i), name, run_id: executor.id, head_sha: revision,
     steps: name === 'Admission / v2' ? suiteSteps(blacksmithSuite) : [],
   }));
@@ -403,10 +421,34 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     slot: 'v2', checkRunId: 701, measuredSha: candidate,
     observation: { kind: 'check', script: 'check', checkPassed: true, buildPassed: true },
   }));
-  const collected = control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
-    ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+  const collect = (snapshots: { total_count: number; jobs: typeof jobs }[]) =>
+    control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
+      ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+    }, { url: `${api}/actions/runs/${executor.id}/attempts/1/jobs?per_page=100&page=1`, snapshots });
+  const suite = jobs[1]!;
+  const gate = suite.steps.find(step => step.name === 'Admission host gate')!;
+  const snapshot = (updated: typeof suite, count = jobs.length) => ({
+    total_count: count, jobs: [jobs[0]!, updated, ...jobs.slice(2), ...(count > jobs.length ? [updated] : [])],
   });
+  const pending = snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, status: 'in_progress', conclusion: null } : step) });
+  const collected = collect([pending, snapshot(suite)]);
   assert.equal(collected.status, 0, collected.stderr);
+  assert.equal(collected.stderr.trim(), 'jobs read\njobs pause 1000\njobs read');
+  for (const [invalid, reads, error] of [
+    [pending, 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.filter(step => step !== gate) }), 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, conclusion: 'skipped' } : step) }), 1,
+      /Missing successful host gate/],
+    [snapshot({ ...suite, name: 'Admission / another-slot' }), 1, /artifact binding mismatch/],
+    [snapshot({ ...suite, run_attempt: 2 }), 1, /foreign/],
+    [snapshot(suite, jobs.length + 1), 1, /Duplicate executor jobs/],
+  ] as const) {
+    const rejected = collect([invalid]);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr, error);
+    assert.equal(rejected.stderr.match(/jobs read/g)?.length, reads);
+    assert.throws(() => readFileSync(rejected.manifestFile), /ENOENT/);
+  }
   const receiptText = readFileSync(collected.manifestFile, 'utf8');
   const receipt = JSON.parse(receiptText) as ResultManifest;
   assert.deepEqual(receipt.proofs.map(({ slot, gateStep }) => ({ slot, gateStep })), [{ slot: 'v2', gateStep: 6 }]);
@@ -1022,6 +1064,8 @@ void test('#281 fail-fast is enabled for the executor suite matrix', () => {
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
+  assert.equal(all.length, 12);
+  assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.
   for (const missing of all) {
@@ -1561,6 +1605,9 @@ void test('#137 completion of a skipped controller cannot start executor, observ
       const parent = completed('controller', name);
       assert.equal(plan(parent), startsPlan, name);
       assert.equal(publish(parent), marksPending, name);
+      if (prefix !== 'admission-request') {
+        assert.equal(publish(completed('controller', name, 'skipped')), marksPending, name);
+      }
       const child = completed('executor', runName(executorText, parent));
       assert.equal(child.event.workflow_run.display_title, startsPlan ? 'admission-executor/123/1' : 'Trusted admission executor skipped');
       assert.equal(observe(child), startsPlan, name);
@@ -1579,24 +1626,42 @@ void test('#137 completion of a skipped controller cannot start executor, observ
 void test('TAS4-F-04 the publisher job starts only for its own producers, a merged master PR, push, schedule and dispatch', () => {
   const starts = jobCondition(workflowText('publish'), 'publish');
   const develop = 'refs/heads/develop';
-  const completed = (path: string) => ({ ref: develop, event_name: 'workflow_run', event: { workflow_run: { path } } });
-  const closed = (merged: unknown) => ({ ref: develop, event_name: 'pull_request_target', event: { pull_request: { merged } } });
+  const completed = (path: string, display_title: string, conclusion: string) => ({
+    ref: develop, event_name: 'workflow_run', event: { action: 'completed', workflow_run: { path, display_title, conclusion } },
+  });
+  const closed = (merged: boolean) => ({
+    ref: develop, event_name: 'pull_request_target', event: { action: 'closed', pull_request: { merged, base: { ref: 'master' } } },
+  });
   const flows = '.github/workflows';
-  assert.equal(starts(completed(`${flows}/trusted-admission-controller.yml`)), true);
-  assert.equal(starts(completed(`${flows}/trusted-admission-executor.yml@refs/heads/develop`)), true);
+  const controller = `${flows}/trusted-admission-controller.yml`;
+  const executor = `${flows}/trusted-admission-executor.yml@refs/heads/develop`;
+  const title = 'admission-executor/123/1';
+  assert.equal(starts(completed(controller, `admission-request/103/${sha}`, 'success')), true);
+  for (const conclusion of ['success', 'failure', 'cancelled', 'timed_out']) {
+    assert.equal(starts(completed(executor, title, conclusion)), true, `bound executor ${conclusion}`);
+  }
+  for (const conclusion of ['success', 'skipped', 'cancelled']) {
+    assert.equal(starts(completed(executor, 'Trusted admission executor skipped', conclusion)), false, `unbound executor ${conclusion}`);
+  }
   for (const foreign of [`${flows}/ci.yml`, `${flows}/trusted-admission-observe.yml`, `${flows}/trusted-admission-e2e.yml`,
     `x/${flows}/trusted-admission-executor.yml`, '']) {
-    assert.equal(starts(completed(foreign)), false, foreign);
+    assert.equal(starts(completed(foreign, title, 'success')), false, foreign);
   }
   assert.equal(starts({ ref: develop, event_name: 'workflow_run', event: {} }), false);
   assert.equal(starts(closed(true)), true);
   assert.equal(starts(closed(false)), false);
   assert.equal(starts({ ref: develop, event_name: 'pull_request_target', event: {} }), false);
-  for (const event_name of ['push', 'schedule', 'workflow_dispatch']) {
+  for (const operation of ['approve', 'revoke', 'reconcile', 'duplicate-fixture', 'sweep']) {
+    const dispatch = { ref: develop, event_name: 'workflow_dispatch', event: { inputs: { operation } } };
+    assert.equal(starts(dispatch), true, operation);
+    assert.equal(starts({ ...dispatch, ref: 'refs/heads/master' }), false, operation);
+  }
+  for (const event_name of ['push', 'schedule']) {
     assert.equal(starts({ ref: develop, event_name, event: {} }), true, event_name);
     assert.equal(starts({ ref: 'refs/heads/master', event_name, event: {} }), false, event_name);
   }
   assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
+  assert.equal(starts(completed(executor, title, 'skipped')), false, 'bound executor skipped');
 });
 
 void test('Fable240 F-03 a secret-free job reports failed, skipped and cancelled scheduled publishes', t => {

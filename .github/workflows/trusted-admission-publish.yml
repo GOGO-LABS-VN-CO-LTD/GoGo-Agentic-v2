@@ -87,7 +87,8 @@ jobs:
       (startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-controller.yml') &&
       !startsWith(github.event.workflow_run.display_title, 'admission-ignored/')) ||
       (startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-executor.yml') &&
-      github.event.workflow_run.display_title != 'Trusted admission executor skipped'))
+      github.event.workflow_run.display_title != 'Trusted admission executor skipped' &&
+      github.event.workflow_run.conclusion != 'skipped'))
     # Issue #132: this job holds the App key. Use an ephemeral GitHub-hosted VM and never a shared self-hosted runner.
     # Blacksmith runs candidate code (CI, admission guest) and must never see the App key. CI-ADM-02 moves off Sengi due to runner provisioning delays.
     runs-on: ubuntu-24.04

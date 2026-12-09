@@ -24,3 +24,7 @@ void test('#331 G5 credential and switch refusals happen before provider start',
 void test('#331 G5 restart settles a retained authenticated planner response once', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'observed'));
+
+void test('#374 G5 prepare grants a fresh turn to an old Goal', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 390_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'old-goal'));

@@ -28,10 +28,10 @@ void test('pilot slots require a contiguous standard schedule', () => {
 
 void test('pilot start rejects closed, unreadable and expired gates', async () => {
   const signal = new AbortController().signal;
-  await requirePilotStart(() => Promise.resolve(true), Date.now() + 10_000, signal);
-  await assert.rejects(requirePilotStart(() => Promise.resolve(false), Date.now() + 10_000, signal), /pilot_planning_disabled/u);
-  await assert.rejects(requirePilotStart(() => Promise.reject(new Error('read')), Date.now() + 10_000, signal), /pilot_planning_disabled/u);
-  await assert.rejects(requirePilotStart(() => Promise.resolve(true), Date.now() - 1, signal), /pilot_planning_deadline/u);
+  await requirePilotStart(() => Promise.resolve(true), signal);
+  await assert.rejects(requirePilotStart(() => Promise.resolve(false), signal), /pilot_planning_disabled/u);
+  await assert.rejects(requirePilotStart(() => Promise.reject(new Error('read')), signal), /pilot_planning_disabled/u);
+  await assert.rejects(requirePilotStart(() => Promise.resolve(true), AbortSignal.abort()), /pilot_planning_deadline/u);
 });
 
 void test('pilot Claude token custody rejects shared roots, symlink parents and open modes', async () => {

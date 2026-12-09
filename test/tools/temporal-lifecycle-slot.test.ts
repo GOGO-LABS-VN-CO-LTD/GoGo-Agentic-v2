@@ -8,6 +8,7 @@ import { integrationShards } from '../../tools/ci-shards.ts';
 import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
+const pilotMinimum = 33;
 
 const lifecycleFile = 'test/integration/temporal.test.ts';
 const pilotFiles = [
@@ -30,7 +31,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   for (const script of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
     assert.deepEqual(testFiles(script).filter(file => files.includes(file)), files);
   }
-  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [temporalPilotSlot, 26]] as const) {
+  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [temporalPilotSlot, pilotMinimum]] as const) {
     const shard = integrationShards.find(entry => entry.name === slot);
     const gate = policy.roster.find(entry => entry.slot === slot);
     assert.ok(shard?.kind === 'temporal' && gate?.kind === 'tap');
@@ -56,9 +57,11 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
     '#244 Temporal schema resume and frontend readiness',
     suite,
   ]);
-  const pilotNames = pilotFiles.map(file => names(pilot.replace(pilotFiles.join(' '), file)));
-  assert.deepEqual(pilotNames.map(cases => cases.length), [5, 6, 15]);
-  assert.deepEqual(pilotNames.flat().sort(), [...temporalPilotCases].sort());
+  const pilotNames = pilotFiles.flatMap(file => names(pilot.replace(pilotFiles.join(' '), file)));
+  assert.ok(pilotNames.length >= pilotMinimum);
+  // Every protected name registers exactly once at the top level. Further cases are allowed.
+  assert.equal(temporalPilotCases.length, pilotMinimum);
+  for (const name of temporalPilotCases) assert.equal(pilotNames.filter(value => value === name).length, 1, name);
 });
 
 void test('BR-07 registers one direct Temporal lifecycle case with the matching admission observation', () => {
@@ -85,5 +88,5 @@ void test('#405 CI matrix CLI registers exactly one pilot slot', () => {
   assert.match(matrix, /^integration_matrix=/u);
   const { include } = JSON.parse(matrix.slice('integration_matrix='.length)) as { include: { name: string }[] };
   assert.equal(include.filter(({ name }) => name === 'integration-temporal-pilot').length, 1);
-  assert.equal(include.length, 10);
+  assert.equal(include.length, 11);
 });

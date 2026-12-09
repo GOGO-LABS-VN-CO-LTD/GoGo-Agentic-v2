@@ -242,12 +242,12 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write(policyPath, policyBytes);
   const proposed = snapshot('Proposed Temporal pilot slot', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 10);
+  assert.equal(shadow.policy.roster.length, 11);
   assert.equal(shadow.policy.roster.some(gate => gate.slot === temporalPilotSlot), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 11);
+  assert.equal(active.policy.roster.length, 12);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -357,7 +357,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 11);
+  assert.equal(inspected.policy.roster.length, 12);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -366,9 +366,9 @@ void test('S2 DoD 4 rejects the candidate roster and a substituted protected pol
   const base = snapshot('Base');
   const inactive = inspect(dir, 'develop', base, base, base);
   write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
-  const candidate = snapshot('Candidate removes nine shards', base);
+  const candidate = snapshot('Candidate removes ten shards', base);
   const changed = inspect(dir, 'develop', base, candidate, base);
-  assert.equal(changed.policy.roster.length, 11);
+  assert.equal(changed.policy.roster.length, 12);
   assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
   const substituted = inspect(dir, 'develop', base, base, candidate);
   assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);

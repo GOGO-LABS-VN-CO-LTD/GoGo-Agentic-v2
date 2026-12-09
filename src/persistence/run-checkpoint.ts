@@ -141,7 +141,16 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   for (const raw of [{ source: 'goals', row: owners[0]?.row }, ...rows]) {
     const source = reference.shape.source.parse(raw.source);
     const row = sourceRow.parse(raw.row);
+    if (source === 'pilot_planner_turns' || source === 'pilot_critic_turns') {
+      // Keep the V1 reference and digest of legacy turns stable across the additive migration.
+      if (row.attempt == null) {
+        delete row.attempt;
+        delete row.granted_at;
+        delete row.dispatch_state;
+      }
+    }
     const key = sources[source].map(column => String(keyPart.parse(row[column])));
+    if (source === 'pilot_critic_turns' && Number(row.attempt) > 1) key.push(id.parse(row.invocation_id));
     const origin = { environmentId, goalPath: path, source, key };
     refs.push({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(row), provenance: canonicalDigest(origin) });
     const bucket = buckets.get(source);
@@ -174,9 +183,9 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   const approvals = read('approvals');
   const claims = read('scheduler_claims');
   const [envelope] = read('pilot_planning_envelopes');
-  const [planner] = read('pilot_planner_turns');
+  const planner = read('pilot_planner_turns').find(turn => turn.dispatch_state !== 'absent');
   const [critique] = read('pilot_critique_runs');
-  const critics = read('pilot_critic_turns');
+  const critics = read('pilot_critic_turns').filter(turn => turn.dispatch_state !== 'absent');
   const verdicts = read('plan_critique_entries');
   const reservations = read('usage_reservations');
   const ledger = read('usage_ledger').map(row => ledgerRow.parse(row));
@@ -257,6 +266,12 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     | { resumeFrom: 'claim_successor'; expectedGeneration: number } | undefined;
   if (head.workflow_terminal_pending || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(phase)) {
     resume = { resumeDisposition: 'terminal' };
+  } else if (claim?.disposition === 'leased'
+      && (await sql.query("SELECT to_regclass('v2.g5_publish_absences') IS NOT NULL AS ready")).rows[0]?.ready === true
+      && (await sql.query(`SELECT 1 FROM v2.g5_publish_absences a WHERE (a.scope_id,a.goal_id,a.request_id)=($1,$2,$3)
+        UNION SELECT 1 FROM v2.g5_publish_pull_successors p WHERE (p.scope_id,p.goal_id,p.request_id)=($1,$2,$3)`,
+        [...goalKey(path), claim.request_id])).rowCount === 1) {
+    resume = { resumeFrom: 'claim_successor', expectedGeneration: head.recovery_generation };
   } else if (claim && (claim.disposition !== 'active' || executionSources.some(source => read(source).length > 0))) {
     resume = { resumeDisposition: 'reconcile_required' };
   } else if (claim && typeof claim.expires_at === 'string' && Date.parse(claim.expires_at) <= Date.parse(await databaseTime(sql))) {
@@ -281,13 +296,17 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   } };
 }
 
-async function readLineage(sql: Sql, path: GoalPath, refs: z.infer<typeof reference>[]) {
-  const { rows } = await sql.query(`SELECT c.sequence,c.schema_version,c.manifest,c.manifest_digest,c.parent_digest,
+async function readLineageRows(sql: Sql, path: GoalPath) {
+  return (await sql.query(`SELECT c.sequence,c.schema_version,c.manifest,c.manifest_digest,c.parent_digest,
       o.manifest_digest AS receipt_digest,o.source_cutoff FROM v2.run_checkpoints c LEFT JOIN v2.run_checkpoint_outbox o USING (scope_id,goal_id,sequence)
-    WHERE (c.scope_id,c.goal_id)=($1,$2) ORDER BY c.sequence`, [...goalKey(path)]);
+    WHERE (c.scope_id,c.goal_id)=($1,$2) ORDER BY c.sequence`, [...goalKey(path)])).rows;
+}
+
+function verifyLineage(rows: Record<string, unknown>[], path: GoalPath, refs: z.infer<typeof reference>[]) {
   let parent: Receipt | undefined;
   const history = new Map<string, Receipt>();
-  const runtimePin = refs.find(ref => ref.source === 'pilot_planning_envelopes');
+  const refKey = (ref: z.infer<typeof reference>) => JSON.stringify([ref.source, ref.key]);
+  const current = new Map(refs.map(ref => [refKey(ref), ref]));
   for (const [index, raw] of rows.entries()) {
     const row = lineageRow.safeParse(raw).data;
     if (!row) return invalid();
@@ -300,27 +319,64 @@ async function readLineage(sql: Sql, path: GoalPath, refs: z.infer<typeof refere
     // Planning envelopes are immutable, so historical pins can also be verified directly.
     const savedPin = saved.manifest.refs.find(ref => ref.source === 'pilot_planning_envelopes');
     if (!savedPin && saved.manifest.refs.some(ref => ref.source === 'pilot_planner_turns')) return invalid();
-    if (savedPin && (!runtimePin || canonicalDigest(savedPin) !== canonicalDigest(runtimePin))) return invalid();
+    const firstPending = saved.manifest.stepCursor;
+    const completed = firstPending === null || firstPending === 'publish' ? planningSteps.length : planningSteps.indexOf(firstPending);
+    for (const ref of saved.manifest.refs) {
+      const immutable = ref.source === 'pilot_planning_envelopes' || ref.source === 'pilot_critique_runs'
+        || ref.source === 'plan_critique_entries' || ref.source === 'usage_ledger'
+        || ref.source === 'usage_reservations' || ref.source === 'g3_reservations';
+      if (!immutable && ref.source !== 'pilot_planner_turns' && ref.source !== 'pilot_critic_turns') continue;
+      const actual = current.get(refKey(ref));
+      if (!actual || actual.provenance !== ref.provenance) return invalid();
+      const settled = ref.source === 'pilot_planner_turns' ? completed > 0
+        : planningSteps.slice(1, completed).some(slot => slot === ref.key[0]);
+      if ((immutable || settled) && canonicalDigest(actual) !== canonicalDigest(ref)) return invalid();
+    }
     parent = saved;
     history.set(saved.digest, saved);
   }
   return { parent, history };
 }
 
-async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: IngressPolicy, context: TenantContext,
-  environmentId: string, inputAlias: string, purpose: CheckpointPurpose, expected?: Receipt) {
+function checkpointScope(context: TenantContext, inputAlias: string) {
   if (context.channel !== 'cli' || context.principal.role !== 'owner') return unavailable();
   const alias = id.parse(inputAlias);
   const scope = GoalPathSchema.shape.scope.parse(context.principal.scope);
-  const path = { scope, goalId: 'g5-' + canonicalDigest({ scope, runId: alias }) };
-  const request = await ingressRequest(policy, context, 'goal.read', goalResource(path), purpose);
+  return { alias, path: { scope, goalId: 'g5-' + canonicalDigest({ scope, runId: alias }) } };
+}
+
+function withCheckpointRead<T>(broker: Pick<ConnectionBroker, 'run'>, context: TenantContext, path: GoalPath,
+  purpose: CheckpointPurpose, use: (sql: Sql) => Promise<T>) {
   return broker.run(context, { purpose, action: 'read', snapshot: true }, async sql => {
-    if (!policy.gate.checkIn) return unavailable();
-    await policy.gate.checkIn(sql, context, request, { kind: 'read' });
     await sql.query("SELECT set_config('v2.checkpoint_goal',$1,true)", [path.goalId]);
     await sql.query("SET LOCAL timezone = 'UTC'");
+    return use(sql);
+  });
+}
+
+export function verifyPilotPlanningCheckpoint(broker: Pick<ConnectionBroker, 'run'>, context: TenantContext,
+  environmentId: string, inputAlias: string) {
+  const { path, alias } = checkpointScope(context, inputAlias);
+  return withCheckpointRead(broker, context, path, 'planning', async sql => {
+    const owner = await sql.query('SELECT v2.run_checkpoint_owner($1,$2) AS allowed', [...goalKey(path)]);
+    if (owner.rows[0]?.allowed !== true) return unavailable();
+    const rows = await readLineageRows(sql, path);
+    if (rows.length === 0) return;
+    const { state } = await readSources(sql, path, environmentId, alias);
+    const { parent } = verifyLineage(rows, path, state.refs);
+    if (parent?.manifest.planDigest && parent.manifest.planDigest !== state.planDigest) return invalid();
+  });
+}
+
+async function checkpoint(broker: Pick<ConnectionBroker, 'run'>, policy: IngressPolicy, context: TenantContext,
+  environmentId: string, inputAlias: string, purpose: CheckpointPurpose, expected?: Receipt) {
+  const { path, alias } = checkpointScope(context, inputAlias);
+  const request = await ingressRequest(policy, context, 'goal.read', goalResource(path), purpose);
+  return withCheckpointRead(broker, context, path, purpose, async sql => {
+    if (!policy.gate.checkIn) return unavailable();
+    await policy.gate.checkIn(sql, context, request, { kind: 'read' });
     const { state, projection } = await readSources(sql, path, environmentId, alias);
-    const { parent, history } = await readLineage(sql, path, state.refs);
+    const { parent, history } = verifyLineage(await readLineageRows(sql, path), path, state.refs);
     const cutoff = canonicalDigest(state);
     const alreadyCommitted = expected && history.get(expected.digest);
     if (alreadyCommitted) return { ...alreadyCommitted, projection: null };

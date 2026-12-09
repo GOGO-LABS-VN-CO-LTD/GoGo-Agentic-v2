@@ -65,7 +65,8 @@ const loginNames = {
 const purpose = 'g5-readiness';
 const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
   'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
-  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6, 'relay-notices': 2 };
+  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, finalize: 5, abandon: 6, quarantines: 5,
+  'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'relay-notices': 2 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -667,6 +668,18 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
     owner: owner.context.principal.subject, worker: worker.context.principal.subject };
 }
 
+export function pilotDispatchPools(open: (dsn: string, max: number) => ConnectionPool) {
+  const pools = new Map<string, ConnectionPool>();
+  return (dsn: string, max: number) => {
+    const key = JSON.stringify([dsn, max]);
+    const existing = pools.get(key);
+    if (existing) return existing;
+    const pool = open(dsn, max);
+    pools.set(key, pool);
+    return pool;
+  };
+}
+
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
   const loopbackReadback = args[0] === '--test-loopback-readback';
   if (loopbackReadback) args = args.slice(1);
@@ -728,6 +741,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     if (command !== 'commission') {
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
+      const dispatchPool = command === 'prepare' ? pilotDispatchPools(pool) : pool;
       const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
         if (name === 'control') {
           requireCheck(config.database.control, 'control_dsn');
@@ -735,7 +749,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         }
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
-        return pool(url.href, max);
+        return dispatchPool(url.href, max);
       });
       return await runPilotDispatch(config, {
         resolve: identityResolver(config, app, journal, observer), journal, observer,

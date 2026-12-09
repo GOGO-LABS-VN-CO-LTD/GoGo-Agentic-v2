@@ -12,8 +12,8 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
-const guestSlots = ['integration-postgres-a', 'integration-postgres-b', temporalPilotSlot, 'integration-launcher', 'integration-g5-stop'];
-const daemonSlots = ['integration-temporal-lifecycle', 'integration-temporal-workflow',
+const guestSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-launcher', 'integration-g5-stop'];
+const daemonSlots = ['integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
 void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
@@ -162,7 +162,7 @@ if (args[0] === 'run' && gate) {
   console.log('TAP namespace ' + network.slice('--network=container:'.length));
   const checkout = mounts.find(mount => mount.endsWith(',dst=/checkout,readonly')).split(',')[1].slice(4);
   const runtime = join(dirname(checkout), 'docker-runtime');
-  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-temporal-lifecycle') {
+  if (process.env.GUEST_TEST_TAP === 'symlink' && gate.slot === 'integration-temporal-workflow') {
     const socket = join(runtime, 'docker.sock');
     unlinkSync(socket);
     symlinkSync('missing-fixture', socket);
@@ -219,6 +219,14 @@ const g5 = gate.slot === 'integration-g5-stop';
 const fixturePath = 'seed/g5-fixture-image';
 assert.equal(existsSync(fixturePath), g5);
 const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
+if (scenario === 'runner-reuse' && readFileSync(join(__dirname, 'guest-events'), 'utf8').split('boot ').length > 2) {
+  writeFileSync(2, 'second QEMU exited during startup');
+  process.exit(1);
+}
+if (scenario === 'postgres-timeout' && gate.slot === 'integration-postgres-a') {
+  setInterval(() => {}, 60_000);
+  return;
+}
 if (scenario === 'full-roster') {
   const previousSlot = join(__dirname, 'postgres-a-directory');
   if (gate.slot === 'integration-postgres-a') writeFileSync(previousSlot, process.cwd());
@@ -257,7 +265,8 @@ if (gate.slot === ${JSON.stringify(temporalPilotSlot)}) {
   process.exit(0);
 }
 const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'short') ||
-  (gate.slot === 'integration-postgres-b' && scenario === 'short-b');
+  (gate.slot === 'integration-postgres-b' && scenario === 'short-b') ||
+  (gate.slot === 'integration-postgres-c' && scenario === 'short-c');
 const count = (g5 ? 12 : gate.minimum) - Number(short);
 const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
 const cases = Array.from({ length: count }, (_, i) =>
@@ -283,6 +292,18 @@ if (args[0] === 'stat') {
   }
 }
 `, { mode: 0o755 });
+  const clock = join(bin, 'timeout-clock.cjs');
+  writeFileSync(clock, `const cp = require('node:child_process');
+const spawn = cp.spawnSync;
+cp.spawnSync = function(tool, args, options) {
+  if (tool === 'qemu-system-x86_64') {
+    require('node:assert/strict').equal(options.timeout, 1_080_000);
+    const script = require('node:fs').readFileSync(require('node:path').join(options.cwd, 'seed/command'), 'utf8').trim();
+    if (script === 'test:it:a') return spawn(tool, args, { ...options, timeout: 300 });
+  }
+  return spawn(tool, args, options);
+};
+require('node:module').syncBuiltinESMExports();`);
   const eventsPath = join(bin, 'guest-events');
   const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
   const run = (scenario: string, image = '', kvmReady = '', group = '') => {
@@ -291,7 +312,7 @@ if (args[0] === 'stat') {
     writeFileSync(eventsPath, '');
     return spawnSync(process.execPath, ['tools/ci-guest-like.ts', fixture, fixture, head], {
       cwd: repository, encoding: 'utf8', env: {
-        ...process.env, PATH: `${bin}:${process.env.PATH}`,
+        ...process.env, ...(scenario === 'postgres-timeout' ? { NODE_OPTIONS: '--require=' + clock } : {}), PATH: `${bin}:${process.env.PATH}`,
         GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
         GUEST_LIKE_GROUP: group, GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
       },
@@ -308,6 +329,25 @@ if (args[0] === 'stat') {
     assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot ' + temporalPilotSlot]);
     assert.ok(result.stdout.includes(`[${temporalPilotSlot}] receipt admission-v1 ${head} 0\n`));
   });
+  await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
+    const shared = run('runner-reuse', '', 'true');
+    assert.equal(shared.status, 1);
+    assert.match(shared.stdout, /^integration-postgres-a PASS$/m);
+    assert.match(shared.stderr, /integration-postgres-b.*stderr=second QEMU exited during startup/);
+    const independent = run('runner-reuse', '', 'true', 'integration-postgres-b');
+    assert.equal(independent.status, 0, independent.stderr);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-postgres-b']);
+  });
+  await t.test('postgres-a at the 18-minute deadline fails without a receipt and leaves B runnable', () => {
+    const timeout = run('postgres-timeout', '', 'true', 'integration-postgres-a');
+    assert.equal(timeout.status, 1);
+    assert.match(timeout.stderr, /Admission QEMU: outcome=ETIMEDOUT .*signal=SIGKILL/);
+    assert.match(timeout.stderr, /^integration-postgres-a FAIL:/m);
+    assert.doesNotMatch(timeout.stdout, / receipt | PASS$/m);
+    const next = run('postgres-timeout', '', 'true', 'integration-postgres-b');
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(next.stdout, /^integration-postgres-b PASS$/m);
+  });
   const full = run('full');
   await t.test('KVM unavailable blocks only VM slots without daemon fallback', () => {
     assert.deepEqual(guestEvents(), []);
@@ -318,13 +358,13 @@ if (args[0] === 'stat') {
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full eleven-slot TA roster with five pinned offline VM callers', () => {
+  await t.test('guest-like runs the full twelve-slot TA roster with seven pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 11);
+    assert.equal(roster.length, 12);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
@@ -332,6 +372,8 @@ if (args[0] === 'stat') {
       .map(([, slot, script]) => [slot, script]), [
       ['integration-postgres-a', 'test:it:a'],
       ['integration-postgres-b', 'test:it:b'],
+      ['integration-postgres-c', 'test:it:c'],
+      ['integration-temporal-lifecycle', 'test:temporal-lifecycle:it'],
       [temporalPilotSlot, 'test:temporal-pilot:it'],
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
@@ -342,7 +384,7 @@ if (args[0] === 'stat') {
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 11\/11 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 12\/12 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -417,6 +459,7 @@ if (args[0] === 'stat') {
     ['nonzero-exit', 'integration-postgres-a', 'Guest supervisor did not confirm successful execution'],
     ['short', 'integration-postgres-a', 'Suite observation did not satisfy the policy'],
     ['short-b', 'integration-postgres-b', 'Suite observation did not satisfy the policy'],
+    ['short-c', 'integration-postgres-c', 'Suite observation did not satisfy the policy'],
     ['missing', 'integration-launcher', 'Suite observation did not satisfy the policy'],
     ['legacy', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
     ['no-fixture', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
@@ -448,11 +491,11 @@ if (args[0] === 'stat') {
   assert.doesNotMatch(overlap.stdout, /^\[integration-/m);
   const symlink = run('symlink');
   assert.equal(symlink.status, 1, symlink.stderr);
-  assert.match(symlink.stdout, /^integration-temporal-lifecycle PASS$/m);
+  assert.match(symlink.stdout, /^integration-temporal-workflow PASS$/m);
   for (const slot of daemonSlots.slice(1)) {
     assert.ok(symlink.stderr.includes(`${slot} BLOCKED: invalid isolated daemon runtime or socket`));
   }
-  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!temporal-lifecycle\])/m);
+  assert.doesNotMatch(symlink.stdout, /^\[integration-(?!temporal-workflow\])/m);
   for (const slot of daemonSlots) assert.ok(full.stdout.includes(`[${slot}] runtime directory mounted\n`), slot);
 
   const tmpfsMounts = (args: string[]) => args.filter((_, index) => args[index - 1] === '--tmpfs');
@@ -464,7 +507,7 @@ if (args[0] === 'stat') {
     assert.deepEqual(readdirSync(temp), []);
   });
 
-  await t.test('the five daemon slots keep their Docker mounts', () => {
+  await t.test('the four daemon slots keep their Docker mounts', () => {
     const assertDockerMounts = (stdout: string) => {
       const slots = slotArgs(stdout).filter(({ slot }) => slot.startsWith('integration-'));
       assert.deepEqual(slots.map(({ slot }) => slot), daemonSlots);

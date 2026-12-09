@@ -180,9 +180,10 @@ export type CommandAuthority = {
   bindAnswer?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, { kind: 'answer' }>): Promise<boolean>;
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
+  verifyLifecycleCompletion?(context: TenantContext, path: GoalPath): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
     kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete' | 'abandon'
-  }>): Promise<boolean>;
+  }>, transaction: { sql: Sql; commandId: string }): Promise<boolean>;
   resolveReplan(context: TenantContext, decisionId: string, live: PlanAuthority): Promise<ReplanAuthority>;
   // The server resolves the successor catalog and author independently of the PM draft.
   resolveSuccessor?(context: TenantContext, live: PlanAuthority, replacementPlanId: string): Promise<{
@@ -205,7 +206,7 @@ const ProjectedWait = z.strictObject({
   kind: z.enum(['question', 'handoff', 'approval', 'timer']), digest, epoch: revision, deadlineMs: revision, recipientDigest: digest.optional(),
 });
 
-const HeadSchema = z.object({
+export const HeadSchema = z.object({
   revision: z.coerce.number().pipe(revision), sequence: z.coerce.number().pipe(revision),
   scope_epoch: z.coerce.number().pipe(revision), plan_id: id.nullable(), admission_open: z.boolean(),
   workflow_key: digest.nullish(), workflow_lineage: z.uuid().nullish(), workflow_phase: z.string().nullish(),
@@ -1700,7 +1701,7 @@ export class Commands {
           if ((control.expectedGeneration !== undefined || head.workflow_block.reason === 'GOAL_AUTHORIZATION_EXPIRED')
               && control.expectedGeneration !== head.recovery_generation) return deny('stale_goal_recovery_generation');
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
-          if (!reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
+          if (!reconcile || !await transactionIO(() => reconcile(context, command.path, control, { sql, commandId: command.commandId }))) return deny('reconciliation_required');
           // Only after the resolver proves exit and effect disposition may the immutable turn retry.
           const { retained, generation } = head.workflow_block;
           if (retained) {
@@ -1743,6 +1744,11 @@ export class Commands {
           }
           if (control.kind === 'expire' && now < wait.deadlineMs) return deny('goal_wait_not_due');
         }
+        if (control.kind === 'verify' && this.authority?.verifyLifecycleCompletion
+            && (head.workflow_phase !== 'executing' || head.sequence !== head.workflow_sequence
+              || !await transactionIO(() => this.authority!.verifyLifecycleCompletion!(context, command.path)))) {
+          return deny('reconciliation_required');
+        }
         if (control.kind === 'resume' || control.kind === 'finish_cancel' || control.kind === 'complete' || control.kind === 'abandon') {
           if (head.recovery_readback) {
             const block = head.workflow_block;
@@ -1760,7 +1766,7 @@ export class Commands {
             : phase === { resume: 'paused', finish_cancel: 'cancelling', complete: 'verifying' }[control.kind];
           const reconcile = this.authority?.reconcileLifecycle?.bind(this.authority);
           if (!eligible || head.sequence !== head.workflow_sequence
-              || !reconcile || !await transactionIO(() => reconcile(context, command.path, control))) return deny('reconciliation_required');
+              || !reconcile || !await transactionIO(() => reconcile(context, command.path, control, { sql, commandId: command.commandId }))) return deny('reconciliation_required');
           // The trusted resolver verifies physical exit/readback and the immutable evidence ref.
           const retained = head.workflow_block?.retained;
           await sql.query(`UPDATE v2.reasoning_segments SET status='reconciled'

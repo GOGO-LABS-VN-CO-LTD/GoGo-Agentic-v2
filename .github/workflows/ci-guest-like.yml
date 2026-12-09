@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [containers, integration-postgres-a, integration-postgres-b, integration-temporal-pilot, integration-launcher, integration-g5-stop]
+        group: [containers, integration-postgres-a, integration-postgres-b, integration-postgres-c, integration-temporal-lifecycle, integration-temporal-pilot, integration-launcher, integration-g5-stop]
     timeout-minutes: 110
     env:
       GUEST_LIKE_GROUP: ${{ matrix.group }}
@@ -81,17 +81,21 @@ jobs:
       - name: Prepare KVM for guest-like VM slots
         if: (matrix.group == 'containers') == (hashFiles('protected/tools/ci-guest-like-vm.ts') == '')
         id: g5-kvm
-        continue-on-error: true
+        continue-on-error: ${{ matrix.group == 'containers' }}
         run: |
           test -s protected/tools/trusted-admission/guest-image.json
-          test -c /dev/kvm
+          test -c /dev/kvm || { echo 'Missing KVM device /dev/kvm' >&2; exit 1; }
           sudo apt-get update
           # The runner's rolling apt mirror can drop superseded versions. An exact pin needs a snapshot.
           sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils xorriso
           dpkg-query -W qemu-system-x86 qemu-utils
           sudo chown root:root /dev/kvm
           sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm || exit 1
+          if ! test -r /dev/kvm || ! test -w /dev/kvm || [[ " $(id -Gn) " != *" kvm "* ]]; then
+            echo 'Permission denied: /dev/kvm requires runner read/write access and active kvm group membership' >&2
+            id >&2
+            exit 1
+          fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Run guest-like checks
         env:

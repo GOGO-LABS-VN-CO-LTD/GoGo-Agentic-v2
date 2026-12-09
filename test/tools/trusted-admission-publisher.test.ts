@@ -16,7 +16,7 @@ import type { Evaluation, GuestFailure } from '../../tools/trusted-admission/con
 import { runSchema } from '../../tools/trusted-admission/github.ts';
 import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
-  approvalPolicySchema, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
+  approvalPolicySchema, canonicalBody, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
 } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
 import { checkRunSchema } from '../../tools/trusted-admission/ledger.ts';
@@ -28,7 +28,7 @@ import type { Ctx, Dispatch } from '../../tools/trusted-admission/publisher.ts';
 import * as publisher from '../../tools/trusted-admission/publisher.ts';
 import { markPending, onExecutorCompletion, reconcile, withLock } from '../../tools/trusted-admission/publisher.ts';
 import { doneSchema, history, intentSchema, jobTimeoutMinutes, journalDuplicateFixture, leaseMs, opsName,
-  readOps, requireLease } from '../../tools/trusted-admission/queue.ts';
+  readOps, recordDecision, requireLease } from '../../tools/trusted-admission/queue.ts';
 
 // Offline unit tests. Every assumption about GitHub behaviour here (PATCH of a completed check,
 // app.id on read-back, filter=all listing, token scoping, dispatch actor fields) is a fake and
@@ -776,6 +776,42 @@ void test('TA3 Q2 Owner reconcile retires duplicates, leaves one canonical check
   assert.equal((await pub(ctx, receipt(false))).admit, true, 'no longer ambiguous');
 });
 
+void test('pubmm F-03 reconcile retries the exact pre-retirement check through RestChecks', async () => {
+  const { checks, ctx } = setup();
+  await pub(ctx, receipt(false));
+  const duplicate = checkRunSchema.parse(checks.canonical()[0]);
+  const survivor = checks.insert(candidate, canonicalBody(decisionOf(duplicate)));
+  const get = checks.get.bind(checks);
+  const update = checks.update.bind(checks);
+  let patches = 0;
+  let reads = 0;
+  const api = new RestChecks(async (url, init) => {
+    assert.equal(url, duplicate.url);
+    if (init?.method === 'PATCH') {
+      patches++;
+      assert.ok(typeof init.body === 'string');
+      const { output, ...body } = JSON.parse(init.body) as Omit<CheckWrite, 'title' | 'summary'> &
+        { output: Pick<CheckWrite, 'title' | 'summary'> };
+      return Response.json(await update(duplicate.id, { ...body, ...output }));
+    }
+    return Response.json(++reads === 1 ? duplicate : await get(duplicate.id));
+  }, 'example/repository', appId, 'read', 'write');
+  const reconcileCtx: Ctx = { ...ctx, checks: {
+    repoApi,
+    list: checks.list.bind(checks),
+    create: checks.create.bind(checks),
+    update: (id, body, previous) => id === duplicate.id ? api.update(id, body, previous) : update(id, body),
+    get: id => id === duplicate.id ? api.get(id) : get(id),
+  } };
+
+  assert.equal((await reconcile(reconcileCtx, () => Promise.resolve(receipt(false))))?.admit, true);
+  assert.deepEqual([patches, reads], [1, 2]);
+  const retired = await get(duplicate.id);
+  assert.deepEqual([retired.name, retired.external_id, retired.conclusion],
+    ['trusted-admission-retired/develop', 'retired', 'failure']);
+  assert.deepEqual(checks.canonical().map(run => run.id), [survivor.id]);
+});
+
 void test('F02 remainder: revoke validates kind before its lock; later revoke and sweep work holds intent', async () => {
   for (const operation of ['revoke', 'sweep'] as const) {
     const { ctx, checks } = setup();
@@ -1030,7 +1066,7 @@ AbortSignal.timeout = ms => {
   return signal;
 };
 globalThis.fetch = async (input, init = {}) => {
-  const url = new URL(String(input)); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
+  const url = new URL(input instanceof Request ? input.url : input); const method = init.method ?? 'GET'; const path = url.origin + url.pathname;
   log(method + ' ' + path);
   const body = init.body ? JSON.parse(init.body) : undefined;
   if (path === 'https://storage.example.test/slow') {
@@ -2220,6 +2256,196 @@ for (const scenario of ['transient', 'persistent', 'overwritten', 'decidedAt ove
   });
 }
 
+void test('pubmm F-01 confirmation keeps a valid newer request despite stale LIST', async () => {
+  const { ctx, checks } = setup();
+  const current = receipt(false);
+  const next = { ...current, controllerArtifact: { runId: 801, attempt: 1 } };
+  await markPending(ctx, current.controllerArtifact, 7);
+  const id = checks.canonical()[0]!.id;
+  const get = checks.get.bind(checks);
+  const update = checks.update.bind(checks);
+  const patches: number[] = [];
+  checks.update = (checkId, body) => {
+    patches.push(checkId);
+    return update(checkId, body);
+  };
+  const list = checks.list.bind(checks);
+  let stale: CheckRun | undefined;
+  checks.list = async (sha, name) => name === canonicalName('develop') && stale ? [stale] : list(sha, name);
+  let latest = current.controllerArtifact;
+  let successor: Decision | undefined;
+  ctx.isLatest = request => Promise.resolve(request.runId === latest.runId);
+  checks.get = async checkId => {
+    const run = await get(checkId);
+    if (checkId === id && run.conclusion === 'success' && !successor) {
+      stale = run;
+      latest = next.controllerArtifact;
+      successor = { ...decide(next, [], policy, subject, t0), generation: decisionOf(run).generation + 1 };
+      await recordDecision(ctx, await update(id, canonicalBody(successor)), successor);
+    }
+    return run;
+  };
+
+  assert.deepEqual(await pub(ctx, current), successor);
+  assert.ok(successor?.admit);
+  assert.deepEqual(patches, [id]);
+  assert.deepEqual(decisionOf(await get(id)), successor);
+  const done = (await readOps(ctx)).at(-1)?.op;
+  assert.ok(done?.type === 'done');
+  assert.deepEqual(done.decision, successor);
+});
+
+void test('pubmm F-02 a newer LIST denial blocks confirmation by a stale GET success', async () => {
+  const { ctx, checks } = setup();
+  const current = receipt(false);
+  await markPending(ctx, current.controllerArtifact, 7);
+  const id = checks.canonical()[0]!.id;
+  const get = checks.get.bind(checks);
+  const list = checks.list.bind(checks);
+  const update = checks.update.bind(checks);
+  const observations: [string, number][] = [];
+  let stale: CheckRun | undefined;
+  checks.get = async checkId => {
+    const run = await get(checkId);
+    if (checkId !== id) return run;
+    if (!stale && run.conclusion === 'success') {
+      const successor = { ...decisionOf(run), generation: decisionOf(run).generation + 1 };
+      stale = await update(id, canonicalBody(successor));
+      await recordDecision(ctx, stale, successor);
+      const denial = { ...decide(null, [], policy, subject, t0, {
+        denial: 'newer denial', request: current.controllerArtifact, pullRequest: 7,
+      }), generation: successor.generation + 1 };
+      await recordDecision(ctx, await update(id, canonicalBody(denial)), denial);
+      observations.push(['GET', successor.generation]);
+      return stale;
+    }
+    if (stale && observations.length === 2) {
+      observations.push(['GET', decisionOf(stale).generation]);
+      return stale;
+    }
+    return run;
+  };
+  checks.list = async (sha, name) => {
+    const runs = await list(sha, name);
+    if (name === canonicalName('develop') && observations.length === 1) {
+      observations.push(['LIST', decisionOf(runs[0]).generation]);
+    }
+    return runs;
+  };
+
+  await assert.rejects(pub(ctx, current), /Canonical check read-back does not match the write/);
+  assert.deepEqual(observations, [['GET', 3], ['LIST', 4], ['GET', 3]]);
+  const canonical = await get(id);
+  assert.equal(canonical.conclusion, 'failure');
+  assert.equal(decisionOf(canonical).generation, 5);
+  const done = (await readOps(ctx)).at(-1)?.op;
+  assert.ok(done?.type === 'done');
+  assert.deepEqual(done.decision, decisionOf(canonical));
+});
+
+for (const scenario of ['older', 'older until deadline', 'reordered JSON', 'successor deny', 'successor success',
+  'missing snapshot', 'snapshot for another ID', 'expired success'] as const) {
+  void test(`#153 canonical journal read-back: ${scenario}`, async t => {
+    const { ctx, checks } = setup();
+    await markPending(ctx, { runId: 799, attempt: 1 }, 7);
+    const first = checkRunSchema.parse(checks.canonical()[0]);
+    await markPending(ctx, { runId: 800, attempt: 1 }, 7);
+    const prior = checkRunSchema.parse(checks.canonical()[0]);
+    assert.equal(decisionOf(prior).generation, 2);
+    const ownerApproval = scenario === 'expired success'
+      ? approval({ issuedAt: at(-24).toISOString(), expiresAt: at(2).toISOString() }) : approval();
+    if (scenario === 'expired success' || scenario === 'successor success') await append(ctx, ownerApproval);
+
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: t0 });
+    t.mock.method(performance, 'now', () => Date.now() - t0.getTime());
+    const reads: number[] = [];
+    const writes: string[] = [];
+    let successor: Decision | undefined;
+    let acknowledged: Decision | undefined;
+    let cleanup = false;
+    const api = new RestChecks(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const method = init?.method;
+      if (url.pathname.includes('/commits/')) {
+        const name = url.searchParams.get('check_name') ?? '';
+        if (name === prior.name && acknowledged && scenario === 'older until deadline') cleanup = true;
+        const runs = await checks.list(candidate, name);
+        return Response.json({ total_count: runs.length, check_runs: runs });
+      }
+      if (method === 'POST' || method === 'PATCH') {
+        assert.ok(typeof init?.body === 'string');
+        const { output, ...body } = JSON.parse(init.body) as Omit<CheckWrite, 'title' | 'summary'> &
+          { output: Pick<CheckWrite, 'title' | 'summary'> };
+        if (body.name === prior.name) writes.push(method);
+        const run = method === 'POST' ? await checks.create(candidate, { ...body, ...output }) :
+          await checks.update(prior.id, { ...body, ...output });
+        if (run.id === prior.id && writes.length === 1) acknowledged = decisionOf(run);
+        return Response.json(run);
+      }
+      const id = Number(url.pathname.split('/').at(-1));
+      const run = await checks.get(id);
+      if (id !== prior.id || !acknowledged || writes.length !== 1 || cleanup) return Response.json(run);
+      reads.push(performance.now());
+      if (scenario === 'older until deadline' || (scenario === 'older' && reads.length === 1)) return Response.json(first);
+      if (scenario === 'reordered JSON') {
+        const reordered = Object.fromEntries(Object.entries(decisionOf(run)).reverse());
+        return Response.json({ ...run, output: { ...run.output, summary: JSON.stringify(reordered, null, 2) } });
+      }
+      if (scenario !== 'older' && !successor) {
+        const deny = scenario === 'successor deny';
+        const next = deny ? decide(null, [], policy, subject, at(1), { denial: 'newer denial',
+          request: { runId: 800, attempt: 1 }, pullRequest: 7 }) : scenario === 'expired success' || scenario === 'successor success'
+          ? decide({ ...receipt(), executorArtifact: { runId: 901, attempt: 1 } }, [ownerApproval],
+            policy, subject, scenario === 'expired success' ? at(-1) : t0)
+          : { ...acknowledged, executor: { runId: 901, attempt: 1 } };
+        successor = { ...next, generation: acknowledged.generation + 1 };
+        const updated = await checks.update(run.id, { name: run.name, external_id: 'canonical',
+          conclusion: deny ? 'failure' : 'success', title: deny ? 'Denied' : 'Admitted', summary: JSON.stringify(successor) });
+        if (scenario !== 'missing snapshot') {
+          await recordDecision({ ...ctx, checks }, scenario === 'snapshot for another ID'
+            ? { ...updated, id: updated.id + 1 } : updated, successor);
+        }
+        assert.equal(successor.admit, !deny);
+        if (scenario === 'expired success') assert.equal(successor.invalidateBy, t0.toISOString());
+        return Response.json(updated);
+      }
+      return Response.json(run);
+    }, 'example/repository', appId, 'read', 'write');
+    ctx.checks = api;
+    const result = scenario === 'older until deadline' || scenario === 'older' || scenario === 'reordered JSON'
+      ? markPending(ctx, { runId: 801, attempt: 1 }, 7) : pub(ctx, receipt(false));
+    const accepted = scenario === 'older' || scenario === 'reordered JSON' ||
+      scenario === 'successor deny' || scenario === 'successor success';
+    const verified = accepted ? result.then(decision => {
+      assert.deepEqual(decision, successor ?? acknowledged);
+    }) : assert.rejects(result, /Canonical check read-back does not match the write/);
+    void verified.catch(() => {});
+    for (let step = 0; step < 81; step++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      t.mock.timers.tick(100);
+    }
+    await verified;
+    assert.ok(writes.every(method => method === 'PATCH'));
+    assert.equal(writes.length, accepted || scenario === 'older until deadline' ? 1 : 2);
+    assert.equal(checks.canonical().length, 1);
+    if (accepted) {
+      assert.deepEqual(decisionOf(checks.canonical()[0]), successor ?? acknowledged);
+      const ops = await readOps(ctx);
+      assert.ok(ops.some(({ op }) => op.type === 'snapshot' && op.decision.generation === acknowledged?.generation));
+      const done = ops.at(-1)?.op;
+      assert.ok(done?.type === 'done');
+      assert.deepEqual(done.decision, successor ?? acknowledged);
+    } else {
+      assert.equal(checks.canonical()[0]?.conclusion, 'failure');
+    }
+    if (scenario === 'older' || scenario === 'older until deadline') {
+      assert.ok(reads.length > 1);
+      assert.ok(reads.every(time => time < 8_000));
+      if (scenario === 'older until deadline') assert.ok((reads.at(-1) ?? 0) >= 7_000);
+    }
+  });
+}
+
 void test('#153 cleanup reuses an acknowledged denial when LIST misses it', async () => {
   const { ctx, checks } = setup();
   const list = checks.list.bind(checks);
@@ -2309,33 +2535,38 @@ function nextSweepTick(cron: string, after: Date): Date {
   const [minutes, hours, ...calendar] = cron.split(/\s+/);
   assert.deepEqual(calendar, ['*', '*', '*']);
   assert.match(minutes ?? '', /^\d{1,2}(,\d{1,2})*$/);
-  assert.match(hours ?? '', /^(\*|\d{1,2})$/);
+  assert.match(hours ?? '', /^(\*|\d{1,2}|\*\/(?:[1-9]|1\d|2[0-3]))$/);
   const minuteList = minutes!.split(',').map(Number);
+  const hourStep = hours!.startsWith('*/') ? Number(hours!.slice(2)) : null;
   const tick = new Date((Math.floor(after.getTime() / 60_000) + 1) * 60_000);
   for (let minute = 0; minute < 24 * 60; minute++, tick.setUTCMinutes(tick.getUTCMinutes() + 1)) {
-    if (minuteList.includes(tick.getUTCMinutes()) &&
-        (hours === '*' || Number(hours) === tick.getUTCHours())) return tick;
+    const hour = tick.getUTCHours();
+    const hourMatches = hourStep === null ? hours === '*' || Number(hours) === hour : hour % hourStep === 0;
+    if (minuteList.includes(tick.getUTCMinutes()) && hourMatches) return tick;
   }
   assert.fail(`No tick found for ${cron}`);
 }
 
-void test('Fable240 F-02 scheduled publisher runs once every 60 minutes UTC', () => {
+void test('Fable240 F-02 scheduled publisher runs at :07 every 60 minutes UTC', () => {
   const cron = publisherCron();
   const dayStart = Date.UTC(2026, 10, 22);
   const dayEnd = Date.UTC(2026, 10, 23);
   let tick = nextSweepTick(cron, new Date(dayStart - 1));
+  const firstTick = tick;
+  const gaps: number[] = [];
 
   // The last tick of the day is compared with the first tick of the next day.
   while (tick.getTime() < dayEnd) {
     const next = nextSweepTick(cron, tick);
-    const gapMinutes = (next.getTime() - tick.getTime()) / 60_000;
-    assert.equal(gapMinutes, 60,
-      `Cron ${cron} leaves a ${gapMinutes}-minute gap from ${tick.toISOString()} to ${next.toISOString()}`);
+    gaps.push((next.getTime() - tick.getTime()) / 60_000);
     tick = next;
   }
+  assert.equal(gaps.length, 24, `Cron ${cron}: ticks per UTC day`);
+  assert.deepEqual(gaps, Array<number>(24).fill(60));
+  assert.equal(firstTick.toISOString(), '2026-11-22T00:07:00.000Z');
 });
 
-async function scheduledExpiry(t: import('node:test').TestContext) {
+async function scheduledExpiry(t: import('node:test').TestContext, deadline = new Date('2026-11-22T14:24:07.000Z')) {
   const cron = publisherCron();
   const checkout = publisherCheckout(t);
   const pinned = loadApprovalPolicy();
@@ -2345,7 +2576,6 @@ async function scheduledExpiry(t: import('node:test').TestContext) {
   const repositoryId = realController.repository.id;
   const { ctx, checks } = setup(t0, pinned);
   const bound = { ...ctx, subject: { ...ctx.subject, repositoryId } };
-  const deadline = new Date('2026-11-22T14:24:07.000Z');
   const entry = approval({ repositoryId, approverId, policySha: checkout.revision, policyDigest: digest,
     expiresAt: new Date(deadline.getTime() + pinned.invalidateMarginMinutes * 60_000).toISOString() });
   await append(bound, entry);
@@ -2404,6 +2634,27 @@ void test('#238 scheduled publisher sweeps the same canonical check within the c
   assert.ok(tick.getTime() - deadline.getTime() <= 60 * 60_000, `Next tick for ${cron}: ${tick.toISOString()} exceeds 60 minutes`);
   assert.ok(admitted.approval && tick.getTime() < Date.parse(admitted.approval.expiresAt));
   assert.equal(tick.toISOString(), '2026-11-22T15:07:00.000Z');
+});
+
+void test('#401 a deadline just after a scheduled tick still lowers the canonical check before expiry', async t => {
+  const deadline = new Date('2026-11-22T00:08:00.000Z');
+  const { run, canonical, admitted, tick } = await scheduledExpiry(t, deadline);
+  const prior = run(new Date('2026-11-22T00:07:00.000Z'));
+  assert.equal(prior.result.status, 0, prior.result.stderr);
+  assert.equal(prior.canonicalWrites.length, 0);
+  assert.equal(prior.runs.find(check => check.id === canonical.id)?.conclusion, 'success');
+
+  const swept = run(tick, prior.runs);
+  assert.equal(swept.result.status, 0, swept.result.stderr);
+  const lowered = swept.runs.find(check => check.id === canonical.id);
+  assert.equal(lowered?.conclusion, 'failure');
+  assert.equal(lowered.head_sha, canonical.head_sha);
+  const decision = decisionOf(lowered);
+  assert.equal(decision.reason, 'approval deadline reached');
+  assert.equal(decision.decidedAt, tick.toISOString());
+  assert.ok(admitted.approval);
+  assert.ok(Date.parse(decision.decidedAt) < Date.parse(admitted.approval.expiresAt),
+    `Canonical check lowered at ${decision.decidedAt}, approval expires at ${admitted.approval.expiresAt}`);
 });
 
 function seedSweepDuplicates(checks: FakeChecks, conclusion: 'success' | 'failure' = 'success') {

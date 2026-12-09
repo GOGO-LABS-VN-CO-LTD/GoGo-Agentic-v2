@@ -75,18 +75,23 @@ export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
 const caseLabels = {
+  'integration-postgres-a': ['#381 pilot checkpoint keeps legacy turn refs through attempt migration'],
   'integration-postgres-b': [
     ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
       .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
     ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
       .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
   ],
+  'integration-postgres-c': [
+    ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
+    '#372 G5 pilot launcher manifests bind each run to its G3 window',
+  ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
     '#244 Temporal schema resume and frontend readiness',
     'owner cancellation immediately after the first workflow projection reaches cancelled',
   ],
-  [temporalPilotSlot]: temporalPilotCases,
+  [temporalPilotSlot]: [...temporalPilotCases],
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
@@ -98,6 +103,7 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',

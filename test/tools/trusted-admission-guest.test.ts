@@ -277,7 +277,7 @@ const plannerFile = 'temporal-pilot-planner.test.ts';
 const plannerCase = '#331 G5 prepare binds a loopback planner settlement before critique';
 const criticCase = '#332 G5 prepare through pinned shell and durable critic fences: critic-closed';
 
-function temporalFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
+function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   const dir = scratch(t);
   const destination = join(dir, 'record');
   const head = 'b'.repeat(40);
@@ -294,6 +294,31 @@ function temporalFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   assert.ok(result.stderr.length <= 512 + 'Admission error: \n'.length);
   return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
 }
+
+void test('#409 failure receipts expose PostgreSQL case and file labels only in their assigned slot', t => {
+  const admissionSlot = 'integration-postgres-c';
+  const admissionTitle = 'PostgreSQL G5 ordered pilot admission';
+  const admissionFile = 'postgres-g5-admission.test.ts';
+  const ready = '#365 production dispatch and planning: ready';
+  const window = '#372 G5 pilot launcher manifests bind each run to its G3 window';
+  for (const [slot, title, file, name, expectedFile, expectedName] of [
+    [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
+    [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
+    [pgSlot, pgTitle, admissionFile, ready, 'unknown', 'unknown'],
+    [admissionSlot, admissionTitle, 'postgres-g5.test.ts', pgCase, 'unknown', 'unknown'],
+    [admissionSlot, admissionTitle, admissionFile, 'PrivateCaseLabel', admissionFile, 'unknown'],
+  ] as const) {
+    const tap = [
+      'TAP version 13', `# Subtest: ${title}`, `    not ok 1 - ${name}`, '      ---',
+      `      location: '/guest/checkout/test/integration/${file}:8:5'`,
+      "      failureType: 'testCodeFailure'", '      ...', '    1..1', `not ok 1 - ${title}`,
+      '# pass 0', '# fail 2', '# skipped 0', '',
+    ].join('\n');
+    const { diagnostic, output } = slotFailure(t, tap, slot);
+    assert.deepEqual([diagnostic.slot, diagnostic.file, diagnostic.name], [slot, expectedFile, expectedName]);
+    assert.doesNotMatch(output, /PrivateCaseLabel|\/guest\/checkout/);
+  }
+});
 
 void test('#405 reports the first failed pilot case within the pilot slot', t => {
   const tap = [
@@ -313,7 +338,7 @@ void test('#405 reports the first failed pilot case within the pilot slot', t =>
     '  ...',
     '1..2', '# pass 0', '# fail 2', '# skipped 0', '',
   ].join('\n');
-  const { diagnostic, output } = temporalFailure(t, tap, temporalPilotSlot);
+  const { diagnostic, output } = slotFailure(t, tap, temporalPilotSlot);
   assert.deepEqual(diagnostic, {
     slot: temporalPilotSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerCase,
     failureType: 'testCodeFailure', pass: 0, fail: 2, skip: 0, tapBytes: Buffer.byteLength(tap),
@@ -325,9 +350,9 @@ void test('#405 pilot diagnostics are bound to the pilot slot', t => {
   const name = '#382 Temporal replacement worker recovers claim and custody receipts';
   const file = 'temporal-pilot-dispatch.test.ts';
   const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:12:6'\n  ...\n`;
-  const pilot = temporalFailure(t, tap, temporalPilotSlot).diagnostic;
+  const pilot = slotFailure(t, tap, temporalPilotSlot).diagnostic;
   assert.deepEqual([pilot.file, pilot.name], [file, name]);
-  const lifecycle = temporalFailure(t, tap).diagnostic;
+  const lifecycle = slotFailure(t, tap).diagnostic;
   assert.deepEqual([lifecycle.file, lifecycle.name], ['unknown', 'unknown']);
   for (const diagnostic of [{ ...pilot, slot: lifecycleSlot }, { ...pilot, slot: lifecycleSlot, file: undefined }]) {
     assert.equal(failureReceiptSchema.shape.diagnostic.safeParse(diagnostic).success, false);
@@ -344,9 +369,9 @@ void test('#405 guestResult requires clean pilot names and all 39 lifecycle dire
   for (const report of pilotReports) {
     if (report.passes) {
       assert.deepEqual(guestResult(head, pilot, status, report.log), {
-        kind: 'tap', script: pilot.script, title: pilot.title, minimum: 26, suiteCount: 0, suitePassed: false,
-        tests: report.tests, directPassed: 26, failed: 0, skipped: 0, todo: 0,
-      });
+        kind: 'tap', script: pilot.script, title: pilot.title, minimum: 33, suiteCount: 0, suitePassed: false,
+        tests: report.tests, directPassed: report.directPassed, failed: 0, skipped: 0, todo: 0,
+      }, report.label);
     } else {
       assert.throws(() => guestResult(head, pilot, status, report.log), /Temporal pilot TAP/, report.label);
     }
@@ -388,7 +413,7 @@ void test('#344 uses nested child evidence and scopes repeated ordinals to their
     '  ...',
     '1..1', '# pass 1', '# fail 3', '# skipped 2', '# todo 1', '',
   ].join('\n');
-  const { diagnostic } = temporalFailure(t, tap);
+  const { diagnostic } = slotFailure(t, tap);
   assert.deepEqual(diagnostic, {
     slot: lifecycleSlot, step: 'gate', exit: 1, file: 'temporal.test.ts', ordinal: 1, name: child,
     failureType: 'hookFailed', pass: 1, fail: 3, skip: 2, tapBytes: Buffer.byteLength(tap),
@@ -415,13 +440,13 @@ void test('#344 reports Node file timeout and cancellation from the direct diagn
       '  ...',
       '1..1', '# tests 1', '# suites 0', '# pass 0', '# fail 0', '# cancelled 1', '# skipped 0', '# todo 0', '',
     ].join('\n');
-    const { diagnostic, output } = temporalFailure(t, tap, temporalPilotSlot);
+    const { diagnostic, output } = slotFailure(t, tap, temporalPilotSlot);
     assert.deepEqual(diagnostic, {
       slot: temporalPilotSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
       failureType, pass: 0, fail: 0, skip: 0, tapBytes: Buffer.byteLength(tap),
     });
     assert.doesNotMatch(output, /\/guest\/checkout|ERR_TEST_FAILURE|test timed out after|did not finish/);
-    const ambiguous = temporalFailure(t, tap.replace(error, `Guest message: ${error}`), temporalPilotSlot);
+    const ambiguous = slotFailure(t, tap.replace(error, `Guest message: ${error}`), temporalPilotSlot);
     assert.equal(ambiguous.diagnostic.failureType, 'unknown');
     assert.doesNotMatch(ambiguous.output, /Guest message/);
   }
@@ -429,14 +454,14 @@ void test('#344 reports Node file timeout and cancellation from the direct diagn
 
 void test('#344 F-01 reports a protected file result without location and rejects conflicts', t => {
   const tap = `TAP version 13\nnot ok 1 - ${plannerFile}\n`;
-  const { diagnostic } = temporalFailure(t, tap, temporalPilotSlot);
+  const { diagnostic } = slotFailure(t, tap, temporalPilotSlot);
   assert.deepEqual(diagnostic, {
     slot: temporalPilotSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
     failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown', tapBytes: Buffer.byteLength(tap),
   });
 
   for (const location of ['/guest/temporal.test.ts:1:1', '/guest/unprotected.test.ts:1:1', 'malformed']) {
-    const conflict = temporalFailure(t, tap + `  ---\n  location: '${location}'\n  ...\n`, temporalPilotSlot);
+    const conflict = slotFailure(t, tap + `  ---\n  location: '${location}'\n  ...\n`, temporalPilotSlot);
     assert.equal(conflict.diagnostic.file, 'unknown', location);
     assert.equal(conflict.diagnostic.name, 'unknown', location);
   }
@@ -463,14 +488,14 @@ void test('#344 F-02 reports Node cancellation when the first failure is a child
     '  ...',
     '1..1', '# pass 0', '# fail 0', '# cancelled 2', '# skipped 0', '',
   ].join('\n');
-  const { diagnostic, output } = temporalFailure(t, tap);
+  const { diagnostic, output } = slotFailure(t, tap);
   assert.deepEqual(diagnostic, {
     slot: lifecycleSlot, step: 'gate', exit: 1, file: 'temporal.test.ts', ordinal: 1, name: child,
     failureType: 'cancelledByParent', pass: 0, fail: 0, skip: 0, tapBytes: Buffer.byteLength(tap),
   });
   assert.doesNotMatch(output, /\/guest\/checkout|ERR_TEST_FAILURE|did not finish|test timed out after/);
 
-  const ambiguous = temporalFailure(t, tap.replace(error, `Guest message: ${error}`));
+  const ambiguous = slotFailure(t, tap.replace(error, `Guest message: ${error}`));
   assert.equal(ambiguous.diagnostic.failureType, 'unknown');
   assert.doesNotMatch(ambiguous.output, /Guest message/);
 });
@@ -499,7 +524,7 @@ void test('#344 withholds ambiguous, unprotected and partial diagnostic fields',
     },
   ];
   for (const { tap, ordinal, name } of cases) {
-    const { diagnostic, output } = temporalFailure(t, 'TAP version 13\n' + tap, temporalPilotSlot);
+    const { diagnostic, output } = slotFailure(t, 'TAP version 13\n' + tap, temporalPilotSlot);
     assert.deepEqual({ file: diagnostic.file, ordinal: diagnostic.ordinal, name: diagnostic.name, type: diagnostic.failureType },
       { file: 'unknown', ordinal, name, type: 'unknown' });
     assert.doesNotMatch(output, /7293851046|SecretAlpha|SecretPath|FakeYamlCase|\x1b|X{20}|TAP version 13|\/guest\//);

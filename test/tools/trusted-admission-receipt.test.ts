@@ -222,7 +222,7 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
 });
 
 void test('TA1-F-01 rejects a full run missing a PostgreSQL, Brain, lifecycle or pilot slot', t => {
-  for (const missing of ['integration-postgres-a', 'integration-postgres-b', 'integration-temporal-brain',
+  for (const missing of ['integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-temporal-brain',
     'integration-temporal-lifecycle', temporalPilotSlot]) {
     const f = fixture();
     const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== missing).map(({ name }) => name)];
@@ -350,21 +350,55 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const f = fixture();
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
-    'v2', 'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
+    'v2', 'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c',
+    'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 11);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 12);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
   }
 });
 
+void test('#407 verifyReceipt accepts 34 direct pilot passes with a policy minimum of 33', () => {
+  const f = fixture();
+  const observation = f.result.proofs.find(proof => proof.slot === temporalPilotSlot)?.observation;
+  assert.ok(observation?.kind === 'tap');
+  assert.equal(observation.minimum, 33);
+  observation.tests = 34;
+  observation.directPassed = 34;
+  f.repackResult();
+  assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === temporalPilotSlot));
+});
+
+void test('#409 a PostgreSQL C receipt requires five direct passes and the exact candidate SHA', () => {
+  const slot = 'integration-postgres-c';
+  for (const [reason, mutate] of [
+    [/Suite observation.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
+      assert.ok(proof.observation.kind === 'tap');
+      assert.equal(proof.observation.directPassed, 5);
+      proof.observation.directPassed = 4;
+    }],
+    [/Execution proof binding mismatch.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
+      proof.measuredSha = sha('f');
+    }],
+  ] as const) {
+    const f = fixture();
+    const proof = f.result.proofs.find(proof => proof.slot === slot);
+    assert.ok(proof);
+    mutate(proof);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), reason);
+  }
+});
+
 void test('#405 verifyReceipt enforces slot-specific Temporal observations', () => {
   for (const [slot, mutate] of [
     ['integration-temporal-lifecycle', (observation: { directPassed: number }) => { observation.directPassed = 38; }],
-    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 25; }],
+    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 26; }],
+    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 28; }],
     [temporalPilotSlot, (observation: { suiteCount: number }) => { observation.suiteCount = 1; }],
   ] as const) {
     const f = fixture();

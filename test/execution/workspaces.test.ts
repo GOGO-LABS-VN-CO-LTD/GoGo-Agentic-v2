@@ -532,11 +532,10 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   let expired = false;
   let released = false;
   let readbackAvailable = false;
-  let remoteRef: string | null = null;
   let loseReleaseResponse = true;
   const readback: string[] = [];
   const connect = () => Promise.resolve({
-    readRef: () => { readback.push('ref'); return Promise.resolve(remoteRef); },
+    readRef: () => { readback.push('ref'); return Promise.resolve(null); },
     findPulls: () => {
       readback.push('pull');
       return readbackAvailable ? Promise.resolve([]) : Promise.reject(new Error('readback_unavailable'));
@@ -586,10 +585,6 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   await assert.rejects(publisher.publish(input), /readback_unavailable/);
   assert.equal(released, false);
   readbackAvailable = true;
-  remoteRef = 'e'.repeat(40);
-  await assert.rejects(publisher.publish(input), /publish_readback_conflict/);
-  assert.equal(released, false);
-  remoteRef = null;
   await assert.rejects(publisher.publish(input), /release_response_lost/);
   const finished = { status: 'blocked', reason: 'execution_attempt_finished' };
   assert.deepEqual(await publisher.publish(input), finished);

@@ -3,12 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import manifest from '../../package.json' with { type: 'json' };
-import { temporalPilotCases, temporalPilotRecoveryCases, temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { temporalPilotCases, temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { integrationShards } from '../../tools/ci-shards.ts';
 import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
-const pilotMinimum = 27;
+const pilotMinimum = 33;
 
 const lifecycleFile = 'test/integration/temporal.test.ts';
 const pilotFiles = [
@@ -59,7 +59,9 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   ]);
   const pilotNames = pilotFiles.flatMap(file => names(pilot.replace(pilotFiles.join(' '), file)));
   assert.ok(pilotNames.length >= pilotMinimum);
-  assert.deepEqual(pilotNames.sort(), [...temporalPilotCases, ...temporalPilotRecoveryCases].sort());
+  // Every protected name registers exactly once at the top level. Further cases are allowed.
+  assert.equal(temporalPilotCases.length, pilotMinimum);
+  for (const name of temporalPilotCases) assert.equal(pilotNames.filter(value => value === name).length, 1, name);
 });
 
 void test('BR-07 registers one direct Temporal lifecycle case with the matching admission observation', () => {

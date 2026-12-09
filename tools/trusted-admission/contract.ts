@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { temporalPilotCases, temporalPilotRecoveryCases, temporalPilotSlot } from './temporal-pilot.ts';
+import { temporalPilotCases, temporalPilotSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -87,7 +87,7 @@ const caseLabels = {
     '#244 Temporal schema resume and frontend readiness',
     'owner cancellation immediately after the first workflow projection reaches cancelled',
   ],
-  [temporalPilotSlot]: [...temporalPilotCases, ...temporalPilotRecoveryCases],
+  [temporalPilotSlot]: [...temporalPilotCases],
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],

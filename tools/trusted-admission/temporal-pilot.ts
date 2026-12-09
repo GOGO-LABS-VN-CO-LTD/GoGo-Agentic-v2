@@ -20,9 +20,6 @@ export const temporalPilotCases = [
     'closed', 'pass', 'wrong-model', 'lost', 'busy', 'grant', 'evidence', 'kill', 'objection', 'publish',
     'deadline', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
   ].map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
-] as const;
-
-export const temporalPilotRecoveryCases = [
   '#374 G5 prepare grants a fresh turn to an old Goal',
   '#381 G5 prepare resumes after pending, author and critic process deaths',
   ...['long-run', 'concurrent', 'prestart-retry', 'window-expired']

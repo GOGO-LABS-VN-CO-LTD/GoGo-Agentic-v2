@@ -86,9 +86,9 @@ void describe('A-06 v1 journal and signed ledger stay byte-stable', () => {
         '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
         '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql',
         '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-        '0071_command_id_conflicts.sql'] : []];
+        '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql'] : []];
     assert.deepEqual(migrations.slice(-tail.length), tail);
-    assert.equal(migrations.length, candidateBuild ? 69 : 31);
+    assert.equal(migrations.length, candidateBuild ? 70 : 31);
     assert.equal((migrations as readonly string[]).includes('0027_policy_recovery.sql'), false);
   });
 

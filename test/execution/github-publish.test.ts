@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { g5ReadTokenBundle } from '../../src/entry/g5-pilot-dispatch-preload.ts';
-import { verifyG5Installation, sandboxGitHub } from '../../src/execution/internal/github-publish.ts';
+import { verifyG5Installation, sandboxGitHub, sandboxGitHubReadback } from '../../src/execution/internal/github-publish.ts';
 
 import { fixtureInstallation, fixtureRepo, fixtureToken, invalidInstallationTokens } from '../integration/fixtures/g5-token.ts';
 
@@ -98,7 +98,7 @@ void test('G5 PR readback verifies both refs, both repositories and the canonica
     const parsed = new URL(url);
     if (parsed.pathname === '/repos/' + slug) return Promise.resolve(Response.json(repo));
     assert.equal(parsed.pathname, '/repos/' + slug + '/pulls');
-    assert.deepEqual(Object.fromEntries(parsed.searchParams), { head: target.owner + ':' + head, base, state: 'all', per_page: '2' });
+    assert.deepEqual(Object.fromEntries(parsed.searchParams), { head: target.owner + ':' + head, state: 'all', per_page: '2' });
     return Promise.resolve(Response.json([response]));
   });
   const remote = await sandboxGitHub(installation)(target);
@@ -116,6 +116,27 @@ void test('G5 PR readback verifies both refs, both repositories and the canonica
     response = { ...examplePull, ...invalid };
     await assert.rejects(remote.findPulls(head, base), /github_pr_binding_mismatch/);
   }
+});
+
+void test('#384 independent reconciliation sees a conflicting PR against a different base', async () => {
+  const file = 'g5-proof.txt';
+  const content = 'approved run\n';
+  const foreign = { ...examplePull, number: 15, html_url: `https://github.com/${slug}/pull/15`,
+    base: { ...examplePull.base, ref: 'release' } };
+  const reader = sandboxGitHubReadback(installation, (path, options) => {
+    assert.equal(options.method, undefined);
+    if (path.startsWith('/installation/')) return Promise.resolve(Response.json({ total_count: 1, repositories: [repo] }));
+    if (path === '/repos/' + slug) return Promise.resolve(Response.json(repo));
+    if (path.includes('/git/ref/')) return Promise.resolve(Response.json({ ref: 'refs/heads/' + head, object: { type: 'commit', sha: oid } }));
+    if (path.includes('/commits/')) return Promise.resolve(Response.json({ sha: oid, parents: [{ sha: examplePull.base.sha }], files: [{ filename: file }] }));
+    if (path.includes('/contents/')) return Promise.resolve(Response.json({ type: 'file', path: file, encoding: 'base64',
+      content: Buffer.from(content).toString('base64'), size: Buffer.byteLength(content) }));
+    const query = new URL(path, 'https://example.invalid').searchParams;
+    assert.equal(query.get('state'), 'all');
+    const selectedBase = query.get('base');
+    return Promise.resolve(Response.json([examplePull, foreign].filter(pull => !selectedBase || pull.base.ref === selectedBase)));
+  });
+  await assert.rejects(reader(target, 'refs/heads/' + head, file, oid, base), /github_pr_binding_mismatch/u);
 });
 
 void test('F-04 commit readback requires exactly the approved changed path', async t => {

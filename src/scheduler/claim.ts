@@ -26,6 +26,7 @@ export type ResumeClaim = z.infer<typeof ResumeClaimSchema>;
 const successionSchema = z.object({
   predecessor_request_id: id, successor_request_id: id, checkpoint_digest: digest, command_id: id,
   generation: z.coerce.number().pipe(revision), logical_run_id: id, request_revision: z.coerce.number().pipe(revision.min(1)),
+  successor_lease_epoch: z.coerce.number().pipe(revision.min(1)).nullish(),
 });
 
 const dispatch = { purpose: 'dispatch', action: 'read' } as const;
@@ -95,7 +96,7 @@ async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
     c.disposition='active' AND c.expires_at <= clock_timestamp() AND NOT EXISTS (
       SELECT 1 FROM v2.leases l WHERE (l.scope_id,l.goal_id,l.plan_id,l.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
     ) AS reclaimable
-    FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id,c.plan_id)=($1,$2,$3) AND c.disposition<>'abandoned'`,
+    FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id,c.plan_id)=($1,$2,$3) AND c.disposition NOT IN ('abandoned','stopped_for_successor')`,
     [...goalKey(plan.path), plan.path.planId]);
   const claimed = new Map(claims.rows.map(row => [id.parse(row.task_id), {
     requestId: id.parse(row.request_id), reclaimable: row.reclaimable === true,
@@ -112,6 +113,10 @@ async function findClaim(sql: Sql, scope: Queue['path']['scope'], requestId: str
     c.expires_at <= clock_timestamp() AS expired,
     c.disposition='active' AND expires_at > clock_timestamp() AND NOT EXISTS (
       SELECT 1 FROM v2.leases l WHERE (l.scope_id,l.goal_id,l.plan_id,l.task_id)=(c.scope_id,c.goal_id,c.plan_id,c.task_id)
+        AND NOT (l.state='released' AND EXISTS (SELECT 1 FROM v2.scheduler_claims stopped
+          WHERE (stopped.scope_id,stopped.goal_id,stopped.plan_id,stopped.task_id)=
+            (l.scope_id,l.goal_id,l.plan_id,l.task_id) AND stopped.disposition='stopped_for_successor'
+            AND to_jsonb(stopped)->>'lease_id'=l.lease_id AND to_jsonb(stopped)->>'lease_epoch'=l.epoch::text))
     ) AS pre_lease
     FROM v2.scheduler_claims c WHERE (scope_id,request_id)=($1,$2)`, [scopeKey(scope), requestId]);
   return row ? { preLease: row.pre_lease === true, expired: row.expired === true, disposition: row.disposition, claim: ClaimSchema.parse({
@@ -131,14 +136,16 @@ export async function readClaimSuccession(sql: Sql, path: SchedulerClaim['path']
   by: 'predecessor' | 'successor') {
   const column = by === 'predecessor' ? 'predecessor_request_id' : 'successor_request_id';
   const { rows: [row] } = await sql.query(`SELECT predecessor_request_id,successor_request_id,checkpoint_digest,command_id,
-    generation,logical_run_id,request_revision FROM v2.scheduler_claim_successions
+    generation,logical_run_id,request_revision,to_jsonb(s)->>'successor_lease_epoch' AS successor_lease_epoch
+    FROM v2.scheduler_claim_successions s
     WHERE (scope_id,goal_id,plan_id,task_id,${column})=($1,$2,$3,$4,$5)`,
   [...goalKey(path), path.planId, path.taskId, requestId]);
   if (!row) return null;
   const saved = successionSchema.parse(row);
   return { predecessorRequestId: saved.predecessor_request_id, requestId: saved.successor_request_id,
     checkpointDigest: saved.checkpoint_digest, expectedGeneration: saved.generation, commandId: saved.command_id,
-    logicalRunId: saved.logical_run_id, requestRevision: saved.request_revision };
+    logicalRunId: saved.logical_run_id, requestRevision: saved.request_revision,
+    ...(saved.successor_lease_epoch != null && { leaseEpoch: saved.successor_lease_epoch }) };
 }
 
 async function hasExecutionEvidence(sql: Sql, path: SchedulerClaim['path'], predecessorRequestId: string) {
@@ -219,7 +226,7 @@ export class Scheduler {
     });
   }
 
-  resume(context: TenantContext, input: ResumeClaim, verifyLocalAbsence?: () => Promise<boolean>) {
+  resume(context: TenantContext, input: ResumeClaim, verifyLocalAbsence?: () => Promise<boolean>, verifiedPostLease = false) {
     requireWorker(context);
     const request = ResumeClaimSchema.parse(input);
     const { path, planDigest, scopeEpoch, predecessorRequestId, checkpointDigest, expectedGeneration, commandId } = request;
@@ -232,6 +239,8 @@ export class Scheduler {
       const prior = await findClaim(sql, path.scope, predecessorRequestId);
       if (!prior || !sameTask(prior.claim.path, path) || prior.claim.planDigest !== planDigest
           || prior.claim.scopeEpoch !== scopeEpoch) return { status: 'stale_checkpoint' } as const;
+      const head = await lockGoal(sql, path);
+      if (await requestGoalClosed(sql, path, head)) return { status: 'terminal' } as const;
       const receipt = await readClaimSuccession(sql, path, predecessorRequestId, 'predecessor');
       if (receipt) {
         if (receipt.checkpointDigest !== checkpointDigest || receipt.expectedGeneration !== expectedGeneration) {
@@ -241,16 +250,15 @@ export class Scheduler {
         return { ...receipt, status: 'resumed', resumeFrom: 'claim_successor', claim } as const;
       }
 
-      const head = await lockGoal(sql, path);
-      if (await requestGoalClosed(sql, path, head)) return { status: 'terminal' } as const;
-      if (head.recovery_readback || head.workflow_needs_reconciliation || prior.disposition === 'leased'
-        || prior.disposition === 'succeeded' || await hasExecutionEvidence(sql, path, predecessorRequestId)) {
+      const postLease = prior.disposition === 'leased' && verifiedPostLease;
+      if (head.recovery_readback || head.workflow_needs_reconciliation || prior.disposition === 'succeeded'
+        || !postLease && (prior.disposition === 'leased' || await hasExecutionEvidence(sql, path, predecessorRequestId))) {
         return { status: 'reconcile_required' } as const;
       }
-      if (head.recovery_generation !== expectedGeneration || prior.disposition !== 'active') {
+      if (head.recovery_generation !== expectedGeneration || !postLease && prior.disposition !== 'active') {
         return { status: 'stale_checkpoint' } as const;
       }
-      if (!prior.expired) return { status: 'claim_not_expired' } as const;
+      if (!postLease && !prior.expired) return { status: 'claim_not_expired' } as const;
       const current = await currentPlan(sql, context, request, head);
       if (current?.approvalId !== prior.claim.approvalId || !await taskReady(sql, current.plan, planDigest, path.taskId)) {
         return { status: 'stale_checkpoint' } as const;
@@ -259,8 +267,9 @@ export class Scheduler {
       const checkpoint = await checkClaimCheckpoint(sql, path, checkpointDigest, prior.claim);
       if (!checkpoint) return { status: 'stale_checkpoint' } as const;
       const { reconcileRequired, logicalRunId, requestRevision } = checkpoint;
-      if (reconcileRequired) return { status: 'reconcile_required' } as const;
-      if (!verifyLocalAbsence || !await verifyLocalAbsence()) return { status: 'reconcile_required' } as const;
+      if (!postLease && (reconcileRequired || !verifyLocalAbsence || !await verifyLocalAbsence())) {
+        return { status: 'reconcile_required' } as const;
+      }
       if (this.canAllocate && !await this.canAllocate(sql, path)) return { status: 'route_busy' } as const;
       const existingCommand = await sql.query('SELECT 1 FROM v2.scheduler_claim_successions WHERE (scope_id,command_id)=($1,$2)',
         [key, commandId]);
@@ -268,17 +277,21 @@ export class Scheduler {
 
       const requestId = canonicalDigest({ kind: 'claim_successor', path, predecessorRequestId, checkpointDigest, expectedGeneration });
       const fields = [...goalKey(path), path.planId, path.taskId, planDigest, scopeEpoch, current.approvalId];
-      const { rows: [replacement] } = await sql.query(
-        'SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced', [...fields, predecessorRequestId, requestId]);
-      if (replacement?.replaced !== true) return { status: 'stale_checkpoint' } as const;
+      const { rows: [replacement] } = await sql.query(postLease
+        ? 'SELECT v2.reassign_stopped_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS lease_epoch'
+        : 'SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced', [...fields, predecessorRequestId, requestId]);
+      const leaseEpoch = postLease ? z.coerce.number().pipe(revision.min(1)).safeParse(replacement?.lease_epoch).data : undefined;
+      if (postLease ? leaseEpoch === undefined : replacement?.replaced !== true) return { status: 'stale_checkpoint' } as const;
       const { actorId, principalId } = context.principal.subject;
       await sql.query(`INSERT INTO v2.scheduler_claim_successions
         (scope_id,goal_id,plan_id,task_id,predecessor_request_id,successor_request_id,checkpoint_digest,generation,
-          command_id,logical_run_id,request_revision,actor_id,principal_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          command_id,logical_run_id,request_revision,actor_id,principal_id${postLease ? ',successor_lease_epoch' : ''})
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13${postLease ? ',$14' : ''})`,
       [...fields.slice(0, 4), predecessorRequestId, requestId, checkpointDigest, expectedGeneration, commandId,
-        logicalRunId, requestRevision, actorId, principalId]);
+        logicalRunId, requestRevision, actorId, principalId, ...(postLease ? [leaseEpoch] : [])]);
       await sql.query('UPDATE v2.scheduler_turns SET last_goal_id=$2 WHERE scope_id=$1', [key, path.goalId]);
       return { logicalRunId, requestRevision, predecessorRequestId, requestId, checkpointDigest, expectedGeneration, commandId,
+        ...(leaseEpoch !== undefined && { leaseEpoch }),
         status: 'resumed', resumeFrom: 'claim_successor', claim: { ...prior.claim, requestId } } as const;
     });
   }

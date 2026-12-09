@@ -19,7 +19,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b',
     title: 'PostgreSQL G5 cancellation and publication',
-    minimum: 17,
+    minimum: 20,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },
@@ -38,7 +38,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-pilot:it',
     title: 'Temporal G5 pilot',
-    minimum: 26,
+    minimum: 27,
     runner: 'blacksmith',
   },
   {

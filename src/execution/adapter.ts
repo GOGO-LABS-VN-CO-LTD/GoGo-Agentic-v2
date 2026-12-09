@@ -7,7 +7,7 @@ import type { ExecutionRequest, StopResult } from '../contracts/execution.ts';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, id, sameScope, sameSubject, SubjectSchema } from '../contracts/scope.ts';
-import { loadPlan, readGoalHead } from '../persistence/commands.ts';
+import { loadPlan, readGoalHead, workflowKey } from '../persistence/commands.ts';
 import { PolicyDenied, PolicyGate, PolicyProofDenied, PrincipalBroker } from '../persistence/policy.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy, Sql } from '../persistence/postgres.ts';
@@ -293,7 +293,10 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           if (!await cancellation.bindClaim(sql)) throw new PolicyProofDenied('current_owner_approval_required');
         },
       });
-      const publish = { write, target, binding: bound, attemptId: expected.attemptId, leases, store,
+      const publish = { write, target, binding: bound,
+        logical: { runId: 'goal-' + workflowKey(principals.environmentId, path), requestId: expected.claimRequestId, planDigest: expected.planDigest,
+          approvedInputDigest: sandboxPublishArguments(write, target.repositoryId) },
+        attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
       const root = registry.authorizeFor(path.scope, bound).worktreeRoot;

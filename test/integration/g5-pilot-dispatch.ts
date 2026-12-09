@@ -40,7 +40,6 @@ import { goalResource, ingressRequest, operationRegistry } from '../../src/persi
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { ConnectionBroker, postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
-import { appendUsage } from '../../src/persistence/usage.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
@@ -964,7 +963,8 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       return;
     }
     assert.deepEqual(await claim(), expected);
-    assert.ok(await cli('export', ...args));
+    const exported = attemptFiles.parse(await cli('export', ...args));
+    const builder = ExecutionRequestSchema.parse(await readJson(exported.requestFile));
     assert.equal((await query('SELECT 1 FROM v2.run_renewals WHERE scope_id=$1', [scopeId])).rowCount, 3);
     assert.equal((await query('SELECT 1 FROM v2.audit WHERE scope_id=$1 AND command_id=$2', [scopeId, claims.commandId])).rowCount, 1);
     await complete(args, mode === 'renewal-revoked' ? { async revoke() {
@@ -1003,9 +1003,13 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     } });
     if (mode === 'renewal-revoked') return;
     const after = await snapshot();
-    assert.deepEqual(after.settlements, before.settlements);
+    const settlement = after.settlements.find(row => row.invocation_id === builder.invocationId);
+    assert.ok(settlement);
+    assert.partialDeepStrictEqual(settlement.body, { invocation: { agentRole: 'builder',
+      work: { kind: 'execution', run: builder.path, deliveryAttemptId: builder.attemptId } } });
+    assert.deepEqual(after.settlements.filter(row => row !== settlement), before.settlements);
     assert.deepEqual(after.modelCalls, before.modelCalls);
-    assert.deepEqual(after.binding, [{ ...before.binding[0], execution_bindings: 1, executions: 1 }]);
+    assert.deepEqual(after.binding, [{ ...before.binding[0], reservations: 6, execution_bindings: 1, executions: 1 }]);
     assert.deepEqual((await query(`SELECT c.disposition,e.body->>'state' AS state FROM v2.scheduler_claims c
       JOIN v2.executions e USING(scope_id,goal_id,plan_id,task_id,run_id) WHERE c.scope_id=$1 AND c.request_id=$2`,
     [scopeId, requestId])).rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
@@ -1036,7 +1040,7 @@ export function assertPilotWindowPrepare(result: unknown, window: string, otherW
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false) {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -1123,6 +1127,14 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       };
     }
     const { approval, callerGrants } = goalGrants(path);
+    const billingAccountId = 'fixture-codex-account';
+    const costCenterId = 'fixture-builder-cost-center';
+    const usageGrant = makeGrant('pilot-builder-usage', worker.subject, 'append', 'metering',
+      { kind: 'usage', scope: config.scope, resourceId: canonicalDigest({ path: goalPath, billingAccountId, costCenterId }) });
+    callerGrants['usage.append'] = usageGrant;
+    const usageBinding = { path: goalPath, billingAccountId, costCenterId, grant: {
+      grantId: usageGrant.grantId, revision: usageGrant.revision, revokeEpoch: usageGrant.revokeEpoch,
+    } };
     const nextRunId = runId + '-next';
     const nextPath = pilotPlanPath(config, nextRunId);
     const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
@@ -1267,8 +1279,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           [config.environmentId, stopAuthorityKey]);
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['access-control','command','planning','owner-review','execution']::v2.id[],
           privileges=privileges || ARRAY['command'] WHERE scope_id=$1 AND actor_id=$2`, [key, owner.subject.actorId]);
-        await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs']::v2.id[],
-          privileges=ARRAY['command','dispatch','jobs'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
+        await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs','metering']::v2.id[],
+          privileges=ARRAY['command','dispatch','jobs','finance'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
         await storeGrant(sql, approval, reviewer.context);
         for (const grant of Object.values(callerGrants)) await storeGrant(sql, grant, reviewer.context);
         if (nextGrants) {
@@ -1281,8 +1293,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['reason','verify']::v2.id[],
             privileges=privileges || ARRAY['read','export']::v2.id[] WHERE scope_id=$1 AND actor_id IN ($2,$3)`,
           [key, worker.subject.actorId, owner.subject.actorId]);
-          await sql.query(`UPDATE v2.memberships SET privileges=privileges || ARRAY['finance']::v2.id[]
-            WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
           const brain = { version: 1, kind: 'product', scope: path.scope, brainId: plannerBrain,
             ownerPrincipalId: owner.subject.principalId, keyId: 'pilot-artifact-key' };
           await sql.query('INSERT INTO v2.brains (scope_id,brain_id,owner_id,key_id,body) VALUES ($1,$2,$3,$4,$5)',
@@ -1442,6 +1452,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           G5_PG_CONFIG_PATH: await saveHostFile('execution-pg.json', JSON.stringify({ url: appDsn })),
           G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
           G5_STOP_AUTHORITY_KEY: await saveHostFile('stop-authority.key', stopAuthorityKey),
+          G5_USAGE_BINDING_PATH: await saveHostFile('builder-usage.json', JSON.stringify(usageBinding)),
           G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
           G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
           G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
@@ -2433,24 +2444,34 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const assertRedacted = (output: string) => {
           assert.equal(output.includes(fixtureToken) || output.includes(fixtureBasic), false, 'installation credential leaked');
         };
-        const runEntry = async (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest, signal = subtest.signal) => {
-          const child = await exec(process.execPath, ['--import', 'tsx', '--import', driver,
+        const startEntry = (overrides: NodeJS.ProcessEnv = {}, requestPath = exportedRequest, signal = subtest.signal) => {
+          const execution = exec(process.execPath, ['--import', 'tsx', '--import', driver,
             '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
             'src/entry/execution.ts', requestPath],
-          { env: { ...process.env, ...hostEnv, ...overrides }, signal })
-            .catch((error: Error & { stdout?: string; stderr?: string }) => {
-              assertRedacted((error.stdout ?? '') + (error.stderr ?? '') + error.message);
-              throw error;
-            });
-          assertRedacted(child.stdout + child.stderr);
-          return JSON.parse(child.stdout) as unknown;
+          { env: { ...process.env, ...hostEnv, ...overrides }, signal });
+          const outcome = execution.then(({ stdout, stderr }) => {
+            assertRedacted(stdout + stderr);
+            return JSON.parse(stdout) as unknown;
+          }, (error: Error & { stdout?: string; stderr?: string }) => {
+            assertRedacted((error.stdout ?? '') + (error.stderr ?? '') + error.message);
+            throw error;
+          });
+          return { process: execution.child, outcome };
         };
+        const runEntry = (...args: Parameters<typeof startEntry>) => startEntry(...args).outcome;
         const denied = (reason: string) => (error: Error & { stdout?: string; code?: number }) => {
           assert.equal(error.code, 1);
           assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'denied', reason });
           return true;
         };
         const { claims } = G5WorkerProofSchema.parse(await readJson(proofFile));
+        const usageRows = async () => (await query(`SELECT kind, body FROM v2.usage_ledger
+          WHERE (scope_id,invocation_id)=($1,$2) ORDER BY kind`, [key, exported.invocationId])).rows.map(row => ({
+          kind: row.kind, body: UsageLedgerRecordSchema.parse(row.body),
+        }));
+        const usageAllows = async () => (await query(`SELECT correlation_id FROM v2.policy_decisions
+          WHERE (scope_id,invocation_id)=($1,$2) AND operation='usage.append' AND outcome='allow' AND binding_kind='invocation'
+          ORDER BY correlation_id`, [key, exported.invocationId])).rows.map(row => row.correlation_id);
         const launchIntents = () => query('SELECT 1 FROM v2.leases WHERE scope_id=$1 AND launch_intent IS NOT NULL', [key]);
         if (missingPin) {
           await assert.rejects(runEntry(), denied('policy_unavailable'));
@@ -2475,7 +2496,60 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
         await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+        if (publication === 'usage-crash') {
+          const barrier = join(hostRoot, 'usage-launch');
+          const remote = { G5_TEST_REMOTE_LOG: join(hostRoot, 'usage-remote.jsonl') };
+          const recordId = (kind: 'reservation' | 'settlement') => canonicalDigest({ scope: path.scope, invocationId: exported.invocationId, kind });
+          assert.deepEqual(await usageRows(), []);
+          const { process: workerProcess, outcome: first } = startEntry({ ...remote, G5_TEST_USAGE_LAUNCH_BARRIER: barrier });
+          let reservation;
+          try {
+            await waitForMarker(subtest.signal, barrier + '.entered', value => value === '', first);
+            const rows = await usageRows();
+            assert.deepEqual(rows.map(row => [row.kind, row.body.recordId]), [['reservation', recordId('reservation')]]);
+            reservation = rows[0]!;
+            assert.partialDeepStrictEqual(reservation.body.invocation, { invocationId: exported.invocationId, scope: path.scope,
+              billingAccountId, costCenterId, agentRole: 'builder', phase: 'execute', route: 'codex_cli',
+              work: { kind: 'execution', run: exported.path, deliveryAttemptId: exported.attemptId } });
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+            await withConnection(admin, conn => transaction(conn, async sql => {
+              // Readers continue. The worker can finish the turn but cannot commit its settlement.
+              await sql.query('LOCK TABLE v2.usage_ledger IN SHARE MODE');
+              await writeFile(barrier + '.release', '');
+              await waitForCondition(subtest.signal, async () => (await sql.query(`SELECT 1 FROM pg_locks waiting
+                WHERE waiting.relation='v2.usage_ledger'::regclass AND NOT waiting.granted
+                  AND waiting.mode='RowExclusiveLock' AND pg_backend_pid()=ANY(pg_blocking_pids(waiting.pid))`)).rowCount === 1,
+              15, first.then(() => assert.fail('worker exited before settlement')));
+              assert.ok(workerProcess.kill('SIGKILL'));
+              await assert.rejects(first, { signal: 'SIGKILL' });
+            }));
+          } finally {
+            await writeFile(barrier + '.release', '');
+            await first.catch(() => undefined);
+          }
+          assert.deepEqual(await usageRows(), [reservation]);
+          assert.deepEqual(await usageAllows(), [recordId('reservation')]);
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+          const published = await runEntry(remote);
+          assert.partialDeepStrictEqual(published, { status: 'published', number: 7 });
+          const raw = [{ source: 'codex_turn_completed' as const, eventId: exported.invocationId,
+            usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 } }];
+          const ledger = await usageRows();
+          assert.deepEqual(ledger.map(row => row.kind), ['reservation', 'settlement']);
+          assert.deepEqual(ledger[0], reservation);
+          assert.partialDeepStrictEqual(ledger[1]?.body, { recordId: recordId('settlement'), invocation: reservation.body.invocation,
+            outcome: 'succeeded', raw, units: normalizeCliUsage(raw), cost: { kind: 'cli_without_bill' } });
+          assert.deepEqual(await runEntry(remote), published);
+          assert.partialDeepStrictEqual(await invoke(['--import', driver], { ...hostEnv, ...remote }, 'reconcile', ...args), { published });
+          assert.partialDeepStrictEqual(await cli('finalize', path.goalId, exported.planDigest, String(exported.scopeEpoch)), { status: 'completed' });
+          assert.deepEqual(await usageRows(), ledger);
+          assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
+          return;
+        }
+        if (publication === 'lost-pull-ack') assert.deepEqual(await usageRows(), []);
         if (publication) {
+          const launchBarrier = join(hostRoot, 'usage-launch');
           const barrier = join(hostRoot, 'publish-barrier');
           const remoteLog = join(hostRoot, 'publish-remote.jsonl');
           const hide = join(hostRoot, 'publish-hidden');
@@ -2525,7 +2599,30 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           let first: Promise<unknown> | undefined;
           try {
             if (contender) await waitForMarker(subtest.signal, gate + '.ready', value => value === '', contender);
-            first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier });
+            first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier,
+              ...(publication === 'lost-pull-ack' && { G5_TEST_USAGE_LAUNCH_BARRIER: launchBarrier }) });
+            let launchUsage: Awaited<ReturnType<typeof usageRows>> | undefined;
+            if (publication === 'lost-pull-ack') {
+              await waitForMarker(subtest.signal, launchBarrier + '.entered', value => value === '', first);
+              launchUsage = await usageRows(); // The worker is paused before creating the workload.
+              assert.deepEqual(launchUsage.map(row => row.kind), ['reservation']);
+              assert.deepEqual(await usageAllows(), [launchUsage[0]?.body.recordId]);
+              const meteringWorker = await resolve('worker');
+              const settlementId = canonicalDigest({ scope: path.scope, invocationId: exported.invocationId, kind: 'settlement' });
+              await assert.rejects(new PolicyGate(meteringWorker.broker).authorize(meteringWorker.context, {
+                version: 1, operation: 'usage.append', purpose: 'metering', resource: usageGrant.capability.resource,
+                grant: usageBinding.grant, correlationId: settlementId,
+              }, { kind: 'invocation', invocationId: exported.invocationId }, () => Promise.resolve()),
+              { code: '23503', constraint: 'builder_usage_record_link' });
+              assert.deepEqual(await usageAllows(), [launchUsage[0]?.body.recordId]);
+              assert.partialDeepStrictEqual(launchUsage[0]?.body, { invocation: {
+                invocationId: exported.invocationId, scope: path.scope, billingAccountId, costCenterId,
+                requested: { provider: 'codex', family: 'gpt', model: 'gpt-6.2-sol' },
+                work: { kind: 'execution', run: exported.path, deliveryAttemptId: exported.attemptId },
+                phase: 'execute', agentRole: 'builder', route: 'codex_cli',
+              } });
+              await writeFile(launchBarrier + '.release', '');
+            }
             await waitForMarker(subtest.signal, barrier + '.entered', value => value === stage, first);
             await withConnection(admin, connection => transaction(connection, async sql => {
               assert.equal((await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
@@ -2637,23 +2734,21 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
                   WHERE scope_id=$1 AND attempt_id=$2 ORDER BY effect_kind`, [key, exported.attemptId])).rows,
                 [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
-                assert.deepEqual(await finalize(), { status: 'reconciliation_required' });
-                const recordedAt = new Date().toISOString();
-                const invocation = { version: 1, invocationId: exported.invocationId, scope: path.scope,
-                  costCenterId: 'pilot', brainId: null, issueId: null, phase: 'execute', agentRole: 'builder',
-                  traceId: exported.attemptId, correlationId: exported.attemptId, requested: model, route: 'codex_cli',
-                  billingAccountId: 'pilot', reservedAt: recordedAt,
-                  work: { kind: 'execution', run: exported.path, deliveryAttemptId: exported.attemptId, fixRoundId: null } } as const;
-                await withConnection(admin, sql => transaction(sql, tx => appendUsage(tx,
-                  { version: 1, kind: 'reservation', invocation, recordedAt, recordId: 'pilot-execution-reservation' })));
-                assert.deepEqual(await finalize(), { status: 'reconciliation_required' });
                 const raw = [{ source: 'codex_turn_completed' as const, eventId: exported.invocationId,
-                  usage: { input_tokens: 100, output_tokens: 20 } }];
-                await withConnection(admin, sql => transaction(sql, tx => appendUsage(tx, {
-                  version: 1, kind: 'settlement', invocation, recordedAt, recordId: 'pilot-execution-settlement',
-                  outcome: 'succeeded', served: model, providerRequestId: null, raw, units: normalizeCliUsage(raw),
-                  cost: { kind: 'cli_without_bill' },
-                })));
+                  usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 } }];
+                const ledger = await usageRows();
+                assert.deepEqual(ledger.map(row => row.kind), ['reservation', 'settlement']);
+                assert.deepEqual(ledger[0], launchUsage?.[0]);
+                assert.partialDeepStrictEqual(ledger[1]?.body, {
+                  outcome: 'succeeded', served: null, raw, units: normalizeCliUsage(raw), cost: { kind: 'cli_without_bill' },
+                });
+                assert.deepEqual(ledger[1]?.body.invocation, ledger[0]?.body.invocation);
+                assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
+                const mismatchedBinding = await save('other-usage.json', JSON.stringify({
+                  ...usageBinding, costCenterId: 'fixture-other-cost-center',
+                }));
+                await assert.rejects(runEntry({ G5_USAGE_BINDING_PATH: mismatchedBinding }), denied('approval_required'));
+                assert.deepEqual(await usageRows(), ledger);
                 const terminalBarrier = join(hostRoot, 'terminal-before-projection');
                 const terminalAbort = new AbortController();
                 const interrupted = invokeWithSignal(AbortSignal.any([subtest.signal, terminalAbort.signal]),
@@ -2668,7 +2763,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                   terminalAbort.abort();
                   await stopped;
                 }
-                const [terminal, duplicate] = await Promise.all([finalize(), finalize()]);
+                const [terminal, duplicate, workerReplay, readbackReplay] = await Promise.all([
+                  finalize(), finalize(), workerOutcome(), recover(),
+                ]);
+                assert.partialDeepStrictEqual(workerReplay, { status: 'published', number: 7, sha: calls[0]?.sha });
+                assert.deepEqual(readbackReplay, firstReadback);
+                assert.deepEqual(await usageRows(), ledger);
+                assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
                 assert.partialDeepStrictEqual(terminal, { status: 'completed' });
                 assert.deepEqual(duplicate, terminal);
                 assert.deepEqual(await finalize(), terminal);
@@ -2700,6 +2801,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             subtest.diagnostic(JSON.stringify({ calls, receipts: await statuses() }));
           } finally {
             await writeFile(barrier + '.release', '');
+            if (publication === 'lost-pull-ack') await writeFile(launchBarrier + '.release', '');
             if (contender) await writeFile(gate + '.stop', '');
             await Promise.allSettled([first, contender]);
           }
@@ -2929,8 +3031,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id)=($1,$2)) AS leases,
         (SELECT count(*)::int FROM v2.executions WHERE (scope_id,goal_id)=($1,$2)) AS executions`, [key, path.goalId])).rows;
       const beforeRefusal = await claimWrites();
-      // The lost-pull-ack case completed its Goal. A terminal Goal refuses the claim before any grant check.
-      await assert.rejects(awaitClaim(latestAttempt), publication === 'lost-pull-ack'
+      // A terminal Goal refuses the claim before any grant check.
+      await assert.rejects(awaitClaim(latestAttempt), publication === 'lost-pull-ack' || publication === 'usage-crash'
         ? /BLOCKED goal_terminal/u : /BLOCKED dispatch\/repository/u);
       assert.deepEqual(await claimWrites(), beforeRefusal);
       t.diagnostic(JSON.stringify({ sha: process.env.CANDIDATE_SHA ?? null, baseSha,

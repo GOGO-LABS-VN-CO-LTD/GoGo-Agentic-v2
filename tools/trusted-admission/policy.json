@@ -15,7 +15,7 @@
       "kind": "tap",
       "script": "test:it:b",
       "title": "PostgreSQL G5 cancellation and publication",
-      "minimum": 20
+      "minimum": 21
     },
     {
       "slot": "integration-postgres-c",

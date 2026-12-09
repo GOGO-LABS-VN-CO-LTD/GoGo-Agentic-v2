@@ -16,7 +16,7 @@ import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/dige
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { AgentExecutionSchema, ApprovalSchema, EventSchema, LeaseSchema } from '../../src/contracts/domain.ts';
 import { transitionExecution } from '../../src/contracts/transitions.ts';
-import { configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
+import { builderUsageResource, configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
 import type { ExecutionDeployment } from '../../src/execution/adapter.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
@@ -188,11 +188,45 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
   const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',
     exportAllowed: false, resource: { scope: gogo, kind: 'usage', resourceId: run.goalId } }, 'g5-usage-grant');
+  const usagePath = { scope: run.scope, goalId: run.goalId };
+  const usageBinding = { path: usagePath, billingAccountId: 'fixture-codex', costCenterId: 'fixture-builder',
+    grant: grantRef('g5-builder-usage-grant') };
+  const builderUsageGrant = grant(worker, { version: 1, capabilityId: 'g5-builder-usage', purpose: 'metering', action: 'append',
+    exportAllowed: false, resource: builderUsageResource(usagePath, usageBinding.billingAccountId, usageBinding.costCenterId) },
+  usageBinding.grant.grantId);
   const policyVersion = cliReadback ? fixtureDeployment.rolePolicy.policyId : ownerGrant.policyVersion;
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
   const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+  // These upgrade cases need the historical publication/readback schema and the real current
+  // builder writer. Install only its independent DDL. Keep its constraints active while the
+  // normal migrator later installs the canonical objects and records their migration history.
+  const legacyPublish = g5EntryMigrationCut(variant) === '0069_scheduler_claim_successions.sql';
+  if (legacyPublish || readbackUpgrade) {
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      for (const file of ['0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']) {
+        await sql.query(await readFile(new URL('../../migrations/' + file, import.meta.url), 'utf8'));
+      }
+      await sql.query(`ALTER INDEX v2.one_policy_allow_per_usage_record RENAME TO fixture_usage_record_allow;
+        ALTER TABLE v2.policy_decisions RENAME COLUMN usage_record_id TO fixture_usage_record_id;
+        ALTER TABLE v2.policy_decisions RENAME CONSTRAINT builder_usage_record_link TO fixture_usage_record_link`);
+    }));
+  }
+  const upgradeMeteredFixture = async () => {
+    const usage = () => withConnection(admin, sql => sql.query(`SELECT kind,body FROM v2.usage_ledger
+      WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`, [scope, request.invocationId]));
+    const before = (await usage()).rows;
+    assert.deepEqual(before.map(row => row.kind), ['reservation', 'settlement']);
+    await migrate(admin);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`DROP INDEX v2.fixture_usage_record_allow;
+        ALTER TABLE v2.policy_decisions DROP COLUMN fixture_usage_record_id`);
+    }));
+    assert.deepEqual((await usage()).rows, before);
+  };
   const savedClaims = () => withConnection(admin, sql => sql.query(
     'SELECT * FROM v2.scheduler_claims WHERE scope_id=$1 ORDER BY request_id', [scope]));
   async function verifyClaimUpgrade(dispositions: string[]) {
@@ -239,10 +273,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual((await history()).rows, withRequestIdentity);
     await migrate(admin);
     const currentHistory = (await history()).rows;
-    assert.deepEqual(currentHistory.slice(0, -10), withRequestIdentity);
-    assert.deepEqual(currentHistory.slice(-10).map(row => row.name),
+    assert.deepEqual(currentHistory.slice(0, -12), withRequestIdentity);
+    assert.deepEqual(currentHistory.slice(-12).map(row => row.name),
       ['0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql']);
+      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']);
     await migrate(admin);
     assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
@@ -250,9 +284,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.deepEqual((await history()).rows.slice(-16).map(row => row.name),
+    assert.deepEqual((await history()).rows.slice(-18).map(row => row.name),
       ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql']);
+      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
@@ -276,10 +310,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [worker, 'service', ['command', 'dispatch', 'execution']]] as const) {
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
-        role === 'service' && (replanBeforeLease || leaseBeforeReplan) ? [...purposes, 'planning']
-          : usageLag && role === 'service' ? [...purposes, 'metering'] : cliReadback && role === 'service' ? [...purposes, 'jobs'] : purposes,
-        usageLag && role === 'service' ? ['command', 'dispatch', 'finance']
-          : cliReadback && role === 'service' ? ['command', 'dispatch', 'jobs'] : ['command', 'dispatch']]);
+        role === 'service' ? [...purposes, 'metering', ...(replanBeforeLease || leaseBeforeReplan ? ['planning'] : []),
+          ...(cliReadback ? ['jobs'] : [])] : purposes,
+        role === 'service' ? ['command', 'dispatch', 'finance', ...(cliReadback ? ['jobs'] : [])] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
     await sql.query('INSERT INTO v2.goals(scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
@@ -322,6 +355,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.ok(controlGrant.kind === 'direct');
       await storeGrant(sql, { ...controlGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     }
+    assert.equal(builderUsageGrant.kind, 'direct');
+    await storeGrant(sql, { ...builderUsageGrant, policyVersion, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     if (usageLag) {
       assert.ok(usageGrant.kind === 'direct');
       await storeGrant(sql, { ...usageGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
@@ -431,6 +466,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: appUri })),
       G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
       G5_STOP_AUTHORITY_KEY: save('stop-authority.key', stopAuthorityKey),
+      G5_USAGE_BINDING_PATH: save('usage.json', JSON.stringify(usageBinding)),
       G5_WORKER_PROOF: save('worker.json', JSON.stringify({ claims, signature })),
       G5_WORKER_PUBLIC_KEY: save('worker.pub', publicKey.export({ format: 'pem', type: 'spki' })),
       G5_INVENTORY_ROOT: inventoryRoot, G5_ARTIFACT_ROOT: folder(join(state, 'artifacts')),
@@ -646,12 +682,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -17), history057);
-    assert.deepEqual(upgraded.slice(-17).map(row => row.name), [
+    assert.deepEqual(upgraded.slice(0, -19), history057);
+    assert.deepEqual(upgraded.slice(-19).map(row => row.name), [
       '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql',
       '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql',
       '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql',
+      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
     ]);
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
@@ -921,7 +957,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const executionDeployment: ExecutionDeployment = { pool: executionPool, policy: fixtureDeployment, journal, credentials, verify, subject: worker,
     request, workspace: workspaceSpec, queueId: binding.queueId, agentId: 'g5-codex', agentGrant: {
       grantId: agentGrant.grantId, revision: agentGrant.revision, revokeEpoch: agentGrant.revokeEpoch },
-    approvalGrantPolicyVersion: policyVersion,
+    approvalGrantPolicyVersion: policyVersion, usageBinding,
     prompt: cliReadback ? 'Write exactly ' + JSON.stringify(runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.'
       : 'Update the approved README.md', timeoutMs: 60_000,
     inventoryRoot, artifactRoot, stopAuthorityKey: variant === 'stop_authority_mismatch' ? randomBytes(32) : stopAuthorityKey,
@@ -1439,11 +1475,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         assert.deepEqual(after.slice(0, -1), before);
         assert.equal(after.at(-1)?.name, '0060_g5_readback_authority.sql');
         await migrate(admin, undefined, 'recovery/060');
-        await migrate(admin);
+        await upgradeMeteredFixture();
         const upgraded = (await history()).rows;
-        assert.deepEqual(upgraded.slice(0, -14), after);
-        assert.deepEqual(upgraded.slice(-14).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-        '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql']);
+        assert.deepEqual(upgraded.slice(0, -16), after);
+        assert.deepEqual(upgraded.slice(-16).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+        '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']);
         assert.deepEqual((await savedClaims()).rows, completed.rows);
         assert.deepEqual((await states()).rows, execution.rows);
         assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
@@ -1810,7 +1846,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
 
   // Replay the committed legacy dispatch with the current schema and no logical effect marker.
-  await migrate(admin);
+  await upgradeMeteredFixture();
   if (variant === 'expired_publish') await expire();
   const result = await submitExecution(request);
   if (variant === 'expired_publish') {

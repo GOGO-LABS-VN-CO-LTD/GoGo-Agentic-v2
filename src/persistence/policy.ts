@@ -211,6 +211,7 @@ export class PolicyGate {
 
     const grant = decision.grant && { ...decision.grant, scopeId: scopeKey(request.resource.scope) };
     const checkedRequest = row.operationId === 'goal.redrive' || row.operationId === 'replan.record_owner_evidence'
+      || (row.operationId === 'usage.append' && decision.binding.kind === 'invocation')
       ? { requestBytes: canonicalize(1, policyRequestFields(request)), targetBytes: canonicalize(1, request.resource) } : undefined;
     try {
       if (checks.brainRead) {

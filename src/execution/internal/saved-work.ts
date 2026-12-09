@@ -415,7 +415,7 @@ export class SavedWorkStore {
     return this.readDiffDenial(binding, attemptId)!;
   }
 
-  captureForExecution(binding: WorkspaceBinding, attemptId: string, stop: StopResult): SavedWorkManifest | DiffDenial {
+  captureForExecution(binding: WorkspaceBinding, attemptId: string, stop: StopResult, reuseSaved = false): SavedWorkManifest | DiffDenial {
     if (stop.outcome !== 'verified_stopped' || stop.identity.attemptId !== attemptId) {
       throw new Error('saved_work_foreign_stop_receipt');
     }
@@ -423,6 +423,12 @@ export class SavedWorkStore {
     if (prior) {
       this.assertEvidence(binding, prior.evidenceRef, stop);
       return prior;
+    }
+    // Stop cleanup can replay after publish preparation has already captured this attempt.
+    if (reuseSaved && existsSync(this.#artifactFile(binding, attemptId))) {
+      const saved = this.read(binding, attemptId);
+      if (canonicalDigest(saved.stop) !== canonicalDigest(stop)) throw new Error('foreign_saved_work_evidence');
+      return saved;
     }
     try {
       return this.capture(binding, attemptId, stop);

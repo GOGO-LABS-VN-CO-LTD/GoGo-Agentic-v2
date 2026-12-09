@@ -215,10 +215,6 @@ export class SandboxPublisher {
       }
       return { fenced: row.g5_publish_fenced === true, logicalPull: row.logical_pull === true };
     };
-    // The independent reader adopts interrupted logical pulls. Legacy markers keep 0060 worker reconciliation.
-    if (prior?.pullDispatched && !prior.receipt
-        && (await runSql(sql => readAttempt(sql, prior.value.sha)))?.logicalPull) return recoveryRequired;
-
     const fence = { lockGoal: cancellation?.lockGoal ?? ((sql: Sql) =>
       sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE', delivery.slice(0, 2))) };
     const readReceipts = (sql: Sql, status: 'confirmed' | 'absent') =>
@@ -283,6 +279,26 @@ export class SandboxPublisher {
       const pull = pulls[0];
       return { actual, result: pull && { status: 'published' as const, ...pull } };
     };
+    // An interrupted logical pull needs the independent reader's confirmed receipt.
+    if (prior?.pullDispatched && !prior.receipt && (await runSql(sql => readAttempt(sql, prior.value.sha)))?.logicalPull) {
+      const { rows: [row] } = await runSql(sql => sql.query(`SELECT a.receipt,a.receipt_digest,r.status,r.evidence_digest
+        FROM v2.g5_publish_adopted_receipts a JOIN v2.effect_receipts r
+        USING (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
+        WHERE ${deliveryKey} ORDER BY r.sequence DESC LIMIT 1`, delivery));
+      if (row?.status !== 'confirmed') return recoveryRequired;
+      const receipt = PublishReceiptSchema.parse(row.receipt);
+      if (receipt.sha !== prior.value.sha || row.evidence_digest !== row.receipt_digest || canonicalDigest(receipt) !== row.receipt_digest) {
+        throw new Error('publish_readback_conflict');
+      }
+      try {
+        const { result } = await observe(await connect(), receipt.sha);
+        if (!result || canonicalDigest(result) !== row.receipt_digest) throw new Error('publish_readback_missing');
+        return receipt;
+      } catch (error) {
+        if (error instanceof PublishReadUnavailable) return recoveryRequired;
+        throw error;
+      }
+    }
     const reconcilePull = async (current: z.infer<typeof PreparedPublishSchema>, expected?: ExecutionSuccess):
       Promise<ExecutionSuccess | typeof recoveryRequired> => {
       try {

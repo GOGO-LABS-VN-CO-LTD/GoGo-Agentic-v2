@@ -19,6 +19,8 @@ void test('PostgreSQL G5 cancellation and publication', async t => {
       skip: !optedIn, timeout: 240_000,
     }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
   }
+  await t.test('#411 builder usage survives execution worker death before settlement',
+    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'usage-crash'));
   await t.test('#384 G5 lost PR acknowledgement reconciles the original attempt',
     { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack'));
   await t.test('#384 G5 lost push acknowledgement runs only the pending pull',

@@ -199,6 +199,34 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
   const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+  // These upgrade cases need the historical publication/readback schema and the real current
+  // builder writer. Install only its independent DDL. Keep its constraints active while the
+  // normal migrator later installs the canonical objects and records their migration history.
+  const legacyPublish = g5EntryMigrationCut(variant) === '0069_scheduler_claim_successions.sql';
+  if (legacyPublish || readbackUpgrade) {
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      for (const file of ['0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']) {
+        await sql.query(await readFile(new URL('../../migrations/' + file, import.meta.url), 'utf8'));
+      }
+      await sql.query(`ALTER INDEX v2.one_policy_allow_per_usage_record RENAME TO fixture_usage_record_allow;
+        ALTER TABLE v2.policy_decisions RENAME COLUMN usage_record_id TO fixture_usage_record_id;
+        ALTER TABLE v2.policy_decisions RENAME CONSTRAINT builder_usage_record_link TO fixture_usage_record_link`);
+    }));
+  }
+  const upgradeMeteredFixture = async () => {
+    const usage = () => withConnection(admin, sql => sql.query(`SELECT kind,body FROM v2.usage_ledger
+      WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`, [scope, request.invocationId]));
+    const before = (await usage()).rows;
+    assert.deepEqual(before.map(row => row.kind), ['reservation', 'settlement']);
+    await migrate(admin);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`DROP INDEX v2.fixture_usage_record_allow;
+        ALTER TABLE v2.policy_decisions DROP COLUMN fixture_usage_record_id`);
+    }));
+    assert.deepEqual((await usage()).rows, before);
+  };
   const savedClaims = () => withConnection(admin, sql => sql.query(
     'SELECT * FROM v2.scheduler_claims WHERE scope_id=$1 ORDER BY request_id', [scope]));
   async function verifyClaimUpgrade(dispositions: string[]) {
@@ -1447,7 +1475,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         assert.deepEqual(after.slice(0, -1), before);
         assert.equal(after.at(-1)?.name, '0060_g5_readback_authority.sql');
         await migrate(admin, undefined, 'recovery/060');
-        await migrate(admin);
+        await upgradeMeteredFixture();
         const upgraded = (await history()).rows;
         assert.deepEqual(upgraded.slice(0, -16), after);
         assert.deepEqual(upgraded.slice(-16).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
@@ -1818,7 +1846,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
 
   // Replay the committed legacy dispatch with the current schema and no logical effect marker.
-  await migrate(admin);
+  await upgradeMeteredFixture();
   if (variant === 'expired_publish') await expire();
   const result = await submitExecution(request);
   if (variant === 'expired_publish') {

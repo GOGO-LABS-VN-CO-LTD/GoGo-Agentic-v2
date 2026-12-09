@@ -19,7 +19,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b',
     title: 'PostgreSQL G5 cancellation and publication',
-    minimum: 20,
+    minimum: 21,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },

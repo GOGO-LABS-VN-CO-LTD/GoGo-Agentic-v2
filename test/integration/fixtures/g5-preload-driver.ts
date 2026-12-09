@@ -160,6 +160,8 @@ function container(args: string[], running: boolean) {
     effects.launches++;
     effects.workload = args;
     effects.workloadMounts = mount;
+    // The workload was created even if SIGKILL prevents the worker's exit handler from running.
+    fs.writeFileSync(state, JSON.stringify(effects));
   }
   return created;
 }

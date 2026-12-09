@@ -10,7 +10,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 45,
+    minimum: 46,
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },
@@ -47,7 +47,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-pilot:it',
     title: 'Temporal G5 pilot',
-    minimum: 33,
+    minimum: 35,
     runner: 'blacksmith',
   },
   {

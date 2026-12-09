@@ -30,6 +30,7 @@ import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
@@ -757,6 +758,24 @@ void test('F-02 attests the exported manifest, reaches the entry broker, and bin
 function blocked(reason: string) {
   return (error: unknown) => error instanceof PilotBlocked && error.message === reason;
 }
+
+void test('#383 pilot forwards recorded base evidence to ordered Goal ingress', async t => {
+  const pilot = fixture(t, 'ordered');
+  const commandId = 'observed-base-movement';
+  const command = { path: { scope: path.scope, goalId: path.goalId }, commandId, eventId: commandId,
+    correlationId: commandId, expectedRevision: 3, kind: 'record_replan_evidence',
+    source: { evidenceId: commandId, revision: 1, digest: canonicalDigest('reviewed base movement') } };
+  const file = join(root, commandId + '.json');
+  writeFileSync(file, JSON.stringify(command), { mode: 0o600 });
+  const receipt = { delivery: 'sent' };
+  const submit = t.mock.method(GoalIngress.prototype, 'submit', (context: unknown, input: unknown) => {
+    assert.equal(context, workerContext);
+    assert.deepEqual(input, command);
+    return Promise.resolve(receipt);
+  });
+  assert.deepEqual(await pilot.replan(file), receipt);
+  assert.equal(submit.mock.callCount(), 1);
+});
 
 for (const [grantId, reason] of [[approval.authorization.grantId, 'approve/owner-review'], [agent.grantId, 'use/agent']] as const) {
   void test('#379 await-claim checks ' + reason + ' before allocating an ordered task', async t => {

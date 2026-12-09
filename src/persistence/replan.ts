@@ -70,6 +70,11 @@ export async function requireReplanReconciliation(sql: Sql, path: GoalPath) {
   // the existing effect receipt proves disposition for an unresolved row.
   const { rows } = await sql.query(`SELECT
     EXISTS (SELECT 1 FROM v2.leases WHERE (scope_id,goal_id)=($1,$2) AND state <> 'released')
+    OR EXISTS (SELECT 1 FROM v2.scheduler_claims c JOIN v2.leases l
+      ON (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch)=
+        (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,c.lease_id,c.lease_epoch)
+      WHERE (c.scope_id,c.goal_id)=($1,$2) AND c.disposition='leased'
+        AND l.launch_started AND c.verified_stop_digest IS NULL)
     OR EXISTS (SELECT 1 FROM v2.delivery_attempts a LEFT JOIN LATERAL (
       SELECT status FROM v2.effect_receipts r
       WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) =

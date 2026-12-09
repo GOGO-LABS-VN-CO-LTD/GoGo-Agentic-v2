@@ -51,7 +51,8 @@ async function load(): Promise<void> {
     && verifyG5WorkerSignature(proof, publicKey);
   if (!authentic() || canonicalDigest(manifest.request.path.scope) !== config.G5_CREDENTIAL_TENANT
       || manifest.workspace.credentialRef !== config.G5_CREDENTIAL_REF
-      || manifest.request.write?.file !== 'g5-proof.txt') return;
+      || !/^g5-proof(?:-[a-z0-9-]+)?\.txt$/u.test(manifest.request.write?.file ?? '')
+      || manifest.workspace.allowedPaths.length !== 1 || manifest.workspace.allowedPaths[0] !== manifest.request.write?.file) return;
   const journalRoot = await privatePath(config.G5_JOURNAL_ROOT, operatorHome);
   const witness = await privatePath(config.G5_JOURNAL_WITNESS, operatorHome);
   await privatePath(join(journalRoot, 'denials.jsonl'), operatorHome);

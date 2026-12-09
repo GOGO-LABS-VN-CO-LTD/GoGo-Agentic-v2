@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 45
+      "minimum": 46
     },
     {
       "slot": "integration-postgres-b",
@@ -36,7 +36,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot:it",
       "title": "Temporal G5 pilot",
-      "minimum": 33
+      "minimum": 35
     },
     {
       "slot": "integration-temporal-workflow",

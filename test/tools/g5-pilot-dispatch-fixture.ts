@@ -412,6 +412,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
+        if (statement.includes('FROM v2.replan_decisions')) return [];
         if (statement.includes('v2.plan_versions')) return [{ plan, goal, digest: planDigest(plan), canonical_bytes: planBytes(plan) }];
         if (statement.includes('FROM v2.approvals')) return [{ body: approval }];
         if (statement.includes('FROM v2.owner_run_requirements')) {
@@ -631,6 +632,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
     review: () => runPilotDispatch(deployment, host, ['review', path.goalId]),
+    replan: (file: string) => runPilotDispatch(deployment, host, ['replan', path.goalId, file]),
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
       ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),
     runDecision,

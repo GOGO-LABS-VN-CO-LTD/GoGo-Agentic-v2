@@ -88,7 +88,12 @@ export async function taskReady(sql: Sql, plan: PlanVersion, expectedDigest: str
   const task = plan.tasks.find(item => item.path.taskId === taskId);
   if (!task) return false;
   const completed = await completedTasks(sql, plan, expectedDigest);
-  return !completed.has(taskId) && task.dependencies.every(dependency => completed.has(dependency));
+  return !completed.has(taskId) && predecessorsComplete(plan, task, completed);
+}
+
+function predecessorsComplete(plan: PlanVersion, task: PlanVersion['tasks'][number], completed: Set<string>) {
+  return task.dependencies.every(dependency => completed.has(dependency))
+    && plan.planning.contracts.every(edge => !edge.consumers.includes(task.path.taskId) || completed.has(edge.producer));
 }
 
 async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
@@ -102,9 +107,11 @@ async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
     requestId: id.parse(row.request_id), reclaimable: row.reclaimable === true,
   }]));
   const completed = await completedTasks(sql, plan, expectedDigest);
-  const task = plan.tasks.find(({ path, dependencies }) =>
-    (!claimed.has(path.taskId) || claimed.get(path.taskId)?.reclaimable === true)
-    && !completed.has(path.taskId) && dependencies.every(dep => completed.has(dep)));
+  const task = plan.tasks.find(task => {
+    const { taskId } = task.path;
+    return (!claimed.has(taskId) || claimed.get(taskId)?.reclaimable === true)
+      && !completed.has(taskId) && predecessorsComplete(plan, task, completed);
+  });
   return task && { task, priorRequestId: claimed.get(task.path.taskId)?.requestId };
 }
 

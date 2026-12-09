@@ -369,7 +369,7 @@ void test('#405 guestResult requires clean pilot names and all 39 lifecycle dire
   for (const report of pilotReports) {
     if (report.passes) {
       assert.deepEqual(guestResult(head, pilot, status, report.log), {
-        kind: 'tap', script: pilot.script, title: pilot.title, minimum: 33, suiteCount: 0, suitePassed: false,
+        kind: 'tap', script: pilot.script, title: pilot.title, minimum: pilot.minimum, suiteCount: 0, suitePassed: false,
         tests: report.tests, directPassed: report.directPassed, failed: 0, skipped: 0, todo: 0,
       }, report.label);
     } else {

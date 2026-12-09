@@ -461,7 +461,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('#381 pilot checkpoint keeps legacy turn refs through attempt migration', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
-      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis }, true);
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis }, 'legacy-upgrade');
+    }, true));
+  await t.test('#383 pilot checkpoint reads both reasoning generations', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis }, 'successor-generation');
     }, true));
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);

@@ -9,7 +9,7 @@ import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema, sandboxPublishArguments } from '../src/contracts/execution.ts';
 import type { ExecutionWrite } from '../src/contracts/execution.ts';
-import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
+import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
@@ -343,7 +343,6 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
   const lookupGrant = await resolveGrant();
   const attempt = settings.attempt;
   requirePilot(attempt && lookupGrant, 'attempt_config');
-  const taskPath = { ...path, taskId: 'g5-proof' };
   try {
     const parsedId = digest.safeParse(input.attemptId);
     requirePilot(parsedId.success, 'cancel_attempt_binding');
@@ -357,7 +356,8 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
     const requestDigest = canonicalDigest(request);
     requirePilot(id.safeParse(input.attemptId).success && digest.safeParse(input.requestDigest).success
       && input.attemptId === ids.attemptId && input.requestDigest === requestDigest
-      && sameRun(request.path, { ...taskPath, executionRunId: ids.executionRunId })
+      && sameGoal(request.path, path) && request.path.executionRunId === ids.executionRunId
+      && (!samePlan(request.path, path) || request.path.taskId === 'g5-proof')
       && request.attemptId === ids.attemptId && request.leaseId === ids.leaseId
       && request.invocationId === ids.invocationId && request.reservationId === ids.reservationId
       && manifest.queueId === attempt.queueId && sameSubject(manifest.subject, config.identities.worker.subject),
@@ -379,7 +379,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
           ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.request_id)=
             (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)
         WHERE (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.plan_digest,c.scope_epoch,c.approval_id,c.request_id)=($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId, request.planDigest, request.scopeEpoch,
+      [scopeKey(path.scope), path.goalId, request.path.planId, request.path.taskId, request.planDigest, request.scopeEpoch,
         request.approvalId, claimRequestId]);
       requirePilot(claim.rowCount === 1 && request.leaseEpoch === Number(claim.rows[0]?.successor_lease_epoch ?? attempt.leaseEpoch)
         && await checkExecutionBinding(sql, manifest), 'cancel_claim_binding');

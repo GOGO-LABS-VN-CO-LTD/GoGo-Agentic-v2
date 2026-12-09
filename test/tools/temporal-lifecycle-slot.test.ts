@@ -8,7 +8,7 @@ import { integrationShards } from '../../tools/ci-shards.ts';
 import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
-const pilotMinimum = 33;
+const pilotMinimum = 35;
 
 const lifecycleFile = 'test/integration/temporal.test.ts';
 const pilotFiles = [

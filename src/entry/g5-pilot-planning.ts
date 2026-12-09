@@ -9,6 +9,7 @@ import { provenanceManifest } from '../context/collection.ts';
 import type { Collected } from '../context/collection.ts';
 import type { SafeQuestion } from '../context/assessment.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
+import { PlanVersionSchema } from '../contracts/domain.ts';
 import type { Approval, PlanTask, PlanVersion } from '../contracts/domain.ts';
 import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
 import { id, DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
@@ -52,9 +53,14 @@ function executable(task: PlanTask) {
     allowedActions: allowedActions.map(canonicalDigest).sort() };
 }
 
-export function requirePilotCandidate(candidate: PlanCandidate, envelope: PilotEnvelope) {
+export function requirePilotCandidate(candidate: PlanCandidate, envelope: PilotEnvelope, successor?: PlanVersion) {
   const { plan, canonicalBytes, digest } = candidate;
   requirePilot(planBytes(plan) === canonicalBytes && sha256(canonicalBytes) === digest, 'invalid_candidate_digest');
+  if (successor) {
+    requirePilot(successor.planning.parent && successor.planning.replan && planDigest(successor) === digest,
+      'pilot_successor_envelope');
+    return Object.freeze(candidate);
+  }
   const { path, revision, scopeEpoch, requestedBy, risk, approvalCapabilityId, effectiveConfigDigest, grantSnapshotDigest,
     budgetPolicyDigest } = envelope.plan;
   requirePilot(canonicalDigest({ path, revision, scopeEpoch, requestedBy, risk, approvalCapabilityId, effectiveConfigDigest,
@@ -337,7 +343,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     });
   };
   const resolvePlanDigests: PilotPlanningServices['authority']['resolvePlanDigests'] = async (context, requested) => {
-    requirePilot(samePlan(requested, path), 'pilot_plan_binding');
+    requirePilot(samePlan(requested, path) || host.successorPlan?.(requested), 'pilot_plan_binding');
     requirePilot(await options.enabled(), 'pilot_planning_disabled');
     const collector = collectorFor(context);
     const { broker } = host.principal(context);
@@ -417,15 +423,25 @@ export function composePilotPlanning(host: PilotPlanningHost,
     signal.throwIfAborted();
     requirePilot(await options.enabled(), 'pilot_planning_disabled');
     const output = await exported(context, signal);
-    const authority = planningAuthority(request, output.manifest);
-    const envelopeDigest = canonicalDigest({ authority, envelope: request.envelope, brief: artifact.evidence });
+    const { successor } = request;
+    if (successor) {
+      const pinned = host.successorPlan?.(successor.path);
+      const { replan, ...planning } = successor.planning;
+      requirePilot(pinned && replan && planning.parent && planDigest(pinned) === planDigest({ ...successor, planning }),
+        'pilot_successor_envelope');
+    }
+    const authority = successor ? undefined : planningAuthority(request, output.manifest);
+    const baseline = successor ?? authority!;
+    const target = successor?.path ?? path;
+    const envelopeDigest = canonicalDigest({ authority: baseline, envelope: request.envelope, brief: artifact.evidence });
     const manifestDigest = canonicalDigest(output.manifest);
-    const store = new PilotPlannerStore(broker, context, path, request.revision, envelopeDigest, manifestDigest, options.encryption, options.keyId);
+    const store = new PilotPlannerStore(broker, context, target, request.revision, envelopeDigest, manifestDigest, options.encryption, options.keyId);
     const { windowId, authorityWindowId } = await broker.run(context, authRead, sql => resolveDigests(context, sql, 'dispatch'), signal);
     let checkedConfig: { config: unknown } | undefined;
     const checkExternal = async (signal: AbortSignal) => {
       await requirePilotStart(() => withTimeout(() => options.enabled(), 5_000, 'pilot_planning_switch_timeout'), signal);
-      requirePilot(await withTimeout(() => host.briefCurrent(), 10_000, 'pilot_brief_check_timeout'), 'sandbox_base_moved');
+      requirePilot(await withTimeout(() => successor ? host.successorCurrent?.(successor) ?? Promise.resolve(false)
+        : host.briefCurrent(), 10_000, 'pilot_brief_check_timeout'), 'sandbox_base_moved');
       requirePilot(canonicalDigest((await exported(context, signal)).manifest) === manifestDigest, 'pilot_evidence_changed');
       checkedConfig = { config: await withTimeout(() => options.effectiveConfig(authorityWindowId), 5_000, 'pilot_config_check_timeout') };
     };
@@ -434,21 +450,22 @@ export function composePilotPlanning(host: PilotPlanningHost,
       requirePilot(window === windowId, 'pilot_planner_envelope_changed');
       requirePilot(checkedConfig !== undefined, 'plan_authority');
       const current = await resolveDigests(context, sql, 'dispatch', checkedConfig);
-      requirePilot(current.windowId === windowId && current.digests.effectiveConfigDigest === authority.effectiveConfigDigest
-        && current.digests.grantSnapshotDigest === authority.grantSnapshotDigest && current.digests.budgetPolicyDigest === authority.budgetPolicyDigest,
+      requirePilot(current.windowId === windowId && current.digests.effectiveConfigDigest === baseline.effectiveConfigDigest
+        && current.digests.grantSnapshotDigest === baseline.grantSnapshotDigest && current.digests.budgetPolicyDigest === baseline.budgetPolicyDigest,
       'plan_authority');
     };
     return { broker, gate, output, authority, store, envelopeDigest, manifestDigest, recheck, checkExternal, windowId };
   }
 
   async function validateCandidate(context: TenantContext, request: PilotPlanRequest, candidate: PlanCandidate) {
-    requirePilotCandidate(candidate, request.envelope);
+    requirePilotCandidate(candidate, request.envelope, request.successor);
     const { broker, store, recheck, checkExternal } = await prepare(context, request);
     await checkExternal(request.signal);
     const head = await broker.run(context, authRead, async sql => {
       const head = await readGoalHead(sql, goalPath, host.environmentId);
-      requirePilot(head.revision === request.revision && head.scope_epoch === context.scopeEpoch
-        && head.plan_id === null && !head.admission_open && !head.workflow_fenced && !head.recovery_readback
+      const parent = request.successor?.planning.parent;
+      requirePilot(head.revision === request.revision && head.scope_epoch === (request.successor ? request.successor.scopeEpoch - 1 : context.scopeEpoch)
+        && head.plan_id === (parent?.planId ?? null) && !head.admission_open && !head.workflow_fenced && !head.recovery_readback
         && head.workflow_lineage && head.workflow_key && head.workflow_token && head.workflow_sequence === request.revision,
       'pilot_planning_fence');
       await recheck(sql, request.signal);
@@ -464,7 +481,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
   }
 
   async function executionReadiness(goal: GoalPath, plan: PlanVersion, approval: Approval, committed: boolean) {
-    if (!sameGoal(path, goal) || !samePlan(path, plan.path) || !samePlan(path, approval.path)
+    if (!sameGoal(path, goal) || (!samePlan(path, plan.path) && !host.successorPlan?.(plan.path)) || !samePlan(plan.path, approval.path)
         || approval.decision !== 'approve' || approval.planDigest !== planDigest(plan)
         || approval.scopeEpoch !== plan.scopeEpoch || approval.planRevision !== plan.revision
         || approval.taskId !== null || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
@@ -492,22 +509,28 @@ export function composePilotPlanning(host: PilotPlanningHost,
     async planCandidate(context, request) {
       return planningOperation(async () => {
         const { broker, gate, authority, store, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
+        const { successor } = request;
+        const target = successor?.path ?? path;
         await store.pinEnvelope();
         let settled = await store.settle();
         if (!settled) {
           const api = await prepareTurn();
-          const invocationId = canonicalDigest({ path, kind: 'pilot-planner' });
+          const invocationId = canonicalDigest({ path: target, kind: 'pilot-planner', ...(successor && { revision: request.revision }) });
           const invocation: UsageInvocation = {
             version: 1, invocationId, scope: path.scope, costCenterId: options.costCenterId, brainId: null, issueId: '331',
-            work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId }, agentRole: 'synthesis', phase: 'plan',
+            work: { kind: 'planning', planningWorkId: target.planId, goalId: path.goalId }, agentRole: 'synthesis', phase: 'plan',
             traceId: invocationId, correlationId: invocationId, requested: authorModel, route: 'api',
             billingAccountId: options.billingAccountId, reservedAt: new Date().toISOString(),
           };
-          const text = prompt(authority, request, output.items);
+          const text = successor
+            ? 'Evaluate the proposed successor for the material change and return the complete replacement plan as JSON. Cite only the supplied evidence.\n'
+              + canonicalize(1, { plan: successor, source: Buffer.from(output.items[0]!.bytes).toString('utf8') })
+            : prompt(authority!, request, output.items);
           requirePilot(Buffer.byteLength(text) <= MAX_PROMPT_BYTES, 'context_prompt_too_large');
-          const { invocation: granted, result } = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path,
+          const { invocation: granted, result } = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path: target,
             taskId: request.envelope.task.path.taskId, revision: request.revision, envelopeDigest, manifestDigest, invocation,
             window: windowId, signal: request.signal, recheck,
+            ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
             beforeStart: checkExternal,
             check: async head => Boolean(head.workflow_key
               && head.workflow_lineage && head.workflow_token && await request.workflowFence(head.workflow_key,
@@ -519,9 +542,14 @@ export function composePilotPlanning(host: PilotPlanningHost,
         }
         request.signal.throwIfAborted();
         requirePilot(settled?.usage.outcome === 'succeeded', 'pilot_planner_author_unavailable');
-        const { candidate } = await assembleCandidates(context, authority, parsePilotDraft(settled.output),
-          collectorFor(context), request.signal);
-        requirePilotCandidate(candidate, request.envelope);
+        let candidate: PlanCandidate;
+        if (successor) {
+          const plan = PlanVersionSchema.parse(settled.output);
+          candidate = { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) };
+        } else {
+          ({ candidate } = await assembleCandidates(context, authority!, parsePilotDraft(settled.output), collectorFor(context), request.signal));
+        }
+        requirePilotCandidate(candidate, request.envelope, successor);
         await store.author(candidate.digest, settled, true);
         return candidate;
       });
@@ -540,12 +568,15 @@ export function composePilotPlanning(host: PilotPlanningHost,
           infrastructure: false, securitySensitive: false, skillDigest: options.skillDigest };
         if (options.critic) {
           const { broker, gate, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
-          const store = new PilotCriticStore(broker, context, path, request.revision, candidate.digest, options.encryption, options.keyId);
+          const { successor } = request;
+          const target = successor?.path ?? path;
+          const store = new PilotCriticStore(broker, context, target, request.revision, candidate.digest, options.encryption, options.keyId);
           await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({
-            path, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
+            path: target, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
             revision: request.revision, envelopeDigest, manifestDigest, window: windowId, recheck, beforeStart: checkExternal,
-            check: async current => current.revision === request.revision && current.workflow_phase === 'intake'
+            ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
+            check: async current => current.revision === request.revision && current.workflow_phase === (successor ? 'replanning' : 'intake')
               && Boolean(current.workflow_key && current.workflow_lineage && current.workflow_token
               && await request.workflowFence(current.workflow_key, current.workflow_lineage,
                 current.workflow_sequence, current.workflow_token)),
@@ -560,7 +591,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
 
         return {
           live: { version: 1, plan: candidate.plan, owner: brief.owner, revision: head.revision,
-            membershipEpoch: context.scopeEpoch, scopeEpoch: head.scope_epoch, ...digests },
+            membershipEpoch: context.scopeEpoch, scopeEpoch: request.successor?.scopeEpoch ?? head.scope_epoch, ...digests },
           policy,
           requirements, evidence,
           async readAuthor(reader, exact, signal) {

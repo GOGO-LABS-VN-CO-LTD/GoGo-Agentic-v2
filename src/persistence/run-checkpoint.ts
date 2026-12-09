@@ -117,7 +117,7 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
       UNION ALL SELECT 'request_revisions',to_jsonb(t) FROM v2.request_revisions t JOIN v2.request_bindings b
         USING (environment_id,scope_id,request_namespace,request_id)
         WHERE (b.scope_id,b.goal_id,b.environment_id,b.request_namespace,b.request_id)=($1,$2,$3,$4,$5)
-      UNION ALL SELECT 'plan_versions',to_jsonb(t) FROM v2.plan_versions t WHERE (t.scope_id,t.goal_id,t.plan_id)=($1,$2,$6)
+      UNION ALL SELECT 'plan_versions',to_jsonb(t) FROM v2.plan_versions t WHERE (t.scope_id,t.goal_id)=($1,$2)
       UNION ALL SELECT 'approvals',to_jsonb(t) FROM v2.approvals t WHERE (t.scope_id,t.goal_id)=($1,$2)
       UNION ALL SELECT 'scheduler_claims',to_jsonb(t) FROM v2.scheduler_claims t WHERE (t.scope_id,t.goal_id)=($1,$2)
       UNION ALL SELECT 'executions',to_jsonb(t) FROM v2.executions t WHERE (t.scope_id,t.goal_id)=($1,$2)
@@ -135,7 +135,11 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
       UNION ALL SELECT 'usage_reservations',to_jsonb(t) FROM reservations t
       UNION ALL SELECT 'usage_ledger',to_jsonb(t) FROM v2.usage_ledger t JOIN reservations USING (scope_id,invocation_id)
       UNION ALL SELECT 'g3_reservations',to_jsonb(t) FROM v2.g3_reservations t JOIN reservations USING (scope_id,invocation_id)`,
-  [...keys, environmentId, pilotRequestNamespace, alias, head.plan_id]);
+  [...keys, environmentId, pilotRequestNamespace, alias]);
+  const envelopes = rows.filter(row => row.source === 'pilot_planning_envelopes').map(row => sourceRow.parse(row.row))
+    .sort((a, b) => Number(a.revision) - Number(b.revision));
+  const critiqueRuns = rows.filter(row => row.source === 'pilot_critique_runs').map(row => sourceRow.parse(row.row))
+    .sort((a, b) => Number(a.revision) - Number(b.revision));
   const refs: z.infer<typeof reference>[] = [];
   const buckets = new Map<Source, z.infer<typeof sourceRow>[]>();
   for (const raw of [{ source: 'goals', row: owners[0]?.row }, ...rows]) {
@@ -150,7 +154,10 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
       }
     }
     const key = sources[source].map(column => String(keyPart.parse(row[column])));
+    if ((source === 'pilot_planning_envelopes' && row.revision !== envelopes[0]?.revision)
+      || (source === 'pilot_critique_runs' && row.revision !== critiqueRuns[0]?.revision)) key.push(String(keyPart.parse(row.revision)));
     if (source === 'pilot_critic_turns' && Number(row.attempt) > 1) key.push(id.parse(row.invocation_id));
+    if (source === 'pilot_critic_turns' && row.plan_digest !== critiqueRuns[0]?.plan_digest) key.push(digest.parse(row.plan_digest));
     const origin = { environmentId, goalPath: path, source, key };
     refs.push({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(row), provenance: canonicalDigest(origin) });
     const bucket = buckets.get(source);
@@ -178,14 +185,14 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   }
 
   const planRows = read('plan_versions');
-  const plan = head.plan_id === null ? null : planRow.parse(planRows[0]);
+  const plan = head.plan_id === null ? null : planRow.parse(planRows.find(row => row.plan_id === head.plan_id));
   if (plan && planDigest(PlanVersionSchema.parse(plan.body)) !== plan.digest) return invalid();
   const approvals = read('approvals');
   const claims = read('scheduler_claims');
-  const [envelope] = read('pilot_planning_envelopes');
-  const planner = read('pilot_planner_turns').find(turn => turn.dispatch_state !== 'absent');
-  const [critique] = read('pilot_critique_runs');
-  const critics = read('pilot_critic_turns').filter(turn => turn.dispatch_state !== 'absent');
+  const envelope = envelopes.at(-1);
+  const planner = read('pilot_planner_turns').find(turn => turn.revision === envelope?.revision && turn.dispatch_state !== 'absent');
+  const critique = critiqueRuns.find(run => run.revision === envelope?.revision);
+  const critics = read('pilot_critic_turns').filter(turn => turn.plan_digest === critique?.plan_digest && turn.dispatch_state !== 'absent');
   const verdicts = read('plan_critique_entries');
   const reservations = read('usage_reservations');
   const ledger = read('usage_ledger').map(row => ledgerRow.parse(row));
@@ -228,7 +235,7 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     if (i !== 0 && charge?.outcome === 'succeeded' && (!turn.lease_closed || !turn.session_id || !observation
       || !charge.raw.some(raw => raw.source === 'claude_result' && raw.eventId === turn.session_id))) return invalid();
     if (i === 0) return Boolean(author);
-    const verdict = verdicts.find(row => row.entry_id === turn.slot);
+    const verdict = verdicts.find(row => row.plan_digest === turn.plan_digest && row.entry_id === turn.slot);
     if (!verdict) return false;
     const body = z.object({ slot: id, sessionId: id, invocationId: id, requestDigest: digest }).safeParse(verdict.body).data;
     if (!body || body.slot !== turn.slot || body.sessionId !== turn.session_id || body.invocationId !== invocation
@@ -240,8 +247,9 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
 
   const active = claims.filter(row => row.plan_id === head.plan_id
     && typeof row.disposition === 'string' && ['active', 'leased', 'succeeded'].includes(row.disposition));
-  if (active.length > 1) return invalid();
-  const claim = active[0];
+  if (active.some(row => row.plan_digest !== plan?.digest || !approvals.some(approval => approval.approval_id === row.approval_id))) return invalid();
+  const outstanding = active.filter(row => row.disposition !== 'succeeded');
+  const claim = outstanding.length === 1 ? outstanding[0] : active.length === 1 ? active[0] : undefined;
   const approval = claim ? approvals.find(row => row.approval_id === claim.approval_id)
     : approvals.filter(row => row.plan_id === head.plan_id).sort((a, b) => Number(b.decision_sequence) - Number(a.decision_sequence))[0];
   if (claim && (!approval || claim.plan_digest !== plan?.digest)) return invalid();
@@ -266,6 +274,8 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
     | { resumeFrom: 'claim_successor'; expectedGeneration: number } | undefined;
   if (head.workflow_terminal_pending || ['cancelling', 'cancelled', 'completed', 'abandoned'].includes(phase)) {
     resume = { resumeDisposition: 'terminal' };
+  } else if (outstanding.length > 1) {
+    resume = { resumeDisposition: 'reconcile_required' };
   } else if (claim?.disposition === 'leased'
       && (await sql.query("SELECT to_regclass('v2.g5_publish_absences') IS NOT NULL AS ready")).rows[0]?.ready === true
       && (await sql.query(`SELECT 1 FROM v2.g5_publish_absences a WHERE (a.scope_id,a.goal_id,a.request_id)=($1,$2,$3)

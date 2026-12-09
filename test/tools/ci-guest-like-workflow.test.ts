@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -112,7 +112,7 @@ void test('G5 KVM preparation uses the protected pin and leaves other slots runn
   const setup = job.steps.at(-2) ?? assert.fail('missing KVM preparation');
   assert.equal(setup.id, 'g5-kvm');
   assert.equal(setup['continue-on-error'], "${{ matrix.group == 'containers' }}");
-  for (const command of ['protected/tools/trusted-admission/guest-image.json', 'test -w /dev/kvm',
+  for (const command of ['protected/tools/trusted-admission/guest-image.json',
     'qemu-system-x86 qemu-utils xorriso', 'echo "ready=true" >> "$GITHUB_OUTPUT"']) {
     assert.ok(setup.run?.includes(command), command);
   }
@@ -120,30 +120,63 @@ void test('G5 KVM preparation uses the protected pin and leaves other slots runn
   assert.equal(job['timeout-minutes'], 110);
 });
 
-void test('KVM preflight rejects permission denied before marking the VM ready', t => {
+void test('KVM preflight uses effective read/write access before marking the VM ready', async t => {
   const setup = workflow('ci-guest-like').jobs['guest-like']?.steps.find(step => step.id === 'g5-kvm')?.run;
   assert.ok(setup);
-  const directory = mkdtempSync(join(tmpdir(), 'guest-kvm-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const output = join(directory, 'ready');
-  for (const missing of ['group', 'read', 'write', 'none']) {
-    writeFileSync(output, '');
-    const fixture = `sudo() { :; }
-dpkg-query() { :; }
-id() { case "$1" in -Gn) echo "$GROUPS_FIXTURE";; *) echo runner;; esac; }
-test() { case "$1" in -r) [[ "$MISSING" != read ]];; -w) [[ "$MISSING" != write ]];; *) return 0;; esac; }`;
-    const boot = `echo 'QEMU launched'
-if [[ "$MISSING" != none ]]; then
-  echo 'Could not access KVM kernel module: Permission denied' >&2
-  exit 1
-fi`;
-    const result: SpawnSyncReturns<string> = spawnSync('bash', ['-ec', [fixture, setup, boot].join('\n')], { encoding: 'utf8',
-      env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, MISSING: missing,
-        GROUPS_FIXTURE: missing === 'group' ? 'runner nokvm' : 'runner kvm' } });
-    assert.equal(result.status, missing === 'none' ? 0 : 1, missing);
-    assert.equal(readFileSync(output, 'utf8'), missing === 'none' ? 'ready=true\n' : '');
-    assert.equal(result.stdout.includes('QEMU launched'), missing === 'none', result.stderr);
-    if (missing !== 'none') assert.match(result.stderr, /Permission denied.*\/dev\/kvm.*kvm group/);
+  // Some offline lanes run without Linux ACL tooling or host privileges.
+  const privileged = process.getuid?.() === 0 ? [] : ['sudo', '-n'];
+  const hasAclFixture = process.platform === 'linux'
+    && (privileged.length === 0 || spawnSync('sudo', ['-n', 'true']).status === 0)
+    && spawnSync('setfacl', ['--version']).status === 0;
+  t.diagnostic(hasAclFixture ? 'root-owned Linux ACL fixture' : 'unprivileged file mode fixture');
+  const asRoot = (command: string, ...args: string[]) => {
+    const [executable, ...commandArgs] = [...privileged, command, ...args];
+    execFileSync(executable!, commandArgs, { stdio: 'pipe' });
+  };
+  const groups = execFileSync('id', ['-Gn'], { encoding: 'utf8' }).trim().split(/\s+/);
+  const run = setup.replace('test -c /dev/kvm', 'test -f "$KVM_FIXTURE"')
+    .replaceAll(/(test -[rw] |node - )\/dev\/kvm/g, '$1"$KVM_FIXTURE"');
+  const prepare = 'GITHUB_OUTPUT=$1\nKVM_FIXTURE=$2\nexport PATH="$3"\nsudo() { :; }\ndpkg-query() { :; }';
+  const sentinel = 'echo KVM_PREFLIGHT_CONTINUED';
+  for (const writeAllowed of [true, false]) {
+    await t.test(writeAllowed ? 'read/write without kvm group' : 'read-only access', t => {
+      if (!hasAclFixture && (process.getuid?.() === 0 || (writeAllowed && groups.includes('kvm')))) {
+        t.skip('fixture requires an unprivileged runner outside the kvm group');
+        return;
+      }
+      const directory = mkdtempSync(join(tmpdir(), 'guest-kvm-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const imagePin = join(directory, 'protected/tools/trusted-admission');
+      mkdirSync(imagePin, { recursive: true });
+      writeFileSync(join(imagePin, 'guest-image.json'), '{}');
+      const device = join(directory, 'kvm');
+      const output = join(directory, 'ready');
+      writeFileSync(device, '');
+      writeFileSync(output, '');
+      const bash = ['bash', '-eo', 'pipefail', '-c', [prepare, run, sentinel].join('\n'),
+        'g5-kvm', output, device, process.env.PATH ?? ''];
+      let command = bash;
+      if (hasAclFixture) {
+        const gid = execFileSync('id', ['-g', 'nobody'], { encoding: 'utf8' }).trim();
+        chmodSync(directory, 0o755);
+        chmodSync(output, 0o644);
+        asRoot('chown', 'root:root', device);
+        asRoot('chown', `nobody:${gid}`, output);
+        const access = writeAllowed ? 'rw' : 'r';
+        asRoot('setfacl', '--set', `u::rw,u:nobody:rw,g::---,m::${access},o::---`, device);
+        command = [...privileged, 'setpriv', '--reuid=nobody', `--regid=${gid}`, '--clear-groups', ...bash];
+      } else {
+        chmodSync(device, writeAllowed ? 0o600 : 0o400);
+      }
+      const [executable = 'bash', ...args] = command;
+      const result = spawnSync(executable, args, { cwd: directory, encoding: 'utf8',
+        env: { PATH: process.env.PATH } });
+      assert.ifError(result.error);
+      assert.equal(result.status, writeAllowed ? 0 : 1, result.stderr);
+      assert.equal(readFileSync(output, 'utf8'), writeAllowed ? 'ready=true\n' : '');
+      assert.equal(result.stdout.includes('KVM_PREFLIGHT_CONTINUED'), writeAllowed);
+      if (!writeAllowed) assert.match(result.stderr, /\/dev\/kvm.*O_RDWR.*EACCES/);
+    });
   }
 });
 

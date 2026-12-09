@@ -8,6 +8,8 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
+import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotTap } from './temporal-tap-fixtures.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -254,12 +256,30 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
 });
 
 type FakeArtifacts = Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }>;
-function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts) {
+function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts,
+  jobsSequence?: { url: string; snapshots: unknown[] }) {
   const preload = join(dir, 'fake-api.mjs');
   writeFileSync(preload, `import { GitHub } from ${JSON.stringify(import.meta.resolve('../../tools/trusted-admission/github.ts'))};
 const responses = ${JSON.stringify(responses)};
+const sequence = ${JSON.stringify(jobsSequence)};
+let reads = 0;
+if (sequence) {
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if ([1000, 2000, 4000, 8000].includes(ms)) {
+      process.stderr.write('jobs pause ' + ms + '\\n');
+      return timeout(callback, 0, ...args);
+    }
+    return timeout(callback, ms, ...args);
+  };
+}
 globalThis.fetch = async input => {
   const url = String(input);
+  if (url === sequence?.url) {
+    const snapshot = sequence.snapshots[Math.min(reads++, sequence.snapshots.length - 1)];
+    process.stderr.write('jobs read\\n');
+    return Response.json(snapshot);
+  }
   if (!(url in responses)) throw new Error('offline ' + url);
   return Response.json(responses[url]);
 };
@@ -321,9 +341,9 @@ function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
   const eventFile = join(dir, 'event.json');
   const artifacts: FakeArtifacts = {};
   function control(command: 'prepare' | 'collect' | 'observe' | 'e2e', event: unknown, runId: number,
-    extraEnv: NodeJS.ProcessEnv = {}) {
+    extraEnv: NodeJS.ProcessEnv = {}, jobsSequence?: Parameters<typeof fakeApiPreload>[3]) {
     writeFileSync(eventFile, JSON.stringify(event));
-    const preload = fakeApiPreload(dir, responses, artifacts);
+    const preload = fakeApiPreload(dir, responses, artifacts, jobsSequence);
     const file = { prepare: 'controller', collect: 'executor', observe: 'observe', e2e: 'e2e' }[command];
     const out = mkdtempSync(join(dir, command));
     const args = command === 'e2e' ? ['e2e.ts', out] : ['control.ts', command, out];
@@ -390,7 +410,7 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     responses[`${api}/actions/runs/${run.id}`] = run;
     responses[`${api}/actions/workflows/${basename(run.path)}`] = { id: run.workflow_id, path: run.path, state: 'active' };
   }
-  const jobs = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
+  const jobs: Job[] = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
     ...job(500 + i, 700 + i), name, run_id: executor.id, head_sha: revision,
     steps: name === 'Admission / v2' ? suiteSteps(blacksmithSuite) : [],
   }));
@@ -401,10 +421,34 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     slot: 'v2', checkRunId: 701, measuredSha: candidate,
     observation: { kind: 'check', script: 'check', checkPassed: true, buildPassed: true },
   }));
-  const collected = control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
-    ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+  const collect = (snapshots: { total_count: number; jobs: typeof jobs }[]) =>
+    control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
+      ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+    }, { url: `${api}/actions/runs/${executor.id}/attempts/1/jobs?per_page=100&page=1`, snapshots });
+  const suite = jobs[1]!;
+  const gate = suite.steps.find(step => step.name === 'Admission host gate')!;
+  const snapshot = (updated: typeof suite, count = jobs.length) => ({
+    total_count: count, jobs: [jobs[0]!, updated, ...jobs.slice(2), ...(count > jobs.length ? [updated] : [])],
   });
+  const pending = snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, status: 'in_progress', conclusion: null } : step) });
+  const collected = collect([pending, snapshot(suite)]);
   assert.equal(collected.status, 0, collected.stderr);
+  assert.equal(collected.stderr.trim(), 'jobs read\njobs pause 1000\njobs read');
+  for (const [invalid, reads, error] of [
+    [pending, 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.filter(step => step !== gate) }), 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, conclusion: 'skipped' } : step) }), 1,
+      /Missing successful host gate/],
+    [snapshot({ ...suite, name: 'Admission / another-slot' }), 1, /artifact binding mismatch/],
+    [snapshot({ ...suite, run_attempt: 2 }), 1, /foreign/],
+    [snapshot(suite, jobs.length + 1), 1, /Duplicate executor jobs/],
+  ] as const) {
+    const rejected = collect([invalid]);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr, error);
+    assert.equal(rejected.stderr.match(/jobs read/g)?.length, reads);
+    assert.throws(() => readFileSync(rejected.manifestFile), /ENOENT/);
+  }
   const receiptText = readFileSync(collected.manifestFile, 'utf8');
   const receipt = JSON.parse(receiptText) as ResultManifest;
   assert.deepEqual(receipt.proofs.map(({ slot, gateStep }) => ({ slot, gateStep })), [{ slot: 'v2', gateStep: 6 }]);
@@ -443,7 +487,9 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
       if (ok) {
         const observation = gate.kind === 'check'
           ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
-          : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
+          : gate.slot === temporalPilotSlot
+            ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap())
+            : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
             requiredCase: gate.requiredCase };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({

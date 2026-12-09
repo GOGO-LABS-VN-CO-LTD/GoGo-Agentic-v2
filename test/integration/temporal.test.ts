@@ -1,6 +1,5 @@
 import { handoffReassignmentStateCase } from './handoff-reassignment-state.ts';
 import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
-import { g5PilotAdmissionCase, g5PilotDispatchCase, g5PilotLegacyRequestCase } from './g5-pilot-dispatch.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
@@ -185,26 +184,6 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   finally { await pool.end(); }
 }));
 
-void test('#245 G5 approved pilot task reaches durable dispatchability', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotLegacyRequestCase(t));
-
-void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
-
-void test('#382 Temporal replacement worker recovers claim and custody receipts', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
-}, t => g5PilotAdmissionCase(t, 'claim-successor-restart'));
-
-void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, true));
-
-void test('G5 worker proof is denied on an upgraded deployment before explicit commission', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, true));
-
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { bundleWorkflowCode, NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
     { createGoalWorker, goalWorkerOptions, workflowsPath }] = await Promise.all([
@@ -224,6 +203,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
   await negativeE2eCases(t, topology, pool, workerContext);
+  await t.test('BR-07 records the reasoning Worker api-turn boundary', st => workerEntryCase(st, topology, pool, 'br07'));
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   await t.test('#14 rejects the previous handoff recipient after production worker restart',
     st => workerEntryCase(st, topology, pool, true));

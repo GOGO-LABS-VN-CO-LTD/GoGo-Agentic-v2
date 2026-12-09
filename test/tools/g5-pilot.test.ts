@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, pbkdf2Sync, sign } from 'node:crypto';
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { tmpdir, userInfo } from 'node:os';
@@ -115,6 +117,12 @@ void test('#331 host wrapper starts a workflow thread without reloading CLI serv
   assert.equal(result.stdout.trim(), 'worker ready', result.stderr);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /^usage$/mu);
+});
+
+void test('#384 workflow threads can start with the interrupted-finalize preload', async () => {
+  const worker = new Worker(new URL('data:text/javascript,0'), {
+    execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-terminal-before-projection.ts'] });
+  assert.deepEqual(await once(worker, 'exit'), [0]);
 });
 
 void test('#332 host wrapper refuses an exact-hash preload and a symlinked dependency outside the release', async t => {
@@ -486,7 +494,8 @@ void test('control readback requires exactly the sandbox ID and slug before repo
     return Promise.resolve(Response.json({ type: 'file', path: readbackArgs[2], encoding: 'base64',
       content: 'b2s=', size: 2 }));
   });
-  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: 'ok' });
+  assert.deepEqual(await readRemote(...readbackArgs), { refSha: null, pulls: [], parents: [], content: '' });
+  assert.equal(requests.some(path => path.includes('/commits/') || path.includes('/contents/')), false);
   assert.deepEqual(requests.slice(0, 2), [scopePath, repoPath]);
 });
 

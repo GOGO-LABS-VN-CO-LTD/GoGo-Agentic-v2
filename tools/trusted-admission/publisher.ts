@@ -7,15 +7,16 @@ import { RetryableChecksError, installationToken, RestChecks } from './app.ts';
 import * as control from './control.ts';
 import { GitHub, runSchema } from './github.ts';
 import { policyDigestAt } from './inspect.ts';
-import type { ChecksApi, CheckWrite } from './app.ts';
+import type { ChecksApi } from './app.ts';
 import {
-  approvalExternalId, approvalKind, approvalPolicyPath, approvalPolicySchema, approvalSchema, authenticCheck, canonicalName,
+  approvalExternalId, approvalKind, approvalPolicyPath, approvalPolicySchema, approvalSchema, authenticCheck, canonicalBody,
+  canonicalDifferences, canonicalExternalId, canonicalName, canonicalRun, draftPending, parseDecision,
   checkRunSchema, decide, decisionSchema, entrySchema, hour, ledgerName, ledgerSchemaVersion, projection, readLedger,
   latestApproval, newerRequest, revocationExternalId, revocationSchema, stillValid,
 } from './ledger.ts';
 import type { Approval, ApprovalPolicy, Attempt, CheckRun, Decision, DecideOptions, Entry, Receipt, Revocation, Subject,
 } from './ledger.ts';
-import { history, jobTimeoutMinutes, journalDuplicateFixture, readOps, recordDecision, requireLease, UnknownWrite,
+import { hasDecisionSnapshot, history, jobTimeoutMinutes, journalDuplicateFixture, readOps, recordDecision, requireLease, UnknownWrite,
   unresolvedIntents, withSubjectLock } from './queue.ts';
 import type { Held, Operation } from './queue.ts';
 
@@ -34,15 +35,14 @@ export type Ctx = {
   checks: ChecksApi; policy: ApprovalPolicy; subject: Subject; now: () => Date;
   sleep: (ms: number) => Promise<void>; jobDeadline: number;
   // TA3-F-03: throws if protected develop, its policy or the PR binding moved since verification.
-  fresh: () => Promise<void>;
+  fresh: (successor?: Decision) => Promise<void>;
   isLatest: (request: Attempt) => Promise<boolean>;
 };
 type Canonical = { run: CheckRun; decision: Decision | null };
-type Recovery = { acknowledged: CheckRun; previous: CheckRun };
-const canonicalExternalId = 'canonical';
+type Recovery = { acknowledged: CheckRun; previous: CheckRun; decision: Decision };
+class SupersededRequest extends Error {}
 const retiredExternalId = 'retired';
 const duplicateFixtureLabel = 'trusted-admission-fixture';
-const draftPending = 'PR is a draft; waiting for ready_for_review';
 const acknowledgedCanonicalIds = new WeakMap<Ctx, number>();
 
 export function loadApprovalPolicy(file = approvalPolicyPath): ApprovalPolicy {
@@ -55,20 +55,17 @@ async function canonicalChecks(ctx: Ctx, recovery?: Recovery) {
   // Keep an authenticated write ID available for confirmation and cleanup, even for a denial.
   const writtenId = acknowledgedCanonicalIds.get(ctx);
   const acknowledgedId = recovery?.acknowledged.id ?? (runs.some(run => run.id === writtenId) ? undefined : writtenId);
-  let recoveryOverwritten = false;
+  let recoveryFailure: Error | undefined;
   // A just-accepted POST/PATCH may be missing or stale in LIST. Cleanup must cover its actual ID.
   if (acknowledgedId !== undefined) {
-    const actual = await ctx.checks.get(acknowledgedId);
+    const actual = recovery ? await readWritten(ctx, acknowledgedId, recovery.decision, 'recovery GET') : await ctx.checks.get(acknowledgedId);
     if (actual.id !== acknowledgedId || !authenticCheck(actual, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi)) {
       throw new Error('Acknowledged canonical check is bound elsewhere');
     }
-    if (recovery) {
-      const observed = checkRunSchema.parse(actual);
-      recoveryOverwritten = !isDeepStrictEqual(observed, checkRunSchema.parse(recovery.acknowledged));
-      // GET already waited for the exact pre-PATCH version. Do not rewrite on stale evidence.
-      if (recoveryOverwritten && isDeepStrictEqual(observed, checkRunSchema.parse(recovery.previous))) {
-        throw new Error('Lowered check read-back failed');
-      }
+    if (recovery && !matchesCanonicalReadBack(recovery.acknowledged, actual)) {
+      recoveryFailure = mismatch('Lowered check read-back failed', 'recovery GET', recovery.acknowledged, actual);
+      if (matchesCanonicalReadBack(recovery.previous, actual) ||
+          await isArchivedPredecessor(ctx, acknowledgedId, recovery.decision, actual)) throw recoveryFailure;
     }
     const index = runs.findIndex(run => run.id === acknowledgedId);
     if (index < 0) runs.push(actual);
@@ -80,20 +77,10 @@ async function canonicalChecks(ctx: Ctx, recovery?: Recovery) {
     if (!authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi)) {
       throw new Error('Canonical check is bound elsewhere');
     }
-    const parsed = run.external_id === canonicalExternalId
-      ? decisionSchema.safeParse(safeJson(run.output.summary)) : undefined;
-    const decision = parsed?.success && sameSubject(parsed.data, ctx.subject) ? parsed.data : null;
-    return { run, decision };
+    const decision = run.external_id === canonicalExternalId ? parseDecision(run.output.summary) : null;
+    return { run, decision: decision && sameSubject(decision, ctx.subject) ? decision : null };
   });
-  return { canonical, recoveryOverwritten };
-}
-
-function safeJson(text: string | null): unknown {
-  try {
-    return JSON.parse(text ?? '');
-  } catch {
-    return undefined;
-  }
+  return { canonical, recoveryFailure };
 }
 
 function sameSubject(decision: Subject, subject: Subject) {
@@ -106,59 +93,128 @@ export async function ledger(ctx: Ctx): Promise<Entry[]> {
   return readLedger(runs, ctx.policy, ctx.subject, ctx.checks.repoApi);
 }
 
-function canonicalBody(ctx: Ctx, decision: Decision): CheckWrite {
-  const waitingForReview = decision.reason === draftPending;
-  return {
-    name: canonicalName(ctx.subject.target), external_id: canonicalExternalId,
-    conclusion: decision.admit ? 'success' : waitingForReview ? null : 'failure',
-    title: decision.admit ? 'Admitted' : waitingForReview ? 'Waiting for ready for review' : 'Denied',
-    summary: JSON.stringify(decisionSchema.parse(decision)),
+function expectedRun(ctx: Ctx, id: number, decision: Decision) {
+  return canonicalRun(ctx.checks.repoApi, ctx.policy.appId, id, decision);
+}
+
+function mismatch(message: string, phase: string, expected: CheckRun, observed: CheckRun): Error {
+  const expectedGeneration = parseDecision(expected.output.summary)?.generation ?? 'unknown';
+  const observedGeneration = parseDecision(observed.output.summary)?.generation ?? 'unknown';
+  return new Error(`${message} (phase=${phase}, checkId=${expected.id}, expectedGeneration=${expectedGeneration}, ` +
+    `observedGeneration=${observedGeneration}, fields=${canonicalDifferences(expected, observed).join(',')})`);
+}
+
+function matchesCanonicalReadBack(run: CheckRun, back: CheckRun): boolean {
+  return canonicalDifferences(run, back).length === 0;
+}
+
+async function isArchivedPredecessor(ctx: Ctx, id: number, decision: Decision, run: CheckRun,
+  journal = () => readOps(ctx)) {
+  const before = parseDecision(run.output.summary);
+  return !!before && before.generation < decision.generation && sameSubject(before, ctx.subject) &&
+    matchesCanonicalReadBack(expectedRun(ctx, id, before), run) &&
+    hasDecisionSnapshot(await journal(), id, before);
+}
+
+function readWritten(ctx: Ctx, id: number, decision: Decision, phase = 'GET') {
+  let ops: ReturnType<typeof readOps> | undefined;
+  return ctx.checks.get(id, run => isArchivedPredecessor(ctx, id, decision, run, () => ops ??= readOps(ctx)))
+    .catch((error: unknown) => { throw malformedResponse(error, phase, id, decision); });
+}
+
+function malformedResponse(error: unknown, phase: string, id: number | undefined, decision: Decision): unknown {
+  if (!(error instanceof z.ZodError || error instanceof SyntaxError)) return error;
+  const fields = error instanceof z.ZodError ? [...new Set(error.issues.map(issue => issue.path.join('.')))].join(',') : 'response';
+  return new Error(`Malformed canonical check (phase=${phase}, checkId=${id ?? 'unknown'}, ` +
+    `expectedGeneration=${decision.generation}, observedGeneration=unknown, fields=${fields || 'response'})`);
+}
+
+async function confirmSuccessor(ctx: Ctx, original: Decision, observed: CheckRun, held: Held): Promise<Decision | null> {
+  const observedDecision = (run: CheckRun) => {
+    const decision = parseDecision(run.output.summary);
+    if (!decision || decision.generation <= original.generation || !sameSubject(decision, ctx.subject) ||
+        !matchesCanonicalReadBack(expectedRun(ctx, observed.id, decision), run)) return null;
+    const ack = held.acknowledged;
+    if (ack?.run.id === run.id) ack.highestGeneration = Math.max(ack.highestGeneration ?? 0, decision.generation);
+    return decision;
   };
+  const first = observedDecision(observed);
+  if (!first) return null;
+
+  const { canonical } = await canonicalChecks(ctx);
+  const [listed] = canonical;
+  const listedDecision = canonical.find(entry => entry.run.id === observed.id);
+  const newer = listedDecision && observedDecision(listedDecision.run);
+  if (canonical.length !== 1 || listed?.run.id !== observed.id || listed.run.url !== observed.url ||
+      listed.run.external_id !== canonicalExternalId) return null;
+
+  // LIST can be ahead of GET on the same ID. Confirm at least that generation.
+  const next = listed.decision && listed.decision.generation > first.generation ? listed.decision : first;
+  const expected = expectedRun(ctx, observed.id, next);
+  if (next !== first && !newer) return null;
+  const back = await readWritten(ctx, observed.id, next, 'successor GET');
+  observedDecision(back);
+  if (!matchesCanonicalReadBack(expected, back) ||
+      !hasDecisionSnapshot(await readOps(ctx), observed.id, next)) return null;
+
+  if (next.admit) {
+    if (!next.request || !next.evaluation) return null;
+    await ctx.fresh(next);
+    if (!await ctx.isLatest(next.request)) return null;
+    const entries = await ledger(ctx);
+    if (newerRequest(history(await readOps(ctx)).latestRequest, next.request)) return null;
+    const now = ctx.now();
+    if (!stillValid(next, entries, ctx.policy, next.evaluation.policyDigest, now).valid) return null;
+    requireLease(held, now);
+  }
+  held.superseded = true;
+  delete held.acknowledged;
+  return next;
 }
 
 /** Write one canonical decision and authenticate the read-back by check ID. */
 async function write(ctx: Ctx, existing: CheckRun | undefined, decision: Decision,
-  raise?: { held: Held; ready: () => Promise<void> }): Promise<CheckRun> {
-  const body = canonicalBody(ctx, decision);
+  held?: Held, ready?: () => Promise<void>): Promise<Decision> {
+  const body = canonicalBody(decision);
   if (existing) {
-    const previous = decisionSchema.safeParse(safeJson(existing.output.summary));
-    if (previous.success && sameSubject(previous.data, ctx.subject)) await recordDecision(ctx, existing, previous.data);
+    const previous = parseDecision(existing.output.summary);
+    if (previous && sameSubject(previous, ctx.subject)) await recordDecision(ctx, existing, previous);
   }
-  if (raise) await raise.ready();
+  if (ready) await ready();
   const written = await (existing ? ctx.checks.update(existing.id, body, existing)
     : ctx.checks.create(ctx.subject.candidateSha, body)).catch((cause: unknown) => {
-    throw new UnknownWrite('Canonical write outcome unknown', { cause });
+    const invalid = malformedResponse(cause, 'ACK', existing?.id, decision);
+    throw new UnknownWrite(invalid !== cause && invalid instanceof Error ? invalid.message : 'Canonical write outcome unknown',
+      { cause });
   });
-  if ((existing && written.id !== existing.id) || written.url !== `${ctx.checks.repoApi}/check-runs/${written.id}` ||
-      !authenticCheck(written, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
-      written.external_id !== canonicalExternalId) throw new UnknownWrite('Mis-bound canonical write acknowledgement');
-  acknowledgedCanonicalIds.set(ctx, written.id);
-  if (raise) raise.held.acknowledged = { run: written, decision };
-  const back = await ctx.checks.get(written.id);
-  const parsed = decisionSchema.safeParse(safeJson(back.output.summary));
-  if (back.id !== written.id || (existing && back.id !== existing.id) ||
-      !authenticCheck(back, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
-      back.external_id !== canonicalExternalId || back.status !== (body.conclusion === null ? 'queued' : 'completed') ||
-      back.conclusion !== body.conclusion || back.output.summary !== body.summary || back.output.title !== body.title ||
-      !parsed.success || parsed.data.generation !== decision.generation || projection(parsed.data) !== projection(decision)) {
-    throw new Error('Canonical check read-back does not match the write');
+  const expected = expectedRun(ctx, existing?.id ?? written.id, decision);
+  const differences = canonicalDifferences(expected, written);
+  if (differences.some(field => ['id', 'url', 'app.id', 'head_sha', 'name', 'external_id'].includes(field))) {
+    const error = mismatch('Mis-bound canonical write acknowledgement', 'ACK', expected, written);
+    throw new UnknownWrite(error.message);
   }
-  if (raise) raise.held.acknowledged = { run: back, decision };
-  await recordDecision(ctx, back, parsed.data);
-  return back;
-}
+  // The authenticated ID is available for cleanup even if ACK content is inconsistent.
+  acknowledgedCanonicalIds.set(ctx, written.id);
+  if (ready && held) held.acknowledged = { run: expected, decision };
+  if (differences.length) throw mismatch('Canonical write acknowledgement does not match', 'ACK', expected, written);
 
-function matchesCanonicalReadBack(ctx: Ctx, run: CheckRun, back: CheckRun): boolean {
-  return back.id === run.id && authenticCheck(back, ctx.policy.appId, ctx.subject, run.name, ctx.checks.repoApi) &&
-    back.status === run.status && back.conclusion === run.conclusion && back.external_id === canonicalExternalId &&
-    back.output.summary === run.output.summary;
+  const back = await readWritten(ctx, written.id, decision);
+  if (!matchesCanonicalReadBack(expected, back)) {
+    const successor = held && back.id === expected.id ? await confirmSuccessor(ctx, decision, back, held) : null;
+    if (!successor) throw mismatch('Canonical check read-back does not match the write', 'GET', expected, back);
+    await recordDecision(ctx, written, decision);
+    return successor;
+  }
+  if (ready && held) held.acknowledged = { run: back, decision };
+  await recordDecision(ctx, back, decision);
+  return decision;
 }
 
 /** Lower every canonical check to a blocking result; create one if none exists. */
 export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 'request' | 'pullRequest'> = {},
-  recovery?: Recovery,
+  recovery?: Recovery, held?: Held,
 ): Promise<Decision> {
-  const { canonical, recoveryOverwritten } = await canonicalChecks(ctx, recovery);
+  const { canonical, recoveryFailure } = await canonicalChecks(ctx, recovery);
   const deny = (generation: number, previous: Decision | null): Decision => ({
     ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
       denial: reason, request: meta.request ?? previous?.request ?? null,
@@ -167,8 +223,7 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
   });
   let last: Decision | undefined;
   if (canonical.length === 0) {
-    last = deny(1, null);
-    await write(ctx, undefined, last);
+    last = await write(ctx, undefined, deny(1, null), held);
   }
   const status = reason === draftPending ? 'queued' : 'completed';
   const conclusion = reason === draftPending ? null : 'failure';
@@ -177,16 +232,15 @@ export async function lower(ctx: Ctx, reason: string, meta: Pick<DecideOptions, 
       JSON.stringify(decision?.request) === JSON.stringify(meta.request);
     if (run.status === status && run.conclusion === conclusion && decision && !decision.admit && pendingUnchanged) {
       const back = await ctx.checks.get(run.id);
-      if (!matchesCanonicalReadBack(ctx, run, back)) throw new Error('Lowered check read-back failed');
+      if (!matchesCanonicalReadBack(run, back)) throw mismatch('Lowered check read-back failed', 'confirm denial', run, back);
       await recordDecision(ctx, back, decision);
       last = decision;
       continue;
     }
-    last = deny((decision?.generation ?? 0) + 1, decision);
-    await write(ctx, run, last);
+    last = await write(ctx, run, deny((decision?.generation ?? 0) + 1, decision), canonical.length === 1 ? held : undefined);
   }
   // Report the overwrite after lowering the canonical set.
-  if (recoveryOverwritten) throw new Error('Lowered check read-back failed');
+  if (recoveryFailure) throw recoveryFailure;
   if (!last) throw new Error('Nothing lowered');
   return last;
 }
@@ -233,16 +287,16 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
       delete held.acknowledged;
       return current?.decision ?? null;
     }
-    if (!unchanged) await write(ctx, current?.run, decision);
+    const effective = unchanged ? decision : await write(ctx, current?.run, decision, held);
     delete held.acknowledged;
-    return decision;
+    return effective;
   }
 
   const request = decision.request;
   if (!request) throw new Error('Admission decision is missing its controller request');
   const fresh = async () => {
     await ctx.fresh();
-    if (!await ctx.isLatest(request)) throw new Error('Newer or ambiguous controller request');
+    if (!await ctx.isLatest(request)) throw new SupersededRequest('Newer or ambiguous controller request');
   };
   const ready = async () => {
     await fresh();
@@ -255,23 +309,42 @@ export async function publish(ctx: Ctx, held: Held, receipt: Receipt | null, den
   if (unchanged) {
     await ready();
   }
-  const written = unchanged ? unchanged.run : await write(ctx, current?.run, decision, { held, ready });
+  const effective = unchanged ? decision : await write(ctx, current?.run, decision, held, ready);
+  if (held.superseded) return effective;
+  const written = unchanged?.run ?? held.acknowledged!.run;
+  const expected = expectedRun(ctx, written.id, decision);
   const confirmed = await (async () => {
-    await fresh();
+    // A stale original request can coexist with a fully confirmed successor on the same ID.
+    const freshness = await fresh().then(() => null, (error: unknown) => ({ error }));
     const { canonical: after } = await canonicalChecks(ctx);
+    if (after.length !== 1) return 'canonical check changed';
+    const actual = after[0]!.run;
+    if (!matchesCanonicalReadBack(expected, actual)) {
+      if (actual.id === expected.id) {
+        const successor = await confirmSuccessor(ctx, decision, actual, held);
+        if (successor) return successor;
+      }
+      return mismatch('canonical check changed', 'confirmation', expected, actual).message;
+    }
+    if (freshness?.error instanceof SupersededRequest) {
+      const back = await readWritten(ctx, expected.id, decision, 'confirmation GET');
+      if (back.id === expected.id) {
+        const successor = await confirmSuccessor(ctx, decision, back, held);
+        if (successor) return successor;
+      }
+    }
+    if (freshness) throw freshness.error;
     const latest = await ledger(ctx);
     const ops = history(await readOps(ctx));
     const check = stillValid(decision, latest, ctx.policy, decision.evaluation?.policyDigest ?? '', ctx.now());
-    if (after.length !== 1 || after[0]?.run.id !== written.id || after[0].run.conclusion !== 'success' ||
-        after[0].decision?.generation !== decision.generation || projection(after[0].decision) !== projection(decision)) {
-      return 'canonical check changed';
-    }
     if (newerRequest(ops.latestRequest, decision.request)) return 'superseded by a newer admission request';
     return check.valid ? null : check.reason;
   })().catch((error: unknown) => error instanceof Error ? error.message : 'unreadable state');
+  if (confirmed && typeof confirmed !== 'string') return confirmed;
   if (confirmed !== null) {
-    held.confirmationFailure = `Admission moved during publish: ${confirmed}`.replace(/[\r\n]/g, ' ').slice(0, 200);
-    throw new Error(held.confirmationFailure);
+    const message = `Admission moved during publish: ${confirmed}`.replace(/[\r\n]/g, ' ');
+    held.confirmationFailure = message.slice(0, 200);
+    throw new Error(message);
   }
   return decision;
 }
@@ -283,27 +356,28 @@ async function recoverCanonical(ctx: Ctx, reason: string, held: Held): Promise<D
   const previous = ack.decision;
   const denied = { ...decide(null, [], ctx.policy, ctx.subject, ctx.now(), {
     denial: reason, request: previous.request, pullRequest: previous.pullRequest,
-  }), generation: previous.generation + 1 };
-  const body = canonicalBody(ctx, denied);
+  }), generation: Math.max(previous.generation, ack.highestGeneration ?? 0) + 1 };
+  const body = canonicalBody(denied);
   let back: CheckRun;
   for (let delay = 1000; ; delay = Math.min(delay * 2, 30_000)) {
     try {
       back = await ctx.checks.update(ack.run.id, body, ack.run);
       break;
     } catch (error) {
-      if (!(error instanceof RetryableChecksError)) throw error;
+      if (!(error instanceof RetryableChecksError)) throw malformedResponse(error, 'recovery ACK', ack.run.id, denied);
       const now = ctx.now().getTime();
       const retryAt = Math.max(now + delay, error.retryAt);
       if (retryAt >= ctx.jobDeadline) throw error;
       await ctx.sleep(retryAt - now);
     }
   }
-  if (back.id !== ack.run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, body.name, ctx.checks.repoApi) ||
-      back.external_id !== canonicalExternalId || back.status !== 'completed' || back.conclusion !== 'failure' ||
-      back.output.summary !== body.summary) throw new Error('Corrective PATCH acknowledgement does not match');
+  const expected = expectedRun(ctx, ack.run.id, denied);
+  if (!matchesCanonicalReadBack(expected, back)) {
+    throw mismatch('Corrective PATCH acknowledgement does not match', 'recovery ACK', expected, back);
+  }
   await recordDecision(ctx, back, previous);
   // Also cover any duplicate visible at confirmation. A failed audit leaves the intent open.
-  return lower(ctx, reason, {}, { acknowledged: back, previous: ack.run });
+  return lower(ctx, reason, {}, { acknowledged: expected, previous: ack.run, decision: denied });
 }
 
 /** Run one writer operation for the subject inside the durable queue. */
@@ -394,7 +468,7 @@ async function duplicateFixture(ctx: Ctx, pullRequest: number, requireBinding: (
     return { originalId: a.run.id, originalDigest, decision };
   }, async (proof, requirePostLease) => {
     const { originalId, originalDigest, decision } = proof;
-    const body = canonicalBody(ctx, decision);
+    const body = canonicalBody(decision);
     const matchesFailure = (run: CheckRun, id: number) => run.id === id && run.id > originalId && exactUrl(run) &&
       authenticCheck(run, ctx.policy.appId, ctx.subject, name, ctx.checks.repoApi) &&
       run.external_id === body.external_id && run.status === 'completed' && run.conclusion === 'failure' &&
@@ -533,12 +607,12 @@ export async function reconcile(ctx: Ctx, verify: (executor: Attempt) => Promise
       .sort((a, b) => a.id - b.id);
     const survivor = runs.filter(run => run.external_id !== retiredExternalId).at(-1);
     for (const run of runs.filter(run => run.id !== survivor?.id)) {
-      const previous = decisionSchema.safeParse(safeJson(run.output.summary));
-      if (previous.success && sameSubject(previous.data, ctx.subject)) await recordDecision(ctx, run, previous.data);
+      const previous = parseDecision(run.output.summary);
+      if (previous && sameSubject(previous, ctx.subject)) await recordDecision(ctx, run, previous);
       const decision = { ...decide(null, [], ctx.policy, ctx.subject, ctx.now(),
-        { denial: 'retired duplicate canonical check' }), generation: (previous.success ? previous.data.generation : 0) + 1 };
+        { denial: 'retired duplicate canonical check' }), generation: (previous?.generation ?? 0) + 1 };
       const retiredName = `trusted-admission-retired/${ctx.subject.target}`;
-      const body = { ...canonicalBody(ctx, decision), name: retiredName, external_id: retiredExternalId };
+      const body = { ...canonicalBody(decision), name: retiredName, external_id: retiredExternalId };
       await ctx.checks.update(run.id, body, run);
       const back = await ctx.checks.get(run.id);
       if (back.id !== run.id || !authenticCheck(back, ctx.policy.appId, ctx.subject, retiredName, ctx.checks.repoApi) ||
@@ -569,7 +643,7 @@ async function inspectSweep(ctx: Ctx, activePolicyDigest: string, currentBase?: 
     if (canonical.some(({ run, decision }) =>
       run.status !== 'completed' || run.conclusion !== 'failure' || decision?.admit !== false)) return ambiguous;
     for (const { run } of canonical) {
-      if (!matchesCanonicalReadBack(ctx, run, await ctx.checks.get(run.id))) return ambiguous;
+      if (!matchesCanonicalReadBack(run, await ctx.checks.get(run.id))) return ambiguous;
     }
     return { result: 'kept' };
   }
@@ -684,7 +758,7 @@ export async function onExecutorCompletion(
 export function markPending(ctx: Ctx, request: Attempt, pullRequest: number, draft = false): Promise<Decision | null> {
   return withLock(ctx, 'pending', request, held => {
     if (newerRequest(held.history.latestRequest, request) || held.history.latestExecutor) return Promise.resolve(null);
-    return lower(ctx, draft ? draftPending : 'admission request pending', { request, pullRequest });
+    return lower(ctx, draft ? draftPending : 'admission request pending', { request, pullRequest }, undefined, held);
   });
 }
 
@@ -777,12 +851,15 @@ export async function main(appKey: string) {
     subject: { repositoryId: gh.context.id, target: branch, candidateSha: sha.parse(candidateSha) },
     isLatest: request => branch === 'develop' && pullRequest !== null
       ? control.isLatestController(gh, pullRequest, candidateSha, request) : Promise.resolve(true),
-    fresh: async () => {
+    fresh: async successor => {
       // The checkout (and so the approval policy and epoch) is the protected tip only while
       // develop has not moved; the PR must still point at this exact SHA.
       await control.requireCurrentDevelop(gh, revision);
-      if (!baseSha || pullRequest === null || await control.currentPR(gh, pullRequest, branch, true) !== candidateSha ||
-          await control.currentTarget(gh, branch) !== baseSha) {
+      const expectedBase = successor?.evaluation?.baseSha ?? baseSha;
+      if (successor && (successor.pullRequest !== pullRequest || successor.evaluation?.policySha !== revision ||
+          successor.evaluation.policyDigest !== policyDigestAt(process.cwd(), revision))) throw new Error('Protected policy moved');
+      if (!expectedBase || pullRequest === null || await control.currentPR(gh, pullRequest, branch, true) !== candidateSha ||
+          await control.currentTarget(gh, branch) !== expectedBase) {
         throw new Error('PR binding moved');
       }
     },

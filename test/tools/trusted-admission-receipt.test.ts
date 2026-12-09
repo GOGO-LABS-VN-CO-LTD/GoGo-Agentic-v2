@@ -9,6 +9,9 @@ import { integrationShards } from '../../tools/ci-shards.ts';
 import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
 import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
+import { guestResult } from '../../tools/trusted-admission/gate.ts';
+import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotTap } from './temporal-tap-fixtures.ts';
 import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -54,7 +57,9 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
       inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
       executed: true, exitCode: 0, gateConclusion: 'success',
       observation: gate.kind === 'check' ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true } :
-        {
+        gate.slot === temporalPilotSlot
+          ? guestResult(binding.candidateSha, gate, `admission-v1 ${binding.candidateSha} 0\n`, pilotTap())
+          : {
           kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1, suitePassed: true,
           tests: gate.minimum + 2, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
           ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
@@ -216,14 +221,20 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   }
 });
 
-void test('TA1-F-01 rejects a full run missing either PostgreSQL slot or the Brain shard', t => {
-  for (const missing of ['integration-postgres-a', 'integration-postgres-b', 'integration-temporal-brain']) {
+void test('TA1-F-01 rejects a full run missing a PostgreSQL, Brain, lifecycle or pilot slot', t => {
+  for (const missing of ['integration-postgres-a', 'integration-postgres-b', 'integration-temporal-brain',
+    'integration-temporal-lifecycle', temporalPilotSlot]) {
     const f = fixture();
     const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== missing).map(({ name }) => name)];
     retainEvidenceJobs(f, successfulSlots);
     assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
     t.diagnostic(`missingSlot=${missing}`);
     assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+
+    const missingProof = fixture();
+    missingProof.result.proofs = missingProof.result.proofs.filter(proof => proof.slot !== missing);
+    missingProof.repackResult();
+    assert.throws(() => verifyReceipt(missingProof.context, missingProof.evidence), /proof count/);
   }
 });
 
@@ -339,14 +350,41 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const f = fixture();
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
-    'v2', 'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'v2', 'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 10);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 11);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
+  }
+});
+
+void test('#407 verifyReceipt accepts 28 direct pilot passes with a policy minimum of 27', () => {
+  const f = fixture();
+  const observation = f.result.proofs.find(proof => proof.slot === temporalPilotSlot)?.observation;
+  assert.ok(observation?.kind === 'tap');
+  assert.equal(observation.minimum, 27);
+  observation.tests = 28;
+  observation.directPassed = 28;
+  f.repackResult();
+  assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === temporalPilotSlot));
+});
+
+void test('#405 verifyReceipt enforces slot-specific Temporal observations', () => {
+  for (const [slot, mutate] of [
+    ['integration-temporal-lifecycle', (observation: { directPassed: number }) => { observation.directPassed = 38; }],
+    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 26; }],
+    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 28; }],
+    [temporalPilotSlot, (observation: { suiteCount: number }) => { observation.suiteCount = 1; }],
+  ] as const) {
+    const f = fixture();
+    const observation = f.result.proofs.find(proof => proof.slot === slot)?.observation;
+    assert.ok(observation?.kind === 'tap');
+    mutate(observation);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), new RegExp(`Suite observation.*${slot}`));
   }
 });
 

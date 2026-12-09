@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
 import { integrationShards } from '../../tools/ci-shards.ts';
+import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotReports } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
@@ -86,7 +88,7 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 
 void test('#132 every integration shard runs on Blacksmith', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
-    'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
@@ -132,7 +134,7 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
   }
 });
 
-void test('CI requires every direct case in each named Temporal suite', async t => {
+void test('CI requires direct Temporal cases in each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
   assert.ok(matrix);
@@ -141,6 +143,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');
   assert.match(step, /if: matrix\.kind == 'temporal' && steps.receipt.outputs.reused != 'true'/);
+  assert.ok(step.includes('TEMPORAL_SLOT: ${{ matrix.name }}'));
   assert.ok(step.includes('TEMPORAL_SCRIPT: ${{ matrix.script }}'));
   assert.ok(step.includes('TEMPORAL_TITLE: ${{ matrix.title }}'));
   assert.ok(step.includes('TEMPORAL_MINIMUM: ${{ matrix.minimum }}'));
@@ -150,9 +153,11 @@ void test('CI requires every direct case in each named Temporal suite', async t 
   t.after(() => rm(directory, { recursive: true, force: true }));
   await writeFile(join(directory, 'npm'), '#!/bin/sh\ntest "$1" = run && test "$2" = "$EXPECTED_SCRIPT" && cat tap.log\n', { mode: 0o700 });
 
+  await symlink(fileURLToPath(new URL('../../tools', import.meta.url)), join(directory, 'tools'));
+
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', 'integration-temporal-workflow']);
+    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow']);
   // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
   // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
   const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');
@@ -169,7 +174,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +
       Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case\n`).join('') +
       `${outcome}\n# tests ${count + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
-    const cases = [
+    const cases = name === temporalPilotSlot ? pilotReports : [
       { label: 'full suite', log: report(minimum), passes: true },
       { label: 'helper and nested cases do not replace a direct case', log: report(minimum - 1), passes: false },
       { label: 'wrong suite', log: report(minimum).replaceAll(title, 'Other suite'), passes: false },
@@ -183,7 +188,7 @@ void test('CI requires every direct case in each named Temporal suite', async t 
         const result = spawnSync('bash', ['-ec', gate], {
           cwd: directory, encoding: 'utf8', env: {
             ...process.env, PATH: `${directory}:${process.env.PATH}`,
-            TEMPORAL_SCRIPT: script, EXPECTED_SCRIPT: script,
+            TEMPORAL_SLOT: name, TEMPORAL_SCRIPT: script, EXPECTED_SCRIPT: script,
             TEMPORAL_TITLE: title, TEMPORAL_MINIMUM: String(minimum),
           },
         });

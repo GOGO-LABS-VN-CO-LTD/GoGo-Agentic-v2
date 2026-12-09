@@ -307,12 +307,17 @@ jobs:
         timeout-minutes: 19
         if: matrix.kind == 'temporal' && steps.receipt.outputs.reused != 'true'
         env:
+          TEMPORAL_SLOT: ${{ matrix.name }}
           TEMPORAL_SCRIPT: ${{ matrix.script }}
           TEMPORAL_TITLE: ${{ matrix.title }}
           TEMPORAL_MINIMUM: ${{ matrix.minimum }}
         run: |
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
+          if [[ "$TEMPORAL_SLOT" == integration-temporal-pilot ]]; then
+            node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM"
+            exit
+          fi
           grep -Eq '^# tests [1-9]' temporal-integration.log
           grep -Eq '^# fail 0$' temporal-integration.log
           grep -Eq '^# skipped 0$' temporal-integration.log

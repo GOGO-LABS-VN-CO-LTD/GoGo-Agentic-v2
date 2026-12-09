@@ -336,14 +336,14 @@ void test('#288 Owner cancel replay returns reconciled publish with the original
   assert.deepEqual(await pilot.cancel(command), { ...recovery, status: 'published' });
 });
 
-async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
+async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay') {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
   const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
   const { request } = manifest;
   const command = ['cancel-attempt', path.goalId, request.attemptId, canonicalDigest(request), 'owner-cancel-running'];
-  const workerRoot = join(root, 'worker-execution-' + String(validGrant));
+  const workerRoot = join(root, 'worker-execution-' + mode);
   t.after(() => rmSync(join(worktree, write.file), { force: true }));
   mkdirSync(workerRoot, { mode: 0o700 });
   const slots = new ProviderSlots(join(workerRoot, 'slots.sqlite'));
@@ -360,7 +360,8 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
   const usageGrant = { ...agent, grantId: 'fixture-builder-usage',
     capability: { ...agent.capability, action: 'append', purpose: 'metering',
       resource: builderUsageResource(usagePath, billingAccountId, costCenterId) } };
-  const grant = validGrant ? ref(usageGrant) : manifest.agentGrant;
+  const revokeAtStop = mode === 'revoked-submit' || mode === 'revoked-replay';
+  const grant = mode === 'invalid' ? manifest.agentGrant : ref(usageGrant);
   const committedMetering: string[][] = [];
   let metering: string[] = [];
   t.mock.method(PrincipalBroker.prototype, 'join', () => Promise.resolve(genesis));
@@ -376,7 +377,7 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
       environment_id: config.environmentId, policy_digest: config.policyDigest, now: new Date(Date.parse(start) + 60_000),
     }] });
     if (statement.includes('v2.policy_caller_grants') && parameters?.[6] === 'usage.append') {
-      return parameters[1] === usageGrant.grantId ? rows({ body: usageGrant }) : rows();
+      return parameters[1] === usageGrant.grantId && !(revokeAtStop && ledger.has('reservation')) ? rows({ body: usageGrant }) : rows();
     }
     if (statement.includes('v2.record_policy_allow')) {
       assert.deepEqual(parameters?.slice(1, 4), ['usage.append', 'finance', { kind: 'invocation', invocationId: request.invocationId }]);
@@ -430,7 +431,9 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
           const stopped = await lifecycle.supervise(process, signal, async () => {
             const polled = await readCancellation();
             assert.equal(polled, false);
-            assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'cancelled', attemptId: request.attemptId });
+            if (!revokeAtStop) {
+              assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'cancelled', attemptId: request.attemptId });
+            }
             container.running = false;
             container.exitCode = 0;
             container.done?.({ code: 0, output: '', interrupted: false });
@@ -439,12 +442,12 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
           }, ...completionFence);
           const record = inventory.read(process.identity.slotNonce);
           assert.ok(record);
-          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, false,
-            'committed Owner cancel must prevent publish-ready inventory');
+          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop);
           naturalCompletion = !('trigger' in stopped);
-          assert.equal(naturalCompletion, false, 'committed Owner cancel must win over settled exit 0');
+          assert.equal(naturalCompletion, revokeAtStop);
           assert.partialDeepStrictEqual(stopped.result, { outcome: 'verified_stopped',
             identity: args[0].identity, observation: { exited: true, removed: true, hostProcesses: 0 } });
+          if (mode === 'revoked-replay') throw new Error('interrupted_after_stop');
           return stopped;
         },
       };
@@ -455,7 +458,7 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
       createPull: () => { pulls++; return Promise.resolve(); },
     }),
   });
-  if (!validGrant) {
+  if (mode === 'invalid') {
     const first = await submitExecution(request);
     assert.equal(pilot.leaseState(), 'released');
     assert.deepEqual(first, { status: 'blocked', reason: 'never_started' });
@@ -466,6 +469,26 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
     return;
   }
   const blocked = { status: 'blocked', reason: 'execution_attempt_cancelled' };
+  if (revokeAtStop) {
+    if (mode === 'revoked-replay') {
+      await assert.rejects(submitExecution(request), /interrupted_after_stop/);
+      assert.equal(pilot.leaseState(), 'held');
+    }
+    const evidence = t.mock.method(SavedWorkStore.prototype, 'assertEvidence');
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(await submitExecution(request), { status: 'denied', reason: 'approval_required' });
+      assert.equal(pilot.leaseState(), 'released');
+    }
+    assert.equal(evidence.mock.callCount(), 1);
+    const [, saved, stop] = evidence.mock.calls[0]!.arguments;
+    assert.match(saved.evidenceId, /^saved-work:/u);
+    assert.partialDeepStrictEqual(stop, { outcome: 'verified_stopped', identity: { attemptId: request.attemptId } });
+    assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation']]);
+    assert.deepEqual([...ledger.keys()], ['reservation']);
+    assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
+    assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
+    return;
+  }
   const outcome = await submitExecution(request);
   assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
   assert.deepEqual(outcome, blocked);
@@ -482,10 +505,15 @@ async function verifyBuilderUsage(t: TestContext, validGrant: boolean) {
   assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
 }
 
+for (const phase of ['submit', 'replay'] as const) {
+  void test('#411 revoked metering after reservation releases verified stop on ' + phase,
+    t => verifyBuilderUsage(t, `revoked-${phase}`));
+}
+
 void test('#411 F-01 builder records allow receipts and G5 cancellation prevents publish-ready inventory',
-  t => verifyBuilderUsage(t, true));
+  t => verifyBuilderUsage(t, 'valid'));
 void test('#411 F-02 denied builder usage leaves no launch or usage and releases the lease on submit and replay',
-  t => verifyBuilderUsage(t, false));
+  t => verifyBuilderUsage(t, 'invalid'));
 
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
   const pilot = fixture(t, 'ordered');

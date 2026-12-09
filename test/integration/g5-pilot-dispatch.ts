@@ -2548,6 +2548,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               launchUsage = await usageRows(); // The worker is paused before creating the workload.
               assert.deepEqual(launchUsage.map(row => row.kind), ['reservation']);
               assert.deepEqual(await usageAllows(), [launchUsage[0]?.body.recordId]);
+              const meteringWorker = await resolve('worker');
+              const settlementId = canonicalDigest({ scope: path.scope, invocationId: exported.invocationId, kind: 'settlement' });
+              await assert.rejects(new PolicyGate(meteringWorker.broker).authorize(meteringWorker.context, {
+                version: 1, operation: 'usage.append', purpose: 'metering', resource: usageGrant.capability.resource,
+                grant: usageBinding.grant, correlationId: settlementId,
+              }, { kind: 'invocation', invocationId: exported.invocationId }, () => Promise.resolve()),
+              { code: '23503', constraint: 'builder_usage_record_link' });
+              assert.deepEqual(await usageAllows(), [launchUsage[0]?.body.recordId]);
               assert.partialDeepStrictEqual(launchUsage[0]?.body, { invocation: {
                 invocationId: exported.invocationId, scope: path.scope, billingAccountId, costCenterId,
                 requested: { provider: 'codex', family: 'gpt', model: 'gpt-6.2-sol' },

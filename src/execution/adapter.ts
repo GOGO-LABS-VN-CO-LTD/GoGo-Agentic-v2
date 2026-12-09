@@ -17,7 +17,7 @@ import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
-import { ExecutionInventory } from './internal/inventory.ts';
+import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
@@ -320,14 +320,18 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
-      // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
-      const recordGateStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
+      const recordLocalStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
         receipt.outcome === 'verified_stopped' ? () => {
-          if (link !== worktreeGitLink(root)) throw new Error('worktree_identity_changed');
-          return store.capture(bound, expected.attemptId, receipt).evidenceRef;
+          let observed: string | undefined;
+          try { observed = worktreeGitLink(root); } catch { /* An unreadable link cannot prove identity. */ }
+          if (!observed || link !== observed) {
+            return store.recordExecutionDenial(bound, expected.attemptId, receipt, 'worktree_identity_changed').evidenceRef;
+          }
+          return store.captureForExecution(bound, expected.attemptId, receipt, true).evidenceRef;
         } : undefined);
+      // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
       if (prior?.gateProjectionLag && prior.phase === 'released' && prior.stop) {
-        await recordGateStop(prior.stop, prior.worktreeGitLink);
+        await recordLocalStop(prior.stop, prior.worktreeGitLink);
         await usage.settle(prior);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
@@ -337,7 +341,17 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await usage.settle(prior);
         return await isCancelled(context) ? cancelled : { status: 'blocked', reason: 'execution_attempt_finished' };
       }
-      await usage.settle(prior);
+      const settleBeforePublish = async (record: InventoryRecord | undefined) => {
+        try {
+          await usage.settle(record);
+        } catch (error) {
+          if (error instanceof PolicyDenied && record?.phase === 'released' && record.stop?.outcome === 'verified_stopped') {
+            await recordLocalStop(record.stop, record.worktreeGitLink);
+          }
+          throw error;
+        }
+      };
+      await settleBeforePublish(prior);
       const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
         : publish, 'reconcile');
@@ -407,7 +421,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       if (started.kind === 'ended') {
         receipt = started.result;
         if (receipt.outcome !== 'stop_unconfirmed' && (launchProjectionLag || recordedAttempt()?.gateProjectionLag)) {
-          await recordGateStop(receipt, gitLink);
+          await recordLocalStop(receipt, gitLink);
           return { status: 'blocked', reason: 'workflow_projection_lag' };
         }
       } else {
@@ -427,7 +441,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
-      await usage.settle(recordedAttempt());
+      await settleBeforePublish(recordedAttempt());
       const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } }, 'reconcile');
       if (!published) throw new Error('publish_missing');
       return published;

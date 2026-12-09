@@ -11,7 +11,7 @@ import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { pilotTap } from './temporal-tap-fixtures.ts';
-import { acceptImage, acceptanceHostTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
+import { acceptImage, acceptanceHostTimeout, acceptanceQemuTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 
 // GOGO-82 PR 3: the guest image build is a protected develop job; it never checks out or runs candidate code,
 // and the publish credentials reach exactly one step.
@@ -175,7 +175,7 @@ function worstHostMinutes() {
 
 const { roster } = policySchema.parse(JSON.parse(readFileSync(join(root, 'tools/trusted-admission/policy.json'), 'utf8')));
 
-void test('#405 self-acceptance shares the host deadline across the full roster', t => {
+void test('#405/#409 self-acceptance shares independent host and QEMU budgets across the full roster', t => {
   const work = mkdtempSync(join(tmpdir(), 'guest-roster-budget-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const qcow2 = join(work, 'image.qcow2');
@@ -183,10 +183,11 @@ void test('#405 self-acceptance shares the host deadline across the full roster'
   const head = 'a'.repeat(40);
   const image = { url: 'https://images.example.test/admission.qcow2', sha256: 'f'.repeat(64) };
 
-  const measure = (slotHostMs: number) => {
+  const measure = (slotHostMs: number, slotQemuMs: number) => {
     let clock = 0;
     let hostMs = 0;
     const booted: string[] = [];
+    const timeouts: number[] = [];
     const host = localImageHost(qcow2, {
       now: () => clock,
       run: (tool, _args, { timeout }) => {
@@ -199,12 +200,14 @@ void test('#405 self-acceptance shares the host deadline across the full roster'
         if (tool === 'qemu-img') return Buffer.from('{"format":"qcow2"}');
         return Buffer.alloc(0);
       },
-      boot: directory => {
-        clock += guestTimeout;
+      boot: (directory, timeout = guestTimeout) => {
+        timeouts.push(timeout);
+        clock += Math.min(slotQemuMs, timeout);
         const script = readFileSync(join(directory, 'seed/command'), 'utf8').trim();
         const gate = roster.find(entry => entry.script === script);
         assert.ok(gate);
         booted.push(gate.slot);
+        if (timeout < slotQemuMs) throw new Error('fixture QEMU timed out');
         writeFileSync(join(directory, 'status'), `admission-v1 ${head} 0\n`);
         if (gate.kind === 'check') return '';
         if (gate.slot === temporalPilotSlot) return pilotTap();
@@ -215,19 +218,30 @@ void test('#405 self-acceptance shares the host deadline across the full roster'
       },
     });
     const results = acceptImage({ image, input: { head, pack: Buffer.alloc(0) }, roster, host, now: () => clock });
-    return { results, booted, hostMs };
+    return { results, booted, hostMs, timeouts, qemuMs: clock - hostMs };
   };
 
-  const full = measure(90_000);
-  assert.equal(full.hostMs, 990_000);
+  assert.equal(roster.length, 12);
+  const full = measure(80_000, 16 * 60_000);
+  assert.equal(full.hostMs, roster.length * 80_000);
   assert.deepEqual(full.booted, roster.map(gate => gate.slot));
   assert.ok(full.results.every(result => result.passed), JSON.stringify(full.results.filter(result => !result.passed)));
 
-  const exhausted = measure(100_000);
+  const exhausted = measure(100_000, 16 * 60_000);
   assert.equal(exhausted.hostMs, 17 * 60_000);
-  assert.deepEqual(exhausted.booted, roster.slice(0, -1).map(gate => gate.slot));
+  assert.deepEqual(exhausted.booted, roster.slice(0, 10).map(gate => gate.slot));
   assert.equal(exhausted.results.filter(result => result.passed).length, 10);
-  assert.equal(exhausted.results.at(-1)?.error, 'fixture host command timed out');
+  assert.equal(exhausted.results[10]?.error, 'fixture host command timed out');
+
+  const qemuExhausted = measure(1_000, guestTimeout);
+  assert.equal(qemuExhausted.qemuMs, 198 * 60_000);
+  assert.deepEqual(qemuExhausted.booted, roster.slice(0, 11).map(gate => gate.slot));
+  assert.equal(qemuExhausted.results[11]?.error, 'Admission guest QEMU deadline exceeded');
+
+  const qemuShortened = measure(1_000, 17 * 60_000);
+  assert.equal(qemuShortened.qemuMs, 198 * 60_000);
+  assert.deepEqual(qemuShortened.timeouts, [...Array<number>(11).fill(guestTimeout), 11 * 60_000]);
+  assert.equal(qemuShortened.results[11]?.error, 'fixture QEMU timed out');
 });
 
 void test('GOGO-82 guest image build fits the job timeout with the guest boot cap of every roster slot', () => {
@@ -243,7 +257,8 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   assert.equal(slotMinutes, 18);
   // Setup 5, inputs 15, convert 10, upload 15. SBOMs (15) and Grype (10) run alongside all roster slots.
   const rosterHostMinutes = Math.min(roster.length * hostWorst, acceptanceHostTimeout / 60_000);
-  const budget = 5 + 15 + vm + 10 + Math.max(15 + 10, roster.length * slotMinutes + rosterHostMinutes) + 15;
+  const rosterQemuMinutes = Math.min(roster.length * slotMinutes, acceptanceQemuTimeout / 60_000);
+  const budget = 5 + 15 + vm + 10 + Math.max(15 + 10, rosterQemuMinutes + rosterHostMinutes) + 15;
   assert.ok(budget <= timeout, `budget ${budget}, timeout ${timeout}`);
   assert.equal(timeout, 310, 'preserve the guest image build cap');
   assert.ok(timeout <= 360, 'GitHub-hosted jobs stop at 6 hours');

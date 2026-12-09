@@ -361,10 +361,22 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   }
 });
 
+void test('#407 verifyReceipt accepts 28 direct pilot passes with a policy minimum of 27', () => {
+  const f = fixture();
+  const observation = f.result.proofs.find(proof => proof.slot === temporalPilotSlot)?.observation;
+  assert.ok(observation?.kind === 'tap');
+  assert.equal(observation.minimum, 27);
+  observation.tests = 28;
+  observation.directPassed = 28;
+  f.repackResult();
+  assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === temporalPilotSlot));
+});
+
 void test('#405 verifyReceipt enforces slot-specific Temporal observations', () => {
   for (const [slot, mutate] of [
     ['integration-temporal-lifecycle', (observation: { directPassed: number }) => { observation.directPassed = 38; }],
-    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 25; }],
+    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 26; }],
+    [temporalPilotSlot, (observation: { directPassed: number }) => { observation.directPassed = 28; }],
     [temporalPilotSlot, (observation: { suiteCount: number }) => { observation.suiteCount = 1; }],
   ] as const) {
     const f = fixture();

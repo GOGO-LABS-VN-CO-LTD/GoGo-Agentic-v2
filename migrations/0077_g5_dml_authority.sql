@@ -93,16 +93,23 @@ CREATE POLICY g5_publication_intent_read ON v2.action_intents FOR SELECT TO v2_o
 
 CREATE FUNCTION v2.lock_g5_publication(target_scope text,target_goal v2.id,target_plan v2.id,target_task v2.id,
   target_request v2.id,target_attempt v2.id,writer boolean)
-RETURNS v2.scheduler_claims LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+RETURNS v2.scheduler_claims LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp SET lock_timeout='10s' AS $$
 DECLARE claim v2.scheduler_claims;
 BEGIN
   IF v2.lock_open_gate(v2.setting('watermark'),v2.setting('head')) IS NOT TRUE THEN RETURN NULL; END IF;
-  PERFORM 1 FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id,h.plan_id)=(target_scope,target_goal,target_plan)
-    AND (NOT writer OR h.admission_open AND h.workflow_phase='executing' AND h.intake_digest IS NULL
+  -- The worker already holds the Goal row FOR SHARE in its lease mutation. A stronger lock here
+  -- would wait behind every other session sharing the row. Owner commands still exclude it.
+  IF writer THEN
+    PERFORM 1 FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id,h.plan_id)=(target_scope,target_goal,target_plan)
+      AND h.admission_open AND h.workflow_phase='executing' AND h.intake_digest IS NULL
       AND h.sequence=h.workflow_sequence AND COALESCE(h.workflow_resume_sequence,0)<=h.workflow_sequence
       AND NOT (h.workflow_fenced OR h.workflow_needs_reconciliation OR h.workflow_terminal_pending)
-      AND h.recovery_readback IS NULL)
-    FOR UPDATE;
+      AND h.recovery_readback IS NULL
+      FOR SHARE;
+  ELSE
+    PERFORM 1 FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id,h.plan_id)=(target_scope,target_goal,target_plan)
+      FOR UPDATE;
+  END IF;
   IF NOT FOUND THEN RETURN NULL; END IF;
   SELECT c.* INTO claim FROM v2.scheduler_claims c WHERE
     (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.request_id,c.attempt_id,c.session_id)=

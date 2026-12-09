@@ -7,8 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
 import { integrationShards } from '../../tools/ci-shards.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { pilotReports } from '../tools/temporal-tap-fixtures.ts';
+import { critiqueSlot, dispatchPlannerSlot, pilotReportsFor } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
@@ -88,8 +87,8 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 
 void test('#132 every integration shard runs on Blacksmith', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
-    'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c',
-    'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow',
+    'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-temporal-lifecycle', dispatchPlannerSlot, critiqueSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
@@ -158,7 +157,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', temporalPilotSlot, 'integration-temporal-workflow']);
+    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueSlot, dispatchPlannerSlot, 'integration-temporal-workflow']);
   // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
   // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
   const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');
@@ -175,7 +174,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +
       Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case\n`).join('') +
       `${outcome}\n# tests ${count + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
-    const cases = name === temporalPilotSlot ? pilotReports : [
+    const cases = (name === dispatchPlannerSlot || name === critiqueSlot) ? pilotReportsFor(name) : [
       { label: 'full suite', log: report(minimum), passes: true },
       { label: 'helper and nested cases do not replace a direct case', log: report(minimum - 1), passes: false },
       { label: 'wrong suite', log: report(minimum).replaceAll(title, 'Other suite'), passes: false },
@@ -367,10 +366,6 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     const brokenMatrix = { include: integrationShards.filter(({ name }) => name !== postgresC) };
     const withoutC = firstRun.filter(job => job.name !== postgresC);
     fail(run(legacyBase, [withoutC], { matrix: brokenMatrix }), /Missing integration shards: integration-postgres-c/);
-    const baseBeforeSplit = fullGate.replace("import { integrationShards } from './tools/ci-shards.ts';",
-      `const integrationShards = ${JSON.stringify(brokenMatrix.include)};`);
-    pass(run(baseBeforeSplit, [firstRun]));
-    fail(run(baseBeforeSplit, [withoutC], { matrix: brokenMatrix }), /Missing integration shards: integration-postgres-c/);
     const oldMatrix = { include: legacyShards };
     pass(run(legacyBase, [[scope, ...legacyShards.map(shardJob)]], { matrix: oldMatrix }));
     const mixedShards = [...oldMatrix.include, ...brokenMatrix.include.filter(shard => shard.kind === 'postgres')];
@@ -379,12 +374,35 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   });
 
   const postgresC = 'integration-postgres-c';
-  const preSplitShards = integrationShards.filter(({ name }) => name !== postgresC);
+  const publication = integrationShards.find(({ name }) => name === 'integration-postgres-b-publication');
+  const dispatchPlanner = integrationShards.find(({ name }) => name === dispatchPlannerSlot);
+  assert.ok(publication && dispatchPlanner);
+  const protectedShards = [
+    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && name !== dispatchPlannerSlot && name !== critiqueSlot),
+    { name: 'integration-postgres-b', gate: publication.gate },
+    { name: 'integration-temporal-pilot', gate: dispatchPlanner.gate },
+  ];
+  const useRegistry = (registry: typeof protectedShards) => fullGate.replace(
+    "import { integrationShards } from './tools/ci-shards.ts';", `const integrationShards = ${JSON.stringify(registry)};`);
+  const preSplitShards = protectedShards.filter(({ name }) => name !== postgresC);
+  await t.test('#420 both replacements inherit the exact gate from each old protected slot', () => {
+    const protectedGate = useRegistry(protectedShards);
+    pass(run(protectedGate, [firstRun]));
+    for (const slot of [publication.name, 'integration-postgres-b-recovery', dispatchPlannerSlot, critiqueSlot]) {
+      const missingShard = integrationShards.filter(({ name }) => name !== slot);
+      fail(run(protectedGate, [firstRun.filter(job => job.name !== slot)], { matrix: { include: missingShard } }),
+        new RegExp(`Missing integration shards: ${slot}`));
+      const wrongGate = { name: slot, gate: 'Different gate' };
+      fail(run(protectedGate, [firstRun.map(job => job.name === slot ? shardJob(wrongGate) : job)],
+        { matrix: { include: integrationShards.map(shard => shard.name === slot ? { ...shard, ...wrongGate } : shard) } }),
+        new RegExp(`Missing successful gate for ${slot}`));
+    }
+  });
   const preSplitGate = fullGate.replace("import { integrationShards } from './tools/ci-shards.ts';",
     `const integrationShards = ${JSON.stringify(preSplitShards)};`);
 
   await t.test('#409 F-01 rejects a legacy PostgreSQL shard mixed with A/B', () => {
-    const postgresB = integrationShards.find(({ name }) => name === 'integration-postgres-b') ?? assert.fail('missing PostgreSQL B');
+    const postgresB = integrationShards.find(({ name }) => name === 'integration-postgres-b-publication') ?? assert.fail('missing PostgreSQL publication');
     const legacyShard = { name: 'integration-postgres', gate: postgresB.gate };
     const mixedShards = [...preSplitShards, legacyShard];
     fail(run(preSplitGate, [[scope, ...mixedShards.map(shardJob)]], { matrix: { include: mixedShards } }),
@@ -392,6 +410,9 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   });
 
   await t.test('#409 F-02 requires the protected PostgreSQL gate for C on an A/B base', () => {
+    const broken = integrationShards.filter(({ name }) => name !== postgresC);
+    fail(run(preSplitGate, [firstRun.filter(job => job.name !== postgresC)], { matrix: { include: broken } }),
+      /Missing integration shards: integration-postgres-c/);
     const temporal = integrationShards.find(({ name }) => name === brain.name) ?? assert.fail('missing Temporal Brain shard');
     const wrongGateShards = integrationShards.map(shard => shard.name === postgresC ? { ...shard, gate: temporal.gate } : shard);
     fail(run(preSplitGate, [[scope, ...wrongGateShards.map(shardJob)]], { matrix: { include: wrongGateShards } }),

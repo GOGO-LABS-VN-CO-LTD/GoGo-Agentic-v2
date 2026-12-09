@@ -9,8 +9,7 @@ import { createHash } from 'node:crypto';
 import { guestTimeout, hostTimeout, runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { pilotTap } from './temporal-tap-fixtures.ts';
+import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { acceptImage, acceptanceHostTimeout, acceptanceQemuTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 
 // GOGO-82 PR 3: the guest image build is a protected develop job; it never checks out or runs candidate code,
@@ -210,7 +209,7 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
         if (timeout < slotQemuMs) throw new Error('fixture QEMU timed out');
         writeFileSync(join(directory, 'status'), `admission-v1 ${head} 0\n`);
         if (gate.kind === 'check') return '';
-        if (gate.slot === temporalPilotSlot) return pilotTap();
+        if (pilotNamesFor(gate.slot)) return pilotTap(pilotNamesFor(gate.slot));
         return [`# Subtest: ${gate.title}`, ...Array.from({ length: gate.minimum }, (_, i) =>
           `    ok ${i + 1} - ${i === 0 && gate.requiredCase ? gate.requiredCase : 'case ' + (i + 1)}`),
         `    1..${gate.minimum}`, `ok 1 - ${gate.title}`, `# tests ${gate.minimum}`,
@@ -221,9 +220,9 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
     return { results, booted, hostMs, timeouts, qemuMs: clock - hostMs };
   };
 
-  assert.equal(roster.length, 12);
-  const full = measure(80_000, 16 * 60_000);
-  assert.equal(full.hostMs, roster.length * 80_000);
+  assert.equal(roster.length, 14);
+  const full = measure(70_000, 14 * 60_000);
+  assert.equal(full.hostMs, roster.length * 70_000);
   assert.deepEqual(full.booted, roster.map(gate => gate.slot));
   assert.ok(full.results.every(result => result.passed), JSON.stringify(full.results.filter(result => !result.passed)));
 

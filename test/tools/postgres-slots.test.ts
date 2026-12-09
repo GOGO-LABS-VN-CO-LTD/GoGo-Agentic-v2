@@ -21,7 +21,7 @@ const slotACases = [
   '#288 G5 publication via worker entry and Owner CLI: push',
   '#288 G5 publication via worker entry and Owner CLI: revoke-during-pull',
 ];
-const slotBCases = [
+const publicationCases = [
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
   '#288 G5 publication via worker entry and Owner CLI: read-after-push',
@@ -33,16 +33,18 @@ const slotBCases = [
   '#289 G5 attempt cancellation via Owner CLI and worker entry: publish_dispatched',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: running',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: stop_before_cancel',
+  '#411 builder usage survives execution worker death before settlement',
+  '#384 G5 lost PR acknowledgement reconciles the original attempt',
+];
+const recoveryCases = [
   '#379 all three expired grants renew through SQL completion',
   '#379 Temporal authorization fence rejects renewal without writes',
   '#379 root revocation blocks export, claim and SQL completion',
   '#380 C07 successor preserves the run budget and late settlement',
   '#380 C21 overlapping windows and shared account reservations',
   '#382 G5 pre-lease resume after signed renewal and competing commands',
-  '#411 builder usage survives execution worker death before settlement',
   '#384 G5 prepare without delivery recovers one successor',
   '#384 G5 lost push acknowledgement runs only the pending pull',
-  '#384 G5 lost PR acknowledgement reconciles the original attempt',
 ];
 const slotCCases = [
   '#365 production dispatch and planning: ready',
@@ -69,29 +71,46 @@ function listCases(script: string, admissionGuest = false) {
     .map(([, indent, name = '']) => ({ depth: indent?.length, name: name.replaceAll('\\#', '#') }));
 }
 
-void test('#409 CI matrix emits exactly one PostgreSQL slot C', () => {
+void test('#420 CI matrix publishes both PostgreSQL B slots with their protected scripts', () => {
   const output = execFileSync(process.execPath, ['tools/ci-shards.ts'], {
     cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: '' },
   });
   const matrix = /^integration_matrix=(.+)$/m.exec(output)?.[1];
   assert.ok(matrix);
-  const { include } = JSON.parse(matrix) as { include: { name: string }[] };
+  const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
+  const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
+  const expected = [['publication', 13], ['recovery', 8]] as const;
+  const slots = expected.map(([suffix]) => `integration-postgres-b-${suffix}`);
+  assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
+  for (const [suffix, minimum] of expected) {
+    const slot = `integration-postgres-b-${suffix}`;
+    const rows = include.filter(({ name }) => name === slot);
+    assert.equal(rows.length, 1, slot);
+    const gate = roster.find(row => row.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    assert.deepEqual(rows.map(row => [row.script, row.title, row.minimum]), [[gate.script, gate.title, minimum]]);
+    assert.equal(gate.minimum, minimum);
+    assert.ok(scripts[gate.script], gate.script);
+  }
   assert.equal(include.filter(({ name }) => name === 'integration-postgres-c').length, 1);
 });
 
 void test('#409 package entries register each PostgreSQL case once in its assigned slot', () => {
   const a = scripts['test:it:a'] ?? assert.fail('missing PostgreSQL slot A script');
-  const b = scripts['test:it:b'] ?? assert.fail('missing PostgreSQL slot B script');
+  const publication = scripts['test:it:b:publication'] ?? assert.fail('missing PostgreSQL publication script');
+  const recovery = scripts['test:it:b:recovery'] ?? assert.fail('missing PostgreSQL recovery script');
+  const legacyB = scripts['test:it:b'] ?? assert.fail('missing protected PostgreSQL B script');
   const c = scripts['test:it:c'] ?? assert.fail('missing PostgreSQL slot C script');
   const slotA = listCases(a).filter(({ depth }) => depth === 0).map(({ name }) => name);
   const trusted = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b', b, 'PostgreSQL G5 cancellation and publication', 21, slotBCases],
+    ['b:publication', publication, 'PostgreSQL G5 publication', 13, publicationCases],
+    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 8, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
-    const slot = `integration-postgres-${suffix}`;
+    const slot = `integration-postgres-${suffix.replace(':', '-')}`;
     const observed = trusted.roster.find(gate => gate.slot === slot);
     const shard = integrationShards.find(({ name }) => name === slot);
     assert.ok(observed?.kind === 'tap' && shard?.kind === 'postgres');
@@ -111,9 +130,17 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.equal(observedG5Cases.size, 26);
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
-  const bEntry = b.split(' ').at(-1);
-  const cEntry = c.split(' ').at(-1);
-  assert.equal(scripts['test:it'], `${a} ${bEntry} ${cEntry}`);
+  // The previous protected B gate observes a single named parent with all 21 direct children.
+  const legacyCases = listCases(legacyB);
+  assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
+    ['PostgreSQL G5 cancellation and publication']);
+  assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
+    [...publicationCases, ...recoveryCases].sort());
+  const files = [publication, recovery, c].map(script => script.split(' ').at(-1));
+  assert.equal(scripts['test:it'], `${a} ${files.join(' ')}`);
+  const unitFiles = scripts.test?.split(' ') ?? [];
+  for (const file of files) assert.equal(unitFiles.filter(entry => entry === file).length, 1);
+  assert.ok(!unitFiles.includes('test/integration/postgres-g5.test.ts'));
 });
 
 void test('PostgreSQL A registers #391 exactly once in the Linux admission guest', () => {

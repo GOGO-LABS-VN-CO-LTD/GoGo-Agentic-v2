@@ -8,8 +8,7 @@ import type { TestContext } from 'node:test';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { pilotTap } from './temporal-tap-fixtures.ts';
+import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { acceptImage, localImageHost, packHead } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
@@ -292,7 +291,7 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
       if (gate.slot === 'integration-temporal-brain') return { status: `admission-v1 ${'c'.repeat(40)} 0\n`, tap: '' };
       if (gate.kind === 'check') return { status: `admission-v1 ${head} 0\n`, tap: '' };
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
-      return { status: `admission-v1 ${head} 0\n`, tap: gate.slot === temporalPilotSlot ? pilotTap() : tapFor(gate.title, count, gate.requiredCase) };
+      return { status: `admission-v1 ${head} 0\n`, tap: pilotNamesFor(gate.slot) ? pilotTap(pilotNamesFor(gate.slot)) : tapFor(gate.title, count, gate.requiredCase) };
     } });
   assert.deepEqual(seen, roster.map(entry => entry.script));
   const failed = results.filter(result => !result.passed).map(result => [result.slot, result.error]);

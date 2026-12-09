@@ -1684,7 +1684,7 @@ void test('#138 F-08 verification denial retains request identity and preserves 
   assert.equal(green[0]?.conclusion, 'success');
   const guestFailure: GuestFailure = {
     executor: { runId: 910, attempt: 1 }, checkRunId: 911,
-    diagnostic: { slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 3, name: 'unknown',
+    diagnostic: { slot: 'integration-postgres-b-publication', step: 'gate', exit: 1, ordinal: 3, name: 'unknown',
       failureType: 'testCodeFailure', pass: 10, fail: 2, skip: 0, tapBytes: 500 },
   };
   const fail = () => Promise.reject(new Error('temporary verification failure'));

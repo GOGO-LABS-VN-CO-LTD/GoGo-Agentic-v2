@@ -9,6 +9,7 @@ import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
   requireGuestImage, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
+import { temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot } from './trusted-admission/temporal-pilot.ts';
 import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
 
 const checkout = '/checkout';
@@ -366,9 +367,12 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   console.log(`candidate=${head} protected=${git(trusted, ['rev-parse', 'HEAD'])} image=${image}`);
 
   const group = process.env.GUEST_LIKE_GROUP;
-  const vmGate = fullRoster.find(gate => gate.slot === group && vmSlots.has(group));
-  if (group && group !== 'containers' && !vmGate) throw new Error('Unknown guest-like VM slot');
-  const roster = vmGate ? [vmGate] : fullRoster.filter(gate => group !== 'containers' || !vmSlots.has(gate.slot));
+  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotCritiqueSlot]);
+  const groupedGate = fullRoster.find(gate => gate.slot === group && (vmSlots.has(group) || isolatedGroups.has(group)));
+  if (group && group !== 'containers' && !groupedGate) throw new Error('Unknown guest-like group');
+  const vmGate = groupedGate && vmSlots.has(groupedGate.slot) ? groupedGate : undefined;
+  const roster = groupedGate ? [groupedGate] : fullRoster.filter(gate =>
+    group !== 'containers' || (!vmSlots.has(gate.slot) && !isolatedGroups.has(gate.slot)));
   const work = mkdtempSync(join(realpathSync(tmpdir()), 'ci-guest-like-'));
   const config = {
     image, source: join(work, 'source'), modules: join(work, 'modules'), dist: join(work, 'dist'),

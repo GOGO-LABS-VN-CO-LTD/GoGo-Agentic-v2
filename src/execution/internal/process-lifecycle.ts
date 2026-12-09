@@ -9,6 +9,7 @@ import {
 import type {
   ExecutionProvider, ProcessIdentity, ProcessInventory, StopObservation, StopResult, StopUnconfirmedReason,
 } from '../../contracts/execution.ts';
+import type { RawUsage } from '../../contracts/usage.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
 import { controls, dockerInspectAbsentOutput, dockerObjectAbsent } from '../../launcher/docker.ts';
 import type { ContainerExpectation, DockerClient, DockerLauncher, G5CredentialStage } from '../../launcher/docker.ts';
@@ -59,7 +60,9 @@ export type StartSpec = { tenant: string; argv: readonly string[]; workspace?: {
 type Attach = Awaited<ReturnType<DockerClient>>;
 export type RunningProcess = { readonly identity: ProcessIdentity; readonly turn: Turn; readonly exited: Promise<Attach> };
 export type StartOutcome = { kind: 'busy' } | { kind: 'running'; process: RunningProcess } | { kind: 'ended'; result: StopResult };
-export type Usage = { status: 'reported'; raw: unknown } | { status: 'pending'; reason: 'unavailable' | 'not_reported' | 'lost_response' | 'pending_reconciliation' };
+type UnavailableUsage = Extract<RawUsage, { source: 'unavailable' }>;
+export type Usage = { status: 'reported'; raw: Exclude<RawUsage, UnavailableUsage> }
+  | { status: 'pending'; reason: UnavailableUsage['reason'] };
 export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage };
 type CompletionFence = (recordCompletion: () => void) => Promise<void>;
 
@@ -444,16 +447,16 @@ export class ProcessLifecycle {
   // period, require exit readback of the same container, removal readback and an empty host
   // process inventory before the receipt and release.
   async #terminate(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM', completed = false,
-    withCompletion?: CompletionFence): Promise<StopResult> {
+    withCompletion?: CompletionFence, usage?: NonNullable<InventoryRecord['exitObserved']>['usage']): Promise<StopResult> {
     if (!record.worktreeGitLink) return this.#terminateHeld(record, identity, first, completed);
     const result = await this.inventory.withStopLock(record.slotNonce,
-      () => this.#terminateHeld(this.#record(identity), identity, first, completed, withCompletion));
+      () => this.#terminateHeld(this.#record(identity), identity, first, completed, withCompletion, usage));
     if (!result) throw new Error('execution_stop_busy');
     return result;
   }
 
   async #terminateHeld(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM',
-    completed: boolean, withCompletion?: CompletionFence): Promise<StopResult> {
+    completed: boolean, withCompletion?: CompletionFence, usage?: NonNullable<InventoryRecord['exitObserved']>['usage']): Promise<StopResult> {
     const limits = this.#limits;
     if (!record.identity || canonicalDigest(record.identity) !== canonicalDigest(identity)) {
       return this.#quarantine(record, 'identity_mismatch', identity.containerId, identity);
@@ -511,12 +514,14 @@ export class ProcessLifecycle {
         return this.#quarantine(record, 'exit_unconfirmed', id, identity);
       }
       const exitCode = observed.State.ExitCode >= 0 && observed.State.ExitCode <= 255 ? observed.State.ExitCode : 255;
-      const previousCompletion = record.exitObserved?.containerId === id && record.exitObserved.publishReady;
+      const previousExit = record.exitObserved?.containerId === id ? record.exitObserved : undefined;
+      const previousCompletion = previousExit?.publishReady;
+      const metering = previousExit?.usage ?? (requestedSignal === 'none' || usage?.source === 'unavailable' ? usage : undefined);
       const publishReady = record.worktreeGitLink && (completed || previousCompletion) && requestedSignal === 'none' && exitCode === 0;
       const recordExit = () => {
         record = this.#write(record, { phase: 'exited', exitObserved: {
           containerId: id, exitCode, signals: { requestedSignal, signalDelivery, killed },
-          ...(publishReady && { publishReady: true }) } });
+          ...(metering && { usage: metering }), ...(publishReady && { publishReady: true }) } });
       };
       if (publishReady && !previousCompletion && withCompletion) await withCompletion(recordExit);
       else recordExit();
@@ -543,8 +548,9 @@ export class ProcessLifecycle {
     return record;
   }
 
-  stop(running: RunningProcess, first: 'INT' | 'TERM' = 'TERM'): Promise<StopResult> {
-    return this.#terminate(this.#record(running.identity), running.identity, first);
+  stop(running: RunningProcess, first: 'INT' | 'TERM' = 'TERM', reason?: UnavailableUsage['reason']): Promise<StopResult> {
+    return this.#terminate(this.#record(running.identity), running.identity, first, false, undefined,
+      reason ? { source: 'unavailable', reason } : undefined);
   }
 
   // Operator or fault-injection path: an identity is acted on only when it equals the durable
@@ -556,12 +562,14 @@ export class ProcessLifecycle {
   // Natural completion: the attach client exiting is not proof, so the full stop protocol applies.
   async finish(running: RunningProcess, withCompletion?: CompletionFence): Promise<Finished> {
     const attach = await running.exited;
-    const result = await this.#terminate(this.#record(running.identity), running.identity, 'TERM',
-      !attach.interrupted && attach.code === 0, withCompletion);
     const output = attach.interrupted ? '' : attach.output;
-    return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''),
-      usage: attach.interrupted ? { status: 'pending', reason: 'lost_response' }
-        : usageFromOutput(running.identity.provider, output, running.identity.invocationId) };
+    const usage: Usage = attach.interrupted ? { status: 'pending', reason: 'lost_response' }
+      : usageFromOutput(running.identity.provider, output, running.identity.invocationId);
+    const raw = usage.status === 'pending' ? { source: 'unavailable' as const, reason: usage.reason } : usage.raw;
+    const result = await this.#terminate(this.#record(running.identity), running.identity, 'TERM',
+      !attach.interrupted && attach.code === 0, withCompletion,
+      raw.source === 'codex_turn_completed' || raw.source === 'unavailable' ? raw : undefined);
+    return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''), usage };
   }
 
   // Liveness and run deadline supervision. A supervisor the kernel reports stopped or missing for
@@ -582,7 +590,7 @@ export class ProcessLifecycle {
       } catch {
         cancellationReadFailures++;
       }
-      if (cancel?.aborted || cancelled === true) return { result: await this.stop(running), trigger: 'cancel' };
+      if (cancel?.aborted || cancelled === true) return { result: await this.stop(running, 'TERM', 'pending_reconciliation'), trigger: 'cancel' };
       if (cancellationReadFailures >= STALE_POLLS) return { result: await this.stop(running), trigger: 'heartbeat' };
       if (settled) {
         if (cancellationReadFailures > 0) {
@@ -591,7 +599,7 @@ export class ProcessLifecycle {
         }
         try { return await this.finish(running, withCompletion); } catch (error) {
           if (!(error instanceof AttemptCancelled)) throw error;
-          return { result: await this.stop(running), trigger: 'cancel' };
+          return { result: await this.stop(running, 'TERM', 'pending_reconciliation'), trigger: 'cancel' };
         }
       }
       if (Date.now() > deadline) return { result: await this.stop(running), trigger: 'deadline' };

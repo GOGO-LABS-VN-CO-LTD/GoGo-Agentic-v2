@@ -795,7 +795,7 @@ async function matrixCase(f: Fixture, t: TestContext) {
     { table_name: 'pilot_critic_turns', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'slot',
       'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'] },
     { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id', 'dispatch_state'] },
-    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'] },
+    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id', 'plan_id'] },
     { table_name: 'pilot_critique_outbox', privilege_type: 'UPDATE', columns: ['delivered_at'] },
     { table_name: 'pilot_critique_runs', privilege_type: 'INSERT', columns: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
   ]);

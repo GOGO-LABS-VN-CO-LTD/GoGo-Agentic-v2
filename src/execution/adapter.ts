@@ -17,7 +17,8 @@ import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import { verifiedBase } from '../persistence/replan.ts';
 import type { ExecutionOutcome } from './index.ts';
-import { ExecutionInventory } from './internal/inventory.ts';
+import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
+import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
@@ -65,6 +66,7 @@ export type ExecutionDeployment = {
   agentId: string;
   agentGrant: z.infer<typeof GrantRefSchema>;
   approvalGrantPolicyVersion: string;
+  usageBinding?: z.infer<typeof BuilderUsageBindingSchema>;
   prompt: string;
   timeoutMs: number;
   inventoryRoot: string;
@@ -129,6 +131,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   const agentId = id.parse(deployment.agentId);
   const grantPolicyVersion = id.parse(deployment.approvalGrantPolicyVersion);
   const argv = g5CodexArgs(deployment.prompt);
+  const requested = { provider: 'codex', model: argv[argv.indexOf('--model') + 1]!, family: 'gpt' } as const;
+  const usageBinding = BuilderUsageBindingSchema.optional().parse(deployment.usageBinding);
   const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
   const principals = new PrincipalBroker(deployment.pool, deployment.journal, deployment.policy, deployment.verify);
   const gate = new PolicyGate(principals);
@@ -283,6 +287,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
     } },
     async execute(admission): Promise<ExecutionOutcome> {
       const context = contexts.get(admission)!;
+      const usage = builderUsage(principals, gate, context, expected, requested, usageBinding);
       let launchProjectionLag = false;
       const assertApproval = async () => {
         try { await admission.check!(); } catch (error) {
@@ -318,16 +323,38 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
-      // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
-      const recordGateStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
+      const recordLocalStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
         receipt.outcome === 'verified_stopped' ? () => {
-          if (link !== worktreeGitLink(root)) throw new Error('worktree_identity_changed');
-          return store.capture(bound, expected.attemptId, receipt).evidenceRef;
+          let observed: string | undefined;
+          try { observed = worktreeGitLink(root); } catch { /* An unreadable link cannot prove identity. */ }
+          if (!observed || link !== observed) {
+            return store.recordExecutionDenial(bound, expected.attemptId, receipt, 'worktree_identity_changed').evidenceRef;
+          }
+          return store.captureForExecution(bound, expected.attemptId, receipt, true).evidenceRef;
         } : undefined);
+      // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
       if (prior?.gateProjectionLag && prior.phase === 'released' && prior.stop) {
-        await recordGateStop(prior.stop, prior.worktreeGitLink);
+        await recordLocalStop(prior.stop, prior.worktreeGitLink);
+        await usage.settle(prior);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
+      // A refused launch can close its lease even when metering was denied.
+      if (prior?.phase === 'released' && prior.stop?.outcome === 'never_started') {
+        await leases.recordStop(bound, prior.stop);
+        await usage.settle(prior);
+        return await isCancelled(context) ? cancelled : { status: 'blocked', reason: 'execution_attempt_finished' };
+      }
+      const settleBeforePublish = async (record: InventoryRecord | undefined) => {
+        try {
+          await usage.settle(record);
+        } catch (error) {
+          if (error instanceof PolicyDenied && record?.phase === 'released' && record.stop?.outcome === 'verified_stopped') {
+            await recordLocalStop(record.stop, record.worktreeGitLink);
+          }
+          throw error;
+        }
+      };
+      await settleBeforePublish(prior);
       const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
         : publish, 'reconcile');
@@ -337,20 +364,15 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           await leases.recordStop(bound, prior.stop);
           return { status: 'blocked', reason: 'stop_unconfirmed' };
         }
-        if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') await leases.recordStop(bound, prior.stop);
         if (!prior) await leases.releaseExpiredUnstarted(bound, expected.attemptId);
         return cancelled;
-      }
-      if (prior?.stop?.outcome === 'never_started' && prior.phase === 'released') {
-        await leases.recordStop(bound, prior.stop);
-        return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
       let gitLink!: string;
       const now = Date.now();
       const claim = await leases.claim({ binding: bound,
         execution: { version: 1, path, agentId, planDigest: expected.planDigest, scopeEpoch: expected.scopeEpoch,
           leaseEpoch: bound.leaseEpoch, state: 'running', sessionId: bound.sessionId, invocationId: expected.invocationId,
-          fixRoundId: null, requestedModel: { provider: 'codex', model: argv[argv.indexOf('--model') + 1]!, family: 'gpt' },
+          fixRoundId: null, requestedModel: requested,
           servedModel: null, isolation: { version: 1, scope: path.scope, queueId: bound.queueId,
             credentialId: bound.credentialRef, repositoryId: bound.repositoryId, worktreeId: bound.worktreeId, leaseId: bound.leaseId } },
         lease: { version: 1, path, leaseId: bound.leaseId, holder: context.principal.subject, worktreeId: bound.worktreeId,
@@ -377,6 +399,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           if (await isCancelled(context)) throw new AttemptCancelled();
           await assertApproval();
           await leases.beginLaunch(bound, expected.attemptId);
+          await usage.reserve();
         },
         assertHeld: async () => {
           if (await isCancelled(context)) throw new AttemptCancelled();
@@ -401,7 +424,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       if (started.kind === 'ended') {
         receipt = started.result;
         if (receipt.outcome !== 'stop_unconfirmed' && (launchProjectionLag || recordedAttempt()?.gateProjectionLag)) {
-          await recordGateStop(receipt, gitLink);
+          await recordLocalStop(receipt, gitLink);
           return { status: 'blocked', reason: 'workflow_projection_lag' };
         }
       } else {
@@ -417,9 +440,11 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       }
       if (receipt.outcome !== 'verified_stopped') {
         await leases.recordStop(bound, receipt);
+        await usage.settle(recordedAttempt());
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
+      await settleBeforePublish(recordedAttempt());
       const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } }, 'reconcile');
       if (!published) throw new Error('publish_missing');
       return published;
@@ -437,3 +462,5 @@ export async function matchesExecutionDaemon(binary: string, socket: string, dae
 }
 
 export { sandboxGitHubReadback } from './internal/github-publish.ts';
+
+export { builderUsageResource, BuilderUsageBindingSchema } from './internal/builder-usage.ts';

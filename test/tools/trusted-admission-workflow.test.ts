@@ -1605,6 +1605,9 @@ void test('#137 completion of a skipped controller cannot start executor, observ
       const parent = completed('controller', name);
       assert.equal(plan(parent), startsPlan, name);
       assert.equal(publish(parent), marksPending, name);
+      if (prefix !== 'admission-request') {
+        assert.equal(publish(completed('controller', name, 'skipped')), marksPending, name);
+      }
       const child = completed('executor', runName(executorText, parent));
       assert.equal(child.event.workflow_run.display_title, startsPlan ? 'admission-executor/123/1' : 'Trusted admission executor skipped');
       assert.equal(observe(child), startsPlan, name);
@@ -1623,24 +1626,42 @@ void test('#137 completion of a skipped controller cannot start executor, observ
 void test('TAS4-F-04 the publisher job starts only for its own producers, a merged master PR, push, schedule and dispatch', () => {
   const starts = jobCondition(workflowText('publish'), 'publish');
   const develop = 'refs/heads/develop';
-  const completed = (path: string) => ({ ref: develop, event_name: 'workflow_run', event: { workflow_run: { path } } });
-  const closed = (merged: unknown) => ({ ref: develop, event_name: 'pull_request_target', event: { pull_request: { merged } } });
+  const completed = (path: string, display_title: string, conclusion: string) => ({
+    ref: develop, event_name: 'workflow_run', event: { action: 'completed', workflow_run: { path, display_title, conclusion } },
+  });
+  const closed = (merged: boolean) => ({
+    ref: develop, event_name: 'pull_request_target', event: { action: 'closed', pull_request: { merged, base: { ref: 'master' } } },
+  });
   const flows = '.github/workflows';
-  assert.equal(starts(completed(`${flows}/trusted-admission-controller.yml`)), true);
-  assert.equal(starts(completed(`${flows}/trusted-admission-executor.yml@refs/heads/develop`)), true);
+  const controller = `${flows}/trusted-admission-controller.yml`;
+  const executor = `${flows}/trusted-admission-executor.yml@refs/heads/develop`;
+  const title = 'admission-executor/123/1';
+  assert.equal(starts(completed(controller, `admission-request/103/${sha}`, 'success')), true);
+  for (const conclusion of ['success', 'failure', 'cancelled', 'timed_out']) {
+    assert.equal(starts(completed(executor, title, conclusion)), true, `bound executor ${conclusion}`);
+  }
+  for (const conclusion of ['success', 'skipped', 'cancelled']) {
+    assert.equal(starts(completed(executor, 'Trusted admission executor skipped', conclusion)), false, `unbound executor ${conclusion}`);
+  }
   for (const foreign of [`${flows}/ci.yml`, `${flows}/trusted-admission-observe.yml`, `${flows}/trusted-admission-e2e.yml`,
     `x/${flows}/trusted-admission-executor.yml`, '']) {
-    assert.equal(starts(completed(foreign)), false, foreign);
+    assert.equal(starts(completed(foreign, title, 'success')), false, foreign);
   }
   assert.equal(starts({ ref: develop, event_name: 'workflow_run', event: {} }), false);
   assert.equal(starts(closed(true)), true);
   assert.equal(starts(closed(false)), false);
   assert.equal(starts({ ref: develop, event_name: 'pull_request_target', event: {} }), false);
-  for (const event_name of ['push', 'schedule', 'workflow_dispatch']) {
+  for (const operation of ['approve', 'revoke', 'reconcile', 'duplicate-fixture', 'sweep']) {
+    const dispatch = { ref: develop, event_name: 'workflow_dispatch', event: { inputs: { operation } } };
+    assert.equal(starts(dispatch), true, operation);
+    assert.equal(starts({ ...dispatch, ref: 'refs/heads/master' }), false, operation);
+  }
+  for (const event_name of ['push', 'schedule']) {
     assert.equal(starts({ ref: develop, event_name, event: {} }), true, event_name);
     assert.equal(starts({ ref: 'refs/heads/master', event_name, event: {} }), false, event_name);
   }
   assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
+  assert.equal(starts(completed(executor, title, 'skipped')), false, 'bound executor skipped');
 });
 
 void test('Fable240 F-03 a secret-free job reports failed, skipped and cancelled scheduled publishes', t => {

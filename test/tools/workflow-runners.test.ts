@@ -52,6 +52,7 @@ const expected: Record<string, Record<string, unknown>> = {
   'trusted-admission-master-signal.yml': { signal: githubHosted },
   'trusted-admission-observe.yml': { verify: adminControl },
   'trusted-admission-publish.yml': { publish: githubHosted, 'report-sweep-failure': githubHosted },
+  'trusted-admission-watchdog.yml': { recover: githubHosted },
 };
 
 const directory = new URL('../../.github/workflows/', import.meta.url);

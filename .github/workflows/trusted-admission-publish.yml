@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: approve, revoke, reconcile, sweep or duplicate-fixture
+        description: Publisher operation (recover-sweep checks both targets)
         type: choice
-        options: [sweep, approve, revoke, reconcile, duplicate-fixture]
+        options: [sweep, recover-sweep, approve, revoke, reconcile, duplicate-fixture]
         required: true
       kind:
         description: Approval ledger kind

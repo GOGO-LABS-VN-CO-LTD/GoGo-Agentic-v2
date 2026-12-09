@@ -993,6 +993,11 @@ export async function main(appKey: string) {
     const { operation, target: targetInput, kind: kindInput, ...rest } = inputs;
     const branch = target.parse(targetInput || 'develop');
     const fields = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== ''));
+    if (operation === 'recover-sweep') {
+      if (shadow) throw new Error('Recovery sweep requires the App key');
+      await sweepBranches(['develop', 'master']);
+      return;
+    }
     if (operation === 'sweep') {
       await sweepBranches([branch]);
       return;

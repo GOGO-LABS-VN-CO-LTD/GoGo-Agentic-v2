@@ -1,0 +1,25 @@
+name: Trusted admission sweep watchdog
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+permissions:
+  actions: write
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Recover a missing or unsuccessful scheduled sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Most recent primary slot, anchored at 00:07 UTC every three hours.
+          slot=$(( ($(date +%s) - 420) / 10800 * 10800 + 420 ))
+          since=$(date -u -d "@$slot" +%FT%TZ)
+          workflow=trusted-admission-publish.yml
+          if count=$(gh run list --workflow "$workflow" --branch develop --event schedule --status success \
+            --created ">=$since" --limit 1 --json databaseId --jq 'length') && [[ "$count" == 1 ]]; then
+            exit 0
+          fi
+          gh workflow run "$workflow" --ref develop -f operation=recover-sweep

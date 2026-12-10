@@ -1209,7 +1209,6 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         | { status: 'reconciliation_required' }, deadline: number, polling: boolean) => {
         if (!('lineage' in projected)) return projected;
         const { lineage, ...result } = projected;
-        if (verb !== 'finalize' || result.status !== 'completed') return result;
         const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
         const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
           () => connection.withDeadline(deadline, work));
@@ -1219,7 +1218,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           throw error;
         });
         if (!workflow || workflow.status.name === 'COMPLETED') return result;
-        // A run that Temporal closed any other way never recorded this completion.
+        // Completed, cancelled and abandoned Goals all end by returning from the workflow. Any other close is abnormal.
         requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_abnormal');
         // Resume the run that wrote this projection. A different open run is never adopted.
         const runId = z.uuid().parse(workflow.runId);

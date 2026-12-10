@@ -577,23 +577,37 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
   await assert.rejects(pilot.resumeSuccessor(successor, requestId, checkpoint), blocked('pilot_queue_binding'));
 });
 
+function mockClosedGoalWorkflow(t: TestContext) {
+  const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  const describe = t.mock.fn(() => Promise.resolve({ status: { name: 'COMPLETED' } }));
+  t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string) => {
+    assert.equal(id, workflowId);
+    return { describe };
+  });
+  return describe;
+}
+
 void test('#383 a terminal command binds the successor plan epoch while the membership epoch stays', async t => {
   const pilot = fixture(t, 'ordered');
   const { successor, pinned } = successorPlans();
   pilot.setSuccessor(successor, pinned, 'terminal-successor-b');
   pilot.finishGoal('abandoned');
+  const describe = mockClosedGoalWorkflow(t);
   assert.equal(successor.scopeEpoch, epoch + 1);
   // The membership epoch is still the predecessor's. Only the successor plan epoch names this plan.
   await assert.rejects(pilot.abandonPlan(successor, String(epoch)), blocked('pilot_queue_binding'));
   assert.deepEqual(await pilot.abandonPlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
   assert.deepEqual(await pilot.finalizePlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
+  assert.equal(describe.mock.callCount(), 2);
 });
 
 void test('#383 a terminal command for an original plan still requires the membership epoch', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.finishGoal('abandoned');
+  const describe = mockClosedGoalWorkflow(t);
   await assert.rejects(pilot.abandonPlan(plan, String(epoch + 1)), blocked('pilot_queue_binding'));
   assert.deepEqual(await pilot.abandonPlan(plan, String(epoch)), { status: 'abandoned', sequence: 4 });
+  assert.equal(describe.mock.callCount(), 1);
 });
 
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
@@ -1007,7 +1021,10 @@ void test('F-01 blocks admission when repository dispatch is revoked between cla
 
 void test('#420 concurrent abandon replays the projected sequence when the worker reads terminal evidence', async t => {
   const pilot = fixture(t, 'ordered');
+  // The concurrent caller has already closed the workflow that projected the abandon.
+  const describe = mockClosedGoalWorkflow(t);
   assert.deepEqual(await pilot.abandonDuringProofRead(), { status: 'abandoned', sequence: 4 });
+  assert.equal(describe.mock.callCount(), 1);
 });
 
 void test('#422 finalize replays a completed projection with an outstanding Temporal completion', async t => {
@@ -1112,6 +1129,78 @@ for (const status of ['TERMINATED', 'FAILED', 'TIMED_OUT', 'CANCELLED'] as const
     open = true;
     await assert.rejects(pilot.finalizePlan(plan, String(epoch)), blocked('terminal_workflow_abnormal'));
     assert.equal(start.mock.callCount(), 1);
+  });
+}
+
+for (const [verb, phase] of [['finalize', 'cancelled'], ['abandon', 'abandoned']] as const) {
+  const label = '#422 ' + verb + ' of a projected ' + phase + ' Goal ';
+  const runId = '11111111-1111-4111-8111-111111111111';
+  const terminal = { status: phase, sequence: 4 };
+  const setup = (t: TestContext, describe: () => Promise<unknown>, result: () => Promise<unknown>) => {
+    const pilot = fixture(t, 'ordered');
+    pilot.useControlFixture();
+    pilot.finishGoal(phase, runId);
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe, result }));
+    t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+    let polling = false;
+    const start = t.mock.method(Worker, 'create', () => Promise.resolve({
+      async runUntil<T>(work: () => Promise<T>) {
+        polling = true;
+        try { return await work(); }
+        finally { polling = false; }
+      },
+    }));
+    return { run: () => verb === 'finalize' ? pilot.finalizePlan(plan, String(epoch)) : pilot.abandon(),
+      start, polling: () => polling };
+  };
+
+  void test(label + 'keeps a poller until the open run closes', async t => {
+    let closed = false;
+    let startWaiting!: () => void;
+    let complete!: () => void;
+    const waiting = new Promise<void>(resolve => { startWaiting = resolve; });
+    const completion = new Promise<void>(resolve => { complete = resolve; });
+    const pilot = setup(t, () => Promise.resolve({ runId, status: { name: closed ? 'COMPLETED' : 'RUNNING' } }), () => {
+      assert.ok(pilot.polling(), 'the original workflow needs a poller after SQL projection');
+      startWaiting();
+      return completion;
+    });
+    const pending = pilot.run();
+    try {
+      assert.equal(await Promise.race([waiting, pending]), undefined, verb + ' returned while the Temporal workflow was still RUNNING');
+    } finally {
+      closed = true;
+      complete();
+    }
+    assert.deepEqual(await pending, terminal);
+    assert.equal(pilot.start.mock.callCount(), 1);
+  });
+
+  void test(label + 'returns the projection once the run is closed or retained away', async t => {
+    let gone = false;
+    const describe = t.mock.fn(() => gone ? Promise.reject(new WorkflowNotFoundError('expired', 'goal', undefined))
+      : Promise.resolve({ runId, status: { name: 'COMPLETED' } }));
+    const pilot = setup(t, describe, () => Promise.reject(new Error('unexpected wait')));
+    assert.deepEqual(await pilot.run(), terminal);
+    assert.equal(describe.mock.callCount(), 1, 'confirm COMPLETED before returning the projection');
+    gone = true;
+    assert.deepEqual(await pilot.run(), terminal);
+    assert.equal(describe.mock.callCount(), 2, 'check for retained history before returning the projection');
+    assert.equal(pilot.start.mock.callCount(), 0);
+  });
+
+  void test(label + 'blocks on an abnormal close, an unreachable frontend and another open lineage', async t => {
+    let reply: () => Promise<unknown> = () => Promise.reject(new Error('frontend unavailable'));
+    const pilot = setup(t, () => reply(), () => Promise.reject(new Error('unexpected wait')));
+    await assert.rejects(pilot.run(), blocked('terminal_workflow_pending'));
+    const other = '22222222-2222-4222-8222-222222222222';
+    reply = () => Promise.resolve({ runId: other, status: { name: 'RUNNING' }, raw: { workflowExecutionInfo: { firstRunId: other } } });
+    await assert.rejects(pilot.run(), blocked('terminal_workflow_pending'));
+    for (const status of ['TERMINATED', 'FAILED', 'TIMED_OUT', 'CANCELLED']) {
+      reply = () => Promise.resolve({ runId, status: { name: status } });
+      await assert.rejects(pilot.run(), blocked('terminal_workflow_abnormal'), status);
+    }
+    assert.equal(pilot.start.mock.callCount(), 0);
   });
 }
 

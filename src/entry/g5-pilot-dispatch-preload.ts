@@ -1,16 +1,20 @@
 import { execFileSync } from 'node:child_process';
-import { randomUUID, verify } from 'node:crypto';
+import { createPublicKey, randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
-import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+import { canonicalDigest, planDigest, sha256 } from '../contracts/digests.ts';
+import { PlanVersionSchema, ReplanDecisionSchema } from '../contracts/domain.ts';
+import { ReplanCompletionSchema, ReplanEvidenceSchema } from '../contracts/replan.ts';
 import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
 import { githubToken } from '../contracts/github.ts';
-import { digest, id, PlanPathSchema, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
+import { digest, EvidenceRefSchema, id, PlanPathSchema, sameGoal, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
 import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
+import { CompletionReadback, requireReplanReconciliation } from '../persistence/replan.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
+import type { Sql } from '../persistence/postgres.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
@@ -44,6 +48,14 @@ const custodyPlan = z.strictObject({
     epoch: revision, purposes: z.array(id), privileges: z.array(id),
   })),
   grants: z.record(z.string(), GrantSchema.refine(grant => grant.kind === 'direct')),
+  baseReviewer: z.strictObject({ subject: SubjectSchema, publicKey: z.string().max(512) }).optional(),
+  replans: z.array(z.strictObject({
+    decision: ReplanDecisionSchema,
+    evidence: ReplanEvidenceSchema.array().min(1),
+    candidate: PlanVersionSchema.optional(),
+    completions: z.array(z.strictObject({ proof: ReplanCompletionSchema, receipt: EvidenceRefSchema, readback: CompletionReadback })).max(128).optional(),
+    baseReviewSignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
+  })).max(8).optional(),
 });
 
 async function custodyGrants(host: PilotCustodyHost) {
@@ -54,16 +66,17 @@ async function custodyGrants(host: PilotCustodyHost) {
   requirePilot(checksum === process.env.G5_APPROVED_CUSTODY_DIGEST && checksum === canonicalDigest(proposal)
     && proposal.environmentId === host.environmentId && proposal.policyDigest === host.policyDigest
     && samePlan(proposal.path, host.plan), 'grant_lookup');
-  return proposal.grants;
+  return proposal;
 }
 
-function grantLookup(grants: Awaited<ReturnType<typeof custodyGrants>>): IngressPolicy['grant'] {
+function grantLookup(grants: z.infer<typeof custodyPlan>['grants']): IngressPolicy['grant'] {
   return (context, { operation, resource }) => {
     const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
       : operation === 'evidence.export' ? grants.ownerEvidenceExport : undefined;
-    const grant = context.principal.role === 'owner' && reviewGrant ? reviewGrant
+    const planned = grants[operation + '/' + resource.resourceId];
+    const grant = planned ?? (context.principal.role === 'owner' && reviewGrant ? reviewGrant
       : operation === 'effect.preplan_read' && resource.resourceId === 'reasoning-launcher-claude'
-        ? grants.criticPreplanRead : grants[operation];
+        ? grants.criticPreplanRead : grants[operation]);
     // PostgreSQL PolicyGate resolves this reference again with live authority.
     return Promise.resolve(grant && sameSubject(grant.grantee, context.principal.subject) ? GrantRefSchema.parse({
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
@@ -121,12 +134,37 @@ async function deliverNotice(host: PilotCustodyHost, path: Pick<PilotCustodyHost
   await acknowledgeNotice(inbox, canonicalDigest(eventId), Buffer.from(JSON.stringify(contents) + '\n'));
 }
 
+export async function readPilotCompletion(sql: Sql, observation: {
+  proof: z.infer<typeof ReplanCompletionSchema>;
+  receipt: z.infer<typeof EvidenceRefSchema>;
+  readback: z.infer<typeof CompletionReadback>;
+}) {
+  const { scope, goalId, planId, taskId, executionRunId } = observation.proof.path;
+  const keys = [scopeKey(scope), goalId, planId, taskId, executionRunId];
+  const { rows: [row] } = await sql.query(`SELECT exit_receipt FROM v2.executions
+    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, keys);
+  const receipt = EvidenceRefSchema.safeParse(row?.exit_receipt).data;
+  if (!receipt || canonicalDigest(observation.receipt) !== canonicalDigest(receipt)) return null;
+  const { rows } = await sql.query(`SELECT body FROM v2.g5_verification_receipts
+    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, keys);
+  const persisted = new Map(rows.map(({ body }) => [canonicalDigest(body), body]));
+  const readback = CompletionReadback.safeParse({
+    revision: observation.proof.exactRevision,
+    checks: observation.readback.checks.map(check => persisted.get(canonicalDigest(check))),
+  }).data;
+  return readback && readback.revision === observation.readback.revision ? readback : null;
+}
+
 async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   await requireSandboxHost(host);
-  const grants = await permitted('grant_lookup', () => custodyGrants(host));
+  const { grants, replans = [], baseReviewer } = await permitted('grant_lookup', () => custodyGrants(host));
   const grant = grantLookup(grants);
+  const approvedCandidate = (path: z.infer<typeof PlanPathSchema>) => replans.find(item => item.candidate && samePlan(item.candidate.path, path));
+  const approvalGrant = (path: z.infer<typeof PlanPathSchema>) => samePlan(path, host.plan) ? grants.approvalGrant
+    : approvedCandidate(path) ? grants['approvalGrant/' + path.planId] : undefined;
   const planning = await pilotPlanningServices({ scope: host.scope, environmentId: host.environmentId, plan: host.plan,
     ...host.planning, grant,
+    successorPlan: path => approvedCandidate(path)?.candidate,
     custody: { ...host, notify: event => deliverNotice(host, event.path, event.eventId, event) },
     plannerGrants: { 'effect.preplan_read': grants['effect.preplan_read'], 'evidence.read': grants['evidence.read'],
       'evidence.export': grants['evidence.export'], critic: grants.criticPreplanRead },
@@ -134,16 +172,94 @@ async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
       await requireSandboxHost(host);
       return host.planning.briefCurrent();
     },
-    approvalCurrent: approval => grants.approvalGrant
-      ? host.planning.approvalCurrent(approval, grants.approvalGrant)
-      : Promise.resolve(false),
+    approvalCurrent(approval) {
+      const saved = approvalGrant(approval.path);
+      return saved ? host.planning.approvalCurrent(approval, saved) : Promise.resolve(false);
+    },
   });
   return {
     grant,
+    successorPlan: path => approvedCandidate(path)?.candidate,
     intake: planning.intake,
     authority: {
       ...planning.authority,
-      approvalGrant: path => Promise.resolve(samePlan(path, host.plan) ? grants.approvalGrant : undefined),
+      approvalGrant: path => Promise.resolve(approvalGrant(path)),
+      async reconcileAdmission(context, path, live) {
+        if (!live.plan.planning.replan || !sameGoal(path, host.plan)) return false;
+        const { broker } = host.planning.principal(context);
+        return broker.run(context, { purpose: 'command', action: 'read' }, async sql => {
+          await requireReplanReconciliation(sql, path);
+          return true;
+        });
+      },
+      resolveReplan(context, decisionId, live) {
+        const pin = replans.find(item => item.decision.decisionId === decisionId && samePlan(item.decision.path, live.plan.path));
+        const target = live.plan.path;
+        const permission = grants['replan.apply/' + target.planId] ?? grants['replan.apply'];
+        requirePilot(pin && permission && sameGoal(target, host.plan) && sameSubject(permission.grantee, context.principal.subject),
+          'pilot_replan_authority');
+        return Promise.resolve({ version: 1, live, priorApproval: null, findings: [], trustedDecision: pin.decision,
+          provenEquivalent: live.plan.tasks.map(task => task.path.taskId),
+          grants: { version: 1, now: permission.issuedAt, policyVersion: permission.policyVersion, denyWatermark: 0,
+            replayedDenyWatermark: 0, grants: [permission], revokedGrantIds: [] },
+          authorization: { capability: permission.capability, grant: GrantRefSchema.parse({ grantId: permission.grantId,
+            revision: permission.revision, revokeEpoch: permission.revokeEpoch }) } });
+      },
+      readReplanEvidence(_context, source, plan) {
+        const matches = replans.flatMap(item => item.evidence.filter(evidence => samePlan(evidence.path, plan.path)
+          && evidence.planDigest === planDigest(plan) && canonicalDigest(evidence.source) === canonicalDigest(source))
+          .map(evidence => ({ item, evidence })));
+        if (matches.length !== 1) return Promise.resolve(null);
+        const { item, evidence } = matches[0]!;
+        if (evidence.kind === 'base_movement') {
+          const git = (...args: string[]) => execFileSync('/usr/bin/git', ['-C', host.repository, ...args], {
+            encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+          });
+          if (![evidence.from, evidence.to].every(sha => /^[a-f0-9]{40}$/u.test(sha))
+            || git('rev-parse', 'refs/heads/main').trim() !== evidence.to) return Promise.resolve(null);
+          git('merge-base', '--is-ancestor', evidence.from, evidence.to);
+          if (evidence.unrelated) {
+            const reuse = evidence.reuseProof;
+            const changed = git('diff', '--name-only', '-z', '--no-renames', evidence.from, evidence.to, '--').split('\0').filter(Boolean).sort();
+            if (!reuse || reuse.revision !== evidence.to || !baseReviewer || !item.baseReviewSignature
+              || sameSubject(baseReviewer.subject, plan.planning.author.subject) || sameSubject(baseReviewer.subject, host.planning.brief.owner)
+              || source.digest !== canonicalDigest(reuse) || plan.planning.contracts.length
+              || plan.tasks.some(task => changed.some(file => task.allowedPaths.some(path => file === path || file.startsWith(path + '/'))))) {
+              return Promise.resolve(null);
+            }
+            git('diff', '--check', evidence.from, evidence.to, '--');
+            const bindings = { repositoryId: evidence.repositoryId, from: evidence.from, to: evidence.to, changed };
+            const checkReceipt = canonicalDigest({ ...bindings, check: 'git diff --check', result: 'pass' });
+            const review = { ...bindings, checkReceipt, planDigest: evidence.planDigest, reviewer: baseReviewer.subject };
+            const key = createPublicKey(baseReviewer.publicKey);
+            if (key.asymmetricKeyType !== 'ed25519' || reuse.checkReceipt !== checkReceipt
+              || reuse.independentReviewReceipt !== canonicalDigest({ review, signature: item.baseReviewSignature })
+              || !verify(null, Buffer.from(canonicalDigest(review), 'ascii'), key, Buffer.from(item.baseReviewSignature, 'base64url'))) {
+              return Promise.resolve(null);
+            }
+          }
+        }
+        return Promise.resolve(evidence);
+      },
+      readReplanCompletions(_context, _parent, candidate, eligible) {
+        return Promise.resolve((approvedCandidate(candidate.path)?.completions ?? [])
+          .map(item => item.proof).filter(proof => eligible.includes(proof.path.taskId)));
+      },
+      async readReplanCompletionProof(context, successor, proof) {
+        const observation = approvedCandidate(successor.path)?.completions
+          ?.find(item => canonicalDigest(item.proof) === canonicalDigest(proof));
+        if (!observation) return null;
+        const { broker } = host.planning.principal(context);
+        return broker.run(context, { purpose: 'execution', action: 'read' }, sql => readPilotCompletion(sql, observation));
+      },
+      validateReplanEvidence(context, replacement) {
+        const pinned = approvedCandidate(replacement.path)?.candidate;
+        const { replan, ...planning } = replacement.planning;
+        requirePilot(pinned && !pinned.planning.replan && replan && planDigest(pinned) === planDigest({ ...replacement, planning }),
+          'pilot_successor_envelope');
+        requirePilot(sameSubject(planning.author.subject, context.principal.subject), 'pilot_successor_author');
+        return Promise.resolve();
+      },
     },
     planCandidate: planning.planCandidate,
     validateCandidate: planning.validateCandidate,
@@ -207,6 +323,6 @@ configurePilotDispatch({
   },
   async cancelGrant(host) {
     await requireSandboxHost(host);
-    return grantLookup(await permitted('grant_lookup', () => custodyGrants(host)));
+    return grantLookup((await permitted('grant_lookup', () => custodyGrants(host))).grants);
   },
 });

@@ -119,9 +119,10 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     async executionReady(plan) {
       const route = await host.readExecutionRoute?.(plan);
       if (!route || route.environmentId !== host.environmentId || route.daemonId !== config.G5_DAEMON_ID
-          || !samePlan(route.path, host.plan)
+          || !samePlan(route.path, plan.path)
           || route.planDigest !== planDigest(plan) || route.scopeEpoch !== plan.scopeEpoch
-          || plan.tasks.length !== 1 || route.taskId !== plan.tasks[0]?.path.taskId) return 'blocked';
+          || !plan.tasks.some(task => task.path.taskId === route.taskId
+            && !plan.planning.replan?.carried.some(proof => proof.path.taskId === route.taskId))) return 'blocked';
       if (await readPilotExecutionDaemon(dockerBinary) !== route.daemonId) return 'blocked';
       return route.busy ? 'queued' : 'eligible';
     },

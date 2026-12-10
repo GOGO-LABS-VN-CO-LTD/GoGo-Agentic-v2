@@ -930,8 +930,17 @@ export class Commands {
         [...goalKey(path), replay.sequence - 1])).rows[0];
       wait = ProjectedWait.safeParse(prior?.wait).data;
     }
-    if (command.kind === 'record_replan_evidence' && head) prepared.replan = await this.#replanEvidence(sql, context, command, head);
-    const operation = prepared.replan && ownerReplanEvidence(prepared.replan.evidence) ? 'replan.record_owner_evidence'
+    let replayedTrigger: ReplanEvidence | undefined;
+    if (command.kind === 'record_replan_evidence' && head) {
+      if (replay) {
+        const { rows: [row] } = await sql.query(`SELECT body FROM v2.replan_triggers
+          WHERE (scope_id,goal_id,sequence,trigger_digest)=($1,$2,$3,$4)`, [...goalKey(path), replay.sequence, command.source.digest]);
+        const saved = ReplanEvidenceSchema.safeParse(row?.body).data;
+        if (saved && canonicalDigest(saved.source) === canonicalDigest(command.source)) replayedTrigger = saved;
+      } else prepared.replan = await this.#replanEvidence(sql, context, command, head);
+    }
+    const trigger = replayedTrigger ?? prepared.replan?.evidence;
+    const operation = trigger && ownerReplanEvidence(trigger) ? 'replan.record_owner_evidence'
       : commandOperation(command, wait ? { wait } : undefined) ?? 'unregistered-command';
     const row = operationRegistry.get(operation);
     let resource = goalResource(path);
@@ -947,7 +956,8 @@ export class Commands {
     }
     const planId = command.kind === 'publish_plan' ? command.plan.path.planId
       : command.kind === 'record_decision' ? command.callback.path.planId
-        : replay && command.kind === 'apply_replan' ? command.decision.path.planId : ticket?.plan?.path.planId ?? head?.plan_id ?? path.goalId;
+        : replay && command.kind === 'apply_replan' ? command.decision.path.planId
+          : replayedTrigger?.path.planId ?? ticket?.plan?.path.planId ?? head?.plan_id ?? path.goalId;
     if (row?.resourceKinds.includes('approval')) {
       const taskId = command.kind === 'record_decision' ? command.callback.taskId
         : command.kind === 'open_owner_review' ? command.taskId : ticket?.plan?.taskId ?? null;
@@ -973,7 +983,7 @@ export class Commands {
             && (wait?.epoch !== answer.epoch || wait.digest !== canonicalDigest(answer.wait))))) return false;
         if (command.kind === 'create_goal') return validGoalCreation(context, command);
         if (command.kind === 'record_replan_evidence') {
-          return Boolean(prepared.replan && (!ownerReplanEvidence(prepared.replan.evidence) || await this.#reviewTopicMatches(context, path)));
+          return Boolean(trigger && (!ownerReplanEvidence(trigger) || await this.#reviewTopicMatches(context, path)));
         }
         if (command.kind === 'respond_owner_review') {
           if (!prepared.responseTicket || !this.authority) return false;
@@ -1539,7 +1549,7 @@ export class Commands {
           for (const taskId of evidence.taskIds) {
             const task = plan.tasks.find(item => item.path.taskId === taskId);
             if (!task || task.repositoryId !== evidence.repositoryId
-                || evidence.from !== ((await verifiedBase(sql, plan.path, taskId)) ?? task.baseRevision)) {
+                || evidence.from !== ((await verifiedBase(sql, plan.path, taskId, true)) ?? task.baseRevision)) {
               return deny('base_refresh_binding_mismatch');
             }
           }
@@ -1581,7 +1591,7 @@ export class Commands {
           }
           for (const taskId of base.taskIds) {
             const task = live.plan.tasks.find(item => item.path.taskId === taskId);
-            if (base.from !== ((await verifiedBase(sql, live.plan.path, taskId)) ?? task?.baseRevision)) {
+            if (base.from !== ((await verifiedBase(sql, live.plan.path, taskId, true)) ?? task?.baseRevision)) {
               return deny('base_refresh_binding_mismatch');
             }
           }

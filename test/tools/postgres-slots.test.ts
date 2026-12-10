@@ -197,6 +197,7 @@ void test('Checkpoint cases run once in PostgreSQL A with matching trusted-admis
   const labels = [
     '#378 verifiable pilot run checkpoints through Goal CLI',
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
+    '#383 pilot checkpoint reads both reasoning generations',
   ];
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {

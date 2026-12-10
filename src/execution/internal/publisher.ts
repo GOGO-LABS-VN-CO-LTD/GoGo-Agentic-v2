@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest } from '../../contracts/scope.ts';
 import { canonicalDigest } from '../../contracts/digests.ts';
-import { StopResultSchema } from '../../contracts/execution.ts';
+import { sandboxPublishArguments, StopResultSchema } from '../../contracts/execution.ts';
 import type { ExecutionRequest, ExecutionWrite, StopResult } from '../../contracts/execution.ts';
 import { dispatchResponse } from '../../persistence/effects.ts';
 import { PolicyDenied } from '../../persistence/policy.ts';
@@ -51,6 +51,18 @@ export function hasLocalPublishConflict(db: DatabaseSync, actionId: string): boo
 }
 
 export { publishQuarantined } from './publish-quarantine.ts';
+
+// The approved action names the base the Owner approved. An audited neutral refresh moves only the write's base,
+// so the approved input is always derived from the task in the exact approved plan.
+export async function approvedPublishInput(sql: Pick<Sql, 'query'>, request: ExecutionRequest, repositoryId: number) {
+  const { path, write } = request;
+  if (!write) throw new Error('publish_write_required');
+  const base: unknown = (await sql.query(`SELECT task->>'baseRevision' AS base
+    FROM v2.plan_versions p, jsonb_array_elements(p.body->'tasks') task
+    WHERE (p.scope_id,p.goal_id,p.plan_id,p.digest)=($1,$2,$3,$4) AND task#>>'{path,taskId}'=$5`,
+  [scopeKey(path.scope), path.goalId, path.planId, request.planDigest, path.taskId])).rows[0]?.base;
+  return sandboxPublishArguments(typeof base === 'string' ? { ...write, baseSha: base } : write, repositoryId);
+}
 
 export function publishIntentDigest(write: ExecutionWrite, target: PublishTarget, planDigest: string, approvedInputDigest: string) {
   const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });

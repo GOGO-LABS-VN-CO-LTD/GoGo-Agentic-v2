@@ -7,9 +7,9 @@ import { z } from 'zod';
 import type { PlanCandidate } from '../src/planning/candidates.ts';
 import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
-import { ExecutionRequestSchema, sandboxPublishArguments } from '../src/contracts/execution.ts';
+import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import type { ExecutionWrite } from '../src/contracts/execution.ts';
-import { digest, id, ExecutionIsolationSchema, sameRun, sameSubject } from '../src/contracts/scope.ts';
+import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameSubject } from '../src/contracts/scope.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
@@ -26,7 +26,7 @@ import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
-import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
+import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
@@ -343,7 +343,6 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
   const lookupGrant = await resolveGrant();
   const attempt = settings.attempt;
   requirePilot(attempt && lookupGrant, 'attempt_config');
-  const taskPath = { ...path, taskId: 'g5-proof' };
   try {
     const parsedId = digest.safeParse(input.attemptId);
     requirePilot(parsedId.success, 'cancel_attempt_binding');
@@ -357,7 +356,8 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
     const requestDigest = canonicalDigest(request);
     requirePilot(id.safeParse(input.attemptId).success && digest.safeParse(input.requestDigest).success
       && input.attemptId === ids.attemptId && input.requestDigest === requestDigest
-      && sameRun(request.path, { ...taskPath, executionRunId: ids.executionRunId })
+      && sameGoal(request.path, path) && request.path.executionRunId === ids.executionRunId
+      && (!samePlan(request.path, path) || request.path.taskId === 'g5-proof')
       && request.attemptId === ids.attemptId && request.leaseId === ids.leaseId
       && request.invocationId === ids.invocationId && request.reservationId === ids.reservationId
       && manifest.queueId === attempt.queueId && sameSubject(manifest.subject, config.identities.worker.subject),
@@ -379,7 +379,7 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
           ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.request_id)=
             (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)
         WHERE (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.plan_digest,c.scope_epoch,c.approval_id,c.request_id)=($1,$2,$3,$4,$5,$6,$7,$8)`,
-      [scopeKey(path.scope), path.goalId, path.planId, taskPath.taskId, request.planDigest, request.scopeEpoch,
+      [scopeKey(path.scope), path.goalId, request.path.planId, request.path.taskId, request.planDigest, request.scopeEpoch,
         request.approvalId, claimRequestId]);
       requirePilot(claim.rowCount === 1 && request.leaseEpoch === Number(claim.rows[0]?.successor_lease_epoch ?? attempt.leaseEpoch)
         && await checkExecutionBinding(sql, manifest), 'cancel_claim_binding');
@@ -795,7 +795,8 @@ export async function reconcileAttempt(settings: Pick<Settings, 'runId' | 'attem
 
       const { request } = manifest;
       const write = request.write!;
-      const logicalIntent = publishIntentDigest(write, target, request.planDigest, sandboxPublishArguments(write, target.repositoryId));
+      const logicalIntent = publishIntentDigest(write, target, request.planDigest,
+        await approvedPublishInput(sql, request, target.repositoryId));
       if (lease.state === 'held') await releaseForReadback(sql, manifest, evidence.runKey, evidence.prepared.stopProof, current.stop);
       await recordPublishEvidence(sql, manifest, 'successor', key, evidence.prepared.intent, evidence.prepared.sha, {
         ...deliveryEvidence(manifest), ...claimEvidence(manifest), logical_intent: logicalIntent, head_sha: evidence.prepared.sha,
@@ -894,7 +895,6 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
   const conflict = 'conflict' in remote || remote.refSha !== null && remote.refSha !== expectedSha
     || remote.pulls.length > 1 || remote.pulls.some(pull => pull.sha !== expectedSha);
   requirePilot(absent || conflict, 'publish_absence_unproven');
-  const logicalIntent = publishIntentDigest(write, target, request.planDigest, sandboxPublishArguments(write, target.repositoryId));
   const requestDigest = canonicalDigest(request);
   const observation = canonicalDigest({ intent, requestDigest, target, ref, observation: 'absent' });
   const taskKey = [scopeKey(path.scope), path.goalId, path.planId, path.taskId];
@@ -902,6 +902,8 @@ export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSetti
   await writer(async sql => {
     const goal = await sql.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', taskKey.slice(0, 2));
     requirePilot(goal.rowCount === 1, 'receipt_scheduler_claim');
+    const logicalIntent = publishIntentDigest(write, target, request.planDigest,
+      await approvedPublishInput(sql, request, target.repositoryId));
     const { rows: [claim] } = await sql.query(`SELECT disposition,verified_stop_digest FROM v2.scheduler_claims
       WHERE (scope_id,goal_id,plan_id,task_id,request_id,request_digest,attempt_id,session_id,lease_id,lease_epoch)=
         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) AND disposition IN ('leased','stopped_for_successor')`,

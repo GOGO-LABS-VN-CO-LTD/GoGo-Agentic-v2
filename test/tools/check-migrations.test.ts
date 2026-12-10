@@ -41,6 +41,13 @@ void test('#424 the latest cut must cover and pin the whole registry', () => {
   assert.ok(migrationProblems(stale, files).some(problem => /does not cover the full registry/u.test(problem)));
   const unpinned: Registry = { ...good, cuts: [good.cuts[0]!, { ...good.cuts[1]!, manifest: manifest(['0001_a.sql', '0002_b.sql']) }] };
   assert.ok(migrationProblems(unpinned, files).some(problem => /no pinned digest for 0003_c\.sql/u.test(problem)));
+  // Losing the first pin of an early cut (inherited by every later manifest) is reported, not skipped.
+  const firstLost: Registry = { ...good, cuts: good.cuts.map(cut => ({ ...cut, manifest: new Map([...cut.manifest].filter(([name]) => name !== '0001_a.sql')) })) };
+  assert.ok(migrationProblems(firstLost, files).some(problem => problem === 'recovery/002 has no pinned digest for 0001_a.sql'));
+  assert.ok(migrationProblems(firstLost, files).some(problem => problem === 'recovery/003 has no pinned digest for 0001_a.sql'));
+  // A new head still labelled with the previous release is reported.
+  const relabelled: Registry = { ...good, cuts: [good.cuts[0]!, { ...good.cuts[1]!, release: 'recovery/002' }] };
+  assert.ok(migrationProblems(relabelled, files).some(problem => /ends at 0003_c\.sql; its release must be recovery\/003/u.test(problem)));
 });
 
 void test('#424 registry order and missing files are reported', () => {
@@ -67,6 +74,9 @@ void test('#424 the generator appends a head with its own cut and keeps the prev
   const after = registerMigration(generated, `${String(Number(name.slice(0, 4)) + 1).padStart(4, '0')}_second_probe.sql`, hash('second;'));
   assert.ok(after.includes(`const recovery${next}Migrations = [...recovery${previous}Migrations, '${name}'] as const;`));
   assert.throws(() => registerMigration(generated, name, digest), /already registered/u);
+  // A second branch that picked the same number under another name is refused before anything is written.
+  assert.throws(() => registerMigration(generated, `${name.slice(0, 4)}_other_branch.sql`, digest), /must be numbered after the registry head/u);
+  assert.throws(() => registerMigration(source, `0001_behind_head.sql`, digest), /must be numbered after the registry head/u);
   assert.throws(() => registerMigration(source, 'bad name.sql', digest), /does not match/u);
   assert.throws(() => registerMigration(source.replace('export const migrations', 'export const other'), name, digest), /not found/u);
 });

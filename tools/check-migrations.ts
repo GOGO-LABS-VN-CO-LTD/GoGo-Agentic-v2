@@ -9,6 +9,8 @@ export const migrationFilePattern = /^\d{4}_[a-z0-9_]+\.sql$/u;
 // Restore-only script, applied by the recovery/014 path and never by the normal registry.
 const restoreOnly = new Set(['0027_policy_recovery.sql']);
 
+const label = (file: string) => String(Number(file.slice(0, 4))).padStart(3, '0');
+
 export type Registry = { migrations: readonly string[];
   cuts: readonly { release: string; names: readonly string[]; manifest: ReadonlyMap<string, string> }[] };
 
@@ -53,16 +55,19 @@ export function migrationProblems(registry: Registry, files: ReadonlyMap<string,
       if (actual !== undefined && actual !== pinned) problems.push(`${cut.release} pins ${name} as ${pinned} but the file hashes to ${actual}`);
     }
   }
-  if (latest !== undefined) {
-    const pinnedFrom = registry.migrations.findIndex(name => latest.manifest.has(name));
-    for (const name of registry.migrations.slice(pinnedFrom < 0 ? registry.migrations.length : pinnedFrom)) {
-      if (!latest.manifest.has(name)) problems.push(`${latest.release} has no pinned digest for ${name}`);
-    }
+  for (const cut of registry.cuts) {
+    // Every cut pins exactly the migrations it applies: a lost pin is refused by migrate() as *_manifest_mismatch.
+    for (const name of cut.names) if (!cut.manifest.has(name)) problems.push(`${cut.release} has no pinned digest for ${name}`);
+    for (const name of cut.manifest.keys()) if (!cut.names.includes(name)) problems.push(`${cut.release} pins ${name}, which it does not apply`);
+  }
+  // Historical cuts keep their shipped names (recovery/033 ends at 0034); the head cut is named after its last migration.
+  const head = registry.migrations.at(-1);
+  if (latest !== undefined && head !== undefined && latest.release !== `recovery/${label(head)}`) {
+    problems.push(`${latest.release} ends at ${head}; its release must be recovery/${label(head)}`);
   }
   return problems;
 }
 
-const label = (file: string) => String(Number(file.slice(0, 4))).padStart(3, '0');
 
 /**
  * Issue #424 generator: returns src/persistence/postgres.ts with `name` appended as the new head. The previous head
@@ -78,6 +83,10 @@ export function registerMigration(source: string, name: string, digest: string):
   if (source.includes(`'${name}'`)) throw new Error(`${name} is already registered`);
   const previous = label(last);
   const next = label(name);
+  // Two branches picking the same number, or a number behind the head, would write a second recovery/<n> key.
+  if (Number(name.slice(0, 4)) <= Number(last.slice(0, 4))) {
+    throw new Error(`${name} must be numbered after the registry head ${last}; renumber the file`);
+  }
   const cut = new RegExp(String.raw`^  'recovery/${previous}': \{ names: migrations, manifest: new Map\(\[\.\.\.(recovery\d{3}Manifest),\n`
     + String.raw`    \['${last.replaceAll('.', '\\.')}', '([0-9a-f]{64})'\]\]\), failure: 'recovery_${previous}' \},\n\} as const;$`, 'mu').exec(source);
   if (!cut) throw new Error(`postgres.ts: inline recovery/${previous} cut for ${last} not found`);

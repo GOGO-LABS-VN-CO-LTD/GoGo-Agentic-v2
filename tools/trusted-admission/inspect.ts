@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { classify } from '../ci-scope.ts';
+import { distPath } from '../inputs.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
 
@@ -84,6 +85,12 @@ export function verifiedChanges(bytes: Buffer, base: Tree, head: Tree): Change[]
   return result;
 }
 
+function changesBetween(git: ReadGit, base: string, head: string, baseTree: Tree, headTree: Tree): Change[] {
+  const diff = git(['diff-tree', '-r', '--raw', '--no-commit-id', '--no-abbrev', '-z', '--no-renames',
+    '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=none', base, head, '--']);
+  return verifiedChanges(diff, baseTree, headTree);
+}
+
 function isPolicyPath(path: string): boolean {
   // Protect every test oracle, including the fixtures imported by the Temporal Brain shard.
   return /^(?:\.github|deploy|tools|docs\/(?:inputs|parity)|test|src\/launcher)\//.test(path) ||
@@ -116,13 +123,17 @@ function plainMarkdown(bytes: Buffer): boolean {
   return isUtf8(bytes) && !bytes.includes(0) && !/^\uFEFF?#!/.test(bytes.toString('utf8'));
 }
 
-function allPlainMarkdown(changes: Change[], git: ReadGit): boolean {
+function allPlainMarkdown(changes: Change[], git: ReadGit, allowFileSetChanges = false): boolean {
   const oids = new Set<string>();
   for (const { before, after } of changes) {
-    if (before?.mode !== '100644' || after?.mode !== '100644') return false;
-    oids.add(before.oid);
-    oids.add(after.oid);
+    if (!allowFileSetChanges && (!before || !after)) return false;
+    for (const entry of [before, after]) {
+      if (!entry) continue;
+      if (entry.mode !== '100644') return false;
+      oids.add(entry.oid);
+    }
   }
+  if (oids.size === 0) return true;
   const response = git(['cat-file', '--batch'], [...oids].join('\n') + '\n');
   let offset = 0;
   let plain = true;
@@ -179,9 +190,7 @@ export function inspect(
     if (!tree) throw new Error('Missing resolved Git tree');
     return tree;
   };
-  const diff = git(['diff-tree', '-r', '--raw', '--no-commit-id', '--no-abbrev', '-z', '--no-renames',
-    '--no-ext-diff', '--no-textconv', '--no-relative', '--ignore-submodules=none', mergeBaseSha, candidateSha, '--']);
-  const changes = verifiedChanges(diff, treeFor(mergeBaseSha), treeFor(candidateSha));
+  const changes = changesBetween(git, mergeBaseSha, candidateSha, treeFor(mergeBaseSha), treeFor(candidateSha));
   const activeEntries = policyEntries(treeFor(policySha));
   const targetEntries = policyEntries(treeFor(baseSha));
   const proposedEntries = policyEntries(treeFor(candidateSha));
@@ -219,4 +228,53 @@ export function inspect(
     rosterDigest: rosterDigest(selectRoster(policy, scope)),
   };
   return { evaluation, policy, changedPaths, policyPaths };
+}
+
+// These documentation files are read by the offline v2 slot.
+const proofDocuments = new Set([
+  'docs/adr/0006-brain-dispatch-transport.md', 'docs/g5-host-runbook.md',
+  'docs/g5-mac-mini-checklist.md', 'docs/planning-benchmark.md',
+]);
+
+/** Prove every commit since the signed base left the PR paths and evaluation inputs unchanged. */
+export function unchangedProofInputs(directory: string, original: Evaluation, base: string, develop: string): boolean {
+  const { evaluation, changedPaths } = inspect(directory, original.target, original.baseSha, original.candidateSha, original.policySha);
+  if (Object.entries(evaluation).some(([key, value]) => original[key as keyof Evaluation] !== value)) return false;
+
+  const git = (args: string[], input?: string) =>
+    execFileSync('git', args, { cwd: directory, env: gitEnv, maxBuffer, input, stdio: ['pipe', 'pipe', 'pipe'] });
+  if (git(['merge-base', '--all', base, original.candidateSha]).toString() !== `${original.mergeBaseSha}\n`) return false;
+  const prPaths = new Set(changedPaths);
+  const trees = new Map<string, Tree>();
+  const tree = (commit: string) => {
+    const cached = trees.get(commit);
+    if (cached) return cached;
+    const entries = parseTree(git(['ls-tree', '-r', '-z', '--full-tree', commit]));
+    trees.set(commit, entries);
+    return entries;
+  };
+  const checkedEdges = new Set<string>();
+  for (const [before, tip] of [[original.baseSha, base], [original.policySha, develop]] as const) {
+    if (before === tip) continue;
+    git(['merge-base', '--is-ancestor', before, tip]);
+    // Bound work in the single writer. A history beyond this budget cannot prove a keep.
+    const limit = 128;
+    const commits = git(['rev-list', '--parents', `--max-count=${limit + 1}`, `${before}..${tip}`]).toString().trimEnd().split('\n');
+    if (commits.length > limit) return false;
+    for (const line of commits) {
+      // Walk all reachable commits, including merged branches. Compare a merge to its first
+      // parent so changes already on the protected branch do not count as new merge inputs.
+      const [commit, parent] = line.split(' ').map(value => sha.parse(value));
+      if (!commit || !parent) return false;
+      const edge = `${parent}..${commit}`;
+      if (checkedEdges.has(edge)) continue;
+      const changes = changesBetween(git, parent, commit, tree(parent), tree(commit));
+      if (changes.some(({ path }) => prPaths.has(path) || isPolicyPath(path))) return false;
+      // An empty roster has no slot inputs beyond the signed evaluation.
+      if (original.scope !== 'none' && (changes.some(({ path }) => proofDocuments.has(path) || distPath.test(path) ||
+          !/^(?:(?:docs|dev)\/.+|[^/.][^/]*)\.md$/.test(path)) || !allPlainMarkdown(changes, git, true))) return false;
+      checkedEdges.add(edge);
+    }
+  }
+  return true;
 }

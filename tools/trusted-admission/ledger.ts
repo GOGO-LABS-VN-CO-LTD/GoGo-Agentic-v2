@@ -316,6 +316,10 @@ export function decide(
   };
 }
 
+export function effectiveApprovalDeadline(expiresAt: string, invalidateBy: string, policy: ApprovalPolicy): number {
+  return Math.min(Date.parse(invalidateBy), Date.parse(expiresAt) - policy.invalidateMarginMinutes * 60_000);
+}
+
 /**
  * Re-check a published success against the current ledger and policy without re-verifying the
  * receipt. Used before raising, after raising, and by the expiry sweep.
@@ -329,7 +333,8 @@ export function stillValid(
     return { valid: false, reason: 'protected policy changed' };
   }
   if (!decision.approval) return { valid: true, reason: 'policy unchanged' };
-  if (!decision.invalidateBy || now.getTime() >= Date.parse(decision.invalidateBy)) {
+  if (!decision.invalidateBy ||
+      now.getTime() >= effectiveApprovalDeadline(decision.approval.expiresAt, decision.invalidateBy, policy)) {
     return { valid: false, reason: 'approval deadline reached' };
   }
   const subject = { repositoryId: decision.repositoryId, target: decision.target, candidateSha: decision.candidateSha };

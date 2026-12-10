@@ -720,7 +720,12 @@ async function matrixCase(f: Fixture, t: TestContext) {
     'I-MTX-1 expectations for missing tables');
   // Issue #425 catalog invariants (additive; the cells below stay authored, never derived from these).
   assert.deepEqual(await withConnection(db.admin, catalogViolations), { unforced: [], publicGrants: [], nonCrud: [] }, 'I-MTX-1 catalog invariants');
-  assert.deepEqual(await withConnection(db.admin, columnLimitedGrants), expectedColumnGrants(), 'v2_app column-limited INSERT/UPDATE grants differ from S5_COLUMN_GRANTS');
+  const columnGrants = await withConnection(db.admin, columnLimitedGrants);
+  // On drift, print the whole observed set: the assertion diff is truncated, and the author reconciles it with the GRANTs.
+  if (canonicalDigest(columnGrants) !== canonicalDigest(expectedColumnGrants())) {
+    t.diagnostic(`S5_COLUMN_GRANTS observed ${JSON.stringify(columnGrants)}`);
+  }
+  assert.deepEqual(columnGrants, expectedColumnGrants(), 'v2_app column-limited INSERT/UPDATE grants differ from S5_COLUMN_GRANTS');
   // Each invariant is shown to catch its own violation: the grants below are applied and rolled back.
   await withConnection(db.admin, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');

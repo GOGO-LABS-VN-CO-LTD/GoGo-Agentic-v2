@@ -2716,7 +2716,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           };
           const otherRun = 'other-verified-execution';
           assert.equal((await query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body)
-            SELECT scope_id,goal_id,plan_id,task_id,$6,jsonb_set(body,'{path,executionRunId}',to_jsonb($6::text))
+            SELECT scope_id,goal_id,plan_id,task_id,$6::text,jsonb_set(body,'{path,executionRunId}',to_jsonb($6::text))
             FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
           [...runKeys, request.path.planId, request.path.taskId, request.path.executionRunId, otherRun])).rowCount, 1);
           await recordVerification(otherRun, prepared.sha);

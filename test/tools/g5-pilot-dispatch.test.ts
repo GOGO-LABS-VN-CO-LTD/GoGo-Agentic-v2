@@ -14,7 +14,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
-import { WorkflowClient } from '@temporalio/client';
+import { WorkflowClient, WorkflowNotFoundError } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
@@ -907,16 +907,21 @@ void test('#420 concurrent abandon replays the projected sequence when the worke
 
 void test('#422 finalize replays a completed projection with an outstanding Temporal completion', async t => {
   const pilot = fixture(t, 'ordered');
-  pilot.finishGoal('completed');
+  pilot.mockFinalizeControl();
   const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
   const runId = '11111111-1111-4111-8111-111111111111';
+  pilot.finishGoal('completed', runId);
   let closed = false;
   let polling = false;
+  let startWaiting!: () => void;
+  let complete!: () => void;
+  const waiting = new Promise<void>(resolve => { startWaiting = resolve; });
+  const completion = new Promise<void>(resolve => { complete = resolve; });
   const describe = t.mock.fn(() => Promise.resolve({ runId, status: { name: closed ? 'COMPLETED' : 'RUNNING' } }));
   const result = t.mock.fn(() => {
     assert.ok(polling, 'the original workflow needs a poller after SQL projection');
-    closed = true;
-    return Promise.resolve();
+    startWaiting();
+    return completion;
   });
   t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string, run?: string) => {
     assert.equal(id, workflowId);
@@ -932,11 +937,55 @@ void test('#422 finalize replays a completed projection with an outstanding Temp
     },
   }));
   const terminal = { status: 'completed', sequence: 4 };
-  assert.deepEqual(await pilot.finalize(), terminal);
-  assert.ok(closed, 'finalize returned while the original Temporal workflow was still RUNNING');
+  const finalization = pilot.finalize();
+  try {
+    assert.equal(await Promise.race([waiting, finalization]), undefined,
+      'finalize returned while the original Temporal workflow was still RUNNING');
+    assert.ok(polling);
+  } finally {
+    closed = true;
+    complete();
+  }
+  assert.deepEqual(await finalization, terminal);
   assert.deepEqual(await pilot.finalize(), terminal);
   assert.equal(result.mock.callCount(), 1);
   assert.equal(start.mock.callCount(), 1);
+});
+
+void test('#422 finalize replays the observed completion after Temporal retention', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.mockFinalizeControl();
+  const runId = '11111111-1111-4111-8111-111111111111';
+  const lineage = '33333333-3333-4333-8333-333333333333';
+  pilot.finishGoal('completed', lineage);
+  let retained = false;
+  const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string) => {
+    assert.equal(id, workflowId);
+    return { describe: () => retained
+      ? Promise.resolve({ runId, status: { name: 'COMPLETED' },
+        raw: { workflowExecutionInfo: { firstRunId: lineage } } })
+      : Promise.reject(new WorkflowNotFoundError('expired', workflowId, runId)) };
+  });
+  await assert.rejects(pilot.finalize(), blocked('terminal_workflow_pending'));
+  retained = true;
+  const terminal = { status: 'completed', sequence: 4 };
+  assert.deepEqual(await pilot.finalize(), terminal);
+  retained = false;
+  assert.deepEqual(await pilot.finalize(), terminal);
+  pilot.finishGoal('completed', '22222222-2222-4222-8222-222222222222');
+  await assert.rejects(pilot.finalize(), blocked('terminal_workflow_pending'));
+});
+
+void test('#422 finalize rejects a closed workflow from another lineage', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.mockFinalizeControl();
+  pilot.finishGoal('completed', '11111111-1111-4111-8111-111111111111');
+  t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
+    describe: () => Promise.resolve({ runId: '22222222-2222-4222-8222-222222222222',
+      status: { name: 'COMPLETED' }, raw: { workflowExecutionInfo: { firstRunId: '22222222-2222-4222-8222-222222222222' } } }),
+  }));
+  await assert.rejects(pilot.finalize(), blocked('terminal_workflow_pending'));
 });
 
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {

@@ -174,6 +174,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let builderRenewed = false;
   let authorizationFenced = false;
   let terminalPhase: 'completed' | 'cancelled' | 'abandoned' | undefined;
+  let terminalLineage: string | undefined;
   let revokedGrantId: string | undefined;
   let mutationLocked = false;
   // One recorded command of the scope: the ledger row is scope-wide, the inbox row is visible to its recorder only.
@@ -208,6 +209,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
   let committedCheckpoint: ReturnType<typeof checkpoint> | undefined;
   const receiptRows = new Map<string, Record<string, unknown>>();
+  const workflowCompletions = new Map<string, unknown>();
   let workerSession = workerContext;
   let ownerSession = ownerContext;
   let ownerUnavailable = false;
@@ -409,10 +411,20 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           assert.deepEqual(parameters, [scopeKey(gogo), path.goalId]);
           return goals > 0 ? [{ body: goal }] : [];
         }
+        if (statement.includes('v2.g5_workflow_completions')) {
+          const key = JSON.stringify(parameters?.slice(0, 5));
+          if (statement.startsWith('INSERT')) {
+            if (!workflowCompletions.has(key)) workflowCompletions.set(key, parameters?.[5]);
+            return [];
+          }
+          return workflowCompletions.has(key) ? [{ run_id: workflowCompletions.get(key) }] : [];
+        }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: terminalPhase ? 4 : 3, sequence: terminalPhase ? 4 : 3,
           scope_epoch: epoch, plan_id: path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: terminalPhase ? 4 : 3,
           workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
+          ...(terminalLineage && { workflow_lineage: terminalLineage,
+            workflow_key: workflowKey(config.environmentId, goalPath) }),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
@@ -621,7 +633,17 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       });
       return runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']);
     },
-    finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
+    finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned', lineage?: string) => {
+      terminalPhase = phase;
+      terminalLineage = lineage;
+    },
+    mockFinalizeControl() {
+      t.mock.method(ConnectionBroker.prototype, 'run', (context: unknown, request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+        assert.equal(context, ownerSession);
+        assert.deepEqual(request, { purpose: 'command', action: 'read' });
+        return work(sql);
+      });
+    },
     finalize: () => runPilotDispatch(deployment, host, ['finalize', path.goalId, approval.planDigest, String(epoch)]),
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,

@@ -2824,13 +2824,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                   assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
                   assert.partialDeepStrictEqual(terminal, { status: 'completed' });
                   assert.deepEqual(duplicate, terminal);
+                  const afterReplay = await rpc('goal.describe.afterFinalizers', () => handle.describe());
+                  if (afterReplay.status.name !== 'COMPLETED') await watch.snapshot('goal.describe.afterFinalizers');
+                  await rpc('goal.result', () => handle.result());
+                  assert.equal(afterReplay.status.name, 'COMPLETED', 'finalizers exited before the original run closed');
                   assert.deepEqual(await finalize('finalize.closedReplay'), terminal);
                   const terminalSteps = await query(`SELECT phase,count(*)::int AS count FROM v2.workflow_steps
                     WHERE (scope_id,goal_id)=($1,$2) AND phase IN ('verifying','completed') GROUP BY phase ORDER BY phase`, keys.slice(0, 2));
                   assert.deepEqual(terminalSteps.rows, [{ phase: 'completed', count: 1 }, { phase: 'verifying', count: 1 }]);
-                  await rpc('goal.result', () => handle.result());
                   const history = await rpc('goal.history', () => handle.fetchHistory());
                   assert.equal(history.events?.filter(event => event.workflowExecutionCompletedEventAttributes).length, 1);
+                  const completion = await step('pg.workflowCompletion', () => query(`SELECT run_id, sequence::int AS sequence
+                    FROM v2.g5_workflow_completions WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2)));
+                  assert.deepEqual(completion.rows, [{ run_id: current.runId,
+                    sequence: z.object({ sequence: revision }).parse(terminal).sequence }]);
                 } finally {
                   watch.trace('goal.rpc.close', 'start');
                   await temporalConnection.close();

@@ -2,7 +2,7 @@ import { runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, Connection } from '@temporalio/client';
+import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, planBytes, planDigest } from '../src/contracts/digests.ts';
 import { GoalStateSchema } from '../src/contracts/domain.ts';
@@ -1039,20 +1039,52 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       };
       const terminalResult = (head: Awaited<ReturnType<typeof readHead>>) =>
         ['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? '')
-          ? { status: head.workflow_phase, sequence: head.workflow_sequence } : null;
-      const finishProjected = async <T extends { status: string | null | undefined }>(result: T, deadline: number, polling: boolean) => {
+          ? { status: head.workflow_phase, sequence: head.workflow_sequence, lineage: head.workflow_lineage } : null;
+      const finishProjected = async (projected: NonNullable<ReturnType<typeof terminalResult>>
+        | { status: 'reconciliation_required' }, deadline: number, polling: boolean) => {
+        if (!('lineage' in projected)) return projected;
+        const { lineage, ...result } = projected;
         if (verb !== 'finalize' || result.status !== 'completed') return result;
-        const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
+        requirePilot(lineage, 'terminal_workflow_pending');
+        const key = workflowKey(config.environmentId, goalPath);
+        const workflowId = opaqueWorkflowId(key);
+        const keys = [...goalKey(goalPath), key, lineage, result.sequence];
+        const readCompletion = async (sql: Sql) => {
+          const { rows } = await sql.query(`SELECT run_id FROM v2.g5_workflow_completions
+            WHERE (scope_id,goal_id,workflow_key,lineage,sequence)=($1,$2,$3,$4,$5)`, keys);
+          return z.uuid().optional().parse(rows[0]?.run_id);
+        };
+        const savedCompletion = () => commandDb.run(principal.context, commandRead, readCompletion);
+        if (await savedCompletion()) return result;
         const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
           () => connection.withDeadline(deadline, work));
-        const workflow = await beforeDeadline(() => client.workflow.getHandle(workflowId).describe());
-        if (workflow.status.name === 'COMPLETED') return result;
-        requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_pending');
-        // A committed projection can outlive the worker that still owes Temporal its activity result.
-        const handle = client.workflow.getHandle(workflowId, workflow.runId, { followRuns: false });
-        const finish = () => beforeDeadline(() => handle.result());
-        if (polling) await finish();
-        else await control(finish);
+        const workflow = await beforeDeadline(() => client.workflow.getHandle(workflowId).describe()).catch(async (error: unknown) => {
+          // Another finalizer may have saved the proof while the retained history was expiring.
+          if (error instanceof PilotBlocked && error.cause instanceof WorkflowNotFoundError && await savedCompletion()) return;
+          throw error;
+        });
+        if (!workflow) return result;
+        const runId = z.uuid().parse(workflow.runId);
+        const handle = client.workflow.getHandle(workflowId, runId, { followRuns: false });
+        if (runId !== lineage) {
+          const firstRunId = workflow.raw.workflowExecutionInfo?.firstRunId || (await beforeDeadline(() =>
+            connection.workflowService.getWorkflowExecutionHistory({
+              namespace: settings.namespace, execution: { workflowId, runId }, maximumPageSize: 1,
+            }))).history?.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
+          requirePilot(firstRunId === lineage, 'terminal_workflow_pending');
+        }
+        if (workflow.status.name !== 'COMPLETED') {
+          requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_pending');
+          // A committed projection can outlive the worker that still owes Temporal its activity result.
+          const finish = () => beforeDeadline(() => handle.result());
+          if (polling) await finish();
+          else await control(finish);
+        }
+        await commandDb.run(principal.context, commandRead, async sql => {
+          await sql.query(`INSERT INTO v2.g5_workflow_completions (scope_id,goal_id,workflow_key,lineage,sequence,run_id)
+            VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [...keys, runId]);
+          requirePilot(await readCompletion(sql) === runId, 'terminal_workflow_pending');
+        });
         return result;
       };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.

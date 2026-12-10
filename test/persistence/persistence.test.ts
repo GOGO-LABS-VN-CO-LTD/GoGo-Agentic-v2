@@ -87,7 +87,7 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0045_scheduler_claims.sql', '0046_company_finance_totals.sql', '0047_handoff_reassignment.sql',
     '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
     '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-    '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']);
+    '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql', '0078_g5_workflow_completions.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -143,14 +143,20 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
       return Promise.resolve({ rows: statement.startsWith('SELECT ordinal') ? history : [], rowCount: null });
     },
   }) };
-  await migrate(pool, undefined, 'recovery/076');
+  await migrate(pool, undefined, 'recovery/078');
   assert.equal(restores, 1);
   history.at(-1)!.digest = '0'.repeat(64);
-  await assert.rejects(migrate(pool, undefined, 'recovery/076'), /recovery_076_manifest_mismatch/u);
+  await assert.rejects(migrate(pool, undefined, 'recovery/078'), /recovery_078_manifest_mismatch/u);
   assert.equal(restores, 1);
   history.pop();
-  await migrate(pool, undefined, 'recovery/075');
+  await migrate(pool, undefined, 'recovery/076');
   assert.equal(restores, 2);
+  history.at(-1)!.digest = '0'.repeat(64);
+  await assert.rejects(migrate(pool, undefined, 'recovery/076'), /recovery_076_manifest_mismatch/u);
+  assert.equal(restores, 2);
+  history.pop();
+  await migrate(pool, undefined, 'recovery/075');
+  assert.equal(restores, 3);
 });
 
 void test('A-06 recovery/033 accepts only the pinned 0033/0034 ledgers before writing', async t => {

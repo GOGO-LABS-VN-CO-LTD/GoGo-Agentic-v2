@@ -15,6 +15,7 @@ Blacksmith runs candidate CI, including `scope`, `v2`, the eight shards in `tool
 On pull requests, CI uses the changed paths to select checks for the candidate SHA. ADRs, `dev/` and root Markdown other than `README.md` can skip both checks. Other docs and unit-test-only changes run `v2`. Runtime, CI and unclassified changes also run all integration shards. The `integration` check reports success for a scope-approved skip. Pushes to `develop` or `master` and manual dispatches select the full suite. See [ADR 0002](docs/adr/0002-workspace-and-ci.md).
 
 See the [Owner runbook for CI Guest-like](docs/ci-guest-like-runbook.md) for image approval, dispatch and Blacksmith acceptance.
+See the [CI policy](docs/ci-policy.md) for pull request hygiene, the on-demand integration lane and the flaky-test rules.
 
 ## Goal CLI on the managed host
 

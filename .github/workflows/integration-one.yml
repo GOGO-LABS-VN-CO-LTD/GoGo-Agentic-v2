@@ -1,6 +1,7 @@
 name: Integration one
-# Issue #429: run one integration slot (optionally filtered to matching test names) on any
-# commit, so a fix can be checked against real PostgreSQL/Temporal in minutes before full CI.
+# Issue #429: run one whole integration slot on a commit, with the same TAP gate as CI, so a fix can be
+# checked against real PostgreSQL/Temporal before full CI. Owner 2026-12-10: no name filter; only commits
+# that already contain this lane (the gate is read from the commit under test).
 # Advisory only: it is not a required check, writes nothing, and holds no secrets.
 on:
   workflow_dispatch:
@@ -12,11 +13,6 @@ on:
       slot:
         description: Integration slot name from tools/ci-shards.ts (for example integration-postgres-b-publication)
         required: true
-        type: string
-      test_name_pattern:
-        description: Optional node --test-name-pattern (regular expression); blank runs the whole slot
-        required: false
-        default: ''
         type: string
 permissions:
   contents: read
@@ -42,13 +38,10 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - name: Check out workflow helpers
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .integration-one-control
-          persist-credentials: false
-          sparse-checkout: tools
+      - name: Require a commit that contains this lane
+        run: |
+          test -f tools/integration-one-gate.ts ||
+            { echo '::error::the commit predates the integration-one lane; use full CI for it'; exit 1; }
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.2
@@ -75,7 +68,6 @@ jobs:
               console.error('unknown integration slot ' + process.env.SLOT); process.exit(1);
             }
             console.log('script=' + gate.script);
-            console.log('suite=' + gate.title);
           " >> "$GITHUB_OUTPUT"
       - name: Check Docker on the runner
         run: |
@@ -84,21 +76,14 @@ jobs:
       - name: Run ${{ steps.slot.outputs.script }}
         timeout-minutes: 19
         env:
-          SUITE: ${{ steps.slot.outputs.suite }}
           SCRIPT: ${{ steps.slot.outputs.script }}
-          PATTERN: ${{ inputs.test_name_pattern }}
         run: |
           set -o pipefail
-          if [ -n "$PATTERN" ]; then
-            NODE_OPTIONS=$(node .integration-one-control/tools/integration-one-filter.ts)
-            export NODE_OPTIONS
-          fi
           npm run "$SCRIPT" 2>&1 | tee integration.log
       - name: Apply the slot gate
         env:
           SLOT: ${{ inputs.slot }}
-          PATTERN: ${{ inputs.test_name_pattern }}
-        run: node --import tsx .integration-one-control/tools/integration-one-gate.ts "$SLOT" integration.log "$PATTERN"
+        run: node --import tsx tools/integration-one-gate.ts "$SLOT" integration.log
       - name: Summarise TAP result
         if: always()
         run: |

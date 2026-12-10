@@ -30,15 +30,21 @@ real execution and each round exposed only the next failure.
   Resolve conflicts in registries by recomputing them (see the generators once #424/#426 land), not
   by picking one side.
 - **Run the narrow integration check first.** Use the on-demand lane (#429) for the slot your change
-  touches before asking for full CI:
+  touches before asking for full CI. It runs the whole slot with the same TAP gate as CI, on commits
+  that already contain the lane (Owner 2026-12-10: no test-name filter):
 
   ```bash
   gh workflow run integration-one.yml -R GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2 --ref develop \
-    -f ref=<full sha> -f slot=<integration slot from tools/ci-shards.ts> -f test_name_pattern='<optional regex>'
+    -f ref=<full sha> -f slot=<integration slot from tools/ci-shards.ts>
   ```
 
 - **Never shape a test to pass a gate.** Do not nest a new case under a protected one, lower a
   minimum, remove a protected name or raise a timeout to get green. Fix the cause or ask the Owner.
+- **A slot minimum equals its real case count** (Owner 2026-12-10, #426). A PR that adds an
+  integration case raises that slot's minimum in `tools/trusted-admission/policy.json` and
+  `tools/ci-shards.ts` in the same PR (and adds a new pilot case to the protected list); never lower it.
+- **Register migrations with the generator** (#424): `npm run migrations:add -- <file>`; `npm run check`
+  runs `check:migrations`.
 - **Seed through production code.** New integration fixtures call the real command or CLI path;
   direct writes to authority tables in tests need a reviewed reason.
 

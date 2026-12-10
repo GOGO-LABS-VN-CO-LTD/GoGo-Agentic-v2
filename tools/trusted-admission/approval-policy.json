@@ -4,5 +4,5 @@
   "ownerIds": [23242146],
   "approverEpoch": 1,
   "maxTtlHours": 168,
-  "invalidateMarginMinutes": 120
+  "invalidateMarginMinutes": 240
 }

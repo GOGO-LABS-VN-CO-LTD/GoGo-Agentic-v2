@@ -47,7 +47,7 @@ import type { ReplanCompletion, ReplanEvidence } from '../../src/contracts/repla
 import { REPLAN_BUDGET, taskInputDigest } from '../../src/planning/replan.ts';
 import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
-import { bindTenantSettings, ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { bindTenantSettings, ConnectionBroker, migrate, migrations, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { importV1Goal } from '../../src/persistence/v1-import.ts';
 import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
@@ -458,8 +458,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const before = (await history()).rows;
       await migrate(db);
       const after = (await history()).rows;
-      assert.deepEqual(after.slice(0, -1), before);
-      assert.equal(after.at(-1)?.name, '0077_g5_dml_authority.sql');
+      assert.deepEqual(after.slice(0, before.length), before);
+      assert.deepEqual(after.slice(before.length).map(row => row.name), [...migrationsFrom('0077_g5_dml_authority.sql')]);
       await migrate(db);
       assert.deepEqual((await history()).rows, after);
     }, true);
@@ -482,7 +482,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
   await t.test('#381 pilot checkpoint keeps legacy turn refs through attempt migration', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
-      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis }, true);
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis }, 'legacy-upgrade');
+    }, true));
+  await t.test('#383 pilot checkpoint reads both reasoning generations', { timeout: 180_000 }, () =>
+    withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await runCheckpointCliCase(db, { postgresUri: uri(databaseUri('postgres', 'app')), head: genesis }, 'successor-generation');
     }, true));
   await seed(admin);
   const recovery = () => new Recovery(recoveryPool, journal);
@@ -5332,6 +5337,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
       () => assert.fail('stale base reached dispatch')), 'outside_approved_plan');
     currentRepositoryRevision = moved.to;
     assert.equal(await dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
+      () => Promise.resolve(remoteSuccess)), 'confirmed');
+
+    // A G5 lease uses only refreshes marked by the pilot control session.
+    const sandbox = await seedDispatch('v2-012-g5-effect', original, 8);
+    assert.equal((await withConnection(admin, sql => sql.query(`UPDATE v2.leases SET launch_intent=$6, launch_started=true
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+    [...sandbox.runKey, sandbox.attempt.deliveryAttemptId]))).rowCount, 1);
+    await assertPolicyDenial(admin, dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => assert.fail('unmarked refresh reached a G5 effect')), 'g5_unverified_base_refresh');
+    currentRepositoryRevision = task.baseRevision;
+    assert.equal(await dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
       () => Promise.resolve(remoteSuccess)), 'confirmed');
   });
 

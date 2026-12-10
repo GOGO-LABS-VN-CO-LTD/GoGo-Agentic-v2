@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { AgentExecutionSchema, FindingSchema } from '../contracts/domain.ts';
-import type { PlanVersion } from '../contracts/domain.ts';
+import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
 import { ReplanCompletionSchema, ReplanEvidenceSchema } from '../contracts/replan.ts';
 import type { ReplanCompletion, ReplanEvidence } from '../contracts/replan.ts';
 import { GrantSchema } from '../contracts/expansion.ts';
@@ -56,10 +56,24 @@ export async function recordTrigger(sql: Sql, plan: PlanVersion, trigger: Replan
   return escalated;
 }
 
-export async function verifiedBase(sql: Sql, path: PlanPath, taskId: string) {
+// A replan that the G5 control session records is marked as verified, and the publish writer trusts the mark.
+// With `refreshFrom`, such a session therefore starts only from a base it marked itself: an unmarked row
+// never becomes the `from` of a refresh, and the approved base applies when no marked decision exists.
+// Every other session is unchanged. The row is read as JSON so a database before the mark still answers.
+export async function verifiedBase(sql: Sql, path: PlanPath, taskId: string, refreshFrom = false) {
+  return readBaseRefresh(sql, path, taskId, refreshFrom ? 'refresh-from' : 'any');
+}
+
+export async function g5EffectiveBase(sql: Sql, task: Pick<PlanTask, 'path' | 'baseRevision'>) {
+  return await readBaseRefresh(sql, task.path, task.path.taskId, 'g5') ?? task.baseRevision;
+}
+
+async function readBaseRefresh(sql: Sql, path: PlanPath, taskId: string, source: 'any' | 'refresh-from' | 'g5') {
   const { rows } = await sql.query(`SELECT d.body->>'refreshedRevision' AS revision FROM v2.replan_decisions d
     WHERE (d.scope_id,d.goal_id,d.plan_id)=($1,$2,$3) AND d.body->>'impact'='neutral'
-      AND d.body ? 'triggerDigests' AND (d.body->'affectedTaskIds') ? $4
+      AND d.body ? 'triggerDigests' AND (d.body->'affectedTaskIds') ? $4${source === 'g5'
+    ? " AND to_jsonb(d)->>'g5_control_recorded'='true'"
+    : source === 'refresh-from' ? " AND (session_user<>'g5_control' OR to_jsonb(d)->>'g5_control_recorded'='true')" : ''}
     ORDER BY (d.body->>'expectedRevision')::bigint DESC LIMIT 1`, [...planKeys(path), taskId]);
   const value: unknown = rows[0]?.revision;
   return typeof value === 'string' ? value : undefined;
@@ -70,6 +84,11 @@ export async function requireReplanReconciliation(sql: Sql, path: GoalPath) {
   // the existing effect receipt proves disposition for an unresolved row.
   const { rows } = await sql.query(`SELECT
     EXISTS (SELECT 1 FROM v2.leases WHERE (scope_id,goal_id)=($1,$2) AND state <> 'released')
+    OR EXISTS (SELECT 1 FROM v2.scheduler_claims c JOIN v2.leases l
+      ON (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id,l.epoch)=
+        (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.run_id,c.lease_id,c.lease_epoch)
+      WHERE (c.scope_id,c.goal_id)=($1,$2) AND c.disposition='leased'
+        AND l.launch_started AND c.verified_stop_digest IS NULL)
     OR EXISTS (SELECT 1 FROM v2.delivery_attempts a LEFT JOIN LATERAL (
       SELECT status FROM v2.effect_receipts r
       WHERE (r.scope_id,r.goal_id,r.plan_id,r.task_id,r.run_id,r.action_id,r.attempt_id) =

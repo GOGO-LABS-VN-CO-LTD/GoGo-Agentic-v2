@@ -33,7 +33,7 @@ import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { ConnectionBroker, migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run as fixtureRun, start, task, worker, workspace } from '../contracts/fixtures.ts';
@@ -43,6 +43,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
@@ -86,6 +87,12 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
   'bad_mount', 'bad_identity', 'expired_before_push', 'expired_before_pull', 'interrupted_claim_successor', 'prepared_only',
   ...schedulerGateVariants] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
+
+export function assertMigrationUpgrade(before: readonly Record<string, unknown>[], upgraded: readonly Record<string, unknown>[],
+  expected: readonly string[]) {
+  assert.deepEqual(upgraded.slice(0, before.length), before);
+  assert.deepEqual(upgraded.slice(before.length).map(row => row.name), expected);
+}
 
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
   if (['publish', 'interrupted_cleanup', 'expired_publish'].includes(variant)) return '0069_scheduler_claim_successions.sql';
@@ -209,6 +216,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       for (const file of ['0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']) {
         await sql.query(await readFile(new URL('../../migrations/' + file, import.meta.url), 'utf8'));
       }
+      await sql.query(await readFile(new URL('../../migrations/0079_g5_verification_receipts.sql', import.meta.url), 'utf8'));
+      const verification = await readFile(new URL('../../migrations/0081_g5_publish_verification.sql', import.meta.url), 'utf8');
+      await sql.query(verification.split('CREATE OR REPLACE FUNCTION v2.write_g5_publish_effect')[0]!);
       await sql.query(`ALTER INDEX v2.one_policy_allow_per_usage_record RENAME TO fixture_usage_record_allow;
         ALTER TABLE v2.policy_decisions RENAME COLUMN usage_record_id TO fixture_usage_record_id;
         ALTER TABLE v2.policy_decisions RENAME CONSTRAINT builder_usage_record_link TO fixture_usage_record_link`);
@@ -219,6 +229,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`, [scope, request.invocationId]));
     const before = (await usage()).rows;
     assert.deepEqual(before.map(row => row.kind), ['reservation', 'settlement']);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`DROP FUNCTION v2.g5_publish_verified(text,v2.id,v2.id,v2.id,v2.id,v2.digest,text);
+        DROP TABLE v2.g5_verification_receipts`);
+    }));
     await migrate(admin);
     await withConnection(admin, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_owner');
@@ -273,10 +288,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual((await history()).rows, withRequestIdentity);
     await migrate(admin);
     const currentHistory = (await history()).rows;
-    assert.deepEqual(currentHistory.slice(0, -13), withRequestIdentity);
-    assert.deepEqual(currentHistory.slice(-13).map(row => row.name),
-      ['0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql', '0077_g5_dml_authority.sql']);
+    assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
     await migrate(admin);
     assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
@@ -284,9 +296,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.deepEqual((await history()).rows.slice(-19).map(row => row.name),
-      ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql', '0077_g5_dml_authority.sql']);
+    assert.deepEqual((await history()).rows.slice(-migrationsFrom('0059_scheduler_claim_completion.sql').length).map(row => row.name),
+      [...migrationsFrom('0059_scheduler_claim_completion.sql')]);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
@@ -421,7 +432,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
     allowedPathsDigest: workspaceSpec.allowedPathsDigest });
   if (subprocess) {
-    assert.ok(appUri);
+    assert.ok(appUri && adminUri);
     const state = join(root, 'private');
     const save = (name: string, data: string | Buffer) => {
       const path = join(state, name);
@@ -457,6 +468,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const ledgerPath = join(state, 'publish.sqlite');
     const inventoryRoot = folder(join(state, 'inventory'));
     const env = { G5_TEST_ROOT: root, G5_TEST_TREE: tree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: input,
+      G5_TEST_VERIFICATION_DB_FILE: save('fixture-verification.dsn', adminUri),
       G5_TEST_UNSAFE_DIFF: variant === 'host_preload_unsafe_diff' ? '1' : '',
       G5_TEST_PROBE_UNAVAILABLE: '',
       G5_TEST_PROBE_LOST: variant === 'host_preload_probe_lost' ? '1' : '',
@@ -682,13 +694,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -20), history057);
-    assert.deepEqual(upgraded.slice(-20).map(row => row.name), [
-      '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql',
-      '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql',
-      '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-      '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql', '0077_g5_dml_authority.sql',
-    ]);
+    assertMigrationUpgrade(history057, upgraded, migrationsFrom('0058_scheduler_claim_supersession.sql'));
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
@@ -1029,7 +1035,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
             if (variant === 'expired_before_push' || variant === 'expired_before_pull' && pushes === 1) {
               leaseExpiredAtWrite = true;
             }
-            return Promise.resolve(baseSha);
+            return withConnection(admin, sql => seedPublishVerification(sql, request)).then(() => baseSha);
           }
           if (branch && variant === 'moved_head' && ++headReadsAfterPush > 1) return Promise.resolve('e'.repeat(40));
           return Promise.resolve(branch);
@@ -1477,9 +1483,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         await migrate(admin, undefined, 'recovery/060');
         await upgradeMeteredFixture();
         const upgraded = (await history()).rows;
-        assert.deepEqual(upgraded.slice(0, -17), after);
-        assert.deepEqual(upgraded.slice(-17).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-        '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql', '0077_g5_dml_authority.sql']);
+        assertMigrationUpgrade(after, upgraded, migrationsFrom('0061_pilot_planner_turns.sql'));
         assert.deepEqual((await savedClaims()).rows, completed.rows);
         assert.deepEqual((await states()).rows, execution.rows);
         assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);

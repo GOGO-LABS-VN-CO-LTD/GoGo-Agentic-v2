@@ -7,6 +7,9 @@ export const dispatchPlannerNames = [
   '#327 production dispatch preload keeps the off-host attempt bound through replay',
   '#382 Temporal replacement worker recovers claim and custody receipts',
   '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
+  '#383 G5 material revision preserves the logical run and requires fresh approval',
+  '#383 G5 unrelated base movement preserves the approved revision',
+  '#383 G5 forged base refresh cannot move the publish base',
   'F-06 G5 exported manifest denies out-of-scope workload changes',
   'G5 worker proof is denied on an upgraded deployment before explicit commission',
   '#331 G5 prepare binds a loopback planner settlement before critique',
@@ -57,7 +60,11 @@ export function pilotTap(names: readonly string[] = legacyPilotNames) {
     '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0', ''].join('\n');
 }
 
-export function pilotReportsFor(slot: typeof pilotSlots[number]) {
+type PilotReport = { label: string; log: string } & (
+  { passes: true; directPassed: number; tests: number } | { passes: false }
+);
+
+export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] {
   const names = slot === dispatchPlannerSlot ? dispatchPlannerNames : critiqueNames;
   const other = slot === dispatchPlannerSlot ? critiqueNames[0] : dispatchPlannerNames[0];
   const extra = 'G5 pilot resumes an approved dispatch after a worker restart';
@@ -75,6 +82,9 @@ export function pilotReportsFor(slot: typeof pilotSlots[number]) {
     { label: 'protected cases plus an extra pass', log: expanded, passes: true,
       directPassed: names.length + 1, tests: names.length + 1 },
     { label: 'other slot case replaces a protected name', log: pilotTap([other, ...names.slice(1)]), passes: false },
+    ...names.filter(name => name.startsWith('#381 ') || name.startsWith('#383 ')).map(name => ({
+      label: `extra case replaces ${name}`, log: pilotTap(names.map(candidate => candidate === name ? extra : candidate)), passes: false as const,
+    })),
     { label: 'duplicate replaces a protected name', log: pilotTap([...names.slice(1), names[1]]), passes: false },
     { label: 'nested protected case cannot replace a direct case',
       log: nested(pilotTap([extra, ...names.slice(1)]), names[0], names.length), passes: false },
@@ -85,7 +95,7 @@ export function pilotReportsFor(slot: typeof pilotSlots[number]) {
     { label: 'skip directive', log: expanded.replace(extra, extra + ' # SKIP'), passes: false },
     { label: 'TODO directive', log: expanded.replace(extra, extra + ' # TODO'), passes: false },
     ...['fail', 'skipped', 'todo', 'cancelled'].map(field => ({
-      label: `nonzero ${field} summary`, log: base.replace(`# ${field} 0`, `# ${field} 1`), passes: false,
+      label: `nonzero ${field} summary`, log: base.replace(`# ${field} 0`, `# ${field} 1`), passes: false as const,
     })),
   ];
 }

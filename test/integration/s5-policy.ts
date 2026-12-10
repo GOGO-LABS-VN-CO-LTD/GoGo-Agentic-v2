@@ -671,13 +671,13 @@ function candidateSha() {
 }
 
 // Issue #425: a table v2_app holds any privilege on is RLS-enabled with FORCE RLS; no table or column grants anything
-// to PUBLIC; v2_app holds no TRUNCATE, REFERENCES or TRIGGER (outside the CRUD cells the matrix probes).
+// to PUBLIC; v2_app holds no TRUNCATE, REFERENCES, TRIGGER or MAINTAIN (outside the CRUD cells the matrix probes).
 async function catalogViolations(sql: Sql) {
   const { rows } = await sql.query(`SELECT c.relname AS name,
       c.relrowsecurity AND c.relforcerowsecurity AS forced,
-      has_table_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+      has_table_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
         OR has_any_column_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES') AS reachable,
-      has_table_privilege('v2_app', c.oid, 'TRUNCATE,REFERENCES,TRIGGER')
+      has_table_privilege('v2_app', c.oid, 'TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
         OR has_any_column_privilege('v2_app', c.oid, 'REFERENCES') AS non_crud,
       EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x WHERE x.grantee = 0)
         OR EXISTS (SELECT 1 FROM pg_attribute a, aclexplode(a.attacl) x
@@ -689,22 +689,22 @@ async function catalogViolations(sql: Sql) {
     nonCrud: list.filter(row => row.non_crud).map(row => row.name) };
 }
 
-// Columns v2_app may INSERT/UPDATE where it holds no table-level privilege of that kind.
+// Columns v2_app may SELECT/INSERT/UPDATE where it holds no table-level privilege of that kind.
 async function columnLimitedGrants(sql: Sql) {
   const { rows } = await sql.query(`SELECT c.relname AS table_name, p.privilege_type,
       array_agg(a.attname::text ORDER BY a.attnum) AS columns
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
       JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum > 0 AND NOT a.attisdropped
-      CROSS JOIN (VALUES ('INSERT'), ('UPDATE')) p(privilege_type)
+      CROSS JOIN (VALUES ('INSERT'), ('SELECT'), ('UPDATE')) p(privilege_type)
     WHERE n.nspname='v2' AND c.relkind IN ('r','p') AND NOT has_table_privilege('v2_app', c.oid, p.privilege_type)
       AND has_column_privilege('v2_app', c.oid, a.attnum, p.privilege_type)
     GROUP BY 1,2 ORDER BY 1,2`);
-  return rows as { table_name: string; privilege_type: 'INSERT' | 'UPDATE'; columns: string[] }[];
+  return rows as { table_name: string; privilege_type: 'INSERT' | 'SELECT' | 'UPDATE'; columns: string[] }[];
 }
 
 function expectedColumnGrants() {
   return Object.entries(S5_COLUMN_GRANTS).sort(([a], [b]) => a < b ? -1 : 1).flatMap(([table, grants]) =>
-    (['INSERT', 'UPDATE'] as const).flatMap(privilege => {
+    (['INSERT', 'SELECT', 'UPDATE'] as const).flatMap(privilege => {
       const columns = grants[privilege];
       return columns ? [{ table_name: table, privilege_type: privilege, columns: [...columns] }] : [];
     }));
@@ -725,18 +725,25 @@ async function matrixCase(f: Fixture, t: TestContext) {
   if (canonicalDigest(columnGrants) !== canonicalDigest(expectedColumnGrants())) {
     t.diagnostic(`S5_COLUMN_GRANTS observed ${JSON.stringify(columnGrants)}`);
   }
-  assert.deepEqual(columnGrants, expectedColumnGrants(), 'v2_app column-limited INSERT/UPDATE grants differ from S5_COLUMN_GRANTS');
+  assert.deepEqual(columnGrants, expectedColumnGrants(), 'v2_app column-limited SELECT/INSERT/UPDATE grants differ from S5_COLUMN_GRANTS');
   // Each invariant is shown to catch its own violation: the grants below are applied and rolled back.
   await withConnection(db.admin, client => transaction(client, async sql => {
     await sql.query('SET LOCAL ROLE v2_owner');
     await sql.query('GRANT SELECT (goal_id) ON v2.goals TO PUBLIC');
-    await sql.query('GRANT TRUNCATE ON v2.scopes TO v2_app');
+    await sql.query('ALTER TABLE v2.scopes NO FORCE ROW LEVEL SECURITY');
+    await sql.query('GRANT MAINTAIN ON v2.scopes TO v2_app');
+    await sql.query('CREATE TABLE v2.s5_truncate_probe (id integer)');
+    await sql.query('GRANT TRUNCATE ON v2.s5_truncate_probe TO v2_app');
+    await sql.query('GRANT SELECT (privileges) ON v2.memberships TO v2_app');
     await sql.query('GRANT UPDATE (scope_id) ON v2.pilot_critique_outbox TO v2_app');
     await sql.query('RESET ROLE');
     const violated = await catalogViolations(sql);
     assert.deepEqual(violated.publicGrants, ['goals']);
-    assert.deepEqual(violated.nonCrud, ['scopes']);
+    assert.deepEqual(violated.nonCrud, ['s5_truncate_probe', 'scopes']);
+    assert.deepEqual(violated.unforced, ['s5_truncate_probe', 'scopes']);
     const columns = await columnLimitedGrants(sql);
+    assert.deepEqual(columns.filter(row => row.table_name === 'memberships'),
+      [{ table_name: 'memberships', privilege_type: 'SELECT', columns: ['privileges'] }]);
     assert.ok(columns.some(row => row.table_name === 'pilot_critique_outbox' && row.privilege_type === 'UPDATE' && row.columns.includes('scope_id')));
     throw new Rollback(undefined);
   })).catch((error: unknown) => { if (!(error instanceof Rollback)) throw error; });

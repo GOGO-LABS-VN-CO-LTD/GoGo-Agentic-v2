@@ -108,11 +108,14 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   workflow_steps: rule(workers, command),
 };
 
-// Issue #425: columns v2_app may INSERT/UPDATE on tables where it holds no table-level privilege of that kind.
-// Authored from the migrations' GRANT text (each entry names its migrations; reconciled with the observed catalog on
-// CI run 48499110888, 2026-12-10); the matrix case compares it with pg_catalog in both directions, so a
+// Issue #425: columns v2_app may SELECT/INSERT/UPDATE on tables where it holds no table-level privilege of that kind.
+// Authored from the migrations' GRANT text; the matrix compares it with pg_catalog in both directions, so a
 // widened column grant (e.g. UPDATE (scope_id)) fails even when every CRUD cell still matches.
-export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly INSERT?: readonly string[]; readonly UPDATE?: readonly string[] }>> = {
+export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 'INSERT' | 'SELECT' | 'UPDATE']?: readonly string[] }>> = {
+  // migrations 0033
+  brain_principal_credentials: { SELECT: ['environment_id', 'caller_scope_id', 'brain_scope_id', 'brain_id', 'generation',
+    'provider_instance', 'principal_id', 'actor_id', 'credential_epoch', 'grant_id', 'grant_revision', 'grant_epoch',
+    'status', 'effective_at', 'revoked_at', 'provision_command_id', 'provision_command_digest'] },
   // migrations 0006
   delivery_attempts: { UPDATE: ['started_at'] },
   // migrations 0003, 0007, 0013, 0015, 0039
@@ -139,6 +142,9 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly INSERT?: reado
   scheduler_claims: { INSERT: ['scope_id', 'goal_id', 'plan_id', 'task_id', 'plan_digest', 'scope_epoch', 'approval_id', 'request_id'] },
   // migrations 0045
   scheduler_turns: { UPDATE: ['last_goal_id'] },
+  // migrations 0053
+  telegram_bindings: { SELECT: ['binding_id', 'environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id',
+    'goal_id', 'review_ref', 'allowed_user_ids', 'active'] },
   // migrations 0052
   telegram_polls: { UPDATE: ['epoch', 'state', 'next_offset', 'confirmed_offset', 'request_digest'] },
 };

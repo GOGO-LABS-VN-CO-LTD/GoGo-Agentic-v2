@@ -109,15 +109,36 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
 };
 
 // Issue #425: columns v2_app may INSERT/UPDATE on tables where it holds no table-level privilege of that kind.
-// Authored from the migrations' GRANT text; the matrix case compares it with pg_catalog in both directions, so a
+// Authored from the migrations' GRANT text (each entry names its migrations; reconciled with the observed catalog on
+// CI run 48499110888, 2026-12-10); the matrix case compares it with pg_catalog in both directions, so a
 // widened column grant (e.g. UPDATE (scope_id)) fails even when every CRUD cell still matches.
-const subject = ['scope_id', 'goal_id', 'actor_id', 'principal_id'];
 export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly INSERT?: readonly string[]; readonly UPDATE?: readonly string[] }>> = {
-  pilot_critic_turns: {
-    INSERT: [...subject, 'plan_digest', 'turn_id', 'slot', 'request_digest', 'invocation_id', 'fence_digest', 'lease_id',
-      'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'],
-    UPDATE: ['lease_closed', 'observation', 'session_id', 'dispatch_state'],
-  },
-  pilot_critique_outbox: { INSERT: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id', 'plan_id'], UPDATE: ['delivered_at'] },
-  pilot_critique_runs: { INSERT: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
+  // migrations 0006
+  delivery_attempts: { UPDATE: ['started_at'] },
+  // migrations 0003, 0007, 0013, 0015, 0039
+  goal_heads: { UPDATE: ['plan_id', 'revision', 'scope_epoch', 'admission_open', 'sequence', 'workflow_key', 'workflow_lineage', 'workflow_sequence', 'workflow_token', 'workflow_phase', 'workflow_wait', 'workflow_approval_requested', 'workflow_wake_sequence', 'workflow_needs_reconciliation', 'workflow_terminal_pending', 'workflow_fenced', 'workflow_block', 'workflow_resume_sequence', 'recovery_generation', 'recovery_readback', 'intake_digest'] },
+  // migrations 0003, 0044
+  leases: { UPDATE: ['state', 'body', 'launch_started'] },
+  // migrations 0003, 0005
+  outbox: { UPDATE: ['delivered_at', 'claimant_id', 'claim_token', 'claim_expires_at'] },
+  // migrations 0062, 0073
+  pilot_critic_turns: { INSERT: ['scope_id', 'goal_id', 'actor_id', 'principal_id', 'plan_digest', 'turn_id', 'slot', 'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'], UPDATE: ['lease_closed', 'observation', 'session_id', 'dispatch_state'] },
+  // migrations 0062, 0078
+  pilot_critique_outbox: { INSERT: ['scope_id', 'goal_id', 'actor_id', 'principal_id', 'plan_digest', 'turn_id', 'reason', 'event_id', 'plan_id'], UPDATE: ['delivered_at'] },
+  // migrations 0062
+  pilot_critique_runs: { INSERT: ['scope_id', 'goal_id', 'actor_id', 'principal_id', 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
+  // migrations 0061, 0073
+  pilot_planner_turns: { UPDATE: ['observation', 'author', 'dispatch_state'] },
+  // migrations 0010
+  reasoning_notices: { UPDATE: ['event_id'] },
+  // migrations 0007, 0015
+  reasoning_segments: { UPDATE: ['status', 'claim_generation'] },
+  // migrations 0069, 0072
+  scheduler_claim_successions: { INSERT: ['scope_id', 'goal_id', 'plan_id', 'task_id', 'predecessor_request_id', 'successor_request_id', 'checkpoint_digest', 'generation', 'logical_run_id', 'request_revision', 'command_id', 'actor_id', 'principal_id', 'successor_lease_epoch'] },
+  // migrations 0056
+  scheduler_claims: { INSERT: ['scope_id', 'goal_id', 'plan_id', 'task_id', 'plan_digest', 'scope_epoch', 'approval_id', 'request_id'] },
+  // migrations 0045
+  scheduler_turns: { UPDATE: ['last_goal_id'] },
+  // migrations 0052
+  telegram_polls: { UPDATE: ['epoch', 'state', 'next_offset', 'confirmed_offset', 'request_digest'] },
 };

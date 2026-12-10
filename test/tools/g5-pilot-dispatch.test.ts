@@ -1176,6 +1176,22 @@ for (const [verb, phase] of [['finalize', 'cancelled'], ['abandon', 'abandoned']
     assert.equal(pilot.start.mock.callCount(), 1);
   });
 
+  void test(label + 'blocks as pending when the open run cannot get a poller connection', async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.useControlFixture();
+    pilot.finishGoal(phase, runId);
+    const describe = t.mock.fn(() => Promise.resolve({ runId, status: { name: 'RUNNING' } }));
+    const result = t.mock.fn(() => Promise.reject(new Error('unexpected wait')));
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe, result }));
+    const failure = new Error('poller connection unavailable');
+    const connect = t.mock.method(NativeConnection, 'connect', () => Promise.reject(failure));
+    const run = () => verb === 'finalize' ? pilot.finalizePlan(plan, String(epoch)) : pilot.abandon();
+    await assert.rejects(run(), { name: 'Error', message: 'terminal_workflow_pending', cause: failure });
+    assert.equal(describe.mock.callCount(), 1);
+    assert.equal(connect.mock.callCount(), 1);
+    assert.equal(result.mock.callCount(), 0);
+  });
+
   void test(label + 'returns the projection once the run is closed or retained away', async t => {
     let gone = false;
     const describe = t.mock.fn(() => gone ? Promise.reject(new WorkflowNotFoundError('expired', 'goal', undefined))

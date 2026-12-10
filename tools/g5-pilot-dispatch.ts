@@ -891,11 +891,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
   }
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
-  async function control<T>(run: () => Promise<T>) {
+  async function control<T>(run: () => Promise<T>, connectFailure = 'temporal_control') {
     const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
       import('@temporalio/worker'), import('../src/temporal/worker.ts'),
     ]);
-    const native = await permitted('temporal_control', () => NativeConnection.connect({
+    const native = await permitted(connectFailure, () => NativeConnection.connect({
       address: config.temporal.frontendAddress,
     }));
     try {
@@ -1232,7 +1232,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
           throw error;
         });
-        await (polling ? close() : control(close));
+        await (polling ? close() : control(close, 'terminal_workflow_pending'));
         return result;
       };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.

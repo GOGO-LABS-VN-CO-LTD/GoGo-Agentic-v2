@@ -23,6 +23,11 @@ export function protectedPilotCases(slot: string): readonly string[] | undefined
   return Object.entries(pilotCasesBySlot).find(([name]) => name === slot)?.[1];
 }
 
+// Legacy gates stored their pilot names in protected code instead of the roster.
+export function pilotCasesForGate(gate: { slot: string; pilotCases?: readonly string[] | undefined }) {
+  return gate.pilotCases ?? protectedPilotCases(gate.slot);
+}
+
 function observeTemporalPilot(tap: string, minimum: number, cases: readonly string[]) {
   const invalid = 'Temporal pilot TAP did not report every expected top-level case exactly once';
   const protectedCases = new Set(cases);

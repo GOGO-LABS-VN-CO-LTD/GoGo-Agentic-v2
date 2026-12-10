@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { integrationShards } from './ci-shards.ts';
 import { policySchema, type Policy } from './trusted-admission/contract.ts';
-import { protectedPilotCases } from './trusted-admission/temporal-pilot.ts';
+import { pilotCasesForGate } from './trusted-admission/temporal-pilot.ts';
 
 type Gate = Extract<Policy['roster'][number], { kind: 'tap' }>;
 export type SlotReport = { slot: string; minimum: number; observed: number | undefined; failed: number | undefined;
@@ -40,10 +40,9 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
   const lines = tap.split(/\r?\n/u);
   const report: SlotReport = { slot: gate.slot, minimum: gate.minimum, observed: undefined, failed: undefined,
     missingRequired: [], unprotectedTopLevel: [], problems: [], edits: [] };
-  const pilot = protectedPilotCases(gate.slot);
+  const protectedNames = pilotCasesForGate(gate);
   let names: string[];
-  if (pilot) {
-    const protectedNames = gate.pilotCases ?? pilot;
+  if (protectedNames) {
     names = topLevelNames(lines);
     report.failed = lines.filter(line => /^not ok \d+ - /.test(line) || /^ok \d+ - .* # (?:SKIP|TODO)/iu.test(line)).length;
     report.missingRequired = protectedNames.filter(name => names.filter(entry => entry === name).length !== 1);

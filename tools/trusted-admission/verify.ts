@@ -1,6 +1,6 @@
 import { contextSchema, controllerEvent, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
   rosterDigest, selectRoster } from './contract.ts';
-import { protectedPilotCases } from './temporal-pilot.ts';
+import { pilotCasesForGate } from './temporal-pilot.ts';
 import type { Context, Evidence, ResultManifest } from './contract.ts';
 
 type Attempt = Context['controller'];
@@ -37,7 +37,7 @@ export function requireObservation(observation: Proof['observation'], gate: Gate
     if (observation.directPassed > gate.minimum) {
       throw new Error(`Suite observation: raise ${gate.slot} minimum ${gate.minimum} -> ${observation.directPassed}`);
     }
-    const validSuite = protectedPilotCases(gate.slot)
+    const validSuite = pilotCasesForGate(gate)
       ? observation.suiteCount === 0 && !observation.suitePassed && observation.minimum === gate.minimum
       : observation.suiteCount === 1 && observation.suitePassed;
     if (observation.title !== gate.title || (observation.minimum !== undefined && observation.minimum !== gate.minimum) ||

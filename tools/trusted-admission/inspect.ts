@@ -5,7 +5,7 @@ import { classify } from '../ci-scope.ts';
 import { distPath } from '../inputs.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
-import { protectedPilotCases } from './temporal-pilot.ts';
+import { pilotCasesForGate } from './temporal-pilot.ts';
 
 type Entry = { mode: string; oid: string };
 type Tree = Map<string, Entry>;
@@ -170,7 +170,7 @@ function effectivePolicy(active: Policy, proposed: Policy): Policy {
       throw new Error(`Proposed ${gate.slot} minimum must be at least ${gate.minimum}`);
     }
     const minimum = next.minimum;
-    const previousCases = gate.pilotCases ?? protectedPilotCases(gate.slot);
+    const previousCases = pilotCasesForGate(gate);
     if (!previousCases) return { ...gate, minimum };
     // Older policy blobs kept pilot names in protected code.
     const pilotCases = next.pilotCases ?? (gate.pilotCases ? [] : [...previousCases]);

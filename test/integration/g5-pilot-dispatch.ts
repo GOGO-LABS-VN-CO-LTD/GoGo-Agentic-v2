@@ -2604,7 +2604,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             (SELECT count(*)::int FROM v2.g5_publish_effect_deliveries WHERE (scope_id,goal_id)=($1,$2)) AS deliveries,
             (SELECT count(*)::int FROM v2.g5_publish_effect_dispatches WHERE (scope_id,goal_id)=($1,$2)) AS dispatches`, runKeys)).rows;
           const entryDenied = (reason: string, status: 'blocked' | 'denied') =>
-            (error: Error & { code?: number; stdout?: string }) => {
+            (error: { code?: number; stdout?: string }) => {
               assert.equal(error.code, 1);
               assert.deepEqual(JSON.parse(error.stdout ?? ''), { status, reason });
               return true;
@@ -2612,17 +2612,33 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           if (revisionCase === 'forged') {
             await withConnection(admin, sql => forge(sql, 'forged-base'));
             assert.deepEqual(await decisionSources(), [{ decision_id: 'forged-base', g5_control_recorded: false }]);
-            await assert.rejects(cli('export', ...attemptArgs), /BLOCKED g5_unverified_base_refresh/u);
+            const [exported] = await Promise.allSettled([cli('export', ...attemptArgs)]);
+            if (exported.status === 'fulfilled') {
+              // A successful export on the old code occupies this claim's manifest and worktree.
+              const { manifestFile, requestFile, worktree } = z.object({
+                manifestFile: z.string(), requestFile: z.string(), worktree: z.string(),
+              }).parse(exported.value);
+              git('worktree', 'remove', worktree);
+              await Promise.all([rm(manifestFile), rm(requestFile)]);
+            }
             // Issue a real proof while the ref is at the approved base, then move it before worker entry.
             git('update-ref', 'refs/heads/main', baseSha, target);
             const stale = await attestAttempt(baseSha);
             git('update-ref', 'refs/heads/main', target, baseSha);
-            await assert.rejects(stale.run(), entryDenied('g5_unverified_base_refresh', 'denied'));
-            const counters = { launches: 0, pushes: 0, pulls: 0 };
-            assert.partialDeepStrictEqual(await readJson(stale.effects), counters);
-            const rows = [{ logical: 0, deliveries: 0, dispatches: 0 }];
-            assert.deepEqual(await publishRows(), rows);
-            t.diagnostic(JSON.stringify({ denial: 'g5_unverified_base_refresh', ...counters, ...rows[0] }));
+            const [entry] = await Promise.allSettled([stale.run()]);
+            const [effects, rows] = await Promise.all([readJson(stale.effects), publishRows()]);
+            const counters = z.object({ launches: z.number(), pushes: z.number(), pulls: z.number() }).parse(effects);
+            const worker = entry.status === 'rejected' ? entry.reason as { code?: number; stdout?: string }
+              : { code: 0, stdout: entry.value.stdout };
+            const exportDenial = exported.status === 'rejected' ? String(exported.reason).match(/BLOCKED \S+/u)?.[0] : undefined;
+            t.diagnostic(JSON.stringify({ export: { status: exported.status, denial: exportDenial },
+              entry: { status: entry.status, code: worker.code, stdout: worker.stdout?.trim() }, counters, rows }));
+            assert.equal(exported.status, 'rejected', 'export accepted an unverified base refresh');
+            assert.match(String(exported.reason), /BLOCKED g5_unverified_base_refresh/u);
+            assert.equal(entry.status, 'rejected', 'execution accepted an unverified base refresh');
+            entryDenied('g5_unverified_base_refresh', 'denied')(worker);
+            assert.deepEqual(counters, { launches: 0, pushes: 0, pulls: 0 });
+            assert.deepEqual(rows, [{ logical: 0, deliveries: 0, dispatches: 0 }]);
             // A reviewed refresh that starts at the unmarked base is refused by the control session too. The approved
             // base never moved to it, so marking its successor would approve a segment nobody verified.
             await writeFile(join(repository, 'NOTES.md'), 'More sandbox notes\n');

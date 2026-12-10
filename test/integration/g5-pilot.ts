@@ -24,6 +24,17 @@ const logins = {
   recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 
+export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal) {
+  return async (command: 'grant' | 'verification', name: string, claims: unknown) => {
+    const attempt = await mkdtemp(join(directory, name + '-'));
+    const input = join(attempt, 'claims.json');
+    const output = join(attempt, 'proof.json');
+    await writeFile(input, JSON.stringify(claims), { mode: 0o600 });
+    await exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', command, privateKey, publicKey, input, output], { signal });
+    return output;
+  };
+}
+
 export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId,
   rolePolicy = fixtureDeployment.rolePolicy) {
   const deployment = { rolePolicy, environmentId, policyDigest: rolePolicyDigest(rolePolicy) };

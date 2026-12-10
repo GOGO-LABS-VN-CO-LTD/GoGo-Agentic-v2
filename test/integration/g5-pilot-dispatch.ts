@@ -65,7 +65,7 @@ import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
-import { upgradeLegacyPilot } from './g5-pilot.ts';
+import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
@@ -2731,13 +2731,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const ownerPrivate = join(ownerDirectory, 'pilot-grant-owner.key');
           await writeFile(ownerPrivate, files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
           const ownerPublic = files.config.identities.owner.publicKeyFile;
-          const signArtifact = async (command: 'grant' | 'verification', name: string, claims: unknown) => {
-            const input = await files.file(name + '-claims.json', JSON.stringify(claims));
-            const output = join(hostRoot, name + '-proof.json');
-            await exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', command, ownerPrivate, ownerPublic, input, output],
-              { signal: t.signal });
-            return output;
-          };
+          const signArtifact = pilotArtifactSigner(hostRoot, ownerPrivate, ownerPublic, t.signal);
           const issue = (proof: string) => cli('issue-grant', path.goalId, proof);
           const issueTwice = async (claims: z.infer<typeof pilotGrantClaims>) => {
             const proof = await signArtifact('grant', claims.kind, claims);
@@ -2815,6 +2809,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal((await query(`SELECT 1 FROM v2.g5_verification_receipts WHERE (scope_id,goal_id)=($1,$2)`, runKeys)).rowCount, 0);
           assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0 });
           const { grant: verifier } = await issueTwice(verification);
+          assert.deepEqual(verifier, noGrant);
           assert.equal(verifier.expiresAt, verification.expiresAt);
           assert.equal(verifier.delegationAllowed, false);
           const recordVerification = async (executionRunId: string, exactRevision: string) => {

@@ -873,7 +873,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     return route;
   }
 
-  const commandDb = verb === 'renew' || finalize ? await controlBroker() : db;
+  // A replan decision can move the publish base. Only the control session records one, so the database
+  // can tell a decision this command verified from a row the execution login wrote for itself.
+  const commandDb = verb === 'renew' || finalize || verb === 'replan' ? await controlBroker() : db;
   const commands = new Commands(commandDb, policy, runtime.intake, authority);
   async function renewalResult<T>(run: () => Promise<T>) {
     try { return await run(); }

@@ -363,13 +363,13 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   }
 });
 
-void test('#407 verifyReceipt accepts 16 direct dispatch/planner passes with a policy minimum of 15', () => {
+void test('#407 verifyReceipt accepts 17 direct dispatch/planner passes with a policy minimum of 16', () => {
   const f = fixture();
   const observation = f.result.proofs.find(proof => proof.slot === dispatchPlannerSlot)?.observation;
   assert.ok(observation?.kind === 'tap');
-  assert.equal(observation.minimum, 15);
-  observation.tests = 16;
-  observation.directPassed = 16;
+  assert.equal(observation.minimum, 16);
+  observation.tests = 17;
+  observation.directPassed = 17;
   f.repackResult();
   assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === dispatchPlannerSlot));
 });

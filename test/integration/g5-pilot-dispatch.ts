@@ -1156,7 +1156,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
-  revisionCase?: 'material' | 'neutral') {
+  revisionCase?: 'material' | 'neutral' | 'forged') {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -2530,7 +2530,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await cli('await-claim', ...claimArgs(candidate, 'initial-pilot-claim'));
         const baseline = await history();
 
-        if (revisionCase === 'neutral') {
+        if (revisionCase === 'neutral' || revisionCase === 'forged') {
           const before = await head();
           const unchanged = { plans: await revisions(), counts: await counts(), usage: await usage(), critique: await query(
             'SELECT count(*)::int AS n FROM v2.plan_critique_entries WHERE (scope_id,goal_id)=($1,$2)', runKeys) };
@@ -2558,6 +2558,49 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await applyGrants(candidate);
           await approveCustody(restored, path, callerGrants, [{ decision, evidence: [trigger], baseReviewSignature }],
             { subject, publicKey: reviewerKey.publicKey.export({ format: 'pem', type: 'spki' }).toString() });
+          // The execution login holds the worker's `command` membership, yet it cannot record a decision.
+          const forge = (sql: Sql, decisionId: string) => sql.query(`INSERT INTO v2.replan_decisions
+            (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body,g5_control_recorded) VALUES ($1,$2,$3,$4,$5,$6,true)`,
+          [...runKeys, path.planId, approvalId, decisionId, { ...decision, decisionId, triggerDigests: [source.digest], replacementDigest: null }]);
+          const decisionSources = async () => (await query(`SELECT decision_id,g5_control_recorded FROM v2.replan_decisions
+            WHERE (scope_id,goal_id)=($1,$2) ORDER BY decision_id`, runKeys)).rows;
+          await assert.rejects(service.broker.transactions.run(service.context, { purpose: 'command', action: 'read' },
+            sql => forge(sql, 'worker-forged-base')), { code: '42501' });
+          assert.deepEqual(await decisionSources(), []);
+          const publishRows = async () => (await query(`SELECT
+            (SELECT count(*)::int FROM v2.g5_logical_publish_effects WHERE (scope_id,goal_id)=($1,$2)) AS logical,
+            (SELECT count(*)::int FROM v2.g5_publish_effect_deliveries WHERE (scope_id,goal_id)=($1,$2)) AS deliveries,
+            (SELECT count(*)::int FROM v2.g5_publish_effect_dispatches WHERE (scope_id,goal_id)=($1,$2)) AS dispatches`, runKeys)).rows;
+          const attemptPublish = async () => {
+            assert.deepEqual(await cli('await-claim', ...claimArgs(candidate, 'initial-pilot-claim')),
+              { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
+                scopeEpoch: candidate.scopeEpoch, admitted: true });
+            const exported = z.object({ manifestFile: z.string(), requestFile: z.string(), worktree: z.string() })
+              .parse(await cli('export', ...claimArgs(candidate, 'initial-pilot-claim')));
+            const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
+            assert.equal(manifest.request.planDigest, planDigest(candidate));
+            assert.equal(manifest.request.write?.baseSha, target);
+            assert.equal(manifest.workspace.baseOid, target);
+            assert.notEqual(candidate.tasks[0]!.baseRevision, target);
+            const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest',
+              ...claimArgs(candidate, 'initial-pilot-claim'), new Date(Date.now() + 5 * 60_000).toISOString()));
+            const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile);
+            const run = exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+              '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
+            { env: { ...process.env, ...hostEnv }, signal: t.signal });
+            return { run, effects: hostEnv.G5_TEST_EFFECTS };
+          };
+          if (revisionCase === 'forged') {
+            // A decision from any session other than control is stored unmarked, whatever the writer of the row claims.
+            // The export tooling still follows it, so the database writer is the boundary that refuses the base.
+            await withConnection(admin, sql => forge(sql, 'forged-base'));
+            assert.deepEqual(await decisionSources(), [{ decision_id: 'forged-base', g5_control_recorded: false }]);
+            const { run, effects } = await attemptPublish();
+            await assert.rejects(run);
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+            assert.deepEqual(await publishRows(), [{ logical: 0, deliveries: 0, dispatches: 0 }]);
+            return;
+          }
           const record = await commandFile('record-base', { ...commandsFor('record-base', before.revision), kind: 'record_replan_evidence', source });
           const apply = await commandFile('reuse-exact-base', { ...commandsFor(decision.decisionId, decision.expectedRevision),
             kind: 'apply_replan', decision, replacement: null });
@@ -2574,25 +2617,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             [{ body: trigger }]);
           assert.partialDeepStrictEqual((await query('SELECT body FROM v2.replan_decisions WHERE (scope_id,goal_id)=($1,$2)', runKeys)).rows,
             [{ body: { reason: 'outside_paths_and_contracts', previousApprovalId: approvalId, refreshedRevision: target } }]);
-          assert.deepEqual(await cli('await-claim', ...claimArgs(candidate, 'initial-pilot-claim')),
-            { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
-              scopeEpoch: candidate.scopeEpoch, admitted: true });
-          const exported = z.object({ manifestFile: z.string(), requestFile: z.string(), worktree: z.string() })
-            .parse(await cli('export', ...claimArgs(candidate, 'initial-pilot-claim')));
-          const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
-          assert.equal(manifest.request.planDigest, planDigest(candidate));
-          assert.equal(manifest.request.write?.baseSha, target);
-          assert.equal(manifest.workspace.baseOid, target);
-          // Publish on the refreshed base. The writer checks the approved action and the audited refresh.
-          assert.notEqual(candidate.tasks[0]!.baseRevision, target);
-          const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest',
-            ...claimArgs(candidate, 'initial-pilot-claim'), new Date(Date.now() + 5 * 60_000).toISOString()));
-          const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile);
-          const { stdout } = await exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
-            '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
-          { env: { ...process.env, ...hostEnv }, signal: t.signal });
-          assert.partialDeepStrictEqual(JSON.parse(stdout), { status: 'published' });
-          assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 1 });
+          // The control session recorded this decision for the command that verified the evidence.
+          assert.deepEqual(await decisionSources(), [{ decision_id: decision.decisionId, g5_control_recorded: true }]);
+          // Publish on the refreshed base. The writer checks the approved action and the recorded refresh.
+          const { run, effects } = await attemptPublish();
+          assert.partialDeepStrictEqual(JSON.parse((await run).stdout), { status: 'published' });
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1 });
           assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
             WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) ORDER BY effect_kind`, [...runKeys, candidate.path.planId])).rows,
           [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);

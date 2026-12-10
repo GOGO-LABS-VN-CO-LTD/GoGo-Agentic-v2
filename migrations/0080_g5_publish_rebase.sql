@@ -1,7 +1,44 @@
--- A neutral base refresh keeps the approved plan and action. The publish writer
--- accepts the refreshed base only from the audited decision, under its Goal lock.
+-- A neutral base refresh keeps the approved plan and action. The publish writer accepts the
+-- refreshed base only from a decision recorded by the control session, under its Goal lock.
 CREATE POLICY g5_publication_decision_read ON v2.replan_decisions FOR SELECT TO v2_owner
   USING (v2.owned(scope_id,'dispatch'));
+
+-- The execution login shares the worker's membership, so its rows prove nothing about a verified refresh.
+-- It records no replan decision at all. Every other writer gets its source stamped by the database:
+-- only the pilot control session, which runs the command that verified the evidence, is marked.
+CREATE POLICY g5_exec_decision_denied ON v2.replan_decisions AS RESTRICTIVE FOR INSERT TO v2_app
+  WITH CHECK (session_user<>'g5_exec_app');
+ALTER TABLE v2.replan_decisions ADD COLUMN g5_control_recorded boolean NOT NULL DEFAULT false;
+
+CREATE FUNCTION v2.stamp_replan_decision_source() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  -- The caller's value is discarded.
+  NEW.g5_control_recorded := false;
+  IF session_user='g5_control' THEN
+    NEW.g5_control_recorded := pg_has_role(session_user,'v2_runtime_admin','SET');
+  END IF;
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION v2.stamp_replan_decision_source() FROM PUBLIC;
+CREATE TRIGGER replan_decision_source BEFORE INSERT OR UPDATE ON v2.replan_decisions
+  FOR EACH ROW EXECUTE FUNCTION v2.stamp_replan_decision_source();
+
+-- A marked decision is the report of a replan command committed by the same actor in the same transaction.
+CREATE FUNCTION v2.check_g5_replan_decision_command() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+  IF NEW.g5_control_recorded AND NOT EXISTS (SELECT 1 FROM v2.inbox i
+      WHERE (i.scope_id,i.goal_id)=(NEW.scope_id,NEW.goal_id)
+        AND (i.actor_id,i.principal_id)=(v2.setting('actor'),v2.setting('principal'))
+        AND i.body->>'kind'='replan' AND i.body#>>'{reference,evidenceId}'=NEW.decision_id::text) THEN
+    RAISE EXCEPTION 'g5_replan_decision_command_mismatch' USING ERRCODE='23514';
+  END IF;
+  RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION v2.check_g5_replan_decision_command() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER g5_replan_decision_matches_command AFTER INSERT ON v2.replan_decisions
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION v2.check_g5_replan_decision_command();
 
 CREATE OR REPLACE FUNCTION v2.write_g5_publish_effect(target_scope text,target_goal v2.id,target_plan v2.id,target_task v2.id,
   target_run v2.id,target_action v2.id,target_attempt v2.id,target_request v2.id,local_intent v2.digest,head_sha text,bound_request jsonb,publish_target jsonb,
@@ -68,10 +105,12 @@ BEGIN
           AND v2.g5_canonical_digest(jsonb_build_object('repositoryId',publish_target->'repositoryId',
             'file',publish_write->'file','baseSha',task->'baseRevision','baseRef',publish_write->'baseRef',
             'headPrefix','refs/heads/g5/'))=approved_input
-          -- The write keeps that base, or uses the base of the latest audited neutral refresh of this task.
+          -- The write keeps that base, or uses the base of the latest neutral refresh of this task
+          -- that the control session recorded. A decision from any other source cannot move the base.
           AND (task->>'baseRevision'=publish_write->>'baseSha'
             OR publish_write->>'baseSha'=(SELECT d.body->>'refreshedRevision' FROM v2.replan_decisions d
               WHERE (d.scope_id,d.goal_id,d.plan_id)=(target_scope,target_goal,target_plan)
+                AND d.g5_control_recorded
                 AND d.body->>'impact'='neutral' AND d.body ? 'triggerDigests'
                 AND (d.body->'affectedTaskIds') ? target_task::text
               ORDER BY (d.body->>'expectedRevision')::bigint DESC LIMIT 1))

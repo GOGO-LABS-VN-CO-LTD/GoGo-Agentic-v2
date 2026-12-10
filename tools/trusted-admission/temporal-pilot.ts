@@ -11,6 +11,7 @@ const dispatchPlannerCases = [
   '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
   '#383 G5 material revision preserves the logical run and requires fresh approval',
   '#383 G5 unrelated base movement preserves the approved revision',
+  '#383 G5 forged base refresh cannot move the publish base',
   'F-06 G5 exported manifest denies out-of-scope workload changes',
   'G5 worker proof is denied on an upgraded deployment before explicit commission',
   ...[

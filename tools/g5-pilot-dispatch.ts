@@ -32,7 +32,7 @@ import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
 import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
-import { requireReplanReconciliation, verifiedBase } from '../src/persistence/replan.ts';
+import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
@@ -547,10 +547,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   async function requireCurrentBase(plan: PlanVersion) {
     const carried = new Set(plan.planning.replan?.carried.map(proof => proof.path.taskId));
-    const outdated = plan.tasks.filter(task => !carried.has(task.path.taskId) && task.baseRevision !== workspace.baseOid);
-    if (!outdated.length) return;
     await db.run(principal.context, commandRead, async sql => {
-      for (const task of outdated) requirePilot(await verifiedBase(sql, plan.path, task.path.taskId) === workspace.baseOid, 'sandbox_base_moved');
+      for (const task of plan.tasks) {
+        if (!carried.has(task.path.taskId)) {
+          requirePilot(await g5EffectiveBase(sql, task) === workspace.baseOid, 'g5_unverified_base_refresh');
+        }
+      }
     });
   }
 

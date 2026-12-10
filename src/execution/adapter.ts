@@ -15,7 +15,7 @@ import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { ProviderSlots } from '../launcher/slots.ts';
 import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
-import { verifiedBase } from '../persistence/replan.ts';
+import { g5EffectiveBase } from '../persistence/replan.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
 import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
@@ -27,7 +27,7 @@ import { approvedPublishInput, SandboxPublisher } from './internal/publisher.ts'
 import type { PublishConnection, PublishTarget } from './internal/publisher.ts';
 import { InventoryStopAuthority, SavedWorkStore } from './internal/saved-work.ts';
 import { WorkspaceLeaseCoordinator } from './internal/workspace-leases.ts';
-import { assertCleanWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema, worktreeGitLink } from './internal/worktrees.ts';
+import { assertCleanWorktree, inspectRepository, TrustedWorkspaceRegistry, WorkspaceBindingSchema, worktreeGitLink } from './internal/worktrees.ts';
 import type { WorkspaceManifestEntry } from './internal/worktrees.ts';
 import { denyExecutionPolicy, withAdmission, WorkflowProjectionLag } from './policy.ts';
 import type { Admission, ExecutionPolicyPort } from './policy.ts';
@@ -183,17 +183,22 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         path.planId, expected.scopeEpoch)) fail();
       const { plan, owner } = await loadPlan(sql, context, path, head);
       const task = plan.tasks.find(item => item.path.taskId === path.taskId);
-      const approvedWrite = task ? { ...write, baseSha: task.baseRevision } : write;
-      if (!task || ['high', 'critical'].some(risk => plan.risk === risk || task.risk === risk)
+      if (!task) return fail();
+      const base = await g5EffectiveBase(sql, task);
+      if (base !== bound.baseOid || mode === 'lease'
+          && inspectRepository(registry.authorizeFor(path.scope, bound).worktreeRoot, bound.canonicalRef).baseOid !== base) {
+        throw new PolicyProofDenied('g5_unverified_base_refresh');
+      }
+      const approvedWrite = { ...write, baseSha: task.baseRevision };
+      if (['high', 'critical'].some(risk => plan.risk === risk || task.risk === risk)
           || task.repositoryId !== bound.repositoryId
-          || (task.baseRevision !== write.baseSha && (await verifiedBase(sql, path, path.taskId)) !== write.baseSha)
           || canonicalDigest(task.allowedPaths) !== bound.allowedPathsDigest || planDigest(plan) !== expected.planDigest
           || plan.scopeEpoch !== expected.scopeEpoch
           || !plan.planning?.repositories.some(repo => repo.repositoryId === bound.repositoryId
             && repo.installationId === String(target.installationId))
           || (await sql.query('SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)',
             [scope, path.goalId, path.planId, path.taskId])).rowCount) fail();
-      const publishAction = task?.allowedActions.find(action => action.argumentsDigest === sandboxPublishArguments(approvedWrite, target.repositoryId)
+      const publishAction = task.allowedActions.find(action => action.argumentsDigest === sandboxPublishArguments(approvedWrite, target.repositoryId)
         && action.capability.action === 'dispatch' && action.capability.purpose === 'execution'
         && action.capability.resource.kind === 'repository' && action.capability.resource.resourceId === bound.repositoryId
         && sameScope(action.capability.resource.scope, path.scope) && !action.capability.exportAllowed);
@@ -280,7 +285,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           return effect(admission);
         }, () => currentApproval(context)) };
       } catch (error) {
-        if (error instanceof PolicyDenied) return { admitted: false, reason: 'approval_required' };
+        if (error instanceof PolicyDenied) return { admitted: false, reason: error.code === 'g5_unverified_base_refresh'
+          ? error.code : 'approval_required' };
         if (error instanceof WorkflowProjectionLag) return { admitted: false, reason: 'workflow_projection_lag' };
         throw error;
       }
@@ -381,10 +387,10 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           epoch: bound.leaseEpoch, scopeEpoch: expected.scopeEpoch, state: 'held', acquiredAt: new Date(now).toISOString(),
           expiresAt: new Date(now + timeoutMs).toISOString() } }, async sql => {
         await assertNotCancelled(sql);
+        await currentApprovalIn(sql, context, 'lease');
         registry.bindingFor(path.scope, bound);
         gitLink = worktreeGitLink(root);
         assertCleanWorktree(root, write.baseSha);
-        await currentApprovalIn(sql, context, 'lease');
       }, expected.attemptId).catch((error: unknown) => {
         if (error instanceof AttemptCancelled) return { kind: 'cancelled' } as const;
         throw error;

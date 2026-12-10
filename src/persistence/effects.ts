@@ -1,7 +1,7 @@
 import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { z } from 'zod';
 import { apiReserveMicros } from './benchmark.ts';
-import { requireReplanReconciliation, verifiedBase } from './replan.ts';
+import { g5EffectiveBase, requireReplanReconciliation, verifiedBase } from './replan.ts';
 import type { PlanVersion } from '../contracts/domain.ts';
 import { requireEffect, EffectAuthoritySchema } from '../contracts/admission.ts';
 import type { EffectAuthority } from '../contracts/admission.ts';
@@ -366,7 +366,7 @@ export class Effects {
     if ((await sql.query(`SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)`,
       keys.slice(0, 4))).rowCount) return deny('superseded_task_fenced');
     const row = (await sql.query(`SELECT i.body AS intent,i.invocation_id,e.body AS execution,l.body AS lease,b.body AS isolation,
-      l.epoch AS lease_epoch,l.state AS lease_state,l.expires_at AS lease_expiry
+      l.epoch AS lease_epoch,l.state AS lease_state,l.expires_at AS lease_expiry,to_jsonb(l)->>'launch_intent' IS NOT NULL AS g5_launch
       FROM v2.action_intents i JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
       JOIN v2.leases l ON (l.scope_id,l.goal_id,l.plan_id,l.task_id,l.run_id,l.lease_id) =
         (i.scope_id,i.goal_id,i.plan_id,i.task_id,i.run_id,e.body#>>'{isolation,leaseId}')
@@ -440,7 +440,17 @@ export class Effects {
       grants: { ...facts.grants, now: policyTime }, live, approval, taskApproval, recordedIntent: checkedIntent, execution, lease, isolation,
       registeredTool, admissionOpen: state.head.admission_open, budgetReserved: true,
     });
-    const refresh = state.prePlan ? undefined : await verifiedBase(sql, intent.path, intent.path.taskId);
+    const task = live.plan.tasks.find(item => item.path.taskId === intent.path.taskId);
+    let refresh: string | undefined;
+    if (!state.prePlan) {
+      // Only the sandbox adapter binds the execution lease to a launch intent.
+      if (row.g5_launch === true && task) {
+        refresh = await g5EffectiveBase(sql, task);
+        if (refresh !== authority.currentRepositoryRevision) return deny('g5_unverified_base_refresh');
+      } else {
+        refresh = await verifiedBase(sql, intent.path, intent.path.taskId);
+      }
+    }
     requireEffect(context, intent, args, authority, reasoning?.prePlan === true, refresh);
     if (!state.prePlan) await requirePlanCritique(sql, context, live.plan, review);
     const findGrant = (id: string) => authority.grants.grants.find(g => g.grantId === id);

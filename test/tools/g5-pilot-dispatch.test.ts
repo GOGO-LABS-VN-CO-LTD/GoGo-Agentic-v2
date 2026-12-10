@@ -525,7 +525,9 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
     '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
   const next = git('commit-tree', baseSha + '^{tree}', '-p', baseSha, '-m', 'Advance verified fixture main');
   git('update-ref', write.baseRef, next, baseSha);
-  t.after(() => { git('update-ref', write.baseRef, baseSha, next); });
+  t.after(() => { if (git('rev-parse', write.baseRef) === next) git('update-ref', write.baseRef, baseSha, next); });
+  pilot.verifyBase(next, false);
+  await assert.rejects(pilot.attemptFor('neutral-export', 'export'), blocked('g5_unverified_base_refresh'));
   pilot.verifyBase(next);
   await pilot.claim('neutral-export');
   const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor('neutral-export', 'export'));
@@ -533,6 +535,8 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
   assert.equal(manifest.request.planDigest, planDigest(plan));
   assert.equal(manifest.request.write?.baseSha, next);
   assert.equal(manifest.workspace.baseOid, next);
+  git('update-ref', write.baseRef, baseSha, next);
+  await assert.rejects(pilot.attemptFor('neutral-export', 'export'), blocked('g5_unverified_base_refresh'));
 });
 
 function successorPlans() {
@@ -624,7 +628,7 @@ void test('receipt and reconcile still check stored evidence after main advances
     await assert.rejects(pilot.attempt(verb), blocked('inventory_stop_receipt'));
   }
   for (const verb of ['export', 'attest']) {
-    await assert.rejects(pilot.attempt(verb), blocked('sandbox_base_moved'));
+    await assert.rejects(pilot.attempt(verb), blocked('g5_unverified_base_refresh'));
   }
 });
 

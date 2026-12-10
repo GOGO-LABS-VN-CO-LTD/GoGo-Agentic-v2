@@ -10,6 +10,7 @@ import { canonicalDigest } from '../../contracts/digests.ts';
 import { sandboxPublishArguments, StopResultSchema } from '../../contracts/execution.ts';
 import type { ExecutionRequest, ExecutionWrite, StopResult } from '../../contracts/execution.ts';
 import { dispatchResponse } from '../../persistence/effects.ts';
+import { g5PublishVerified } from '../../persistence/g5-verification.ts';
 import { PolicyDenied } from '../../persistence/policy.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
 import type { Sql } from '../../persistence/postgres.ts';
@@ -76,6 +77,8 @@ class PublishDenied extends Error {
 
 const finished = Object.freeze({ status: 'blocked', reason: 'execution_attempt_finished' } as const);
 const recoveryRequired = Object.freeze({ status: 'blocked', reason: 'publish_recovery_required' } as const);
+
+class PublishVerificationRequired extends Error {}
 
 class PublishReadUnavailable extends Error {
   constructor(cause: unknown) { super('publish_readback_unavailable', { cause }); }
@@ -606,6 +609,17 @@ export class SandboxPublisher {
         }
         const saved = store.read(binding, attemptId);
         store.assertEvidence(binding, saved.evidenceRef, current.stop);
+        await assertApproval(sql);
+        if (input.logical) {
+          const commit = execFileSync('git', ['--no-replace-objects', '-C', current.root,
+            'cat-file', 'commit', current.sha], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+          const headers = commit.slice(0, commit.indexOf('\n\n')).split('\n');
+          const parents = headers.filter(line => line.startsWith('parent '));
+          if (parents.length !== 1 || parents[0] !== 'parent ' + write.baseSha) throw new PublishDenied('publish_base_changed');
+          if (!await g5PublishVerified(sql, path, input.logical.request.planDigest, current.sha)) {
+            throw new PublishVerificationRequired();
+          }
+        }
         if (cancellation && !logical) {
           const marker = await sql.query(`INSERT INTO v2.g5_publish_dispatches
             (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) VALUES ($1,$2,$3,$4,$5,$6,$7)
@@ -613,7 +627,6 @@ export class SandboxPublisher {
           // A PostgreSQL-only marker from an interrupted older dispatcher permits readback only.
           if (marker.rowCount !== 1 && !latest.pushDispatched) return false;
         }
-        await assertApproval(sql);
         await guard.assertHeld();
         if (logical && !await writeEffect(sql, step, current.sha, true)) return false;
         // A failed PostgreSQL commit burns the SQLite marker. Only a successful commit authorizes I/O.
@@ -653,6 +666,7 @@ export class SandboxPublisher {
       return observation.result ? saveReceipt(observation.result, current, 'dispatch') : recoveryRequired;
     } catch (error) {
       if (error instanceof AttemptCancelled) return finishCancellation();
+      if (error instanceof PublishVerificationRequired) return { status: 'blocked', reason: 'g5_publish_verification_required' };
       if (error instanceof PublishReadUnavailable) {
         if (recoverRead(error)) return recoveryRequired;
         throw error.cause;

@@ -14,7 +14,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
-import { WorkflowClient, WorkflowNotFoundError } from '@temporalio/client';
+import { TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
@@ -990,6 +990,28 @@ void test('#422 finalize never adopts an open workflow from another lineage', as
   assert.deepEqual(await pilot.finalize(), { status: 'completed', sequence: 4 });
   assert.equal(start.mock.callCount(), 0);
 });
+
+for (const status of ['TERMINATED', 'FAILED', 'TIMED_OUT', 'CANCELLED'] as const) {
+  void test('#422 finalize blocks a completed projection whose Temporal run closed as ' + status, async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.mockFinalizeControl();
+    const runId = '11111111-1111-4111-8111-111111111111';
+    pilot.finishGoal('completed', runId);
+    let open = false;
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
+      describe: () => Promise.resolve({ runId, status: { name: open ? 'RUNNING' : status } }),
+      result: () => Promise.reject(new WorkflowFailedError(status, new TerminatedFailure(status), 'NON_RETRYABLE_FAILURE')),
+    }));
+    t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+    const start = t.mock.method(Worker, 'create', () => Promise.resolve({ runUntil: <T>(work: () => Promise<T>) => work() }));
+    await assert.rejects(pilot.finalize(), blocked('terminal_workflow_abnormal'));
+    assert.equal(start.mock.callCount(), 0);
+    // The waiter that watched the same run close reports the same verdict.
+    open = true;
+    await assert.rejects(pilot.finalize(), blocked('terminal_workflow_abnormal'));
+    assert.equal(start.mock.callCount(), 1);
+  });
+}
 
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {
   void test('#384 await-claim refuses a ' + phase + ' Goal without waiting for admission', async t => {

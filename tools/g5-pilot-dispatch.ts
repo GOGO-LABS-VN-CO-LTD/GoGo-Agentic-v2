@@ -2,7 +2,7 @@ import { runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, Connection, WorkflowNotFoundError } from '@temporalio/client';
+import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, planBytes, planDigest } from '../src/contracts/digests.ts';
 import { GoalStateSchema } from '../src/contracts/domain.ts';
@@ -1062,7 +1062,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           if (error instanceof PilotBlocked && error.cause instanceof WorkflowNotFoundError) return undefined;
           throw error;
         });
-        if (workflow?.status.name !== 'RUNNING') return result;
+        if (!workflow || workflow.status.name === 'COMPLETED') return result;
+        // A run that Temporal closed any other way never recorded this completion.
+        requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_abnormal');
         // Resume the run that wrote this projection. A different open run is never adopted.
         const runId = z.uuid().parse(workflow.runId);
         const firstRunId = runId === lineage ? runId
@@ -1071,7 +1073,10 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
               namespace: settings.namespace, execution: { workflowId, runId }, maximumPageSize: 1,
             }))).history?.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
         requirePilot(lineage && firstRunId === lineage, 'terminal_workflow_pending');
-        const close = () => beforeDeadline(() => client.workflow.getHandle(workflowId, runId).result());
+        const close = () => beforeDeadline(() => client.workflow.getHandle(workflowId, runId).result()).catch((error: unknown) => {
+          if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
+          throw error;
+        });
         await (polling ? close() : control(close));
         return result;
       };

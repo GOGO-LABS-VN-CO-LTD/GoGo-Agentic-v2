@@ -1,0 +1,10 @@
+name: Trusted admission master push signal
+on:
+  push:
+    branches: [master]
+permissions: {}
+jobs:
+  signal:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'

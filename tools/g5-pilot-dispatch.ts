@@ -789,8 +789,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       return await poller.runUntil(run);
     } finally { await native.close(); }
   }
-  async function waitFor<T>(work: () => Promise<T | null>, reason: string) {
-    const deadline = Date.now() + 35_000;
+  async function waitFor<T>(work: () => Promise<T | null>, reason: string, deadline = Date.now() + 35_000) {
     while (Date.now() < deadline) {
       const value = await work();
       if (value !== null) return value;
@@ -1041,6 +1040,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const terminalResult = (head: Awaited<ReturnType<typeof readHead>>) =>
         ['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? '')
           ? { status: head.workflow_phase, sequence: head.workflow_sequence } : null;
+      const finishProjected = async <T extends { status: string | null | undefined }>(result: T, deadline: number, polling: boolean) => {
+        if (verb !== 'finalize' || result.status !== 'completed') return result;
+        const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
+        const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
+          () => connection.withDeadline(deadline, work));
+        const workflow = await beforeDeadline(() => client.workflow.getHandle(workflowId).describe());
+        if (workflow.status.name === 'COMPLETED') return result;
+        requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_pending');
+        // A committed projection can outlive the worker that still owes Temporal its activity result.
+        const handle = client.workflow.getHandle(workflowId, workflow.runId, { followRuns: false });
+        const finish = () => beforeDeadline(() => handle.result());
+        if (polling) await finish();
+        else await control(finish);
+        return result;
+      };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.
       const afterMissingProof = async (sequence: number) => {
         const current = await readHead();
@@ -1051,16 +1065,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       };
       const initial = await readHead();
       const projected = terminalResult(initial);
-      if (projected) return projected;
+      if (projected) return await finishProjected(projected, Date.now() + 35_000, false);
       const disposition = (phase: string | null | undefined) => phase === 'cancelling' ? 'finish_cancel'
         : verb === 'abandon' ? 'abandon' : 'complete';
       if (!initial.workflow_terminal_pending && initial.sequence === initial.workflow_sequence
           && !await lifecycleEvidence(disposition(initial.workflow_phase))) {
         const result = await afterMissingProof(initial.sequence);
-        if (result) return result;
+        if (result) return await finishProjected(result, Date.now() + 35_000, false);
       }
       await permitted('temporal_frontend', () => connection.ensureConnected());
-      return await control(() => waitFor(async () => {
+      const advance = async () => {
         const head = await readHead();
         const projected = terminalResult(head);
         if (projected) return projected;
@@ -1085,7 +1099,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           if (!['revision_conflict', 'goal_terminal', 'command_id_conflict'].includes(error.message)) throw error;
         }
         return null;
-      }, 'terminal_projection_pending'));
+      };
+      return await control(async () => {
+        const deadline = Date.now() + 35_000;
+        const result = await waitFor(advance, 'terminal_projection_pending', deadline);
+        return finishProjected(result, deadline, true);
+      });
     }
     await permitted('temporal_frontend', () => connection.ensureConnected());
     if (verb === 'renew') {

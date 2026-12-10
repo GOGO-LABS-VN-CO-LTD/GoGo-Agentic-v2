@@ -14,6 +14,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
+import { WorkflowClient } from '@temporalio/client';
+import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
@@ -901,6 +903,40 @@ void test('F-01 blocks admission when repository dispatch is revoked between cla
 void test('#420 concurrent abandon replays the projected sequence when the worker reads terminal evidence', async t => {
   const pilot = fixture(t, 'ordered');
   assert.deepEqual(await pilot.abandonDuringProofRead(), { status: 'abandoned', sequence: 4 });
+});
+
+void test('#422 finalize replays a completed projection with an outstanding Temporal completion', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.finishGoal('completed');
+  const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  const runId = '11111111-1111-4111-8111-111111111111';
+  let closed = false;
+  let polling = false;
+  const describe = t.mock.fn(() => Promise.resolve({ runId, status: { name: closed ? 'COMPLETED' : 'RUNNING' } }));
+  const result = t.mock.fn(() => {
+    assert.ok(polling, 'the original workflow needs a poller after SQL projection');
+    closed = true;
+    return Promise.resolve();
+  });
+  t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string, run?: string) => {
+    assert.equal(id, workflowId);
+    if (run !== undefined) assert.equal(run, runId);
+    return { describe, result };
+  });
+  t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+  const start = t.mock.method(Worker, 'create', () => Promise.resolve({
+    async runUntil<T>(work: () => Promise<T>) {
+      polling = true;
+      try { return await work(); }
+      finally { polling = false; }
+    },
+  }));
+  const terminal = { status: 'completed', sequence: 4 };
+  assert.deepEqual(await pilot.finalize(), terminal);
+  assert.ok(closed, 'finalize returned while the original Temporal workflow was still RUNNING');
+  assert.deepEqual(await pilot.finalize(), terminal);
+  assert.equal(result.mock.callCount(), 1);
+  assert.equal(start.mock.callCount(), 1);
 });
 
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {

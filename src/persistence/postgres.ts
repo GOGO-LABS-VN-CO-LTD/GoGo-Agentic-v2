@@ -604,6 +604,21 @@ const registryRecoveryCuts = {
     ['0077_g5_dml_authority.sql', '765780311332e990a161b6b5510d1ebe9a869181bd43e42c2f48810a071bc2f7']]), failure: 'recovery_077' },
 } as const;
 
+// Issue #424: callers derive registry slices instead of re-typing migration names per change.
+export type RecoveryRelease = keyof typeof registryRecoveryCuts;
+export const latestRecoveryRelease = Object.keys(registryRecoveryCuts).at(-1) as RecoveryRelease;
+export function migrationsFrom(first: (typeof migrations)[number]): readonly string[] {
+  const index = migrations.indexOf(first);
+  if (index < 0) throw new Error(`unknown migration ${first}`);
+  return migrations.slice(index);
+}
+/** Read-only view of the registry for tools/check-migrations.ts. */
+export const migrationRegistry = {
+  migrations,
+  cuts: Object.entries(registryRecoveryCuts).map(([release, cut]) => ({ release, names: cut.names,
+    manifest: cut.manifest })),
+} as const;
+
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';
 
 async function readMigration(name: string) {

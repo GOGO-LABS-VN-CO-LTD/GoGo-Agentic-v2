@@ -78,7 +78,7 @@ void test('#290 stop authority forces RLS and scopes key access by environment',
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql')), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0077_g5_dml_authority.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',

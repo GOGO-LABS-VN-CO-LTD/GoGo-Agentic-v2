@@ -144,7 +144,7 @@ export function registryInvariantViolations(registry: readonly InvariantRow[]): 
 }
 if (registryInvariantViolations(OPERATION_REGISTRY).length > 0) throw new Error('invalid_operation_registry');
 const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
-  create_goal: 'goal.create', publish_plan: 'plan.publish',
+  renew_run_authorization: 'goal.control.owner', create_goal: 'goal.create', publish_plan: 'plan.publish',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
   resolve_replan_exhaustion: 'replan.resolve_exhaustion', apply_replan: 'replan.apply',
   record_replan_evidence: 'replan.record_evidence', admit_plan: 'plan.admit', checkpoint: 'reasoning.checkpoint',

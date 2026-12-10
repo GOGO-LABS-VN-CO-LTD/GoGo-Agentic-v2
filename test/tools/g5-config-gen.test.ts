@@ -3,33 +3,36 @@ import { execFile, spawnSync } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { decide, OPERATION_REGISTRY, OperationSchema, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
-import type { PolicyAuthority } from '../../src/contracts/policy.ts';
+import type { PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
 import { decodeBrainInventory, encodeBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import { checkStaticConfigPair } from '../../tools/g5-preflight.ts';
 import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
-import { hash, session } from '../contracts/fixtures.ts';
+import { grant, grantRef, hash, session } from '../contracts/fixtures.ts';
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
 const environmentId = 'g5-macmini-pilot';
 const scope = { version: 1, kind: 'organization', organizationId: 'gogo-labs', workspaceId: 'agentic-v2', productId: 'g5-sandbox' };
 const operations = [
-  ['goal.create', 'cli', 'owner', 'planning', ['goal']],
-  ['goal.read', 'cli', 'owner', 'owner-review', ['goal']],
-  ['goal.control.owner', 'cli', 'owner', 'execution', ['goal']],
-  ['plan.publish', 'worker', 'service', 'planning', ['plan']],
-  ['plan.admit', 'worker', 'service', 'execution', ['approval']],
-  ['owner_review.open', 'cli', 'owner', 'owner-review', ['approval']],
-  ['owner_review.respond', 'cli', 'owner', 'owner-review', ['approval']],
-  ['effect.dispatch', 'worker', 'service', 'execution', ['repository']],
-  ['agent.use', 'worker', 'service', 'execution', ['agent']],
-  ['grant.revoke', 'cli', 'owner', 'access-control', ['agent', 'repository']],
-  ['grant.issue_root', 'cli', 'owner', 'access-control', ['agent', 'repository']],
+  ['goal.create', ['cli'], ['owner'], 'planning', ['goal']],
+  ['goal.read', ['cli'], ['owner'], 'owner-review', ['goal']],
+  ['goal.control.owner', ['cli'], ['owner'], 'execution', ['goal']],
+  ['plan.publish', ['worker'], ['service'], 'planning', ['plan']],
+  ['plan.admit', ['worker'], ['service'], 'execution', ['approval']],
+  ['owner_review.open', ['cli'], ['owner'], 'owner-review', ['approval']],
+  ['owner_review.respond', ['cli'], ['owner'], 'owner-review', ['approval']],
+  ['effect.dispatch', ['worker'], ['service'], 'execution', ['repository']],
+  ['effect.preplan_read', ['worker'], ['service'], 'reason', ['tool']],
+  ['evidence.read', ['cli', 'worker'], ['owner', 'service'], 'reason', ['brain']],
+  ['evidence.export', ['cli', 'worker'], ['owner', 'service'], 'verify', ['brain']],
+  ['agent.use', ['worker'], ['service'], 'execution', ['agent']],
+  ['grant.revoke', ['cli'], ['owner'], 'access-control', ['agent', 'repository']],
+  ['grant.issue_root', ['cli'], ['owner'], 'access-control', ['agent', 'repository']],
 ] as const;
 
 function decisions(root: string) {
@@ -103,11 +106,12 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
   assert.equal(pilot.githubReadbackTokenFile, chosen.githubReadbackTokenFile);
   assert.equal(commission.githubReadbackTokenFile, undefined);
   assert.equal(doctor.githubReadbackTokenFile, undefined);
-  const expectedPolicy = operations.map(([operationId, channel, role, purpose, resourceKinds]) => ({
-    ...OPERATION_REGISTRY.find(row => row.operationId === operationId)!, channels: [channel], roles: [role],
-    purposes: [purpose], resourceKinds,
+  const expectedPolicy = operations.map(([operationId, channels, roles, purpose, resourceKinds]) => ({
+    ...OPERATION_REGISTRY.find(row => row.operationId === operationId)!, channels, roles,
+    purposes: [purpose], resourceKinds, sharedRead: false,
   }));
   const policyDigest = rolePolicyDigest(commission.rolePolicy);
+  assert.equal(policyDigest, '49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f');
   for (const config of [commission, doctor, pilot]) {
     assert.deepEqual(config.scope, scope);
     assert.equal(config.environmentId, environmentId);
@@ -131,6 +135,7 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
       });
     }
   }
+  t.diagnostic(`commission.json, doctor.json, pilot.json, owner-claims.json, worker-claims.json policyDigest=${policyDigest}`);
   const { app, doctor: doctorDsn, control, recovery, provision } = chosen.database;
   assert.deepEqual(commission.database, chosen.database);
   assert.deepEqual(doctor.database, { app, doctor: doctorDsn });
@@ -198,6 +203,155 @@ void test('the generated pilot policy authorizes Owner revocation of both builde
         purpose: 'access-control', correlationId: commandId,
       }, authority, { kind: 'policy_mutation', commandId });
       assert.equal(decision.outcome, 'allow', decision.code);
+    });
+  }
+});
+
+async function pilotPlanningScenarios(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-planning-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, result.stderr);
+  const readJson = async (name: string): Promise<unknown> => JSON.parse(await readFile(join(destination, name), 'utf8'));
+  const pilot = configSchema.parse(await readJson('pilot.json'));
+  const accounts = {
+    owner: { role: 'owner', channel: 'cli', claims: await readJson('owner-claims.json') },
+    worker: { role: 'service', channel: 'worker', claims: await readJson('worker-claims.json') },
+  } as const;
+  const { environmentId, policyDigest, rolePolicy, scope } = pilot;
+  assert.ok(pilot.dispatch);
+  const { createdAt, grantExpiresAt } = pilot.dispatch;
+  const path = { scope, goalId: 'g5-pilot-goal', planId: 'g5-pilot-plan' };
+  const taskId = 'g5-pilot-task';
+
+  function scenario(grantName: string, caller: keyof typeof accounts,
+    operation: 'effect.preplan_read' | 'evidence.read' | 'evidence.export',
+    resource: PolicyRequest['resource'], purpose: 'reason' | 'verify',
+    phase?: { phase: 'plan'; role: 'synthesis' } | { phase: 'critique'; role: 'challenger' },
+    channel = accounts[caller].channel) {
+    const { role, claims } = accounts[caller];
+    assert.ok(claims && typeof claims === 'object' && 'sessionId' in claims && typeof claims.sessionId === 'string');
+    const { sessionId } = claims;
+    const { subject, epoch: scopeEpoch } = pilot.identities[caller];
+    const context = createTrustedAdapter(() => ({
+      ...session(subject, scope, role), channel, scopeEpoch, sessionId,
+    }), scope)(null);
+    const registryRow = OperationSchema.parse(OPERATION_REGISTRY.find(row => row.operationId === operation));
+    const permission = {
+      ...grant(subject, {
+        version: 1, capabilityId: phase ? resource.resourceId : grantName,
+        resource, action: registryRow.action, purpose, exportAllowed: Boolean(phase) || operation === 'evidence.export',
+      }, grantName, scope),
+      grantor: pilot.identities.owner.subject, issuedAt: createdAt, expiresAt: grantExpiresAt, policyVersion: rolePolicy.policyId,
+    };
+    const authority: PolicyAuthority = {
+      version: 1, now: createdAt, channel, environmentId, rolePolicy, registryRow,
+      epoch: { version: 1, scopeEpoch, denyWatermark: 0, denyHead: hash, environmentId, rolePolicyDigest: policyDigest },
+      membership: { principal: context.principal, active: true, scopeEpoch, purposes: ['reason', 'verify'],
+        privileges: channel === 'worker' ? ['dispatch', 'read', 'export'] : ['read', 'export'] },
+      grants: { version: 1, now: createdAt, policyVersion: rolePolicy.policyId, denyWatermark: 0,
+        replayedDenyWatermark: 0, grants: [permission], revokedGrantIds: [] },
+      ...(phase && { approval: { kind: 'pilot_preplan', path, taskId, scopeEpoch, revision: 1, envelopeDigest: hash, ...phase } }),
+    };
+    const request: PolicyRequest = {
+      version: 1, operation, resource, purpose, grant: grantRef(permission.grantId), correlationId: grantName,
+      ...(phase && { approval: { path, taskId, planDigest: hash }, expectedRevision: 1 }),
+    };
+    const binding = phase ? { kind: 'attempt', attemptId: grantName, leaseId: 'pilot-lease', leaseEpoch: 1 } : { kind: 'read' };
+    return { request, authority, permission, evaluate: (input = request, facts = authority) => decide(context, input, facts, binding) };
+  }
+
+  const plannerTool = { scope, kind: 'tool', resourceId: 'reasoning-launcher-openrouter' } as const;
+  const criticTool = { ...plannerTool, resourceId: 'reasoning-launcher-claude' };
+  const brain = { scope, kind: 'brain', resourceId: 'g5-pilot-planning' } as const;
+  const plan = { phase: 'plan', role: 'synthesis' } as const;
+  const critique = { phase: 'critique', role: 'challenger' } as const;
+  return {
+    policyDigest, scope,
+    planner: scenario('effect.preplan_read', 'worker', 'effect.preplan_read', plannerTool, 'reason', plan),
+    critic: scenario('criticPreplanRead', 'worker', 'effect.preplan_read', criticTool, 'reason', critique),
+    workerRead: scenario('evidence.read', 'worker', 'evidence.read', brain, 'reason'),
+    ownerRead: scenario('ownerEvidenceRead', 'owner', 'evidence.read', brain, 'reason'),
+    workerExport: scenario('evidence.export', 'worker', 'evidence.export', brain, 'verify'),
+    ownerExport: scenario('ownerEvidenceExport', 'owner', 'evidence.export', brain, 'verify'),
+    ownerLauncher: (channel: 'cli' | 'worker') =>
+      scenario('effect.preplan_read', 'owner', 'effect.preplan_read', plannerTool, 'reason', plan, channel),
+  };
+}
+
+void test('the generated pilot policy allows the six planning grants', async t => {
+  const { policyDigest, planner, critic, workerRead, ownerRead, workerExport, ownerExport } = await pilotPlanningScenarios(t);
+  t.diagnostic(`pilot.json policyDigest=${policyDigest}`);
+  for (const caller of [planner, critic, workerRead, ownerRead, workerExport, ownerExport]) {
+    await t.test(caller.permission.grantId, subtest => {
+      const { outcome, code } = caller.evaluate();
+      subtest.diagnostic(`decide() => ${outcome} / ${code}`);
+      assert.deepEqual({ outcome, code }, { outcome: 'allow', code: 'allow' });
+    });
+  }
+});
+
+void test('the generated pilot policy denies planning requests outside their grants', async t => {
+  const { scope, planner, critic, workerRead, ownerRead, workerExport, ownerLauncher } = await pilotPlanningScenarios(t);
+  const preplanRead = planner.request;
+  const preplanRegistryRow = planner.authority.registryRow;
+  assert.ok(preplanRegistryRow);
+  const read = workerRead.request;
+  const exportRequest = workerExport.request;
+  const exported = workerExport.permission;
+  for (const [label, code, evaluate] of [
+    ['Owner calls launcher on CLI', 'channel_not_allowed', () => ownerLauncher('cli').evaluate()],
+    ['pilot preplan read excludes Owner on the registry-allowed worker channel', 'role_not_allowed', () => {
+      assert.ok(preplanRegistryRow.roles.includes('owner'));
+      assert.ok(preplanRegistryRow.channels.includes('worker'));
+      return ownerLauncher('worker').evaluate();
+    }],
+    ['pilot preplan read excludes repository resources', 'cross_scope_resource', () => {
+      assert.ok(preplanRegistryRow.resourceKinds.includes('repository'));
+      return planner.evaluate({
+        ...preplanRead, resource: { ...preplanRead.resource, kind: 'repository', resourceId: hash },
+      });
+    }],
+    ['pilot preplan read excludes the verify purpose', 'role_not_allowed', () => {
+      assert.ok(preplanRegistryRow.purposes.includes('verify'));
+      return planner.evaluate({ ...preplanRead, purpose: 'verify' });
+    }],
+    ['wrong read purpose', 'role_not_allowed', () => workerRead.evaluate({ ...read, purpose: 'verify' })],
+    ['wrong resource kind', 'cross_scope_resource',
+      () => workerRead.evaluate({ ...read, resource: { ...read.resource, kind: 'source' } })],
+    ['wrong resource ID', 'grant_subject_action_resource_mismatch',
+      () => workerRead.evaluate({ ...read, resource: { ...read.resource, resourceId: 'another-brain' } })],
+    ['another Product scope', 'cross_scope_resource', () => workerRead.evaluate({
+      ...read, resource: { ...read.resource, scope: { ...scope, productId: 'another-product' } },
+    })],
+    ['pilot evidence export excludes another Product scope', 'cross_scope_resource', () => {
+      assert.equal(workerExport.authority.registryRow?.sharedRead, true);
+      return workerExport.evaluate({
+        ...exportRequest, resource: { ...exportRequest.resource, scope: { ...scope, productId: 'another-product' } },
+      });
+    }],
+    ['Owner presents worker grant', 'grant_subject_action_resource_mismatch', () => ownerRead.evaluate(
+      { ...ownerRead.request, grant: read.grant },
+      { ...ownerRead.authority, grants: { ...ownerRead.authority.grants, grants: [workerRead.permission] } })],
+    ['worker presents Owner grant', 'grant_subject_action_resource_mismatch', () => workerRead.evaluate(
+      { ...read, grant: ownerRead.request.grant },
+      { ...workerRead.authority, grants: { ...workerRead.authority.grants, grants: [ownerRead.permission] } })],
+    ['export lacks exportAllowed', 'grant_subject_action_resource_mismatch', () => workerExport.evaluate(workerExport.request, {
+      ...workerExport.authority, grants: { ...workerExport.authority.grants,
+        grants: [{ ...exported, capability: { ...exported.capability, exportAllowed: false } }] },
+    })],
+    ['launcher lacks approval', 'current_owner_approval_required',
+      () => planner.evaluate(planner.request, { ...planner.authority, approval: undefined })],
+    ['launcher presents approval for the other phase', 'current_owner_approval_required',
+      () => planner.evaluate(planner.request, { ...planner.authority, approval: critic.authority.approval })],
+  ] as const) {
+    await t.test(label, subtest => {
+      const { outcome, code: actualCode } = evaluate();
+      subtest.diagnostic(`decide() => ${outcome} / ${actualCode}`);
+      assert.deepEqual({ outcome, code: actualCode }, { outcome: 'deny', code });
     });
   }
 });

@@ -1,18 +1,20 @@
-import type { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import type { Approval } from '../contracts/domain.ts';
+import { id } from '../contracts/scope.ts';
+import type { z } from 'zod';
+import type { Approval, PlanVersion } from '../contracts/domain.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { ExecutionIsolationSchema, PlanPath, Product } from '../contracts/scope.ts';
 import type { ContextCollector } from '../context/collection.ts';
 import type { sandboxGitHubReadback } from '../execution/adapter.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
+import { PilotTurnInProgress } from '../persistence/effects.ts';
 import type { EffectsPolicy } from '../persistence/effects.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotCriticNotice } from './g5-pilot-critique.ts';
 import type { PilotEnvelope } from './g5-pilot-planning.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
-import type { ConnectionBroker, ConnectionPool, Sql } from '../persistence/postgres.ts';
+import type { ConnectionBroker, ConnectionPool } from '../persistence/postgres.ts';
 import type { CritiqueAuthority, CritiqueDispatch } from '../planning/critique.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { G5Manifest, G5WorkerClaims } from './g5-attempt-contracts.ts';
@@ -22,8 +24,8 @@ export type PilotPlanRequest = {
   envelope: PilotEnvelope;
   revision: number;
   signal: AbortSignal;
-  deadline?: number;
   workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
+  successor?: PlanVersion;
 };
 export type PilotProfile = 'two-task';
 
@@ -52,14 +54,17 @@ export type PilotAttemptPorts = {
 type PilotAuthorities = {
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;
-  authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>> & {
+  authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>>
+    & Pick<CommandAuthority, 'reviewExecutionAtDecision' | 'resolveRenewalDigests'> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
-  };
+  } & Partial<Pick<CommandAuthority, 'resolveReplan' | 'readReplanEvidence' | 'validateReplanEvidence'
+    | 'readReplanCompletions' | 'readReplanCompletionProof' | 'reconcileAdmission'>>;
   planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;
   validateCandidate: (context: TenantContext, request: PilotPlanRequest, candidate: PlanCandidate) => Promise<void>;
 };
 
 export type PilotDispatchPorts = PilotAuthorities & {
+  successorPlan?(path: PlanPath): PlanVersion | undefined;
   beforePublish?: (request: PilotPlanRequest) => Promise<void>;
   attestPlan: (context: TenantContext, candidate: PlanCandidate, request: PilotPlanRequest) => Promise<void>;
   notifyWorkflow: OwnerNoticeReceiver;
@@ -91,9 +96,19 @@ export type PilotDispatchHost = PilotCustodyHost & {
   provision(): Promise<ConnectionPool>;
   critiqueLedger(): Promise<{ reader: Pick<ConnectionBroker, 'run'>; writer: Pick<ConnectionBroker, 'run'> }>;
   planning: Omit<PilotPlanningHost, 'grant' | 'plannerGrants' | 'approvalCurrent' | 'scope' | 'environmentId' | 'plan'> & {
-    approvalCurrent(sql: Sql, approval: Approval, grant: DirectGrant): Promise<boolean>;
+    approvalCurrent(approval: Approval, grant: DirectGrant): Promise<boolean>;
   };
   issuerSignature: NonNullable<PilotAttemptPorts['sign']>;
+};
+
+export type PilotExecutionRoute = {
+  environmentId: string;
+  path: PlanPath;
+  planDigest: string;
+  scopeEpoch: number;
+  taskId: string;
+  daemonId: string;
+  busy: boolean;
 };
 
 export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId' | 'plan'> & {
@@ -106,8 +121,12 @@ export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId
     notify(notice: PilotCriticNotice): Promise<void>;
   };
   briefCurrent(): Promise<boolean>;
+  successorCurrent?(plan: PlanVersion): Promise<boolean>;
+  successorPlan?(path: PlanPath): PlanVersion | undefined;
   grant: IngressPolicy['grant'];
-  approvalCurrent(sql: Sql, approval: Approval): Promise<boolean>;
+  approvalCurrent(approval: Approval): Promise<boolean>;
+  criticReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>;
+  readExecutionRoute?(plan: PlanVersion): Promise<PilotExecutionRoute | undefined>;
   principal(context: TenantContext): { broker: Pick<ConnectionBroker, 'run'>; gate: EffectsPolicy['gate'] & IngressPolicy['gate'] };
 };
 
@@ -116,11 +135,25 @@ export function requirePilot(condition: unknown, reason: string): asserts condit
   if (!condition) throw new PilotBlocked(reason);
 }
 
+// Preserve the deployed host convention. Other valid run IDs use a disjoint, bounded namespace.
+export function pilotPlanningWindow(runId: string | undefined, ...assertions: (string | undefined)[]) {
+  requirePilot(runId !== undefined && id.safeParse(runId).success, 'pilot_window_binding');
+  const window = runId.startsWith('pilot-') ? 'w-' + runId.slice(6) : 'run-' + canonicalDigest(runId);
+  requirePilot(assertions.every(value => value === undefined || value === window), 'pilot_window_binding');
+  return window;
+}
+
+export function assertPilotWindowHint(runId: string | undefined, ...hints: (string | undefined)[]) {
+  const root = pilotPlanningWindow(runId);
+  requirePilot(hints.every(value => value === undefined || value === root || value === 'g5-pilot'
+    || /^bw-[a-f0-9]{64}$/u.test(value)), 'pilot_window_binding');
+}
+
 export async function permitted<T>(reason: string, run: () => Promise<T>): Promise<T> {
   try { return await run(); }
   catch (error) {
-    if (error instanceof PilotBlocked) throw error;
-    throw new PilotBlocked(reason);
+    if (error instanceof PilotBlocked || error instanceof PilotTurnInProgress) throw error;
+    throw new PilotBlocked(reason, { cause: error });
   }
 }
 

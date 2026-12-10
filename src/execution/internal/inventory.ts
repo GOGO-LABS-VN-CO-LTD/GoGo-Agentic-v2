@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { containerIdSchema, daemonIdSchema, ExecutionProviderSchema, ProcessIdentitySchema, RequestedSignalSchema, SignalDeliverySchema, StopResultSchema } from '../../contracts/execution.ts';
+import { CodexTurnUsageSchema, UnavailableUsageSchema } from '../../contracts/usage.ts';
 import { digest, id, sameScope, RunPathSchema, timestamp, version } from '../../contracts/scope.ts';
 
 // start_dispatched is durable before `docker start`; exited is durable before `docker rm`.
@@ -14,6 +15,7 @@ export const InventoryRecordSchema = z.strictObject({
   daemonId: daemonIdSchema, containerName: z.string().regex(/^g5-[0-9a-f-]{36}$/), containerId: containerIdSchema.nullable(),
   identity: ProcessIdentitySchema.nullable(), stop: StopResultSchema.nullable(), updatedAt: timestamp,
   exitObserved: z.strictObject({ containerId: containerIdSchema, exitCode: z.int().min(0).max(255),
+    usage: z.discriminatedUnion('source', [CodexTurnUsageSchema, UnavailableUsageSchema]).optional(),
     publishReady: z.literal(true).optional(), signals: z.strictObject({ requestedSignal: RequestedSignalSchema, signalDelivery: SignalDeliverySchema, killed: z.boolean() }).optional(),
   }).nullable(),
   startDispatched: z.boolean(), procView: digest.optional(), worktreeGitLink: digest.optional(), publishReady: z.boolean().optional(),

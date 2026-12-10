@@ -4,7 +4,7 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import { daemonIdSchema, imageIdSchema } from '../contracts/execution.ts';
 import { RolePolicySchema } from '../contracts/policy.ts';
 import { digest, id, sameSubject } from '../contracts/scope.ts';
-import { g5GuestProbe } from '../execution/adapter.ts';
+import { BuilderUsageBindingSchema, g5GuestProbe } from '../execution/adapter.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../persistence/g5-owner-key.ts';
 import { FileDenialJournal } from '../persistence/journal.ts';
 import { PrincipalBroker } from '../persistence/policy.ts';
@@ -19,6 +19,7 @@ const configSchema = z.object({
   G5_MANIFEST_PATH: z.string().min(1), G5_POLICY_PATH: z.string().min(1),
   G5_PG_CONFIG_PATH: z.string().min(1), G5_JOURNAL_ROOT: z.string().min(1),
   G5_JOURNAL_WITNESS: z.string().min(1), G5_JOURNAL_KEY: z.string().min(1),
+  G5_USAGE_BINDING_PATH: z.string().min(1),
   G5_STOP_AUTHORITY_KEY: z.string().min(1),
   G5_WORKER_PROOF: z.string().min(1), G5_WORKER_PUBLIC_KEY: z.string().min(1),
   G5_INVENTORY_ROOT: z.string().min(1), G5_ARTIFACT_ROOT: z.string().min(1), G5_SLOT_PATH: z.string().min(1),
@@ -34,7 +35,7 @@ async function load(): Promise<void> {
   const config = configSchema.parse(process.env);
   const operatorHome = g5HostHome();
   const read = async (path: string): Promise<string> => (await readPrivateFile(path, operatorHome)).toString('utf8');
-  const [manifest, policy, pg, proof, publicKey, journalKey, stopAuthorityKey] = await Promise.all([
+  const [manifest, policy, pg, proof, publicKey, journalKey, stopAuthorityKey, usageBinding] = await Promise.all([
     read(config.G5_MANIFEST_PATH).then(data => G5ManifestSchema.parse(JSON.parse(data))),
     read(config.G5_POLICY_PATH).then(data => policySchema.parse(JSON.parse(data))),
     read(config.G5_PG_CONFIG_PATH).then(data => pgSchema.parse(JSON.parse(data))),
@@ -42,6 +43,7 @@ async function load(): Promise<void> {
     readPrivateFile(config.G5_WORKER_PUBLIC_KEY, operatorHome).then(parseG5WorkerPublicKey),
     readPrivateFile(config.G5_JOURNAL_KEY, operatorHome),
     readPrivateFile(config.G5_STOP_AUTHORITY_KEY, operatorHome),
+    read(config.G5_USAGE_BINDING_PATH).then(data => BuilderUsageBindingSchema.parse(JSON.parse(data))),
   ]);
   if (stopAuthorityKey.length !== 32 || stopAuthorityKey.equals(journalKey)) return;
   const { claims } = proof;
@@ -51,7 +53,8 @@ async function load(): Promise<void> {
     && verifyG5WorkerSignature(proof, publicKey);
   if (!authentic() || canonicalDigest(manifest.request.path.scope) !== config.G5_CREDENTIAL_TENANT
       || manifest.workspace.credentialRef !== config.G5_CREDENTIAL_REF
-      || manifest.request.write?.file !== 'g5-proof.txt') return;
+      || !/^g5-proof(?:-[a-z0-9-]+)?\.txt$/u.test(manifest.request.write?.file ?? '')
+      || manifest.workspace.allowedPaths.length !== 1 || manifest.workspace.allowedPaths[0] !== manifest.request.write?.file) return;
   const journalRoot = await privatePath(config.G5_JOURNAL_ROOT, operatorHome);
   const witness = await privatePath(config.G5_JOURNAL_WITNESS, operatorHome);
   await privatePath(join(journalRoot, 'denials.jsonl'), operatorHome);
@@ -75,7 +78,7 @@ async function load(): Promise<void> {
       throw new Error('g5_worker_binding_invalid');
     }
     configureExecutionDeployment({
-      ...manifest, policy, pool, journal, credentials, verify, stopAuthorityKey,
+      ...manifest, policy, pool, journal, credentials, verify, stopAuthorityKey, usageBinding,
       inventoryRoot: config.G5_INVENTORY_ROOT, artifactRoot: config.G5_ARTIFACT_ROOT,
       slotPath: config.G5_SLOT_PATH, ledgerPath: config.G5_LEDGER_PATH, dockerBinary: config.G5_DOCKER_BINARY,
       runtime: { hostId: config.G5_HOST_ID, bootId: config.G5_BOOT_ID, daemonId: config.G5_DAEMON_ID,

@@ -11,7 +11,7 @@ function rpcError(code: number) {
   return Object.assign(new Error('pilot health fixture'), { code, details: '', metadata: new Metadata() });
 }
 
-void test('Pilot readiness retries transient health errors and waits for SERVING', async t => {
+void test('Pilot readiness waits for WorkflowService even when the aggregate health is SERVING', async t => {
   const connection = Connection.lazy();
   t.after(() => connection.close());
   const responses = [
@@ -20,8 +20,9 @@ void test('Pilot readiness retries transient health errors and waits for SERVING
     HealthCheckResponse.create({ status: HealthCheckResponse.ServingStatus.NOT_SERVING }),
     HealthCheckResponse.create({ status: HealthCheckResponse.ServingStatus.SERVING }),
   ];
-  const check = t.mock.method(connection.healthService, 'check', (request: unknown) => {
-    assert.deepEqual(request, {});
+  const check = t.mock.method(connection.healthService, 'check', (request: { service?: string }) => {
+    if (!request.service) return Promise.resolve(HealthCheckResponse.create({ status: HealthCheckResponse.ServingStatus.SERVING }));
+    assert.equal(request.service, 'temporal.api.workflowservice.v1.WorkflowService');
     const result = responses.shift();
     assert.ok(result, 'unexpected health probe');
     return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);

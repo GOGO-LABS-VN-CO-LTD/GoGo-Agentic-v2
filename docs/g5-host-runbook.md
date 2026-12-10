@@ -84,7 +84,7 @@ G5_AB339_RED=1 V2_TEMPORAL_IT=1 node --import tsx --test \
   test/integration/temporal.test.ts
 ```
 
-Trên SHA ứng viên, dùng `npm run test:temporal-lifecycle:it` để ghi evidence
+Trên SHA ứng viên, dùng `npm run test:temporal-pilot-dispatch-planner:it` để ghi evidence
 của #339 và ca một task. Lưu TAP cùng SHA của từng lần chạy.
 
 ## 1. Chuẩn bị một task pilot
@@ -128,10 +128,28 @@ Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sy
 để đối chiếu nếu Temporal gửi lại cùng event.
 
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
-`configurePilotPlanning()`. Provision hai tool manifest read-only
-`reasoning-launcher-openrouter` và `reasoning-launcher-claude` với đúng
-`launcher-v1`, argument schema `reasoning-args-v1`, destination tương ứng và
-budget scope của `G5_PILOT_WINDOW`. Trong custody plan đã được Owner duyệt, cấp
+`configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
+Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được
+Owner duyệt. Chạy lệnh từ release đã duyệt bằng tài khoản `gogo-runtime` có
+quyền đọc `database.provision` (`g5_provision`). Runtime database cần migration
+`0063_g5_planning_window_readback.sql` để đối chiếu khi retry.
+
+```sh
+node --import tsx tools/g5-pilot.ts provision-planning-window "$G5_PILOT_CONFIG" "$APPROVED_WINDOW_FILE"
+```
+
+File JSON chứa `startsAt` và `endsAt` theo ISO 8601, `maxCalls`,
+`openRouterCapMicros`, `openRouterSecretRef` và `claudeSecretRef`. Điền đường
+dẫn reference đã duyệt vào hai trường `SecretRef`. Khung giờ phải nối tiếp
+nhau theo ràng buộc của PostgreSQL. Nếu có trường `window` hoặc biến `G5_PILOT_WINDOW`, giá trị phải khớp window suy từ run.
+
+Lệnh ghi window và enable hai manifest read-only `reasoning-launcher-openrouter`
+và `reasoning-launcher-claude` trong một transaction với role `v2_provision`.
+Version là `launcher-v1:` nối với `canonicalDigest(window)`. Retry đối chiếu
+điều khoản window, body, digest và enablement của từng manifest. Lệnh rollback
+khi có xung đột.
+
+Trong custody plan đã được Owner duyệt, cấp
 `effect.preplan_read` cho planner, `criticPreplanRead` cho critic và grant
 `evidence.read` / `evidence.export` cho đúng principal. Cả hai launcher grant
 dùng purpose `reason`, action `read` và export consent. Worker cần các
@@ -148,6 +166,32 @@ reserve 425.984 micro-USD và bốn lượt Claude dùng quota của login riên
 | `G5_PILOT_DOCKER_BINARY`, `G5_PILOT_COLIMA_BINARY` | Đường dẫn tuyệt đối tới binary do operator quản lý. |
 | `G5_PILOT_CRITIC_DAEMON`, `G5_DAEMON_ID` | Docker daemon ID đã xác minh của runtime và của execution. Hai ID phải khác nhau. |
 | `G5_PILOT_CRITIC_IMAGE`, `G5_PILOT_EGRESS_IMAGE`, `G5_PILOT_EGRESS_PREFIX` | Agent image, egress image ghim digest và prefix của Claude egress sidecar. Preload image và chạy egress sidecar trên daemon runtime. |
+
+Custodian dùng `visudo` để cấp cho `gogo-runtime` đúng lệnh đọc ID daemon
+dưới tài khoản `gogo-exec`. Thay `/path/to/docker` bằng đường dẫn vật lý của
+`G5_PILOT_DOCKER_BINARY` trong cây thư mục do custodian quản lý.
+
+```sudoers
+gogo-runtime ALL=(gogo-exec) NOPASSWD: NOSETENV: /path/to/docker --host unix\:///Users/gogo-exec/.colima/g5/docker.sock info --format {{.ID}}
+```
+
+Giữ `env_reset` và loại các biến `DOCKER_*` khỏi môi trường qua sudo.
+Runtime chỉ cần quyền chạy đúng lệnh trên. Giữ socket execution riêng cho
+`gogo-exec`. Khi probe lỗi, hết hạn hoặc ID khác route đã bind, readiness
+trả `blocked`.
+
+Trước khi mở planning gate, chạy từ release đã pin dưới tài khoản
+`gogo-runtime`, với cùng runtime env dùng cho `prepare`.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh execution-preflight
+```
+
+Chỉ mở gate sau khi lệnh trả receipt `daemonId` khớp deployment.
+`BLOCKED pilot_execution_runtime` báo UID không hợp lệ,
+`pilot_execution_binary` báo không đọc được đường dẫn binary vật lý,
+`pilot_execution_probe` báo lệnh sudo thất bại hoặc không đọc được ID,
+và `pilot_execution_daemon` báo sai ID.
 
 Cất credential trong thư mục runtime `0700`, file `0600`, ngoài checkout,
 tenant handoff, backup và mọi VM share. Dùng đường dẫn thật, với từng thành
@@ -287,6 +331,30 @@ if [ ! -e "$G5_CLAIM_REQUEST_FILE" ]; then
   (umask 077; set -C; node -p 'require("node:crypto").randomUUID()' >"$G5_CLAIM_REQUEST_FILE") || exit 1
 fi
 CLAIM_REQUEST_ID="$(cat "$G5_CLAIM_REQUEST_FILE")"
+```
+
+Trước `await-claim`, đọc trạng thái Run theo approval ID đã lưu.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh run-card "$G5_PILOT_CONFIG" "$GOAL_ID" "$APPROVAL_ID"
+```
+
+Nếu CLI trả `signature_required`, chuyển `card` mới cho Owner để đối chiếu.
+Owner tạo claims gồm `goalId`, `reviewId` và `planDigest` từ card mới,
+`action: "run"` và `expiresAt` còn hiệu lực trong cửa sổ card. Chạy
+`tools/g5-owner-sign.ts run` theo cách ký approval ở trên. Operator
+nạp chữ ký riêng và gửi qua CLI bằng review ID mới.
+
+```sh
+/bin/sh deploy/g5/host/g5-pilot.sh run "$G5_PILOT_CONFIG" \
+  "$GOAL_ID" "$RUN_REVIEW_ID" "$PLAN_DIGEST" "$RUN_EXPIRES_AT" "$RUN_SIGNATURE"
+```
+
+Nếu mất phản hồi khi gửi `run`, gọi lại `run-card` để đọc xác nhận đã
+commit. Tiếp tục khi receipt `run` thành công hoặc `run-card` trả
+`confirmed` hay `not_required`. Dùng lại file claim ID đã lưu.
+
+```sh
 /bin/sh deploy/g5/host/g5-pilot.sh await-claim "$G5_PILOT_CONFIG" \
   "$GOAL_ID" "$PLAN_DIGEST" "$SCOPE_EPOCH" "${CLAIM_REQUEST_ID:?saved claim ID}"
 ```
@@ -322,6 +390,7 @@ node --import tsx tools/g5-pilot.ts revoke "$G5_PILOT_CONFIG" "$GOAL_ID" "$REPOS
 ```
 
 Đối chiếu hai ref trong `revoked` với `builderGrants` từ output `prepare`.
+Sau một lần gia hạn LC-T4, `revoked` còn có ref của từng successor builder.
 Kiểm tra hai dòng `revoke_grant` tương ứng trong denial ledger. Retry
 `await-claim` với cùng binding và ID khi claim còn hạn phải trả `BLOCKED dispatch/repository`.
 Giữ nguyên tham số khi retry để dùng lại cùng định danh thu hồi.
@@ -734,6 +803,69 @@ quyền `SELECT` trên các cột `ordinal`, `name` và `digest` của
 `doctor` trả **BLOCKED** ở bước `migration`. Chạy `doctor` sau khi
 `commission` thành công và xác nhận **READY** trước khi tiếp tục pilot.
 
+### Gia hạn quyền sau ordered admission (LC-T4)
+
+Chạy các lệnh host từ release đã duyệt, với migration 0068 và config gốc của
+pilot. Kiểm tra Goal đang `executing`, admission đã mở và projection đã bắt
+kịp. Nếu Goal đang fenced chờ admission và CLI trả `renewal_admission`,
+chuyển sang scoped reapproval trên cùng Goal.
+
+Với Goal legacy chưa có `request_bindings` và `request_revisions`, chạy bước
+prepare chỉ ghi binding cho Goal và plan đã có. Kiểm receipt trả về giữ nguyên
+`goalId`, `logicalRunId`, `planDigest` và create receipt.
+
+```sh
+./deploy/g5/host/g5-pilot.sh prepare "$CONFIG" --bind-legacy
+```
+
+Xuất một bộ claims cho mỗi grant đã hết hạn cần gia hạn. Dùng kind
+`approval`, `agent` hoặc `repository`, cùng successor ID, command ID và nonce
+riêng cho từng proof. Chọn TTL đủ cho handoff và các thao tác còn lại, tối đa
+86.400 giây tính từ giờ PostgreSQL lúc xuất.
+
+```sh
+umask 077
+./deploy/g5/host/g5-pilot.sh renew-export "$CONFIG" "$GOAL_ID" "$GRANT_KIND" \
+  "$SUCCESSOR_ID" "$COMMAND_ID" "$NONCE" 1200 > "$DRAFT"
+```
+
+Chuyển file draft qua kênh custody đến máy Owner. Owner kiểm binding và cửa sổ
+thời gian trong `claims`, rồi ký nguyên file draft bằng `g5-owner-sign.ts renew`
+với key đã pin cho environment. Signer giữ các kiểm tra custody của private key,
+tự dựng lại bytes từ `claims` và từ chối với `renewal_draft_bytes` khi chúng
+khác `signingBytesBase64` trong draft. Không ký tay bytes bằng công cụ khác.
+Dùng `OWNER_KEY_FILE` như khi ký approval, và đặt `OWNER_PUBLIC_KEY_FILE` thành
+public key PEM của Owner đã pin cho environment.
+
+```sh
+node --import tsx tools/g5-owner-sign.ts renew "$OWNER_KEY_FILE" "$OWNER_PUBLIC_KEY_FILE" \
+  "$DRAFT" "$SIGNED_PROOF"
+```
+
+File kết quả gồm `claims` nguyên vẹn và `signature`, mode `0600`. Chuyển về
+host và nộp trước khi hết TTL.
+
+```sh
+./deploy/g5/host/g5-pilot.sh renew "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF"
+```
+
+Lưu receipt theo từng command ID. Khi retry cùng proof, dùng lại nguyên file
+để nhận đúng receipt đã ghi. Đợi projection xử lý event renewal, rồi tiếp tục
+`await-claim`, `export` và `reconcile` theo request ID và plan digest đã duyệt.
+Nếu còn grant đã hết hạn, hoàn tất renewal tương ứng trước khi chạy tiếp.
+
+Renewal gắn với recovery generation lúc ký. Nếu sau renewal Goal gặp một
+recovery incident (worker hoặc host dừng, fence, readback), generation tăng,
+admission đóng và mọi successor đã cấp ngừng có hiệu lực cho Goal này. Lúc đó
+`renew-export` và `renew` trả `renewal_admission` hoặc `renewal_binding`, và
+nhánh A kết thúc: chuyển sang scoped reapproval trên cùng Goal. Không cấp lại
+grant bằng đường khác.
+
+Khi đóng lượt pilot, `revoke` thu hồi hai builder grant gốc cùng mọi successor
+đã gia hạn từ chúng. Đối chiếu danh sách `revoked` với hai ref gốc và từng
+`successorGrantRef` của các proof builder đã nộp. Successor của Owner approval
+chỉ dùng được cho đúng plan đã duyệt và hết hạn theo TTL đã ký.
+
 ### Nâng cấp 0059 → 0060
 
 1. Tạm dừng scheduler, execution caller và pilot đang dùng checkout 0059.
@@ -813,6 +945,8 @@ dùng `worker` với role `service`.
 | `grant.revoke` | `cli` / `owner` | `agent`, `repository` | `access-control` | [revoke thu hồi hai builder grant](../tools/g5-pilot-dispatch.ts#L175) |
 
 Owner đối chiếu từng row với [OPERATION_REGISTRY](../src/contracts/policy.ts#L68).
+Ba operation cho planning và trình tự recommission nằm trong
+[checklist chuyển policy digest](g5-mac-mini-checklist.md#chuyển-policy-digest-cho-planning-pilot).
 Custodian cấp membership nghiệp vụ và grant `approve/owner-review` riêng.
 Owner ký theo §2. Lượt revoke chạy riêng theo [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 

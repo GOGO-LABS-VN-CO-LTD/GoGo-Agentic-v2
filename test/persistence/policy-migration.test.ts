@@ -43,17 +43,20 @@ function migrationFiles() {
     .map(name => [name, readFileSync(new URL(name, directory), 'utf8')] as const);
 }
 
-await test('D-34 every registry operation has exactly one allow-receipt writer with the registry privilege', () => {
+await test('D-34 allow-receipt bindings match the operation registry and its privileges', () => {
   const files = migrationFiles();
   const { allow, rows, definers } = receiptOperations(files);
   const sqlOperations = [...rows.map(row => row.operation), ...definers.map(row => row.operation)];
-  // D-39: effect.reconcile is the one operation with two kinds (leased `attempt`, pre-0005 `legacy_attempt`).
+  // Reconciliation supports legacy attempts, and usage.append also supports direct invocation metering.
   for (const row of OPERATION_REGISTRY) {
     assert.equal(sqlOperations.filter(operation => operation === row.operationId).length,
-      row.operationId === 'effect.reconcile' ? 2 : 1, 'allow-receipt writers for ' + row.operationId);
+      ['effect.reconcile', 'usage.append'].includes(row.operationId) ? 2 : 1, 'allow-receipt writers for ' + row.operationId);
   }
   assert.deepEqual(rows.filter(row => row.kind === 'legacy_attempt'),
     [{ operation: 'effect.reconcile', kind: 'legacy_attempt', privilege: 'dispatch' }]);
+  assert.deepEqual(rows.filter(row => row.operation === 'usage.append'),
+    [{ operation: 'usage.append', kind: 'command', privilege: 'finance' },
+      { operation: 'usage.append', kind: 'invocation', privilege: 'finance' }]);
   // D-37: every Telegram command is an unlinked ingress check; the domain command carries the linked receipt.
   const telegram = OPERATION_REGISTRY.filter(row => row.operationId.startsWith('telegram.command.'));
   assert.equal(telegram.length, 11);
@@ -103,4 +106,15 @@ await test('G4S3-F-04 policy_operation pins action, privilege, kinds and shared 
   assert.match(callerGrants, /operation_id text\)/);
   assert.match(callerGrants, /v2\.binding\(o\.privilege\)/);
   assert.doesNotMatch(callerGrants, /\bprivilege text\b/);
+});
+
+void test('#415 G5 publication writer shares the Goal row and bounds its lock wait', () => {
+  const sql = readFileSync(new URL('../../migrations/0077_g5_dml_authority.sql', import.meta.url), 'utf8');
+  const start = sql.indexOf('CREATE FUNCTION v2.lock_g5_publication(');
+  const body = sql.slice(start, sql.indexOf('REVOKE ALL ON FUNCTION v2.lock_g5_publication', start));
+  assert.ok(start >= 0 && body.includes("SET lock_timeout='10s'"));
+  const [writer, reader] = body.slice(body.indexOf('IF writer THEN'), body.indexOf('END IF;', body.indexOf('IF writer THEN'))).split('ELSE');
+  assert.match(writer ?? '', /FROM v2\.goal_heads[\s\S]*h\.admission_open[\s\S]*FOR SHARE;/u);
+  assert.doesNotMatch(writer ?? '', /FOR UPDATE/u);
+  assert.match(reader ?? '', /FROM v2\.goal_heads[\s\S]*FOR UPDATE;/u);
 });

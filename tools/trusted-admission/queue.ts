@@ -154,14 +154,24 @@ async function appendOp(ctx: QueueCtx, op: z.infer<typeof opSchema>): Promise<Ch
 
 // Archive each authenticated generation before it can be overwritten. Also captures a
 // predecessor's accepted write when it died before its own read-back.
+function snapshotId(checkId: number, decision: Decision) {
+  return hash(JSON.stringify([checkId, decisionSchema.parse(decision)])).slice(0, 32);
+}
+
+export function hasDecisionSnapshot(ops: Awaited<ReturnType<typeof readOps>>, checkId: number, decision: Decision) {
+  const opId = snapshotId(checkId, decision);
+  return ops.some(({ op }) => op.type === 'snapshot' && op.opId === opId &&
+    snapshotId(checkId, op.decision) === opId);
+}
+
 export async function recordDecision(ctx: QueueCtx, run: CheckRun, decision: Decision) {
-  const opId = hash(JSON.stringify([run.id, decisionSchema.parse(decision)])).slice(0, 32);
-  if ((await readOps(ctx)).some(({ op }) => op.type === 'snapshot' && op.opId === opId)) return;
+  const opId = snapshotId(run.id, decision);
+  if (hasDecisionSnapshot(await readOps(ctx), run.id, decision)) return;
   await appendOp(ctx, { schemaVersion: ledgerSchemaVersion, type: 'snapshot', opId, ...ctx.subject, decision });
 }
 
 export type Held = { opId: string; leaseUntil: number; history: History; confirmationFailure?: string;
-  acknowledged?: { run: CheckRun; decision: Decision } };
+  acknowledged?: { run: CheckRun; decision: Decision; highestGeneration?: number }; superseded?: boolean };
 
 /** The protected job already holds the writer slot. Fixture recovery can only confirm B. */
 export async function journalDuplicateFixture(
@@ -268,6 +278,7 @@ export async function withSubjectLock(
     }
     if (!renew) decision = await body(held);
   } catch (error) {
+    if (held.superseded) throw error;
     const lowered = await lowerAll(held.confirmationFailure ?? 'publisher failed; lowered', held);
     if (!(error instanceof UnknownWrite)) await finish('failed', lowered);
     throw error;

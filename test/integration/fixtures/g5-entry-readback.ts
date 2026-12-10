@@ -14,6 +14,7 @@ import { FileDenialJournal } from '../../../src/persistence/journal.ts';
 import { configSchema } from '../../../tools/g5-pilot.ts';
 import type { ControlReadback } from '../../../tools/g5-pilot-attempt.ts';
 import { gogo, owner, worker } from '../../contracts/fixtures.ts';
+import { githubReadbackRoutes } from './g5-token.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../pg-fixture.ts';
 
 const exec = promisify(execFile);
@@ -51,27 +52,9 @@ export async function g5CliReadback(t: TestContext, input: {
     repository, target, remote, preparedSha } = input;
   const { request, workspace } = manifest;
   assert.ok(request.write);
-  const { file, baseRef, baseSha, key } = request.write;
-  const ref = 'refs/heads/g5/' + canonicalDigest({ repositoryId: target.repositoryId, key });
-  const head = ref.slice('refs/heads/'.length);
-  const base = baseRef.slice('refs/heads/'.length);
-  const repo = { id: target.repositoryId, full_name: target.owner + '/' + target.repo };
-  const path = '/repos/' + repo.full_name;
-  const [pull] = remote.pulls;
-  assert.ok(pull);
-  const blob = Buffer.from(remote.content);
-  const routes = new Map<string, unknown>([
-    ['/installation/repositories?per_page=2', { total_count: 1, repositories: [repo] }],
-    [path, repo],
-    [path + '/git/ref/' + ref.slice('refs/'.length), { ref, object: { type: 'commit', sha: remote.refSha } }],
-    [path + '/pulls?' + new URLSearchParams({ head: target.owner + ':' + head, base, state: 'all', per_page: '2' }).toString(), [{
-      number: pull.number, html_url: pull.url, head: { ref: head, sha: pull.sha, repo }, base: { ref: base, sha: baseSha, repo },
-    }]],
-    [path + '/commits/' + preparedSha, { sha: preparedSha, parents: remote.parents.map(sha => ({ sha })), files: [{ filename: file }] }],
-    [path + '/contents/' + file + '?ref=' + preparedSha, {
-      type: 'file', path: file, encoding: 'base64', content: blob.toString('base64'), size: blob.length,
-    }],
-  ]);
+  const { baseSha } = request.write;
+  assert.equal(remote.pulls.length, 1);
+  const routes = githubReadbackRoutes(request.write, target, remote, preparedSha);
   const token = randomBytes(32).toString('hex');
   const githubReadbackTokenFile = await save('github-readback.token', token + '\n');
   const observed: string[] = [];

@@ -7,11 +7,12 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { runRenewalBytes, SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, G5WorkerProofSchema, g5PilotEnvironment, verifyG5WorkerSignature } from '../../src/entry/g5-attempt-contracts.ts';
 import { executionRequest } from '../execution/fixtures.ts';
 import { readBrainInventoryPin } from '../../src/persistence/brain-inventory-pin.ts';
 import { encodeBrainInventory, verifyBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
-import { verifyG5OwnerApproval } from '../../src/persistence/g5-owner-key.ts';
+import { verifyG5OwnerApproval, verifyG5RunRenewalSignature } from '../../src/persistence/g5-owner-key.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { verifiedIdentity } from '../../tools/g5-pilot.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
@@ -149,6 +150,86 @@ void test('approval CLI artifact passes real approval verifier with independent 
     await f.file('claims.json', JSON.stringify({ ...target, expiresAt: expiry(ttl) }));
     await denied(f.path('invalid-approval'), signer.pem, 'approval', signer.key, signer.pub, input);
   }
+});
+
+void test('#365 Owner signer binds Run to its own action and review', async t => {
+  t.mock.method(Date, 'now', () => now);
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const pin = sha256(signer.publicKey.export({ type: 'spki', format: 'der' }));
+  const sql: Sql = { query: () => Promise.resolve({ rows: [{ spki_digest: pin }], rowCount: 1 }) };
+  const input = await f.file('claims.json', JSON.stringify({ ...target, action: 'run', expiresAt: expiry(60_000) }));
+  const output = f.path('run.json');
+  success('run', signer.key, signer.pub, input, output);
+  const proof: unknown = JSON.parse(await readFile(output, 'utf8'));
+  const verify = (action: 'approve' | 'run', expected = target) =>
+    verifyG5OwnerApproval(sql, deployment.environmentId, signer.publicKey, expected, proof, action);
+  await verify('run');
+  await assert.rejects(verify('approve'), /g5_owner_approval/u);
+  await assert.rejects(verify('run', { ...target, reviewId: 'other-review' }), /g5_owner_approval/u);
+  await denied(f.path('invalid-approval'), signer.pem, 'approval', signer.key, signer.pub, input);
+});
+
+const renewalClaims = {
+  version: 1, environmentId: 'pilot', scopeId: 'organization|org|ws|app', logicalRunId: 'run-1',
+  requestRevision: 3, planDigest: target.planDigest, approvalId: 'approval',
+  predecessorGrantRef: { grantId: 'old-grant', revision: 1, revokeEpoch: 0 },
+  successorGrantRef: { grantId: 'new-grant', revision: 1, revokeEpoch: 0 },
+  grantee: { actorId: 'owner', principalId: 'owner-pilot' }, capabilityDigest: 'b'.repeat(64),
+  allowedActionsDigest: 'c'.repeat(64), resourceDigest: 'd'.repeat(64), policyVersion: 'policy-1',
+  scopeEpoch: 2, denyWatermark: 4, budgetLimitRef: 'budget-1', notBefore: expiry(0),
+  expiresAt: expiry(60_000), nonce: 'renewal-nonce', commandId: 'renewal-1', expectedGeneration: 5,
+} as const;
+
+void test('#379 Owner CLI signs a scoped renewal', async t => {
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const input = await f.file('renewal-claims.json', JSON.stringify(renewalClaims));
+  const output = f.path('renewal.json');
+  success('renew', signer.key, signer.pub, input, output);
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+
+  const signed = SignedRunRenewalSchema.parse(JSON.parse(await readFile(output, 'utf8')));
+  const vector = '{"claims":{"allowedActionsDigest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",'
+    + '"approvalId":"approval","budgetLimitRef":"budget-1",'
+    + '"capabilityDigest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+    + '"commandId":"renewal-1","denyWatermark":4,"environmentId":"pilot","expectedGeneration":5,'
+    + '"expiresAt":"2026-12-03T09:01:00.000Z","grantee":{"actorId":"owner","principalId":"owner-pilot"},'
+    + '"logicalRunId":"run-1","nonce":"renewal-nonce","notBefore":"2026-12-03T09:00:00.000Z",'
+    + '"planDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","policyVersion":"policy-1",'
+    + '"predecessorGrantRef":{"grantId":"old-grant","revision":1,"revokeEpoch":0},"requestRevision":3,'
+    + '"resourceDigest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",'
+    + '"scopeEpoch":2,"scopeId":"organization|org|ws|app",'
+    + '"successorGrantRef":{"grantId":"new-grant","revision":1,"revokeEpoch":0},"version":1},'
+    + '"command":"RenewRunAuthorization"}';
+  assert.deepEqual(runRenewalBytes(signed.claims), Buffer.from(vector, 'utf8'));
+
+  const spki = signer.publicKey.export({ type: 'spki', format: 'der' });
+  let pinned = sha256(spki);
+  const sql: Sql = { query(statement, parameters) {
+    assert.match(statement, /FROM v2\.g5_owner_key_pin/u);
+    assert.deepEqual(parameters, [deployment.environmentId]);
+    return Promise.resolve({ rows: [{ spki, spki_digest: pinned }], rowCount: 1 });
+  } };
+  const verify = (proof: unknown, environment = deployment.environmentId) => verifyG5RunRenewalSignature(sql, environment, proof);
+  assert.deepEqual(await verify(signed), renewalClaims);
+  await assert.rejects(verify(signed, 'other-pilot'), /g5_owner_renewal_environment/u);
+  await assert.rejects(verify({ ...signed, claims: { ...signed.claims, approvalId: 'other-approval' } }), /g5_owner_renewal_signature/u);
+  pinned = '0'.repeat(64);
+  await assert.rejects(verify(signed), /g5_owner_key_pin/u);
+  // The host's renew-export draft signs to the same proof, and a draft whose byte copy differs is refused.
+  const signingBytesBase64 = runRenewalBytes(signed.claims).toString('base64');
+  const draft = await f.file('renewal-draft.json', JSON.stringify({ claims: renewalClaims, signingBytesBase64 }));
+  const fromDraft = f.path('renewal-from-draft.json');
+  success('renew', signer.key, signer.pub, draft, fromDraft);
+  assert.deepEqual(JSON.parse(await readFile(fromDraft, 'utf8')), signed);
+  const altered = runRenewalBytes({ ...signed.claims, approvalId: 'other-approval' }).toString('base64');
+  const mismatched = await f.file('renewal-mismatched-draft.json', JSON.stringify({ claims: renewalClaims, signingBytesBase64: altered }));
+  await denied(f.path('mismatched-renewal'), signer.pem, 'renew', signer.key, signer.pub, mismatched);
+  const extra = await f.file('renewal-extra-draft.json', JSON.stringify({ claims: renewalClaims, signingBytesBase64, note: 'unsigned' }));
+  await denied(f.path('extra-renewal'), signer.pem, 'renew', signer.key, signer.pub, extra);
+  await f.file('renewal-claims.json', JSON.stringify({ ...renewalClaims, goalId: 'unsigned-identity-shortcut' }));
+  await denied(f.path('invalid-renewal'), signer.pem, 'renew', signer.key, signer.pub, input);
 });
 
 void test('signer rejects unsafe key custody and preserves existing output', async t => {

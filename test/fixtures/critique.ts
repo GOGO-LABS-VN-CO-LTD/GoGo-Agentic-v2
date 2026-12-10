@@ -5,7 +5,7 @@ import type { ContextRequirements } from '../../src/context/assessment.ts';
 import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { ModelIdentity } from '../../src/contracts/scope.ts';
-import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { coverage, critiqueEntryKey, slotsFor } from '../../src/planning/critique-ledger.ts';
 import type { CritiqueEntry } from '../../src/planning/critique-ledger.ts';
 import { ROUTES } from '../../src/reasoning/routes.ts';
@@ -14,6 +14,9 @@ import type { CliReceipt } from '../../src/contracts/cli.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import type { PlanPath } from '../../src/contracts/scope.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { reserveG3 } from '../../src/persistence/benchmark.ts';
+import { appendUsage } from '../../src/persistence/usage.ts';
+import { settlement } from '../../src/reasoning/receipt.ts';
 import { reviewer } from '../contracts/fixtures.ts';
 
 const { provider, model, family } = ROUTES.challenger;
@@ -109,4 +112,17 @@ export async function seedPlanCritique(admin: ConnectionPool, _context: TenantCo
         VALUES ($1,$2,$3,$4,$5,$6,true)`, [...keys, critiqueEntryKey(entry), entry]);
     }
   }));
+}
+
+export async function materialCritique(run: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>, window: string, request: Request) {
+  const { path } = request.plan;
+  const invocationId = canonicalDigest({ path, turnId: request.turnId, phase: 'critique' });
+  const invocation = { ...fixtureAuthor(request.plan).usage.invocation, invocationId,
+    work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId },
+    agentRole: 'challenger', phase: 'critique', traceId: invocationId, correlationId: invocationId,
+    requested: challenger, route: ROUTES.challenger.ledger, reservedAt: new Date().toISOString() } as const;
+  await run(sql => reserveG3(sql, window, invocation, 0));
+  const result = confirmedCritique(request);
+  await run(sql => appendUsage(sql, settlement(invocation, result.receipt.usage, true), path));
+  return { ...result, receipt: { ...result.receipt, invocationId } };
 }

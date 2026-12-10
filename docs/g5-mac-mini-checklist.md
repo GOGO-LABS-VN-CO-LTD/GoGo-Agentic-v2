@@ -126,6 +126,34 @@ cấu hình trực tiếp, generator đưa đường dẫn đó vào `pilot.json
 đặt token chỉ đọc của sandbox trong file thuộc `gogo-runtime`, mode `0600`,
 ngoài worktree và vùng worker có thể đọc.
 
+### Chuyển policy digest cho planning pilot
+
+Ba operation bổ sung cho Product `gogo-labs/agentic-v2/g5-sandbox`.
+Hai row evidence chỉ cho phép cùng Product scope (`sharedRead: false`).
+
+| Operation | Principal · channel / role | Resource kind / ID | Purpose | Custody grant |
+| --- | --- | --- | --- | --- |
+| `effect.preplan_read` | `g5-worker` · `worker/service` | `tool` / `reasoning-launcher-openrouter` | `reason` | `effect.preplan_read` |
+| `effect.preplan_read` | `g5-worker` · `worker/service` | `tool` / `reasoning-launcher-claude` | `reason` | `criticPreplanRead` |
+| `evidence.read` | `g5-worker` · `worker/service` | `brain` / `g5-pilot-planning` | `reason` | `evidence.read` |
+| `evidence.read` | `g5-owner` · `cli/owner` | `brain` / `g5-pilot-planning` | `reason` | `ownerEvidenceRead` |
+| `evidence.export` | `g5-worker` · `worker/service` | `brain` / `g5-pilot-planning` | `verify` | `evidence.export` |
+| `evidence.export` | `g5-owner` · `cli/owner` | `brain` / `g5-pilot-planning` | `verify` | `ownerEvidenceExport` |
+
+1. Giữ gate gọi model đóng. Owner duyệt bảng 14 operation và digest mới
+   `49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f`
+   trước khi commission.
+2. Sinh bundle mới từ release đã duyệt. Đối chiếu digest trong
+   `commission.json`, `doctor.json`, `pilot.json` và cả hai file claims.
+3. Owner ký lại owner proof trên máy riêng, custodian ký lại worker proof.
+   Đối chiếu custody plan đã duyệt với digest mới. Dừng nếu proof hoặc
+   custody plan còn ghim digest cũ.
+4. Recommission theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini).
+   Deployment đã ghim digest cũ sẽ trả `deployment_binding`. Giữ gate đóng
+   và dừng chờ phương án chuyển deployment được Owner duyệt.
+5. Chỉ chạy pilot `prepare` sau khi `doctor` báo **READY** cho đúng deployment
+   với digest mới. Dừng nếu digest lệch hoặc `doctor` chưa **READY**.
+
 ### Ký và bàn giao artifact
 
 Đối chiếu policy trong config với từng quyền ở [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini)

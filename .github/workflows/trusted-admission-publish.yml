@@ -1,26 +1,26 @@
 name: Trusted admission publish
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'recover-sweep' && 'recover-sweep' || '' }}
 on:
   # Controller completion marks the new request pending; executor completion publishes.
   workflow_run:
-    workflows: [Trusted admission request, Trusted admission executor]
+    workflows: [Trusted admission request, Trusted admission executor, Trusted admission master push signal]
     types: [completed]
   # Event-driven invalidation: every develop push re-judges open PRs against the new tips.
   push:
     branches: [develop]
-  # A push runs the pushed ref's YAML, so nothing on develop hears a master push. A PR merged into
-  # master is heard here: pull_request_target takes this file and the checkout from develop.
+  # The master signal wakes this writer for direct pushes. Merged PRs also reach it here.
   pull_request_target:
     types: [closed]
     branches: [master]
-  # Sweep expired approvals and catch master tip moves outside PR merges.
+  # Sweep approval deadlines and recover missed invalidation events.
   schedule:
-    - cron: '7 * * * *'
+    - cron: '7 */3 * * *'
   workflow_dispatch:
     inputs:
       operation:
-        description: approve, revoke, reconcile, sweep or duplicate-fixture
+        description: Publisher operation (recover-sweep checks both targets)
         type: choice
-        options: [sweep, approve, revoke, reconcile, duplicate-fixture]
+        options: [sweep, recover-sweep, approve, revoke, reconcile, duplicate-fixture]
         required: true
       kind:
         description: Approval ledger kind
@@ -87,7 +87,15 @@ jobs:
       (startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-controller.yml') &&
       !startsWith(github.event.workflow_run.display_title, 'admission-ignored/')) ||
       (startsWith(github.event.workflow_run.path, '.github/workflows/trusted-admission-executor.yml') &&
-      github.event.workflow_run.display_title != 'Trusted admission executor skipped'))
+      github.event.workflow_run.display_title != 'Trusted admission executor skipped' &&
+      github.event.workflow_run.conclusion != 'skipped') ||
+      ((github.event.workflow_run.path == '.github/workflows/trusted-admission-master-signal.yml' ||
+        github.event.workflow_run.path == '.github/workflows/trusted-admission-master-signal.yml@master' ||
+        github.event.workflow_run.path == '.github/workflows/trusted-admission-master-signal.yml@refs/heads/master') &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'master' &&
+      github.event.workflow_run.repository.id == github.repository_id &&
+      github.event.workflow_run.head_repository.id == github.repository_id))
     # Issue #132: this job holds the App key. Use an ephemeral GitHub-hosted VM and never a shared self-hosted runner.
     # Blacksmith runs candidate code (CI, admission guest) and must never see the App key. CI-ADM-02 moves off Sengi due to runner provisioning delays.
     runs-on: ubuntu-24.04

@@ -47,7 +47,7 @@ import type { ReplanCompletion, ReplanEvidence } from '../../src/contracts/repla
 import { REPLAN_BUDGET, taskInputDigest } from '../../src/planning/replan.ts';
 import type { UsageInvocation, UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { apiReserveMicros, BenchmarkLedger, reserveG3 } from '../../src/persistence/benchmark.ts';
-import { bindTenantSettings, ConnectionBroker, migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { bindTenantSettings, ConnectionBroker, migrate, migrations, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { importV1Goal } from '../../src/persistence/v1-import.ts';
 import type { BrainTurnOutcome } from '../../src/brain/activity.ts';
@@ -459,9 +459,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       await migrate(db);
       const after = (await history()).rows;
       assert.deepEqual(after.slice(0, before.length), before);
-      assert.deepEqual(after.slice(before.length).map(row => row.name), [
-        '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql',
-      ]);
+      assert.deepEqual(after.slice(before.length).map(row => row.name), [...migrationsFrom('0077_g5_dml_authority.sql')]);
       await migrate(db);
       assert.deepEqual((await history()).rows, after);
     }, true);

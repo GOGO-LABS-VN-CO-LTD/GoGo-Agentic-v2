@@ -4,7 +4,7 @@
 // derives a rule from grants or policies.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { migrations as registry } from '../src/persistence/postgres.ts';
+import { migrationRegistry } from '../src/persistence/postgres.ts';
 import { S5_TABLE_RULES } from '../test/integration/s5-table-rules.ts';
 
 const name = String.raw`(?:"?v2"?\.)"?([a-z_][a-z0-9_]*)"?`;
@@ -45,7 +45,7 @@ export function intentProblems(tables: ReadonlySet<string>, rules: Readonly<Reco
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // The runner's registry order (merge order), not file-name order; restore-only scripts are not in it.
   const directory = new URL('../migrations/', import.meta.url);
-  const migrations = registry.map(file => [file, readFileSync(new URL(file, directory), 'utf8')] as const);
+  const migrations = migrationRegistry.migrations.map(file => [file, readFileSync(new URL(file, directory), 'utf8')] as const);
   const problems = intentProblems(migratedTables(migrations), S5_TABLE_RULES);
   for (const problem of problems) console.error(`check:rls-intent: ${problem}`);
   if (problems.length > 0) process.exit(1);

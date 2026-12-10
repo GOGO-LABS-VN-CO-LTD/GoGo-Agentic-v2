@@ -62,6 +62,7 @@ import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
+import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -1351,6 +1352,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       });
     }
     let activePlannerProcess: ReturnType<typeof exec>['child'] | undefined;
+    let lostAckWatch: ReturnType<typeof watchLostAck> | undefined;
     const invokeWithSignal = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
       verb: string, ...args: string[]) => {
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
@@ -1367,8 +1369,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           'fixture_cross_window_denied ' + extraEnv.G5_TEST_RESERVATION_WINDOW + ' → ' + extraEnv.G5_TEST_CROSS_WINDOW));
         return JSON.parse(result.stdout) as unknown;
       }
-      const result = await exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, ...extraPreload,
-        'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, callerConfig, ...args], options);
+      const child = exec(process.execPath, ['--import', 'tsx', '--import', './' + preload, ...extraPreload,
+        'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, callerConfig, ...args],
+      { ...options, ...(lostAckWatch && { killSignal: 'SIGKILL' as const }) });
+      lostAckWatch?.track(child.child);
+      const result = await child;
       return JSON.parse(result.stdout) as unknown;
     };
     const invoke = invokeWithSignal.bind(null, t.signal);
@@ -3058,7 +3063,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const execution = exec(process.execPath, ['--import', 'tsx', '--import', driver,
             '--import', './src/entry/g5-host-preload.ts', ...(overrides.G5_TEST_CONTENDER_GATE ? ['--import', contenderPreload] : []),
             'src/entry/execution.ts', requestPath],
-          { env: { ...process.env, ...hostEnv, ...overrides }, signal });
+          { env: { ...process.env, ...hostEnv, ...overrides }, signal, ...(lostAckWatch && { killSignal: 'SIGKILL' as const }) });
+          lostAckWatch?.track(execution.child);
           const outcome = execution.then(({ stdout, stderr }) => {
             assertRedacted(stdout + stderr);
             return JSON.parse(stdout) as unknown;
@@ -3169,11 +3175,24 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             : publication === 'two-workers' || publication.startsWith('lost-push-ack') ? 'push' : controlDuringPull || publication === 'lost-pull-ack' ? 'pull' : publication;
           const gone = { status: 'blocked', reason: 'publish_recovery_required' };
           const env = { G5_TEST_REMOTE_LOG: remoteLog, ...(!guarded && { G5_TEST_HIDE_READBACK: hide }) };
-          const workerOutcome = (overrides: NodeJS.ProcessEnv = {}) => runEntry({ ...env, ...overrides })
+          const identity = {
+            sha, goalId: path.goalId, workflowId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
+            runId: exported.path.executionRunId, requestId, attemptId: exported.attemptId, invocationId: exported.invocationId,
+            temporalRunId: undefined as string | undefined,
+          };
+          const watch = publication === 'lost-pull-ack' ? watchLostAck(subtest, identity, {
+            dsn: await dsn(config.database.bootstrap!), scopeId: key, address: temporal.frontendAddress, namespace,
+          }) : undefined;
+          lostAckWatch = watch;
+          const signal = watch?.signal ?? subtest.signal;
+          const step = <T>(name: string, work: () => Promise<T>) => watch ? watch.run(name, work) : work();
+          const workerOutcome = (overrides: NodeJS.ProcessEnv = {}, name = 'workerOutcome') => step(name,
+            () => runEntry({ ...env, ...overrides, ...(watch && { PGAPPNAME: 'g5-lost-ack:' + name }) }, exportedRequest, signal)
             .catch((error: Error & { stdout?: string; code?: number }) => {
+              if (signal.aborted) throw error;
               assert.equal(error.code, 1);
               return JSON.parse(error.stdout ?? '') as unknown;
-            });
+            }));
           const readCalls = async () => (await readFile(remoteLog, 'utf8').catch((error: NodeJS.ErrnoException) => {
             if (error.code === 'ENOENT') return '';
             throw error;
@@ -3207,13 +3226,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             return outcome;
           }
           let first: Promise<unknown> | undefined;
+          let failed = false;
           try {
             if (contender) await waitForMarker(subtest.signal, gate + '.ready', value => value === '', contender);
             first = workerOutcome({ G5_TEST_PUBLISH_STAGE: stage, G5_TEST_PUBLISH_BARRIER: barrier,
-              ...(publication === 'lost-pull-ack' && { G5_TEST_USAGE_LAUNCH_BARRIER: launchBarrier }) });
+              ...(watch && { G5_TEST_USAGE_LAUNCH_BARRIER: launchBarrier }) }, 'workerOutcome.original');
+            if (watch) void first.catch(() => undefined);
             let launchUsage: Awaited<ReturnType<typeof usageRows>> | undefined;
             if (publication === 'lost-pull-ack') {
-              await waitForMarker(subtest.signal, launchBarrier + '.entered', value => value === '', first);
+              await step('barrier.launch.entered', () => waitForMarker(signal, launchBarrier + '.entered', value => value === '', first!));
               launchUsage = await usageRows(); // The worker is paused before creating the workload.
               assert.deepEqual(launchUsage.map(row => row.kind), ['reservation']);
               assert.deepEqual(await usageAllows(), [launchUsage[0]?.body.recordId]);
@@ -3231,9 +3252,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 work: { kind: 'execution', run: exported.path, deliveryAttemptId: exported.attemptId },
                 phase: 'execute', agentRole: 'builder', route: 'codex_cli',
               } });
-              await writeFile(launchBarrier + '.release', '');
+              await step('barrier.launch.release', () => writeFile(launchBarrier + '.release', ''));
             }
-            await waitForMarker(subtest.signal, barrier + '.entered', value => value === stage, first);
+            await step('barrier.publish.entered', () => waitForMarker(signal, barrier + '.entered', value => value === stage, first!));
             await withConnection(admin, connection => transaction(connection, async sql => {
               assert.equal((await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR UPDATE NOWAIT',
                 keys.slice(0, 2))).rowCount, 1);
@@ -3297,7 +3318,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               // Wait for the production deadline with the barrier still closed. Readback stays hidden across restart.
               assert.deepEqual(await first, gone);
               const calls = await readCalls();
-              assert.deepEqual(await workerOutcome(), gone);
+              assert.deepEqual(await workerOutcome({}, 'workerOutcome.hiddenReplay'), gone);
               assert.deepEqual(await readCalls(), calls);
               assert.deepEqual(await statuses(), []);
               assert.deepEqual(calls.map(call => call.kind), stage === 'pull' ? ['push', 'pull'] : ['push']);
@@ -3314,15 +3335,19 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
               }
               if (publication === 'lost-pull-ack') {
+                assert.ok(watch);
                 // The fixture commits the remote POST before withholding its acknowledgement.
                 // The recovery process has its own GitHub reader and never runs the writer entry.
-                const recover = () => invoke(['--import', driver], { ...hostEnv, ...env }, 'reconcile', ...args);
-                await assert.rejects(recover(), /BLOCKED remote_receipt_binding/u);
+                const recover = (name: string) => step(name, () => invokeWithSignal(signal, ['--import', driver],
+                  { ...hostEnv, ...env, PGAPPNAME: 'g5-lost-ack:' + name }, 'reconcile', ...args));
+                await assert.rejects(recover('recover.hidden'), /BLOCKED remote_receipt_binding/u);
                 assert.deepEqual(await claimDisposition(), [{ disposition: 'leased' }]);
                 assert.deepEqual(await statuses(), []);
-                const finalize = () => cli('finalize', path.goalId, exported.planDigest, String(exported.scopeEpoch));
-                assert.deepEqual(await finalize(), { status: 'reconciliation_required' });
-                await rm(hide);
+                const finalizeArgs = [path.goalId, exported.planDigest, String(exported.scopeEpoch)];
+                const finalize = (name: string) => step(name, () => invokeWithSignal(signal, [],
+                  { PGAPPNAME: 'g5-lost-ack:' + name }, 'finalize', ...finalizeArgs));
+                assert.deepEqual(await finalize('finalize.hidden'), { status: 'reconciliation_required' });
+                await step('barrier.readback.visible', () => rm(hide));
                 if (finding === 'A-02') {
                   const reader = (verb: string, ...extra: string[]) => invoke(['--import', driver],
                     { ...hostEnv, ...env }, verb, ...extra);
@@ -3359,7 +3384,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                   assert.deepEqual(await readCalls(), calls);
                   return;
                 }
-                const [firstReadback, replay] = await Promise.all([recover(), recover()]);
+                const [firstReadback, replay] = await Promise.all([recover('recover.visible.1'), recover('recover.visible.2')]);
                 assert.deepEqual(replay, firstReadback);
                 assert.partialDeepStrictEqual(firstReadback, { attemptId: exported.attemptId,
                   published: { status: 'published', number: 7, sha: calls[0]?.sha } });
@@ -3393,45 +3418,83 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 const mismatchedBinding = await save('other-usage.json', JSON.stringify({
                   ...usageBinding, costCenterId: 'fixture-other-cost-center',
                 }));
-                await assert.rejects(runEntry({ G5_USAGE_BINDING_PATH: mismatchedBinding }), denied('approval_required'));
+                await assert.rejects(step('workerOutcome.usageBindingDenied',
+                  () => runEntry({ G5_USAGE_BINDING_PATH: mismatchedBinding }, exportedRequest, signal)), denied('approval_required'));
                 assert.deepEqual(await usageRows(), ledger);
-                const terminalBarrier = join(hostRoot, 'terminal-before-projection');
-                const terminalAbort = new AbortController();
-                const interrupted = invokeWithSignal(AbortSignal.any([subtest.signal, terminalAbort.signal]),
-                  ['--import', './test/integration/fixtures/g5-terminal-before-projection.ts'],
-                  { G5_TEST_TERMINAL_BARRIER: terminalBarrier }, 'finalize', path.goalId, exported.planDigest, String(exported.scopeEpoch));
-                const stopped = assert.rejects(interrupted, { name: 'AbortError' });
-                try {
-                  await waitForMarker(subtest.signal, terminalBarrier, value => /^\d+$/u.test(value), interrupted);
-                  assert.equal((await query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
-                    AND workflow_control->>'kind'='complete'`, keys.slice(0, 2))).rowCount, 1);
-                } finally {
-                  terminalAbort.abort();
-                  await stopped;
-                }
-                const [terminal, duplicate, workerReplay, readbackReplay] = await Promise.all([
-                  finalize(), finalize(), workerOutcome(), recover(),
-                ]);
-                assert.partialDeepStrictEqual(workerReplay, { status: 'published', number: 7, sha: calls[0]?.sha });
-                assert.deepEqual(readbackReplay, firstReadback);
-                assert.deepEqual(await usageRows(), ledger);
-                assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
-                assert.partialDeepStrictEqual(terminal, { status: 'completed' });
-                assert.deepEqual(duplicate, terminal);
-                assert.deepEqual(await finalize(), terminal);
-                const terminalSteps = await query(`SELECT phase,count(*)::int AS count FROM v2.workflow_steps
-                  WHERE (scope_id,goal_id)=($1,$2) AND phase IN ('verifying','completed') GROUP BY phase ORDER BY phase`, keys.slice(0, 2));
-                assert.deepEqual(terminalSteps.rows, [{ phase: 'completed', count: 1 }, { phase: 'verifying', count: 1 }]);
                 const temporalConnection = Connection.lazy({ address: temporal.frontendAddress });
                 try {
                   const temporalClient = new Client({ connection: temporalConnection, namespace });
-                  const handle = temporalClient.workflow.getHandle(opaqueWorkflowId(workflowKey(config.environmentId, goalPath)));
-                  await handle.result();
-                  const history = await handle.fetchHistory();
+                  const rpc = <T>(name: string, work: () => Promise<T>) =>
+                    step(name, () => temporalConnection.withAbortSignal(signal, work));
+                  const current = await rpc('goal.describe', () => temporalClient.workflow.getHandle(identity.workflowId).describe());
+                  identity.temporalRunId = current.runId;
+                  const handle = temporalClient.workflow.getHandle(identity.workflowId, current.runId, { followRuns: false });
+                  const crashFinalizer = async (boundary: 'before' | 'after') => {
+                    const name = 'finalize.crash.' + boundary;
+                    const marker = join(hostRoot, 'terminal-' + boundary + '-projection');
+                    const terminalAbort = new AbortController();
+                    const interrupted = step(name, () => invokeWithSignal(AbortSignal.any([signal, terminalAbort.signal]),
+                      ['--import', './test/integration/fixtures/g5-terminal-before-projection.ts'], {
+                        G5_TEST_TERMINAL_BARRIER: marker, G5_TEST_TERMINAL_AFTER_PROJECTION: boundary === 'after' ? '1' : '0',
+                        PGAPPNAME: 'g5-lost-ack:' + name,
+                      }, 'finalize', ...finalizeArgs));
+                    void interrupted.catch(() => undefined);
+                    try {
+                      await step('barrier.terminal.' + boundary, () => waitForMarker(signal, marker, value => /^\d+$/u.test(value), interrupted));
+                    } finally {
+                      await step(name + '.abort', async () => {
+                        terminalAbort.abort();
+                        await Promise.allSettled([interrupted]);
+                        await watch.drain(name + '.abort');
+                      });
+                    }
+                    await assert.rejects(interrupted, { name: 'AbortError' });
+                  };
+                  await crashFinalizer('before');
+                  assert.equal((await step('pg.terminalCommand', () => query(`SELECT 1 FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+                    AND workflow_control->>'kind'='complete'`, keys.slice(0, 2)))).rowCount, 1);
+                  // The terminal command is durable and unprojected: readback still replays the original receipt.
+                  assert.deepEqual(await recover('readbackReplay.beforeProjection'), firstReadback);
+                  await crashFinalizer('after');
+                  assert.equal((await step('pg.terminalProjection', () => query(`SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)
+                    AND workflow_phase='completed' AND workflow_sequence=sequence`, keys.slice(0, 2)))).rowCount, 1);
+                  const stranded = await rpc('goal.describe.afterCrash', () => handle.describe());
+                  assert.equal(stranded.status.name, 'RUNNING');
+                  assert.ok(stranded.raw.pendingActivities?.some(activity => activity.activityType?.name === 'commit'));
+                  await watch.snapshot('finalize.crash.after');
+                  const [terminal, duplicate, workerReplay, readbackReplay] = await Promise.all([
+                    finalize('finalize.replay.1'), finalize('finalize.replay.2'),
+                    workerOutcome({}, 'workerOutcome.terminalReplay'), recover('readbackReplay'),
+                  ]);
+                  assert.partialDeepStrictEqual(workerReplay, { status: 'published', number: 7, sha: calls[0]?.sha });
+                  assert.deepEqual(await usageRows(), ledger);
+                  assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
+                  assert.partialDeepStrictEqual(terminal, { status: 'completed' });
+                  assert.deepEqual(duplicate, terminal);
+                  // The projection was committed before these replays started, so readback reports the terminal Goal.
+                  assert.deepEqual(readbackReplay, terminal);
+                  const afterReplay = await rpc('goal.describe.afterFinalizers', () => handle.describe());
+                  if (afterReplay.status.name !== 'COMPLETED') await watch.snapshot('goal.describe.afterFinalizers');
+                  await rpc('goal.result', () => handle.result());
+                  assert.equal(afterReplay.status.name, 'COMPLETED', 'finalizers exited before the original run closed');
+                  assert.deepEqual(await finalize('finalize.closedReplay'), terminal);
+                  const terminalSteps = await query(`SELECT phase,count(*)::int AS count FROM v2.workflow_steps
+                    WHERE (scope_id,goal_id)=($1,$2) AND phase IN ('verifying','completed') GROUP BY phase ORDER BY phase`, keys.slice(0, 2));
+                  assert.deepEqual(terminalSteps.rows, [{ phase: 'completed', count: 1 }, { phase: 'verifying', count: 1 }]);
+                  const history = await rpc('goal.history', () => handle.fetchHistory());
                   assert.equal(history.events?.filter(event => event.workflowExecutionCompletedEventAttributes).length, 1);
-                } finally { await temporalConnection.close(); }
+                } finally {
+                  watch.trace('goal.rpc.close', 'start');
+                  await temporalConnection.close();
+                  watch.trace('goal.rpc.close', 'end');
+                }
                 assert.deepEqual(await readCalls(), calls);
                 assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
+                const claims = await step('pg.originalClaim', () => query(`SELECT request_id,run_id,disposition FROM v2.scheduler_claims
+                  WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2)));
+                assert.deepEqual(claims.rows, [{ request_id: requestId, run_id: exported.path.executionRunId, disposition: 'succeeded' }]);
+                watch.trace('lost-pull-ack', 'PASS-after', { status: 'completed', published: { number: 7, sha: calls[0]?.sha },
+                  launches: 1, pushes: 1, pulls: 1, temporalCompletions: 1 });
               }
               subtest.diagnostic(JSON.stringify({ calls, outcome: gone, receipts: await statuses() }));
               return;
@@ -3445,11 +3508,22 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.partialDeepStrictEqual(await workerOutcome(), { status: 'published', sha: push?.sha });
             assert.deepEqual(await readCalls(), calls);
             subtest.diagnostic(JSON.stringify({ calls, receipts: await statuses() }));
+          } catch (error) {
+            failed = true;
+            throw error;
           } finally {
-            await writeFile(barrier + '.release', '');
-            if (publication === 'lost-pull-ack') await writeFile(launchBarrier + '.release', '');
-            if (contender) await writeFile(gate + '.stop', '');
-            await Promise.allSettled([first, contender]);
+            if (watch) {
+              try {
+                await watch.close(() => Promise.all([writeFile(barrier + '.release', ''), writeFile(launchBarrier + '.release', '')]));
+              } catch (error) {
+                watch.trace('teardown', 'failed', { error: error instanceof Error ? error.name : 'unknown' });
+                if (!failed) throw error;
+              } finally { lostAckWatch = undefined; }
+            } else {
+              await writeFile(barrier + '.release', '');
+              if (contender) await writeFile(gate + '.stop', '');
+              await Promise.allSettled([first, contender]);
+            }
           }
           return;
         }

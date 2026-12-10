@@ -14,6 +14,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
+import { TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
+import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
@@ -1007,6 +1009,111 @@ void test('#420 concurrent abandon replays the projected sequence when the worke
   const pilot = fixture(t, 'ordered');
   assert.deepEqual(await pilot.abandonDuringProofRead(), { status: 'abandoned', sequence: 4 });
 });
+
+void test('#422 finalize replays a completed projection with an outstanding Temporal completion', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.mockFinalizeControl();
+  const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  const runId = '11111111-1111-4111-8111-111111111111';
+  pilot.finishGoal('completed', runId);
+  let closed = false;
+  let polling = false;
+  let startWaiting!: () => void;
+  let complete!: () => void;
+  const waiting = new Promise<void>(resolve => { startWaiting = resolve; });
+  const completion = new Promise<void>(resolve => { complete = resolve; });
+  const describe = t.mock.fn(() => Promise.resolve({ runId, status: { name: closed ? 'COMPLETED' : 'RUNNING' } }));
+  const result = t.mock.fn(() => {
+    assert.ok(polling, 'the original workflow needs a poller after SQL projection');
+    startWaiting();
+    return completion;
+  });
+  t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string, run?: string) => {
+    assert.equal(id, workflowId);
+    if (run !== undefined) assert.equal(run, runId);
+    return { describe, result };
+  });
+  t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+  const start = t.mock.method(Worker, 'create', () => Promise.resolve({
+    async runUntil<T>(work: () => Promise<T>) {
+      polling = true;
+      try { return await work(); }
+      finally { polling = false; }
+    },
+  }));
+  const terminal = { status: 'completed', sequence: 4 };
+  const finalization = pilot.finalizePlan(plan, String(epoch));
+  try {
+    assert.equal(await Promise.race([waiting, finalization]), undefined,
+      'finalize returned while the original Temporal workflow was still RUNNING');
+    assert.ok(polling);
+  } finally {
+    closed = true;
+    complete();
+  }
+  assert.deepEqual(await finalization, terminal);
+  assert.deepEqual(await pilot.finalizePlan(plan, String(epoch)), terminal);
+  assert.equal(result.mock.callCount(), 1);
+  assert.equal(start.mock.callCount(), 1);
+});
+
+void test('#422 finalize replays a completed projection after Temporal retention', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.mockFinalizeControl();
+  pilot.finishGoal('completed', '33333333-3333-4333-8333-333333333333');
+  const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  let failure: Error = new WorkflowNotFoundError('expired', workflowId, undefined);
+  t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string) => {
+    assert.equal(id, workflowId);
+    return { describe: () => Promise.reject(failure) };
+  });
+  const start = t.mock.method(Worker, 'create', () => Promise.reject(new Error('unexpected poller')));
+  assert.deepEqual(await pilot.finalizePlan(plan, String(epoch)), { status: 'completed', sequence: 4 });
+  // Only a missing history proves closure. An unreachable frontend still blocks by name.
+  failure = new Error('frontend unavailable');
+  await assert.rejects(pilot.finalizePlan(plan, String(epoch)), blocked('terminal_workflow_pending'));
+  assert.equal(start.mock.callCount(), 0);
+});
+
+void test('#422 finalize never adopts an open workflow from another lineage', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.mockFinalizeControl();
+  pilot.finishGoal('completed', '11111111-1111-4111-8111-111111111111');
+  const other = '22222222-2222-4222-8222-222222222222';
+  let status = 'RUNNING';
+  t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
+    describe: () => Promise.resolve({ runId: other, status: { name: status },
+      raw: { workflowExecutionInfo: { firstRunId: other } } }),
+  }));
+  const start = t.mock.method(Worker, 'create', () => Promise.reject(new Error('unexpected poller')));
+  await assert.rejects(pilot.finalizePlan(plan, String(epoch)), blocked('terminal_workflow_pending'));
+  // A closed run has nothing left to deliver: the SQL projection stays the answer, as before.
+  status = 'COMPLETED';
+  assert.deepEqual(await pilot.finalizePlan(plan, String(epoch)), { status: 'completed', sequence: 4 });
+  assert.equal(start.mock.callCount(), 0);
+});
+
+for (const status of ['TERMINATED', 'FAILED', 'TIMED_OUT', 'CANCELLED'] as const) {
+  void test('#422 finalize blocks a completed projection whose Temporal run closed as ' + status, async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.mockFinalizeControl();
+    const runId = '11111111-1111-4111-8111-111111111111';
+    pilot.finishGoal('completed', runId);
+    let open = false;
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
+      describe: () => Promise.resolve({ runId, status: { name: open ? 'RUNNING' : status } }),
+      result: () => Promise.reject(new WorkflowFailedError(status, new TerminatedFailure(status), 'NON_RETRYABLE_FAILURE')),
+    }));
+    t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+    const start = t.mock.method(Worker, 'create', () => Promise.resolve({ runUntil: <T>(work: () => Promise<T>) => work() }));
+    await assert.rejects(pilot.finalizePlan(plan, String(epoch)), blocked('terminal_workflow_abnormal'));
+    assert.equal(start.mock.callCount(), 0);
+    // The waiter that watched the same run close reports the same verdict.
+    open = true;
+    await assert.rejects(pilot.finalizePlan(plan, String(epoch)), blocked('terminal_workflow_abnormal'));
+    assert.equal(start.mock.callCount(), 1);
+  });
+}
 
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {
   void test('#384 await-claim refuses a ' + phase + ' Goal without waiting for admission', async t => {

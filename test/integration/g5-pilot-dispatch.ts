@@ -27,12 +27,12 @@ import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config
 import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
-import { GrantSchema } from '../../src/contracts/expansion.ts';
+import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
 import { TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { PlanPath } from '../../src/contracts/scope.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
 import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
-import { configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
+import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { Commands, CommandSchema, databaseTime, workflowKey } from '../../src/persistence/commands.ts';
@@ -47,7 +47,9 @@ import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import { taskInputDigest } from '../../src/planning/replan.ts';
-import type { PilotConfig } from '../../tools/g5-pilot.ts';
+import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
+import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
+import { decisions, generate } from '../tools/g5-config-fixture.ts';
 import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
@@ -60,7 +62,7 @@ import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, materia
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
@@ -1161,6 +1163,22 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
+  const scopedGrants = revisionCase === 'neutral';
+  let policy: PilotConfig['rolePolicy'] | undefined;
+  if (scopedGrants) {
+    const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const input = join(root, 'decisions.json');
+    const output = join(root, 'generated');
+    await writeFile(input, JSON.stringify(decisions(root)));
+    const result = generate(input, output);
+    assert.equal(result.status, 0, result.stderr);
+    const { rolePolicy } = configSchema.parse(await readJson(join(output, 'pilot.json')));
+    // Keep the neutral replan's fixture ingress operations alongside the generated rows.
+    const rows = new Map(rolePolicy.operations.map(row => [row.operationId, row]));
+    policy = { ...rolePolicy, operations: fixtureDeployment.rolePolicy.operations
+      .map(row => rows.get(row.operationId) ?? row) };
+  }
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
     const namespace = 'pilot-dispatch';
     const conn = Connection.lazy({ address: temporal.frontendAddress, connectTimeout: '4 seconds' });
@@ -1244,12 +1262,12 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       };
     }
     const { approval, callerGrants } = goalGrants(path);
-    const billingAccountId = 'fixture-codex-account';
+    const billingAccountId = scopedGrants ? 'pilot' : 'fixture-codex-account';
     const costCenterId = 'fixture-builder-cost-center';
     const usageGrant = makeGrant('pilot-builder-usage', worker.subject, 'append', 'metering',
-      { kind: 'usage', scope: config.scope, resourceId: canonicalDigest({ path: goalPath, billingAccountId, costCenterId }) });
-    callerGrants['usage.append'] = usageGrant;
-    const usageBinding = { path: goalPath, billingAccountId, costCenterId, grant: {
+      builderUsageResource(goalPath, billingAccountId, costCenterId));
+    if (!scopedGrants) callerGrants['usage.append'] = usageGrant;
+    let usageBinding = { path: goalPath, billingAccountId, costCenterId, grant: {
       grantId: usageGrant.grantId, revision: usageGrant.revision, revokeEpoch: usageGrant.revokeEpoch,
     } };
     const nextRunId = runId + '-next';
@@ -1407,8 +1425,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           [config.environmentId, stopAuthorityKey]);
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['access-control','command','planning','owner-review','execution']::v2.id[],
           privileges=privileges || ARRAY['command'] WHERE scope_id=$1 AND actor_id=$2`, [key, owner.subject.actorId]);
-        await sql.query(`UPDATE v2.memberships SET purposes=purposes || ARRAY['command','planning','execution','dispatch','jobs','metering']::v2.id[],
-          privileges=ARRAY['command','dispatch','jobs','finance'] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
+        if (scopedGrants) {
+          const { rows } = await sql.query(`SELECT 'metering'=ANY(purposes) AS metering, 'finance'=ANY(privileges) AS finance
+            FROM v2.memberships WHERE (scope_id,principal_id,actor_id)=($1,$2,$3) AND active AND role='service'`,
+          [key, worker.subject.principalId, worker.subject.actorId]);
+          assert.deepEqual(rows, [{ metering: true, finance: true }]);
+        }
+        await sql.query(`UPDATE v2.memberships SET purposes=purposes || $3::v2.id[],
+          privileges=privileges || $4::v2.id[] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId,
+          ['command', 'planning', 'execution', 'dispatch', 'jobs', ...(!scopedGrants ? ['metering'] : [])],
+          ['command', 'dispatch', 'jobs', ...(!scopedGrants ? ['finance'] : [])]]);
         await storeGrant(sql, approval, reviewer.context);
         for (const grant of Object.values(callerGrants)) await storeGrant(sql, grant, reviewer.context);
         if (nextGrants) {
@@ -2689,13 +2715,75 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(await cli('await-claim', ...attemptArgs),
             { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
               scopeEpoch: candidate.scopeEpoch, admitted: true });
+          // Install the planned Goal's budget authority without seeding either scoped grant.
+          const budgetStart = await dbTime();
+          await withConnection(admin, connection => transaction(connection, async sql => {
+            await sql.query('INSERT INTO v2.budget_accounts VALUES ($1,1,0)', [billingAccountId]);
+            await sql.query(`INSERT INTO v2.reasoning_windows
+              (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+              VALUES ($1,$2,$3,$4,1,0,'g3')`, [key, runWindow, new Date(budgetStart), new Date(budgetStart + 600_000)]);
+            await sql.query(`INSERT INTO v2.budget_window_bindings
+              (scope_id,window_id,lane,goal_id,logical_run_id,generation,authorized_cap_ref,account_id,cost_center_id,max_calls,cap_micros)
+              VALUES ($1,$2,'g3',$3,$4,0,$5,$6,$7,1,0)`,
+            [key, runWindow, path.goalId, logicalRunId, candidate.budgetPolicyDigest, billingAccountId, costCenterId]);
+          }));
+          const ownerPrivate = join(ownerDirectory, 'pilot-grant-owner.key');
+          await writeFile(ownerPrivate, files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+          const ownerPublic = files.config.identities.owner.publicKeyFile;
+          const signArtifact = async (command: 'grant' | 'verification', name: string, claims: unknown) => {
+            const input = await files.file(name + '-claims.json', JSON.stringify(claims));
+            const output = join(hostRoot, name + '-proof.json');
+            await exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', command, ownerPrivate, ownerPublic, input, output],
+              { signal: t.signal });
+            return output;
+          };
+          const issue = (proof: string) => cli('issue-grant', path.goalId, proof);
+          const issueTwice = async (claims: z.infer<typeof pilotGrantClaims>) => {
+            const proof = await signArtifact('grant', claims.kind, claims);
+            const issued = z.object({ grant: direct, ref: GrantRefSchema, usageBinding: BuilderUsageBindingSchema.optional() })
+              .parse(await issue(proof));
+            assert.deepEqual(await issue(proof), issued);
+            assert.deepEqual(issued.ref, { grantId: claims.grantId, revision: 1, revokeEpoch: 0 });
+            return { ...issued, proof };
+          };
+          const grantClaims = { version: 1, action: 'issue-grant', environmentId: config.environmentId,
+            policyDigest: config.policyDigest, path: goalPath, issuedAt: new Date(budgetStart).toISOString() } as const;
+          const financeClaims = { ...grantClaims, kind: 'builder-usage', grantId: usageGrant.grantId, grantee: worker.subject, costCenterId } as const;
+          const finance = await issueTwice(financeClaims);
+          assert.equal(Date.parse(finance.grant.expiresAt) - Date.parse(finance.grant.issuedAt), 86_400_000);
+          assert.deepEqual(finance.grant.capability.resource, builderUsageResource(goalPath, 'pilot', costCenterId));
+          assert.ok(finance.usageBinding);
+          assert.deepEqual(finance.usageBinding, { path: goalPath, billingAccountId: 'pilot', costCenterId, grant: finance.ref });
+          usageBinding = finance.usageBinding;
+          const signedFinance = signedPilotGrant.parse(await readJson(finance.proof));
+          for (const [label, claims, reason] of [
+            ['grantee', { ...financeClaims, grantee: owner.subject }, 'pilot_grant_binding'],
+            ['cost-center', { ...financeClaims, costCenterId: 'other-cost-center' }, 'pilot_grant_signature'],
+          ] as const) {
+            const file = await files.file('tampered-' + label + '.json', JSON.stringify({ ...signedFinance, claims }));
+            await assert.rejects(issue(file), new RegExp('BLOCKED ' + reason, 'u'));
+          }
+          await assert.rejects(issue(await signArtifact('grant', 'wrong-cost-center',
+            { ...financeClaims, costCenterId: 'other-cost-center' })), /BLOCKED pilot_grant_cost_center/u);
+          await assert.rejects(issue(await signArtifact('grant', 'conflicting-id',
+            { ...financeClaims, issuedAt: new Date(budgetStart - 1).toISOString() })), /BLOCKED grant.issue_root/u);
           const { run, effects, request } = await attestAttempt(target);
+          const builderRows = async () => (await query(`SELECT body FROM v2.usage_ledger
+            WHERE (scope_id,invocation_id)=($1,$2) ORDER BY kind`, [key, request.invocationId])).rows
+            .map(row => UsageLedgerRecordSchema.parse(row.body));
+          assert.deepEqual(await builderRows(), []);
           const blocked = async () => {
             await assert.rejects(run(), entryDenied('g5_publish_verification_required', 'blocked'));
             assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
             assert.deepEqual(await publishRows(), [{ logical: 2, deliveries: 2, dispatches: 0 }]);
           };
           await blocked();
+          const metering = await builderRows();
+          assert.deepEqual(metering.map(row => row.kind), ['reservation', 'settlement']);
+          for (const row of metering) assert.partialDeepStrictEqual(row.invocation, {
+            invocationId: request.invocationId, billingAccountId: 'pilot', costCenterId,
+            agentRole: 'builder', phase: 'execute', route: 'codex_cli',
+          });
           const ledger = new DatabaseSync(attempt.ledgerPath, { readOnly: true });
           const prepared = z.object({ sha: z.string() }).parse(ledger.prepare(
             "SELECT json_extract(prepared,'$.sha') AS sha FROM g5_publish").get());
@@ -2704,19 +2792,34 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(git('diff-tree', '--no-commit-id', '--name-only', '-r', prepared.sha), request.write?.file);
           assert.equal(git('show', prepared.sha + ':' + request.write!.file), runId);
           const task = candidate.tasks[0]!;
-          const verifier = makeGrant('verify-prepared-publish', owner.subject, 'verify', 'verify',
-            { scope: path.scope, kind: 'task', resourceId: task.path.taskId });
-          await provision(admin, sql => storeGrant(sql, verifier, reviewer.context));
-          const recordVerification = async (executionRunId: string, exactRevision: string) => {
+          const verification = { ...grantClaims, kind: 'verification', grantId: 'verify-prepared-publish',
+            grantee: owner.subject, planId: candidate.path.planId, taskId: task.path.taskId,
+            expiresAt: new Date(budgetStart + 600_000).toISOString() } as const;
+          const verificationProof = async (executionRunId: string, exactRevision: string, verificationCheckId: string, grant: DirectGrant) => {
             const checkPath = { ...request.path, executionRunId };
-            for (const verificationCheckId of new Set(task.dod.map(check => check.verificationCheckId))) {
-              const digest = canonicalDigest({ checkPath, verificationCheckId, exactRevision });
-              const check = { path: checkPath, verificationCheckId, exactRevision, result: 'pass',
-                evidence: { evidenceId: digest, revision: 1, digest }, verifiedBy: verifier.grantee, grant: verifier };
-              const claims = { action: 'record-verification', environmentId: config.environmentId, check };
-              const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url');
-              const file = await files.file('verification-' + digest + '.json', JSON.stringify({ claims, signature }));
-              assert.deepEqual(await cli('record-verification', path.goalId, file), { path: checkPath, verificationCheckId, exactRevision });
+            const digest = canonicalDigest({ checkPath, verificationCheckId, exactRevision, grant });
+            const check = { path: checkPath, verificationCheckId, exactRevision, result: 'pass',
+              evidence: { evidenceId: digest, revision: 1, digest }, verifiedBy: owner.subject, grant };
+            const proof = await signArtifact('verification', 'verification-' + digest,
+              { action: 'record-verification', environmentId: config.environmentId, check });
+            return { proof, result: { path: checkPath, verificationCheckId, exactRevision } };
+          };
+          const noGrant = makeGrant(verification.grantId, owner.subject, 'verify', 'verify',
+            { scope: path.scope, kind: 'task', resourceId: task.path.taskId });
+          const checkIds = [...new Set(task.dod.map(check => check.verificationCheckId))];
+          assert.ok(checkIds.length > 0);
+          const absent = await verificationProof(request.path.executionRunId, prepared.sha, checkIds[0]!, noGrant);
+          await assert.rejects(cli('record-verification', path.goalId, absent.proof), /g5_pilot_failed/u);
+          assert.equal((await query(`SELECT 1 FROM v2.g5_verification_receipts WHERE (scope_id,goal_id)=($1,$2)`, runKeys)).rowCount, 0);
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0 });
+          const { grant: verifier } = await issueTwice(verification);
+          assert.equal(verifier.expiresAt, verification.expiresAt);
+          assert.equal(verifier.delegationAllowed, false);
+          const recordVerification = async (executionRunId: string, exactRevision: string) => {
+            for (const verificationCheckId of checkIds) {
+              const { proof, result } = await verificationProof(executionRunId, exactRevision, verificationCheckId, verifier);
+              assert.deepEqual(await cli('record-verification', path.goalId, proof), result);
+              assert.deepEqual(await cli('record-verification', path.goalId, proof), result);
             }
           };
           const otherRun = 'other-verified-execution';
@@ -2734,8 +2837,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const receipts = (await query(`SELECT run_id,check_id,exact_revision,body#>>'{evidence,evidenceId}' AS receipt_id
             FROM v2.g5_verification_receipts WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)
             ORDER BY run_id,check_id,exact_revision`, [...runKeys, request.path.planId, request.path.taskId])).rows;
-          assert.equal(receipts.length, new Set(task.dod.map(check => check.verificationCheckId)).size * 3);
-          t.diagnostic(JSON.stringify({ base: target, head: prepared.sha, receipts, launches: 1, pushes: 1, pulls: 1 }));
+          assert.equal(receipts.length, checkIds.length * 3);
+          assert.deepEqual(await builderRows(), metering);
+          const mutations = (await query(`SELECT correlation_id, count(*)::int AS count FROM v2.policy_decisions
+            WHERE scope_id=$1 AND operation='grant.issue_root' AND outcome='allow' AND correlation_id=ANY($2::text[])
+            GROUP BY correlation_id ORDER BY correlation_id`, [key, [financeClaims.grantId, verification.grantId]])).rows;
+          assert.deepEqual(mutations, [financeClaims.grantId, verification.grantId].sort().map(correlation_id => ({ correlation_id, count: 1 })));
+          t.diagnostic(JSON.stringify({ base: target, head: prepared.sha, receipts, mutations,
+            invocationId: request.invocationId, metering: metering.map(row => row.kind), launches: 1, pushes: 1, pulls: 1 }));
           assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
             WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) ORDER BY effect_kind`, [...runKeys, candidate.path.planId])).rows,
           [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
@@ -3836,7 +3945,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         staleDigest: { previousDigest, rejection }, beforeOrderedAdmission: null,
         beforeClaim: { leaseGateRows: 0, leases: 0, launches: 0 }, receipt: expected }));
     } finally { await Promise.all([app.end(), observer.end()]); }
-  }, production ? g5PilotEnvironment : undefined);
+  }, production ? g5PilotEnvironment : undefined, policy);
 }
 
 async function verifyOffHostAttempt(t: TestContext, cli: (verb: string, ...args: string[]) => Promise<unknown>,

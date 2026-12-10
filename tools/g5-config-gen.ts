@@ -60,7 +60,8 @@ const allowlist: Partial<Record<OperationId, Restriction>> = {
   'evidence.read': planningEvidence('reason'),
   'evidence.export': planningEvidence('verify'),
   'agent.use': worker(['agent'], 'execution'),
-  'grant.issue_root': owner(['agent', 'repository'], 'access-control'),
+  'usage.append': worker(['usage'], 'metering'),
+  'grant.issue_root': owner(['agent', 'repository', 'task', 'usage'], 'access-control'),
   'grant.revoke': owner(['agent', 'repository'], 'access-control'),
 };
 

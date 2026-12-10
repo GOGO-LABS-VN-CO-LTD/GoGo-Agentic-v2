@@ -14,7 +14,8 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { signedInventory } from './brain-inventory-fixture.ts';
-import { fixtureDeployment, fixturePolicyDigest, provision } from './pg-fixture.ts';
+import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { fixtureDeployment, provision } from './pg-fixture.ts';
 
 const exec = promisify(execFile);
 const scope = { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' } as const;
@@ -23,8 +24,9 @@ const logins = {
   recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 
-export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId) {
-  const deployment = { ...fixtureDeployment, environmentId, policyDigest: fixturePolicyDigest };
+export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId,
+  rolePolicy = fixtureDeployment.rolePolicy) {
+  const deployment = { rolePolicy, environmentId, policyDigest: rolePolicyDigest(rolePolicy) };
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-pilot-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const inventory = await signedInventory([], environmentId);
@@ -37,8 +39,11 @@ export async function pilotFiles(t: TestContext, adminUrl: string, environmentId
   const binding = async (role: 'owner' | 'worker', name: string = role, prefix = name,
     pair = generateKeyPairSync('ed25519')) => {
     const channel = role === 'owner' ? 'cli' : 'worker';
-    const subject = { actorId: name + '-actor', principalId: name + '-principal' };
-    const externalId = name + '-external';
+    const pilotId = 'g5-' + role;
+    const generatedPolicy = rolePolicy.policyId === 'g5-macmini-pilot';
+    const subject = generatedPolicy ? { actorId: pilotId, principalId: pilotId }
+      : { actorId: name + '-actor', principalId: name + '-principal' };
+    const externalId = generatedPolicy ? pilotId : name + '-external';
     const claims = { channel, externalId, sessionId: role + '-session', subject, scope,
       environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
       expiresAt: new Date(Date.now() + 15 * 60_000).toISOString() };

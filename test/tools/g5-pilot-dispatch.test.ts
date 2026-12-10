@@ -1,3 +1,8 @@
+import { decisions, generate } from './g5-config-fixture.ts';
+import { configSchema } from '../../tools/g5-pilot.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { GrantSchema, type Grant } from '../../src/contracts/expansion.ts';
+import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
 import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
 import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
@@ -7,7 +12,7 @@ import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -358,7 +363,18 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   t.mock.method(PrincipalBroker.prototype, 'resolve', () => Promise.resolve(workerContext));
   const ledger = new Map<string, UsageLedgerRecord>();
   const usagePath = { scope: request.path.scope, goalId: request.path.goalId };
-  const billingAccountId = 'fixture-codex';
+  const billingAccountId = 'pilot';
+  let entryPolicy = config;
+  if (mode === 'valid') {
+    const input = join(workerRoot, 'decisions.json');
+    const destination = join(workerRoot, 'generated');
+    writeFileSync(input, JSON.stringify(decisions(workerRoot)));
+    const result = generate(input, destination);
+    assert.equal(result.status, 0, result.stderr);
+    const generated = configSchema.parse(JSON.parse(readFileSync(join(destination, 'pilot.json'), 'utf8')));
+    const rolePolicy = { ...generated.rolePolicy, policyId: config.rolePolicy.policyId };
+    entryPolicy = { ...config, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy) };
+  }
   const costCenterId = 'fixture-builder';
   const usageGrant = { ...agent, grantId: 'fixture-builder-usage',
     capability: { ...agent.capability, action: 'append', purpose: 'metering',
@@ -377,7 +393,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     if (statement === 'COMMIT') { committedMetering.push(metering); return rows(); }
     if (statement.includes('v2.policy_facts()')) return Promise.resolve({ rowCount: 1, rows: [{
       role: 'service', active: true, epoch, purposes: ['metering'], privileges: ['finance'],
-      environment_id: config.environmentId, policy_digest: config.policyDigest, now: new Date(Date.parse(start) + 60_000),
+      environment_id: entryPolicy.environmentId, policy_digest: entryPolicy.policyDigest, now: new Date(Date.parse(start) + 60_000),
     }] });
     if (statement.includes('v2.policy_caller_grants') && parameters?.[6] === 'usage.append') {
       return parameters[1] === usageGrant.grantId && !(revokeAtStop && ledger.has('reservation')) ? rows({ body: usageGrant }) : rows();
@@ -408,7 +424,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   t.mock.method(ConnectionBroker.prototype, 'run',
     (_context: unknown, operation: { purpose: string }, work: (connection: Sql) => Promise<unknown>) =>
       operation.purpose === 'metering' ? transaction({ ...sql, release() {} }, work) : work(sql));
-  const { submitExecution } = createExecutionBinding({ pool: pilot.pool, journal: pilot.journal, policy: config,
+  const { submitExecution } = createExecutionBinding({ pool: pilot.pool, journal: pilot.journal, policy: entryPolicy,
     credentials: { externalId: worker.actorId, sessionId: request.sessionId }, verify: () => assert.fail('fixture principal is provided by the broker'), subject: worker,
     request, workspace: manifest.workspace, agentId: manifest.agentId, agentGrant: manifest.agentGrant,
     queueId: manifest.queueId, approvalGrantPolicyVersion: manifest.approvalGrantPolicyVersion,
@@ -493,6 +509,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     return;
   }
   const outcome = await submitExecution(request);
+  t.diagnostic(JSON.stringify({ outcome, ledger: [...ledger.keys()], pushes }));
   assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
   assert.deepEqual(outcome, blocked);
   assert.equal(naturalCompletion, false);
@@ -1323,6 +1340,77 @@ void test('Fable F-01 consumes a signed review only once', async t => {
   await pilot.approve(decision, signature);
   await assert.rejects(pilot.approve(decision, signature), { message: 'owner_review_unavailable_or_consumed' });
   assert.equal(pilot.responses(), 1);
+});
+
+void test('#439 Owner-signed task grant unlocks record-verification and receipt replay', async t => {
+  const keys = generateKeyPairSync('ed25519');
+  const pilot = fixture(t, 'ordered', rolePolicy, keys.publicKey);
+  const output = join(root, 'pol439-verification');
+  mkdirSync(output, { mode: 0o700 });
+  const privateKey = join(output, 'owner.key');
+  const publicKey = join(output, 'owner.pub');
+  writeFileSync(privateKey, keys.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  writeFileSync(publicKey, keys.publicKey.export({ format: 'pem', type: 'spki' }));
+  const grantee = ownerContext.principal.subject;
+  const task = plan.tasks[0]!;
+  const grantClaims = { version: 1, action: 'issue-grant', kind: 'verification', environmentId: config.environmentId,
+    policyDigest: config.policyDigest, path: { scope: path.scope, goalId: path.goalId }, grantee,
+    planId: path.planId, taskId: task.path.taskId, grantId: 'pol439-verify', issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  let stored: Grant | undefined;
+  const receipts: unknown[] = [];
+  const query = pilot.sql.query.bind(pilot.sql);
+  t.mock.method(pilot.sql, 'query', (statement: string, args?: unknown[]) => {
+    if (['BEGIN', 'COMMIT', 'ROLLBACK', 'SET LOCAL ROLE v2_provision'].includes(statement)) {
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }
+    if (statement.includes('v2.control_grant') && args?.[1] === grantClaims.grantId) {
+      return Promise.resolve({ rows: [{ allowed: Boolean(stored) }], rowCount: 1 });
+    }
+    if (statement.includes('INSERT INTO v2.g5_verification_receipts')) {
+      if (receipts.length) return Promise.resolve({ rows: [], rowCount: 0 });
+      receipts.push(args?.at(-1));
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    }
+    if (statement.includes('FROM v2.g5_verification_receipts')) {
+      return Promise.resolve({ rows: receipts.map(body => ({ body })), rowCount: receipts.length });
+    }
+    return query(statement, args);
+  });
+  const issue = t.mock.method(PolicyAdmin.prototype, 'issueRootGrant', (context: TenantContext, grant: Grant, correlationId: string) => {
+    assert.deepEqual(context, ownerContext);
+    assert.equal(correlationId, grantClaims.grantId);
+    stored = grant;
+    return Promise.resolve();
+  });
+  async function record(grant: Grant) {
+    const checkPath = { ...task.path, executionRunId: 'pol439-builder' };
+    const exactRevision = baseSha;
+    const verificationCheckId = task.dod[0]!.verificationCheckId;
+    const claims = { action: 'record-verification', environmentId: config.environmentId,
+      check: { path: checkPath, exactRevision, verificationCheckId, result: 'pass', verifiedBy: grantee, grant,
+        evidence: { evidenceId: 'pol439-check', revision: 1, digest: canonicalDigest(checkPath) } } };
+    const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), keys.privateKey).toString('base64url');
+    const file = join(output, 'verification.json');
+    writeFileSync(file, JSON.stringify({ claims, signature }));
+    return pilot.grantCommand('record-verification', file);
+  }
+  const taskGrant = GrantSchema.parse({ ...agent, grantId: grantClaims.grantId, grantee, delegationAllowed: false,
+    capability: { ...agent.capability, action: 'verify', purpose: 'verify',
+      resource: { kind: 'task', resourceId: task.path.taskId, scope: path.scope } } });
+  await assert.rejects(record(taskGrant), /grant_unavailable/u);
+  assert.equal(receipts.length, 0);
+  const claims = join(output, 'claims.json');
+  const proof = join(output, 'proof.json');
+  writeFileSync(claims, JSON.stringify(grantClaims));
+  execFileSync(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', 'grant', privateKey, publicKey, claims, proof]);
+  const grant = z.object({ grant: GrantSchema }).parse(await pilot.grantCommand('issue-grant', proof)).grant;
+  assert.equal(issue.mock.callCount(), 1);
+  assert.partialDeepStrictEqual(grant, { grantId: taskGrant.grantId, grantee, delegationAllowed: false,
+    expiresAt: grantClaims.expiresAt, capability: { action: 'verify', purpose: 'verify', resource: taskGrant.capability.resource } });
+  const first = await record(grant);
+  assert.deepEqual(await record(grant), first);
+  assert.equal(receipts.length, 1);
 });
 
 void test('Fable F-02 accepts up to 24 hours and rejects inverted, zero and longer grant lifetimes', () => {

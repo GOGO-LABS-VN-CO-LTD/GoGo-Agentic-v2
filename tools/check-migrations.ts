@@ -1,7 +1,7 @@
 // Issue #424: one command proves the migration registry, every recovery cut's pinned digests and the
 // migration files agree, and prints the exact registry edit a new migration needs.
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { migrationRegistry } from '../src/persistence/postgres.ts';
 
@@ -25,8 +25,9 @@ export function migrationProblems(registry: Registry, files: ReadonlyMap<string,
     if (!files.has(name)) problems.push(`registry names ${name} but migrations/${name} does not exist`);
   }
   for (const name of [...files.keys()].sort()) {
+    if (!migrationFilePattern.test(name)) { problems.push(`migrations/${name} does not match ${migrationFilePattern}`); continue; }
     if (!restoreOnly.has(name) && !listed.has(name)) {
-      problems.push(`migrations/${name} is not registered; run: node --import tsx tools/check-migrations.ts --suggest ${name}`);
+      problems.push(`migrations/${name} is not registered; run: npm run migrations:add -- ${name}`);
     }
   }
   const sorted = [...registry.migrations].sort();
@@ -61,36 +62,53 @@ export function migrationProblems(registry: Registry, files: ReadonlyMap<string,
   return problems;
 }
 
-export function suggestion(registry: Registry, name: string, sql: string): string {
-  const previous = String(Number(registry.migrations.at(-1)?.slice(0, 4))).padStart(3, '0');
-  const latest = registry.cuts.at(-1);
-  const number = String(Number(name.slice(0, 4))).padStart(3, '0');
-  const hash = createHash('sha256').update(sql).digest('hex');
-  return [
-    `Register ${name} in src/persistence/postgres.ts:`,
-    `  1. Rename the current \`export const migrations = [...]\` to \`const recovery${previous}Migrations\`.`,
-    `  2. export const migrations = [...recovery${previous}Migrations, '${name}'] as const;`,
-    `  3. Lift the inline manifest of ${latest?.release ?? 'the latest cut'} into a named const and add`,
-    `     'recovery/${number}': { names: migrations, manifest: new Map([...<previous manifest>,`,
-    `       ['${name}', '${hash}']]), failure: 'recovery_${number}' },`,
-    `  4. Run npm run check:migrations.`,
-  ].join('\n');
+const label = (file: string) => String(Number(file.slice(0, 4))).padStart(3, '0');
+
+/**
+ * Issue #424 generator: returns src/persistence/postgres.ts with `name` appended as the new head. The previous head
+ * keeps its own named list, manifest and recovery cut; the new cut pins `digest`. Throws when the source does not
+ * have the expected registry shape, so a hand edit that drifted from it is noticed instead of patched blindly.
+ */
+export function registerMigration(source: string, name: string, digest: string): string {
+  if (!migrationFilePattern.test(name)) throw new Error(`${name} does not match ${migrationFilePattern}`);
+  if (!/^[0-9a-f]{64}$/u.test(digest)) throw new Error('digest must be a SHA-256 hex string');
+  const head = /^export const migrations = \[\.\.\.(recovery\d{3}Migrations), '([^']+)'\] as const;$/mu.exec(source);
+  if (!head) throw new Error('postgres.ts: `export const migrations = [...recoveryNNNMigrations, ...]` not found');
+  const [headLine, chain, last = ''] = head;
+  if (source.includes(`'${name}'`)) throw new Error(`${name} is already registered`);
+  const previous = label(last);
+  const next = label(name);
+  const cut = new RegExp(String.raw`^  'recovery/${previous}': \{ names: migrations, manifest: new Map\(\[\.\.\.(recovery\d{3}Manifest),\n`
+    + String.raw`    \['${last.replaceAll('.', '\\.')}', '([0-9a-f]{64})'\]\]\), failure: 'recovery_${previous}' \},\n\} as const;$`, 'mu').exec(source);
+  if (!cut) throw new Error(`postgres.ts: inline recovery/${previous} cut for ${last} not found`);
+  const [cutText, manifest, lastDigest] = cut;
+  const anchor = 'const registryRecoveryCuts = {';
+  if (!source.includes(anchor)) throw new Error('postgres.ts: registryRecoveryCuts not found');
+  return source
+    .replace(headLine, `const recovery${previous}Migrations = [...${chain}, '${last}'] as const;\n`
+      + `export const migrations = [...recovery${previous}Migrations, '${name}'] as const;`)
+    .replace(anchor, `const recovery${previous}Manifest = new Map([...${manifest},\n  ['${last}', '${lastDigest}']]);\n${anchor}`)
+    .replace(cutText, `  'recovery/${previous}': { names: recovery${previous}Migrations, manifest: recovery${previous}Manifest, failure: 'recovery_${previous}' },\n`
+      + `  'recovery/${next}': { names: migrations, manifest: new Map([...recovery${previous}Manifest,\n`
+      + `    ['${name}', '${digest}']]), failure: 'recovery_${next}' },\n} as const;`);
 }
 
 function readFiles(directory: string): Map<string, string> {
-  return new Map(readdirSync(directory).filter(name => migrationFilePattern.test(name))
+  return new Map(readdirSync(directory).filter(name => name.endsWith('.sql'))
     .map(name => [name, readFileSync(`${directory}/${name}`, 'utf8')] as const));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const directory = fileURLToPath(new URL('../migrations', import.meta.url));
   const files = readFiles(directory);
-  const suggest = process.argv.indexOf('--suggest');
-  if (suggest >= 0) {
-    const name = process.argv[suggest + 1] ?? '';
+  const add = process.argv.indexOf('--add');
+  if (add >= 0) {
+    const name = process.argv[add + 1] ?? '';
     const sql = files.get(name);
     if (sql === undefined) { console.error(`migrations/${name} not found`); process.exit(2); }
-    console.log(suggestion(migrationRegistry, name, sql));
+    const registry = new URL('../src/persistence/postgres.ts', import.meta.url);
+    writeFileSync(registry, registerMigration(readFileSync(registry, 'utf8'), name, createHash('sha256').update(sql).digest('hex')));
+    console.log(`registered ${name} in src/persistence/postgres.ts; re-run npm run check:migrations`);
     process.exit(0);
   }
   const problems = migrationProblems(migrationRegistry, files);

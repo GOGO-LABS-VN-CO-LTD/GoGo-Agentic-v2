@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { migrationProblems, suggestion, type Registry } from '../../tools/check-migrations.ts';
+import { readFileSync } from 'node:fs';
+import { migrationProblems, registerMigration, type Registry } from '../../tools/check-migrations.ts';
 import { latestRecoveryRelease, migrationRegistry, migrations, migrationsFrom } from '../../src/persistence/postgres.ts';
 
 const hash = (sql: string) => createHash('sha256').update(sql).digest('hex');
@@ -19,9 +20,9 @@ void test('#424 a consistent registry passes', () => {
   assert.deepEqual(migrationProblems(good, files), []);
 });
 
-void test('#424 an unregistered migration file is reported with the suggest command', () => {
+void test('#424 an unregistered migration file is reported with the add command', () => {
   const problems = migrationProblems(good, new Map([...files, ['0004_d.sql', 'd;']]));
-  assert.ok(problems.some(problem => /0004_d\.sql is not registered.*--suggest 0004_d\.sql/u.test(problem)));
+  assert.ok(problems.some(problem => /0004_d\.sql is not registered.*npm run migrations:add -- 0004_d\.sql/u.test(problem)));
 });
 
 void test('#424 an edited migration no longer matches its pinned digest', () => {
@@ -49,11 +50,30 @@ void test('#424 registry order and missing files are reported', () => {
   assert.ok(migrationProblems(good, missing).some(problem => /0003_c\.sql does not exist/u.test(problem)));
 });
 
-void test('#424 suggestion prints the registry edit with the file digest', () => {
-  const text = suggestion(good, '0004_d.sql', 'd;');
-  assert.match(text, /recovery003Migrations, '0004_d\.sql'/u);
-  assert.match(text, new RegExp(`'0004_d\\.sql', '${hash('d;')}'`, 'u'));
-  assert.match(text, /'recovery\/004'/u);
+void test('#424 the generator appends a head with its own cut and keeps the previous head pinned', () => {
+  const source = readFileSync(new URL('../../src/persistence/postgres.ts', import.meta.url), 'utf8');
+  const last = migrations.at(-1)!;
+  const previous = String(Number(last.slice(0, 4))).padStart(3, '0');
+  const name = `${String(Number(last.slice(0, 4)) + 1).padStart(4, '0')}_generated_probe.sql`;
+  const next = String(Number(name.slice(0, 4))).padStart(3, '0');
+  const digest = hash('probe;');
+  const generated = registerMigration(source, name, digest);
+  assert.match(generated, new RegExp(`^const recovery${previous}Migrations = \\[\\.\\.\\.recovery\\d{3}Migrations, '${last.replaceAll('.', '\\.')}'\\] as const;$`, 'mu'));
+  assert.match(generated, new RegExp(`^export const migrations = \\[\\.\\.\\.recovery${previous}Migrations, '${name}'\\] as const;$`, 'mu'));
+  assert.match(generated, new RegExp(`^const recovery${previous}Manifest = new Map\\(\\[\\.\\.\\.recovery\\d{3}Manifest,\\n  \\['${last.replaceAll('.', '\\.')}', '[0-9a-f]{64}'\\]\\]\\);$`, 'mu'));
+  assert.ok(generated.includes(`  'recovery/${previous}': { names: recovery${previous}Migrations, manifest: recovery${previous}Manifest, failure: 'recovery_${previous}' },`));
+  assert.ok(generated.includes(`  'recovery/${next}': { names: migrations, manifest: new Map([...recovery${previous}Manifest,\n    ['${name}', '${digest}']]), failure: 'recovery_${next}' },\n} as const;`));
+  // The generated source is itself in the shape the generator accepts: the next migration chains on it.
+  const after = registerMigration(generated, `${String(Number(name.slice(0, 4)) + 1).padStart(4, '0')}_second_probe.sql`, hash('second;'));
+  assert.ok(after.includes(`const recovery${next}Migrations = [...recovery${previous}Migrations, '${name}'] as const;`));
+  assert.throws(() => registerMigration(generated, name, digest), /already registered/u);
+  assert.throws(() => registerMigration(source, 'bad name.sql', digest), /does not match/u);
+  assert.throws(() => registerMigration(source.replace('export const migrations', 'export const other'), name, digest), /not found/u);
+});
+
+void test('#424 a misnamed .sql file in migrations/ is reported, not skipped', () => {
+  const problems = migrationProblems(good, new Map([...files, ['4_typo.sql', 'x;']]));
+  assert.ok(problems.some(problem => /migrations\/4_typo\.sql does not match/u.test(problem)));
 });
 
 void test('#424 the real registry exposes the latest cut and derived slices', () => {

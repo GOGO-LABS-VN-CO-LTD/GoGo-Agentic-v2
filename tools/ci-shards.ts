@@ -9,7 +9,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 47,
+    minimum: 48,
     requiredCases: [
       '#415/A-01 dispatched pilot turns keep their slot',
       '#415/A-04 authenticated pre-start readback controls critic retirement',
@@ -66,7 +66,7 @@ export const integrationShards = [
     kind: 'temporal',
     script: 'test:temporal-pilot-dispatch-planner:it',
     title: 'Temporal G5 pilot dispatch and planner',
-    minimum: 13,
+    minimum: 16,
     gate: temporalGate,
     runner: 'blacksmith',
   },

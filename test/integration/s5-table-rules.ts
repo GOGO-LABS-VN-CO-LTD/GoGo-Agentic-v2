@@ -54,7 +54,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   g5_publish_adoption_proofs: rule(rows(['dispatch'])),
   g5_abandon_decisions: rule(none),
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
-  g5_readback_attestations: rule(schedulerRead),
+  g5_readback_attestations: rule(schedulerRead), g5_verification_receipts: rule(rows([])),
   // The named pilot logins are outside the v2_app principal matrix.
   g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
@@ -118,6 +118,6 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly INSERT?: reado
       'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'],
     UPDATE: ['lease_closed', 'observation', 'session_id', 'dispatch_state'],
   },
-  pilot_critique_outbox: { INSERT: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'], UPDATE: ['delivered_at'] },
+  pilot_critique_outbox: { INSERT: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id', 'plan_id'], UPDATE: ['delivered_at'] },
   pilot_critique_runs: { INSERT: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
 };

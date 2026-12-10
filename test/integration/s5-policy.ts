@@ -43,7 +43,7 @@ import type { OperationId } from '../../src/contracts/policy.ts';
 import { args, gogo, hash, isolation, model, organization, personal, planAuthority, planningMetadata, productB, tool } from '../contracts/fixtures.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
-import { ALL, criticTables, logicalPublishTables, S5_TABLE_RULES } from './s5-table-rules.ts';
+import { ALL, criticTables, logicalPublishTables, S5_COLUMN_GRANTS, S5_TABLE_RULES } from './s5-table-rules.ts';
 import type { Cell, Op, Privilege, Role } from './s5-table-rules.ts';
 import { fixtureBroker, fixtureDeployment, fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 
@@ -669,6 +669,46 @@ function candidateSha() {
   }
 }
 
+// Issue #425: a table v2_app holds any privilege on is RLS-enabled with FORCE RLS; no table or column grants anything
+// to PUBLIC; v2_app holds no TRUNCATE, REFERENCES or TRIGGER (outside the CRUD cells the matrix probes).
+async function catalogViolations(sql: Sql) {
+  const { rows } = await sql.query(`SELECT c.relname AS name,
+      c.relrowsecurity AND c.relforcerowsecurity AS forced,
+      has_table_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        OR has_any_column_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,REFERENCES') AS reachable,
+      has_table_privilege('v2_app', c.oid, 'TRUNCATE,REFERENCES,TRIGGER')
+        OR has_any_column_privilege('v2_app', c.oid, 'REFERENCES') AS non_crud,
+      EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x WHERE x.grantee = 0)
+        OR EXISTS (SELECT 1 FROM pg_attribute a, aclexplode(a.attacl) x
+          WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL AND x.grantee = 0) AS public_grant
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='v2' AND c.relkind IN ('r','p') ORDER BY 1`);
+  const list = rows as { name: string; forced: boolean; reachable: boolean; non_crud: boolean; public_grant: boolean }[];
+  return { unforced: list.filter(row => row.reachable && !row.forced).map(row => row.name),
+    publicGrants: list.filter(row => row.public_grant).map(row => row.name),
+    nonCrud: list.filter(row => row.non_crud).map(row => row.name) };
+}
+
+// Columns v2_app may INSERT/UPDATE where it holds no table-level privilege of that kind.
+async function columnLimitedGrants(sql: Sql) {
+  const { rows } = await sql.query(`SELECT c.relname AS table_name, p.privilege_type,
+      array_agg(a.attname::text ORDER BY a.attnum) AS columns
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      CROSS JOIN (VALUES ('INSERT'), ('UPDATE')) p(privilege_type)
+    WHERE n.nspname='v2' AND c.relkind IN ('r','p') AND NOT has_table_privilege('v2_app', c.oid, p.privilege_type)
+      AND has_column_privilege('v2_app', c.oid, a.attnum, p.privilege_type)
+    GROUP BY 1,2 ORDER BY 1,2`);
+  return rows as { table_name: string; privilege_type: 'INSERT' | 'UPDATE'; columns: string[] }[];
+}
+
+function expectedColumnGrants() {
+  return Object.entries(S5_COLUMN_GRANTS).sort(([a], [b]) => a < b ? -1 : 1).flatMap(([table, grants]) =>
+    (['INSERT', 'UPDATE'] as const).flatMap(privilege => {
+      const columns = grants[privilege];
+      return columns ? [{ table_name: table, privilege_type: privilege, columns: [...columns] }] : [];
+    }));
+}
+
 async function matrixCase(f: Fixture, t: TestContext) {
   const { db } = f;
   const tables = await catalogTables(db.admin);
@@ -677,35 +717,23 @@ async function matrixCase(f: Fixture, t: TestContext) {
     'v2 tables with no I-MTX-1 expectation');
   assert.deepEqual(Object.keys(S5_TABLE_RULES).filter(name => !tables.some(table => table.name === name)), [],
     'I-MTX-1 expectations for missing tables');
-  // Issue #425 catalog invariants (additive; the cells below stay authored, never derived from these):
-  // a table v2_app can touch at all is RLS-enabled and FORCE RLS, and no v2 table grants anything to PUBLIC.
-  const catalog = await withConnection(db.admin, sql => sql.query(`SELECT c.relname AS name,
-      c.relrowsecurity AND c.relforcerowsecurity AS forced,
-      has_table_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
-        OR has_any_column_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE') AS app_reachable,
-      EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a WHERE a.grantee = 0) AS public_grant
-    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='v2' AND c.relkind IN ('r','p') ORDER BY 1`));
-  const catalogRows = catalog.rows as { name: string; forced: boolean; app_reachable: boolean; public_grant: boolean }[];
-  assert.deepEqual(catalogRows.filter(row => row.app_reachable && !row.forced).map(row => row.name), [],
-    'v2 tables reachable by v2_app without RLS and FORCE RLS');
-  assert.deepEqual(catalogRows.filter(row => row.public_grant).map(row => row.name), [], 'v2 tables with a PUBLIC grant');
-  // Assert the complete column grants, including columns omitted by the normal INSERT probe.
-  const grants = await withConnection(db.admin, sql => sql.query(`SELECT table_name, privilege_type,
-      array_agg(column_name::text ORDER BY ordinal_position) AS columns
-    FROM information_schema.column_privileges JOIN information_schema.columns
-      USING (table_schema,table_name,column_name)
-    WHERE table_schema='v2' AND table_name=ANY($1::text[]) AND grantee='v2_app'
-      AND privilege_type IN ('INSERT','UPDATE')
-    GROUP BY table_name,privilege_type ORDER BY table_name,privilege_type`, [criticTables]));
-  const subject = ['scope_id', 'goal_id', 'actor_id', 'principal_id'];
-  assert.deepEqual(grants.rows, [
-    { table_name: 'pilot_critic_turns', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'slot',
-      'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'] },
-    { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id', 'dispatch_state'] },
-    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'] },
-    { table_name: 'pilot_critique_outbox', privilege_type: 'UPDATE', columns: ['delivered_at'] },
-    { table_name: 'pilot_critique_runs', privilege_type: 'INSERT', columns: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
-  ]);
+  // Issue #425 catalog invariants (additive; the cells below stay authored, never derived from these).
+  assert.deepEqual(await withConnection(db.admin, catalogViolations), { unforced: [], publicGrants: [], nonCrud: [] }, 'I-MTX-1 catalog invariants');
+  assert.deepEqual(await withConnection(db.admin, columnLimitedGrants), expectedColumnGrants(), 'v2_app column-limited INSERT/UPDATE grants differ from S5_COLUMN_GRANTS');
+  // Each invariant is shown to catch its own violation: the grants below are applied and rolled back.
+  await withConnection(db.admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_owner');
+    await sql.query('GRANT SELECT (goal_id) ON v2.goals TO PUBLIC');
+    await sql.query('GRANT TRUNCATE ON v2.scopes TO v2_app');
+    await sql.query('GRANT UPDATE (scope_id) ON v2.pilot_critique_outbox TO v2_app');
+    await sql.query('RESET ROLE');
+    const violated = await catalogViolations(sql);
+    assert.deepEqual(violated.publicGrants, ['goals']);
+    assert.deepEqual(violated.nonCrud, ['scopes']);
+    const columns = await columnLimitedGrants(sql);
+    assert.ok(columns.some(row => row.table_name === 'pilot_critique_outbox' && row.privilege_type === 'UPDATE' && row.columns.includes('scope_id')));
+    throw new Rollback(undefined);
+  })).catch((error: unknown) => { if (!(error instanceof Rollback)) throw error; });
   const counts = await withConnection(db.admin, async sql => {
     const result: Record<string, { scope: string; principal: string | null; n: number }[]> = {};
     for (const table of tables) {

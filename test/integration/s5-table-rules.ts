@@ -107,3 +107,17 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   v1_import_manifest_pins: rule(none),
   workflow_steps: rule(workers, command),
 };
+
+// Issue #425: columns v2_app may INSERT/UPDATE on tables where it holds no table-level privilege of that kind.
+// Authored from the migrations' GRANT text; the matrix case compares it with pg_catalog in both directions, so a
+// widened column grant (e.g. UPDATE (scope_id)) fails even when every CRUD cell still matches.
+const subject = ['scope_id', 'goal_id', 'actor_id', 'principal_id'];
+export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly INSERT?: readonly string[]; readonly UPDATE?: readonly string[] }>> = {
+  pilot_critic_turns: {
+    INSERT: [...subject, 'plan_digest', 'turn_id', 'slot', 'request_digest', 'invocation_id', 'fence_digest', 'lease_id',
+      'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'],
+    UPDATE: ['lease_closed', 'observation', 'session_id', 'dispatch_state'],
+  },
+  pilot_critique_outbox: { INSERT: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'], UPDATE: ['delivered_at'] },
+  pilot_critique_runs: { INSERT: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
+};

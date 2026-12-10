@@ -1,7 +1,7 @@
 import { verify, type KeyObject } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { id, sameGoal, sameScope, sameSubject, type GoalPath, type Subject } from '../contracts/scope.ts';
+import { id, sameGoal, sameScope, sameSubject, type GoalPath, type RunPath, type Subject } from '../contracts/scope.ts';
 import { assertControlGrant } from './commands.ts';
 import { CompletionReadback } from './replan.ts';
 import { scopeKey, type Sql } from './postgres.ts';
@@ -35,4 +35,10 @@ export async function ingestPilotVerification(input: unknown, environmentId: str
     if (!rows[0] || canonicalDigest(rows[0].body) !== canonicalDigest(check)) throw new Error('verification_conflict');
   });
   return { path, verificationCheckId: check.verificationCheckId, exactRevision: check.exactRevision };
+}
+
+export async function g5PublishVerified(sql: Sql, path: RunPath, planDigest: string, head: string) {
+  const { rows } = await sql.query('SELECT v2.g5_publish_verified($1,$2,$3,$4,$5,$6,$7) AS verified',
+    [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, planDigest, head]);
+  return rows[0]?.verified === true;
 }

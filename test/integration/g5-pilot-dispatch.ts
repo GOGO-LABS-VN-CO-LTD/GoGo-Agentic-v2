@@ -1569,6 +1569,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const installation = fixtureInstallation();
         const effects = join(hostRoot, 'effects.json');
         return { G5_TEST_ROOT: hostRoot, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: exportedRequest,
+          ...(!revisionCase && { G5_TEST_VERIFICATION_DB_FILE: config.database.bootstrap }),
           G5_TEST_PROOF_CONTENT: runId, G5_MANIFEST_PATH: manifestFile, G5_WORKER_PROOF: proofFile,
           G5_WORKER_PUBLIC_KEY: await realpath(workerProofPublicKey),
           G5_POLICY_PATH: await saveHostFile('execution-policy.json', JSON.stringify({ environmentId: config.environmentId, rolePolicy: config.rolePolicy })),
@@ -1710,6 +1711,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                     [...delivery, request.claimRequestId, effect.intent, effect.sha, boundRequest, target, effect.logical_run_id,
                       'push', effect.target_digest, intent, approvedInput, manifest.approvalGrantPolicyVersion, dispatch]));
               assert.deepEqual((await writeEffect(request, pilotTarget, effect.intent_digest, false)).rows, [{ written: true }]);
+              // The real worker's exact prepared delivery cannot dispatch before a verifier records evidence.
+              assert.deepEqual((await writeEffect(request, pilotTarget, effect.intent_digest, true)).rows, [{ written: false }]);
               for (const dispatch of [false, true]) {
                 const changedRequest: typeof request = { ...request, invocationId: 'different-invocation' };
                 assert.deepEqual((await writeEffect(changedRequest, pilotTarget, effect.intent_digest, dispatch)).rows, [{ written: false }]);
@@ -2534,6 +2537,29 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const before = await head();
           const unchanged = { plans: await revisions(), counts: await counts(), usage: await usage(), critique: await query(
             'SELECT count(*)::int AS n FROM v2.plan_critique_entries WHERE (scope_id,goal_id)=($1,$2)', runKeys) };
+          const attemptArgs = claimArgs(candidate, 'initial-pilot-claim');
+          const attestAttempt = async (expectedBase: string) => {
+            const exported = z.object({ manifestFile: z.string(), requestFile: z.string(), worktree: z.string() })
+              .parse(await cli('export', ...attemptArgs));
+            const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
+            assert.equal(manifest.request.planDigest, planDigest(candidate));
+            assert.equal(manifest.request.write?.baseSha, expectedBase);
+            assert.equal(manifest.workspace.baseOid, expectedBase);
+            const reviewFile = join(handoff, manifest.request.attemptId + '-review.json');
+            const expiry = new Date(Date.now() + 540_000).toISOString();
+            await cli('attest-export', ...attemptArgs, expiry, '--out', reviewFile);
+            const { claims } = G5AttemptReviewSchema.parse(await readJson(reviewFile));
+            const response = await files.file('g5-attestation-handoff/' + manifest.request.attemptId + '-signature.json', JSON.stringify({
+              claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url'),
+            }));
+            await cli('attest-import', ...attemptArgs, '--in', response);
+            const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...attemptArgs, expiry));
+            const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile);
+            const run = () => exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+              '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
+            { env: { ...process.env, ...hostEnv }, signal: t.signal });
+            return { run, effects: hostEnv.G5_TEST_EFFECTS, request: manifest.request };
+          };
           await writeFile(join(repository, 'README.md'), 'Sandbox notes\n');
           git('add', 'README.md');
           const target = git('commit-tree', git('write-tree'), '-p', baseSha, '-m', 'Update sandbox notes');
@@ -2577,43 +2603,26 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             (SELECT count(*)::int FROM v2.g5_logical_publish_effects WHERE (scope_id,goal_id)=($1,$2)) AS logical,
             (SELECT count(*)::int FROM v2.g5_publish_effect_deliveries WHERE (scope_id,goal_id)=($1,$2)) AS deliveries,
             (SELECT count(*)::int FROM v2.g5_publish_effect_dispatches WHERE (scope_id,goal_id)=($1,$2)) AS dispatches`, runKeys)).rows;
-          const attemptPublish = async () => {
-            assert.deepEqual(await cli('await-claim', ...claimArgs(candidate, 'initial-pilot-claim')),
-              { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
-                scopeEpoch: candidate.scopeEpoch, admitted: true });
-            const exported = z.object({ manifestFile: z.string(), requestFile: z.string(), worktree: z.string() })
-              .parse(await cli('export', ...claimArgs(candidate, 'initial-pilot-claim')));
-            const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
-            assert.equal(manifest.request.planDigest, planDigest(candidate));
-            assert.equal(manifest.request.write?.baseSha, target);
-            assert.equal(manifest.workspace.baseOid, target);
-            assert.notEqual(candidate.tasks[0]!.baseRevision, target);
-            // The production deployment issues the worker proof only for the review its issuer signed.
-            const attemptArgs = claimArgs(candidate, 'initial-pilot-claim');
-            const reviewFile = join(handoff, manifest.request.attemptId + '-review.json');
-            const expiry = new Date(Date.now() + 540_000).toISOString();
-            await cli('attest-export', ...attemptArgs, expiry, '--out', reviewFile);
-            const { claims } = G5AttemptReviewSchema.parse(await readJson(reviewFile));
-            const response = await files.file('g5-attestation-handoff/' + manifest.request.attemptId + '-signature.json', JSON.stringify({
-              claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url'),
-            }));
-            await cli('attest-import', ...attemptArgs, '--in', response);
-            const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...attemptArgs, expiry));
-            const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile);
-            const run = exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
-              '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
-            { env: { ...process.env, ...hostEnv }, signal: t.signal });
-            return { run, effects: hostEnv.G5_TEST_EFFECTS };
-          };
+          const entryDenied = (reason: string, status: 'blocked' | 'denied') =>
+            (error: Error & { code?: number; stdout?: string }) => {
+              assert.equal(error.code, 1);
+              assert.deepEqual(JSON.parse(error.stdout ?? ''), { status, reason });
+              return true;
+            };
           if (revisionCase === 'forged') {
-            // A decision from any session other than control is stored unmarked, whatever the writer of the row claims.
-            // The export tooling still follows it, so the database writer is the boundary that refuses the base.
             await withConnection(admin, sql => forge(sql, 'forged-base'));
             assert.deepEqual(await decisionSources(), [{ decision_id: 'forged-base', g5_control_recorded: false }]);
-            const { run, effects } = await attemptPublish();
-            await assert.rejects(run);
-            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
-            assert.deepEqual(await publishRows(), [{ logical: 0, deliveries: 0, dispatches: 0 }]);
+            await assert.rejects(cli('export', ...attemptArgs), /BLOCKED g5_unverified_base_refresh/u);
+            // Issue a real proof while the ref is at the approved base, then move it before worker entry.
+            git('update-ref', 'refs/heads/main', baseSha, target);
+            const stale = await attestAttempt(baseSha);
+            git('update-ref', 'refs/heads/main', target, baseSha);
+            await assert.rejects(stale.run(), entryDenied('g5_unverified_base_refresh', 'denied'));
+            const counters = { launches: 0, pushes: 0, pulls: 0 };
+            assert.partialDeepStrictEqual(await readJson(stale.effects), counters);
+            const rows = [{ logical: 0, deliveries: 0, dispatches: 0 }];
+            assert.deepEqual(await publishRows(), rows);
+            t.diagnostic(JSON.stringify({ denial: 'g5_unverified_base_refresh', ...counters, ...rows[0] }));
             // A reviewed refresh that starts at the unmarked base is refused by the control session too. The approved
             // base never moved to it, so marking its successor would approve a segment nobody verified.
             await writeFile(join(repository, 'NOTES.md'), 'More sandbox notes\n');
@@ -2651,10 +2660,57 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             [{ body: { reason: 'outside_paths_and_contracts', previousApprovalId: approvalId, refreshedRevision: target } }]);
           // The control session recorded this decision for the command that verified the evidence.
           assert.deepEqual(await decisionSources(), [{ decision_id: decision.decisionId, g5_control_recorded: true }]);
-          // Publish on the refreshed base. The writer checks the approved action and the recorded refresh.
-          const { run, effects } = await attemptPublish();
-          assert.partialDeepStrictEqual(JSON.parse((await run).stdout), { status: 'published' });
-          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1 });
+          // A signed neutral refresh retires the original base even if the workspace ref moves back.
+          git('update-ref', 'refs/heads/main', baseSha, target);
+          await assert.rejects(cli('export', ...attemptArgs), /BLOCKED g5_unverified_base_refresh/u);
+          git('update-ref', 'refs/heads/main', target, baseSha);
+          const { run, effects, request } = await attestAttempt(target);
+          const blocked = async () => {
+            await assert.rejects(run(), entryDenied('g5_publish_verification_required', 'blocked'));
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+            assert.deepEqual(await publishRows(), [{ logical: 2, deliveries: 2, dispatches: 0 }]);
+          };
+          await blocked();
+          const ledger = new DatabaseSync(attempt.ledgerPath, { readOnly: true });
+          const prepared = z.object({ sha: z.string() }).parse(ledger.prepare(
+            "SELECT json_extract(prepared,'$.sha') AS sha FROM g5_publish").get());
+          ledger.close();
+          assert.equal(git('show', '-s', '--format=%P', prepared.sha), target);
+          assert.equal(git('diff-tree', '--no-commit-id', '--name-only', '-r', prepared.sha), request.write?.file);
+          assert.equal(git('show', prepared.sha + ':' + request.write!.file), runId);
+          const task = candidate.tasks[0]!;
+          const verifier = makeGrant('verify-prepared-publish', owner.subject, 'verify', 'verify',
+            { scope: path.scope, kind: 'task', resourceId: task.path.taskId });
+          await provision(admin, sql => storeGrant(sql, verifier, reviewer.context));
+          const recordVerification = async (executionRunId: string, exactRevision: string) => {
+            const checkPath = { ...request.path, executionRunId };
+            for (const verificationCheckId of new Set(task.dod.map(check => check.verificationCheckId))) {
+              const digest = canonicalDigest({ checkPath, verificationCheckId, exactRevision });
+              const check = { path: checkPath, verificationCheckId, exactRevision, result: 'pass',
+                evidence: { evidenceId: digest, revision: 1, digest }, verifiedBy: verifier.grantee, grant: verifier };
+              const claims = { action: 'record-verification', environmentId: config.environmentId, check };
+              const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url');
+              const file = await files.file('verification-' + digest + '.json', JSON.stringify({ claims, signature }));
+              assert.deepEqual(await cli('record-verification', path.goalId, file), { path: checkPath, verificationCheckId, exactRevision });
+            }
+          };
+          const otherRun = 'other-verified-execution';
+          assert.equal((await query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body)
+            SELECT scope_id,goal_id,plan_id,task_id,$6,jsonb_set(body,'{path,executionRunId}',to_jsonb($6::text))
+            FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+          [...runKeys, request.path.planId, request.path.taskId, request.path.executionRunId, otherRun])).rowCount, 1);
+          await recordVerification(otherRun, prepared.sha);
+          await blocked();
+          await recordVerification(request.path.executionRunId, target);
+          await blocked();
+          await recordVerification(request.path.executionRunId, prepared.sha);
+          assert.partialDeepStrictEqual(JSON.parse((await run()).stdout), { status: 'published', sha: prepared.sha });
+          assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
+          const receipts = (await query(`SELECT run_id,check_id,exact_revision,body#>>'{evidence,evidenceId}' AS receipt_id
+            FROM v2.g5_verification_receipts WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)
+            ORDER BY run_id,check_id,exact_revision`, [...runKeys, request.path.planId, request.path.taskId])).rows;
+          assert.equal(receipts.length, new Set(task.dod.map(check => check.verificationCheckId)).size * 3);
+          t.diagnostic(JSON.stringify({ base: target, head: prepared.sha, receipts, launches: 1, pushes: 1, pulls: 1 }));
           assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
             WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) ORDER BY effect_kind`, [...runKeys, candidate.path.planId])).rows,
           [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);

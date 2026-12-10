@@ -87,6 +87,12 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
   ...schedulerGateVariants] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
+export function assertMigrationUpgrade(before: readonly Record<string, unknown>[], upgraded: readonly Record<string, unknown>[],
+  expected: readonly string[]) {
+  assert.deepEqual(upgraded.slice(0, before.length), before);
+  assert.deepEqual(upgraded.slice(before.length).map(row => row.name), expected);
+}
+
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
   if (['publish', 'interrupted_cleanup', 'expired_publish'].includes(variant)) return '0069_scheduler_claim_successions.sql';
   if (variant === 'completion_readback_upgrade') return '0059_scheduler_claim_completion.sql';
@@ -273,9 +279,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual((await history()).rows, withRequestIdentity);
     await migrate(admin);
     const currentHistory = (await history()).rows;
-    assert.deepEqual(currentHistory.slice(0, withRequestIdentity.length), withRequestIdentity);
-    assert.deepEqual(currentHistory.slice(-migrationsFrom('0065_run_checkpoints.sql').length).map(row => row.name),
-      [...migrationsFrom('0065_run_checkpoints.sql')]);
+    assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
     await migrate(admin);
     assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
@@ -680,8 +684,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, history057.length), history057);
-    assert.deepEqual(upgraded.slice(-migrationsFrom('0058_scheduler_claim_supersession.sql').length).map(row => row.name), [...migrationsFrom('0058_scheduler_claim_supersession.sql')]);
+    assertMigrationUpgrade(history057, upgraded, migrationsFrom('0058_scheduler_claim_supersession.sql'));
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
@@ -1470,8 +1473,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         await migrate(admin, undefined, 'recovery/060');
         await upgradeMeteredFixture();
         const upgraded = (await history()).rows;
-        assert.deepEqual(upgraded.slice(0, after.length), after);
-        assert.deepEqual(upgraded.slice(-migrationsFrom('0061_pilot_planner_turns.sql').length).map(row => row.name), [...migrationsFrom('0061_pilot_planner_turns.sql')]);
+        assertMigrationUpgrade(after, upgraded, migrationsFrom('0061_pilot_planner_turns.sql'));
         assert.deepEqual((await savedClaims()).rows, completed.rows);
         assert.deepEqual((await states()).rows, execution.rows);
         assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);

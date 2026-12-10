@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { migrationProblems, registerMigration, type Registry } from '../../tools/check-migrations.ts';
 import { latestRecoveryRelease, migrationRegistry, migrations, migrationsFrom } from '../../src/persistence/postgres.ts';
+import { assertMigrationUpgrade } from '../integration/g5-entry.ts';
 
 const hash = (sql: string) => createHash('sha256').update(sql).digest('hex');
 const files = new Map([['0001_a.sql', 'a;'], ['0002_b.sql', 'b;'], ['0003_c.sql', 'c;']]);
@@ -93,4 +94,13 @@ void test('#424 the real registry exposes the latest cut and derived slices', ()
   assert.equal(tail[0], '0065_run_checkpoints.sql');
   assert.equal(tail.at(-1), migrations.at(-1));
   assert.throws(() => migrationsFrom('9999_missing.sql' as (typeof migrations)[number]), /unknown migration/u);
+});
+
+void test('#424 recovery/064 upgrade rejects an extra history row before 0065', () => {
+  const before = migrations.slice(0, migrations.indexOf('0064_request_identity.sql') + 1).map(name => ({ name }));
+  const expected = migrationsFrom('0065_run_checkpoints.sql');
+  const appended = expected.map(name => ({ name }));
+  assertMigrationUpgrade(before, [...before, ...appended], expected);
+  assert.throws(() => assertMigrationUpgrade(before, [...before, { name: 'unexpected.sql' }, ...appended], expected),
+    assert.AssertionError);
 });

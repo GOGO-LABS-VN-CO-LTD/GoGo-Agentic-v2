@@ -49,9 +49,9 @@ import { Scheduler } from '../../src/scheduler/claim.ts';
 import { taskInputDigest } from '../../src/planning/replan.ts';
 import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
-import { decisions, generate } from '../tools/g5-config-fixture.ts';
+import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
 import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
-import { launcherTool, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import type { PilotIdentity } from '../../tools/g5-pilot-dispatch.ts';
 import { effectAuthority, evidence, hash, model, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
@@ -62,7 +62,7 @@ import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, materia
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
-import { fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
+import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { upgradeLegacyPilot } from './g5-pilot.ts';
@@ -91,12 +91,12 @@ const legacyPilotVector = {
 } as const;
 const defaultRunId = 'pilot-dispatch-rehearsal';
 const runWindow = 'w-dispatch-rehearsal';
-const bindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
+const defaultBindings = { effectiveConfigDigest: hash, grantSnapshotDigest: canonicalDigest('g5-grant-authority'),
   budgetPolicyDigest: canonicalDigest('g5-budget-policy') };
 const direct = GrantSchema.refine(grant => grant.kind === 'direct');
 type DirectGrant = Extract<Grant, { kind: 'direct' }>;
 const fixtureFiles = z.strictObject({
-  configPath: z.string(), callerGrants: z.record(z.string(), direct), approvalFile: z.string(),
+  configPath: z.string(), budgetPolicyDigest: digest.optional(), callerGrants: z.record(z.string(), direct), approvalFile: z.string(),
   candidateFile: z.string(), preparedFile: z.string(), gateTrace: z.string(), appDsn: z.string(), adminDsn: z.string().optional(),
   signingKeyFile: z.string().optional(),
 });
@@ -178,6 +178,7 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
 export async function setupChild(path: string) {
   const fixture = fixtureFiles.parse(await readJson(path));
   const config = await readJson(fixture.configPath) as PilotConfig;
+  const bindings = { ...defaultBindings, budgetPolicyDigest: fixture.budgetPolicyDigest ?? defaultBindings.budgetPolicyDigest };
   const requestPath = process.env.G5_TEST_DISPATCH_EXECUTION;
   if (requestPath) {
     const { readPilotSecret, verifiedIdentity } = await import('../../tools/g5-pilot.ts');
@@ -1174,10 +1175,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const result = generate(input, output);
     assert.equal(result.status, 0, result.stderr);
     const { rolePolicy } = configSchema.parse(await readJson(join(output, 'pilot.json')));
-    // Keep the neutral replan's fixture ingress operations alongside the generated rows.
-    const rows = new Map(rolePolicy.operations.map(row => [row.operationId, row]));
-    policy = { ...rolePolicy, operations: fixtureDeployment.rolePolicy.operations
-      .map(row => rows.get(row.operationId) ?? row) };
+    policy = pilotReplanFixturePolicy(rolePolicy);
   }
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
     const namespace = 'pilot-dispatch';
@@ -1264,6 +1262,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const { approval, callerGrants } = goalGrants(path);
     const billingAccountId = scopedGrants ? 'pilot' : 'fixture-codex-account';
     const costCenterId = 'fixture-builder-cost-center';
+    const budgetWindow = { window_id: runWindow, starts_at: new Date(createdAt), ends_at: new Date(createdAt + 600_000),
+      max_calls: 1, openrouter_cap_micros: 0, lane: 'g3' as const };
     const usageGrant = makeGrant('pilot-builder-usage', worker.subject, 'append', 'metering',
       builderUsageResource(goalPath, billingAccountId, costCenterId));
     if (!scopedGrants) callerGrants['usage.append'] = usageGrant;
@@ -1301,6 +1301,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const appDsn = await dsn(config.database.app);
     const fixture = await files.file('ports.json', JSON.stringify({ configPath, callerGrants, approvalFile,
       candidateFile, preparedFile, gateTrace, appDsn,
+      ...(scopedGrants && { budgetPolicyDigest: pilotBudgetDigest(budgetWindow, billingAccountId, costCenterId) }),
       ...(!production && { signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }) }));
     const env: NodeJS.ProcessEnv = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture, G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'notices'),
       ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }),
@@ -1485,6 +1486,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         openRouterCapMicros: micros * 2, openRouterSecretRef: '/fixtures/pilot', claudeSecretRef: '/fixtures/pilot-critic',
       });
       const dbTime = async () => z.date().parse((await query('SELECT clock_timestamp() AS now', [])).rows[0]?.now).getTime();
+      if (scopedGrants) {
+        await withConnection(admin, connection => transaction(connection, async sql => {
+          await sql.query('INSERT INTO v2.budget_accounts VALUES ($1,1,0)', [billingAccountId]);
+          await sql.query(`INSERT INTO v2.reasoning_windows
+            (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+            VALUES ($1,$2,$3,$4,$5,$6,'g3')`, [key, budgetWindow.window_id, budgetWindow.starts_at, budgetWindow.ends_at,
+            budgetWindow.max_calls, budgetWindow.openrouter_cap_micros]);
+        }));
+      }
       if (nextGrants) {
         const start = await dbTime();
         const cutover = start + 75_000;
@@ -2715,18 +2725,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(await cli('await-claim', ...attemptArgs),
             { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
               scopeEpoch: candidate.scopeEpoch, admitted: true });
-          // Install the planned Goal's budget authority without seeding either scoped grant.
           const budgetStart = await dbTime();
-          await withConnection(admin, connection => transaction(connection, async sql => {
-            await sql.query('INSERT INTO v2.budget_accounts VALUES ($1,1,0)', [billingAccountId]);
-            await sql.query(`INSERT INTO v2.reasoning_windows
-              (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
-              VALUES ($1,$2,$3,$4,1,0,'g3')`, [key, runWindow, new Date(budgetStart), new Date(budgetStart + 600_000)]);
-            await sql.query(`INSERT INTO v2.budget_window_bindings
-              (scope_id,window_id,lane,goal_id,logical_run_id,generation,authorized_cap_ref,account_id,cost_center_id,max_calls,cap_micros)
-              VALUES ($1,$2,'g3',$3,$4,0,$5,$6,$7,1,0)`,
-            [key, runWindow, path.goalId, logicalRunId, candidate.budgetPolicyDigest, billingAccountId, costCenterId]);
-          }));
+          assert.equal((await query(`SELECT 1 FROM v2.budget_window_bindings
+            WHERE (scope_id,goal_id,lane)=($1,$2,'g3')`, runKeys)).rowCount, 0);
           const ownerPrivate = join(ownerDirectory, 'pilot-grant-owner.key');
           await writeFile(ownerPrivate, files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
           const ownerPublic = files.config.identities.owner.publicKeyFile;
@@ -2804,8 +2805,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               { action: 'record-verification', environmentId: config.environmentId, check });
             return { proof, result: { path: checkPath, verificationCheckId, exactRevision } };
           };
-          const noGrant = makeGrant(verification.grantId, owner.subject, 'verify', 'verify',
-            { scope: path.scope, kind: 'task', resourceId: task.path.taskId });
+          const noGrant = { ...makeGrant(verification.grantId, owner.subject, 'verify', 'verify',
+            { scope: path.scope, kind: 'task', resourceId: task.path.taskId }, 'g5-pilot-' + canonicalDigest(verification)),
+          issuedAt: verification.issuedAt, expiresAt: verification.expiresAt };
           const checkIds = [...new Set(task.dod.map(check => check.verificationCheckId))];
           assert.ok(checkIds.length > 0);
           const absent = await verificationProof(request.path.executionRunId, prepared.sha, checkIds[0]!, noGrant);
@@ -2921,8 +2923,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           expiresAt: new Date(Date.now() + 300_000).toISOString() };
         const pendingKeys = [...runKeys, pending.path.planId, pending.path.taskId, pendingRun.executionRunId];
         const completedReceipt = { evidenceId: 'completed-a-check', revision: 1, digest: canonicalDigest(completedRun) };
-        const verifier = makeGrant('verify-completed-a', owner.subject, 'verify', 'verify',
-          { scope: path.scope, kind: 'task', resourceId: completed.path.taskId });
+        const verifierClaims = { version: 1, action: 'issue-grant', kind: 'verification', environmentId: config.environmentId,
+          policyDigest: config.policyDigest, path: goalPath, grantId: 'verify-completed-a', grantee: owner.subject,
+          issuedAt: settings.createdAt, expiresAt: settings.grantExpiresAt, planId: parent.path.planId, taskId: completed.path.taskId };
+        const verifier = makeGrant(verifierClaims.grantId, owner.subject, 'verify', 'verify',
+          { scope: path.scope, kind: 'task', resourceId: completed.path.taskId }, 'g5-pilot-' + canonicalDigest(verifierClaims));
         await provision(admin, sql => storeGrant(sql, verifier, reviewer.context));
         const authorUsage = fixtureAuthor(parent).usage;
         await withConnection(admin, sql => transaction(sql, async tx => {

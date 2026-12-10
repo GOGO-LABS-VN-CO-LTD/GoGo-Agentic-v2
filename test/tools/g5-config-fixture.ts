@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { OPERATION_REGISTRY, OperationSchema, type RolePolicy } from '../../src/contracts/policy.ts';
 import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
 
 const repo = fileURLToPath(new URL('../..', import.meta.url));
@@ -48,3 +49,12 @@ export const generate = (input: string, destination: string) => {
   return result;
 };
 
+export function pilotReplanFixturePolicy(rolePolicy: RolePolicy): RolePolicy {
+  const generated = new Set(rolePolicy.operations.map(row => row.operationId));
+  for (const operation of ['usage.append', 'grant.issue_root'] as const) {
+    assert.ok(generated.has(operation), `Generated pilot policy missing ${operation}`);
+  }
+  const replan = OPERATION_REGISTRY.filter(row => !generated.has(row.operationId)
+    && (row.operationId === 'replan.record_evidence' || row.operationId === 'replan.apply'));
+  return { ...rolePolicy, operations: [...rolePolicy.operations, ...replan.map(row => OperationSchema.parse(row))] };
+}

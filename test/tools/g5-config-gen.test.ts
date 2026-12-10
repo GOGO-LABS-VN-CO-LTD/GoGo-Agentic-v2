@@ -1,4 +1,4 @@
-import { decisions, generate, generatorArgs } from './g5-config-fixture.ts';
+import { decisions, generate, generatorArgs, pilotReplanFixturePolicy } from './g5-config-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
@@ -497,4 +497,25 @@ void test('the checklist retires the bootstrap DSN and preserves the generated p
   assert.equal(result.status, 0, result.stderr);
   await assert.rejects(lstat(chosen.database.bootstrap), { code: 'ENOENT' });
   assert.deepEqual(await readFile(pilot), before);
+});
+
+void test('#439 pilot replan fixture requires both generated grant operations', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, result.stderr);
+  const { rolePolicy } = configSchema.parse(JSON.parse(await readFile(join(destination, 'pilot.json'), 'utf8')));
+  const fixture = pilotReplanFixturePolicy(rolePolicy);
+  const generated = new Set(rolePolicy.operations.map(row => row.operationId));
+  assert.deepEqual(fixture.operations.filter(row => !generated.has(row.operationId))
+    .map(row => row.operationId).sort(), ['replan.apply', 'replan.record_evidence']);
+  for (const operation of ['usage.append', 'grant.issue_root'] as const) {
+    assert.deepEqual(fixture.operations.find(row => row.operationId === operation),
+      rolePolicy.operations.find(row => row.operationId === operation));
+    assert.throws(() => pilotReplanFixturePolicy({ ...rolePolicy,
+      operations: rolePolicy.operations.filter(row => row.operationId !== operation) }), new RegExp(operation, 'u'));
+  }
 });

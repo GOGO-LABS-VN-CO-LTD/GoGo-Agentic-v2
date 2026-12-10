@@ -43,9 +43,10 @@ import { goalEdges } from '../src/temporal/workflows/goal-edges.ts';
 import { WORKFLOW_TYPE } from '../src/temporal/workflows/protocol.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
-import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
+import { pilotBriefEvidence, pilotProofAcceptance, readPilotBudgetWindows, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
+import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
@@ -65,6 +66,23 @@ export const pilotDispatchSchema = z.strictObject({
   return lifetime > 0 && lifetime <= maxBuilderGrantLifetimeMs;
 }, { path: ['grantExpiresAt'], message: 'Builder grant lifetime must be positive and at most 24 hours' });
 type DirectGrant = Extract<Grant, { kind: 'direct' }>;
+
+export async function assertPilotBuilderBudget(sql: Sql, path: PlanPath, rootWindow: string, costCenterId: string) {
+  const billingAccountId = 'pilot';
+  const rows = await readPilotBudgetWindows(sql, path, rootWindow, billingAccountId);
+  const [latest] = rows;
+  const approved = latest?.historical_digest;
+  const matches = rows.filter(row => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), billingAccountId, costCenterId) === approved);
+  const [original] = matches;
+  requirePilot(approved && original && matches.length === 1, 'pilot_grant_cost_center');
+  requirePilot(original.account_id == null || (original.account_id === billingAccountId
+    && original.cost_center_id === costCenterId), 'pilot_grant_cost_center');
+  if (latest.generation != null) {
+    requirePilot(latest.account_id === billingAccountId && latest.cost_center_id === costCenterId
+      && latest.authorized_cap_ref === approved
+      && (latest.window_id === original.window_id || Number(latest.generation) > 0), 'pilot_grant_cost_center');
+  }
+}
 
 export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string): PlanPath {
   const { scope } = config;
@@ -140,7 +158,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const input: unknown = JSON.parse(await readFile(reviewId, 'utf8'));
     const key = await withConnection(await host.control(), sql => readG5OwnerKey(sql, config.environmentId));
     return reader.broker.transactions.run(reader.context, executionRead, sql => ingestPilotVerification(input,
-      config.environmentId, goalPath, verifier.context.principal.subject, key, sql, async work =>
+      config.environmentId, config.policyDigest, goalPath, verifier.context.principal.subject, key, sql, async work =>
         withConnection(await provision(), connection => transaction(connection, async tx => {
           await tx.query('SET LOCAL ROLE v2_provision');
           await work(tx);
@@ -237,16 +255,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         const goal = await readGoalOwner(sql, goalPath);
         requirePilot(goal.environmentId === config.environmentId && sameGoal(goal.path, goalPath)
           && sameSubject(goal.owner, issuer.context.principal.subject), 'pilot_grant_goal');
+        const head = await readGoalHead(sql, goalPath, config.environmentId);
+        const { plan } = await loadPlan(sql, issuer.context, goalPath, head);
         if (claims.kind === 'builder-usage') {
-          const { rows: [budget] } = await sql.query(`SELECT cost_center_id FROM v2.budget_window_bindings
-            WHERE (scope_id,goal_id,lane)=($1,$2,'g3') ORDER BY generation DESC LIMIT 1`, [...goalKey(goalPath)]);
-          requirePilot(budget?.cost_center_id === claims.costCenterId, 'pilot_grant_cost_center');
+          await assertPilotBuilderBudget(sql, plan.path, pilotPlanningWindow(settings.runId), claims.costCenterId);
           const { builderUsageResource } = await import('../src/execution/adapter.ts');
           return { purpose: 'metering', action: 'append',
             resource: builderUsageResource(goalPath, 'pilot', claims.costCenterId) };
         }
-        const head = await readGoalHead(sql, goalPath, config.environmentId);
-        const { plan } = await loadPlan(sql, issuer.context, goalPath, head);
         requirePilot(plan.path.planId === claims.planId && plan.tasks.some(task => task.path.taskId === claims.taskId),
           'pilot_grant_task');
         return { purpose: 'verify', action: 'verify', resource: { kind: 'task' as const, scope: path.scope, resourceId: claims.taskId } };

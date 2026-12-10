@@ -27,6 +27,7 @@ import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '.
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
+import { pilotBudgetDigest } from '../../src/reasoning/routes.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
@@ -41,7 +42,7 @@ import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
-import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
+import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
@@ -1396,7 +1397,8 @@ void test('#439 Owner-signed task grant unlocks record-verification and receipt 
     return pilot.grantCommand('record-verification', file);
   }
   const taskGrant = GrantSchema.parse({ ...agent, grantId: grantClaims.grantId, grantee, delegationAllowed: false,
-    capability: { ...agent.capability, action: 'verify', purpose: 'verify',
+    issuedAt: grantClaims.issuedAt, expiresAt: grantClaims.expiresAt,
+    capability: { ...agent.capability, capabilityId: 'g5-pilot-' + canonicalDigest(grantClaims), action: 'verify', purpose: 'verify',
       resource: { kind: 'task', resourceId: task.path.taskId, scope: path.scope } } });
   await assert.rejects(record(taskGrant), /grant_unavailable/u);
   assert.equal(receipts.length, 0);
@@ -1567,4 +1569,34 @@ void test('F-04 pilot CLI retrieves a Run card for the committed approval and re
   assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
   assert.equal(open.mock.callCount(), 1);
   assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#439 builder grant follows the plan budget for unbound and bound windows', async () => {
+  const window = { window_id: 'w-grant-budget', starts_at: new Date('2026-12-11T00:00:00Z'),
+    ends_at: new Date('2026-12-11T01:00:00Z'), max_calls: 1, openrouter_cap_micros: 0, lane: 'g3' as const };
+  const costCenterId = 'builder-cost-center';
+  const historical_digest = pilotBudgetDigest(window, 'pilot', costCenterId);
+  const root = { ...window, historical_digest, account_id: null, cost_center_id: null, generation: null };
+  let rows: Record<string, unknown>[] = [root];
+  const sql: Sql = { query(statement) {
+    const result = statement.includes('v2.reasoning_windows') ? rows : rows.filter(
+      row => 'account_id' in row && row.account_id !== null);
+    return Promise.resolve({ rows: result, rowCount: result.length });
+  } };
+  const issue = (center = costCenterId) => assertPilotBuilderBudget(sql, path, window.window_id, center);
+  await issue();
+  await assert.rejects(issue('unapproved-center'), /pilot_grant_cost_center/u);
+  const bound = { ...root, account_id: 'pilot', cost_center_id: costCenterId, generation: 0,
+    authorized_cap_ref: historical_digest };
+  rows = [bound];
+  await issue();
+  rows = [{ ...bound, account_id: 'unapproved-account' }];
+  await assert.rejects(issue(), /pilot_grant_cost_center/u);
+  rows = [{ ...bound, historical_digest: canonicalDigest('different-budget') }];
+  await assert.rejects(issue(), /pilot_grant_cost_center/u);
+  const successor = { ...bound, window_id: 'successor', generation: 1 };
+  rows = [successor, root];
+  await issue();
+  rows = [{ ...successor, authorized_cap_ref: canonicalDigest('different-budget') }, root];
+  await assert.rejects(issue(), /pilot_grant_cost_center/u);
 });

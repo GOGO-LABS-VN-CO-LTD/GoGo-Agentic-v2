@@ -13,7 +13,7 @@ import { PlanVersionSchema } from '../contracts/domain.ts';
 import type { Approval, PlanTask, PlanVersion } from '../contracts/domain.ts';
 import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
 import { id, DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import type { GoalPath, PlanPath } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
@@ -213,6 +213,19 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
     ])));
 }
 
+export async function readPilotBudgetWindows(sql: Sql, path: PlanPath, rootWindow: string, billingAccountId: string) {
+  const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
+      b.account_id,b.cost_center_id,b.generation,b.authorized_cap_ref,p.body->>'budgetPolicyDigest' AS historical_digest
+      FROM v2.reasoning_windows w
+      LEFT JOIN v2.budget_window_bindings b USING (scope_id,window_id)
+      LEFT JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(w.scope_id,$3,$4)
+      WHERE w.scope_id=$1 AND w.lane='g3' AND
+        (b.goal_id=$3 OR (b.goal_id IS NULL AND (w.window_id=$2
+          OR (w.window_id='g5-pilot' AND p.plan_id IS NOT NULL AND v2.owns_legacy_pilot_window(w.scope_id,$3,$5)))))
+      ORDER BY b.generation DESC NULLS LAST`, [scopeKey(path.scope), rootWindow, path.goalId, path.planId, billingAccountId]);
+  return rows;
+}
+
 export function composePilotPlanning(host: PilotPlanningHost,
   options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
   prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
@@ -237,15 +250,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
   };
   const resolveDigests = async (context: TenantContext, sql: Sql, mode: 'planning' | 'renewal' | 'dispatch' = 'planning',
     preparedConfig?: { config: unknown }) => {
-    const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
-      b.account_id,b.cost_center_id,b.generation,b.authorized_cap_ref,p.body->>'budgetPolicyDigest' AS historical_digest
-      FROM v2.reasoning_windows w
-      LEFT JOIN v2.budget_window_bindings b USING (scope_id,window_id)
-      LEFT JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(w.scope_id,$3,$4)
-      WHERE w.scope_id=$1 AND w.lane='g3' AND
-        (b.goal_id=$3 OR (b.goal_id IS NULL AND (w.window_id=$2
-          OR (w.window_id='g5-pilot' AND p.plan_id IS NOT NULL AND v2.owns_legacy_pilot_window(w.scope_id,$3,$5)))))
-      ORDER BY b.generation DESC NULLS LAST`, [scopeKey(path.scope), rootWindow, path.goalId, path.planId, options.billingAccountId]);
+    const rows = await readPilotBudgetWindows(sql, path, rootWindow, options.billingAccountId);
     const budgetDigest = (row: unknown) => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), options.billingAccountId, options.costCenterId);
     const historical = rows[0]?.historical_digest;
     const matched = historical ? rows.filter(row => budgetDigest(row) === historical) : rows.slice(0, 1);

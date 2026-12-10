@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -8,7 +8,8 @@ import type { TestContext } from 'node:test';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { acceptImage, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
+import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
+import { acceptImage, localImageHost, packHead } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
 } from '../../tools/trusted-admission/guest-image/lock.ts';
@@ -234,12 +235,51 @@ const roster = policySchema.parse(JSON.parse(readFileSync(join(root, 'tools/trus
 const head = 'b'.repeat(40);
 const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: 'a'.repeat(64) };
 const neverHost: GuestHost = { run: () => assert.fail('host must not run'), boot: () => assert.fail('boot must not run') };
-const tapFor = (title: string, count: number, requiredCase?: string) => [
+const tapFor = (title: string, count: number, labels: readonly string[] = []) => [
   'TAP version 13', `# Subtest: ${title}`,
-  ...Array.from({ length: count }, (_, index) => `    ok ${index + 1} - ${index === 0 && requiredCase ? requiredCase : `case ${index + 1}`}`),
+  ...Array.from({ length: count }, (_, index) => `    ok ${index + 1} - ${labels[index] ?? `case ${index + 1}`}`),
   `    1..${count}`, `ok 1 - ${title}`, '1..1', `# tests ${count}`, '# suites 1', `# pass ${count}`, '# fail 0', '# cancelled 0',
   '# skipped 0', '# todo 0', '',
 ].join('\n');
+
+void test('self-acceptance packs the lifecycle fixture from a HEAD-only checkout', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'guest-replay-pack-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd }).toString().trim();
+  const origin = join(dir, 'origin');
+  const repo = join(dir, 'checkout');
+  git(dir, 'init', '-q', origin);
+  const commit = (message: string) => git(origin, '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+    '-c', 'commit.gpgSign=false', 'commit', '-qm', message);
+  writeFileSync(join(origin, 'runtime.ts'), 'historical runtime');
+  git(origin, 'add', 'runtime.ts');
+  commit('historical runtime');
+  const baseline = git(origin, 'rev-parse', 'HEAD');
+  git(origin, 'rm', 'runtime.ts');
+  const fixture = 'ordered-recovery-8956a1f.json';
+  writeFileSync(join(origin, fixture), readFileSync(new URL('../integration/fixtures/' + fixture, import.meta.url)));
+  git(origin, 'add', fixture);
+  commit('protected head');
+  git(dir, 'clone', '-q', '--no-local', '--depth=1', origin, repo);
+  const head = git(repo, 'rev-parse', 'HEAD');
+  assert.equal(spawnSync('git', ['cat-file', '-e', baseline], { cwd: repo }).status, 1);
+  const input = packHead(repo, head);
+  const slots = roster.filter(gate => ['v2', 'integration-temporal-lifecycle'].includes(gate.slot));
+  assert.equal(slots.length, 2);
+  const results = acceptImage({ image, input, roster: slots, host: neverHost, run: (_, guest) => {
+    const slot = slots.find(gate => gate.script === guest.script)!;
+    const checkout = join(dir, slot.slot);
+    git(dir, 'init', '-q', checkout);
+    execFileSync('git', ['index-pack', '--stdin'], { cwd: checkout, input: guest.pack });
+    assert.equal(spawnSync('git', ['cat-file', '-e', baseline], { cwd: checkout }).status, 1);
+    if (slot.kind === 'check') {
+      return { status: `admission-v1 ${head} 0\n`, tap: '' };
+    }
+    assert.equal(git(checkout, 'show', head + ':' + fixture), readFileSync(join(repo, fixture), 'utf8').trim());
+    return { status: `admission-v1 ${head} 0\n`, tap: tapFor(slot.title, slot.minimum) };
+  } });
+  assert.deepEqual(results.map(result => result.error), [undefined, undefined]);
+});
 
 void test('GOGO-82 self-acceptance runs every roster slot through guestResult and fails on any slot', () => {
   const seen: string[] = [];
@@ -251,7 +291,9 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
       if (gate.slot === 'integration-temporal-brain') return { status: `admission-v1 ${'c'.repeat(40)} 0\n`, tap: '' };
       if (gate.kind === 'check') return { status: `admission-v1 ${head} 0\n`, tap: '' };
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
-      return { status: `admission-v1 ${head} 0\n`, tap: tapFor(gate.title, count, gate.requiredCase) };
+      const pilotNames = pilotNamesFor(gate.slot);
+      const labels = gate.requiredCases ?? (gate.requiredCase ? [gate.requiredCase] : []);
+      return { status: `admission-v1 ${head} 0\n`, tap: pilotNames ? pilotTap(pilotNames) : tapFor(gate.title, count, labels) };
     } });
   assert.deepEqual(seen, roster.map(entry => entry.script));
   const failed = results.filter(result => !result.passed).map(result => [result.slot, result.error]);

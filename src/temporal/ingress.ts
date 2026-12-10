@@ -7,13 +7,14 @@ import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { deny, GoalPathSchema, id, ProductSchema } from '../contracts/scope.ts';
-import { CommandSchema, goalKey, intakeCancelled, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
+import { CommandSchema, goalKey, intakeCancelled, pilotRequestNamespace, readGoalHead, readGoalOwner, workflowKey } from '../persistence/commands.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { Commands } from '../persistence/commands.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { PrincipalBroker } from '../persistence/policy.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
+import { readRunCheckpoint } from '../persistence/run-checkpoint.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
@@ -82,9 +83,16 @@ export class GoalIngress {
 
   async submit(context: TenantContext, input: unknown, poll?: TelegramPollUpdate) {
     const command = CommandSchema.parse(input);
-    const event = poll ? await this.commands.executeTelegramReview(context, command, poll, this.environmentId)
-      : await this.commands.execute(context, command, this.environmentId);
-    return { event, delivery: await this.wake(context, command.path).catch(() => 'pending' as const) };
+    const result = !poll && command.kind === 'create_goal' && command.request
+      ? await this.commands.executeCreateRequest(context, command, this.environmentId)
+      : { event: poll ? await this.commands.executeTelegramReview(context, command, poll, this.environmentId)
+        : await this.commands.execute(context, command, this.environmentId) };
+    return { ...result, delivery: await this.wake(context, result.event.path, 'requestReceipt' in result).catch(() => 'pending' as const) };
+  }
+
+  async renewRunAuthorization(context: TenantContext, path: GoalPath, proof: unknown) {
+    const event = await this.commands.renewRunAuthorization(context, path, proof, this.environmentId);
+    return { event, delivery: await this.wake(context, event.path).catch(() => 'pending' as const) };
   }
 
   async redrive(context: TenantContext, path: GoalPath, input: unknown): Promise<void> {
@@ -122,12 +130,23 @@ export class GoalIngress {
     }
     if (argv[0] === 'create' && argv.length === 2) {
       const command = CommandSchema.parse(parseJson(argv[1]));
-      if (command.kind !== 'create_goal') return deny('invalid_goal_cli_command');
+      if (command.kind !== 'create_goal' || command.request?.requestNamespace === pilotRequestNamespace) {
+        return deny('invalid_goal_cli_command');
+      }
       writeLine(JSON.stringify(await this.submit(context, command)));
+      return;
+    }
+    if (argv[0] === 'revise' && argv.length === 2) {
+      writeLine(JSON.stringify(await this.commands.reviseRequest(context, parseJson(argv[1]), this.environmentId)));
       return;
     }
     if (argv[0] === 'status' && argv.length === 2) {
       writeLine(JSON.stringify(await this.status(context, { scope, goalId: id.parse(argv[1]) })));
+      return;
+    }
+    if (argv[0] === 'checkpoint-read' && argv.length === 2) {
+      const receipt = await readRunCheckpoint(this.broker, this.policy, context, this.environmentId, id.parse(argv[1]));
+      writeLine(JSON.stringify(receipt));
       return;
     }
     const [, goalId, incidentId, generation] = z.tuple([z.literal('redrive'), id, z.uuid(), z.string().regex(/^[1-9][0-9]*$/)]).parse(argv);
@@ -137,16 +156,36 @@ export class GoalIngress {
   async status(context: TenantContext, path: GoalPath) {
     const target = GoalPathSchema.parse(path);
     const request = await ingressRequest(this.policy, context, 'goal.read', goalResource(target), 'planning');
-    return this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
+    const { workflowBound, ...status } = await this.policy.gate.authorize(context, request, { kind: 'read' }, async sql => {
       const head = await readGoalHead(sql, target, this.environmentId);
       const cancelled = intakeCancelled(head);
+      const authorizationWaiting = head.workflow_fenced && head.workflow_block?.reason === 'GOAL_AUTHORIZATION_EXPIRED'
+        && head.workflow_resume_sequence == null;
+      const { rows: aliases } = await sql.query(`SELECT request_id FROM v2.request_bindings
+        WHERE (environment_id,scope_id,goal_id,request_namespace)=($1,$2,$3,$4)`,
+      [this.environmentId, ...goalKey(target), pilotRequestNamespace]);
+      const { rows: claims } = head.plan_id === null ? { rows: [] } : await sql.query(`SELECT request_id,attempt_id
+        FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)
+        AND disposition IN ('active','leased','succeeded') LIMIT 2`, [...goalKey(target), head.plan_id]);
+      const claim = claims.length === 1 ? claims[0] : undefined;
       return {
+        goalId: target.goalId, logicalRunId: opaqueWorkflowId(workflowKey(this.environmentId, target)),
+        legacyPilotRunId: id.nullable().parse(aliases[0]?.request_id ?? null),
+        workflowBound: Boolean(head.workflow_key),
+        claimRequestId: id.nullable().parse(claim?.request_id ?? null),
+        attemptId: id.nullable().parse(claim?.attempt_id ?? null),
         phase: cancelled ? 'cancelled' : head.workflow_phase ?? 'intake', workflowSequence: head.workflow_sequence,
         projectionLag: cancelled ? 0 : head.sequence - head.workflow_sequence, planId: head.plan_id,
         commandRevision: head.revision, admissionOpen: head.admission_open, fenced: head.workflow_fenced,
         blocked: head.workflow_fenced ? head.workflow_block ?? null : null,
+        ...(authorizationWaiting && { authorizationWait: { kind: 'waiting_authorization' as const, generation: head.recovery_generation } }),
       };
     });
+    const execution = workflowBound ? await this.client.connection.withDeadline(Date.now() + 2_000, () =>
+      this.client.workflow.getHandle(status.logicalRunId).describe()).catch(() => null) : null;
+    const run = visibilityRunSchema.safeParse(execution);
+    const temporalRunId = run.success && run.data.workflowId === status.logicalRunId ? run.data.runId : null;
+    return { ...status, temporalRunId };
   }
 
   // The gateway invokes this bounded batch on startup and on its relay timer.
@@ -165,8 +204,8 @@ export class GoalIngress {
     return sent;
   }
 
-  async wake(context: TenantContext, path: GoalPath): Promise<'sent' | 'pending' | 'closed'> {
-    const bound = await bindGoal(this.broker, context, path, this.environmentId);
+  async wake(context: TenantContext, path: GoalPath, explicitRequest = false): Promise<'sent' | 'pending' | 'closed'> {
+    const bound = await bindGoal(this.broker, context, path, this.environmentId, explicitRequest);
     if (bound === 'closed') return bound;
     if (!bound) return 'pending';
     const { goal, sequence, notified } = bound;
@@ -222,5 +261,21 @@ export function pilotPlanningFence(client: Client, created: Event, environmentId
       && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
         && !state.recovery.readback && !state.recovery.through && !state.recovery.afterNotice
         && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation));
+  };
+}
+
+export function pilotReplanFence(client: Client, key: string) {
+  return async (goal: string, lineage: string, sequence: number, token: string) => {
+    if (goal !== key) return false;
+    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
+      client.workflow.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY)).catch(() => null);
+    const state = snapshotSchema.safeParse(result).data;
+    return state?.goal === goal && state.lineage === lineage && state.phase === 'replanning'
+      && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
+      && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
+      && !state.wait && !state.reasoning && !state.approvedReasoning && !state.reasoningTrigger
+      && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
+        && !state.recovery.readback && !state.recovery.through && !state.recovery.turn && !state.recovery.cleanup
+        && !state.recovery.reasonOperation));
   };
 }

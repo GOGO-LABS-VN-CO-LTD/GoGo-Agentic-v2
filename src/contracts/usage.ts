@@ -31,17 +31,19 @@ export type UsageUnits = z.infer<typeof UsageUnitsSchema>;
 const counters = {
   input_tokens: unit.optional(), output_tokens: unit.optional(), reasoning_tokens: unit.optional(),
 };
+export const CodexTurnUsageSchema = z.strictObject({ source: z.literal('codex_turn_completed'), eventId: id, usage: z.strictObject({
+  ...counters, cached_input_tokens: unit.optional(), cache_write_input_tokens: unit.optional(), reasoning_output_tokens: unit.optional(),
+}) });
+export const UnavailableUsageSchema = z.strictObject({ source: z.literal('unavailable'), reason: UnknownReasonSchema });
 export const RawUsageSchema = z.discriminatedUnion('source', [
   z.strictObject({ source: z.literal('claude_result'), eventId: id, usage: z.strictObject({
     ...counters, cache_read_input_tokens: unit.optional(), cache_creation_input_tokens: unit.optional(),
   }), total_cost_usd: decimal.optional(), duration_ms: unit.optional() }),
-  z.strictObject({ source: z.literal('codex_turn_completed'), eventId: id, usage: z.strictObject({
-    ...counters, cached_input_tokens: unit.optional(), cache_write_input_tokens: unit.optional(), reasoning_output_tokens: unit.optional(),
-  }) }),
+  CodexTurnUsageSchema,
   z.strictObject({ source: z.literal('provider'), eventId: id, sourceVersion: id, usage: z.strictObject({
     ...counters, cache_read_input_tokens: unit.optional(), cache_creation_input_tokens: unit.optional(),
   }) }),
-  z.strictObject({ source: z.literal('unavailable'), reason: UnknownReasonSchema }),
+  UnavailableUsageSchema,
 ]);
 export type RawUsage = z.infer<typeof RawUsageSchema>;
 

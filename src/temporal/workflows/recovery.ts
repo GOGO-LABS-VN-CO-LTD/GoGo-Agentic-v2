@@ -1,7 +1,7 @@
 import { CancellationScope, condition, continueAsNew, defineSignal, isCancellation, log, patched, proxyActivities, setHandler, uuid4, workflowInfo } from '@temporalio/workflow';
 import type { QueryDefinition, SignalDefinition } from '@temporalio/workflow';
 import { POLL_MS, RECOVERY_POLL_MS, REDRIVE_SIGNAL, reduce, shouldRollover, terminal } from './protocol.ts';
-import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Recovery, RecoveryActivities,
+import type { Anchor, BlockReason, ControlActivities, Incident, InvocationBudget, Operation, Pending, Recovery, RecoveryActivities,
   RecoveryFailure, RecoveryProgress, Snapshot, Turn } from './protocol.ts';
 import { validateActivityReply, validateCommitReply } from './schema.ts';
 import { nextInvocationFailure, transitionRetry, workflowFailure } from './retry.ts';
@@ -195,7 +195,7 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
           begin(operation, divergence.reason, 'restore');
           break;
         }
-        const next = reduce(state, step.pending.control);
+        const next = reduceStep(step.pending);
         const kind = step.pending.control.kind;
         if (!next.reasoning) next.reasoningTrigger = null;
         else if (kind === 'start_reasoning' || kind === 'start_approved_reasoning' || kind === 'resume'
@@ -233,6 +233,9 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
         const result = operation.kind === 'admit' ? await validateActivityReply('recoveryAdmit', control.recoveryAdmit(operation.anchor))
           : await validateActivityReply('recoveryTimer', control.recoveryTimer(operation.anchor, operation.wait));
         if (result.kind === 'integrity_failure') begin(operation, divergence.reason, 'restore');
+        if (result.kind === 'authorization_expired' && patched('v2-goal-authorization-wait')) {
+          begin(operation, 'GOAL_AUTHORIZATION_EXPIRED', 'hard');
+        }
         if (result.kind === 'disposition_required') {
           if (result.reason) begin(operation, result.reason, 'hard');
           else begin(operation, divergence.reason, 'restore');
@@ -291,7 +294,14 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
       }
       case 'hold': {
         const result = await validateActivityReply('holdRecovery', control.holdRecovery(operation.ref, operation.incident));
-        if (result === 'conflict' || (result === 'stale' &&
+        if (typeof result === 'object') {
+          if (operation.incident.reason !== 'GOAL_AUTHORIZATION_EXPIRED' || result.sequence <= state.cursor.sequence) {
+            park(operation, divergence, 'joint_restore');
+            break;
+          }
+          delete current.incident;
+          quiescent({ ...fields(), through: result.sequence });
+        } else if (result === 'conflict' || (result === 'stale' &&
             !(operation.incident.legacyReceipt && operation.incident.mode === 'hard'))) park(operation, divergence, 'joint_restore');
         else if (result === 'stale') {
           // A disposition may commit before the reply. Verify the record and
@@ -372,10 +382,15 @@ export async function recoveryDriver(state: Snapshot, carriedCancellation: boole
     }
   };
 
+  const reduceStep = ({ control }: Pending) => {
+    const affected = state.pausedAdmission === true || (state.phase === 'awaiting_approval' && state.admission
+      && (control.kind === 'stop' || control.kind === 'stall'));
+    return reduce(state, control, true, affected && patched('v2-resume-pending-admission'));
+  };
   const pendingCommit = (): Operation => {
     const pending = state.pending;
     if (!pending) throw new Error('missing_pending_command');
-    const next = reduce(state, pending.control);
+    const next = reduceStep(pending);
     return { kind: 'commit', step: { ref, before: state.cursor, pending, phase: next.phase, wait: next.wait, admission: next.admission } };
   };
   async function drive(closing: boolean) {

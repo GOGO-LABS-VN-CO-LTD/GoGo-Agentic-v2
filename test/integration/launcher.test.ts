@@ -3,7 +3,7 @@ import { fixtureBroker } from './pg-fixture.ts';
 import { codexSample } from '../reasoning/codex-sample.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -22,16 +22,141 @@ import { openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fi
 import { environmentId, fields, namespace } from './temporal-fixture.ts';
 import { withTopology } from './temporal-topology.ts';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
-import { dockerClient, DockerLauncher, egressArguments } from '../../src/launcher/docker.ts';
+import { dockerClient, dockerInspectAbsentOutput, dockerObjectAbsent, DockerLauncher, egressArguments } from '../../src/launcher/docker.ts';
 import type { DockerClient } from '../../src/launcher/docker.ts';
-import { NODE_BASE } from '../../src/launcher/pins.ts';
+import { CUSTODY_CANARY_ENV, NODE_BASE } from '../../src/launcher/pins.ts';
+import { BRIDGE_PORT } from '../../src/launcher/egress.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { loadGraph } from '../../src/reasoning/graph.ts';
 import { gogo, productB } from '../contracts/fixtures.ts';
+import { cliArgs } from '../../src/reasoning/routes.ts';
+import { createPilotCriticRuntime } from '../../src/entry/g5-pilot-planning-services.ts';
+import { g5PilotRuntimeHome } from '../../src/entry/execution-config.ts';
+import { runG5Canary } from '../../tools/g5-canary-launch.ts';
 import { agentErrorFields, lastBuildStep, recordAgentRun, recordLauncherDiagnostics, safeDockerStderr } from './agent-diagnostics.ts';
 
 type LauncherConfig = ConstructorParameters<typeof DockerLauncher>[1];
 type LauncherDiagnostics = ReturnType<typeof recordLauncherDiagnostics>;
+
+const canaryLane = process.env.G5_CANARY_IT;
+if (canaryLane) void test('Pilot custody canary through the production tool and g5rt launcher', { timeout: 240_000 }, async t => {
+  assert.ok(canaryLane === 'provider' || canaryLane === 'canary' || canaryLane === 'legacy-image');
+  const binary = process.env.G5_PILOT_DOCKER_BINARY ?? assert.fail('missing Docker binary');
+  const prefix = process.env.G5_PILOT_EGRESS_PREFIX ?? assert.fail('missing sidecar prefix');
+  assert.match(prefix, /^[a-z][a-z0-9-]{2,40}$/u);
+  const docker = dockerClient(await realpath(binary), 'unix://' + join(g5PilotRuntimeHome(), '.colima/g5rt/docker.sock'));
+  const readback = async (args: string[]) => {
+    const result = await docker(args);
+    assert.equal(result.code, 0, args.slice(0, 2).join(' '));
+    assert.equal(result.interrupted, false);
+    return result.output.trim();
+  };
+  // The isolated test sidecar must pass the launcher probe while having no route to a provider.
+  assert.equal(await readback(['container', 'inspect', '--format', '{{.HostConfig.NetworkMode}}', prefix + '-claude']), 'none');
+  const fixtureBase = await realpath(process.env.G5_CANARY_IT_DIRECTORY ?? assert.fail('missing private fixture directory'));
+  const root = await mkdtemp(join(fixtureBase, 'critic-canary-it-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tokenFile = join(root, 'provider-token');
+  const marker = 'g5-custody-canary-' + 'a'.repeat(64);
+  await writeFile(tokenFile, marker, { mode: 0o600 });
+  const runtime = await createPilotCriticRuntime(gogo, {
+    tenantRoot: process.cwd(), worktreeRoot: process.cwd(), repository: process.cwd(),
+  }, { tokenFile, ...(canaryLane !== 'provider' && { mode: 'canary' }) });
+  const launcher = await runtime.reconcile(t.signal);
+  const launch = (onReady: Parameters<typeof runG5Canary>[2]['onReady'], timeoutMs = 30_000, signal = t.signal) =>
+    runG5Canary(gogo, runtime, { doneDirectory: root, timeoutMs, signal, onReady });
+  const absentObject = async (kind: 'container' | 'volume', reference: string) => {
+    const result = await docker([kind, 'inspect', reference]);
+    assert.ok(result.code !== 0 && !result.interrupted && !result.timedOut);
+    assert.ok(dockerInspectAbsentOutput(result.output) && dockerObjectAbsent(result.stderr, kind, reference));
+  };
+  const verifyDrain = async (receipt: Awaited<ReturnType<typeof runG5Canary>>) => {
+    const record = launcher.inventory.read(receipt.nonce) ?? assert.fail('missing inventory receipt');
+    assert.equal(record.phase, 'released');
+    assert.equal(record.tenant, canonicalDigest(gogo));
+    assert.deepEqual(record.verifiedRemoval, { agent: true, helper: true, holder: true, volume: true });
+    assert.deepEqual(receipt.verifiedRemoval, record.verifiedRemoval);
+    assert.equal(receipt.volumeName, record.volumeName);
+    assert.equal(receipt.agentId, record.agentId);
+    assert.equal(receipt.helperId, record.helperId);
+    assert.equal(receipt.holderId, record.holderId);
+    await absentObject('container', 'v2-node-' + receipt.nonce);
+    await absentObject('container', record.helperName);
+    await absentObject('container', record.holderName);
+    await absentObject('volume', record.volumeName);
+    for (const id of [record.agentId, record.helperId, record.holderId]) if (id) await absentObject('container', id);
+    t.diagnostic(JSON.stringify(receipt));
+    return record;
+  };
+  if (canaryLane === 'provider') {
+    await t.test('provider mode returns a pre-turn auth refusal and drains', async () => {
+      const receipt = await launch(() => assert.fail('unexpected canary readiness'));
+      assert.equal(receipt.outcome, 'auth');
+      assert.equal(receipt.ready, false);
+      const record = await verifyDrain(receipt);
+      assert.deepEqual(record.agentCommand, ['claude', ...cliArgs('challenger')]);
+    });
+    return;
+  }
+  if (canaryLane === 'legacy-image') {
+    const receipt = await launch(() => assert.fail('legacy image reported readiness'));
+    assert.equal(receipt.outcome, 'failed');
+    const record = await verifyDrain(receipt);
+    assert.equal(record.dispatched.agent, false);
+    assert.equal(record.dispatched.helper, false);
+    return;
+  }
+  await t.test('done file is accepted after a live isolated critic is ready', async () => {
+    const stop = new AbortController();
+    let observation: Promise<void> | undefined;
+    let observationError: unknown;
+    const receipt = await launch(({ nonce, doneFile }) => {
+      observation = (async () => {
+        const name = 'v2-node-' + nonce;
+        const record = launcher.inventory.read(nonce) ?? assert.fail('missing live inventory');
+        assert.equal(record.phase, 'agent_start_dispatched');
+        const facts = await readback(['container', 'inspect', '--format',
+          '{{json .Id}} {{json .Image}} {{json .State.Running}} {{json .Config.User}} {{json .Config.WorkingDir}} {{json .HostConfig.NetworkMode}} {{json .Config.Cmd}}', name]);
+        assert.equal(facts, [record.agentId, record.imageId, true, '10001:10001', '/scratch', 'none',
+          ['claude', ...cliArgs('challenger')]].map(value => JSON.stringify(value)).join(' '));
+        const env = await readback(['container', 'inspect', '--format', '{{range .Config.Env}}{{println .}}{{end}}', name]);
+        assert.deepEqual(env.split('\n').filter(value => value.startsWith(CUSTODY_CANARY_ENV + '=')), [CUSTODY_CANARY_ENV + '=canary']);
+        const mounts = await readback(['container', 'inspect', '--format',
+          '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Destination .Name .RW}}{{end}}{{end}}', name]);
+        assert.deepEqual(mounts.split('\n').sort(), [`/run/egress ${prefix}-claude false`, `/run/turn-login ${record.volumeName} false`]);
+        const [, ...processes] = (await readback(['top', name, '-eo', 'args'])).split('\n');
+        assert.equal(processes.length, 2);
+        assert.ok(processes.some(line => line.trimStart().startsWith('/sbin/tini -- node ')));
+        assert.ok(processes.some(line => line.trimStart().startsWith('node ') && line.includes('/opt/agent/container-entry.ts agent claude')));
+        const sockets = await readback(['exec', name, 'cat', '/proc/net/tcp', '/proc/net/tcp6']);
+        assert.doesNotMatch(sockets, new RegExp(':' + BRIDGE_PORT.toString(16).padStart(4, '0') + '\\s', 'iu'));
+        await writeFile(doneFile + '.tmp', nonce, { mode: 0o600, flag: 'wx' });
+        await rename(doneFile + '.tmp', doneFile);
+      })().catch(error => { observationError = error; stop.abort(); });
+    }, 30_000, AbortSignal.any([t.signal, stop.signal]));
+    await observation;
+    if (observationError) throw new Error('live canary observation failed', { cause: observationError });
+    assert.equal(receipt.outcome, 'done');
+    assert.equal(receipt.ready, true);
+    await verifyDrain(receipt);
+  });
+  await t.test('timeout after readiness fails with verified drain', async () => {
+    const receipt = await launch(() => {});
+    assert.equal(receipt.outcome, 'timeout');
+    assert.equal(receipt.ready, true);
+    await verifyDrain(receipt);
+  });
+  await t.test('non-marker and malformed marker bytes refuse before provisioning', async () => {
+    for (const value of ['fixture-' + 'b'.repeat(64), marker.slice(0, -1), marker + 'a', marker + '\n', marker + '\r\n']) {
+      const before = launcher.inventory.records();
+      await writeFile(tokenFile, value);
+      await assert.rejects(launch(() => assert.fail('invalid marker reported readiness')), /unsafe_provider_login/);
+      assert.deepEqual(launcher.inventory.records(), before);
+    }
+    await rm(tokenFile);
+    await assert.rejects(launch(() => assert.fail('missing marker reported readiness')), /unsafe_provider_login/);
+  });
+});
 
 // Preserve the production launcher exactly while making swallowed prepare/start/cleanup failures visible in TAP.
 class DiagnosticDockerLauncher extends DockerLauncher {

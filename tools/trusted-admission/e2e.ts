@@ -10,7 +10,7 @@ import { fixtureName, fixtures } from './e2e-fixtures.ts';
 import { GitHub, numericId } from './github.ts';
 import type { Job, Run } from './github.ts';
 import { approvalPolicyPath, approvalPolicySchema, authenticCheck, canonicalName, checkRunSchema, decisionSchema,
-  latestApproval, ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
+  effectiveApprovalDeadline, latestApproval, ledgerName, newerRequest, readLedger, stillValid } from './ledger.ts';
 import type { ApprovalPolicy, Attempt, CheckRun, Decision, Entry, Subject } from './ledger.ts';
 import { history, opsName, readOps } from './queue.ts';
 import type { Evaluation, Policy, RequestManifest } from './contract.ts';
@@ -251,7 +251,7 @@ export async function appCheckTransition(previous: z.infer<typeof previousAppSna
 }
 
 function expiryEvidence(prior: z.infer<typeof previousExpirySnapshot>['result'], pr: number, latest: CheckRun,
-  decision: Decision, ledger: Entry[], policy: ApprovalPolicy, ops: Awaited<ReturnType<typeof readOps>>) {
+  decision: Decision, ledger: Entry[], policy: ApprovalPolicy, ops: Awaited<ReturnType<typeof readOps>>, readBack: Date) {
   const previous = prior.decision;
   const { approval, invalidateBy } = previous;
   assert.equal(prior.pr, pr, 'Expected the same PR in the prior success snapshot');
@@ -264,9 +264,12 @@ function expiryEvidence(prior: z.infer<typeof previousExpirySnapshot>['result'],
   assert.deepEqual(prior.checks, [{ id: latest.id, externalId: 'canonical', conclusion: 'success' }]);
   assert.ok(previous.admit && previous.evaluation && previous.request && previous.executor && approval && invalidateBy,
     'Expected an admitted decision with an approval and invalidation deadline');
+  const deadline = effectiveApprovalDeadline(approval.expiresAt, invalidateBy, policy);
   assert.ok(Date.parse(previous.decidedAt) <= Date.parse(prior.checkedAt) &&
-    Date.parse(prior.checkedAt) < Date.parse(invalidateBy), 'Expected the success snapshot before invalidateBy');
-  assert.ok(Date.parse(decision.decidedAt) >= Date.parse(invalidateBy), 'Check was lowered before invalidateBy');
+    Date.parse(prior.checkedAt) < deadline, 'Expected the success snapshot before effective invalidateBy');
+  assert.ok(Date.parse(decision.decidedAt) >= deadline, 'Check was lowered before effective invalidateBy');
+  assert.ok(Date.parse(decision.decidedAt) <= readBack.getTime(), 'Canonical failure was read back before its decision');
+  assert.ok(readBack.getTime() < Date.parse(approval.expiresAt), 'Canonical failure was read back at or after expiresAt');
   assert.equal(decision.reason, 'approval deadline reached', 'Expected approval deadline reached');
   assert.equal(decision.generation, previous.generation + 1);
   assert.deepEqual(decision.request, previous.request);
@@ -276,7 +279,6 @@ function expiryEvidence(prior: z.infer<typeof previousExpirySnapshot>['result'],
   assert.equal(approved?.approvalId, approval.approvalId, 'The original approval must be the latest CI approval');
   assert.equal(approved.expiresAt, approval.expiresAt);
   assert.equal(approved.approverEpoch, approval.approverEpoch);
-  assert.equal(Date.parse(invalidateBy), Date.parse(approval.expiresAt) - policy.invalidateMarginMinutes * 60_000);
   const validity = stillValid(previous, ledger, policy, previous.evaluation.policyDigest, new Date(prior.checkedAt));
   assert.ok(validity.valid, validity.reason);
 
@@ -296,7 +298,8 @@ function expiryEvidence(prior: z.infer<typeof previousExpirySnapshot>['result'],
   const intent = ops.find(({ run, op }) => op.type === 'intent' && op.operation === 'sweep' &&
     op.opId === done.op.opId && run.id < afterSnapshotId);
   assert.ok(intent, 'Expected a sweep intent for the lowered decision');
-  return { approvalId: approval.approvalId, invalidateBy, expiresAt: approval.expiresAt,
+  return { approvalId: approval.approvalId, invalidateBy, effectiveInvalidateBy: new Date(deadline).toISOString(),
+    expiresAt: approval.expiresAt, readBackAt: readBack.toISOString(),
     beforeSnapshotId, afterSnapshotId, sweepIntentId: intent.run.id, sweepDoneId: done.run.id };
 }
 
@@ -379,7 +382,7 @@ async function appEvidence(gh: GitHub, revision: string, inputs: z.infer<typeof 
     const previous = previousAppSnapshot.parse(snapshot).result;
     transition = { prior: prior.artifact, ...await appCheckTransition(previous, subject, latest, policy.appId, checks) };
     if (expected === 'expiry') {
-      expiry = expiryEvidence(previousExpirySnapshot.parse(snapshot).result, pr, latest, decision, ledger, policy, ops);
+      expiry = expiryEvidence(previousExpirySnapshot.parse(snapshot).result, pr, latest, decision, ledger, policy, ops, new Date());
     }
   }
 

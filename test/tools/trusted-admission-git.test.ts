@@ -11,8 +11,7 @@ import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
-import { protectedPilotCases } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { critiqueSlot, pilotTap, pilotSlots } from './temporal-tap-fixtures.ts';
+import { critiqueNames, critiqueSlot, pilotTap, pilotSlots } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -435,22 +434,23 @@ void test('#426 inspect rejects a lower recovery minimum before approval', t => 
   assert.throws(() => inspect(dir, 'develop', base, snapshot('Lower minimum', base), base), /minimum/);
 });
 
-void test('#426 proposed pilot list accepts an addition and rejects loss of an existing name', t => {
-  const { dir, write, snapshot } = newRepo(t);
-  const policyFor = (pilotCases: readonly string[]) => ({ ...protectedPolicy, roster: protectedPolicy.roster.map(entry =>
-    entry.slot === critiqueSlot ? { ...entry, minimum: pilotCases.length, pilotCases } : entry) });
-  const base = snapshot('Protected pilot names');
-  const oldNames = protectedPilotCases(critiqueSlot);
-  assert.ok(oldNames?.length);
-  const names = [...oldNames, 'new pilot case'];
-  const evaluate = (pilotCases: string[]) => {
-    write(policyPath, JSON.stringify(policyFor(pilotCases)));
-    return inspect(dir, 'develop', base, snapshot('Proposed pilot list', base), base);
-  };
-  const gate = evaluate(names).policy.roster.find(entry => entry.slot === critiqueSlot)!;
-  requireObservation(observeSuite(gate, pilotTap(names)), gate);
-  assert.throws(() => evaluate(['replacement', ...names.slice(1)]), /protected pilot case/);
-});
+for (const removing of [false, true]) {
+  void test(`#426 inspect ${removing ? 'rejects replacing a protected pilot name' : 'accepts an additional pilot name'}`, t => {
+    const { dir, write, snapshot } = newRepo(t);
+    const base = snapshot('Protected pilot names');
+    const pilotCases = [...(removing ? critiqueNames.slice(1) : critiqueNames), 'new pilot case'];
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(entry =>
+      entry.slot === critiqueSlot ? { ...entry, minimum: pilotCases.length, pilotCases } : entry) }));
+    const candidate = snapshot('Proposed pilot list', base);
+    const evaluate = () => inspect(dir, 'develop', base, candidate, base);
+    if (removing) {
+      assert.throws(evaluate, /protected pilot case/);
+    } else {
+      const gate = evaluate().policy.roster.find(entry => entry.slot === critiqueSlot)!;
+      requireObservation(observeSuite(gate, pilotTap(pilotCases)), gate);
+    }
+  });
+}
 
 void test('#426 a new pilot slot enforces its named roster only after merge', t => {
   const { dir, write, snapshot } = newRepo(t);

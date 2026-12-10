@@ -96,6 +96,14 @@ void test('#132 every integration shard runs on Blacksmith', () => {
   for (const shard of integrationShards) assert.equal(shard.runner, 'blacksmith', shard.name);
 });
 
+void test('#426 a failed counted gate still schedules the slot report', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const report = jobSteps(workflow, 'integration-suite-linux').find(step => step.name?.startsWith('Slot minimum covers'));
+  assert.equal(report?.if, "matrix.kind != 'launcher' && steps.receipt.outputs.reused != 'true' && " +
+    "(success() || (failure() && (steps.postgres-gate.outcome == 'failure' || " +
+    "steps.temporal-gate.outcome == 'failure' || steps.g5-gate.outcome == 'failure')))");
+});
+
 void test('E-07 CI requires a successful named PostgreSQL suite for each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const step = jobSteps(workflow, 'integration-suite-linux').find(candidate => candidate.id === 'postgres-gate');

@@ -513,10 +513,15 @@ function collectFixture(prepared: ReturnType<typeof preparedPullRequest>, tapByS
   return { controller, executor, incomplete };
 }
 
-for (const slot of ['integration-postgres-b-recovery', 'integration-temporal-pilot-critique']) {
-  void test(`#426 controller, executor and publisher admit an approved extra case in ${slot}`, async t => {
-    const gate = policy.roster.find(entry => entry.slot === slot);
-    assert.ok(gate?.kind === 'tap');
+for (const [slot, afterFirstRaise] of [
+  ['integration-postgres-b-recovery', false],
+  ['integration-postgres-b-recovery', true],
+  ['integration-temporal-pilot-critique', false],
+] as const) {
+  void test(`#426 controller, executor and publisher admit an approved extra case in ${slot}${afterFirstRaise ? ' after the first raise merged' : ''}`, async t => {
+    const active = policy.roster.find(entry => entry.slot === slot);
+    assert.ok(active?.kind === 'tap');
+    const gate = afterFirstRaise ? { ...active, minimum: active.minimum + 1 } : active;
     const pilotNames = pilotNamesFor(slot);
     const names = [...(pilotNames ?? gate.requiredCases ?? [])];
     while (names.length < gate.minimum) names.push(`existing case ${names.length + 1}`);
@@ -531,6 +536,11 @@ for (const slot of ['integration-postgres-b-recovery', 'integration-temporal-pil
       base.roster[0], { ...effective, title: 'candidate title', script: 'candidate', requiredCases: ['candidate requirement'] },
       { ...gate, slot: 'integration-new', script: 'candidate' },
     ] };
+    // The same TAP must fail when the Owner is offered a policy edit without the matching expectations.
+    const unchanged = preparedPullRequest(t, { path: policyPath, before: JSON.stringify(base),
+      after: JSON.stringify({ ...base, version: proposal.version }) });
+    assert.throws(() => collectFixture(unchanged, { [slot]: tap }),
+      pilotNames ? /add 'new case' to the protected list/ : new RegExp(`raise ${slot} minimum ${gate.minimum} -> ${names.length}`));
     const prepared = preparedPullRequest(t, { path: policyPath, before: JSON.stringify(base), after: JSON.stringify(proposal) });
     const { manifest, candidate, control } = prepared;
     const { executor } = collectFixture(prepared, { [slot]: tap });

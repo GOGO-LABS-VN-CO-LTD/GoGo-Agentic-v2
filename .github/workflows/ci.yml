@@ -386,7 +386,10 @@ jobs:
           ' g5-integration.log
 
       - name: Slot minimum covers every observed case (${{ env.CANDIDATE_SHA }})
-        if: matrix.kind != 'launcher' && steps.receipt.outputs.reused != 'true'
+        if: >-
+          matrix.kind != 'launcher' && steps.receipt.outputs.reused != 'true' &&
+          (success() || (failure() && (steps.postgres-gate.outcome == 'failure' ||
+          steps.temporal-gate.outcome == 'failure' || steps.g5-gate.outcome == 'failure')))
         env:
           SLOT: ${{ matrix.name }}
           KIND: ${{ matrix.kind }}

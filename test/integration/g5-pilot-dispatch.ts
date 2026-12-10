@@ -2680,6 +2680,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           git('update-ref', 'refs/heads/main', baseSha, target);
           await assert.rejects(cli('export', ...attemptArgs), /BLOCKED g5_unverified_base_refresh/u);
           git('update-ref', 'refs/heads/main', target, baseSha);
+          // Replan receipts commit before Temporal projects them. Wait on the original claim before export.
+          assert.deepEqual(await cli('await-claim', ...attemptArgs),
+            { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
+              scopeEpoch: candidate.scopeEpoch, admitted: true });
           const { run, effects, request } = await attestAttempt(target);
           const blocked = async () => {
             await assert.rejects(run(), entryDenied('g5_publish_verification_required', 'blocked'));

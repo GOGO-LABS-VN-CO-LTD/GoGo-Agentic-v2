@@ -42,6 +42,13 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Check out workflow helpers
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .integration-one-control
+          persist-credentials: false
+          sparse-checkout: tools
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.2
@@ -58,7 +65,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$REF"
           # The slot's script comes from the trusted-admission roster, the same source the gate uses.
-          script=$(node --import tsx --input-type=module -e "
+          node --import tsx --input-type=module -e "
             import { readFileSync } from 'node:fs';
             import { integrationShards } from './tools/ci-shards.ts';
             import { policySchema } from './tools/trusted-admission/contract.ts';
@@ -67,9 +74,9 @@ jobs:
             if (!integrationShards.some(entry => entry.name === process.env.SLOT) || gate?.kind !== 'tap' || !gate.script) {
               console.error('unknown integration slot ' + process.env.SLOT); process.exit(1);
             }
-            process.stdout.write(gate.script);
-          ")
-          printf 'script=%s\n' "$script" >> "$GITHUB_OUTPUT"
+            console.log('script=' + gate.script);
+            console.log('suite=' + gate.title);
+          " >> "$GITHUB_OUTPUT"
       - name: Check Docker on the runner
         run: |
           docker version --format 'client={{.Client.Version}} server={{.Server.Version}}' ||
@@ -77,22 +84,21 @@ jobs:
       - name: Run ${{ steps.slot.outputs.script }}
         timeout-minutes: 19
         env:
+          SUITE: ${{ steps.slot.outputs.suite }}
           SCRIPT: ${{ steps.slot.outputs.script }}
           PATTERN: ${{ inputs.test_name_pattern }}
         run: |
           set -o pipefail
-          # npm appends arguments after the script's test file paths, where node reads them as more paths.
-          # NODE_OPTIONS puts the filter on every test process instead.
           if [ -n "$PATTERN" ]; then
-            NODE_OPTIONS="--test-name-pattern=$PATTERN" npm run "$SCRIPT" 2>&1 | tee integration.log
-          else
-            npm run "$SCRIPT" 2>&1 | tee integration.log
+            NODE_OPTIONS=$(node .integration-one-control/tools/integration-one-filter.ts)
+            export NODE_OPTIONS
           fi
+          npm run "$SCRIPT" 2>&1 | tee integration.log
       - name: Apply the slot gate
         env:
           SLOT: ${{ inputs.slot }}
           PATTERN: ${{ inputs.test_name_pattern }}
-        run: node --import tsx tools/integration-one-gate.ts "$SLOT" integration.log "$PATTERN"
+        run: node --import tsx .integration-one-control/tools/integration-one-gate.ts "$SLOT" integration.log "$PATTERN"
       - name: Summarise TAP result
         if: always()
         run: |

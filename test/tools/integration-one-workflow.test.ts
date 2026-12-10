@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { integrationShards } from '../../tools/ci-shards.ts';
@@ -71,47 +71,98 @@ void test('#429 every integration slot resolves to its roster script, the launch
       assert.equal(result.status, 0, `${shard.name}: ${result.stderr}`);
       const gate = policy.roster.find(entry => entry.slot === shard.name);
       assert.ok(gate?.kind === 'tap');
-      assert.equal(readFileSync(output, 'utf8'), `script=${gate.script}\n`, shard.name);
+      assert.equal(readFileSync(output, 'utf8'), `script=${gate.script}\nsuite=${gate.title}\n`, shard.name);
     }
     const unknown = spawnSync('bash', ['-ec', resolve], { env: { ...process.env, SLOT: 'integration-none', REF: head, GITHUB_OUTPUT: join(directory, 'none') }, encoding: 'utf8' });
     assert.notEqual(unknown.status, 0);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-void test('#429 the name pattern filters node test cases through NODE_OPTIONS', () => {
-  const runStep = step('Run ');
-  assert.match(runStep.run!, /NODE_OPTIONS="--test-name-pattern=\$PATTERN" npm run "\$SCRIPT"/u);
-  assert.doesNotMatch(runStep.run!, /npm run "\$SCRIPT" -- /u, 'npm appends args after the test paths');
-  assert.equal(job.steps.find(entry => entry.name?.startsWith('Run '))?.['timeout-minutes' as keyof Step], 19);
-  const directory = mkdtempSync(join(tmpdir(), 'integration-one-pattern-'));
+const suiteTap = (title: string, names: string[]) => ['TAP version 13', `# Subtest: ${title.replaceAll('#', '\\#')}`,
+    ...names.map((name, index) => `    ok ${index + 1} - ${name.replaceAll('#', '\\#')}`), `    1..${names.length}`,
+    `ok 1 - ${title.replaceAll('#', '\\#')}`, '1..1', `# tests ${names.length + 1}`, `# pass ${names.length + 1}`,
+    '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0'].join('\n');
+
+const suite = 'PostgreSQL G5 publication';
+const wanted = '#415/A-03 publication requires a bound publisher';
+const checkoutPath = '.integration-one-control';
+
+for (const pattern of ['#415/A-03', 'publication requires', 'skipped case', 'two.test.mjs']) {
+  void test(`#429 filtered dispatch through npm: ${pattern}`, () => {
+    const runStep = step('Run ');
+    assert.equal(runStep['timeout-minutes' as keyof Step], 19);
+    const directory = mkdtempSync(join(tmpdir(), 'integration-one-pattern-'));
+    try {
+      symlinkSync(resolve('.'), join(directory, checkoutPath));
+      symlinkSync(resolve('node_modules'), join(directory, 'node_modules'));
+      writeFileSync(join(directory, 'package.json'), JSON.stringify({ scripts: {
+        fixture: 'node --import tsx --test --test-reporter=tap two.test.mjs',
+      } }));
+      const fileOnly = pattern === 'two.test.mjs';
+      writeFileSync(join(directory, 'two.test.mjs'), `
+        import { test } from 'node:test';
+        test('unrelated', () => { throw Error('unselected'); });
+        ${fileOnly ? '' : `test('${suite}', async t => {
+          await t.test('${wanted}', () => {});
+          await t.test('skipped case', { skip: true }, () => {});
+          await t.test('sibling', () => { throw Error('unselected'); });
+        });`}
+      `);
+      const env: NodeJS.ProcessEnv = { ...process.env, SCRIPT: 'fixture', PATTERN: pattern, SUITE: suite };
+      delete env.NODE_TEST_CONTEXT;
+      const run = spawnSync('bash', ['-ec', runStep.run!], { cwd: directory, env, encoding: 'utf8' });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      const tap = readFileSync(join(directory, 'integration.log'), 'utf8');
+      if (fileOnly || pattern === 'skipped case') {
+        assert.match(tap, /# pass 1/u, 'only the file or parent passed');
+        assert.equal(filteredRunProblem(tap, pattern), 'no test matched the pattern');
+      } else {
+        assert.match(tap, /    ok 1 - .*#415\/A-03 publication requires/u);
+        assert.doesNotMatch(tap, /# Subtest: (?:sibling|unrelated|skipped case)/u);
+        assert.equal(filteredRunProblem(tap, pattern), undefined);
+      }
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+}
+
+void test('#429 a target without the gate uses the workflow revision for verification', () => {
+  const checkout = job.steps.find(entry => entry.uses?.startsWith('actions/checkout@') && entry.with?.path === checkoutPath);
+  assert.equal(checkout?.with?.ref, '${{ github.workflow_sha }}');
+  assert.equal(checkout?.with?.['persist-credentials'], false);
+  const directory = mkdtempSync(join(tmpdir(), 'integration-one-old-'));
   try {
-    const file = join(directory, 'two.test.mjs');
-    writeFileSync(file, "import { test } from 'node:test';\ntest('wanted case', () => {});\ntest('other case', () => {});\n");
-    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', file],
-      // NODE_TEST_CONTEXT would make the child report to this runner instead of printing TAP.
-      { env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT')),
-        NODE_OPTIONS: '--test-name-pattern=wanted' }, encoding: 'utf8' });
-    assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /^ok \d+ - wanted case$/mu);
-    assert.doesNotMatch(run.stdout, /^ok \d+ - other case$/mu);
-    assert.equal(filteredRunProblem(run.stdout), undefined);
+    const controlTools = join(directory, checkoutPath, 'tools');
+    mkdirSync(controlTools, { recursive: true });
+    for (const file of ['integration-one-gate.ts', 'integration-one-filter.ts']) {
+      copyFileSync(resolve('tools', file), join(controlTools, file));
+    }
+    copyFileSync(resolve('package.json'), join(directory, 'package.json'));
+    symlinkSync(resolve('node_modules'), join(directory, 'node_modules'));
+    symlinkSync(resolve('tools/trusted-admission'), join(controlTools, 'trusted-admission'));
+    const gate = policy.roster.find(entry => entry.slot === 'integration-postgres-b-publication');
+    assert.ok(gate?.kind === 'tap');
+    mkdirSync(join(directory, 'tools'));
+    symlinkSync(resolve('tools/trusted-admission'), join(directory, 'tools/trusted-admission'));
+    writeFileSync(join(directory, 'integration.log'), suiteTap(gate.title, [
+      ...gate.requiredCases ?? [], ...Array.from({ length: gate.minimum }, (_, i) => `case ${i}`),
+    ]));
+    const result = spawnSync('bash', ['-ec', step('Apply the slot gate').run!], {
+      cwd: directory, encoding: 'utf8', env: { ...process.env, SLOT: gate.slot, PATTERN: '' },
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /slot gate passed/u);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 void test('#429 a full-slot run applies the trusted-admission gate; a filtered run must match a case', () => {
-  assert.match(step('Apply the slot gate').run!, /tools\/integration-one-gate\.ts "\$SLOT" integration\.log "\$PATTERN"/u);
   const gate = policy.roster.find(entry => entry.kind === 'tap' && (entry.requiredCases?.length ?? 0) > 0);
   assert.ok(gate?.kind === 'tap');
   const cases = [...gate.requiredCases!, ...Array.from({ length: gate.minimum }, (_, index) => `case ${index}`)];
-  const tap = (names: string[]) => ['TAP version 13', `# Subtest: ${gate.title.replaceAll('#', '\\#')}`,
-    ...names.map((name, index) => `    ok ${index + 1} - ${name.replaceAll('#', '\\#')}`), `    1..${names.length}`,
-    `ok 1 - ${gate.title.replaceAll('#', '\\#')}`, '1..1', `# tests ${names.length + 1}`, `# pass ${names.length + 1}`,
-    '# fail 0', '# cancelled 0', '# skipped 0', '# todo 0'].join('\n');
-  assert.doesNotThrow(() => requireObservation(observeSuite(gate, tap(cases)), gate));
+  assert.doesNotThrow(() => requireObservation(observeSuite(gate, suiteTap(gate.title, cases)), gate));
   // Dropping one protected case while every remaining case passes is refused, as in full CI.
-  assert.throws(() => requireObservation(observeSuite(gate, tap(cases.slice(1))), gate));
-  assert.equal(filteredRunProblem('# tests 0\n# pass 0\n# fail 0\n# cancelled 0\n# todo 0'), 'no test matched the pattern');
-  assert.equal(filteredRunProblem('# tests 2\n# pass 1\n# fail 1\n# cancelled 0\n# todo 0'), 'filtered run has fail 1');
+  assert.throws(() => requireObservation(observeSuite(gate, suiteTap(gate.title, cases.slice(1))), gate));
+  assert.equal(filteredRunProblem('# tests 0\n# pass 0\n# fail 0\n# cancelled 0\n# todo 0', 'case'), 'no test matched the pattern');
+  assert.equal(filteredRunProblem('# tests 2\n# pass 1\n# fail 1\n# cancelled 0\n# todo 0', 'case'), 'filtered run has fail 1');
 });
 
 void test('#429 integration-one resolves the slot script from the shard registry', () => {
@@ -119,6 +170,7 @@ void test('#429 integration-one resolves the slot script from the shard registry
   assert.match(resolve, /integrationShards/u);
   for (const shard of integrationShards) assert.match(shard.name, /^integration-[a-z0-9-]+$/u);
   const runStep = step('Run ');
+  assert.equal(runStep.env?.SUITE, '${{ steps.slot.outputs.suite }}');
   assert.equal(runStep.env?.SCRIPT, '${{ steps.slot.outputs.script }}');
   assert.equal(runStep.env?.PATTERN, '${{ inputs.test_name_pattern }}');
   assert.doesNotMatch(runStep.run!, /\$\{\{/u, 'inputs reach the shell only through env');

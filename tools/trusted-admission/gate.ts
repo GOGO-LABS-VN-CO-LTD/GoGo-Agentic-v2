@@ -8,7 +8,7 @@ import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervis
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, git } from './github.ts';
-import { observeTemporalPilot, temporalPilotSlot } from './temporal-pilot.ts';
+import { observePilotSlot, protectedPilotCases } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
@@ -135,9 +135,9 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
 
 export function observeSuite(gate: Gate, tap: string): Observation {
   if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
-  if (gate.slot === temporalPilotSlot) {
+  if (protectedPilotCases(gate.slot)) {
     return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
-      suiteCount: 0, suitePassed: false, ...observeTemporalPilot(tap, gate.minimum) };
+      suiteCount: 0, suitePassed: false, ...observePilotSlot(gate.slot, tap, gate.minimum) };
   }
   const lines = tap.split(/\r?\n/);
   const summary = (field: string) => {
@@ -154,6 +154,7 @@ export function observeSuite(gate: Gate, tap: string): Observation {
   const directOrdinals = new Set<number>();
   let plan: number | undefined;
   let requiredCase: string | undefined;
+  const requiredCases = new Map<string, number>();
   for (const line of lines) {
     if (`# Subtest: ${gate.title}` === unescape(line)) {
       if (suiteCount !== 0) throw new Error('Duplicate named suite');
@@ -189,11 +190,14 @@ export function observeSuite(gate: Gate, tap: string): Observation {
       throw new Error('Invalid or duplicate direct case ordinal');
     }
     directOrdinals.add(ordinal);
-    if (unescape(name) === gate.requiredCase) requiredCase = gate.requiredCase;
+    const label = unescape(name);
+    if (label === gate.requiredCase) requiredCase = gate.requiredCase;
+    if (gate.requiredCases?.includes(label)) requiredCases.set(label, (requiredCases.get(label) ?? 0) + 1);
   }
   return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount, suitePassed,
     tests: summary('tests'), directPassed: directOrdinals.size, failed: summary('fail'), skipped: summary('skipped'), todo: summary('todo'),
-    ...(requiredCase ? { requiredCase } : {}) };
+    ...(requiredCase ? { requiredCase } : {}),
+    ...(gate.requiredCases && { requiredCases: gate.requiredCases.filter(label => requiredCases.get(label) === 1) }) };
 }
 
 export function guestResult(head: string, gate: Gate, status: string, tap: string,

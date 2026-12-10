@@ -8,8 +8,7 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { pilotTap } from './temporal-tap-fixtures.ts';
+import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -487,11 +486,11 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
       if (ok) {
         const observation = gate.kind === 'check'
           ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
-          : gate.slot === temporalPilotSlot
-            ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap())
+          : pilotNamesFor(gate.slot)
+            ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap(pilotNamesFor(gate.slot)))
             : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
-            requiredCase: gate.requiredCase };
+            requiredCase: gate.requiredCase, requiredCases: gate.requiredCases };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
           executor: { runId: run.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
           slot: gate.slot, checkRunId, measuredSha: candidate, observation,
@@ -1086,7 +1085,7 @@ void test('#281 fail-fast is enabled for the executor suite matrix', () => {
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
-  assert.equal(all.length, 12);
+  assert.equal(all.length, 14);
   assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.
@@ -1239,7 +1238,7 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
       : 'receipt verification failed', label);
     assert.ok(reason.length <= 200);
   }
-  const slot = 'integration-postgres-b';
+  const slot = 'integration-postgres-b-publication';
   const runFailure = (manifest: RequestManifest, runId: number) => {
     const destination = mkdtempSync(join(tmpdir(), 'ta-failure-receipt-'));
     try {

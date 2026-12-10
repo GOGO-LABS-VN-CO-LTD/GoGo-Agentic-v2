@@ -186,7 +186,7 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
   'brain_turn_snapshots', 'budget_window_bindings', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', ...logicalPublishTables, 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
+  'g3_reservations', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'g5_verification_receipts', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -285,6 +285,7 @@ export function withBody(table: string, columns: readonly Column[], scope: Scope
       kind: row.kind ?? row.outcome ?? 'fixture', evidence: [], artifact: null, logicalActionId: row.action_id ?? null,
       state: row.state ?? 'recorded', decision: 'approve', expiresAt: row.expires_at ?? null, billingAccountId: row.account_id ?? null,
       owner: { actorId: row.owner_actor ?? owner, principalId: row.owner_id ?? owner } };
+    if (table === 'g5_verification_receipts') body.verificationCheckId = row.check_id;
     row.body = body;
     if (columns.some(column => column.name === 'canonical_bytes')) {
       if (table === 'plan_critique_drafts') {
@@ -506,11 +507,12 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
-  // These tables grant SELECT and INSERT, but both policies require execution purpose. The matrix binds command.
-  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]), insert([]))])),
-  g5_abandon_decisions: rule(none, insert([])),
+  // Publication evidence is read-only to v2_app. The matrix binds command purpose.
+  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]))])),
+  g5_publish_adoption_proofs: rule(rows(['dispatch'])),
+  g5_abandon_decisions: rule(none),
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
-  g5_readback_attestations: rule(schedulerRead),
+  g5_readback_attestations: rule(schedulerRead), g5_verification_receipts: rule(rows([])),
   // The named pilot logins are outside the v2_app principal matrix.
   g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
@@ -793,7 +795,7 @@ async function matrixCase(f: Fixture, t: TestContext) {
     { table_name: 'pilot_critic_turns', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'slot',
       'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'] },
     { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id', 'dispatch_state'] },
-    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'] },
+    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id', 'plan_id'] },
     { table_name: 'pilot_critique_outbox', privilege_type: 'UPDATE', columns: ['delivered_at'] },
     { table_name: 'pilot_critique_runs', privilege_type: 'INSERT', columns: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
   ]);
@@ -814,6 +816,9 @@ async function matrixCase(f: Fixture, t: TestContext) {
   const successions = await f.broker.run(f.contexts.service, { purpose: 'dispatch', action: 'read' },
     sql => sql.query('SELECT scope_id,goal_id FROM v2.scheduler_claim_successions'));
   assert.deepEqual(successions.rows, [{ scope_id: scopeKey(gogo), goal_id: f.paths.gogo.goalId }]);
+  const verification = await f.broker.run(f.contexts.service, { purpose: 'execution', action: 'read' },
+    sql => sql.query('SELECT scope_id,goal_id FROM v2.g5_verification_receipts'));
+  assert.deepEqual(verification.rows, [{ scope_id: scopeKey(gogo), goal_id: f.paths.gogo.goalId }]);
   const mismatches: string[] = [];
   const matrix: Record<string, Record<string, Record<Op, Observed>>> = {};
   const goalOf = (scope: Scope) => scopeKey(scope) === scopeKey(gogo) ? f.paths.gogo.goalId

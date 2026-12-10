@@ -3,12 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import manifest from '../../package.json' with { type: 'json' };
-import { temporalPilotCases, temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerSlot } from './temporal-tap-fixtures.ts';
 import { integrationShards } from '../../tools/ci-shards.ts';
 import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
-const pilotMinimum = 33;
 
 const lifecycleFile = 'test/integration/temporal.test.ts';
 const pilotFiles = [
@@ -23,7 +22,11 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   const pilot = manifest.scripts['test:temporal-pilot:it'];
   assert.deepEqual(testFiles(lifecycle), [lifecycleFile]);
   assert.deepEqual(testFiles(pilot), pilotFiles);
-  for (const script of [lifecycle, pilot]) {
+  const dispatchPlanner = manifest.scripts['test:temporal-pilot-dispatch-planner:it'];
+  const critique = manifest.scripts['test:temporal-pilot-critique:it'];
+  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, 2));
+  assert.deepEqual(testFiles(critique), pilotFiles.slice(2));
+  for (const script of [lifecycle, pilot, dispatchPlanner, critique]) {
     assert.match(script, /^V2_TEMPORAL_IT=1 /u);
     assert.match(script, / --test-reporter=tap --test-concurrency=1 --test-timeout=540000 /u);
   }
@@ -31,7 +34,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   for (const script of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
     assert.deepEqual(testFiles(script).filter(file => files.includes(file)), files);
   }
-  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [temporalPilotSlot, pilotMinimum]] as const) {
+  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [dispatchPlannerSlot, 16], [critiqueSlot, 20]] as const) {
     const shard = integrationShards.find(entry => entry.name === slot);
     const gate = policy.roster.find(entry => entry.slot === slot);
     assert.ok(shard?.kind === 'temporal' && gate?.kind === 'tap');
@@ -57,11 +60,9 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
     '#244 Temporal schema resume and frontend readiness',
     suite,
   ]);
-  const pilotNames = pilotFiles.flatMap(file => names(pilot.replace(pilotFiles.join(' '), file)));
-  assert.ok(pilotNames.length >= pilotMinimum);
-  // Every protected name registers exactly once at the top level. Further cases are allowed.
-  assert.equal(temporalPilotCases.length, pilotMinimum);
-  for (const name of temporalPilotCases) assert.equal(pilotNames.filter(value => value === name).length, 1, name);
+  assert.deepEqual(names(dispatchPlanner).sort(), [...dispatchPlannerNames].sort());
+  assert.deepEqual(names(critique).sort(), [...critiqueNames].sort());
+  assert.deepEqual(names(pilot).sort(), [...dispatchPlannerNames, ...critiqueNames].sort());
 });
 
 void test('BR-07 registers one direct Temporal lifecycle case with the matching admission observation', () => {
@@ -80,13 +81,26 @@ void test('BR-07 registers one direct Temporal lifecycle case with the matching 
   assert.deepEqual([shard.script, shard.title, shard.minimum], [gate.script, gate.title, gate.minimum]);
 });
 
-void test('#405 CI matrix CLI registers exactly one pilot slot', () => {
+void test('#420 CI matrix CLI publishes both pilot slots with their protected scripts', () => {
   const matrix = execFileSync(process.execPath, ['tools/ci-shards.ts'], {
     cwd: new URL('../../', import.meta.url), encoding: 'utf8',
     env: { ...process.env, GITHUB_OUTPUT: undefined },
   });
   assert.match(matrix, /^integration_matrix=/u);
-  const { include } = JSON.parse(matrix.slice('integration_matrix='.length)) as { include: { name: string }[] };
-  assert.equal(include.filter(({ name }) => name === 'integration-temporal-pilot').length, 1);
-  assert.equal(include.length, 11);
+  const { include } = JSON.parse(matrix.slice('integration_matrix='.length)) as { include: { name: string; script: keyof typeof manifest.scripts; title: string; minimum: number }[] };
+  const expected = [['dispatch-planner', 16], ['critique', 20]] as const;
+  const slots = expected.map(([suffix]) => `integration-temporal-pilot-${suffix}`);
+  assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
+  for (const [suffix, minimum] of expected) {
+    const slot = `integration-temporal-pilot-${suffix}`;
+    const rows = include.filter(({ name }) => name === slot);
+    assert.equal(rows.length, 1, slot);
+    const gate = policy.roster.find(row => row.slot === slot);
+    assert.ok(gate);
+    assert.deepEqual(rows.map(row => [row.script, row.title, row.minimum]), [[gate.script, gate.title, minimum]]);
+    assert.equal(gate.minimum, minimum);
+    assert.ok(rows[0] && manifest.scripts[rows[0].script]);
+  }
+  assert.equal(include.length, 13);
+  assert.equal(policy.roster.length, 14);
 });

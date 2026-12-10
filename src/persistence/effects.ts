@@ -1,7 +1,8 @@
 import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { z } from 'zod';
 import { apiReserveMicros } from './benchmark.ts';
-import { verifiedBase } from './replan.ts';
+import { requireReplanReconciliation, verifiedBase } from './replan.ts';
+import type { PlanVersion } from '../contracts/domain.ts';
 import { requireEffect, EffectAuthoritySchema } from '../contracts/admission.ts';
 import type { EffectAuthority } from '../contracts/admission.ts';
 import { ActionIntentSchema, AgentExecutionSchema, ApprovalSchema, DeliveryAttemptSchema, LeaseSchema,
@@ -493,6 +494,8 @@ type PilotStart = {
   check: (head: EffectReadout['head']) => Promise<boolean>;
   recheck: (sql: Sql, signal: AbortSignal, window: string) => Promise<void>;
   beforeStart?: (signal: AbortSignal) => Promise<void>;
+  parent?: PlanVersion['planning']['parent'];
+  parentScopeEpoch?: number;
 };
 type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
 
@@ -543,10 +546,11 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const table = critic ? 'v2.pilot_critic_turns' : 'v2.pilot_planner_turns';
   const gate: EffectsPolicy['gate'] = policy.gate;
   const fence = (head: EffectReadout['head']) => {
-    if (head.revision !== revision || head.sequence !== revision || head.scope_epoch !== context.scopeEpoch
-        || head.plan_id !== null || head.admission_open || head.intake_digest || head.workflow_fenced || head.workflow_block
-        || head.recovery_readback || head.workflow_resume_sequence != null || head.workflow_needs_reconciliation
-        || head.workflow_terminal_pending || head.workflow_phase !== 'intake' || head.workflow_sequence !== revision
+    const parent = input.parent;
+    if (head.revision !== revision || head.sequence !== revision || head.scope_epoch !== (input.parentScopeEpoch ?? context.scopeEpoch)
+        || head.plan_id !== (parent?.planId ?? null) || head.admission_open || head.intake_digest || head.workflow_fenced || head.workflow_block
+        || head.recovery_readback || head.workflow_resume_sequence != null || (!parent && head.workflow_needs_reconciliation)
+        || head.workflow_terminal_pending || head.workflow_phase !== (parent ? 'replanning' : 'intake') || head.workflow_sequence !== revision
         || !head.workflow_lineage || !head.workflow_key || !head.workflow_token) return deny('pilot_planning_fence');
     return canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
       sequence: head.workflow_sequence, token: head.workflow_token });
@@ -580,6 +584,13 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const lockFence = async (sql: Sql) => {
     const head = await lockGoal(sql, path);
     if (fence(head) !== fenceDigest || head.recovery_generation !== generation) return deny('pilot_planning_fence');
+    if (input.parent) {
+      const { planId, digest } = input.parent;
+      const saved = await sql.query(`SELECT 1 FROM v2.plan_versions WHERE (scope_id,goal_id,plan_id,digest)=($1,$2,$3,$4)`,
+        [...keys, planId, digest]);
+      if (saved.rowCount !== 1) return deny('pilot_planning_fence');
+      await requireReplanReconciliation(sql, path);
+    }
   };
   const lease = await broker.run(context, access, async sql => {
     await lockFence(sql);
@@ -590,8 +601,9 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
     const previous = (await sql.query(`SELECT p.*, r.body AS invocation,
         GREATEST(0, ceil(extract(epoch FROM (p.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM ${table} p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
-      WHERE (p.scope_id,p.goal_id)=($1,$2)${critic ? ' AND p.slot=$3' : ''}
-      ORDER BY p.attempt DESC NULLS LAST LIMIT 1 FOR UPDATE OF p`, critic ? [...keys, critic.slot] : [...keys])).rows[0];
+      WHERE (p.scope_id,p.goal_id)=($1,$2)${critic ? ' AND p.plan_digest=$3 AND p.slot=$4' : ' AND p.revision=$3'}
+      ORDER BY p.attempt DESC NULLS LAST LIMIT 1 FOR UPDATE OF p`,
+    critic ? [...keys, critic.planDigest, critic.slot] : [...keys, revision])).rows[0];
     let attempt = 1;
     if (previous) {
       if (previous.fence_digest !== fenceDigest || (critic && (previous.turn_id !== critic.turnId
@@ -623,7 +635,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         JOIN v2.pilot_planner_turns p USING (scope_id,goal_id)
         JOIN v2.usage_ledger u ON (u.scope_id,u.invocation_id,u.kind)=(p.scope_id,p.invocation_id,'settlement')
         WHERE (c.scope_id,c.goal_id,c.revision,c.envelope_digest,c.manifest_digest,c.plan_digest)=($1,$2,$3,$4,$5,$6)
-          AND p.author->>'planDigest'=c.plan_digest AND p.fence_digest=$7 AND p.observation IS NOT NULL
+          AND p.revision=c.revision AND p.author->>'planDigest'=c.plan_digest AND p.fence_digest=$7 AND p.observation IS NOT NULL
           AND u.body->>'outcome'='succeeded' AND u.body->'invocation'->>'phase'='plan'
           AND u.body->'invocation'->>'agentRole'='synthesis'`,
       [...keys, revision, envelopeDigest, manifestDigest, critic.planDigest, fenceDigest]);
@@ -631,8 +643,8 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
       const previous = await sql.query(`SELECT c.slot,c.lease_closed,c.session_id,u.body->>'outcome' AS outcome
         FROM v2.pilot_critic_turns c LEFT JOIN v2.usage_ledger u
           ON (u.scope_id,u.invocation_id,u.kind)=(c.scope_id,c.invocation_id,'settlement')
-        WHERE (c.scope_id,c.goal_id)=($1,$2) AND c.slot<>$3 AND c.dispatch_state IS DISTINCT FROM 'absent'
-        ORDER BY c.granted_at NULLS FIRST, c.started_at`, [...keys, critic.slot]);
+        WHERE (c.scope_id,c.goal_id,c.plan_digest)=($1,$2,$3) AND c.slot<>$4 AND c.dispatch_state IS DISTINCT FROM 'absent'
+        ORDER BY c.granted_at NULLS FIRST, c.started_at`, [...keys, critic.planDigest, critic.slot]);
       const slots = ['ba', 'architecture', 'qa', 'security'];
       if (slots[previous.rows.length] !== critic.slot || previous.rows.some((turn, index) =>
         turn.slot !== slots[index] || !turn.lease_closed || !turn.session_id || turn.outcome !== 'succeeded')) {

@@ -1,6 +1,6 @@
 import { contextSchema, controllerEvent, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
   rosterDigest, selectRoster } from './contract.ts';
-import { temporalPilotSlot } from './temporal-pilot.ts';
+import { protectedPilotCases } from './temporal-pilot.ts';
 import type { Context, Evidence, ResultManifest } from './contract.ts';
 
 type Attempt = Context['controller'];
@@ -34,14 +34,15 @@ export function requireObservation(observation: Proof['observation'], gate: Gate
   if (observation.kind === 'check') {
     if (!observation.checkPassed || !observation.buildPassed) throw new Error('V2 must pass check and build');
   } else if (gate.kind === 'tap') {
-    const validCount = gate.slot === temporalPilotSlot
+    const validCount = protectedPilotCases(gate.slot)
       ? observation.suiteCount === 0 && !observation.suitePassed && observation.minimum === gate.minimum &&
         observation.tests >= observation.directPassed && observation.directPassed >= gate.minimum
       : observation.suiteCount === 1 && observation.suitePassed &&
         observation.directPassed >= gate.minimum && observation.tests >= observation.directPassed;
     if (observation.title !== gate.title || (observation.minimum !== undefined && observation.minimum !== gate.minimum) ||
         !validCount || observation.failed !== 0 || observation.skipped !== 0 || observation.todo !== 0 ||
-        observation.requiredCase !== gate.requiredCase) {
+        observation.requiredCase !== gate.requiredCase ||
+        JSON.stringify(observation.requiredCases) !== JSON.stringify(gate.requiredCases)) {
       throw new Error(`Suite observation did not satisfy the policy for ${gate.slot}`);
     }
   }

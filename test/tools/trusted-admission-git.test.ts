@@ -9,7 +9,7 @@ import { hash, policyPath, policySchema, selectRoster } from '../../tools/truste
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotSlots } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -223,7 +223,7 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write('deploy/runner.sh', 'exit 0\n');
   write(policyPath, JSON.stringify({
     ...protectedPolicy,
-    roster: protectedPolicy.roster.filter(gate => gate.slot !== temporalPilotSlot).map(gate =>
+    roster: protectedPolicy.roster.filter(gate => !pilotSlots.some(slot => slot === gate.slot)).map(gate =>
       gate.kind === 'tap' && gate.slot === 'integration-temporal-lifecycle' ? { ...gate, minimum: 29 } : gate),
   }));
   const base = snapshot('Protected target');
@@ -240,14 +240,14 @@ void test('policy digest covers mode, action pins and roster data from the prote
   const pin = snapshot('Updated action pin', base);
   assert.notEqual(inspect(dir, 'develop', base, pin, base).evaluation.proposedDigest, original);
   write(policyPath, policyBytes);
-  const proposed = snapshot('Proposed Temporal pilot slot', pin);
+  const proposed = snapshot('Proposed Temporal pilot slots', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 11);
-  assert.equal(shadow.policy.roster.some(gate => gate.slot === temporalPilotSlot), false);
+  assert.equal(shadow.policy.roster.length, 12);
+  assert.equal(shadow.policy.roster.some(gate => pilotSlots.some(slot => slot === gate.slot)), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 12);
+  assert.equal(active.policy.roster.length, 14);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -357,7 +357,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 12);
+  assert.equal(inspected.policy.roster.length, 14);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -366,9 +366,9 @@ void test('S2 DoD 4 rejects the candidate roster and a substituted protected pol
   const base = snapshot('Base');
   const inactive = inspect(dir, 'develop', base, base, base);
   write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
-  const candidate = snapshot('Candidate removes ten shards', base);
+  const candidate = snapshot('Candidate removes most shards', base);
   const changed = inspect(dir, 'develop', base, candidate, base);
-  assert.equal(changed.policy.roster.length, 12);
+  assert.equal(changed.policy.roster.length, 14);
   assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
   const substituted = inspect(dir, 'develop', base, base, candidate);
   assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);

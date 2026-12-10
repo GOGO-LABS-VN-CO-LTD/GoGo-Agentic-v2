@@ -25,6 +25,7 @@ export type PilotPlanRequest = {
   revision: number;
   signal: AbortSignal;
   workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
+  successor?: PlanVersion;
 };
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;
   file: 'g5-proof.txt'; createdAt: string; expiresAt: string; owner: TenantContext['principal']['subject'] }>;
@@ -41,12 +42,14 @@ type PilotAuthorities = {
   authority: Required<Pick<CommandAuthority, 'resolvePlanDigests' | 'reviewExecution'>>
     & Pick<CommandAuthority, 'reviewExecutionAtDecision' | 'resolveRenewalDigests'> & {
     approvalGrant: (path: PlanPath) => Promise<DirectGrant | undefined>;
-  };
+  } & Partial<Pick<CommandAuthority, 'resolveReplan' | 'readReplanEvidence' | 'validateReplanEvidence'
+    | 'readReplanCompletions' | 'readReplanCompletionProof' | 'reconcileAdmission'>>;
   planCandidate: (context: TenantContext, request: PilotPlanRequest) => Promise<PlanCandidate>;
   validateCandidate: (context: TenantContext, request: PilotPlanRequest, candidate: PlanCandidate) => Promise<void>;
 };
 
 export type PilotDispatchPorts = PilotAuthorities & {
+  successorPlan?(path: PlanPath): PlanVersion | undefined;
   beforePublish?: (request: PilotPlanRequest) => Promise<void>;
   attestPlan: (context: TenantContext, candidate: PlanCandidate, request: PilotPlanRequest) => Promise<void>;
   notifyWorkflow: OwnerNoticeReceiver;
@@ -103,8 +106,11 @@ export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId
     notify(notice: PilotCriticNotice): Promise<void>;
   };
   briefCurrent(): Promise<boolean>;
+  successorCurrent?(plan: PlanVersion): Promise<boolean>;
+  successorPlan?(path: PlanPath): PlanVersion | undefined;
   grant: IngressPolicy['grant'];
   approvalCurrent(approval: Approval): Promise<boolean>;
+  criticReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>;
   readExecutionRoute?(plan: PlanVersion): Promise<PilotExecutionRoute | undefined>;
   principal(context: TenantContext): { broker: Pick<ConnectionBroker, 'run'>; gate: EffectsPolicy['gate'] & IngressPolicy['gate'] };
 };

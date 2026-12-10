@@ -8,7 +8,8 @@ export const ReplanEvidenceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...base, kind: z.literal('invalidated_grant'), grantId: id }),
   z.strictObject({ ...base, kind: z.literal('base_movement'), repositoryId: id, from: id, to: id,
     // The source resolver has verified exact-head checks and independent review for these tasks.
-    unrelated: z.boolean() }),
+    unrelated: z.boolean(), reuseProof: z.strictObject({ revision: id, checkReceipt: digest,
+      independentReviewReceipt: digest }).optional() }),
 ]);
 export type ReplanEvidence = z.infer<typeof ReplanEvidenceSchema>;
 

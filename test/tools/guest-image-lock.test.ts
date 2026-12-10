@@ -8,8 +8,7 @@ import type { TestContext } from 'node:test';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { temporalPilotSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { pilotTap } from './temporal-tap-fixtures.ts';
+import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { acceptImage, localImageHost, packHead } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
@@ -236,9 +235,9 @@ const roster = policySchema.parse(JSON.parse(readFileSync(join(root, 'tools/trus
 const head = 'b'.repeat(40);
 const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: 'a'.repeat(64) };
 const neverHost: GuestHost = { run: () => assert.fail('host must not run'), boot: () => assert.fail('boot must not run') };
-const tapFor = (title: string, count: number, requiredCase?: string) => [
+const tapFor = (title: string, count: number, labels: readonly string[] = []) => [
   'TAP version 13', `# Subtest: ${title}`,
-  ...Array.from({ length: count }, (_, index) => `    ok ${index + 1} - ${index === 0 && requiredCase ? requiredCase : `case ${index + 1}`}`),
+  ...Array.from({ length: count }, (_, index) => `    ok ${index + 1} - ${labels[index] ?? `case ${index + 1}`}`),
   `    1..${count}`, `ok 1 - ${title}`, '1..1', `# tests ${count}`, '# suites 1', `# pass ${count}`, '# fail 0', '# cancelled 0',
   '# skipped 0', '# todo 0', '',
 ].join('\n');
@@ -292,7 +291,9 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
       if (gate.slot === 'integration-temporal-brain') return { status: `admission-v1 ${'c'.repeat(40)} 0\n`, tap: '' };
       if (gate.kind === 'check') return { status: `admission-v1 ${head} 0\n`, tap: '' };
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
-      return { status: `admission-v1 ${head} 0\n`, tap: gate.slot === temporalPilotSlot ? pilotTap() : tapFor(gate.title, count, gate.requiredCase) };
+      const pilotNames = pilotNamesFor(gate.slot);
+      const labels = gate.requiredCases ?? (gate.requiredCase ? [gate.requiredCase] : []);
+      return { status: `admission-v1 ${head} 0\n`, tap: pilotNames ? pilotTap(pilotNames) : tapFor(gate.title, count, labels) };
     } });
   assert.deepEqual(seen, roster.map(entry => entry.script));
   const failed = results.filter(result => !result.passed).map(result => [result.slot, result.error]);

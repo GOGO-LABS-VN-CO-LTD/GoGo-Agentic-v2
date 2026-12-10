@@ -1,0 +1,27 @@
+import type { TestContext } from 'node:test';
+
+export async function registerPublicationCases(t: TestContext, optedIn: boolean) {
+  for (const boundary of ['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel'] as const) {
+    await t.test('#289 G5 attempt cancellation via Owner CLI and worker entry: ' + boundary, {
+      skip: !optedIn, timeout: 240_000,
+    }, async t => {
+      const { g5PilotDispatchCase } = await import('./g5-pilot-dispatch.ts');
+      await g5PilotDispatchCase(t, false, false, boundary);
+    });
+  }
+
+  const { g5PilotAdmissionCase, g5PilotDispatchCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
+  for (const boundary of slotBPublicationCases) {
+    await t.test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
+      skip: !optedIn, timeout: 240_000,
+    }, t => g5PilotDispatchCase(t, false, false, undefined, boundary));
+  }
+  await t.test('#411 builder usage survives execution worker death before settlement',
+    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'usage-crash'));
+  await t.test('#384 G5 lost PR acknowledgement reconciles the original attempt',
+    { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack'));
+  await t.test('#415/A-03 publication requires a bound publisher',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'expired', 'A-03'));
+  await t.test('#415/A-06 publication evidence requires the independent reader',
+    { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-push-successor', 'A-06'));
+}

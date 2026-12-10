@@ -56,5 +56,9 @@ export function pilotReplanFixturePolicy(rolePolicy: RolePolicy): RolePolicy {
   }
   const replan = OPERATION_REGISTRY.filter(row => !generated.has(row.operationId)
     && (row.operationId === 'replan.record_evidence' || row.operationId === 'replan.apply'));
-  return { ...rolePolicy, operations: [...rolePolicy.operations, ...replan.map(row => OperationSchema.parse(row))] };
+  // The fixture also calls GoalIngress.status as the CLI Owner, with a planning read grant.
+  const operations = rolePolicy.operations.map(row => row.operationId === 'goal.read' && !row.purposes.includes('planning')
+    ? { ...row, purposes: [...row.purposes, 'planning'] }
+    : row);
+  return { ...rolePolicy, operations: [...operations, ...replan.map(row => OperationSchema.parse(row))] };
 }

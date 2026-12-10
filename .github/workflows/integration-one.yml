@@ -1,0 +1,100 @@
+name: Integration one
+# Issue #429: run one integration slot (optionally filtered to matching test names) on any
+# commit, so a fix can be checked against real PostgreSQL/Temporal in minutes before full CI.
+# Advisory only: it is not a required check, writes nothing, and holds no secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Full commit SHA to test (any branch)
+        required: true
+        type: string
+      slot:
+        description: Integration slot name from tools/ci-shards.ts (for example integration-postgres-b-publication)
+        required: true
+        type: string
+      test_name_pattern:
+        description: Optional node --test-name-pattern (regular expression); blank runs the whole slot
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: integration-one-${{ inputs.ref }}-${{ inputs.slot }}
+  cancel-in-progress: false
+jobs:
+  run:
+    name: ${{ inputs.slot }}
+    if: github.ref == 'refs/heads/develop'
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    timeout-minutes: 30
+    steps:
+      - name: Validate inputs
+        env:
+          REF: ${{ inputs.ref }}
+          SLOT: ${{ inputs.slot }}
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::ref must be a full 40-character commit SHA'; exit 1; }
+          [[ "$SLOT" =~ ^integration-[a-z0-9-]+$ ]] || { echo '::error::slot must name an integration slot'; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Install dependencies
+        run: |
+          npm install --global npm@10.9.7 >/dev/null
+          test "$(npm -v)" = 10.9.7
+          npm ci --no-audit --no-fund
+      - name: Resolve slot script
+        id: slot
+        env:
+          SLOT: ${{ inputs.slot }}
+          REF: ${{ inputs.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REF"
+          script=$(node --import tsx --input-type=module -e "
+            import { integrationShards } from './tools/ci-shards.ts';
+            const shard = integrationShards.find(entry => entry.name === process.env.SLOT);
+            if (!shard) { console.error('unknown slot ' + process.env.SLOT); process.exit(1); }
+            process.stdout.write(shard.script);
+          ")
+          printf 'script=%s\n' "$script" >> "$GITHUB_OUTPUT"
+      - name: Check Docker on the runner
+        run: |
+          docker version --format 'client={{.Client.Version}} server={{.Server.Version}}' ||
+            { echo '::error::Docker daemon unreachable for the runner user'; exit 1; }
+      - name: Run ${{ steps.slot.outputs.script }}
+        env:
+          SCRIPT: ${{ steps.slot.outputs.script }}
+          PATTERN: ${{ inputs.test_name_pattern }}
+        run: |
+          set -o pipefail
+          if [ -n "$PATTERN" ]; then
+            npm run "$SCRIPT" -- --test-name-pattern="$PATTERN" 2>&1 | tee integration.log
+          else
+            npm run "$SCRIPT" 2>&1 | tee integration.log
+          fi
+      - name: Summarise TAP result
+        if: always()
+        run: |
+          test -f integration.log || exit 0
+          {
+            echo '### Integration one'
+            echo
+            echo '```'
+            grep -E '^# (tests|pass|fail|cancelled|skipped|duration_ms)' integration.log | tail -n 6 || true
+            grep -E '^\s*not ok [0-9]+ - ' integration.log | head -n 20 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload TAP log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: integration-one-${{ inputs.slot }}
+          path: integration.log
+          if-no-files-found: ignore
+          retention-days: 7

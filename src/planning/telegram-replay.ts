@@ -46,7 +46,7 @@ export interface TelegramReplaySource {
   catalog?: {
     environmentId: string;
     roster: TelegramRoleCatalog;
-    readPublication?: (actionId: string, intent: string) => unknown;
+    readPublication?: (actionId: string, attemptId: string, intent: string) => unknown;
   };
   help?: {
     profile: TelegramHelpProfile;

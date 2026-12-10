@@ -120,8 +120,9 @@ export function rollbackWith(sql: Sql, error: unknown, afterRollback?: () => Pro
   throw state.rollback.error;
 }
 
-export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>): Promise<T> {
-  await client.query('BEGIN');
+export async function transaction<T>(client: Connection, work: (sql: Sql) => Promise<T>,
+  snapshot = false): Promise<T> {
+  await client.query(snapshot ? 'BEGIN ISOLATION LEVEL REPEATABLE READ' : 'BEGIN');
   const sql: Sql = {
     ...(client.failure && { failure: client.failure }),
     query: (statement, parameters) => client.query(statement, parameters),
@@ -229,7 +230,7 @@ export interface DenialAuthority {
 }
 
 export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy };
-type BrokerRequest = { purpose: string; action: 'read' | 'export'; order?: { lineage: string; sequence: number; token: string } };
+type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: boolean; order?: { lineage: string; sequence: number; token: string } };
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
@@ -291,7 +292,7 @@ export class ConnectionBroker {
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
       await bindTenantSettings(sql, context, request, head, this.deployment);
       return work(sql);
-    }), signal);
+    }, request.snapshot), signal);
   }
 }
 
@@ -334,7 +335,24 @@ const recovery059Migrations = [...recovery058Migrations, '0059_scheduler_claim_c
 const recovery060Migrations = [...recovery059Migrations, '0060_g5_readback_authority.sql'] as const;
 const recovery061Migrations = [...recovery060Migrations, '0061_pilot_planner_turns.sql'] as const;
 const recovery062Migrations = [...recovery061Migrations, '0062_pilot_critic_turns.sql'] as const;
-export const migrations = [...recovery062Migrations, '0063_telegram_catalog_read.sql'] as const;
+const recovery063Migrations = [...recovery062Migrations, '0063_g5_planning_window_readback.sql'] as const;
+const recovery064Migrations = [...recovery063Migrations, '0064_request_identity.sql'] as const;
+const recovery066Migrations = [...recovery064Migrations, '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql'] as const;
+const recovery067Migrations = [...recovery066Migrations, '0067_goal_authorization_wait.sql'] as const;
+const recovery068Migrations = [...recovery067Migrations, '0068_run_renewal.sql'] as const;
+const recovery069Migrations = [...recovery068Migrations, '0069_scheduler_claim_successions.sql'] as const;
+const recovery070Migrations = [...recovery069Migrations, '0070_budget_window_continuity.sql'] as const;
+const recovery071Migrations = [...recovery070Migrations, '0071_command_id_conflicts.sql'] as const;
+const recovery072Migrations = [...recovery071Migrations, '0072_g5_logical_publish_effects.sql'] as const;
+const recovery073Migrations = [...recovery072Migrations, '0073_pilot_reasoning_attempts.sql'] as const;
+const recovery074Migrations = [...recovery073Migrations, '0074_pilot_critic_prestart_retry.sql'] as const;
+const recovery075Migrations = [...recovery074Migrations, '0075_builder_usage_receipts.sql'] as const;
+const recovery076Migrations = [...recovery075Migrations, '0076_builder_usage_record_link.sql'] as const;
+const recovery077Migrations = [...recovery076Migrations, '0077_g5_dml_authority.sql'] as const;
+const recovery078Migrations = [...recovery077Migrations, '0078_pilot_reasoning_generations.sql'] as const;
+const recovery079Migrations = [...recovery078Migrations, '0079_g5_verification_receipts.sql'] as const;
+const recovery080Migrations = [...recovery079Migrations, '0080_g5_publish_rebase.sql'] as const;
+export const migrations = [...recovery080Migrations, '0081_telegram_catalog_read.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -500,6 +518,59 @@ const recovery062Manifest: ReadonlyMap<string, string> = new Map([
   ['0062_pilot_critic_turns.sql', 'b9035f6cee35503078b457e1cab87ff7f16f13f0d9ca62c71ccda41b57ca9af0'],
 ]);
 
+const recovery063Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery062Manifest,
+  ['0063_g5_planning_window_readback.sql', '6fb7a45d73a975504fc3537af8802cf6a8e9526a921c837ab3b9e96a125df71a'],
+]);
+
+const recovery064Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery063Manifest,
+  ['0064_request_identity.sql', '765b1dda16433332a712f37763efc1648d0ae6b814f5bed68a0b46362ad21a70'],
+]);
+
+const recovery066Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery064Manifest,
+  ['0065_run_checkpoints.sql', 'fedbabfe141362711086db13d40f952d3eff2ccdb3996a68a993e4fa69203f07'],
+  ['0066_checkpoint_read_scope.sql', '01bdd6cf8308d9dba5af04c383f2df074d41bcedf795e77b3b194ecdca55ea16'],
+]);
+
+const recovery067Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery066Manifest,
+  ['0067_goal_authorization_wait.sql', 'fb0bf881ae8bbf5d332d89ebb33ed9dcc4690cbd8564f1f10a8d26721305327e'],
+]);
+
+const recovery068Manifest: ReadonlyMap<string, string> = new Map([
+  ...recovery067Manifest,
+  ['0068_run_renewal.sql', '54377a2063c1d90adc35da5d16371c24b76bb0f0690c935d57aa1d06a679dba6'],
+]);
+
+const recovery069Manifest = new Map([...recovery068Manifest,
+  ['0069_scheduler_claim_successions.sql', '717c9c422c3775155155cee397575783e07e4e0cade028ec10955a5d7dc72100']]);
+
+const recovery070Manifest = new Map([...recovery069Manifest,
+  ['0070_budget_window_continuity.sql', '5309349c44e7d1d807fd16a39d4a132917a87338af64a8ff552852be59be9a48']]);
+const recovery071Manifest = new Map([...recovery070Manifest,
+  ['0071_command_id_conflicts.sql', 'd32be29a2760073f94641c85631dc549ef7444ed8cb99917cb53f53ee8a04d61']]);
+const recovery072Manifest = new Map([...recovery071Manifest,
+  ['0072_g5_logical_publish_effects.sql', 'b7ea611048d8cedfa858115c91e248a0372ca37068ef4f3809ffa147c8fc0c6a']]);
+const recovery073Manifest = new Map([...recovery072Manifest,
+  ['0073_pilot_reasoning_attempts.sql', '882d0d1b0c5372bf8c41467fc73032c69b369d67027a3f4319602cce8115044d']]);
+const recovery074Manifest = new Map([...recovery073Manifest,
+  ['0074_pilot_critic_prestart_retry.sql', 'd543198ac0a434638ef4f7a06231d05e47ac342f6978530426a1806ae1aae208']]);
+
+const recovery075Manifest = new Map([...recovery074Manifest,
+  ['0075_builder_usage_receipts.sql', '3dc0ff03728a4dad5ac065d88925e34bddf561ca541d7a26d304f5fd08d31db5']]);
+const recovery076Manifest = new Map([...recovery075Manifest,
+  ['0076_builder_usage_record_link.sql', '2384e96e65b84414c92fc9b918151022f9696cf0c8a49f42bcd7cd83e09d0a11']]);
+const recovery077Manifest = new Map([...recovery076Manifest,
+  ['0077_g5_dml_authority.sql', '765780311332e990a161b6b5510d1ebe9a869181bd43e42c2f48810a071bc2f7']]);
+const recovery078Manifest = new Map([...recovery077Manifest,
+  ['0078_pilot_reasoning_generations.sql', '3cfb73b903c7ce322efc2864bac572384fd908dfee1f27a91f37bfc02e0df2d6']]);
+const recovery079Manifest = new Map([...recovery078Manifest,
+  ['0079_g5_verification_receipts.sql', '4cff019e3fcc35d79fd798634464458fe7a1946b7ef760c1dd2c4378c76a4082']]);
+
+const recovery080Manifest = new Map([...recovery079Manifest,
+  ['0080_g5_publish_rebase.sql', 'b74ba68a35fddde16bf0fadad437d1d1647c76593e678e3655c3de3a06c0252d']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -527,6 +598,40 @@ const registryRecoveryCuts = {
   'recovery/060': { names: recovery060Migrations, manifest: recovery060Manifest, failure: 'recovery_060' },
   'recovery/061': { names: recovery061Migrations, manifest: recovery061Manifest, failure: 'recovery_061' },
   'recovery/062': { names: recovery062Migrations, manifest: recovery062Manifest, failure: 'recovery_062' },
+  'recovery/063': { names: recovery063Migrations, manifest: recovery063Manifest, failure: 'recovery_063' },
+  'recovery/064': { names: recovery064Migrations, manifest: recovery064Manifest, failure: 'recovery_064' },
+  'recovery/066': { names: recovery066Migrations, manifest: recovery066Manifest, failure: 'recovery_066' },
+  'recovery/067': { names: recovery067Migrations, manifest: recovery067Manifest, failure: 'recovery_067' },
+  'recovery/068': { names: recovery068Migrations, manifest: recovery068Manifest, failure: 'recovery_068' },
+  'recovery/069': { names: recovery069Migrations, manifest: recovery069Manifest, failure: 'recovery_069' },
+  'recovery/070': { names: recovery070Migrations, manifest: recovery070Manifest, failure: 'recovery_070' },
+  'recovery/071': { names: recovery071Migrations, manifest: recovery071Manifest, failure: 'recovery_071' },
+  'recovery/072': { names: recovery072Migrations, manifest: recovery072Manifest, failure: 'recovery_072' },
+  'recovery/073': { names: recovery073Migrations, manifest: recovery073Manifest, failure: 'recovery_073' },
+  'recovery/074': { names: recovery074Migrations, manifest: recovery074Manifest, failure: 'recovery_074' },
+  'recovery/075': { names: recovery075Migrations, manifest: recovery075Manifest, failure: 'recovery_075' },
+  'recovery/076': { names: recovery076Migrations, manifest: recovery076Manifest, failure: 'recovery_076' },
+  'recovery/077': { names: recovery077Migrations, manifest: recovery077Manifest, failure: 'recovery_077' },
+  'recovery/078': { names: recovery078Migrations, manifest: recovery078Manifest, failure: 'recovery_078' },
+  'recovery/079': { names: recovery079Migrations, manifest: recovery079Manifest, failure: 'recovery_079' },
+  'recovery/080': { names: recovery080Migrations, manifest: recovery080Manifest, failure: 'recovery_080' },
+  'recovery/081': { names: migrations, manifest: new Map([...recovery080Manifest,
+    ['0081_telegram_catalog_read.sql', '519cf54ce61143a70e879917172106ae2cbdab7db5d03d5afb87eb01fac1130e']]), failure: 'recovery_081' },
+} as const;
+
+// Issue #424: callers derive registry slices instead of re-typing migration names per change.
+export type RecoveryRelease = keyof typeof registryRecoveryCuts;
+export const latestRecoveryRelease = Object.keys(registryRecoveryCuts).at(-1) as RecoveryRelease;
+export function migrationsFrom(first: (typeof migrations)[number]): readonly string[] {
+  const index = migrations.indexOf(first);
+  if (index < 0) throw new Error(`unknown migration ${first}`);
+  return migrations.slice(index);
+}
+/** Read-only view of the registry for tools/check-migrations.ts. */
+export const migrationRegistry = {
+  migrations,
+  cuts: Object.entries(registryRecoveryCuts).map(([release, cut]) => ({ release, names: cut.names,
+    manifest: cut.manifest })),
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

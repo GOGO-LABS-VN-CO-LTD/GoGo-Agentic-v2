@@ -7,24 +7,29 @@ import type { UserInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../src/contracts/digests.ts';
+import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
+import { assertPilotWindowHint, pilotPlanningWindow } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
+import { pilotRequestNamespace, workflowKey } from '../src/persistence/commands.ts';
+import { opaqueWorkflowId } from '../src/temporal/wire.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
-import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5OwnerKey,
+import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, parseG5WorkerPublicKey, readG5OwnerKey, verifyG5RunRenewalSignature,
   requireG5OwnerKeyPin, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal, genesis, Recovery } from '../src/persistence/journal.ts';
 import { PolicyDenied } from '../src/persistence/policy.ts';
 import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/principal-broker.ts';
-import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, scopeKey, scopeParts, transaction,
+import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, requireTransaction, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
-import type { ConnectionPool } from '../src/persistence/postgres.ts';
+import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
+import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
 import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
-import { permitted, pilotDispatchSchema, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
+import { permitted, pilotDispatchSchema, pilotPlanPath, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
 
 const bindingSchema = z.strictObject({
   subject: SubjectSchema, externalId: z.string().min(1).max(512), epoch: revision,
@@ -58,8 +63,11 @@ const loginNames = {
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
-const dispatchLengths = { prepare: 2, review: 3, approve: 7, 'await-claim': 6, revoke: 4, export: 6,
-  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'cancel-attempt': 6, 'relay-notices': 2 };
+const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
+  'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
+  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
+  'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'relay-notices': 2,
+  'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -68,7 +76,7 @@ function requireCheck(condition: unknown, check: string): asserts condition {
 async function check<T>(name: string, work: () => Promise<T>): Promise<T> {
   try { return await work(); }
   catch (error) {
-    if (error instanceof PilotFailure) throw error;
+    if (error instanceof PilotFailure || error instanceof PilotBlocked) throw error;
     throw new PilotFailure(name);
   }
 }
@@ -202,6 +210,246 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
       requireCheck(identity.rows.length === 1, name + '_binding');
     }
   }));
+}
+
+const incrementClaims = z.strictObject({
+  version: z.literal(1), environmentId: id, scopeId: z.string(), logicalRunId: id,
+  lane: z.literal('g3'), accountId: id, budgetLimitRef: digest, predecessorWindowId: id,
+  addCalls: z.int().nonnegative().max(1_000_000), addMicros: z.int().nonnegative().max(1_000_000_000),
+  nonce: id, notBefore: z.iso.datetime(), expiresAt: z.iso.datetime(),
+}).refine(value => value.addCalls > 0 || value.addMicros > 0);
+
+const windowAuthority = z.strictObject({
+  accountId: id, costCenterId: id,
+  accountMaxCalls: z.int().min(1).max(1_000_000), accountCapMicros: z.int().nonnegative().max(1_000_000_000),
+  predecessorWindowId: id.optional(),
+  budgetLimitRef: digest.optional(),
+  increase: z.strictObject({ claims: incrementClaims, signature: z.string().regex(/^[A-Za-z0-9_-]{85}[AQgw]$/u) }).optional(),
+}).refine(value => Boolean(value.predecessorWindowId) === Boolean(value.budgetLimitRef)
+  && (!value.increase || value.predecessorWindowId !== undefined));
+
+const planningWindowSchema = z.strictObject({
+  window: id.optional(),
+  authority: windowAuthority.optional(),
+  startsAt: z.iso.datetime({ offset: true }),
+  endsAt: z.iso.datetime({ offset: true }),
+  maxCalls: z.int().min(1).max(20),
+  openRouterCapMicros: z.int().min(0).max(5_000_000),
+  openRouterSecretRef: ToolManifestSchema.shape.secretRef,
+  claudeSecretRef: ToolManifestSchema.shape.secretRef,
+});
+
+async function bindPlanningWindow(sql: Sql, environmentId: string, scope: string,
+  path: ReturnType<typeof pilotPlanPath>, runId: string, rootWindow: string,
+  window: z.infer<typeof planningWindowSchema>, authority: z.infer<typeof windowAuthority>) {
+  const { goalId } = path;
+  const { accountId, costCenterId, accountMaxCalls, accountCapMicros, predecessorWindowId, budgetLimitRef, increase } = authority;
+  await sql.query('SELECT v2.lock_budget($1,$2,$3)', [accountId, scope, goalId]);
+  const expectedWorkflow = workflowKey(environmentId, { scope: path.scope, goalId });
+  const { rows: [request] } = await sql.query(`SELECT h.workflow_key,h.plan_id FROM v2.request_bindings r
+    JOIN v2.goals g USING (scope_id,goal_id) JOIN v2.goal_heads h USING (scope_id,goal_id)
+    WHERE (r.environment_id,r.scope_id,r.request_namespace,r.request_id,r.goal_id)=($1,$2,$3,$4,$5)
+      AND g.body->>'environmentId'=$1`, [environmentId, scope, pilotRequestNamespace, runId, goalId]);
+  requireCheck(request?.workflow_key === expectedWorkflow, 'planning_window_run_binding');
+  const logicalRunId = opaqueWorkflowId(expectedWorkflow);
+  await sql.query(`INSERT INTO v2.budget_accounts VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+    [accountId, accountMaxCalls, accountCapMicros]);
+  const { rows: [account] } = await sql.query('SELECT * FROM v2.budget_accounts WHERE account_id=$1', [accountId]);
+  requireCheck(account?.max_calls === accountMaxCalls && Number(account.cap_micros) === accountCapMicros,
+    'planning_account_conflict');
+  const { rows: chain } = await sql.query(`SELECT b.*,w.ends_at FROM v2.budget_window_bindings b
+    JOIN v2.reasoning_windows w USING (scope_id,window_id)
+    WHERE (b.scope_id,b.goal_id,b.lane)=($1,$2,'g3') ORDER BY b.generation DESC`, [scope, goalId]);
+  const { rows: [clock] } = await sql.query('SELECT clock_timestamp() AS now');
+  const now = z.date().parse(clock?.now).getTime();
+  const rootTerms = {
+    window_id: rootWindow, starts_at: new Date(window.startsAt), ends_at: new Date(window.endsAt),
+    max_calls: window.maxCalls, openrouter_cap_micros: window.openRouterCapMicros, lane: 'g3' as const,
+  };
+  let capRef = pilotBudgetDigest(rootTerms, accountId, costCenterId);
+  let maxCalls = window.maxCalls;
+  let capMicros = window.openRouterCapMicros;
+  let generation = 0;
+  const record = async (windowId: string, predecessor: string | null, proof: typeof increase) => {
+    const values = [scope, windowId, goalId, logicalRunId, generation, predecessor, capRef,
+      accountId, maxCalls, capMicros, proof?.claims.nonce ?? null, proof ?? null, costCenterId];
+    await sql.query(`INSERT INTO v2.budget_window_bindings
+      (scope_id,window_id,lane,goal_id,logical_run_id,generation,predecessor_window_id,authorized_cap_ref,
+        account_id,max_calls,cap_micros,increase_nonce,increase_proof,cost_center_id)
+      VALUES ($1,$2,'g3',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING`, values);
+    const saved = (await sql.query(`SELECT 1 FROM v2.budget_window_bindings
+      WHERE (scope_id,window_id,goal_id,logical_run_id,generation,authorized_cap_ref,account_id,max_calls,cap_micros)=
+        ($1,$2,$3,$4,$5,$7,$8,$9,$10) AND predecessor_window_id IS NOT DISTINCT FROM $6
+        AND increase_nonce IS NOT DISTINCT FROM $11 AND increase_proof IS NOT DISTINCT FROM $12::jsonb
+        AND cost_center_id=$13`, values)).rowCount;
+    requireCheck(saved === 1, 'planning_window_conflict');
+  };
+  const requireResidual = async () => {
+    const { rows: [usage] } = await sql.query('SELECT * FROM v2.g3_budget_usage($1,$2,$3)', [accountId, scope, goalId]);
+    requireCheck(usage && Number(usage.run_calls) < maxCalls && Number(usage.run_micros) <= capMicros
+      && Number(usage.account_calls) < accountMaxCalls && Number(usage.account_micros) <= accountCapMicros,
+    'planning_window_cap');
+  };
+  if (!predecessorWindowId) {
+    requireCheck(window.maxCalls <= accountMaxCalls && window.openRouterCapMicros <= accountCapMicros, 'planning_window_cap');
+    if (request.plan_id && !chain.length) {
+      const { rows: [plan] } = await sql.query(`SELECT body->>'budgetPolicyDigest' AS cap_ref
+        FROM v2.plan_versions WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, [scope, goalId, request.plan_id]);
+      requireCheck(plan?.cap_ref === capRef, 'planning_window_cap');
+    }
+    if (!chain.length) await requireResidual();
+    return { windowId: rootWindow, record: () => record(rootWindow, null, undefined) };
+  }
+
+  // Exact replay survives subsequent successors and proof expiry. Every term is
+  // checked again against the immutable window, binding and manifest rows.
+  const existing = chain.find(row => row.predecessor_window_id === predecessorWindowId);
+  let previous = chain.find(row => row.window_id === predecessorWindowId);
+  if (!previous) {
+    requireCheck(chain.length === 0 && [rootWindow, 'g5-pilot'].includes(predecessorWindowId), 'planning_window_predecessor');
+    const { rows: [stored] } = await sql.query(`SELECT window_id,starts_at,ends_at,lane,max_calls,openrouter_cap_micros
+      FROM v2.reasoning_windows WHERE (scope_id,window_id,lane)=($1,$2,'g3')`, [scope, predecessorWindowId]);
+    if (predecessorWindowId === 'g5-pilot') {
+      const { rows: [legacy] } = await sql.query('SELECT v2.owns_legacy_pilot_window($1,$2,$3) AS allowed',
+        [scope, goalId, accountId]);
+      requireCheck(legacy?.allowed === true, 'planning_window_run_binding');
+    }
+    const historical = PilotBudgetWindowSchema.safeParse(stored).data;
+    requireCheck(historical && pilotBudgetDigest(historical, accountId, costCenterId) === budgetLimitRef,
+      'planning_window_cap');
+    previous = { ...historical, generation: 0, cap_micros: historical.openrouter_cap_micros,
+      account_id: accountId, cost_center_id: costCenterId, authorized_cap_ref: budgetLimitRef };
+  }
+  requireCheck(previous.authorized_cap_ref === budgetLimitRef && previous.account_id === accountId
+    && previous.cost_center_id === costCenterId, 'planning_window_cap');
+  capRef = digest.parse(budgetLimitRef);
+  if (!existing) {
+    requireCheck(!chain.length || chain[0]?.window_id === predecessorWindowId, 'planning_window_predecessor');
+    const predecessorEnd = z.date().parse(previous.ends_at).getTime();
+    requireCheck(now >= predecessorEnd && Date.parse(window.startsAt) >= predecessorEnd
+      && Date.parse(window.endsAt) > now, 'planning_window_predecessor_active');
+    const { rows: proofs } = await sql.query(`SELECT r.proof,r.plan_digest,r.approval_id FROM v2.run_renewals r
+      JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.digest)=(r.scope_id,r.goal_id,r.plan_digest)
+      JOIN v2.approvals a ON (a.scope_id,a.goal_id,a.plan_id,a.approval_id,a.plan_digest)=
+        (p.scope_id,p.goal_id,p.plan_id,r.approval_id,p.digest)
+      WHERE (r.environment_id,r.scope_id,r.goal_id,p.plan_id)=($1,$2,$3,$4)
+      AND p.body->>'budgetPolicyDigest'=$5 AND r.proof#>>'{claims,budgetLimitRef}'=$5
+      AND a.task_id IS NULL AND a.body->>'decision'='approve'
+      AND NOT EXISTS (SELECT 1 FROM v2.approvals later
+        WHERE (later.scope_id,later.goal_id,later.plan_id)=(a.scope_id,a.goal_id,a.plan_id)
+          AND later.task_id IS NULL AND later.decision_sequence>a.decision_sequence
+          AND later.body->>'decision' IN ('approve','reject'))
+      AND (r.proof#>>'{claims,notBefore}')::timestamptz <= $6
+      AND (r.proof#>>'{claims,expiresAt}')::timestamptz > $6
+      ORDER BY r.successor_revision DESC,r.command_id LIMIT 1`,
+    [environmentId, scope, goalId, request.plan_id, capRef, new Date(now)]);
+    requireCheck(proofs.length === 1, 'planning_window_cap');
+    const claims = await verifyG5RunRenewalSignature(sql, environmentId, proofs[0]?.proof);
+    requireCheck(claims.scopeId === scope && claims.logicalRunId === logicalRunId
+      && claims.planDigest === proofs[0]?.plan_digest && claims.approvalId === proofs[0].approval_id
+      && Date.parse(claims.notBefore) <= now && now < Date.parse(claims.expiresAt), 'planning_window_cap');
+    if (!chain.length) {
+      maxCalls = Number(previous.max_calls);
+      capMicros = Number(previous.cap_micros);
+      await record(predecessorWindowId, null, undefined);
+    }
+  }
+  generation = Number(previous.generation) + 1;
+  maxCalls = Number(previous.max_calls);
+  capMicros = Number(previous.cap_micros);
+  if (increase) {
+    const { claims, signature } = increase;
+    requireCheck(claims.environmentId === environmentId && claims.scopeId === scope && claims.logicalRunId === logicalRunId
+      && claims.accountId === accountId && claims.budgetLimitRef === capRef && claims.predecessorWindowId === predecessorWindowId,
+    'planning_increment_binding');
+    if (!existing) {
+      requireCheck(Date.parse(claims.notBefore) <= now && now < Date.parse(claims.expiresAt)
+        && Date.parse(claims.expiresAt) - Date.parse(claims.notBefore) <= 30 * 60_000, 'planning_increment_time');
+      const key = await readG5OwnerKey(sql, environmentId);
+      const bytes = Buffer.from(canonicalize(1, { command: 'IncreaseBudgetLimit', claims }), 'utf8');
+      requireCheck(verify(null, bytes, key, Buffer.from(signature, 'base64url')), 'planning_increment_signature');
+    }
+    maxCalls += claims.addCalls;
+    capMicros += claims.addMicros;
+  }
+  requireCheck(maxCalls <= accountMaxCalls && capMicros <= accountCapMicros
+    && window.maxCalls <= maxCalls && window.openRouterCapMicros <= capMicros, 'planning_window_cap');
+  if (!existing) await requireResidual();
+  const windowId = 'bw-' + canonicalDigest({ scope, logicalRunId, lane: 'g3', generation });
+  return { windowId, record: () => record(windowId, predecessorWindowId, increase) };
+}
+
+export async function provisionPilotPlanningWindow(db: ConnectionPool | Sql,
+  config: Pick<PilotConfig, 'scope' | 'environmentId' | 'policyDigest' | 'dispatch'>, input: unknown) {
+  const window = planningWindowSchema.parse(input);
+  const runId = config.dispatch?.runId;
+  const rootWindow = pilotPlanningWindow(runId);
+  const path = pilotPlanPath(config, runId!);
+  const scopeAssertions = [window.window, process.env.G5_PILOT_WINDOW];
+  let windowId = rootWindow;
+  if (!window.authority?.predecessorWindowId) pilotPlanningWindow(runId, ...scopeAssertions);
+  const scope = scopeKey(config.scope);
+  const launchers = [
+    ['openrouter', window.openRouterSecretRef],
+    ['claude', window.claudeSecretRef],
+  ] as const;
+  const provision = async (sql: Sql) => {
+    requireTransaction(sql);
+    await sql.query('SET LOCAL ROLE v2_provision');
+    const deployment = (await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton')).rows[0];
+    requireCheck(deployment?.environment_id === config.environmentId && deployment.policy_digest === config.policyDigest,
+      'deployment_binding');
+    const binding = window.authority && await bindPlanningWindow(sql, config.environmentId, scope, path,
+      runId!, rootWindow, window, window.authority);
+    if (binding) {
+      windowId = binding.windowId;
+      requireCheck(scopeAssertions.every(value => value === undefined || value === windowId), 'pilot_window_binding');
+    }
+    const terms = [scope, windowId, window.startsAt, window.endsAt, window.maxCalls, window.openRouterCapMicros];
+    const inserted = await sql.query(`INSERT INTO v2.reasoning_windows
+      (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+      VALUES ($1,$2,$3,$4,$5,$6,'g3') ON CONFLICT DO NOTHING`, terms);
+    if (inserted.rowCount === 1 && !window.authority?.predecessorWindowId) {
+      const { rows: [state] } = await sql.query(`SELECT v2.has_g3_budget_history($1,$2)
+        OR EXISTS (SELECT 1 FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id)=($1,$2) AND h.plan_id IS NOT NULL) AS used`,
+      [scope, path.goalId]);
+      requireCheck(state?.used === false, 'planning_window_cap');
+    }
+    if (inserted.rowCount !== 1) {
+      const existing = await sql.query(`SELECT 1 FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2
+        AND starts_at=$3 AND ends_at=$4 AND max_calls=$5 AND openrouter_cap_micros=$6 AND lane='g3'`, terms);
+      requireCheck(existing.rowCount === 1, 'planning_window_conflict');
+    }
+    await sql.query(`INSERT INTO v2.pilot_window_owners (scope_id,window_id,goal_id)
+      VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [scope, windowId, path.goalId]);
+    const owner = await sql.query(`SELECT 1 FROM v2.pilot_window_owners WHERE (scope_id,window_id,goal_id)=($1,$2,$3)`,
+      [scope, windowId, path.goalId]);
+    requireCheck(owner.rowCount === 1, 'planning_window_run_binding');
+    if (binding) await binding.record();
+    for (const [provider, secretRef] of launchers) {
+      const { manifestId, manifestVersion, argumentSchemaVersion, capabilityId, destination } =
+        launcherTool(provider, windowId);
+      const manifest = ToolManifestSchema.parse({
+        version: 1, manifestId, manifestVersion, argumentSchemaVersion, destination, secretRef,
+        workspace: config.scope, enabled: true, approvalClass: 'read_only',
+        rateScopeId: windowId, budgetScopeId: windowId,
+        capability: { version: 1, capabilityId, purpose: 'reason', action: 'read', exportAllowed: true,
+          resource: { kind: 'tool', scope: config.scope, resourceId: manifestId } },
+      });
+      const key = [scope, manifestId, manifestVersion];
+      const hash = canonicalDigest(manifest);
+      await sql.query(`INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+        [...key, hash, manifest]);
+      await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true) ON CONFLICT DO NOTHING', key);
+      const stored = (await sql.query(`SELECT t.body,t.digest,e.enabled FROM v2.tool_manifests t JOIN v2.tool_enablement e
+        USING (scope_id,manifest_id,manifest_version) WHERE (scope_id,manifest_id,manifest_version)=($1,$2,$3)`, key)).rows[0];
+      requireCheck(stored?.digest === hash && canonicalDigest(stored.body) === hash && stored.enabled === true,
+        'planning_manifest_conflict');
+    }
+  };
+  if ('connect' in db) await withConnection(db, client => transaction(client, provision));
+  else await provision(db);
+  return { scope: config.scope, window: windowId };
 }
 
 export async function requirePilotCustody(custody: PilotConfig['custody'] | { controlSecret: string }, account = userInfo(),
@@ -421,19 +669,40 @@ export async function readPilotReadiness(config: PilotConfig, app: ConnectionPoo
     owner: owner.context.principal.subject, worker: worker.context.principal.subject };
 }
 
+export function pilotDispatchPools(open: (dsn: string, max: number) => ConnectionPool) {
+  const pools = new Map<string, ConnectionPool>();
+  return (dsn: string, max: number) => {
+    const key = JSON.stringify([dsn, max]);
+    const existing = pools.get(key);
+    if (existing) return existing;
+    const pool = open(dsn, max);
+    pools.set(key, pool);
+    return pool;
+  };
+}
+
 export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
   const loopbackReadback = args[0] === '--test-loopback-readback';
   if (loopbackReadback) args = args.slice(1);
   const [command, configPath] = args;
+  if (!loopbackReadback && command === 'execution-preflight') {
+    requireCheck(args.length === 1, 'usage');
+    const { preflightPilotExecution } = await import('../src/entry/g5-pilot-execution-probe.ts');
+    return preflightPilotExecution(process.env);
+  }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, ...dispatchLengths,
   };
-  requireCheck(command && Object.hasOwn(lengths, command) && args.length === lengths[command] && configPath, 'usage');
+  const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
+  requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy) && configPath, 'usage');
   const account = userInfo();
   const productionUser = account.username === 'gogo-runtime';
   if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
   else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
+  if (process.env.G5_PILOT_WINDOW !== undefined && Object.hasOwn(dispatchLengths, command)) {
+    assertPilotWindowHint(config.dispatch?.runId, process.env.G5_PILOT_WINDOW);
+  }
   const readbackOrigin = config.githubReadbackApiOrigin ?? 'https://api.github.com';
   requireCheck(loopbackReadback ? /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u.test(readbackOrigin)
     : readbackOrigin === 'https://api.github.com', 'github_readback_api_origin');
@@ -457,6 +726,13 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     const appUrl = await check('app_dsn', () => dsn('app'));
     const doctorUrl = await check('doctor_dsn', () => dsn('doctor'));
     requireCheck(appUrl.host === doctorUrl.host && appUrl.pathname === doctorUrl.pathname, 'database_target');
+    if (command === 'provision-planning-window') {
+      const provisionUrl = await check('provision_dsn', () => dsn('provision'));
+      requireCheck(provisionUrl.host === appUrl.host && provisionUrl.pathname === appUrl.pathname, 'database_target');
+      const approved = await check('planning_window_input', async () =>
+        planningWindowSchema.parse(JSON.parse((await readPilotSecret(args[2]!)).toString())));
+      return await check('planning_window_provision', () => provisionPilotPlanningWindow(pool(provisionUrl.href), config, approved));
+    }
     const app = pool(appUrl.href, command === 'prepare' ? 3 : command === 'doctor' || command === 'commission' ? 1 : 2);
     if (command === 'doctor') {
       const readiness = await readPilotReadiness(config, app, pool(doctorUrl.href));
@@ -466,6 +742,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     if (command !== 'commission') {
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
+      const dispatchPool = command === 'prepare' ? pilotDispatchPools(pool) : pool;
       const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
         if (name === 'control') {
           requireCheck(config.database.control, 'control_dsn');
@@ -473,7 +750,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         }
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
-        return pool(url.href, max);
+        return dispatchPool(url.href, max);
       });
       return await runPilotDispatch(config, {
         resolve: identityResolver(config, app, journal, observer), journal, observer,

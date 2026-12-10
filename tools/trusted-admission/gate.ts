@@ -2,12 +2,13 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import type { SpawnSyncOptionsWithBufferEncoding } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest, protectedCaseLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
+import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, git } from './github.ts';
+import { observePilotSlot, protectedPilotCases } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
@@ -27,51 +28,58 @@ export function parseGuestFailure(status: string) {
 function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes: number): Omit<GuestFailure['diagnostic'], 'slot' | 'step' | 'exit'> {
   const lines = tap.split(/\r?\n/);
   lines.pop(); // A partial serial line is not evidence.
-  let suiteCount = 0;
-  let inside = false;
-  let yaml: { indent: string; types?: string[] } | undefined;
-  let first: { ordinal: number; name: string; line: number } | undefined;
+  const parents = [new Set<number>()];
+  type Fields = Map<string, string[]>;
+  let first: { ordinal: number; name: string; line: number; indent: string; siblings: Set<number> } | undefined;
   let duplicateOrdinal = false;
-  const ordinals = new Set<number>();
-  let typeValues: string[] = [];
+  let yaml: { indent: string; fields: Fields | undefined } | undefined;
+  let diagnostic: Fields | undefined;
   const footer = new Map<string, number[]>();
-  const unescape = (value: string) => value.replaceAll('\\#', '#');
   for (const [index, line] of lines.entries()) {
     if (yaml) {
       if (line === `${yaml.indent}...`) {
-        if (yaml.types) typeValues = yaml.types;
+        if (yaml.fields) diagnostic = yaml.fields;
         yaml = undefined;
-      } else if (yaml.types && line.startsWith(`${yaml.indent}failureType:`)) {
-        yaml.types.push(line.slice(yaml.indent.length + 'failureType:'.length).trim());
+      } else if (yaml.fields && line.startsWith(yaml.indent)) {
+        const field = /^(location|failureType|error):(?: (.*))?$/.exec(line.slice(yaml.indent.length));
+        if (field?.[1]) {
+          const values = yaml.fields.get(field[1]) ?? [];
+          values.push(field[2] ?? '');
+          yaml.fields.set(field[1], values);
+        }
       }
       continue;
     }
     const indent = /^( +)---$/.exec(line)?.[1];
     if (indent) {
-      // Only an immediately following, completed direct-case diagnostic can provide the type.
-      yaml = { indent, ...(indent === '      ' && first?.line === index - 1 ? { types: [] } : {}) };
+      // Only the selected record's immediate, completed diagnostic can supply fields.
+      yaml = { indent, fields: first?.line === index - 1 && indent === `${first.indent}  ` ? new Map() : undefined };
       continue;
     }
-    if (line.startsWith('# Subtest: ')) {
-      if (inside) suiteCount++; // The preceding suite did not close.
-      inside = unescape(line) === `# Subtest: ${gate.title}`;
-      if (inside) suiteCount++;
+    const subtest = /^((?: {4})*)# Subtest: /.exec(line);
+    if (subtest) {
+      const depth = (subtest[1]?.length ?? 0) / 4;
+      if (parents[depth]) {
+        parents.length = depth + 1;
+        parents.push(new Set());
+      }
       continue;
     }
-    if (/^(?:ok|not ok) \d+ - /.test(line)) {
-      if (inside && unescape(line.replace(/^(?:ok|not ok) \d+ - /, '')) !== gate.title) suiteCount++;
-      inside = false;
-    }
-    if (inside) {
-      const child = /^ {4}(not ok|ok) ([1-9]\d*) - (.+)$/.exec(line);
-      if (!child) continue;
-      const ordinal = Number(child[2]);
-      const name = child[3] ?? '';
-      if (!first && child[1] === 'not ok' && !/[ \t]+#[ \t]*TODO(?:[ \t]|$)/i.test(name)) {
-        first = { ordinal, name: unescape(name), line: index };
-        duplicateOrdinal = ordinals.has(ordinal);
-      } else if (first?.ordinal === ordinal) duplicateOrdinal = true;
-      ordinals.add(ordinal);
+    const record = /^((?: {4})*)(not ok|ok) ([1-9]\d*) - (.+)$/.exec(line);
+    if (record) {
+      const [, indent = '', status, number, label = ''] = record;
+      const depth = indent.length / 4;
+      const siblings = parents[depth];
+      if (!siblings) continue;
+      parents.length = depth + 1;
+      const ordinal = Number(number);
+      if (!first && status === 'not ok' && !/[ \t]+#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(label)) {
+        first = { ordinal, name: label.replaceAll('\\#', '#'), line: index, indent, siblings };
+        duplicateOrdinal = siblings.has(ordinal);
+      } else if (first?.siblings === siblings && first.ordinal === ordinal) {
+        duplicateOrdinal = true;
+      }
+      siblings.add(ordinal);
       continue;
     }
     const field = /^# (pass|fail|skipped) (.*)$/.exec(line);
@@ -83,7 +91,32 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
       footer.set(key, values);
     }
   }
-  const validCase = first && !duplicateOrdinal && suiteCount === 1 && Number.isSafeInteger(first.ordinal) ? first : undefined;
+  const valid = first && !duplicateOrdinal && Number.isSafeInteger(first.ordinal) ? first : undefined;
+  const scalar = (key: string) => {
+    const values = diagnostic?.get(key);
+    return values?.length === 1 ? values[0]?.replace(/^(['"])(.*)\1$/, '$2') : undefined;
+  };
+  const fileLabel = (path: string | undefined) => path && /^[-\w./]{0,4095}[-\w.]$/.test(path) ?
+    protectedFileLabel(gate.slot, basename(path)) : unknown;
+  const location = /^(.{1,4096}):[1-9]\d*:[1-9]\d*$/.exec(scalar('location') ?? '')?.[1];
+  const locatedFile = valid ? fileLabel(location) : unknown;
+  const reportedFile = valid?.indent === '' ? fileLabel(valid.name) : unknown;
+  const fileResult = reportedFile !== unknown;
+  let file = locatedFile;
+  if (fileResult) {
+    file = !diagnostic?.has('location') || reportedFile === locatedFile ? reportedFile : unknown;
+  }
+  const name = fileResult ? file : valid ? protectedCaseLabel(gate.slot, valid.name) : unknown;
+  const type = testFailureType.safeParse(scalar('failureType'));
+  let failureType: GuestFailure['diagnostic']['failureType'] =
+    valid && type.success && (!fileResult || file !== unknown) ? type.data : unknown;
+  if (fileResult && failureType === 'testTimeoutFailure' && !/^test timed out after [1-9]\d*ms$/.test(scalar('error') ?? '')) {
+    failureType = unknown;
+  }
+  if (failureType === 'cancelledByParent' &&
+      scalar('error') !== 'test did not finish before its parent and was cancelled') {
+    failureType = unknown;
+  }
   const count = (key: string) => {
     const values = footer.get(key);
     return values?.length === 1 && Number.isSafeInteger(values[0]) ? values[0] : undefined;
@@ -91,19 +124,21 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   const pass = count('pass');
   const fail = count('fail');
   const skip = count('skipped');
-  const complete = pass !== undefined && fail !== undefined && skip !== undefined && !(validCase && fail === 0);
-  const type = testFailureType.safeParse(typeValues.length === 1 ?
-    typeValues[0]?.replace(/^(['"])(.*)\1$/, '$2') : undefined);
+  // Node counts timeouts and cancellations under `cancelled`, separately from `fail`.
+  const cancelled = failureType === 'testTimeoutFailure' || failureType === 'cancelledByParent';
+  const complete = pass !== undefined && fail !== undefined && skip !== undefined && (!valid || fail > 0 || cancelled);
   return {
-    ordinal: validCase?.ordinal ?? unknown,
-    name: validCase ? protectedCaseLabel(gate.slot, validCase.name) : unknown,
-    failureType: validCase && type.success ? type.data : unknown,
+    ordinal: valid?.ordinal ?? unknown, file, name, failureType,
     pass: complete ? pass : unknown, fail: complete ? fail : unknown, skip: complete ? skip : unknown, tapBytes,
   };
 }
 
 export function observeSuite(gate: Gate, tap: string): Observation {
   if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
+  if (protectedPilotCases(gate.slot)) {
+    return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+      suiteCount: 0, suitePassed: false, ...observePilotSlot(gate.slot, tap, gate.minimum) };
+  }
   const lines = tap.split(/\r?\n/);
   const summary = (field: string) => {
     const matches = lines.flatMap(line => {
@@ -119,6 +154,7 @@ export function observeSuite(gate: Gate, tap: string): Observation {
   const directOrdinals = new Set<number>();
   let plan: number | undefined;
   let requiredCase: string | undefined;
+  const requiredCases = new Map<string, number>();
   for (const line of lines) {
     if (`# Subtest: ${gate.title}` === unescape(line)) {
       if (suiteCount !== 0) throw new Error('Duplicate named suite');
@@ -154,11 +190,14 @@ export function observeSuite(gate: Gate, tap: string): Observation {
       throw new Error('Invalid or duplicate direct case ordinal');
     }
     directOrdinals.add(ordinal);
-    if (unescape(name) === gate.requiredCase) requiredCase = gate.requiredCase;
+    const label = unescape(name);
+    if (label === gate.requiredCase) requiredCase = gate.requiredCase;
+    if (gate.requiredCases?.includes(label)) requiredCases.set(label, (requiredCases.get(label) ?? 0) + 1);
   }
   return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount, suitePassed,
     tests: summary('tests'), directPassed: directOrdinals.size, failed: summary('fail'), skipped: summary('skipped'), todo: summary('todo'),
-    ...(requiredCase ? { requiredCase } : {}) };
+    ...(requiredCase ? { requiredCase } : {}),
+    ...(gate.requiredCases && { requiredCases: gate.requiredCases.filter(label => requiredCases.get(label) === 1) }) };
 }
 
 export function guestResult(head: string, gate: Gate, status: string, tap: string,
@@ -196,14 +235,15 @@ export function captureGuestTap(directory: string, timeout = guestTimeout): stri
   return captureGuestTapBuffer(directory, timeout).toString('utf8');
 }
 
-function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffer {
+export function captureGuestTapBuffer(directory: string, timeout = guestTimeout,
+  reportBootFailure?: (exitStatus: number | null, stderr: string) => void): Buffer {
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > guestTimeout) {
     throw new RangeError(`Guest timeout must be an integer between 1 and ${guestTimeout} ms`);
   }
   // The untrusted TAP port reaches a bounded host pipe and never opens a host file.
   const options: SpawnSyncOptionsWithBufferEncoding = {
     cwd: directory, env: { PATH: process.env.PATH, HOME: directory }, timeout,
-    stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', reportBootFailure ? 'pipe' : 'ignore'], maxBuffer: maxTap, killSignal: 'SIGKILL',
   };
   const started = performance.now();
   const result = spawnSync('qemu-system-x86_64', [
@@ -224,6 +264,12 @@ function captureGuestTapBuffer(directory: string, timeout = guestTimeout): Buffe
   else outcome = exitStatus === 0 ? 'success' : 'nonzero-exit';
   console.error(`Admission QEMU: outcome=${outcome} qemuElapsedMs=${qemuElapsedMs} exitStatus=${exitStatus} signal=${signal}`);
 
+  if (reportBootFailure && outcome !== 'success') {
+    // Keep the CI diagnostic on one line and strip terminal control and Unicode formatting codes.
+    const stderr = result.stderr?.toString('utf8').replace(/[\r\n\u2028\u2029]+/g, ' ')
+      .replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 512) ?? '';
+    reportBootFailure(exitStatus, stderr);
+  }
   if (errorCode === 'ENOBUFS') {
     throw new Error('Guest TAP exceeded the receipt limit');
   }
@@ -241,9 +287,11 @@ export interface GuestInput {
 }
 export interface GuestHost {
   slotParent?: string;
+  hostBudget?: { remainingMs: number };
+  qemuBudget?: { remainingMs: number };
   run(tool: string, args: string[], options: { cwd: string; timeout: number }): Buffer;
-  boot(directory: string): Buffer | string;
-  /** Clock for the shared host deadline; tests inject one. Defaults to Date.now. */
+  boot(directory: string, timeout?: number): Buffer | string;
+  /** Monotonic millisecond clock for shared budgets; tests inject one. */
   now?(): number;
 }
 
@@ -268,15 +316,25 @@ export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost =
 }
 
 function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
+  const now = () => host.now?.() ?? Math.floor(performance.now());
+  const started = now();
+  const shared = host.hostBudget;
+  const qemuBudget = host.qemuBudget;
+  if (shared && shared.remainingMs <= 0) throw new Error('Admission guest host deadline exceeded');
+  const bootTimeout = Math.min(guestTimeout, qemuBudget?.remainingMs ?? guestTimeout);
+  if (bootTimeout <= 0) throw new Error('Admission guest QEMU deadline exceeded');
   const directory = mkdtempSync(join(host.slotParent ?? tmpdir(), 'admission-guest-'));
-  const now = () => host.now?.() ?? Date.now();
   let hostLeft = hostTimeout;
+  let bootMs = 0;
+  const sharedLeft = () => shared ? shared.remainingMs - Math.max(0, now() - started) : Infinity;
   const runHost = (tool: string, args: string[]) => {
-    if (hostLeft <= 0) throw new Error('Admission guest host deadline exceeded');
-    const started = now();
-    try { return host.run(tool, args, { cwd: directory, timeout: hostLeft }); }
-    finally { hostLeft -= Math.max(0, now() - started); }
+    const timeout = Math.min(hostLeft, sharedLeft());
+    if (timeout <= 0) throw new Error('Admission guest host deadline exceeded');
+    const commandStarted = now();
+    try { return host.run(tool, args, { cwd: directory, timeout }); }
+    finally { hostLeft -= Math.max(0, now() - commandStarted); }
   };
+  let result: { status: string; tap: ReturnType<GuestHost['boot']> };
   try {
     const seed = join(directory, 'seed');
     mkdirSync(seed);
@@ -288,9 +346,11 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);
-    // The download keeps its own limit and does not draw on the shared host deadline.
-    host.run('curl', ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
-      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url], { cwd: directory, timeout: downloadTimeout });
+    const download = ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
+      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url];
+    // Self-acceptance links a local image. Per-PR admission downloads it under a separate timeout.
+    if (shared) runHost('curl', download);
+    else host.run('curl', download, { cwd: directory, timeout: downloadTimeout });
     if (runHost('sha256sum', ['guest.qcow2']).toString().split(/\s/, 1)[0] !== image.sha256) {
       throw new Error('Admission guest image digest mismatch');
     }
@@ -300,11 +360,22 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
       throw new Error('Guest image must be self-contained');
     }
     chmodSync(join(directory, 'guest.qcow2'), 0o400);
-    const tap = host.boot(directory);
-    return { status: boundedText(join(directory, 'status'), 512), tap };
+    if (sharedLeft() <= 0) throw new Error('Admission guest host deadline exceeded');
+    const bootStarted = now();
+    let tap: ReturnType<GuestHost['boot']>;
+    try { tap = host.boot(directory, bootTimeout); }
+    finally {
+      bootMs = Math.max(0, now() - bootStarted);
+      if (qemuBudget) qemuBudget.remainingMs -= bootMs;
+    }
+    if (qemuBudget && qemuBudget.remainingMs < 0) throw new Error('Admission guest QEMU deadline exceeded');
+    result = { status: boundedText(join(directory, 'status'), 512), tap };
   } finally {
     rmSync(directory, { recursive: true, force: true });
+    if (shared) shared.remainingMs -= Math.max(0, now() - started - bootMs);
   }
+  if (shared && shared.remainingMs <= 0) throw new Error('Admission guest host deadline exceeded');
+  return result;
 }
 
 function preparePack(request: RequestManifest) {
@@ -313,7 +384,8 @@ function preparePack(request: RequestManifest) {
     fetchObjects(directory, request.binding.pullRequest, true);
     const head = git(directory, ['rev-parse', 'refs/admission/candidate']).toString().trim();
     if (head !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
-    const pack = git(directory, ['pack-objects', '--stdout', '--revs'], { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
+    const pack = git(directory, ['pack-objects', '--stdout', '--revs'],
+      { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
     return { head, pack };
   } finally {
     rmSync(directory, { recursive: true, force: true });

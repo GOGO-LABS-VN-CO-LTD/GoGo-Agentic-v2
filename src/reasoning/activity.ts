@@ -520,20 +520,22 @@ export async function runPilotPlannerActivity(input: Parameters<typeof import('.
   api: ApiTurn, prompt: string, checkStart?: (signal: AbortSignal) => Promise<void>) {
   if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
   const { startPilotPlanner } = await import('../persistence/effects.ts');
-  const deadline = await startPilotPlanner(input);
-  const remaining = Math.floor(deadline - performance.now());
+  const lease = await startPilotPlanner(input);
+  const remaining = Math.floor(lease.deadline - performance.now());
   if (remaining <= 0) return deny('pilot_planning_deadline');
   const stopped = new AbortController();
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
   await checkStart?.(signal);
+  await lease.checkLease(signal, true);
   signal.throwIfAborted();
   let checking = false;
   const monitor = setInterval(() => {
-    if (!checkStart || checking || signal.aborted) return;
+    if (checking || signal.aborted) return;
     checking = true;
-    void checkStart(signal).catch(error => stopped.abort(error)).finally(() => { checking = false; });
+    void Promise.resolve(checkStart?.(signal)).then(() => lease.checkLease(signal))
+      .catch(error => stopped.abort(error)).finally(() => { checking = false; });
   }, 250);
-  try { return await api('synthesis', prompt, signal); }
+  try { return { invocation: lease.invocation, result: await api('synthesis', prompt, signal) }; }
   finally { clearInterval(monitor); }
 }
 
@@ -549,10 +551,14 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   const remaining = Math.max(0, Math.floor(lease.deadline - performance.now()));
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
   let startFenceDenied = false;
+  let dispatchAttempted = false;
   const checkLease = async (signal: AbortSignal, dispatch = false) => {
     signal.throwIfAborted();
     if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
-    try { await checkStart(signal, dispatch); }
+    try {
+      await checkStart(signal, dispatch);
+      await lease.checkLease(signal, dispatch, () => { dispatchAttempted = true; });
+    }
     catch (error) {
       startFenceDenied = true;
       throw error;
@@ -567,7 +573,11 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   }, 250);
   try {
     await checkLease(signal);
-    const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal, true) }, signal);
+    const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal),
+      beforeDispatch: async signal => {
+        // A lost reply from the dispatch fence is ambiguous, even if cleanup succeeds.
+        await checkLease(signal, true);
+      } }, signal);
     const parsed = readCli('challenger', response.output, lease.attemptId, response);
     const output = CritiqueReply.safeParse(parsed.proposal);
     const observation = hasTerminalReceipt(parsed.receipt) || parsed.receipt.raw.source === 'claude_result'
@@ -577,7 +587,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   } catch (error) {
     const clean = await launch.cleanup().catch(() => false);
     const reason: unknown = signal.aborted ? signal.reason : error;
-    const observation = clean && !launch.didStart() ? {
+    const observation = clean && !dispatchAttempted ? {
       output: null,
       receipt: { ...lost, raw: { source: 'unavailable' as const, reason: 'not_reported' as const } },
       neverStarted: true as const,

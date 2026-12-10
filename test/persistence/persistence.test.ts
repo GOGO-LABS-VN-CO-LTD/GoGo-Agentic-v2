@@ -32,6 +32,39 @@ void test('G3 migrations follow the launcher and Goal recovery migrations', asyn
   }
 });
 
+// PostgreSQL resolves a bare name to a column of an enclosing query before it considers a
+// set-returning function's alias. 0068 joins plan actions inside queries over v2.grants, whose
+// rows carry action, purpose and capability columns, so every element column has its own name.
+void test('#379 renewal SQL names each expanded JSON element instead of relying on a table alias', async () => {
+  const sql = await readFile(new URL('../../migrations/0068_run_renewal.sql', import.meta.url), 'utf8');
+  const expansions = [...sql.matchAll(/jsonb_array_elements\(([^()]*)\)([^\n,]*)/gu)];
+  assert.equal(expansions.length, 6);
+  const grantColumns = new Set(['action', 'purpose', 'capability', 'task', 'body', 'resource_kind', 'resource_id', 'grant_id']);
+  for (const [text, , alias] of expansions) {
+    const named = /^ AS (\w+)\((\w+)\)/u.exec(alias ?? '');
+    assert.ok(named, text);
+    assert.equal(grantColumns.has(named[1]!) || grantColumns.has(named[2]!), false, text);
+    assert.match(sql, new RegExp('\\b' + named[2] + '(?:->|#>>)', 'u'), text);
+  }
+  assert.doesNotMatch(sql, /(?<![\w.])(?:action|task)(?:->|#>>)/u);
+  // A column also wins over a function parameter, so no query may name an output after one.
+  const parameters = new Set([...sql.matchAll(/CREATE(?: OR REPLACE)? FUNCTION v2\.\w+\(([^)]*)\)/gu)]
+    .flatMap(([, list]) => (list ?? '').split(',').map(item => item.trim().split(/\s+/u)[0] ?? '')).filter(Boolean));
+  assert.ok(parameters.has('approval') && parameters.has('action'));
+  for (const [, name] of sql.matchAll(/\bAS (\w+)(?=[,\s)])(?!\s*\$\$)/gu)) assert.equal(parameters.has(name!), false, name);
+});
+
+void test('#379 renewal edges force RLS, stay inside the selected scope and are closed to v2_app', async () => {
+  const sql = await readFile(new URL('../../migrations/0068_run_renewal.sql', import.meta.url), 'utf8');
+  const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));
+  for (const mode of ['ENABLE', 'FORCE']) assert.ok(statements.includes(`ALTER TABLE v2.run_renewals ${mode} ROW LEVEL SECURITY`), mode);
+  const policies = statements.filter(statement => /^CREATE POLICY \w+ ON v2\.run_renewals /.test(statement));
+  assert.equal(policies.length, 2);
+  assert.ok(policies.includes('CREATE POLICY renewal_read ON v2.run_renewals FOR SELECT TO v2_policy USING (scope_id=v2.selected_scope())'));
+  assert.ok(policies.some(policy => policy.startsWith("CREATE POLICY renewal_write ON v2.run_renewals FOR INSERT TO v2_owner WITH CHECK (session_user='g5_control' AND v2.owned(scope_id,'command')")));
+  assert.deepEqual(statements.filter(statement => /^GRANT .* ON v2\.run_renewals /.test(statement)), ['GRANT SELECT ON v2.run_renewals TO v2_policy']);
+});
+
 void test('#290 stop authority forces RLS and scopes key access by environment', async () => {
   const sql = await readFile(new URL('../../migrations/0057_scheduler_claim_lifecycle.sql', import.meta.url), 'utf8');
   const statements = sql.split(';').map(statement => statement.trim().replace(/\s+/g, ' '));
@@ -45,7 +78,7 @@ void test('#290 stop authority forces RLS and scopes key access by environment',
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql')), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0081_telegram_catalog_read.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
@@ -53,7 +86,9 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0042_v1_import_receipt_guard.sql', '0043_v1_import_write_guard.sql', '0044_g5_execution_recovery.sql',
     '0045_scheduler_claims.sql', '0046_company_finance_totals.sql', '0047_handoff_reassignment.sql',
     '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
-    '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_telegram_catalog_read.sql']);
+    '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+    '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
+    '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql', '0081_telegram_catalog_read.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -95,6 +130,38 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
         assert.equal(history.length, length);
       }
     });
+  }
+});
+
+void test('the pinned recovery cuts accept their histories and reject a changed migration', async () => {
+  const history = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
+    digest: sha256(await readFile(new URL('../../migrations/' + name, import.meta.url))) })));
+  let restores = 0;
+  const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
+    release() {},
+    query(statement) {
+      if (statement === 'SELECT v2.begin_registry_restore()') restores++;
+      return Promise.resolve({ rows: statement.startsWith('SELECT ordinal') ? history : [], rowCount: null });
+    },
+  }) };
+  await assert.rejects(migrate(pool, undefined, 'recovery/074'), /recovery_074_unapproved_prefix/u);
+  const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
+  const generationDigest = generation.digest;
+  generation.digest = '0'.repeat(64);
+  await assert.rejects(migrate(pool, undefined, 'recovery/081'), /recovery_081_manifest_mismatch/u);
+  const current = history.pop()!;
+  await assert.rejects(migrate(pool, undefined, 'recovery/080'), /recovery_080_manifest_mismatch/u);
+  history.push(current);
+  assert.equal(restores, 0);
+  generation.digest = generationDigest;
+  for (const cut of ['081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+    const expectedRestores: number = restores + 1;
+    await migrate(pool, undefined, `recovery/${cut}`);
+    assert.equal(restores, expectedRestores);
+    history.at(-1)!.digest = '0'.repeat(64);
+    await assert.rejects(migrate(pool, undefined, `recovery/${cut}`), new RegExp(`recovery_${cut}_manifest_mismatch`, 'u'));
+    assert.equal(restores, expectedRestores);
+    history.pop();
   }
 });
 
@@ -567,6 +634,7 @@ void test('D2 recovery cuts check the pinned package and ledger before fencing r
   const cuts = [
     ['035', 33], ['036', 34], ['037', 35], ['046', 44], ['052', 50], ['053', 51], ['054', 52],
     ['055', 53], ['056', 54], ['057', 55], ['058', 56], ['059', 57], ['060', 58], ['061', 59],
+    ['062', 60], ['063', 61], ['064', 62], ['066', 64], ['068', 66], ['069', 67], ['070', 68], ['071', 69], ['072', 70], ['073', 71],
   ] as const;
   for (const [cut, length] of cuts) {
     const approved = ledger.slice(0, length);

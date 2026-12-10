@@ -12,7 +12,7 @@ import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
 import { telegramOnce } from '../../src/entry/telegram.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
-import { Commands } from '../../src/persistence/commands.ts';
+import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -27,6 +27,7 @@ import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import { ContentMetadata } from '../../src/reasoning/checkpoint.ts';
 import { Checkpoint, checkpointRef, contentBinding, ReasoningStore } from '../../src/reasoning/store.ts';
 import { GoalIngress, scopedGoalCli } from '../../src/temporal/ingress.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { callback, evidence, gogo, organization, owner, planAuthority, productB, session } from '../contracts/fixtures.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
@@ -41,6 +42,7 @@ const roleContext = (role: typeof cli.principal.role, channel: typeof cli.channe
 
 async function harness(context = cli, options: {
   grant?: boolean; grantAction?: string; exportAllowed?: boolean; purposes?: readonly string[];
+  temporalDescribe?: (workflowId: string, runId?: string) => Promise<unknown>;
   temporalQuery?: () => unknown; temporalSignal?: () => void;
   intake?: typeof emptyGoalIntake; authority?: CommandAuthority; query?: (statement: string, args: readonly unknown[]) => Record<string, unknown>[] | undefined;
 } = {}) {
@@ -100,7 +102,8 @@ async function harness(context = cli, options: {
   } };
   const commands = new Commands(principals.transactions, policy, options.intake ?? emptyGoalIntake, options.authority, principals.transactions);
   const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { signalWithStart: () => { signals.push('wake'); return Promise.resolve(); }, getHandle: () => ({
+    workflow: { signalWithStart: () => { signals.push('wake'); return Promise.resolve(); }, getHandle: (workflowId: string, runId?: string) => ({
+      describe: () => options.temporalDescribe?.(workflowId, runId),
       query: () => Promise.resolve(options.temporalQuery ? options.temporalQuery() : parkedSnapshot(fixtureDeployment.environmentId, path)),
       signal: (name: string) => { signals.push(name); options.temporalSignal?.(); return Promise.resolve(); },
     }) } } as unknown as Client;
@@ -264,6 +267,36 @@ void test('S4a R-B-POS-1 B CLI status uses the explicit bound scope and a read r
   await assert.rejects(reviews.respond(f.context, path, 'c497a8bb-91ed-4b36-ae6c-dc0faa0e22c2', { kind: 'approve' },
     { kind: 'cli', digest: planDigest(planAuthority().plan), task: false }), PolicyDenied);
   assert.deepEqual(f.decisions.at(-1), { outcome: 'deny', operation: 'owner_review.respond', value: 'cross_scope_resource' });
+});
+
+void test('#415 G5 publication uses the Goal workflow key across execution attempts', () => {
+  const expected = workflowKey(fixtureDeployment.environmentId, path);
+  for (const executionRunId of ['original', 'successor']) {
+    const run = { ...path, planId: 'plan', taskId: 'task', executionRunId };
+    assert.equal(workflowKey(fixtureDeployment.environmentId, run), expected);
+  }
+});
+
+void test('#376 status resolves the current Run ID after Continue-As-New', async () => {
+  const workflowId = opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, path));
+  const lineage = 'a1111111-1234-4321-a123-123456789012';
+  const currentRunId = 'b1111111-1234-4321-a123-123456789012';
+  let available = true;
+  const f = await harness(cli, { grant: true, query(sql) {
+    if (sql.includes('SELECT h.* FROM v2.goal_heads')) return [{
+      revision: 1, sequence: 1, scope_epoch: cli.scopeEpoch, plan_id: null, admission_open: false,
+      workflow_key: workflowKey(fixtureDeployment.environmentId, path), workflow_lineage: lineage,
+    }];
+    return undefined;
+  }, temporalDescribe: (id, runId) => {
+    assert.equal(id, workflowId);
+    assert.equal(runId, undefined);
+    if (!available) return Promise.reject(new Error('frontend unavailable'));
+    return Promise.resolve({ workflowId, runId: currentRunId });
+  } });
+  assert.equal((await f.ingress.status(f.context, path)).temporalRunId, currentRunId);
+  available = false;
+  assert.equal((await f.ingress.status(f.context, path)).temporalRunId, null);
 });
 
 void test('#270 repeating a confirmed CLI approval never submits twice', async () => {
@@ -677,6 +710,60 @@ void test('owner cancels pending intake after manifest drift', async () => {
   assert.equal(pending, null);
   assert.equal(await f.ingress.wake(f.context, path), 'closed');
   assert.deepEqual(f.signals, []);
+});
+
+void test('#376 a bound pilot retry finishes committed intake before waking the same Goal', async () => {
+  const runId = 'pilot-resume-intake';
+  const target = { scope: gogo, goalId: 'g5-' + canonicalDigest({ scope: gogo, runId }) };
+  const goal = { version: 1, path: target, owner, phase: 'intake', objective: 'pilot intake retry', workflowSequence: 0,
+    projectionLag: 0, createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId };
+  const created = { ...replayedEvent({ ...command, path: target }), sequence: 1 };
+  const bytes = Buffer.from('pilot intake');
+  const artifact = { evidence: { scope: gogo, brain: 'brain', ref: { ...evidence, digest: sha256(bytes) } },
+    origin: { kind: 'source', locator: 'source', sourceRevision: 'rev' } as const, keyId: 'key', bytes, documents: [] };
+  let pending: string | null = canonicalDigest([canonicalDigest({
+    evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId, documents: [],
+  })]);
+  let seals = 0;
+  let appTransactions = 0;
+  const intake = { resolve: (_context: unknown, saved: unknown) => {
+    assert.deepEqual(saved, goal);
+    return Promise.resolve([artifact]);
+  }, encryption: { seal: () => {
+    assert.equal(appTransactions, 0);
+    seals++;
+    return Promise.resolve(bytes);
+  } }, pool: { end: () => Promise.resolve(), connect: () => Promise.resolve({ release() {}, query: (sql: string) =>
+    Promise.resolve({ rows: sql.includes('AS lineage') ? [{ lineage: [] }] : [], rowCount: 1 }) }) } };
+  const f = await harness(cli, { grant: true, intake, query(sql, args) {
+    if (sql === 'BEGIN') appTransactions++;
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') appTransactions--;
+    if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
+    if (sql.includes('SELECT b.goal_id, i.request_hash')) return [{ ...inbox(command, created), goal_id: target.goalId }];
+    if (sql.includes('SELECT body FROM v2.goals')) return [{ body: goal }];
+    if (sql.includes('FROM v2.outbox')) return [];
+    if (sql.includes('SELECT * FROM v2.goal_heads') || sql.includes('SELECT h.* FROM v2.goal_heads')) {
+      assert.deepEqual(args.slice(0, 2), [scopeKey(gogo), target.goalId]);
+      return [{ revision: 1, sequence: 1, scope_epoch: cli.scopeEpoch, plan_id: null, admission_open: false, intake_digest: pending }];
+    }
+    if (sql.includes('SET intake_digest=NULL')) {
+      assert.deepEqual(args, [scopeKey(gogo), target.goalId]);
+      pending = null;
+      return [{}];
+    }
+    if (sql.includes('AS environment')) return [{ environment: goal.environmentId }];
+    return undefined;
+  } });
+  assert.equal(await f.ingress.wake(f.context, target, true), 'pending');
+  const prepare = async () => {
+    const event = await f.commands.bindLegacyPilotRequest(f.context, target, goal.environmentId, runId);
+    return { event, delivery: await f.ingress.wake(f.context, event.path, true) };
+  };
+  assert.deepEqual(await prepare(), { event: created, delivery: 'sent' });
+  assert.deepEqual(await prepare(), { event: created, delivery: 'sent' });
+  assert.equal(seals, 1);
+  assert.equal(pending, null);
+  assert.ok(!f.writes.some(sql => sql.startsWith('INSERT INTO v2.request_bindings') || sql.startsWith('INSERT INTO v2.inbox')));
 });
 
 void test('production refuses to start without Goal intake or historical recovery', async t => {

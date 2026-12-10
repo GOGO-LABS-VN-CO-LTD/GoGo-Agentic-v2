@@ -7,6 +7,7 @@ import { canonicalDigest } from '../contracts/digests.ts';
 import { daemonIdSchema, imageIdSchema } from '../contracts/execution.ts';
 import { configureSandboxExecution, matchesExecutionDaemon, verifyG5Installation } from '../execution/adapter.ts';
 import { g5AppId, g5CredentialRef, g5Target } from '../execution/g5-installation.ts';
+import { requireHomeCustody } from '../launcher/g5-home-custody.ts';
 
 type SandboxDeployment = Parameters<typeof configureSandboxExecution>[0];
 export type ExecutionHostDeployment = Omit<SandboxDeployment, 'docker' | 'github' | 'target'> & {
@@ -14,7 +15,7 @@ export type ExecutionHostDeployment = Omit<SandboxDeployment, 'docker' | 'github
 };
 
 const uid = 502;
-const socket = 'unix:///Users/gogo-exec/.colima/g5/docker.sock';
+export const g5ExecutionSocket = 'unix:///Users/gogo-exec/.colima/g5/docker.sock';
 
 let host: ExecutionHostDeployment | undefined;
 
@@ -32,7 +33,8 @@ export function g5HostHome(): string {
 
 export function g5PilotRuntimeHome(): string {
   const operator = userInfo();
-  if (operator.username !== 'gogo-runtime' || operator.uid !== process.getuid?.() || !isAbsolute(operator.homedir)) {
+  if (operator.username !== 'gogo-runtime' || operator.uid !== process.getuid?.()
+      || operator.uid !== process.geteuid?.() || !isAbsolute(operator.homedir)) {
     throw new Error('pilot_critic_runtime');
   }
   return operator.homedir;
@@ -47,8 +49,9 @@ function within(root: string, path: string): boolean {
 export async function privatePath(path: string, home: string, mayCreate = false): Promise<string> {
   if (!isAbsolute(path) || normalize(path) !== path || path === home
       || !within(home, path) || within(home + '/work', path)) throw new Error('g5_private_path_required');
+  await requireHomeCustody(home);
   let current = path;
-  for (;;) {
+  while (current !== home) {
     try {
       const stat = await lstat(current);
       if (await realpath(current) !== current || stat.uid !== uid || (stat.mode & 0o022) !== 0
@@ -56,9 +59,9 @@ export async function privatePath(path: string, home: string, mayCreate = false)
     } catch (error) {
       if (!mayCreate || current !== path || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    if (current === home) return path;
     current = dirname(current);
   }
+  return path;
 }
 
 export async function readPrivateFile(path: string, home: string): Promise<Buffer> {
@@ -78,7 +81,7 @@ const hostConfig = z.object({
   G5_GITHUB_REPOSITORY_ID: z.literal(String(g5Target.repositoryId)),
   G5_GITHUB_TOKEN_PATH: z.string().refine(isAbsolute),
   G5_GITHUB_RECEIPT_PUBLIC_KEY: z.string().refine(isAbsolute),
-  G5_DOCKER_SOCKET: z.literal(socket),
+  G5_DOCKER_SOCKET: z.literal(g5ExecutionSocket),
 });
 
 export async function composeExecutionDeployment(): Promise<void> {
@@ -131,13 +134,13 @@ export async function composeExecutionDeployment(): Promise<void> {
     const login = await lstat(await privatePath(loginPath, home));
     if (!login.isFile() || (login.mode & 0o7777) !== 0o600 || login.nlink !== 1 || login.size === 0) return;
     const timeoutMs = z.int().min(1_000).max(3_600_000).parse(deployment.timeoutMs);
-    if (!await matchesExecutionDaemon(dockerBinary, socket, runtime.daemonId) || !probe.ready()) return;
+    if (!await matchesExecutionDaemon(dockerBinary, g5ExecutionSocket, runtime.daemonId) || !probe.ready()) return;
     const pin = await readPrivateFile(env.G5_GITHUB_RECEIPT_PUBLIC_KEY, home);
     const tokenFile = await readPrivateFile(env.G5_GITHUB_TOKEN_PATH, home);
     const github = await verifyG5Installation(tokenFile, pin, timeoutMs).finally(() => tokenFile.fill(0));
     configureSandboxExecution({
       ...deployment,
-      docker: { binary: dockerBinary, socket },
+      docker: { binary: dockerBinary, socket: g5ExecutionSocket },
       github,
       target: g5Target,
     });

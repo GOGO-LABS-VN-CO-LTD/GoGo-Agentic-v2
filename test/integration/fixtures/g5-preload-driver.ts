@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runGuestScan } from './g5-guest.ts';
@@ -24,7 +24,7 @@ const egress = 'g5-fixture-codex';
 const supervisor = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/g5/supervisor.ts'];
 if (process.env.G5_TEST_NOW) Date.now = () => Number(process.env.G5_TEST_NOW);
 const effects = { pemOpens: 0, installationChecks: 0, launches: 0, pushes: 0, pulls: 0, postgresConnections: 0, ref: '', sha: '', head: '', probeCounts: 0,
-  workload: [] as string[], workloadMounts: [] as object[] };
+  manifestOpens: 0, workload: [] as string[], workloadMounts: [] as object[] };
 if (fs.existsSync(state)) Object.assign(effects, JSON.parse(fs.readFileSync(state, 'utf8')));
 process.on('exit', () => fs.writeFileSync(state, JSON.stringify(effects)));
 
@@ -63,20 +63,60 @@ if (process.env.G5_TEST_OFFLINE_POSTGRES === '1') {
 const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: root };
 Object.defineProperty(os, 'userInfo', { value: () => operator });
 Object.defineProperty(process, 'getuid', { value: () => 502 });
-const owner = <T extends fs.Stats | fs.BigIntStats>(path: fs.PathLike, stat: T): T =>
-  String(path).startsWith(root + '/') || String(path) === root ? Object.assign(stat, { uid: 502 }) : stat;
+type CustodyNode = { uid: number; mode: number; writable: boolean; accessError?: string; aclReadError?: boolean;
+  acl?: string; readNativeAcl?: boolean; directoryOpenDenied?: boolean; inodeChangesAfterLoginOpen?: boolean };
+const custody = new Map<string, CustodyNode>();
+for (let node = root; ; node = dirname(node)) {
+  custody.set(node, { uid: 0, mode: node === root ? 0o711 : 0o755, writable: false });
+  if (node === '/') break;
+}
+const overrides = JSON.parse(process.env.G5_TEST_CUSTODY ?? '{}') as Record<string, Partial<CustodyNode>>;
+const metadata = (path: string) => {
+  const node = custody.get(path);
+  return node ? { ...node, ...overrides[path] } : undefined;
+};
+const owner = <T extends fs.Stats | fs.BigIntStats>(path: fs.PathLike, stat: T): T => {
+  const node = metadata(String(path));
+  const uid = overrides[String(path)]?.uid ?? node?.uid ?? (String(path).startsWith(root + '/') ? 502 : undefined);
+  const mode = overrides[String(path)]?.mode ?? node?.mode;
+  if (uid !== undefined) Object.assign(stat, { uid: typeof stat.uid === 'bigint' ? BigInt(uid) : uid });
+  if (mode !== undefined) {
+    const bits = (Number(stat.mode) & ~0o7777) | mode;
+    Object.assign(stat, { mode: typeof stat.mode === 'bigint' ? BigInt(bits) : bits });
+  }
+  return stat;
+};
 const originalStat = fs.lstatSync;
 Object.defineProperty(fs, 'lstatSync', { value: (path: fs.PathLike, options?: Parameters<typeof fs.lstatSync>[1]) => {
   const stat = originalStat(path, options);
   return stat && owner(path, stat);
 } });
 const originalAsyncStat = fs.promises.lstat;
-fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) =>
-  owner(path, await originalAsyncStat(path, options))) as typeof fs.promises.lstat;
+let loginOpened = false;
+fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) => {
+  const stat = owner(path, await originalAsyncStat(path, options));
+  if (loginOpened && overrides[String(path)]?.inodeChangesAfterLoginOpen) {
+    Object.assign(stat, { ino: typeof stat.ino === 'bigint' ? stat.ino + 1n : stat.ino + 1 });
+  }
+  return stat;
+}) as typeof fs.promises.lstat;
+const access = fs.promises.access;
+fs.promises.access = async (path, mode) => {
+  const node = metadata(String(path));
+  if (!node || mode !== fs.constants.W_OK) return access(path, mode);
+  if (!node.writable) throw Object.assign(new Error('fixture access denied'), { code: node.accessError ?? 'EACCES' });
+};
 const originalOpen = fs.promises.open;
 fs.promises.open = async (path, ...args) => {
+  const flags = args[0];
+  if (typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)
+      && overrides[String(path)]?.directoryOpenDenied) {
+    throw Object.assign(new Error('fixture directory open denied'), { code: 'EACCES' });
+  }
   if (path === process.env.G5_GITHUB_PRIVATE_KEY_PATH) effects.pemOpens++;
+  if (path === process.env.G5_MANIFEST_PATH) effects.manifestOpens++;
   const handle = await originalOpen(path, ...args);
+  if (path === join(root, '.codex', 'auth.json')) loginOpened = true;
   const stat = handle.stat.bind(handle);
   handle.stat = (async (options?: Parameters<typeof handle.stat>[0]) => owner(path, await stat(options))) as typeof handle.stat;
   return handle;
@@ -120,6 +160,8 @@ function container(args: string[], running: boolean) {
     effects.launches++;
     effects.workload = args;
     effects.workloadMounts = mount;
+    // The workload was created even if SIGKILL prevents the worker's exit handler from running.
+    fs.writeFileSync(state, JSON.stringify(effects));
   }
   return created;
 }
@@ -210,7 +252,9 @@ function dockerCall(args: string[], child: FakeChild) {
       return child.finish();
     }
     item.State = { ...item.State, Running: false, Pid: 0 };
-    item.attach?.finish('{"type":"fixture"}');
+    item.attach?.finish(process.env.G5_TEST_USAGE_LAUNCH_BARRIER ? JSON.stringify({
+      type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 },
+    }) + '\n' : '{"type":"fixture"}');
   } else if (args.includes('signal') && item.workloadReleased) {
     item.State = { ...item.State, Running: false, Pid: 0, ExitCode: 143 };
     item.attach?.finish('', '', 143);
@@ -225,7 +269,15 @@ childProcess.spawn = ((binary: string, args: string[], options: childProcess.Spa
   assert.doesNotMatch(args.join(' '), /PRIVATE KEY|fixture-installation-token|app\.pem/u);
   assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
   const child = createChild();
-  setImmediate(() => dockerCall(args, child));
+  setImmediate(() => {
+    const launchBarrier = process.env.G5_TEST_USAGE_LAUNCH_BARRIER;
+    if (!launchBarrier || args[0] !== 'create' || !args.includes('--init')) return dockerCall(args, child);
+    fs.writeFileSync(launchBarrier + '.entered', '');
+    void (async () => {
+      while (!fs.existsSync(launchBarrier + '.release')) await delay(10);
+      dockerCall(args, child);
+    })();
+  });
   return child;
 }) as typeof childProcess.spawn;
 
@@ -252,6 +304,17 @@ childProcess.execFileSync = ((binary: string, args: string[], options: childProc
 
 const execFile = childProcess.execFile;
 childProcess.execFile = ((binary: string, args: string[], options: childProcess.ExecFileOptions, done: (err: Error | null) => void) => {
+  if (binary === '/usr/bin/ruby') {
+    assert.deepEqual(args.slice(0, 3), ['--disable-gems', '-rfiddle/import', '-e']);
+    assert.equal(args.at(-2), '--');
+    const path = args.at(-1)!;
+    const node = metadata(path);
+    assert.ok(node);
+    if (node.readNativeAcl && process.platform === 'darwin') return execFile(binary, args, options, done);
+    const finish = done as (error: Error | null, stdout: string, stderr: string) => void;
+    setImmediate(() => finish(node.aclReadError ? new Error('fixture ACL read failed') : null, node.acl ?? '', ''));
+    return new EventEmitter();
+  }
   if (binary !== 'git' || !args.includes('push')) return execFile(binary, args, options, done);
   assert.equal(args[1], tree);
   assert.equal(args.at(-2), `https://github.com/${repo.full_name}.git`);
@@ -317,7 +380,8 @@ globalThis.fetch = (input, init) => {
   }
   if (url.pathname === api + '/contents/g5-proof.txt') {
     assert.equal(url.searchParams.get('ref'), effects.sha);
-    const content = execFileSync('git', ['-C', tree, 'show', effects.sha + ':g5-proof.txt']);
+    const content = process.env.G5_TEST_CONFLICTING_CONTENT === '1' ? Buffer.from('different publication') :
+      execFileSync('git', ['-C', tree, 'show', effects.sha + ':g5-proof.txt']);
     return Promise.resolve(Response.json({ type: 'file', path: 'g5-proof.txt', size: content.length,
       encoding: 'base64', content: content.toString('base64') }));
   }

@@ -3,11 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import { planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
-import { stopEvidence } from '../../src/contracts/execution.ts';
+import { publishDeliveryKey, stopEvidence } from '../../src/contracts/execution.ts';
 import type { StopResult } from '../../src/contracts/execution.ts';
 import type { TelegramAddress } from '../../src/contracts/identity.ts';
 import { deny, sameGoal } from '../../src/contracts/scope.ts';
@@ -172,13 +173,14 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
       (SELECT count(*)::int FROM v2.inbox) AS domain_events,
       (SELECT count(*)::int FROM v2.outbox) AS command_outbox,
       (SELECT count(*)::int FROM v2.checkpoints) AS checkpoints,
+      (SELECT count(*)::int FROM v2.run_checkpoints) AS run_checkpoints,
       (SELECT count(*)::int FROM v2.effect_receipts) AS effect_receipts,
       (SELECT count(*)::int FROM v2.action_intents) AS action_intents,
       (SELECT count(*)::int FROM v2.delivery_attempts) AS delivery_attempts`);
     return state;
   });
   const before = await read();
-  assert.deepEqual(before, { domain_events: 0, command_outbox: 0, checkpoints: 0, effect_receipts: 0,
+  assert.deepEqual(before, { domain_events: 0, command_outbox: 0, checkpoints: 0, run_checkpoints: 0, effect_receipts: 0,
     action_intents: 0, delivery_attempts: 0 });
 
   await t.test('/run@DevBot returns the exact PENDING reply for the bound Owner', async () => {
@@ -436,13 +438,25 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
       `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\n${prLine}`);
     assert.equal(await statusLine(405, Number(receivingBot.topicId)),
       `Goal: ${target.goalId}\nGiai đoạn: intake\nPlan: catalog-independent-plan · revision 1\nExecution: running\nPR: chưa có`);
+    // Develop keys successor publication rows by action and attempt instead of action alone.
+    const ledger = new DatabaseSync(ledgerPath);
+    try {
+      const action = ledger.prepare('SELECT key FROM g5_publish').get()?.key;
+      assert.ok(typeof action === 'string');
+      assert.equal(ledger.prepare('UPDATE g5_publish SET key=? WHERE key=?')
+        .run(publishDeliveryKey(action, attemptId), action).changes, 1);
+    } finally {
+      ledger.close();
+    }
+    assert.equal(await statusLine(406, otherTopic),
+      `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\n${prLine}`);
     await runSql(async sql => {
       const successor = await addRun(sql, otherPlan, 'catalog-successor-run', 2);
       await addLease(sql, { ...binding, path: successor, leaseId: 'catalog-lease-2', leaseEpoch: 2 }, 'catalog-attempt-2', 'held');
     });
     const stamped = await read();
     assert.equal(stamped?.effect_receipts, 1);
-    assert.equal(await statusLine(406, otherTopic),
+    assert.equal(await statusLine(407, otherTopic),
       `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\nPR: chưa có`);
     assert.deepEqual(await read(), stamped);
   });

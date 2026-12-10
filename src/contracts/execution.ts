@@ -18,6 +18,10 @@ export const ExecutionWriteSchema = z.strictObject({
 });
 export type ExecutionWrite = z.infer<typeof ExecutionWriteSchema>;
 
+export function publishDeliveryKey(action: string, attemptId: string) {
+  return canonicalDigest({ action, attemptId });
+}
+
 export function sandboxPublishArguments(write: ExecutionWrite, repositoryId: number): string {
   return canonicalDigest({ repositoryId, file: write.file, baseSha: write.baseSha, baseRef: write.baseRef,
     headPrefix: 'refs/heads/g5/' });

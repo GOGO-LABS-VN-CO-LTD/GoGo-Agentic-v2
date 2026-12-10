@@ -174,6 +174,9 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
     WHERE ${where} ORDER BY operation,outcome,command_id`, params))).rows;
 }
 
+const logicalPublishTables = ['g5_logical_publish_effects', 'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches',
+  'g5_publish_absences', 'g5_publish_pull_successors', 'g5_publish_quarantines', 'g5_publish_quarantine_resolutions', 'g5_publish_adopted_receipts',
+  'g5_publish_push_readbacks', 'g5_publish_pull_readbacks'] as const;
 const criticTables = ['pilot_critic_turns', 'pilot_critique_outbox', 'pilot_critique_runs'] as const;
 const pilotSubjectTables = ['pilot_planner_turns', 'pilot_planning_envelopes', ...criticTables];
 const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
@@ -182,20 +185,23 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // observed against a real own row and a real foreign row. The superuser writes them with replication-role triggers off;
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
-  'brain_turn_snapshots', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
+  'brain_turn_snapshots', 'budget_window_bindings', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
+  'g3_reservations', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'g5_verification_receipts', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
-  'replan_resolutions', 'replan_triggers', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
+  'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
   'telegram_bindings', 'telegram_polls', 'telegram_updates', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
+  'g5_logical_publish_effects.effect_kind': 'pull', 'g5_publish_effect_deliveries.effect_kind': 'pull',
+  'g5_publish_effect_dispatches.effect_kind': 'pull', 'g5_publish_pull_successors.head_sha': 'a'.repeat(40),
+  'g5_publish_push_readbacks.head_sha': 'a'.repeat(40), 'g5_publish_quarantine_resolutions.disposition': 'reject',
   'g5_attempt_cancellations.disposition': 'cancelled', 'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
-  'reasoning_windows.lane': 'g2', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
+  'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
   'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected', 'workflow_steps.phase': 'planning' };
 const NULLS = new Set(['delivery_attempts.started_at', 'usage_ledger.goal_id', 'usage_ledger.plan_id', 'usage_ledger.task_id',
   'usage_ledger.adjusts_id', 'usage_ledger.provider_request_id', 'usage_reservations.plan_id', 'usage_reservations.task_id',
@@ -222,6 +228,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'g5_attempt_cancellations.claim_request_id') row[name] = 's5-request_id';
     else if (key === 'g5_publish_dispatches.attempt_id') row[name] = 's5-publish-attempt';
     else if (key === 'v1_import_history.receipt') row[name] = { disposition: 'history_only' };
+    else if (key === 'budget_window_bindings.generation') row[name] = 0;
     else if (name === 'goal_id') row[name] = goalId;
     else if (key === 'telegram_bindings.binding_id') row[name] = `${goalId}-telegram-binding${suffix}`;
     else if (['telegram_bindings', 'g5_readback_attestations'].includes(table) && name === 'environment_id') row[name] = fixtureDeployment.environmentId;
@@ -262,6 +269,10 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
 export function withBody(table: string, columns: readonly Column[], scope: Scope, goalId: string, owner: string,
   values: Record<string, unknown>) {
   const row = { ...values };
+  if (table === 'run_checkpoints') {
+    row.manifest = { goalPath: { scope, goalId }, sequence: row.sequence, schemaVersion: row.schema_version,
+      parentDigest: row.parent_digest };
+  }
   if (columns.some(column => column.name === 'body')) {
     const fields = Object.fromEntries(Object.entries(row).filter(([name]) => name !== 'scope_id')
       .map(([name, value]) => [camel(name), typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value]));
@@ -274,6 +285,7 @@ export function withBody(table: string, columns: readonly Column[], scope: Scope
       kind: row.kind ?? row.outcome ?? 'fixture', evidence: [], artifact: null, logicalActionId: row.action_id ?? null,
       state: row.state ?? 'recorded', decision: 'approve', expiresAt: row.expires_at ?? null, billingAccountId: row.account_id ?? null,
       owner: { actorId: row.owner_actor ?? owner, principalId: row.owner_id ?? owner } };
+    if (table === 'g5_verification_receipts') body.verificationCheckId = row.check_id;
     row.body = body;
     if (columns.some(column => column.name === 'canonical_bytes')) {
       if (table === 'plan_critique_drafts') {
@@ -304,6 +316,7 @@ export async function insertRow(sql: Sql, table: string, row: Record<string, unk
 async function seedTables(admin: ConnectionPool, owners: readonly { scope: Scope; goalId: string; owner: string }[]) {
   await withConnection(admin, client => transaction(client, async sql => {
     await sql.query('SET LOCAL session_replication_role = replica');
+    await sql.query("INSERT INTO v2.budget_accounts(account_id,max_calls,cap_micros) VALUES ('s5-account_id',1,1)");
     for (const table of S5_SEEDED_TABLES) {
       const columns = await tableColumns(sql, table);
       const keys = new Set((await sql.query(`SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid=i.indrelid
@@ -344,8 +357,9 @@ async function seedS5(db: S5Database) {
     }
     for (const name of NAMES) {
       const seat: Seat = S5_PRINCIPALS[name];
+      const purposes = name === 'service' ? [...PURPOSES, 'dispatch'] : PURPOSES;
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(seat.scope), principalId(name), seat.role, epoch, PURPOSES, seat.privileges]);
+        VALUES ($1,$2,$2,$3,$4,$5,$6)`, [scopeKey(seat.scope), principalId(name), seat.role, epoch, purposes, seat.privileges]);
     }
   });
   const contexts = {} as Record<Name, TenantContext>;
@@ -421,13 +435,15 @@ async function seedS5(db: S5Database) {
   } };
   const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
   const signals: string[] = [];
-  const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
+  const client = { connection: { withDeadline: <T>(_deadline: number, work: () => Promise<T>) => work() },
+    workflow: { getHandle: () => ({ describe: () => Promise.reject(new Error('workflow not found')) }),
+      signalWithStart: (name: string) => { signals.push(name); return Promise.resolve(); } } } as unknown as Client;
   const ingress = new GoalIngress(principals.transactions, commands, client, fixtureDeployment.environmentId, policy);
   const create = (owner: 'gogoOwner' | 'bOwner', path: GoalPath, commandId: string) => ({ kind: 'create_goal', commandId,
     eventId: commandId, correlationId: commandId, expectedRevision: 0, path, goal: goalFor(contexts[owner], path) });
-  await ingress.submit(contexts.gogoOwner, create('gogoOwner', paths.gogo, 's5-gogo-create'));
-  await ingress.submit(contexts.bOwner, create('bOwner', paths.b, 's5-b-create'));
+  const request = { requestNamespace: 'cli', requestId: 's5-request', requestRevision: 1 };
+  await ingress.submit(contexts.gogoOwner, { ...create('gogoOwner', paths.gogo, 's5-gogo-create'), request });
+  await ingress.submit(contexts.bOwner, { ...create('bOwner', paths.b, 's5-b-create'), request });
   await provision(db.admin, async sql => {
     for (const path of Object.values(paths)) {
       await registerGoalArtifact(sql, path, { scope: path.scope, brain: brainId, ref: artifact },
@@ -452,7 +468,7 @@ async function seedS5(db: S5Database) {
 //   audit and approvals the payload with only the actor or only the principal changed, is refused by RLS.
 type Op = 'select' | 'insert' | 'update' | 'delete';
 type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
-  readonly actor?: true; readonly acl?: true; readonly referenced?: true };
+  readonly goalOwner?: true; readonly actor?: true; readonly acl?: true; readonly referenced?: true };
 type Cell = ({ readonly kind: 'none' } | Rows
   | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
   | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
@@ -485,14 +501,18 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   brain_registry_recovery_receipts: rule(none),
   brain_principal_credentials: rule(rows([])), brain_provider_events: rule(rows([])),
   brain_route_generations: rule(rows([])), brain_source_registrations: rule(rows([])),
+  budget_accounts: rule(none), budget_window_bindings: rule(rows(['command'])), pilot_window_owners: rule(none),
   brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
-  // These tables grant SELECT and INSERT, but both policies require execution purpose. The matrix binds command.
+  // Publication evidence is read-only to v2_app. The matrix binds command purpose.
+  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]))])),
+  g5_publish_adoption_proofs: rule(rows(['dispatch'])),
+  g5_abandon_decisions: rule(none),
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
-  g5_readback_attestations: rule(schedulerRead),
+  g5_readback_attestations: rule(schedulerRead), g5_verification_receipts: rule(rows([])),
   // The named pilot logins are outside the v2_app principal matrix.
   g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
@@ -522,6 +542,15 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   reasoning_turns: rule(workers, command), reasoning_windows: rule(workers), recovery_gate: rule(none),
   replan_decisions: rule(goalReaders, command), replan_resolutions: rule(rows(['command']), ownerOnly),
   replan_triggers: rule(workers, command),
+  request_bindings: rule(rows(['command', 'goal_read']), ownerOnly),
+  request_revisions: rule(rows(['command'], { goalOwner: true }), ownerOnly),
+  // The matrix binds command purpose, outside an authorized checkpoint read.
+  run_checkpoints: rule(rows([]), insert([])), run_checkpoint_outbox: rule(rows([]), insert([])),
+  // 0068 grants v2_app nothing on the edge table: definer functions read it as v2_policy inside the selected scope,
+  // and only v2.record_run_renewal writes it for the pinned control login.
+  run_renewals: rule(none),
+  // A command-purpose session cannot read or append a dispatch succession.
+  scheduler_claim_successions: rule(rows([]), insert([])),
   scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
   scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
   task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
@@ -546,6 +575,16 @@ type Target = { scope: Scope; goalId: string; caller: string };
 // A valid row for `table` in `target.scope`, written as `target.caller`: FK columns keep the seeded parent values, and
 // each key gets one column changed so the row is new.
 function payload(table: Table, target: Target, overrides: Record<string, unknown> = {}) {
+  if (table.name === 'request_bindings' || table.name === 'request_revisions') {
+    const key = { environment_id: fixtureDeployment.environmentId, scope_id: scopeKey(target.scope), request_namespace: 'cli' };
+    if (table.name === 'request_bindings') {
+      // The seeded Goal already has a binding. An authorized INSERT reaches its unique constraint.
+      return { row: { ...key, request_id: 's5-new-request', goal_id: target.goalId,
+        create_command_id: target.goalId.replace(/-goal$/, '-create') }, keyBound: true };
+    }
+    return { row: { ...key, request_id: 's5-request', request_revision: 2,
+      input_digest: sha256('next'), parent_digest: canonicalDigest({ objective: 'S5 synthetic Goal' }), command_id: 's5-revise' }, keyBound: false };
+  }
   const keys = new Set([...table.uniques.flat(), ...table.foreignKeys]);
   const base = seedRow(table.name, table.columns, target.scope, target.goalId, target.caller, '', keys);
   const fresh = { ...seedRow(table.name, table.columns, target.scope, target.goalId, target.caller, '-p', keys),
@@ -554,6 +593,7 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
   if (table.name === 'scheduler_claims') delete fresh.expires_at;
   let keyBound = false;
   for (const key of table.uniques) {
+    if (key.includes('attempt') && fresh.attempt === null) continue;
     if (key.some(name => canonicalDigest(fresh[name] ?? null) !== canonicalDigest(base[name] ?? null))) continue;
     const name = key.find(column => column !== 'scope_id' && !table.foreignKeys.includes(column) && !ENUMS[`${table.name}.${column}`]);
     if (!name) {
@@ -676,7 +716,8 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     if (!holds(cell.using) || (cell.goalOwner && !GOAL_OWNERS.includes(name))) return { code: 'ok', own: 0, foreign: 0 };
     return holds(cell.check) ? { code: 'ok', own: cell.actor ? actorRows : ownRows, foreign: 0 } : { code: ownRows ? 'rls' : 'ok', ...(ownRows ? {} : { own: 0, foreign: 0 }) };
   }
-  const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl);
+  const allowed = holds(cell.privileges) && (!cell.roles || cell.roles.includes(seat.role)) && (!cell.acl || onAcl)
+    && (!cell.goalOwner || GOAL_OWNERS.includes(name));
   if (cell.referenced && allowed && ownRows) return { code: '23503' };
   return { code: 'ok', own: allowed ? (cell.actor ? actorRows : ownRows) : 0, foreign: 0 };
 }
@@ -752,9 +793,9 @@ async function matrixCase(f: Fixture, t: TestContext) {
   const subject = ['scope_id', 'goal_id', 'actor_id', 'principal_id'];
   assert.deepEqual(grants.rows, [
     { table_name: 'pilot_critic_turns', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'slot',
-      'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at'] },
-    { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id'] },
-    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id'] },
+      'request_digest', 'invocation_id', 'fence_digest', 'lease_id', 'started_at', 'lease_expires_at', 'attempt', 'granted_at', 'dispatch_state'] },
+    { table_name: 'pilot_critic_turns', privilege_type: 'UPDATE', columns: ['lease_closed', 'observation', 'session_id', 'dispatch_state'] },
+    { table_name: 'pilot_critique_outbox', privilege_type: 'INSERT', columns: [...subject, 'plan_digest', 'turn_id', 'reason', 'event_id', 'plan_id'] },
     { table_name: 'pilot_critique_outbox', privilege_type: 'UPDATE', columns: ['delivered_at'] },
     { table_name: 'pilot_critique_runs', privilege_type: 'INSERT', columns: [...subject, 'revision', 'envelope_digest', 'manifest_digest', 'plan_digest'] },
   ]);
@@ -772,6 +813,12 @@ async function matrixCase(f: Fixture, t: TestContext) {
   const empty = tables.filter(table => table.scoped && S5_TABLE_RULES[table.name]!.select.kind !== 'none'
     && SEEDED_SCOPES.some(scope => !(counts[table.name] ?? []).some(entry => entry.scope === scope && entry.n > 0)));
   assert.deepEqual(empty.map(table => table.name), [], 'RLS tables without a GoGo and a Product B row');
+  const successions = await f.broker.run(f.contexts.service, { purpose: 'dispatch', action: 'read' },
+    sql => sql.query('SELECT scope_id,goal_id FROM v2.scheduler_claim_successions'));
+  assert.deepEqual(successions.rows, [{ scope_id: scopeKey(gogo), goal_id: f.paths.gogo.goalId }]);
+  const verification = await f.broker.run(f.contexts.service, { purpose: 'execution', action: 'read' },
+    sql => sql.query('SELECT scope_id,goal_id FROM v2.g5_verification_receipts'));
+  assert.deepEqual(verification.rows, [{ scope_id: scopeKey(gogo), goal_id: f.paths.gogo.goalId }]);
   const mismatches: string[] = [];
   const matrix: Record<string, Record<string, Record<Op, Observed>>> = {};
   const goalOf = (scope: Scope) => scopeKey(scope) === scopeKey(gogo) ? f.paths.gogo.goalId
@@ -934,7 +981,7 @@ async function crossTenantPolicyCase(f: Fixture) {
   assert.equal(f.signals.length, signals);
   // Positive control: the same B principal reads its own Goal, with its allow receipt.
   const own = await withReceipts(f, () => f.ingress.status(f.contexts.bOwner, f.paths.b));
-  assert.equal(own.value?.commandRevision, 1);
+  assert.partialDeepStrictEqual(own.value, { commandRevision: 1, temporalRunId: null });
   assert.deepEqual(own.rows, [receipt('goal.read', 'allow', 'allow', productB, 'bOwner')]);
 }
 
@@ -1126,11 +1173,12 @@ async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
     }]),
   });
   const signals: string[] = [];
-  const client = { connection: { withDeadline: (_deadline: number, work: () => Promise<void>) => work() },
-    workflow: { signalWithStart: (_name: string, options: { workflowId: string }) => {
-      signals.push(options.workflowId);
-      return Promise.resolve();
-    } } } as unknown as Client;
+  const client = { connection: { withDeadline: <T>(_deadline: number, work: () => Promise<T>) => work() },
+    workflow: { getHandle: () => ({ describe: () => Promise.reject(new Error('workflow not found')) }),
+      signalWithStart: (_name: string, options: { workflowId: string }) => {
+        signals.push(options.workflowId);
+        return Promise.resolve();
+      } } } as unknown as Client;
   const environment = fixtureDeployment.environmentId;
   const ingress = new GoalIngress(f.principals.transactions, commands, client, environment, f.policy);
   const create = (path: GoalPath) => f.create('gogoOwner', path, path.goalId + '-create');
@@ -1201,7 +1249,7 @@ async function goalArtifactIntakeCases(f: Fixture, t: TestContext) {
     const cancelled = await ingress.submit(context, cancelCommand);
     assert.equal(cancelled.delivery, 'closed');
     assert.deepEqual(await ingress.submit(context, cancelCommand), cancelled);
-    assert.equal((await ingress.status(context, cancelPath)).phase, 'cancelled');
+    assert.partialDeepStrictEqual(await ingress.status(context, cancelPath), { phase: 'cancelled', temporalRunId: null });
     assert.deepEqual(await readHead(cancelPath), { intake_digest: null, workflow_terminal_pending: true, workflow_wake_sequence: '0' });
     assert.equal(await withConnection(f.db.admin, async sql => (await sql.query(
       'SELECT 1 FROM v2.audit WHERE (scope_id,goal_id,command_id,sequence)=($1,$2,$3,$4)',

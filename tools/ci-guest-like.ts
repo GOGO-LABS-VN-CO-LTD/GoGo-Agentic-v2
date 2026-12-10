@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { hash, policySchema, sha } from './trusted-admission/contract.ts';
-import { downloadMaxTime, downloadTimeout, guestResult, hostTimeout, observeSuite, parseGuestFailure,
-  requireGuestImage, runGuest, systemHost } from './trusted-admission/gate.ts';
+import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
+  requireGuestImage, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
+import { temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot } from './trusted-admission/temporal-pilot.ts';
+import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
 
 const checkout = '/checkout';
 const platform = 'linux/amd64';
@@ -222,7 +224,7 @@ function docker(stage: string, args: string[]) {
 
 const imageRef = z.string().regex(/^[a-z0-9][a-z0-9._/:\-]*@sha256:[a-f0-9]{64}$/);
 
-function startIsolatedDaemon(work: string, name: string, refs: string[]): IsolatedDaemon {
+function startIsolatedDaemon(work: string, name: string, refs: string[], probeImage: string): IsolatedDaemon {
   if (!process.env.GUEST_LIKE_DAEMON_IMAGE) {
     throw new Error('CI_GUEST_LIKE_DAEMON_IMAGE requires an approved rootless DinD image digest');
   }
@@ -238,8 +240,11 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   // Only the protected bootstrap image has privileges. The candidate gets the nested
   // rootless socket directory. The daemon's other runtime files stay in its private tmpfs.
   // Privileged mode supplies host devices implicitly, so mask KVM from the rootless daemon.
+  // RootlessKit's parent shares this range with the slots. Dockerd allocates
+  // published ports in RootlessKit's child network namespace.
   docker('daemon start', ['run', '--detach', '--rm', '--name', name, `--platform=${platform}`,
     '--pull=never', '--privileged', '--user=1000:1000', '--network=bridge',
+    '--sysctl', 'net.ipv4.ip_local_port_range=10000 32767',
     '--env', `XDG_RUNTIME_DIR=${daemonRuntime}`, '--tmpfs', `${daemonRuntime}:rw,nosuid,nodev,mode=0700,uid=1000,gid=1000`,
     ...bind('/dev/null', '/dev/kvm', true),
     ...bind(runtime, daemonSocketDir, false),
@@ -265,6 +270,31 @@ function startIsolatedDaemon(work: string, name: string, refs: string[]): Isolat
   // Slots share the disconnected namespace so published fixture ports remain reachable
   // on loopback. Even a nested host-network build/container can only reach this namespace.
   docker('daemon offline', ['exec', name, 'sh', '-ec', offlineProbe]);
+  const rangePath = '/proc/sys/net/ipv4/ip_local_port_range';
+  const readRange = (output: string) => output.trim().replace(/\s+/g, ' ');
+  const clientRange = readRange(docker('daemon client range', ['exec', name, 'cat', rangePath]));
+  const processes = docker('daemon processes', ['top', name, '-eo', 'pid,comm']);
+  const [pid, ...otherPids] = [...processes.matchAll(/^ *(\d+) +dockerd *$/gm)].map(match => match[1]);
+  if (!pid || otherPids.length) throw new Error('Expected one dockerd in the isolated daemon container');
+  const allocatorRange = readRange(execFileSync('sudo', ['-n', 'nsenter', '--target', pid,
+    '--net', '--', 'cat', rangePath], { encoding: 'utf8' }));
+  console.log(`DinD image=${image} client_range=${clientRange} allocator_range=${allocatorRange}`);
+  if (clientRange !== '10000 32767' || allocatorRange !== '32768 60999') {
+    throw new Error('Unexpected RootlessKit client or dockerd allocator range');
+  }
+  const nested = ['exec', name, 'docker', '-H', daemonHost];
+  const probe = 'port-range-probe';
+  docker('daemon probe create', [...nested, 'create', '--name', probe, '--pull=never',
+    '-p', '127.0.0.1::5432', '--entrypoint', 'sleep', probeImage, '120']);
+  try {
+    docker('daemon probe start', [...nested, 'start', probe]);
+    const address = docker('daemon probe port', [...nested, 'port', probe, '5432/tcp']).trim();
+    const port = Number(/^127\.0\.0\.1:(\d+)$/.exec(address)?.[1]);
+    if (!(port >= 32768 && port <= 60999)) throw new Error('Published port is outside the dockerd allocator range');
+    console.log(`DinD probe_image=${probeImage} published_port=${port}`);
+  } finally {
+    docker('daemon probe remove', [...nested, 'rm', '--force', probe]);
+  }
   for (const ref of refs) {
     docker('daemon pinned image', ['exec', name, 'docker', '-H', daemonHost, 'image', 'inspect',
       '--format', '{{.Id}}', ref]);
@@ -320,62 +350,12 @@ function prepareVmGuest(admission: string, work: string) {
   }
 }
 
-function runGuestSlot(gate: z.infer<typeof policySchema>['roster'][number], getGuest: () => ReturnType<typeof prepareVmGuest>,
-  candidate: string, head: string, fixtureImage: string) {
-  const g5 = gate.slot === 'integration-g5-stop';
-  const started = performance.now();
-  let bootAttempted = false;
-  try {
-    const prepared = getGuest();
-    if ('error' in prepared) throw prepared.error;
-    const { image, host } = prepared;
-
-    // The Actions checkout is shallow and its HEAD was checked before dispatch. Pack only that exact revision.
-    const pack = execFileSync('git', ['pack-objects', '--stdout', '--revs'], {
-      cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
-      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
-    });
-    const { tap, status } = runGuest(image, {
-      head, pack, script: gate.script, telegramProcessTrace: gate.script === 'test:it:a',
-      ...(g5 ? { g5FixtureImage: fixtureImage } : {}),
-    }, {
-      ...host,
-      boot(directory) {
-        bootAttempted = true;
-        console.log(`${gate.slot} qcow2_sha256=${image.sha256}`);
-        return host.boot(directory);
-      },
-    });
-    if (tap) console.log(tap.trimEnd().replace(/^/gm, `[${gate.slot}] `));
-    const failure = parseGuestFailure(status);
-    if (failure?.head === head) throw new Error(`guest supervisor step=${failure.step} exit=${failure.exit}`);
-    if (g5) {
-      const observation = guestResult(head, gate, status, tap, { requireG5Measurements: true });
-      if (observation.kind !== 'tap' || observation.directPassed < 12) {
-        throw new Error('G5 requires all 12 supervised stop subtests');
-      }
-    } else {
-      guestResult(head, gate, status, tap);
-    }
-    console.log(`[${gate.slot}] receipt ${status.trimEnd()}`);
-    console.log(`${gate.slot} PASS`);
-    return true;
-  } catch (error) {
-    const message = error instanceof Error && !('stderr' in error) ? error.message : 'Admission guest host command failed';
-    const verdict = bootAttempted ? 'FAIL' : 'BLOCKED';
-    console.error(`${gate.slot} ${verdict}: ${message.replace(/[\r\n]/g, ' ').slice(0, 512)}`);
-    return false;
-  } finally {
-    console.log(`${gate.slot} elapsed_ms=${Math.round(performance.now() - started)}`);
-  }
-}
-
 function main(protectedPath: string, candidatePath: string, head: string) {
   const trusted = resolve(protectedPath);
   const candidate = resolve(candidatePath);
   if (git(candidate, ['rev-parse', 'HEAD']) !== sha.parse(head)) throw new Error('Candidate checkout SHA mismatch');
   const admission = join(trusted, 'tools/trusted-admission');
-  const { roster } = policySchema.parse(readJson(admission, 'policy.json'));
+  const { roster: fullRoster } = policySchema.parse(readJson(admission, 'policy.json'));
   const lock = inputsSchema.parse(readJson(admission, 'guest-image/inputs.lock.json'));
   const nodeImage = lock.images.find(image => image.source === 'src/launcher/pins.ts NODE_BASE');
   if (!nodeImage?.ref.startsWith(`node:${lock.node.version.slice(1)}-alpine@sha256:`)) {
@@ -386,6 +366,13 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     : `node@${nodeImage.amd64}`;
   console.log(`candidate=${head} protected=${git(trusted, ['rev-parse', 'HEAD'])} image=${image}`);
 
+  const group = process.env.GUEST_LIKE_GROUP;
+  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotCritiqueSlot]);
+  const groupedGate = fullRoster.find(gate => gate.slot === group && (vmSlots.has(group) || isolatedGroups.has(group)));
+  if (group && group !== 'containers' && !groupedGate) throw new Error('Unknown guest-like group');
+  const vmGate = groupedGate && vmSlots.has(groupedGate.slot) ? groupedGate : undefined;
+  const roster = groupedGate ? [groupedGate] : fullRoster.filter(gate =>
+    group !== 'containers' || (!vmSlots.has(gate.slot) && !isolatedGroups.has(gate.slot)));
   const work = mkdtempSync(join(realpathSync(tmpdir()), 'ci-guest-like-'));
   const config = {
     image, source: join(work, 'source'), modules: join(work, 'modules'), dist: join(work, 'dist'),
@@ -399,6 +386,14 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const packageLock = join(config.source, 'package-lock.json');
     if (!lock.npmLocks.includes(hash(readFileSync(packageLock)))) {
       throw new Error('package-lock.json has no approved input pin');
+    }
+    if (vmGate) {
+      const passed = runGuestSlot(vmGate, () => {
+        if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
+        return { image: requireGuestImage(readJson(admission, 'guest-image.json')), host: systemHost };
+      }, candidate, head, nodeImage.ref);
+      if (!passed) process.exitCode = 1;
+      return;
     }
     const manifest = join(work, 'manifest');
     const warmModules = join(work, 'warm-modules');
@@ -432,15 +427,14 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     let guest: ReturnType<typeof prepareVmGuest> | undefined;
     const getGuest = () => guest ??= prepareVmGuest(admission, work);
     for (const gate of roster) {
-      if (gate.slot === 'integration-postgres-a' || gate.slot === 'integration-postgres-b' ||
-        gate.slot === 'integration-launcher' || gate.slot === 'integration-g5-stop') {
+      if (vmSlots.has(gate.slot)) {
         if (!runGuestSlot(gate, getGuest, candidate, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }
       if (gate.kind === 'tap' && !daemonAttempted) {
         daemonAttempted = true;
         try {
-          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref));
+          daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), nodeImage.ref);
         } catch (error) {
           daemonError = error;
         }

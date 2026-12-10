@@ -78,12 +78,12 @@ type ReplayReviewInput = z.infer<typeof replayReviewInput>;
 const publishedPull = z.strictObject({ status: z.literal('published'), number: z.int().positive(),
   url: z.string().regex(/^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}\/pull\/[1-9][0-9]*$/u),
   sha: z.string().regex(/^[a-f0-9]{40}$/u) }).refine(pull => pull.url.endsWith('/' + pull.number));
-const publicationAttempt = z.object({ action_id: digest, intent: digest });
+const publicationAttempt = z.object({ action_id: digest, attempt_id: id, intent: digest });
 
 type TelegramCatalogRead = {
   environmentId: string;
   binding: TelegramBinding | undefined;
-  readPublication?: (actionId: string, intent: string) => unknown;
+  readPublication?: (actionId: string, attemptId: string, intent: string) => unknown;
 };
 
 export class OwnerReview {
@@ -148,7 +148,7 @@ export class OwnerReview {
       )
       SELECT e.state,e.launch_started,
         count(*) OVER (PARTITION BY e.task_id) AS candidates,
-        a.action_id,a.body->>'intent' AS intent,a.body->>'sha' AS sha,r.status,r.evidence_digest
+        a.action_id,a.attempt_id,a.body->>'intent' AS intent,a.body->>'sha' AS sha,r.status,r.evidence_digest
       FROM current_runs e LEFT JOIN v2.delivery_attempts a ON
         (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.lease_id,a.lease_epoch,a.attempt_id)=
         (e.scope_id,e.goal_id,e.plan_id,e.task_id,e.run_id,e.lease_id,e.epoch,e.launch_intent)
@@ -165,7 +165,7 @@ export class OwnerReview {
       if (!row.action_id || row.status === 'absent') continue;
       const attempt = publicationAttempt.safeParse(row).data;
       if (attempt && row.launch_started && Number(row.candidates) === 1 && row.status === 'confirmed') {
-        const receipt = publishedPull.safeParse(readPublication?.(attempt.action_id, attempt.intent));
+        const receipt = publishedPull.safeParse(readPublication?.(attempt.action_id, attempt.attempt_id, attempt.intent));
         if (receipt.success && receipt.data.sha === row.sha && canonicalDigest(receipt.data) === row.evidence_digest) {
           pulls.add(`PR: #${receipt.data.number} ${receipt.data.url} · head ${receipt.data.sha}`);
           continue;

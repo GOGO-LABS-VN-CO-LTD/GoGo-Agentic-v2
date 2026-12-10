@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -20,7 +21,7 @@ const checkGate = z.strictObject({
 });
 const tapGate = z.strictObject({
   slot: slot.refine(value => value !== 'v2'), kind: z.literal('tap'), script,
-  title: label, minimum: id, requiredCase: label.optional(),
+  title: label, minimum: id, requiredCase: label.optional(), requiredCases: z.array(label).min(1).optional(),
 });
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 export const policySchema = z.strictObject({
@@ -63,23 +64,59 @@ export const observationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('tap'), script, title: label, minimum: id.optional(), suiteCount: count, suitePassed: z.boolean(),
     tests: count, directPassed: count, failed: count, skipped: count, todo: count,
-    requiredCase: label.optional(),
+    requiredCase: label.optional(), requiredCases: z.array(label).optional(),
   }),
 ]);
 export const supervisorStep = z.enum([
   'start', 'port', 'seed', 'checkout', 'tree', 'toolchain', 'install', 'verify', 'fixture', 'gate', 'residue', 'report',
 ]);
-export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTimeoutFailure', 'subtestsFailed']);
+export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTimeoutFailure', 'subtestsFailed', 'cancelledByParent']);
 export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
+const legacyPostgresBCases = [
+  ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
+    .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
+  ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
+    .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
+];
 const caseLabels = {
-  'integration-postgres-b': [
-    ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
-      .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
-    ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
-      .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
+  'integration-postgres-a': [
+    '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
+    '#415/A-01 dispatched pilot turns keep their slot',
+    '#415/A-04 authenticated pre-start readback controls critic retirement',
   ],
+  // Stored schema-v1 canonical decisions still carry this slot.
+  'integration-postgres-b': legacyPostgresBCases,
+  'integration-postgres-b-publication': [
+    '#415/A-03 publication requires a bound publisher',
+    '#415/A-06 publication evidence requires the independent reader',
+    ...legacyPostgresBCases,
+    '#411 builder usage survives execution worker death before settlement',
+    '#384 G5 lost PR acknowledgement reconciles the original attempt',
+  ],
+  'integration-postgres-b-recovery': [
+    '#415/A-02 Owner quarantine resolution requires trusted proof',
+    '#415/A-05 abandon decision belongs to its Owner command',
+    '#384 G5 lost push acknowledgement runs only the pending pull',
+    '#384 G5 prepare without delivery recovers one successor',
+    '#379 all three expired grants renew through SQL completion',
+    '#379 Temporal authorization fence rejects renewal without writes',
+    '#379 root revocation blocks export, claim and SQL completion',
+    '#380 C07 successor preserves the run budget and late settlement',
+    '#380 C21 overlapping windows and shared account reservations',
+    '#382 G5 pre-lease resume after signed renewal and competing commands',
+  ],
+  'integration-postgres-c': [
+    ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
+    '#372 G5 pilot launcher manifests bind each run to its G3 window',
+  ],
+  'integration-temporal-lifecycle': [
+    'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
+    '#244 Temporal schema resume and frontend readiness',
+    'owner cancellation immediately after the first workflow projection reaches cancelled',
+  ],
+  ...pilotCasesBySlot,
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
   'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
@@ -88,12 +125,39 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
 }
 
+const fileLabels = {
+  'integration-postgres-a': ['postgres.test.ts'],
+  'integration-postgres-b': ['postgres-g5.test.ts'],
+  'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
+  'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
+  'integration-temporal-lifecycle': ['temporal.test.ts'],
+  [temporalPilotSlot]: [
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+  ],
+  [temporalPilotDispatchPlannerSlot]: ['temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts'],
+  [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
+  'integration-temporal-workflow': ['workflow.test.ts'],
+  'integration-temporal-brain': ['brain.test.ts'],
+  'integration-temporal-br20': ['br20-stock.test.ts'],
+  'integration-launcher': ['launcher.test.ts'],
+  'integration-g5-stop': ['execution-stop.test.ts'],
+  'integration-g5-workspace': ['workspace-leases.test.ts'],
+} satisfies Record<string, readonly string[]>;
+export function protectedFileLabel(gateSlot: string, name: string) {
+  return Object.entries(fileLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
+}
+
 const failureDiagnostic = z.strictObject({
   slot, step: supervisorStep, exit: id.max(255), ordinal: id.or(unknown),
-  name: z.enum(Object.values(caseLabels).flat()).or(unknown), failureType: testFailureType.or(unknown),
+  file: z.enum(Object.values(fileLabels).flat()).or(unknown).optional(),
+  name: z.enum([...Object.values(caseLabels).flat(), ...Object.values(fileLabels).flat()]).or(unknown),
+  failureType: testFailureType.or(unknown),
   pass: count.or(unknown), fail: count.or(unknown), skip: count.or(unknown),
   tapBytes: count.max(8 * 1024 * 1024).or(unknown),
-}).refine(value => protectedCaseLabel(value.slot, value.name) === value.name);
+}).refine(({ slot, file, name }) =>
+  (file === undefined || protectedFileLabel(slot, file) === file) &&
+  (protectedCaseLabel(slot, name) === name || name === file));
 export const guestFailureSchema = z.strictObject({
   executor: attempt, checkRunId: id, diagnostic: failureDiagnostic,
 });

@@ -3,8 +3,8 @@ on:
   pull_request_target:
     branches: [develop, master]
     types: [opened, reopened, synchronize, converted_to_draft, labeled]
-  workflow_call:
-    inputs:
+  workflow_dispatch:
+    inputs: &guest_inputs
       candidate_sha:
         required: true
         type: string
@@ -14,6 +14,8 @@ on:
       image_pins_sha256:
         required: true
         type: string
+  workflow_call:
+    inputs: *guest_inputs
 permissions:
   contents: read
 jobs:
@@ -24,10 +26,22 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    # PostgreSQL A/B, launcher and G5 stop run sequentially in KVM, with 18 minutes each
-    # to boot and run. Leave time for host setup, the shared download and the six container slots.
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - containers
+          - integration-postgres-a
+          - integration-postgres-b-publication
+          - integration-postgres-b-recovery
+          - integration-postgres-c
+          - integration-launcher
+          - integration-g5-stop
+          - integration-temporal-pilot-dispatch-planner
+          - integration-temporal-pilot-critique
     timeout-minutes: 110
     env:
+      GUEST_LIKE_GROUP: ${{ matrix.group }}
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
       TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}
       # Both repository variables must be approved digest references. The daemon image supplies
@@ -73,21 +87,67 @@ jobs:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
+      - name: Select guest-like group from protected roster
+        id: group
+        run: |
+          group=$GUEST_LIKE_GROUP
+          kvm=true
+          if [[ ! -f protected/tools/ci-guest-like-vm.ts ]]; then
+            # Older protected harnesses run the entire roster in one invocation.
+            [[ "$group" == containers ]] || exit 0
+            group=
+          else
+            if ! grep -Fq '"integration-postgres-b-publication"' protected/tools/trusted-admission/policy.json; then
+              # A manually selected older protected revision still owns the unsplit roster.
+              case "$group" in
+                integration-postgres-b-publication) group=integration-postgres-b ;;
+                integration-postgres-b-recovery|integration-temporal-pilot-*) exit 0 ;;
+              esac
+            fi
+            case "$group" in
+              containers|integration-temporal-pilot-*) kvm=false ;;
+            esac
+          fi
+          printf 'run=true\ngroup=%s\nkvm=%s\n' "$group" "$kvm" >> "$GITHUB_OUTPUT"
       - name: Prepare KVM for guest-like VM slots
+        if: steps.group.outputs.kvm == 'true'
         id: g5-kvm
-        continue-on-error: true
+        continue-on-error: ${{ matrix.group == 'containers' }}
         run: |
           test -s protected/tools/trusted-admission/guest-image.json
-          test -c /dev/kvm
+          test -c /dev/kvm || { echo 'Missing KVM device /dev/kvm' >&2; exit 1; }
           sudo apt-get update
           # The runner's rolling apt mirror can drop superseded versions. An exact pin needs a snapshot.
           sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils xorriso
           dpkg-query -W qemu-system-x86 qemu-utils
           sudo chown root:root /dev/kvm
           sudo setfacl --set "u::rw,u:$(id -un):rw,g::---,m::rw,o::---" /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm || exit 1
+          if ! node - /dev/kvm <<'NODE'
+          const { closeSync, constants, openSync } = require('node:fs');
+          try {
+            closeSync(openSync(process.argv[2], constants.O_RDWR));
+          } catch (error) {
+            console.error(`/dev/kvm O_RDWR failed: ${error.code}: ${error.message}`);
+            process.exitCode = 1;
+          }
+          NODE
+          then
+            id >&2
+            exit 1
+          fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Run guest-like checks
+        if: steps.group.outputs.run == 'true'
         env:
+          GUEST_LIKE_GROUP: ${{ steps.group.outputs.group }}
           GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
-        run: node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA"
+        run: |
+          node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA" || {
+            if [[ "${GUEST_LIKE_GROUP:-}" == integration-* && "$GUEST_LIKE_GROUP" != integration-temporal-pilot-* ]]; then
+              id || true
+              getfacl -p /dev/kvm || true
+              grep -E '^(MemAvailable|SwapFree):' /proc/meminfo || true
+              df -Pk "${TMPDIR:-/tmp}" || true
+            fi
+            exit 1
+          }

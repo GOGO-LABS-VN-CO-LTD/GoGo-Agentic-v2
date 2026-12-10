@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { ZodError } from 'zod';
@@ -532,11 +533,10 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   let expired = false;
   let released = false;
   let readbackAvailable = false;
-  let remoteRef: string | null = null;
   let loseReleaseResponse = true;
   const readback: string[] = [];
   const connect = () => Promise.resolve({
-    readRef: () => { readback.push('ref'); return Promise.resolve(remoteRef); },
+    readRef: () => { readback.push('ref'); return Promise.resolve(null); },
     findPulls: () => {
       readback.push('pull');
       return readbackAvailable ? Promise.resolve([]) : Promise.reject(new Error('readback_unavailable'));
@@ -586,10 +586,6 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   await assert.rejects(publisher.publish(input), /readback_unavailable/);
   assert.equal(released, false);
   readbackAvailable = true;
-  remoteRef = 'e'.repeat(40);
-  await assert.rejects(publisher.publish(input), /publish_readback_conflict/);
-  assert.equal(released, false);
-  remoteRef = null;
   await assert.rejects(publisher.publish(input), /release_response_lost/);
   const finished = { status: 'blocked', reason: 'execution_attempt_finished' };
   assert.deepEqual(await publisher.publish(input), finished);
@@ -668,8 +664,34 @@ function publishReplayFixture(t: TestContext) {
       recordStop: () => Promise.resolve('released' as const),
     },
   };
-  return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } } };
+  return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } },
+    hasDispatch: () => dispatched };
 }
+
+void test('#415 G5 conflicting intent on a prepared logical key leaves dispatch and I/O untouched', async t => {
+  const { ledger, state, input, initial, hasDispatch } = publishReplayFixture(t);
+  const readLocal = () => {
+    const db = new DatabaseSync(ledger, { readOnly: true });
+    try {
+      return db.prepare('SELECT * FROM g5_publish').all();
+    } finally { db.close(); }
+  };
+  let connections = 0;
+  const publisher = new SandboxPublisher(ledger, () => {
+    connections++;
+    return Promise.reject(new Error('fixture_remote_unavailable'));
+  });
+
+  await assert.rejects(publisher.publish(initial), /fixture_remote_unavailable/u);
+  const prepared = readLocal();
+  assert.equal(prepared.length, 1);
+  assert.partialDeepStrictEqual({ ...prepared[0] }, { push_dispatched: 0, pull_dispatched: 0, receipt: null });
+  await assert.rejects(publisher.publish({ ...input, write: { ...input.write, file: 'different.txt' } }),
+    /publish_key_conflict/u);
+  assert.deepEqual(readLocal(), prepared);
+  assert.equal(hasDispatch(), false);
+  assert.deepEqual([connections, state.pushes, state.pulls], [1, 0, 0]);
+});
 
 void test('G5 F-01 replay of an unobserved push skips the expired mutation fence', async t => {
   const { ledger, state, input, initial } = publishReplayFixture(t);

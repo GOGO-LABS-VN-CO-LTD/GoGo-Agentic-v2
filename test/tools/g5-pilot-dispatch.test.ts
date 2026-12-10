@@ -901,6 +901,11 @@ void test('F-01 blocks admission when repository dispatch is revoked between cla
   assert.equal(pilot.claimCount(), 1);
 });
 
+void test('#420 concurrent abandon replays the projected sequence when the worker reads terminal evidence', async t => {
+  const pilot = fixture(t, 'ordered');
+  assert.deepEqual(await pilot.abandonDuringProofRead(), { status: 'abandoned', sequence: 4 });
+});
+
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {
   void test('#384 await-claim refuses a ' + phase + ' Goal without waiting for admission', async t => {
     const pilot = fixture(t, 'ordered');

@@ -4,7 +4,8 @@ import { captureGuestTapBuffer, guestResult, parseGuestFailure, runGuest } from 
 import type { GuestHost, GuestImage } from './trusted-admission/gate.ts';
 
 export const vmSlots = new Set<string>([
-  'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
+  'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery',
+  'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
 ]);
 
 export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { image: GuestImage; host: GuestHost } | { error: unknown },

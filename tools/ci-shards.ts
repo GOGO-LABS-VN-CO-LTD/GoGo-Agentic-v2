@@ -1,5 +1,4 @@
 import { appendFileSync } from 'node:fs';
-import { temporalPilotSlot } from './trusted-admission/temporal-pilot.ts';
 
 const temporalGate = 'Temporal integration';
 
@@ -19,16 +18,27 @@ export const integrationShards = [
     runner: 'blacksmith',
   },
   {
-    name: 'integration-postgres-b',
+    name: 'integration-postgres-b-publication',
     kind: 'postgres',
-    script: 'test:it:b',
-    title: 'PostgreSQL G5 cancellation and publication',
-    minimum: 25,
+    script: 'test:it:b:publication',
+    title: 'PostgreSQL G5 publication',
+    minimum: 15,
+    requiredCases: [
+      '#415/A-03 publication requires a bound publisher',
+      '#415/A-06 publication evidence requires the independent reader',
+    ],
+    gate: 'Reject a skipped or empty integration run',
+    runner: 'blacksmith',
+  },
+  {
+    name: 'integration-postgres-b-recovery',
+    kind: 'postgres',
+    script: 'test:it:b:recovery',
+    title: 'PostgreSQL G5 recovery',
+    minimum: 10,
     requiredCases: [
       '#415/A-02 Owner quarantine resolution requires trusted proof',
-      '#415/A-03 publication requires a bound publisher',
       '#415/A-05 abandon decision belongs to its Owner command',
-      '#415/A-06 publication evidence requires the independent reader',
     ],
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
@@ -52,12 +62,21 @@ export const integrationShards = [
     runner: 'blacksmith',
   },
   {
-    name: temporalPilotSlot,
+    name: 'integration-temporal-pilot-dispatch-planner',
     kind: 'temporal',
+    script: 'test:temporal-pilot-dispatch-planner:it',
+    title: 'Temporal G5 pilot dispatch and planner',
+    minimum: 13,
     gate: temporalGate,
-    script: 'test:temporal-pilot:it',
-    title: 'Temporal G5 pilot',
-    minimum: 33,
+    runner: 'blacksmith',
+  },
+  {
+    name: 'integration-temporal-pilot-critique',
+    kind: 'temporal',
+    script: 'test:temporal-pilot-critique:it',
+    title: 'Temporal G5 pilot critique',
+    minimum: 20,
+    gate: temporalGate,
     runner: 'blacksmith',
   },
   {

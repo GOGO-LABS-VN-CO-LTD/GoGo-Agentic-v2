@@ -42,7 +42,9 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
   });
   assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
-    group: ['containers', 'integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'],
+    group: ['containers', 'integration-postgres-a', 'integration-postgres-b-publication',
+      'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
+      'integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique'],
   } });
   assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
@@ -93,17 +95,40 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
     mkdirSync(tools, { recursive: true });
     writeFileSync(join(tools, 'parser.ts'), `export const result = '${checkout}';\n`);
     writeFileSync(join(tools, 'ci-guest-like.ts'),
-      "import { result } from './parser.ts'; console.log(result, process.argv.slice(2).join(' '));\n");
+      "import { result } from './parser.ts'; console.log(result, process.argv.slice(2).join(' '), process.env.GUEST_LIKE_GROUP || 'unsplit');\n");
   }
-  const execute = (group: string) => execFileSync('bash', ['-ec', run], {
-    cwd: directory, encoding: 'utf8',
-    env: { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40), GUEST_LIKE_GROUP: group },
-  }).trim();
+  const selectGroup = job.steps.find(step => step.id === 'group');
+  assert.ok(selectGroup?.run);
+  const select = selectGroup.run;
+  const execute = (group: string, expectedKvm: string | null = null) => {
+    const output = join(directory, 'out');
+    writeFileSync(output, '');
+    const env = { PATH: process.env.PATH, CANDIDATE_SHA: 'a'.repeat(40), GUEST_LIKE_GROUP: group, GITHUB_OUTPUT: output };
+    execFileSync('bash', ['-ec', select], { cwd: directory, env });
+    const selected = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n')
+      .filter(Boolean).map(line => line.split('='))) as Record<string, string>;
+    assert.equal(selected.kvm ?? null, expectedKvm, group);
+    if (selected.run !== 'true') return '';
+    return execFileSync('bash', ['-ec', run], {
+      cwd: directory, encoding: 'utf8', env: { ...env, GUEST_LIKE_GROUP: selected.group },
+    }).trim();
+  };
   const expected = `protected protected candidate ${'a'.repeat(40)}`;
-  assert.equal(execute('containers'), expected);
+  assert.equal(execute('containers', 'true'), expected + ' unsplit');
   assert.equal(execute('integration-launcher'), '');
   writeFileSync(join(directory, 'protected/tools/ci-guest-like-vm.ts'), '');
-  assert.equal(execute('integration-launcher'), expected);
+  const policy = join(directory, 'protected/tools/trusted-admission/policy.json');
+  mkdirSync(join(directory, 'protected/tools/trusted-admission'));
+  writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b' }] }));
+  assert.equal(execute('integration-launcher', 'true'), expected + ' integration-launcher');
+  assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b');
+  assert.equal(execute('integration-postgres-b-recovery'), '');
+  assert.equal(execute('integration-temporal-pilot-critique'), '');
+  writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }] }));
+  assert.equal(execute('containers', 'false'), expected + ' containers');
+  assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b-publication');
+  assert.equal(execute('integration-postgres-b-recovery', 'true'), expected + ' integration-postgres-b-recovery');
+  assert.equal(execute('integration-temporal-pilot-critique', 'false'), expected + ' integration-temporal-pilot-critique');
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
@@ -267,7 +292,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 11);
+  assert.equal(slots.length, 13);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {

@@ -16,7 +16,7 @@ import type { Evaluation, GuestFailure } from '../../tools/trusted-admission/con
 import { runSchema } from '../../tools/trusted-admission/github.ts';
 import { policyDigestAt } from '../../tools/trusted-admission/inspect.ts';
 import {
-  approvalPolicySchema, canonicalBody, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName,
+  approvalPolicySchema, canonicalBody, canonicalName, checkApproval, decide, decisionSchema, hour, ledgerName, parseDecision,
 } from '../../tools/trusted-admission/ledger.ts';
 import type { Approval, ApprovalPolicy, CheckRun, Decision, Receipt, Subject } from '../../tools/trusted-admission/ledger.ts';
 import { checkRunSchema } from '../../tools/trusted-admission/ledger.ts';
@@ -1671,6 +1671,32 @@ void test('#138 F-05 run order fences a later attempt and fails closed on incomp
   await assert.rejects(isLatestController(page([run, run]), 7, candidate, retry), /Duplicate/);
 });
 
+void test('#420 F-01 replays a schema-v1 canonical denial from the legacy PostgreSQL B slot', () => {
+  const guestFailure: GuestFailure = {
+    executor: { runId: 910, attempt: 1 }, checkRunId: 911,
+    diagnostic: {
+      slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 3,
+      file: 'postgres-g5.test.ts', name: '#289 G5 attempt cancellation via Owner CLI and worker entry: running',
+      failureType: 'testCodeFailure', pass: 10, fail: 2, skip: 0, tapBytes: 500,
+    },
+  };
+  // Canonical summary emitted by canonicalBody() on base 998ca9e.
+  const decision: Decision = {
+    schemaVersion: 1, generation: 1, admit: false, guestFailure,
+    reason: 'receipt verification failed', ...subject, approvalPolicyVersion: 1,
+    pullRequest: 7, request: { runId: 803, attempt: 1 }, evaluation: null, executor: null, proofJobIds: [],
+    approval: null, invalidateBy: null, decidedAt: t0.toISOString(),
+  };
+  assert.deepEqual(parseDecision(JSON.stringify(decision)), decision);
+  for (const diagnostic of [
+    { ...guestFailure.diagnostic, slot: 'integration-postgres-b-publication' },
+    { ...guestFailure.diagnostic, file: 'postgres-g5-publication.test.ts' },
+    { ...guestFailure.diagnostic, name: '#411 builder usage survives execution worker death before settlement' },
+  ]) {
+    assert.equal(parseDecision(JSON.stringify({ ...decision, guestFailure: { ...guestFailure, diagnostic } })), null);
+  }
+});
+
 void test('#138 F-08 verification denial retains request identity and preserves newer success byte for byte', async () => {
   const { ctx, checks, old, current } = readyCycleFixture();
   const verified = { ...current, controllerArtifact: { ...current.controllerArtifact, artifactId: 42, contentDigest: d('b') } };
@@ -1684,7 +1710,7 @@ void test('#138 F-08 verification denial retains request identity and preserves 
   assert.equal(green[0]?.conclusion, 'success');
   const guestFailure: GuestFailure = {
     executor: { runId: 910, attempt: 1 }, checkRunId: 911,
-    diagnostic: { slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 3, name: 'unknown',
+    diagnostic: { slot: 'integration-postgres-b-publication', step: 'gate', exit: 1, ordinal: 3, name: 'unknown',
       failureType: 'testCodeFailure', pass: 10, fail: 2, skip: 0, tapBytes: 500 },
   };
   const fail = () => Promise.reject(new Error('temporary verification failure'));

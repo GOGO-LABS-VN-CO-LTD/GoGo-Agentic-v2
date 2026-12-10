@@ -6,7 +6,7 @@ export class WorkflowProjectionLag extends Error {
   constructor() { super('workflow_projection_lag'); }
 }
 
-export type PolicyDecision<T> = { admitted: false; reason: 'policy_unavailable' | 'approval_required' | 'workflow_projection_lag' }
+export type PolicyDecision<T> = { admitted: false; reason: 'policy_unavailable' | 'approval_required' | 'g5_unverified_base_refresh' | 'workflow_projection_lag' }
   | { admitted: true; value: T };
 
 export interface ExecutionPolicyPort {

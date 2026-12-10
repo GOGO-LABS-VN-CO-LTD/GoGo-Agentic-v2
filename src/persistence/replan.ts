@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import { AgentExecutionSchema, FindingSchema } from '../contracts/domain.ts';
-import type { PlanVersion } from '../contracts/domain.ts';
+import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
 import { ReplanCompletionSchema, ReplanEvidenceSchema } from '../contracts/replan.ts';
 import type { ReplanCompletion, ReplanEvidence } from '../contracts/replan.ts';
 import { GrantSchema } from '../contracts/expansion.ts';
@@ -61,10 +61,19 @@ export async function recordTrigger(sql: Sql, plan: PlanVersion, trigger: Replan
 // never becomes the `from` of a refresh, and the approved base applies when no marked decision exists.
 // Every other session is unchanged. The row is read as JSON so a database before the mark still answers.
 export async function verifiedBase(sql: Sql, path: PlanPath, taskId: string, refreshFrom = false) {
+  return readBaseRefresh(sql, path, taskId, refreshFrom ? 'refresh-from' : 'any');
+}
+
+export async function g5EffectiveBase(sql: Sql, task: Pick<PlanTask, 'path' | 'baseRevision'>) {
+  return await readBaseRefresh(sql, task.path, task.path.taskId, 'g5') ?? task.baseRevision;
+}
+
+async function readBaseRefresh(sql: Sql, path: PlanPath, taskId: string, source: 'any' | 'refresh-from' | 'g5') {
   const { rows } = await sql.query(`SELECT d.body->>'refreshedRevision' AS revision FROM v2.replan_decisions d
     WHERE (d.scope_id,d.goal_id,d.plan_id)=($1,$2,$3) AND d.body->>'impact'='neutral'
-      AND d.body ? 'triggerDigests' AND (d.body->'affectedTaskIds') ? $4${refreshFrom
-    ? "\n      AND (session_user<>'g5_control' OR to_jsonb(d)->>'g5_control_recorded'='true')" : ''}
+      AND d.body ? 'triggerDigests' AND (d.body->'affectedTaskIds') ? $4${source === 'g5'
+    ? " AND to_jsonb(d)->>'g5_control_recorded'='true'"
+    : source === 'refresh-from' ? " AND (session_user<>'g5_control' OR to_jsonb(d)->>'g5_control_recorded'='true')" : ''}
     ORDER BY (d.body->>'expectedRevision')::bigint DESC LIMIT 1`, [...planKeys(path), taskId]);
   const value: unknown = rows[0]?.revision;
   return typeof value === 'string' ? value : undefined;

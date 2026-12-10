@@ -22,7 +22,7 @@ import type { StopResult } from '../../src/contracts/execution.ts';
 import { WorkspaceLeaseCoordinator } from '../../src/execution/internal/workspace-leases.ts';
 import type { LeaseClaim } from '../../src/execution/internal/workspace-leases.ts';
 import { PolicyDenied } from '../../src/persistence/policy.ts';
-import type { Sql } from '../../src/persistence/postgres.ts';
+import { scopeKey, type Sql } from '../../src/persistence/postgres.ts';
 import {
   TrustedWorkspaceRegistry, assertCleanWorktree, createLinkedWorktree, inspectRepository, trustedConflictPaths, trustedIndexPath, workspaceEntry, worktreeGitLink,
 } from '../../src/execution/internal/worktrees.ts';
@@ -594,7 +594,7 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   assert.deepEqual(await restarted.publish(input), finished);
 });
 
-function publishReplayFixture(t: TestContext) {
+function publishReplayFixture(t: TestContext, logicalPublish = false) {
   const fixture = workspace('g5-publish-replay-');
   t.after(fixture.remove);
   const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
@@ -605,8 +605,10 @@ function publishReplayFixture(t: TestContext) {
   const write = { key: 'change-1', file: 'staged.txt', baseSha: bound.baseOid, baseRef: bound.canonicalRef };
   const target = { repositoryId: 1, installationId: 1, owner: 'fixture', repo: 'sandbox' };
   const attemptId = stop.identity.attemptId;
-  const cancellation = attemptCancellation(executionRequest({ path: bound.path, write, attemptId,
-    sessionId: bound.sessionId, leaseId: bound.leaseId, leaseEpoch: bound.leaseEpoch }), target, bound);
+  const request = executionRequest({ path: bound.path, write, attemptId,
+    sessionId: bound.sessionId, leaseId: bound.leaseId, leaseEpoch: bound.leaseEpoch });
+  const cancellation = attemptCancellation(request, target, bound);
+  const verificationKeys = new Set<string>();
   const state = { expired: false, confirmed: undefined as string | undefined,
     pushes: 0, pulls: 0, fenceEntries: 0 };
   let delivery: Record<string, unknown> | undefined;
@@ -614,6 +616,15 @@ function publishReplayFixture(t: TestContext) {
   let dispatched = false;
   const sql: Sql = { query(statement, args) {
     const result = (rows: Record<string, unknown>[] = [], rowCount = rows.length) => Promise.resolve({ rows, rowCount });
+    if (statement.includes("to_regclass('v2.g5_logical_publish_effects')")) return result([{ ready: true }]);
+    if (statement.includes('FROM v2.scheduler_claim_successions') || statement.includes('FROM v2.g5_publish_quarantines')) return result();
+    if (statement.includes('v2.write_g5_publish_effect')) {
+      if (args?.[18] === true) dispatched = true;
+      return result([{ written: true }]);
+    }
+    if (statement.includes('v2.g5_publish_verified')) {
+      return result([{ verified: verificationKeys.has(JSON.stringify(args)) }]);
+    }
     if (statement.includes('FROM v2.g5_attempt_cancellations')) {
       return result(cancellationRow ? [cancellationRow] : []);
     }
@@ -645,6 +656,7 @@ function publishReplayFixture(t: TestContext) {
       return result([], 1);
     }
     if (statement.includes('FROM v2.g5_publish_dispatches')) return result([], Number(dispatched));
+    if (statement.includes("state='released' OR expires_at")) return result([], Number(state.expired));
     if (statement.includes('FROM v2.goal_heads') || statement.includes('FROM v2.leases')
         || statement.includes('INSERT INTO v2.action_intents')) {
       return result([], 1);
@@ -653,6 +665,8 @@ function publishReplayFixture(t: TestContext) {
   } };
   const input = {
     write, target, binding: bound, attemptId, store, cancellation,
+    ...(logicalPublish && { logical: { request, runId: 'goal-workspace', approvedInputDigest: request.planDigest,
+      approvalPolicyVersion: 'fixture-policy' } }),
     runSql: <T>(work: (connection: Sql) => Promise<T>) => work(sql),
     assertApproval: () => Promise.resolve(),
     leases: {
@@ -665,8 +679,37 @@ function publishReplayFixture(t: TestContext) {
     },
   };
   return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } },
-    hasDispatch: () => dispatched };
+    hasDispatch: () => dispatched, verificationKeys, request, root };
 }
+
+void test('#383 G5 publisher waits for receipts for the prepared head and bound execution', async t => {
+  const { ledger, state, input, initial, verificationKeys, request, root } = publishReplayFixture(t, true);
+  let branch: string | null = null;
+  const publisher = new SandboxPublisher(ledger, () => Promise.resolve({
+    readRef: ref => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : branch),
+    findPulls: () => Promise.resolve(state.pulls ? [{ number: 1, url: 'https://example.invalid/pull/1', sha: branch! }] : []),
+    push: (_root, _ref, _old, sha) => { state.pushes++; branch = sha; return Promise.resolve(); },
+    createPull: () => { state.pulls++; return Promise.resolve(); },
+  }));
+  const blocked = { status: 'blocked', reason: 'g5_publish_verification_required' };
+  assert.deepEqual(await publisher.publish(initial), blocked, JSON.stringify({ pushes: state.pushes, pulls: state.pulls }));
+  const db = new DatabaseSync(ledger, { readOnly: true });
+  const sha = String(db.prepare("SELECT json_extract(prepared,'$.sha') AS sha FROM g5_publish").get()?.sha);
+  db.close();
+  assert.equal(git(root, 'show', '-s', '--format=%P', sha), input.write.baseSha);
+  const { scope, goalId, planId, taskId, executionRunId } = input.binding.path;
+  const verify = (runId: string, revision: string) => {
+    verificationKeys.add(JSON.stringify([scopeKey(scope), goalId, planId, taskId, runId, request.planDigest, revision]));
+  };
+  verify('other-execution', sha);
+  assert.deepEqual(await publisher.publish(input), blocked);
+  verify(executionRunId, input.write.baseSha);
+  assert.deepEqual(await publisher.publish(input), blocked);
+  assert.deepEqual([state.pushes, state.pulls], [0, 0]);
+  verify(executionRunId, sha);
+  assert.partialDeepStrictEqual(await publisher.publish(input), { status: 'published', sha });
+  assert.deepEqual([state.pushes, state.pulls], [1, 1]);
+});
 
 void test('#415 G5 conflicting intent on a prepared logical key leaves dispatch and I/O untouched', async t => {
   const { ledger, state, input, initial, hasDispatch } = publishReplayFixture(t);

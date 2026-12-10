@@ -5338,6 +5338,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
     currentRepositoryRevision = moved.to;
     assert.equal(await dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
       () => Promise.resolve(remoteSuccess)), 'confirmed');
+
+    // A G5 lease uses only refreshes marked by the pilot control session.
+    const sandbox = await seedDispatch('v2-012-g5-effect', original, 8);
+    assert.equal((await withConnection(admin, sql => sql.query(`UPDATE v2.leases SET launch_intent=$6, launch_started=true
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+    [...sandbox.runKey, sandbox.attempt.deliveryAttemptId]))).rowCount, 1);
+    await assertPolicyDenial(admin, dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => assert.fail('unmarked refresh reached a G5 effect')), 'g5_unverified_base_refresh');
+    currentRepositoryRevision = task.baseRevision;
+    assert.equal(await dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => Promise.resolve(remoteSuccess)), 'confirmed');
   });
 
   await t.test('V2-012 in-flight effect stays fenced across replacement, quarantine and late acknowledgement', async () => {

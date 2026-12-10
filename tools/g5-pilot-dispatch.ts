@@ -32,7 +32,7 @@ import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
 import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
-import { requireReplanReconciliation, verifiedBase } from '../src/persistence/replan.ts';
+import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
 import { GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
@@ -547,10 +547,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   async function requireCurrentBase(plan: PlanVersion) {
     const carried = new Set(plan.planning.replan?.carried.map(proof => proof.path.taskId));
-    const outdated = plan.tasks.filter(task => !carried.has(task.path.taskId) && task.baseRevision !== workspace.baseOid);
-    if (!outdated.length) return;
     await db.run(principal.context, commandRead, async sql => {
-      for (const task of outdated) requirePilot(await verifiedBase(sql, plan.path, task.path.taskId) === workspace.baseOid, 'sandbox_base_moved');
+      for (const task of plan.tasks) {
+        if (!carried.has(task.path.taskId)) {
+          requirePilot(await g5EffectiveBase(sql, task) === workspace.baseOid, 'g5_unverified_base_refresh');
+        }
+      }
     });
   }
 
@@ -891,11 +893,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
   }
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
-  async function control<T>(run: () => Promise<T>) {
+  async function control<T>(run: () => Promise<T>, connectFailure = 'temporal_control') {
     const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
       import('@temporalio/worker'), import('../src/temporal/worker.ts'),
     ]);
-    const native = await permitted('temporal_control', () => NativeConnection.connect({
+    const native = await permitted(connectFailure, () => NativeConnection.connect({
       address: config.temporal.frontendAddress,
     }));
     try {
@@ -1209,7 +1211,6 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         | { status: 'reconciliation_required' }, deadline: number, polling: boolean) => {
         if (!('lineage' in projected)) return projected;
         const { lineage, ...result } = projected;
-        if (verb !== 'finalize' || result.status !== 'completed') return result;
         const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
         const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
           () => connection.withDeadline(deadline, work));
@@ -1219,7 +1220,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           throw error;
         });
         if (!workflow || workflow.status.name === 'COMPLETED') return result;
-        // A run that Temporal closed any other way never recorded this completion.
+        // Completed, cancelled and abandoned Goals all end by returning from the workflow. Any other close is abnormal.
         requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_abnormal');
         // Resume the run that wrote this projection. A different open run is never adopted.
         const runId = z.uuid().parse(workflow.runId);
@@ -1233,7 +1234,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
           throw error;
         });
-        await (polling ? close() : control(close));
+        await (polling ? close() : control(close, 'terminal_workflow_pending'));
         return result;
       };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.

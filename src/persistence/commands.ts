@@ -262,7 +262,7 @@ function reviewTicketMatches(context: TenantContext, ticket: z.infer<typeof Revi
     && ticket.buttons.some(button => button.token === command.token && sameResponse(button, command.response));
 }
 
-export const workflowKey = (environmentId: string, path: GoalPath) => canonicalDigest({ environmentId, path });
+export const workflowKey = (environmentId: string, { scope, goalId }: GoalPath) => canonicalDigest({ environmentId, path: { scope, goalId } });
 export const goalKey = (path: GoalPath) => [scopeKey(path.scope), path.goalId] as const;
 
 export async function lockGoal(sql: Sql, path: GoalPath, read: 'projection' | 'metadata' = 'projection') {

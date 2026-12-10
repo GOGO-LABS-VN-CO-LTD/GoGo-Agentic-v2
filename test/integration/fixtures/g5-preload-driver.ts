@@ -380,7 +380,8 @@ globalThis.fetch = (input, init) => {
   }
   if (url.pathname === api + '/contents/g5-proof.txt') {
     assert.equal(url.searchParams.get('ref'), effects.sha);
-    const content = execFileSync('git', ['-C', tree, 'show', effects.sha + ':g5-proof.txt']);
+    const content = process.env.G5_TEST_CONFLICTING_CONTENT === '1' ? Buffer.from('different publication') :
+      execFileSync('git', ['-C', tree, 'show', effects.sha + ':g5-proof.txt']);
     return Promise.resolve(Response.json({ type: 'file', path: 'g5-proof.txt', size: content.length,
       encoding: 'base64', content: content.toString('base64') }));
   }

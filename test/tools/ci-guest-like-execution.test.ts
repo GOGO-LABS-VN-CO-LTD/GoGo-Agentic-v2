@@ -169,8 +169,8 @@ if (args[0] === 'run' && gate) {
   if (mounts.includes('type=bind,src=' + runtime + ',dst=/run/user/1000,readonly') &&
       !mounts.some(mount => mount.includes('dst=/run/user/1000/docker.sock'))) console.log('runtime directory mounted');
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
-    'await t.test(' + JSON.stringify(i === 0 ?
-      gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i) + ', () => {});').join('');
+    'await t.test(' + JSON.stringify(gate.requiredCases?.[i] ?? (i === 0 ?
+      gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i)) + ', () => {});').join('');
   const protectedNames = ${JSON.stringify({ [dispatchPlannerSlot]: dispatchPlannerNames, [critiqueSlot]: critiqueNames })}[gate.slot];
   const source = 'const {test} = require("node:test");' + (protectedNames
     ? protectedNames.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
@@ -266,7 +266,7 @@ const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'sho
 const count = (g5 ? 12 : gate.minimum) - Number(short);
 const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
 const cases = Array.from({ length: count }, (_, i) =>
-  '    ok ' + (i + 1) + ' - ' + (i === 0 && requiredCase ? requiredCase : 'fixture case ' + i));
+  '    ok ' + (i + 1) + ' - ' + (gate.requiredCases?.[i] ?? (i === 0 && requiredCase ? requiredCase : 'fixture case ' + i)));
 console.log(['TAP version 13', '# script ' + script, '# Subtest: ' + gate.title, ...cases, '    1..' + count,
   'ok 1 - ' + gate.title, '1..1', '# tests ' + (count + 1), '# fail 0', '# skipped 0', '# todo 0'].join('\\n'));
 `, { mode: 0o755 });

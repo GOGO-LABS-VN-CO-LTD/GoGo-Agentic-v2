@@ -621,6 +621,7 @@ for (const [scenario, title] of [
       body: { version: 1, kind: 'g5_publish', intent, sha } });
 
     if (scenario === 'quarantined') {
+      pilot.useControlFixture();
       const delivery = pilot.receiptRows.get('delivery_attempts');
       pilot.receiptRows.set('delivery_attempts', { ...delivery, status: 'quarantined', evidence_digest: canonicalDigest({ conflict: true }) });
       pilot.receiptRows.set('g5_publish_dispatches', { marker: true });
@@ -638,6 +639,10 @@ for (const [scenario, title] of [
         receiptDigest: canonicalDigest(published) });
       assert.match(String(proof.readbackDigest), /^[a-f0-9]{64}$/u);
       assert.deepEqual(await readback(), proof);
+      assert.equal(pilot.evidenceWrites.length, 2);
+      assert.equal(pilot.evidenceWrites[0]?.[0], 'pull');
+      assert.equal(pilot.evidenceWrites[0]?.[8], canonicalDigest({ conflict: true }));
+      assert.deepEqual(pilot.evidenceWrites[0], pilot.evidenceWrites[1]);
       return;
     }
     if (absent || pending) {
@@ -654,10 +659,6 @@ for (const [scenario, title] of [
           if (statement.includes('FROM v2.scheduler_claims')) return answer([{ disposition: 'leased', verified_stop_digest: intent }]);
           if (statement.includes('FROM v2.leases')) return answer([{ state: leaseState, expired }]);
           if (statement.includes('FROM v2.g5_publish_quarantines')) return answer(quarantined ? [{}] : []);
-          if (statement.includes('INSERT INTO v2.g5_publish_quarantines')) {
-            quarantined = true;
-            return answer([]);
-          }
           if (statement.includes('UPDATE v2.leases')) { released = true; return answer([{}]); }
           if (statement.includes('v2.attest_g5_inventory_stop')) {
             assert.equal(released, true);
@@ -666,19 +667,21 @@ for (const [scenario, title] of [
           }
           if (statement.includes('v2.reconcile_scheduler_claim')) return answer([{ reconciled: true }]);
           if (statement.includes('FROM v2.g5_publish_effect_dispatches WHERE')) return answer([]);
-          if (statement.includes('INSERT INTO v2.g5_publish_pull_successors')) {
-            assert.deepEqual(parameters?.slice(5, 9), [publishKey, attemptId, requestId, canonicalDigest(request)]);
-            assert.equal(parameters?.[10], sha);
-            successorProofs++;
-            return answer([{}]);
-          }
           if (statement.includes('FROM v2.delivery_attempts d')) return answer(pending ? [{}] : []);
           if (statement.includes('FROM v2.effect_receipts')) return answer([]);
-          const table = pending ? 'g5_publish_push_readbacks' : 'g5_publish_absences';
-          assert.ok(statement.includes('INSERT INTO v2.' + table), statement);
-          assert.equal(parameters?.[6], attemptId);
-          observations++;
-          return answer([]);
+          assert.match(statement, /v2.append_g5_publish_evidence/u);
+          const [kind, payload, , claim, requestHash, attempt] = parameters ?? [];
+          assert.deepEqual([claim, requestHash, attempt], [requestId, canonicalDigest(request), attemptId]);
+          assert.partialDeepStrictEqual(payload, { action_id: publishKey });
+          if (kind === 'quarantine') quarantined = true;
+          else if (kind === 'successor') {
+            assert.partialDeepStrictEqual(payload, { head_sha: sha, request_id: requestId });
+            successorProofs++;
+          } else {
+            assert.equal(kind, pending ? 'push' : 'absence');
+            observations++;
+          }
+          return answer([{}]);
         },
       }));
       if (scenario === 'worker-conflict') {
@@ -699,8 +702,8 @@ for (const [scenario, title] of [
           return Promise.resolve({ rows: [], rowCount: 0 });
         } };
         const retry = () => restart().publish({ write, target: pilotTarget, binding, attemptId,
-          logical: { runId: dispatch.runId, requestId, planDigest: request.planDigest,
-            approvedInputDigest: sandboxPublishArguments(write, pilotTarget.repositoryId) },
+          logical: { runId: dispatch.runId, request: ExecutionRequestSchema.parse(request),
+            approvedInputDigest: sandboxPublishArguments(write, pilotTarget.repositoryId), approvalPolicyVersion: config.rolePolicy.policyId },
           store: new SavedWorkStore(root, gogo, new TrustedWorkspaceRegistry([manifest.workspace]), { assertCurrent: () => assert.fail('unexpected stop check') }),
           runSql: work => work(sql), assertApproval: () => assert.fail('unexpected approval check'),
           leases: { withMutation: () => assert.fail('unexpected mutation'), recordStop: () => assert.fail('unexpected release') },
@@ -739,13 +742,13 @@ for (const [scenario, title] of [
             return Promise.resolve({ rows: [{}], rowCount: 1 });
           }
           if (statement.includes('FROM v2.leases')) return Promise.resolve({ rows: [{ state: 'released' }], rowCount: 1 });
-          if (statement.includes('INSERT INTO v2.g5_publish_adopted_receipts')) {
-            adopted = parameters?.[8];
-            pilot.receiptRows.set('g5_publish_adopted_receipts', { receipt: adopted });
-            return Promise.resolve({ rows: [], rowCount: 0 });
-          }
-          if (statement.includes('FROM v2.g5_publish_adopted_receipts')) {
-            return Promise.resolve({ rows: [{ receipt: adopted }], rowCount: 1 });
+          if (statement.includes('v2.append_g5_publish_evidence')) {
+            assert.partialDeepStrictEqual(parameters?.[1], { receipt_digest: canonicalDigest(published) });
+            if (parameters?.[0] === 'adopted') {
+              adopted = z.object({ receipt: z.json() }).parse(parameters[1]).receipt;
+              pilot.receiptRows.set('g5_publish_adopted_receipts', { receipt: adopted });
+            } else assert.equal(parameters?.[0], 'pull');
+            return Promise.resolve({ rows: [{}], rowCount: 1 });
           }
           assert.match(statement, /v2.attest_g5_readback/u);
           assert.equal(parameters?.[4], publishKey);

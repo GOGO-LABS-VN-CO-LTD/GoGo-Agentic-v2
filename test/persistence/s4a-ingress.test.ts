@@ -269,6 +269,14 @@ void test('S4a R-B-POS-1 B CLI status uses the explicit bound scope and a read r
   assert.deepEqual(f.decisions.at(-1), { outcome: 'deny', operation: 'owner_review.respond', value: 'cross_scope_resource' });
 });
 
+void test('#415 G5 publication uses the Goal workflow key across execution attempts', () => {
+  const expected = workflowKey(fixtureDeployment.environmentId, path);
+  for (const executionRunId of ['original', 'successor']) {
+    const run = { ...path, planId: 'plan', taskId: 'task', executionRunId };
+    assert.equal(workflowKey(fixtureDeployment.environmentId, run), expected);
+  }
+});
+
 void test('#376 status resolves the current Run ID after Continue-As-New', async () => {
   const workflowId = opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, path));
   const lineage = 'a1111111-1234-4321-a123-123456789012';

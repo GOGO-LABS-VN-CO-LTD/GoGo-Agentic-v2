@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { FileDenialJournal, genesis, Recovery } from '../../src/persistence/journal.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
-import { migrate, migrations, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { migrate, migrations, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
@@ -179,11 +179,7 @@ export async function pgPilotCases(t: TestContext, admin: ConnectionPool, files:
   assert.deepEqual(first.head, genesis);
   const ledger = () => inspect('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal');
   const original = await ledger();
-  const expectedTail = [
-    '0051_g5_owner_approval.sql', '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql',
-    '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
-    '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql', '0077_g5_dml_authority.sql',
-  ];
+  const expectedTail = [...migrationsFrom('0051_g5_owner_approval.sql')];
   assert.deepEqual(original.rows.slice(-expectedTail.length).map(row => row.name), expectedTail);
   const state = () => inspect(`SELECT is_open,watermark::text,head,registry_incarnation,brain_inventory_proof_id
     FROM v2.recovery_gate WHERE singleton`);

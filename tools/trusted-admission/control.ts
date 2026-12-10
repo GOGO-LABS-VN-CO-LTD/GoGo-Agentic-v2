@@ -9,8 +9,8 @@ export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
 import type { Context, Evaluation, Evidence, FailureReceipt, GuestFailure, RequestManifest, ResultManifest } from './contract.ts';
 import { fetchObjects, fetchTargetObjects, GitHub, git, isRetryableGitHubRead, numericId, ReadDeadlineReached, readTimeoutMs, repositoryContext, runSchema } from './github.ts';
 import type { Job, Run } from './github.ts';
-import { newerRequest } from './ledger.ts';
-import { inspect } from './inspect.ts';
+import { approvalPolicyPath, approvalPolicySchema, newerRequest } from './ledger.ts';
+import { inspect, policyDigestAt, unchangedProofInputs } from './inspect.ts';
 import { requireObservation, verifyReceipt } from './verify.ts';
 
 const controllerFile = 'trusted-admission-controller.yml';
@@ -133,6 +133,22 @@ async function registeredWorkflow(gh: Pick<GitHub, 'json'>, file: string) {
   return { id: registered.id, path };
 }
 
+const masterSignalFile = 'trusted-admission-master-signal.yml';
+const masterSignalPath = `.github/workflows/${masterSignalFile}`;
+const masterSignalPaths = [masterSignalPath, `${masterSignalPath}@master`, `${masterSignalPath}@refs/heads/master`];
+
+export function isMasterSignal(path: string): boolean {
+  return masterSignalPaths.includes(path);
+}
+
+export async function requireMasterSignal(gh: GitHub, run: Run) {
+  if (!isMasterSignal(run.path) || run.repository.id !== gh.context.id || run.head_repository.id !== gh.context.id ||
+      run.event !== 'push' || run.head_branch !== 'master' || run.status !== 'completed' ||
+      run.workflow_id !== (await registeredWorkflow(gh, masterSignalFile)).id) {
+    throw new Error('Untrusted master push signal');
+  }
+}
+
 async function workflow(gh: GitHub, file: string, revision: string): Promise<Workflow> {
   const { id, path } = await registeredWorkflow(gh, file);
   const entry = git(process.cwd(), ['ls-tree', revision, '--', path]).toString();
@@ -158,7 +174,7 @@ export async function currentPR(gh: Pick<GitHub, 'context' | 'json'>, pr: number
   requireReady = false) {
   const pull = z.object({
     number: z.literal(pr), state: z.literal('open'),
-    draft: requireReady && branch === 'develop' ? z.literal(false) : z.unknown(),
+    draft: requireReady ? z.literal(false) : z.unknown(),
     base: z.object({ ref: z.literal(branch), repo: z.object({ id: z.literal(gh.context.id) }) }),
     head: z.object({ sha }),
   }).parse(await gh.json(`pulls/${pr}`));
@@ -203,6 +219,37 @@ export async function isLatestController(gh: Pick<GitHub, 'json'>, pr: number, h
   }
   if (!found) throw new Error('Controller request missing from workflow runs');
   return true;
+}
+
+export function protectedSweepPolicy(revision: string) {
+  const directory = mkdtempSync(join(tmpdir(), 'admission-sweep-policy-'));
+  try {
+    fetchTargetObjects(directory, 'develop');
+    if (git(directory, ['rev-parse', 'refs/admission/target']).toString().trim() !== revision) {
+      throw new Error('Fetched develop moved during sweep');
+    }
+    const policy = approvalPolicySchema.parse(JSON.parse(git(directory, ['show', `${revision}:${approvalPolicyPath}`]).toString()));
+    return { policy, digest: policyDigestAt(directory, revision) };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+export function canKeepMovedBinding(evaluation: Evaluation, pullRequest: number, base: string, develop: string): boolean {
+  const directory = mkdtempSync(join(tmpdir(), 'admission-sweep-git-'));
+  try {
+    fetchObjects(directory, pullRequest, false, evaluation.target);
+    const refs = [['target', base], ['candidate', evaluation.candidateSha]];
+    if (evaluation.target === 'master') refs.push(['control', develop]);
+    return refs.every(([ref, expected]) =>
+      git(directory, ['rev-parse', `refs/admission/${ref}`]).toString().trim() === expected) &&
+      unchangedProofInputs(directory, evaluation, base, develop);
+  } catch {
+    // Missing refs, truncated history and non-fast-forward moves cannot prove a keep.
+    return false;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 export async function requireCurrentBinding(gh: GitHub, binding: RequestManifest['binding']) {

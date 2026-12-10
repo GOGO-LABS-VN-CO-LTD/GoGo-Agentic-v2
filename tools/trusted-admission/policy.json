@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 47,
+      "minimum": 208,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
         "#415/A-04 authenticated pre-start readback controls critic retirement"
@@ -76,7 +76,7 @@
       "kind": "tap",
       "script": "test:temporal-brain:it",
       "title": "F-04 Brain reauthorization through Temporal on the pinned server",
-      "minimum": 1
+      "minimum": 2
     },
     {
       "slot": "integration-temporal-br20",
@@ -98,7 +98,7 @@
       "kind": "tap",
       "script": "test:g5-stop:it",
       "title": "G5 supervised stop",
-      "minimum": 5,
+      "minimum": 12,
       "requiredCase": "VerifiedStopUnder20ContendedRuns"
     },
     {
@@ -106,7 +106,7 @@
       "kind": "tap",
       "script": "test:g5-workspace:it",
       "title": "G5 workspace ownership",
-      "minimum": 5,
+      "minimum": 10,
       "requiredCase": "FixRoundResumesSameSessionAndTree"
     }
   ]

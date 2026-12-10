@@ -385,6 +385,20 @@ jobs:
             }
           ' g5-integration.log
 
+      - name: Slot minimum covers every observed case (${{ env.CANDIDATE_SHA }})
+        if: matrix.kind != 'launcher' && steps.receipt.outputs.reused != 'true'
+        env:
+          SLOT: ${{ matrix.name }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          case "$KIND" in
+            postgres) log=integration.log ;;
+            temporal) log=temporal-integration.log ;;
+            g5) log=g5-integration.log ;;
+            *) echo "::error::unknown slot kind $KIND"; exit 1 ;;
+          esac
+          node --import tsx tools/slot-report.ts "$SLOT" "$log"
+
   integration:
     name: >-
       ${{ github.event_name == 'pull_request' &&

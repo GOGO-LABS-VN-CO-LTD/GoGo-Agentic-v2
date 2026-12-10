@@ -108,12 +108,13 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
   const root = new URL('../../', import.meta.url);
   for (const entry of ['tools', 'node_modules']) await symlink(fileURLToPath(new URL(entry, root)), join(directory, entry));
   const policy = policySchema.parse(JSON.parse(await readFile(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const summary = '# tests 50\n# fail 0\n# skipped 0\n# todo 0\n';
   const helper = 'ok 1 - test/integration/e02-claims.test.ts\n';
   for (const { name, script, title, minimum } of integrationShards.filter(shard => shard.kind === 'postgres')) {
     const policyGate = policy.roster.find(entry => entry.slot === name);
     assert.ok(policyGate?.kind === 'tap');
     const required = policyGate.requiredCases ?? [];
+    // The summary counts every test in the file, so it is never below the suite's direct cases.
+    const summary = `# tests ${minimum + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
     const fixture = (count: number, outcome = `ok 2 - ${title}`, caseSuffix = '') => {
       const direct = Array.from({ length: count }, (_, i) => `    ok ${i + 1} - ${required[i] ?? 'database case ' + (i + 1)}${caseSuffix}\n`);
       return `# Subtest: ${title}\n${direct.join('')}    1..${count}\n${outcome}\n`;

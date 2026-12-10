@@ -471,7 +471,8 @@ require('node:module').syncBuiltinESMExports();`);
     ['legacy', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
     ['no-fixture', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
     ['no-residue', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
-    ['g5-short', 'integration-g5-stop', 'G5 requires all 12 supervised stop subtests'],
+    // #426: the g5-stop minimum is now the 12 supervised subtests, so the policy gate refuses 11 first.
+    ['g5-short', 'integration-g5-stop', 'Suite observation did not satisfy the policy'],
   ] as const) {
     await t.test(`VM rejects ${scenario} for ${slot}`, () => {
       const result = run(scenario, '', 'true');

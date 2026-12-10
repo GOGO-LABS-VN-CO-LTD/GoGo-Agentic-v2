@@ -9,7 +9,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 47,
+    minimum: 208,
     requiredCases: [
       '#415/A-01 dispatched pilot turns keep their slot',
       '#415/A-04 authenticated pre-start readback controls critic retirement',
@@ -95,7 +95,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-brain:it',
     title: 'F-04 Brain reauthorization through Temporal on the pinned server',
-    minimum: 1,
+    minimum: 2,
     runner: 'blacksmith',
   },
   {
@@ -122,7 +122,7 @@ export const integrationShards = [
     gate: 'G5 stop gate',
     script: 'test:g5-stop:it',
     title: 'G5 supervised stop',
-    minimum: 5,
+    minimum: 12,
     requiredCase: 'VerifiedStopUnder20ContendedRuns',
     // Linux only: the descendant oracle reads host /proc (test/integration/execution-stop.test.ts:41-49, 93).
     runner: 'blacksmith',
@@ -134,7 +134,7 @@ export const integrationShards = [
     gate: 'G5 workspace gate',
     script: 'test:g5-workspace:it',
     title: 'G5 workspace ownership',
-    minimum: 5,
+    minimum: 10,
     requiredCase: 'FixRoundResumesSameSessionAndTree',
     runner: 'blacksmith',
   },

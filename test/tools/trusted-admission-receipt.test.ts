@@ -468,7 +468,9 @@ void test('S2 keeps S1 receipts without a declared minimum valid and rejects a c
   delete observation.minimum;
   f.repackResult();
   assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, f.context.policy.roster.length);
-  observation.minimum = 2;
+  const gate = f.context.policy.roster.find(entry => entry.slot === 'integration-temporal-brain');
+  assert.ok(gate?.kind === 'tap');
+  observation.minimum = gate.minimum + 1;
   f.repackResult();
   assert.throws(() => verifyReceipt(f.context, f.evidence), /Suite observation/);
 });

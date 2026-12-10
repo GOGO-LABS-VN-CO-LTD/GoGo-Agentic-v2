@@ -31,7 +31,7 @@ function directNames(lines: readonly string[], title: string): { names: string[]
     const direct = /^ {4}(ok|not ok) \d+ - (.+)$/.exec(line);
     if (!direct) continue;
     if (direct[1] !== 'ok' || / # (?:SKIP|TODO)/iu.test(direct[2] ?? '')) failed++;
-    names.push(unescape(direct[2] ?? ''));
+    names.push(unescape((direct[2] ?? '').replace(/ # (?:SKIP|TODO).*$/iu, '')));
   }
   return inside ? { names, failed } : undefined;
 }
@@ -44,7 +44,7 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
   let names: string[];
   if (pilot) {
     names = topLevelNames(lines);
-    report.failed = lines.filter(line => /^not ok \d+ - /.test(line)).length;
+    report.failed = lines.filter(line => /^not ok \d+ - /.test(line) || /^ok \d+ - .* # (?:SKIP|TODO)/iu.test(line)).length;
     report.missingRequired = pilot.filter(name => names.filter(entry => entry === name).length !== 1);
     report.unprotectedTopLevel = names.filter(name => !pilot.includes(name));
     for (const name of report.unprotectedTopLevel) {
@@ -58,7 +58,8 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
     }
     names = suite.names;
     report.failed = suite.failed;
-    report.missingRequired = (gate.requiredCases ?? []).filter(name => names.filter(entry => entry === name).length !== 1);
+    const required = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
+    report.missingRequired = required.filter(name => names.filter(entry => entry === name).length !== 1);
   }
   report.observed = names.length;
   if (report.failed > 0) report.problems.push(`${report.failed} direct case(s) failed, skipped or are TODO`);
@@ -77,8 +78,9 @@ export function registryProblems(policy: Policy, shards: typeof integrationShard
   for (const shard of shards) {
     const gate = policy.roster.find(entry => entry.slot === shard.name);
     if (!gate) { problems.push(`${shard.name} is in ci-shards.ts but not in policy.json`); continue; }
-    // Shards without a counted suite (launcher) are gated by the workflow, not by a minimum here.
-    if (!('minimum' in shard)) continue;
+    // The launcher shard is gated by its own workflow step; every other shard must carry a minimum.
+    if (shard.kind === 'launcher') continue;
+    if (!('minimum' in shard)) { problems.push(`${(shard as { name: string }).name} has no minimum in ci-shards.ts`); continue; }
     if (gate.kind !== 'tap') { problems.push(`${shard.name} is not a TAP slot in policy.json`); continue; }
     const optional = (value: unknown) => JSON.stringify(value);
     const fields: [string, unknown, unknown][] = [
@@ -115,5 +117,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const report = slotReport(gate, readFileSync(file, 'utf8'));
   console.log(JSON.stringify(report, null, 2));
-  process.exit(report.problems.length > 0 ? 1 : 0);
+  // Owner 2026-12-10: the minimum covers every observed case. A pending raise fails like a lost case.
+  for (const edit of report.edits) console.error(`::error::${slot}: ${edit}`);
+  process.exit(report.problems.length > 0 ? 1 : report.edits.length > 0 ? 3 : 0);
 }

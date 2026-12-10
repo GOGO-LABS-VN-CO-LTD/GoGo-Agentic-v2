@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { integrationShards } from '../../tools/ci-shards.ts';
 import { registryProblems, slotReport } from '../../tools/slot-report.ts';
@@ -95,4 +98,43 @@ void test('#426 the measured count equals what the admission gate observes', () 
     assert.ok(observed.kind === 'tap');
     assert.equal(slotReport(gate, tap).observed, observed.directPassed, gate.slot);
   }
+});
+
+void test('#426 skipped pilot cases and a renamed singular required case are problems', () => {
+  const pilot = tapGate(temporalPilotCritiqueSlot);
+  const cases = [...pilotCasesBySlot[temporalPilotCritiqueSlot]];
+  const skipped = ['TAP version 13', ...cases.map((name, index) => `ok ${index + 1} - ${escape(name)} # SKIP V2_TEMPORAL_IT not set`), `1..${cases.length}`].join('\n');
+  const report = slotReport(pilot, skipped);
+  assert.equal(report.failed, cases.length);
+  assert.ok(report.problems.some(problem => /direct case\(s\) failed, skipped or are TODO/u.test(problem)));
+  const stop = policy.roster.find((entry): entry is Gate => entry.kind === 'tap' && entry.requiredCase !== undefined);
+  assert.ok(stop, 'roster has a slot with a singular requiredCase');
+  const renamed = Array.from({ length: stop.minimum }, (_, index) => `case ${index}`);
+  assert.ok(slotReport(stop, suiteTap(stop, renamed)).problems.some(problem => problem.includes(`required case missing or duplicated: ${stop.requiredCase}`)));
+  assert.deepEqual(slotReport(stop, suiteTap(stop, [stop.requiredCase!, ...renamed.slice(1)])).problems, []);
+});
+
+void test('#426 a counted shard that loses its minimum is reported; only the launcher is exempt', () => {
+  const shards = integrationShards.map(shard => shard.name === 'integration-postgres-a'
+    ? Object.fromEntries(Object.entries(shard).filter(([key]) => key !== 'minimum')) : shard) as unknown as typeof integrationShards;
+  assert.ok(registryProblems(policy, shards).some(problem => problem === 'integration-postgres-a has no minimum in ci-shards.ts'));
+});
+
+void test('#426 CI fails a slot whose minimum is below the observed cases (Owner 2026-12-10)', () => {
+  const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /- name: Slot minimum covers every observed case[\s\S]*?node --import tsx tools\/slot-report\.ts "\$SLOT" "\$log"/u);
+  const gate = tapGate('integration-postgres-b-recovery');
+  const directory = mkdtempSync(join(tmpdir(), 'slot-report-'));
+  const run = (count: number) => {
+    const file = join(directory, `${count}.tap`);
+    writeFileSync(file, suiteTap(gate, casesFor(gate, count)));
+    return spawnSync(process.execPath, ['--import', 'tsx', 'tools/slot-report.ts', gate.slot, file], { encoding: 'utf8' });
+  };
+  try {
+    assert.equal(run(gate.minimum).status, 0);
+    const raised = run(gate.minimum + 1);
+    assert.equal(raised.status, 3);
+    assert.match(raised.stderr, new RegExp(`raise ${gate.slot} minimum ${gate.minimum} -> ${gate.minimum + 1}`, 'u'));
+    assert.equal(run(gate.minimum - 1).status, 1);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });

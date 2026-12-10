@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
 import { integrationShards } from '../../tools/ci-shards.ts';
+import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { critiqueSlot, dispatchPlannerSlot, pilotReportsFor } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
 
@@ -97,20 +98,26 @@ void test('#132 every integration shard runs on Blacksmith', () => {
 
 void test('E-07 CI requires a successful named PostgreSQL suite for each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
-  const step = '      - name: Reject a skipped or empty integration run (${{ env.CANDIDATE_SHA }})\n        id: postgres-gate\n';
-  const postgres = matrix?.split(step)[1]?.split('\n      - name:')[0];
-  assert.match(postgres ?? '', /if: matrix\.kind == 'postgres' && steps.receipt.outputs.reused != 'true'/);
-  const gate = postgres?.split('        run: |\n')[1];
+  const step = jobSteps(workflow, 'integration-suite-linux').find(candidate => candidate.id === 'postgres-gate');
+  assert.equal(step?.if, "matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'");
+  const gate = step.run;
   assert.ok(gate, 'expected integration-postgres gate step');
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
+  const root = new URL('../../', import.meta.url);
+  for (const entry of ['tools', 'node_modules']) await symlink(fileURLToPath(new URL(entry, root)), join(directory, entry));
+  const policy = policySchema.parse(JSON.parse(await readFile(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const summary = '# tests 50\n# fail 0\n# skipped 0\n# todo 0\n';
   const helper = 'ok 1 - test/integration/e02-claims.test.ts\n';
-  for (const { name, title, minimum } of integrationShards.filter(shard => shard.kind === 'postgres')) {
-    const fixture = (count: number, outcome = `ok 2 - ${title}`, caseSuffix = '') =>
-      `# Subtest: ${title}\n${Array.from({ length: count }, (_, i) => `    ok ${i + 1} - database case ${i + 1}${caseSuffix}\n`).join('')}${outcome}\n`;
+  for (const { name, script, title, minimum } of integrationShards.filter(shard => shard.kind === 'postgres')) {
+    const policyGate = policy.roster.find(entry => entry.slot === name);
+    assert.ok(policyGate?.kind === 'tap');
+    const required = policyGate.requiredCases ?? [];
+    const fixture = (count: number, outcome = `ok 2 - ${title}`, caseSuffix = '') => {
+      const direct = Array.from({ length: count }, (_, i) => `    ok ${i + 1} - ${required[i] ?? 'database case ' + (i + 1)}${caseSuffix}\n`);
+      return `# Subtest: ${title}\n${direct.join('')}    1..${count}\n${outcome}\n`;
+    };
     const cases = [
       { label: 'helper only', log: helper + summary, passes: false },
       { label: 'one missing database case', log: fixture(minimum - 1) + summary, passes: false },
@@ -119,13 +126,15 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
       { label: 'TODO database cases', log: fixture(minimum, undefined, ' # TODO') + summary, passes: false },
       { label: 'failed suite', log: fixture(minimum, `not ok 2 - ${title}`) + summary, passes: false },
       { label: 'full suite', log: fixture(minimum) + summary, passes: true },
+      ...required.map(label => ({ label: 'omitted ' + label, log: fixture(minimum).replace(label, 'extra unrelated case') + summary, passes: false })),
     ];
     for (const { label, log, passes } of cases) {
       await t.test(`${name}: ${label}`, async () => {
         await writeFile(join(directory, 'integration.log'), log);
         const result = spawnSync('bash', ['-ec', gate], {
           cwd: directory, encoding: 'utf8',
-          env: { ...process.env, POSTGRES_TITLE: title, POSTGRES_MINIMUM: String(minimum) },
+          env: { ...process.env, POSTGRES_SLOT: name, POSTGRES_SCRIPT: script,
+            POSTGRES_TITLE: title, POSTGRES_MINIMUM: String(minimum), POSTGRES_CASES: JSON.stringify(policyGate.requiredCases ?? null) },
         });
         assert.ifError(result.error);
         assert.equal(result.status === 0, passes, result.stdout + result.stderr);

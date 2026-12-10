@@ -62,6 +62,7 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
           kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1, suitePassed: true,
           tests: gate.minimum + 2, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
           ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
+          ...(gate.requiredCases && { requiredCases: gate.requiredCases }),
         },
     })),
   };
@@ -216,6 +217,7 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
     assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
+      ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
     });
   }
 });

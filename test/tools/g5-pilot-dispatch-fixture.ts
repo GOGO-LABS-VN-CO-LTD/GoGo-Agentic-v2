@@ -209,7 +209,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
   let committedCheckpoint: ReturnType<typeof checkpoint> | undefined;
   const receiptRows = new Map<string, Record<string, unknown>>();
-  const workflowCompletions = new Map<string, unknown>();
+  const evidenceWrites: unknown[][] = [];
   let workerSession = workerContext;
   let ownerSession = ownerContext;
   let ownerUnavailable = false;
@@ -277,6 +277,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ replaced: true }];
         }
         for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
+        if (statement.includes('v2.append_g5_publish_evidence')) {
+          evidenceWrites.push(parameters ?? []);
+          return [{}];
+        }
         if (statement.includes('FROM v2.g5_publish_adopted_receipts')) return [];
         if (statement.includes('FROM v2.g5_publish_quarantine_resolutions')) return [];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
@@ -410,14 +414,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement === 'SELECT body FROM v2.goals WHERE scope_id=$1 AND goal_id=$2') {
           assert.deepEqual(parameters, [scopeKey(gogo), path.goalId]);
           return goals > 0 ? [{ body: goal }] : [];
-        }
-        if (statement.includes('v2.g5_workflow_completions')) {
-          const key = JSON.stringify(parameters?.slice(0, 5));
-          if (statement.startsWith('INSERT')) {
-            if (!workflowCompletions.has(key)) workflowCompletions.set(key, parameters?.[5]);
-            return [];
-          }
-          return workflowCompletions.has(key) ? [{ run_id: workflowCompletions.get(key) }] : [];
         }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: terminalPhase ? 4 : 3, sequence: terminalPhase ? 4 : 3,
@@ -621,7 +617,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       t.after(() => { planningAvailable = true; });
     },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
-    attemptFor, scheduler: new Scheduler(transactions), receiptRows,
+    attemptFor, scheduler: new Scheduler(transactions), receiptRows, evidenceWrites,
+    useControlFixture() {
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+        work(sql));
+    },
     expireClaim: () => { saved!.unexpired = false; },
     fenceGoal: () => { authorizationFenced = true; },
     abandonDuringProofRead() {

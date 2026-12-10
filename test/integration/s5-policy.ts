@@ -186,7 +186,7 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
   'brain_turn_snapshots', 'budget_window_bindings', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', ...logicalPublishTables, 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
+  'g3_reservations', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'goal_evidence_origins', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -506,9 +506,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
-  // These tables grant SELECT and INSERT, but both policies require execution purpose. The matrix binds command.
-  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]), insert([]))])),
-  g5_abandon_decisions: rule(none, insert([])),
+  // Publication evidence is read-only to v2_app. The matrix binds command purpose.
+  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]))])),
+  g5_publish_adoption_proofs: rule(rows(['dispatch'])),
+  g5_abandon_decisions: rule(none),
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
   g5_readback_attestations: rule(schedulerRead),
   // The named pilot logins are outside the v2_app principal matrix.

@@ -15,7 +15,7 @@ import { decide, OperationSchema } from '../src/contracts/policy.ts';
 import type { OperationId } from '../src/contracts/policy.ts';
 import { digest, DomainDenial, EvidenceRefSchema, id, revision, samePlan, sameScope, sameSubject, sameTask, timestamp } from '../src/contracts/scope.ts';
 import type { PlanPath } from '../src/contracts/scope.ts';
-import { listOpenQuarantines, openPublishQuarantine, rejectedPublishDelivery, QuarantineProofSchema, QuarantineResolutionDenied, readQuarantineResolution, resolvePublishQuarantine } from '../src/execution/internal/publish-quarantine.ts';
+import { listOpenQuarantines, rejectedPublishDelivery, QuarantineProofSchema, QuarantineResolutionDenied, readQuarantineResolution, resolvePublishQuarantine } from '../src/execution/internal/publish-quarantine.ts';
 import type { QuarantineCommand } from '../src/execution/internal/publish-quarantine.ts';
 import { inspectRepository, workspaceEntry } from '../src/execution/internal/worktrees.ts';
 import { assertControlGrant, controlGrantCurrent, Commands, goalKey, latestPlanDecision, loadPlan, lockGoal, pilotRequestNamespace, readGoalHead, readGoalOwner, runConfirmation, workflowKey } from '../src/persistence/commands.ts';
@@ -129,7 +129,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   }
   requirePilot(verb === 'prepare' || goalId === path.goalId, 'pilot_goal');
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
-  // adopt-readback is the read-only half of quarantine-adopt. It has no CLI arity and is reached only from that verb.
+  // The internal adoption reader persists remote evidence before the Owner makes a decision.
   const readback = verb === 'receipt' || verb === 'reconcile' || verb === 'adopt-readback';
   const handover = verb === 'handover' || verb === 'status';
   const attemptVerb = ['export', 'attest', 'attest-export', 'attest-import'].includes(verb ?? '') || readback || handover;
@@ -251,6 +251,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       brief: brief!,
       builderGrants: [agentGrant, makeGrant('dispatch', 'repository', brief!.repositoryId)],
       readExecutionRoute,
+      criticReadback: controlBroker,
       briefCurrent: () => {
         const current = inspectRepository(settings.repository, 'refs/heads/main');
         return Promise.resolve(current.repositoryId === brief!.repositoryId && current.baseOid === brief!.baseSha);
@@ -372,7 +373,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
               WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
                 (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
                 AND c.disposition='stopped_for_successor')))
-          OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id)=($1,$2) AND ${openPublishQuarantine})
+          OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines q WHERE (q.scope_id,q.goal_id)=($1,$2) AND v2.g5_quarantine_fenced(q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest))
           OR ($6 AND (EXISTS (
             SELECT 1 FROM v2.scheduler_claims c LEFT JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
             WHERE (c.scope_id,c.goal_id,c.plan_id,c.plan_digest,c.approval_id)=($1,$2,$3,$4,$5)
@@ -440,8 +441,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         if (control.kind === 'abandon') {
           if (!reason || control.reason.evidenceId !== commandId || control.reason.digest !== canonicalDigest(reason)
               || control.reason.revision !== 1) return false;
-          await sql.query(`INSERT INTO v2.g5_abandon_decisions (scope_id,goal_id,command_id,reason_digest,reason)
-            VALUES ($1,$2,$3,$4,$5)`, [...goalKey(path), commandId, control.reason.digest, reason]);
+          const request = await ingressRequest({ grant: runtime.grant }, context, 'goal.control.owner',
+            goalResource(target), executionRead.purpose, { correlationId: commandId });
+          if (!request.grant) return false;
+          const { grantId, revision, revokeEpoch } = request.grant;
+          await sql.query('SELECT v2.record_g5_abandon($1,$2,$3,$4,$5,$6,$7,$8)',
+            [...goalKey(path), commandId, reason, control.reason.digest, grantId, revision, revokeEpoch]);
         }
         return true;
       },
@@ -500,7 +505,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     requirePilot(current.plan && planDigest(current.plan) === digest.parse(reviewId), 'pilot_queue_binding');
     const goal = [scopeKey(path.scope), path.goalId] as const;
     const ownerRun = async <T>(work: (sql: Sql) => Promise<T>) => {
-      try { return await actor.broker.transactions.run(actor.context, executionRead, work); }
+      try { return await (await controlBroker()).run(actor.context, executionRead, work); }
       catch (error) {
         if (error instanceof QuarantineResolutionDenied) throw new PilotBlocked(error.reason, { cause: error });
         if (error instanceof PolicyDenied) throw new PilotBlocked('quarantine_owner_denied', { cause: error });
@@ -515,7 +520,18 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       runPilotDispatch(config, host, [step, path.goalId, reviewId!, confirmation, id.parse(args[7])]);
     // A crash after the resolution commits leaves the delivery quarantined. The resubmitted command finishes it.
     const confirmAdoption = async () => { if (adopt) await attempt('reconcile'); };
-    const replayed = await ownerRun(sql => readQuarantineResolution(sql, actor.context, command));
+    const request = await ingressRequest({ grant: runtime.grant }, actor.context, 'goal.control.owner', goalResource(path),
+      'execution', { correlationId: command.commandId });
+    requirePilot(request.grant, 'quarantine_control_grant');
+    const grant = request.grant;
+    const ownerGate = new PolicyGate(actor.broker, () => { throw new PilotBlocked('policy_receipt_unavailable'); });
+    const authorized = <T>(work: (sql: Sql) => Promise<T>) => ownerRun(async sql => {
+      await ownerGate.checkIn(sql, actor.context, request, { kind: 'explain' }, {
+        load: async () => ({ goalOwner: (await readGoalOwner(sql, path)).owner }),
+      });
+      return work(sql);
+    });
+    const replayed = await authorized(sql => readQuarantineResolution(sql, actor.context, command));
     if (replayed) {
       await confirmAdoption();
       return replayed;
@@ -527,16 +543,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }) : undefined;
     const proven = QuarantineProofSchema.safeParse(proof).data;
     requirePilot(!adopt || proven, 'quarantine_adopt_unproven');
-    const request = await ingressRequest({ grant: runtime.grant }, actor.context, 'goal.control.owner', goalResource(path),
-      'execution', { correlationId: command.commandId });
-    const ownerGate = new PolicyGate(actor.broker, () => { throw new PilotBlocked('policy_receipt_unavailable'); });
-    const resolved = await ownerRun(async sql => {
-      await ownerGate.checkIn(sql, actor.context, request, { kind: 'explain' }, {
-        load: async () => ({ goalOwner: (await readGoalOwner(sql, path)).owner }),
-      });
-      requirePilot(request.grant, 'quarantine_control_grant');
-      return resolvePublishQuarantine(sql, actor.context, command, request.grant, proven);
-    });
+    const resolved = await authorized(sql => resolvePublishQuarantine(sql, actor.context, command, grant, proven));
     await confirmAdoption();
     return resolved;
   }
@@ -631,12 +638,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           const { ref } = await permitted('remote_readback', () => verifyRemoteReceipt(settings, previous, pilotTarget, receipt, readRemote));
           return { ...receipt, ref };
         }
-        if (verb === 'adopt-readback') {
-          const quarantined = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true, true));
-          return permitted('remote_readback', () => observeAdoption(settings, previous, pilotTarget, quarantined, readRemote));
-        }
         const recordObservation = async (work: (sql: Sql) => Promise<void>) =>
           (await controlBroker()).run(context, executionRead, work);
+        if (verb === 'adopt-readback') {
+          const quarantined = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true, true));
+          return permitted('remote_readback', () => observeAdoption(settings, previous, pilotTarget, quarantined, readRemote, recordObservation));
+        }
         const evidence = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true))
           .catch((error: unknown) => {
             if (error instanceof PilotBlocked && error.message === 'publish_ledger_receipt') return undefined;
@@ -1040,51 +1047,32 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const terminalResult = (head: Awaited<ReturnType<typeof readHead>>) =>
         ['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? '')
           ? { status: head.workflow_phase, sequence: head.workflow_sequence, lineage: head.workflow_lineage } : null;
-      const finishProjected = async (projected: NonNullable<ReturnType<typeof terminalResult>>
+      // PostgreSQL projects the terminal step before Temporal records that activity result, and only a
+      // control poller of this CLI can deliver it. A finalizer that stops at the projection strands the run.
+      const closeProjectedRun = async (projected: NonNullable<ReturnType<typeof terminalResult>>
         | { status: 'reconciliation_required' }, deadline: number, polling: boolean) => {
         if (!('lineage' in projected)) return projected;
         const { lineage, ...result } = projected;
         if (verb !== 'finalize' || result.status !== 'completed') return result;
-        requirePilot(lineage, 'terminal_workflow_pending');
-        const key = workflowKey(config.environmentId, goalPath);
-        const workflowId = opaqueWorkflowId(key);
-        const keys = [...goalKey(goalPath), key, lineage, result.sequence];
-        const readCompletion = async (sql: Sql) => {
-          const { rows } = await sql.query(`SELECT run_id FROM v2.g5_workflow_completions
-            WHERE (scope_id,goal_id,workflow_key,lineage,sequence)=($1,$2,$3,$4,$5)`, keys);
-          return z.uuid().optional().parse(rows[0]?.run_id);
-        };
-        const savedCompletion = () => commandDb.run(principal.context, commandRead, readCompletion);
-        if (await savedCompletion()) return result;
+        const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
         const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
           () => connection.withDeadline(deadline, work));
-        const workflow = await beforeDeadline(() => client.workflow.getHandle(workflowId).describe()).catch(async (error: unknown) => {
-          // Another finalizer may have saved the proof while the retained history was expiring.
-          if (error instanceof PilotBlocked && error.cause instanceof WorkflowNotFoundError && await savedCompletion()) return;
+        const workflow = await beforeDeadline(() => client.workflow.getHandle(workflowId).describe()).catch((error: unknown) => {
+          // Retention deletes closed runs only, so a projected Goal without history has nothing left to close.
+          if (error instanceof PilotBlocked && error.cause instanceof WorkflowNotFoundError) return undefined;
           throw error;
         });
-        if (!workflow) return result;
+        if (workflow?.status.name !== 'RUNNING') return result;
+        // Resume the run that wrote this projection. A different open run is never adopted.
         const runId = z.uuid().parse(workflow.runId);
-        const handle = client.workflow.getHandle(workflowId, runId, { followRuns: false });
-        if (runId !== lineage) {
-          const firstRunId = workflow.raw.workflowExecutionInfo?.firstRunId || (await beforeDeadline(() =>
+        const firstRunId = runId === lineage ? runId
+          : workflow.raw.workflowExecutionInfo?.firstRunId || (await beforeDeadline(() =>
             connection.workflowService.getWorkflowExecutionHistory({
               namespace: settings.namespace, execution: { workflowId, runId }, maximumPageSize: 1,
             }))).history?.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
-          requirePilot(firstRunId === lineage, 'terminal_workflow_pending');
-        }
-        if (workflow.status.name !== 'COMPLETED') {
-          requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_pending');
-          // A committed projection can outlive the worker that still owes Temporal its activity result.
-          const finish = () => beforeDeadline(() => handle.result());
-          if (polling) await finish();
-          else await control(finish);
-        }
-        await commandDb.run(principal.context, commandRead, async sql => {
-          await sql.query(`INSERT INTO v2.g5_workflow_completions (scope_id,goal_id,workflow_key,lineage,sequence,run_id)
-            VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, [...keys, runId]);
-          requirePilot(await readCompletion(sql) === runId, 'terminal_workflow_pending');
-        });
+        requirePilot(lineage && firstRunId === lineage, 'terminal_workflow_pending');
+        const close = () => beforeDeadline(() => client.workflow.getHandle(workflowId, runId).result());
+        await (polling ? close() : control(close));
         return result;
       };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.
@@ -1097,13 +1085,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       };
       const initial = await readHead();
       const projected = terminalResult(initial);
-      if (projected) return await finishProjected(projected, Date.now() + 35_000, false);
+      if (projected) return await closeProjectedRun(projected, Date.now() + 35_000, false);
       const disposition = (phase: string | null | undefined) => phase === 'cancelling' ? 'finish_cancel'
         : verb === 'abandon' ? 'abandon' : 'complete';
       if (!initial.workflow_terminal_pending && initial.sequence === initial.workflow_sequence
           && !await lifecycleEvidence(disposition(initial.workflow_phase))) {
         const result = await afterMissingProof(initial.sequence);
-        if (result) return await finishProjected(result, Date.now() + 35_000, false);
+        if (result) return await closeProjectedRun(result, Date.now() + 35_000, false);
       }
       await permitted('temporal_frontend', () => connection.ensureConnected());
       const advance = async () => {
@@ -1135,7 +1123,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       return await control(async () => {
         const deadline = Date.now() + 35_000;
         const result = await waitFor(advance, 'terminal_projection_pending', deadline);
-        return finishProjected(result, deadline, true);
+        return closeProjectedRun(result, deadline, true);
       });
     }
     await permitted('temporal_frontend', () => connection.ensureConnected());

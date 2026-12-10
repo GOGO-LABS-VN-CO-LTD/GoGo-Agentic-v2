@@ -623,6 +623,7 @@ for (const [scenario, title] of [
       body: { version: 1, kind: 'g5_publish', intent, sha } });
 
     if (scenario === 'quarantined') {
+      pilot.useControlFixture();
       const delivery = pilot.receiptRows.get('delivery_attempts');
       pilot.receiptRows.set('delivery_attempts', { ...delivery, status: 'quarantined', evidence_digest: canonicalDigest({ conflict: true }) });
       pilot.receiptRows.set('g5_publish_dispatches', { marker: true });
@@ -640,6 +641,10 @@ for (const [scenario, title] of [
         receiptDigest: canonicalDigest(published) });
       assert.match(String(proof.readbackDigest), /^[a-f0-9]{64}$/u);
       assert.deepEqual(await readback(), proof);
+      assert.equal(pilot.evidenceWrites.length, 2);
+      assert.equal(pilot.evidenceWrites[0]?.[0], 'pull');
+      assert.equal(pilot.evidenceWrites[0]?.[8], canonicalDigest({ conflict: true }));
+      assert.deepEqual(pilot.evidenceWrites[0], pilot.evidenceWrites[1]);
       return;
     }
     if (absent || pending) {
@@ -656,10 +661,6 @@ for (const [scenario, title] of [
           if (statement.includes('FROM v2.scheduler_claims')) return answer([{ disposition: 'leased', verified_stop_digest: intent }]);
           if (statement.includes('FROM v2.leases')) return answer([{ state: leaseState, expired }]);
           if (statement.includes('FROM v2.g5_publish_quarantines')) return answer(quarantined ? [{}] : []);
-          if (statement.includes('INSERT INTO v2.g5_publish_quarantines')) {
-            quarantined = true;
-            return answer([]);
-          }
           if (statement.includes('UPDATE v2.leases')) { released = true; return answer([{}]); }
           if (statement.includes('v2.attest_g5_inventory_stop')) {
             assert.equal(released, true);
@@ -668,19 +669,21 @@ for (const [scenario, title] of [
           }
           if (statement.includes('v2.reconcile_scheduler_claim')) return answer([{ reconciled: true }]);
           if (statement.includes('FROM v2.g5_publish_effect_dispatches WHERE')) return answer([]);
-          if (statement.includes('INSERT INTO v2.g5_publish_pull_successors')) {
-            assert.deepEqual(parameters?.slice(5, 9), [publishKey, attemptId, requestId, canonicalDigest(request)]);
-            assert.equal(parameters?.[10], sha);
-            successorProofs++;
-            return answer([{}]);
-          }
           if (statement.includes('FROM v2.delivery_attempts d')) return answer(pending ? [{}] : []);
           if (statement.includes('FROM v2.effect_receipts')) return answer([]);
-          const table = pending ? 'g5_publish_push_readbacks' : 'g5_publish_absences';
-          assert.ok(statement.includes('INSERT INTO v2.' + table), statement);
-          assert.equal(parameters?.[6], attemptId);
-          observations++;
-          return answer([]);
+          assert.match(statement, /v2.append_g5_publish_evidence/u);
+          const [kind, payload, , claim, requestHash, attempt] = parameters ?? [];
+          assert.deepEqual([claim, requestHash, attempt], [requestId, canonicalDigest(request), attemptId]);
+          assert.partialDeepStrictEqual(payload, { action_id: publishKey });
+          if (kind === 'quarantine') quarantined = true;
+          else if (kind === 'successor') {
+            assert.partialDeepStrictEqual(payload, { head_sha: sha, request_id: requestId });
+            successorProofs++;
+          } else {
+            assert.equal(kind, pending ? 'push' : 'absence');
+            observations++;
+          }
+          return answer([{}]);
         },
       }));
       if (scenario === 'worker-conflict') {
@@ -701,8 +704,8 @@ for (const [scenario, title] of [
           return Promise.resolve({ rows: [], rowCount: 0 });
         } };
         const retry = () => restart().publish({ write, target: pilotTarget, binding, attemptId,
-          logical: { runId: dispatch.runId, requestId, planDigest: request.planDigest,
-            approvedInputDigest: sandboxPublishArguments(write, pilotTarget.repositoryId) },
+          logical: { runId: dispatch.runId, request: ExecutionRequestSchema.parse(request),
+            approvedInputDigest: sandboxPublishArguments(write, pilotTarget.repositoryId), approvalPolicyVersion: config.rolePolicy.policyId },
           store: new SavedWorkStore(root, gogo, new TrustedWorkspaceRegistry([manifest.workspace]), { assertCurrent: () => assert.fail('unexpected stop check') }),
           runSql: work => work(sql), assertApproval: () => assert.fail('unexpected approval check'),
           leases: { withMutation: () => assert.fail('unexpected mutation'), recordStop: () => assert.fail('unexpected release') },
@@ -741,13 +744,13 @@ for (const [scenario, title] of [
             return Promise.resolve({ rows: [{}], rowCount: 1 });
           }
           if (statement.includes('FROM v2.leases')) return Promise.resolve({ rows: [{ state: 'released' }], rowCount: 1 });
-          if (statement.includes('INSERT INTO v2.g5_publish_adopted_receipts')) {
-            adopted = parameters?.[8];
-            pilot.receiptRows.set('g5_publish_adopted_receipts', { receipt: adopted });
-            return Promise.resolve({ rows: [], rowCount: 0 });
-          }
-          if (statement.includes('FROM v2.g5_publish_adopted_receipts')) {
-            return Promise.resolve({ rows: [{ receipt: adopted }], rowCount: 1 });
+          if (statement.includes('v2.append_g5_publish_evidence')) {
+            assert.partialDeepStrictEqual(parameters?.[1], { receipt_digest: canonicalDigest(published) });
+            if (parameters?.[0] === 'adopted') {
+              adopted = z.object({ receipt: z.json() }).parse(parameters[1]).receipt;
+              pilot.receiptRows.set('g5_publish_adopted_receipts', { receipt: adopted });
+            } else assert.equal(parameters?.[0], 'pull');
+            return Promise.resolve({ rows: [{}], rowCount: 1 });
           }
           assert.match(statement, /v2.attest_g5_readback/u);
           assert.equal(parameters?.[4], publishKey);
@@ -952,40 +955,40 @@ void test('#422 finalize replays a completed projection with an outstanding Temp
   assert.equal(start.mock.callCount(), 1);
 });
 
-void test('#422 finalize replays the observed completion after Temporal retention', async t => {
+void test('#422 finalize replays a completed projection after Temporal retention', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.mockFinalizeControl();
-  const runId = '11111111-1111-4111-8111-111111111111';
-  const lineage = '33333333-3333-4333-8333-333333333333';
-  pilot.finishGoal('completed', lineage);
-  let retained = false;
+  pilot.finishGoal('completed', '33333333-3333-4333-8333-333333333333');
   const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  let failure: Error = new WorkflowNotFoundError('expired', workflowId, undefined);
   t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string) => {
     assert.equal(id, workflowId);
-    return { describe: () => retained
-      ? Promise.resolve({ runId, status: { name: 'COMPLETED' },
-        raw: { workflowExecutionInfo: { firstRunId: lineage } } })
-      : Promise.reject(new WorkflowNotFoundError('expired', workflowId, runId)) };
+    return { describe: () => Promise.reject(failure) };
   });
+  const start = t.mock.method(Worker, 'create', () => Promise.reject(new Error('unexpected poller')));
+  assert.deepEqual(await pilot.finalize(), { status: 'completed', sequence: 4 });
+  // Only a missing history proves closure. An unreachable frontend still blocks by name.
+  failure = new Error('frontend unavailable');
   await assert.rejects(pilot.finalize(), blocked('terminal_workflow_pending'));
-  retained = true;
-  const terminal = { status: 'completed', sequence: 4 };
-  assert.deepEqual(await pilot.finalize(), terminal);
-  retained = false;
-  assert.deepEqual(await pilot.finalize(), terminal);
-  pilot.finishGoal('completed', '22222222-2222-4222-8222-222222222222');
-  await assert.rejects(pilot.finalize(), blocked('terminal_workflow_pending'));
+  assert.equal(start.mock.callCount(), 0);
 });
 
-void test('#422 finalize rejects a closed workflow from another lineage', async t => {
+void test('#422 finalize never adopts an open workflow from another lineage', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.mockFinalizeControl();
   pilot.finishGoal('completed', '11111111-1111-4111-8111-111111111111');
+  const other = '22222222-2222-4222-8222-222222222222';
+  let status = 'RUNNING';
   t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
-    describe: () => Promise.resolve({ runId: '22222222-2222-4222-8222-222222222222',
-      status: { name: 'COMPLETED' }, raw: { workflowExecutionInfo: { firstRunId: '22222222-2222-4222-8222-222222222222' } } }),
+    describe: () => Promise.resolve({ runId: other, status: { name: status },
+      raw: { workflowExecutionInfo: { firstRunId: other } } }),
   }));
+  const start = t.mock.method(Worker, 'create', () => Promise.reject(new Error('unexpected poller')));
   await assert.rejects(pilot.finalize(), blocked('terminal_workflow_pending'));
+  // A closed run has nothing left to deliver: the SQL projection stays the answer, as before.
+  status = 'COMPLETED';
+  assert.deepEqual(await pilot.finalize(), { status: 'completed', sequence: 4 });
+  assert.equal(start.mock.callCount(), 0);
 });
 
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {

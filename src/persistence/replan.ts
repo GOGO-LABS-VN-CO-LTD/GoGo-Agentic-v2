@@ -56,10 +56,15 @@ export async function recordTrigger(sql: Sql, plan: PlanVersion, trigger: Replan
   return escalated;
 }
 
-export async function verifiedBase(sql: Sql, path: PlanPath, taskId: string) {
+// A replan that the G5 control session records is marked as verified, and the publish writer trusts the mark.
+// With `refreshFrom`, such a session therefore starts only from a base it marked itself: an unmarked row
+// never becomes the `from` of a refresh, and the approved base applies when no marked decision exists.
+// Every other session is unchanged. The row is read as JSON so a database before the mark still answers.
+export async function verifiedBase(sql: Sql, path: PlanPath, taskId: string, refreshFrom = false) {
   const { rows } = await sql.query(`SELECT d.body->>'refreshedRevision' AS revision FROM v2.replan_decisions d
     WHERE (d.scope_id,d.goal_id,d.plan_id)=($1,$2,$3) AND d.body->>'impact'='neutral'
-      AND d.body ? 'triggerDigests' AND (d.body->'affectedTaskIds') ? $4
+      AND d.body ? 'triggerDigests' AND (d.body->'affectedTaskIds') ? $4${refreshFrom
+    ? "\n      AND (session_user<>'g5_control' OR to_jsonb(d)->>'g5_control_recorded'='true')" : ''}
     ORDER BY (d.body->>'expectedRevision')::bigint DESC LIMIT 1`, [...planKeys(path), taskId]);
   const value: unknown = rows[0]?.revision;
   return typeof value === 'string' ? value : undefined;

@@ -1549,7 +1549,7 @@ export class Commands {
           for (const taskId of evidence.taskIds) {
             const task = plan.tasks.find(item => item.path.taskId === taskId);
             if (!task || task.repositoryId !== evidence.repositoryId
-                || evidence.from !== ((await verifiedBase(sql, plan.path, taskId)) ?? task.baseRevision)) {
+                || evidence.from !== ((await verifiedBase(sql, plan.path, taskId, true)) ?? task.baseRevision)) {
               return deny('base_refresh_binding_mismatch');
             }
           }
@@ -1591,7 +1591,7 @@ export class Commands {
           }
           for (const taskId of base.taskIds) {
             const task = live.plan.tasks.find(item => item.path.taskId === taskId);
-            if (base.from !== ((await verifiedBase(sql, live.plan.path, taskId)) ?? task?.baseRevision)) {
+            if (base.from !== ((await verifiedBase(sql, live.plan.path, taskId, true)) ?? task?.baseRevision)) {
               return deny('base_refresh_binding_mismatch');
             }
           }

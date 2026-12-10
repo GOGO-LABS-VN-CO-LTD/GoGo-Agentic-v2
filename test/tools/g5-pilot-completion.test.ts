@@ -5,6 +5,7 @@ import { ingestPilotVerification } from '../../src/persistence/g5-verification.t
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { readPilotCompletion } from '../../src/entry/g5-pilot-dispatch-preload.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
+import { verifiedBase } from '../../src/persistence/replan.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { owner, ownerGrant, planPath } from '../contracts/fixtures.ts';
 
@@ -77,4 +78,23 @@ void test('#383 the verifier ingests only a signed check for the exact revision 
     /verification_conflict/u);
   assert.equal(rows.length, 1);
   assert.deepEqual(await readPilotCompletion(sql, observation), observation.readback);
+});
+
+void test('#383 Astra A-03 a control refresh starts only from a base the control session marked', async () => {
+  const statements: string[] = [];
+  let rows: { revision: string }[] = [];
+  const sql: Sql = { query(statement, keys) {
+    assert.deepEqual(keys, [scopeKey(planPath.scope), planPath.goalId, planPath.planId, 'proof-a']);
+    statements.push(statement);
+    return Promise.resolve({ rows, rowCount: rows.length });
+  } };
+  const marked = /session_user<>'g5_control' OR to_jsonb\(d\)->>'g5_control_recorded'='true'/u;
+  // No marked decision: the caller falls back to the approved base.
+  assert.equal(await verifiedBase(sql, planPath, 'proof-a', true), undefined);
+  assert.match(statements[0]!, marked);
+  rows = [{ revision: 'b'.repeat(40) }];
+  assert.equal(await verifiedBase(sql, planPath, 'proof-a', true), 'b'.repeat(40));
+  // Readers outside the refresh path keep following every recorded decision.
+  assert.equal(await verifiedBase(sql, planPath, 'proof-a'), 'b'.repeat(40));
+  assert.doesNotMatch(statements[2]!, marked);
 });

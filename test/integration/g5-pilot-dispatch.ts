@@ -2541,23 +2541,29 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           git('diff', '--check', baseSha, target, '--');
           const reviewerKey = generateKeyPairSync('ed25519');
           const subject = { actorId: 'base-reviewer', principalId: 'base-reviewer' };
-          const baseBindings = { repositoryId: candidate.tasks[0]!.repositoryId, from: baseSha, to: target, changed: ['README.md'] };
-          const checkReceipt = canonicalDigest({ ...baseBindings, check: 'git diff --check', result: 'pass' });
-          const review = { ...baseBindings, checkReceipt, planDigest: planDigest(candidate), reviewer: subject };
-          const baseReviewSignature = sign(null, Buffer.from(canonicalDigest(review), 'ascii'), reviewerKey.privateKey).toString('base64url');
-          const reuseProof = { revision: target, checkReceipt,
-            independentReviewReceipt: canonicalDigest({ review, signature: baseReviewSignature }) };
-          const source = { evidenceId: 'outside-paths', revision: 1, digest: canonicalDigest(reuseProof) };
-          const trigger: ReplanEvidence = { kind: 'base_movement', path, planDigest: planDigest(candidate), source,
-            taskIds: [candidate.tasks[0]!.path.taskId], repositoryId: candidate.tasks[0]!.repositoryId,
-            from: baseSha, to: target, unrelated: true, reuseProof };
-          const decision = { version: 1, path, decisionId: 'reuse-exact-base', beforeDigest: planDigest(candidate),
-            scopeEpoch: candidate.scopeEpoch, expectedRevision: before.revision + 1, affectedTaskIds: trigger.taskIds,
-            evidence: [source], previousApprovalId: approvalId, findingIds: [], impact: 'neutral',
-            reason: 'outside_paths_and_contracts', refreshedRevision: target };
+          // One exact, independently reviewed movement of the base outside the task's paths.
+          const refresh = (from: string, to: string, file: string, evidenceId: string, decisionId: string, expectedRevision: number) => {
+            const baseBindings = { repositoryId: candidate.tasks[0]!.repositoryId, from, to, changed: [file] };
+            const checkReceipt = canonicalDigest({ ...baseBindings, check: 'git diff --check', result: 'pass' });
+            const review = { ...baseBindings, checkReceipt, planDigest: planDigest(candidate), reviewer: subject };
+            const baseReviewSignature = sign(null, Buffer.from(canonicalDigest(review), 'ascii'), reviewerKey.privateKey).toString('base64url');
+            const reuseProof = { revision: to, checkReceipt,
+              independentReviewReceipt: canonicalDigest({ review, signature: baseReviewSignature }) };
+            const source = { evidenceId, revision: 1, digest: canonicalDigest(reuseProof) };
+            const trigger: ReplanEvidence = { kind: 'base_movement', path, planDigest: planDigest(candidate), source,
+              taskIds: [candidate.tasks[0]!.path.taskId], repositoryId: candidate.tasks[0]!.repositoryId,
+              from, to, unrelated: true, reuseProof };
+            const decision = { version: 1, path, decisionId, beforeDigest: planDigest(candidate),
+              scopeEpoch: candidate.scopeEpoch, expectedRevision, affectedTaskIds: trigger.taskIds,
+              evidence: [source], previousApprovalId: approvalId, findingIds: [], impact: 'neutral',
+              reason: 'outside_paths_and_contracts', refreshedRevision: to };
+            return { source, trigger, decision, baseReviewSignature };
+          };
+          const baseReviewer = { subject, publicKey: reviewerKey.publicKey.export({ format: 'pem', type: 'spki' }).toString() };
+          const { source, trigger, decision, baseReviewSignature } = refresh(baseSha, target, 'README.md',
+            'outside-paths', 'reuse-exact-base', before.revision + 1);
           await applyGrants(candidate);
-          await approveCustody(restored, path, callerGrants, [{ decision, evidence: [trigger], baseReviewSignature }],
-            { subject, publicKey: reviewerKey.publicKey.export({ format: 'pem', type: 'spki' }).toString() });
+          await approveCustody(restored, path, callerGrants, [{ decision, evidence: [trigger], baseReviewSignature }], baseReviewer);
           // The execution login holds the worker's `command` membership, yet it cannot record a decision.
           const forge = (sql: Sql, decisionId: string) => sql.query(`INSERT INTO v2.replan_decisions
             (scope_id,goal_id,plan_id,previous_approval_id,decision_id,body,g5_control_recorded) VALUES ($1,$2,$3,$4,$5,$6,true)`,
@@ -2582,8 +2588,17 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(manifest.request.write?.baseSha, target);
             assert.equal(manifest.workspace.baseOid, target);
             assert.notEqual(candidate.tasks[0]!.baseRevision, target);
-            const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest',
-              ...claimArgs(candidate, 'initial-pilot-claim'), new Date(Date.now() + 5 * 60_000).toISOString()));
+            // The production deployment issues the worker proof only for the review its issuer signed.
+            const attemptArgs = claimArgs(candidate, 'initial-pilot-claim');
+            const reviewFile = join(handoff, manifest.request.attemptId + '-review.json');
+            const expiry = new Date(Date.now() + 540_000).toISOString();
+            await cli('attest-export', ...attemptArgs, expiry, '--out', reviewFile);
+            const { claims } = G5AttemptReviewSchema.parse(await readJson(reviewFile));
+            const response = await files.file('g5-attestation-handoff/' + manifest.request.attemptId + '-signature.json', JSON.stringify({
+              claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url'),
+            }));
+            await cli('attest-import', ...attemptArgs, '--in', response);
+            const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...attemptArgs, expiry));
             const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile);
             const run = exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
               '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
@@ -2599,6 +2614,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await assert.rejects(run);
             assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
             assert.deepEqual(await publishRows(), [{ logical: 0, deliveries: 0, dispatches: 0 }]);
+            // A reviewed refresh that starts at the unmarked base is refused by the control session too. The approved
+            // base never moved to it, so marking its successor would approve a segment nobody verified.
+            await writeFile(join(repository, 'NOTES.md'), 'More sandbox notes\n');
+            git('add', 'NOTES.md');
+            const next = git('commit-tree', git('write-tree'), '-p', target, '-m', 'Add sandbox notes');
+            git('update-ref', 'refs/heads/main', next, target);
+            git('diff', '--check', target, next, '--');
+            const { revision } = await head();
+            const onForged = refresh(target, next, 'NOTES.md', 'outside-paths-after-forged', 'reuse-after-forged', revision + 1);
+            await approveCustody(restored, path, callerGrants, [{ decision: onForged.decision, evidence: [onForged.trigger],
+              baseReviewSignature: onForged.baseReviewSignature }], baseReviewer);
+            const recordOnForged = await commandFile('record-after-forged', { ...commandsFor('record-after-forged', revision),
+              kind: 'record_replan_evidence', source: onForged.source });
+            await assert.rejects(cli('replan', path.goalId, recordOnForged), /base_refresh_binding_mismatch/u);
+            assert.deepEqual((await query('SELECT count(*)::int AS n FROM v2.replan_triggers WHERE (scope_id,goal_id)=($1,$2)', runKeys)).rows,
+              [{ n: 0 }]);
+            assert.deepEqual(await decisionSources(), [{ decision_id: 'forged-base', g5_control_recorded: false }]);
             return;
           }
           const record = await commandFile('record-base', { ...commandsFor('record-base', before.revision), kind: 'record_replan_evidence', source });

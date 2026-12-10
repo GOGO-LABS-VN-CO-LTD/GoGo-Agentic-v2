@@ -48,6 +48,7 @@ export function protectedPilotCases(slot: string): readonly string[] | undefined
 function observeTemporalPilot(tap: string, minimum: number, cases: readonly string[]) {
   const invalid = 'Temporal pilot TAP did not report every expected top-level case exactly once';
   const protectedCases = new Set(cases);
+  const unprotected = new Set<string>();
   const remaining = new Set(protectedCases);
   const lines = tap.split(/\r?\n/);
   const results = lines.filter(line => /^(?:ok|not ok)(?:[ \t]|$)/.test(line));
@@ -59,8 +60,12 @@ function observeTemporalPilot(tap: string, minimum: number, cases: readonly stri
       throw new Error(invalid);
     }
     const name = line.slice(prefix.length).replaceAll('\\#', '#');
-    if (protectedCases.has(name) && !remaining.delete(name)) throw new Error(invalid);
+    if (!protectedCases.has(name)) unprotected.add(name);
+    else if (!remaining.delete(name)) throw new Error(invalid);
   }
+  const edits = [...unprotected].map(name => `add '${name}' to the protected list`);
+  if (directPassed > minimum) edits.push(`raise minimum ${minimum} -> ${directPassed}`);
+  if (edits.length) throw new Error(`Temporal pilot TAP: ${edits.join('; ')}`);
   const plans = lines.filter(line => /^1\.\./.test(line));
   if (remaining.size !== 0 || plans.length !== 1 || plans[0] !== `1..${directPassed}`) throw new Error(invalid);
 

@@ -2577,11 +2577,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(await cli('await-claim', ...claimArgs(candidate, 'initial-pilot-claim')),
             { path: candidate.tasks[0]!.path, approvalId, planDigest: planDigest(candidate), requestId: 'initial-pilot-claim',
               scopeEpoch: candidate.scopeEpoch, admitted: true });
-          const exported = z.object({ manifestFile: z.string() }).parse(await cli('export', ...claimArgs(candidate, 'initial-pilot-claim')));
+          const exported = z.object({ manifestFile: z.string(), requestFile: z.string(), worktree: z.string() })
+            .parse(await cli('export', ...claimArgs(candidate, 'initial-pilot-claim')));
           const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
           assert.equal(manifest.request.planDigest, planDigest(candidate));
           assert.equal(manifest.request.write?.baseSha, target);
           assert.equal(manifest.workspace.baseOid, target);
+          // Publish on the refreshed base. The writer checks the approved action and the audited refresh.
+          assert.notEqual(candidate.tasks[0]!.baseRevision, target);
+          const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest',
+            ...claimArgs(candidate, 'initial-pilot-claim'), new Date(Date.now() + 5 * 60_000).toISOString()));
+          const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile);
+          const { stdout } = await exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+            '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
+          { env: { ...process.env, ...hostEnv }, signal: t.signal });
+          assert.partialDeepStrictEqual(JSON.parse(stdout), { status: 'published' });
+          assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 1 });
+          assert.deepEqual((await query(`SELECT effect_kind FROM v2.g5_publish_effect_dispatches
+            WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) ORDER BY effect_kind`, [...runKeys, candidate.path.planId])).rows,
+          [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
           const after = await history();
           assert.equal(after.runId, baseline.runId);
           assert.ok(after.events.length > baseline.events.length);

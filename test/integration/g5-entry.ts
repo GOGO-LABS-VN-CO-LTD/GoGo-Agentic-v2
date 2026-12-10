@@ -273,11 +273,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual((await history()).rows, withRequestIdentity);
     await migrate(admin);
     const currentHistory = (await history()).rows;
-    assert.deepEqual(currentHistory.slice(0, -15), withRequestIdentity);
-    assert.deepEqual(currentHistory.slice(-15).map(row => row.name),
+    assert.deepEqual(currentHistory.slice(0, -16), withRequestIdentity);
+    assert.deepEqual(currentHistory.slice(-16).map(row => row.name),
       ['0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
       '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
-      '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql']);
+      '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql']);
     await migrate(admin);
     assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
@@ -285,10 +285,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.deepEqual((await history()).rows.slice(-21).map(row => row.name),
+    assert.deepEqual((await history()).rows.slice(-22).map(row => row.name),
       ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
       '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
-      '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql']);
+      '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql']);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
@@ -684,13 +684,13 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -22), history057);
-    assert.deepEqual(upgraded.slice(-22).map(row => row.name), [
+    assert.deepEqual(upgraded.slice(0, -23), history057);
+    assert.deepEqual(upgraded.slice(-23).map(row => row.name), [
       '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql',
       '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql',
       '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
       '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
-      '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql',
+      '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql',
     ]);
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
@@ -1480,10 +1480,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         await migrate(admin, undefined, 'recovery/060');
         await upgradeMeteredFixture();
         const upgraded = (await history()).rows;
-        assert.deepEqual(upgraded.slice(0, -19), after);
-        assert.deepEqual(upgraded.slice(-19).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
+        assert.deepEqual(upgraded.slice(0, -20), after);
+        assert.deepEqual(upgraded.slice(-20).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
         '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
-        '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql']);
+        '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql']);
         assert.deepEqual((await savedClaims()).rows, completed.rows);
         assert.deepEqual((await states()).rows, execution.rows);
         assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);

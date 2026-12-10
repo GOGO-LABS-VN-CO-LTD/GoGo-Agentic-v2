@@ -460,7 +460,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
       const after = (await history()).rows;
       assert.deepEqual(after.slice(0, before.length), before);
       assert.deepEqual(after.slice(before.length).map(row => row.name), [
-        '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql',
+        '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql',
       ]);
       await migrate(db);
       assert.deepEqual((await history()).rows, after);

@@ -554,6 +554,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
   }
 
+  // The command names the epoch of the plan it acts on. A material successor advances the plan epoch while the
+  // membership epoch stays, so only a plan without a successor report must also match the caller's membership epoch.
+  // Membership itself is proven separately by the readiness check and by every tenant-bound transaction.
+  const commandEpochCurrent = (plan: PlanVersion, context: TenantContext) => String(plan.scopeEpoch) === confirmation
+    && (Boolean(plan.planning.replan) || plan.scopeEpoch === context.scopeEpoch);
+
   function taskWrite(task: PlanTask) {
     const file = task.allowedPaths[0]!;
     const key = file === defaultWrite.file && task.path.taskId === 'g5-proof' ? defaultWrite.key
@@ -564,9 +570,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   if (quarantineVerb) {
     // Owner-only. The Goal lock, the control grant and the resolution row are checked in one transaction.
     const actor = owner!;
-    requirePilot(String(actor.context.scopeEpoch) === confirmation, 'pilot_queue_binding');
     const current = await read(actor);
-    requirePilot(current.plan && planDigest(current.plan) === digest.parse(reviewId), 'pilot_queue_binding');
+    requirePilot(current.plan && planDigest(current.plan) === digest.parse(reviewId)
+      && commandEpochCurrent(current.plan, actor.context), 'pilot_queue_binding');
     const goal = [scopeKey(path.scope), path.goalId] as const;
     const ownerRun = async <T>(work: (sql: Sql) => Promise<T>) => {
       try { return await (await controlBroker()).run(actor.context, executionRead, work); }
@@ -581,7 +587,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const command: QuarantineCommand = { goal, evidenceDigest: digest.parse(args[4]), disposition: adopt ? 'adopt' : 'reject',
       commandId: id.parse(args[5]), reason: z.string().trim().min(1).max(512).parse(args[6]) };
     const attempt = (step: 'adopt-readback' | 'reconcile'): Promise<unknown> =>
-      runPilotDispatch(config, host, [step, path.goalId, reviewId!, confirmation, id.parse(args[7])]);
+      runPilotDispatch(config, host, [step, path.goalId, reviewId!, confirmation!, id.parse(args[7])]);
     // A crash after the resolution commits leaves the delivery quarantined. The resubmitted command finishes it.
     const confirmAdoption = async () => { if (adopt) await attempt('reconcile'); };
     const request = await ingressRequest({ grant: runtime.grant }, actor.context, 'goal.control.owner', goalResource(path),
@@ -1188,7 +1194,6 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
     if (finalize) {
       const expectedDigest = digest.parse(reviewId);
-      requirePilot(String(principal.context.scopeEpoch) === confirmation, 'pilot_queue_binding');
       const readHead = async () => {
         const { head, plan } = await read(principal);
         requirePilot(plan && planDigest(plan) === expectedDigest, 'pilot_queue_binding');
@@ -1207,7 +1212,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       };
       const { head: initial, plan: currentPlan } = await read(principal);
       const plan = requirePlan(currentPlan);
-      requirePilot(planDigest(plan) === expectedDigest && String(plan.scopeEpoch) === confirmation, 'pilot_queue_binding');
+      requirePilot(planDigest(plan) === expectedDigest && commandEpochCurrent(plan, principal.context), 'pilot_queue_binding');
       path = plan.path;
       const projected = terminalResult(initial);
       if (projected) return projected;

@@ -451,6 +451,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         }
         if (statement.includes('FROM v2.scheduler_claims')) return saved?.request_id === parameters?.[1] && saved ? [saved] : [];
         if (statement.includes('FROM v2.task_fences')) return [];
+        if (statement.startsWith("SELECT task->>'baseRevision' AS base")) {
+          // The approved publish input is read from the exact approved plan, not from the exported write.
+          const approved = [plan, currentPlan].find(candidate => planDigest(candidate) === parameters?.[3]
+            && candidate.path.planId === parameters[2]);
+          assert.deepEqual(parameters?.slice(0, 2), [scopeKey(gogo), path.goalId]);
+          return (approved?.tasks ?? []).filter(task => task.path.taskId === parameters?.[4])
+            .map(task => ({ base: task.baseRevision }));
+        }
         if (statement.includes('FROM v2.execution_bindings')) {
           return missingCancelBinding !== 'execution' && isolation?.leaseId === parameters?.[2] ? [{ body: isolation }] : [];
         }
@@ -658,6 +666,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       return runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']);
     },
     finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
+    abandonPlan: (selected: PlanVersion, confirmation: string) =>
+      runPilotDispatch(deployment, host, ['abandon', path.goalId, planDigest(selected), confirmation, 'Owner ended the pilot.']),
+    finalizePlan: (selected: PlanVersion, confirmation: string) =>
+      runPilotDispatch(deployment, host, ['finalize', path.goalId, planDigest(selected), confirmation]),
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };

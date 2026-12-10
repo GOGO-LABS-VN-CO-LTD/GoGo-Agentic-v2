@@ -23,7 +23,7 @@ import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
-import { SandboxPublisher } from './internal/publisher.ts';
+import { approvedPublishInput, SandboxPublisher } from './internal/publisher.ts';
 import type { PublishConnection, PublishTarget } from './internal/publisher.ts';
 import { InventoryStopAuthority, SavedWorkStore } from './internal/saved-work.ts';
 import { WorkspaceLeaseCoordinator } from './internal/workspace-leases.ts';
@@ -301,9 +301,11 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           if (!await cancellation.bindClaim(sql)) throw new PolicyProofDenied('current_owner_approval_required');
         },
       });
+      const approvedInputDigest = await principals.transactions.run(context, { purpose: 'execution', action: 'read' },
+        sql => approvedPublishInput(sql, expected, target.repositoryId));
       const publish = { write, target, binding: bound,
         logical: { runId: 'goal-' + workflowKey(principals.environmentId, path), request: expected,
-          approvedInputDigest: sandboxPublishArguments(write, target.repositoryId), approvalPolicyVersion: grantPolicyVersion },
+          approvedInputDigest, approvalPolicyVersion: grantPolicyVersion },
         attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };

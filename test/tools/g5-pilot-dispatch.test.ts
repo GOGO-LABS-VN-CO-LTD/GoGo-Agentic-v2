@@ -533,8 +533,7 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
   assert.equal(manifest.workspace.baseOid, next);
 });
 
-void test('#383 Astra F-02 resumes B using the successor claim and rejects a stale head', async t => {
-  const pilot = fixture(t, 'ordered');
+function successorPlans() {
   const nextPath = { ...path, planId: 'resume-b-plan' };
   const file = 'g5-proof-b.txt';
   const nextTask = { ...plan.tasks[0]!, path: { ...nextPath, taskId: 'proof-b' }, allowedPaths: [file],
@@ -552,6 +551,12 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
     rationale: 'paths', diff: { added: ['proof-b'], removed: [taskPath.taskId], changed: [], bindings: [], scope: [], dod: [] },
     affected: ['proof-b'], carried: [], findings: [],
   } } });
+  return { successor, pinned, nextTask };
+}
+
+void test('#383 Astra F-02 resumes B using the successor claim and rejects a stale head', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { successor, pinned, nextTask } = successorPlans();
   const requestId = 'resume-successor-b';
   pilot.setSuccessor(successor, pinned, requestId);
   seedEmptyPublishLedger(attempt.ledgerPath);
@@ -568,6 +573,25 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
   assert.deepEqual(await pilot.resumeSuccessor(successor, requestId, checkpoint), resumed);
   pilot.moveGoalEpoch();
   await assert.rejects(pilot.resumeSuccessor(successor, requestId, checkpoint), blocked('pilot_queue_binding'));
+});
+
+void test('#383 a terminal command binds the successor plan epoch while the membership epoch stays', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { successor, pinned } = successorPlans();
+  pilot.setSuccessor(successor, pinned, 'terminal-successor-b');
+  pilot.finishGoal('abandoned');
+  assert.equal(successor.scopeEpoch, epoch + 1);
+  // The membership epoch is still the predecessor's. Only the successor plan epoch names this plan.
+  await assert.rejects(pilot.abandonPlan(successor, String(epoch)), blocked('pilot_queue_binding'));
+  assert.deepEqual(await pilot.abandonPlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
+  assert.deepEqual(await pilot.finalizePlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
+});
+
+void test('#383 a terminal command for an original plan still requires the membership epoch', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.finishGoal('abandoned');
+  await assert.rejects(pilot.abandonPlan(plan, String(epoch + 1)), blocked('pilot_queue_binding'));
+  assert.deepEqual(await pilot.abandonPlan(plan, String(epoch)), { status: 'abandoned', sequence: 4 });
 });
 
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
@@ -724,6 +748,11 @@ for (const [scenario, title] of [
           if (statement.includes('FROM v2.g5_publish_effect_dispatches WHERE')) return answer([]);
           if (statement.includes('FROM v2.delivery_attempts d')) return answer(pending ? [{}] : []);
           if (statement.includes('FROM v2.effect_receipts')) return answer([]);
+          if (statement.startsWith("SELECT task->>'baseRevision' AS base")) {
+            // The approved plan keeps the base it was approved on.
+            assert.deepEqual(parameters?.slice(2), [path.planId, request.planDigest, taskPath.taskId]);
+            return answer([{ base: plan.tasks[0]!.baseRevision }]);
+          }
           assert.match(statement, /v2.append_g5_publish_evidence/u);
           const [kind, payload, , claim, requestHash, attempt] = parameters ?? [];
           assert.deepEqual([claim, requestHash, attempt], [requestId, canonicalDigest(request), attemptId]);

@@ -350,7 +350,8 @@ const recovery075Migrations = [...recovery074Migrations, '0075_builder_usage_rec
 const recovery076Migrations = [...recovery075Migrations, '0076_builder_usage_record_link.sql'] as const;
 const recovery077Migrations = [...recovery076Migrations, '0077_g5_dml_authority.sql'] as const;
 const recovery078Migrations = [...recovery077Migrations, '0078_pilot_reasoning_generations.sql'] as const;
-export const migrations = [...recovery078Migrations, '0079_g5_verification_receipts.sql'] as const;
+const recovery079Migrations = [...recovery078Migrations, '0079_g5_verification_receipts.sql'] as const;
+export const migrations = [...recovery079Migrations, '0080_g5_publish_rebase.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -564,6 +565,8 @@ const recovery077Manifest = new Map([...recovery076Manifest,
   ['0077_g5_dml_authority.sql', '765780311332e990a161b6b5510d1ebe9a869181bd43e42c2f48810a071bc2f7']]);
 const recovery078Manifest = new Map([...recovery077Manifest,
   ['0078_pilot_reasoning_generations.sql', '3cfb73b903c7ce322efc2864bac572384fd908dfee1f27a91f37bfc02e0df2d6']]);
+const recovery079Manifest = new Map([...recovery078Manifest,
+  ['0079_g5_verification_receipts.sql', '4cff019e3fcc35d79fd798634464458fe7a1946b7ef760c1dd2c4378c76a4082']]);
 
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
@@ -607,8 +610,9 @@ const registryRecoveryCuts = {
   'recovery/076': { names: recovery076Migrations, manifest: recovery076Manifest, failure: 'recovery_076' },
   'recovery/077': { names: recovery077Migrations, manifest: recovery077Manifest, failure: 'recovery_077' },
   'recovery/078': { names: recovery078Migrations, manifest: recovery078Manifest, failure: 'recovery_078' },
-  'recovery/079': { names: migrations, manifest: new Map([...recovery078Manifest,
-    ['0079_g5_verification_receipts.sql', '4cff019e3fcc35d79fd798634464458fe7a1946b7ef760c1dd2c4378c76a4082']]), failure: 'recovery_079' },
+  'recovery/079': { names: recovery079Migrations, manifest: recovery079Manifest, failure: 'recovery_079' },
+  'recovery/080': { names: migrations, manifest: new Map([...recovery079Manifest,
+    ['0080_g5_publish_rebase.sql', '5e5985a8a91464770e640cb65454bd96e6c13487a03f4db0006dfff43d1baf25']]), failure: 'recovery_080' },
 } as const;
 
 const migrationDirectory = import.meta.filename.endsWith('.ts') ? '../../migrations/' : '../../../migrations/';

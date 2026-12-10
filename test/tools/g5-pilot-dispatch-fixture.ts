@@ -683,6 +683,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       runPilotDispatch(deployment, host, ['abandon', path.goalId, planDigest(selected), confirmation, 'Owner ended the pilot.']),
     finalizePlan: (selected: PlanVersion, confirmation: string) =>
       runPilotDispatch(deployment, host, ['finalize', path.goalId, planDigest(selected), confirmation]),
+    abandon: () => runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']),
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };

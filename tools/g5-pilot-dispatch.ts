@@ -891,11 +891,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
   }
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
-  async function control<T>(run: () => Promise<T>) {
+  async function control<T>(run: () => Promise<T>, connectFailure = 'temporal_control') {
     const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
       import('@temporalio/worker'), import('../src/temporal/worker.ts'),
     ]);
-    const native = await permitted('temporal_control', () => NativeConnection.connect({
+    const native = await permitted(connectFailure, () => NativeConnection.connect({
       address: config.temporal.frontendAddress,
     }));
     try {
@@ -1209,7 +1209,6 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         | { status: 'reconciliation_required' }, deadline: number, polling: boolean) => {
         if (!('lineage' in projected)) return projected;
         const { lineage, ...result } = projected;
-        if (verb !== 'finalize' || result.status !== 'completed') return result;
         const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
         const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
           () => connection.withDeadline(deadline, work));
@@ -1219,7 +1218,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           throw error;
         });
         if (!workflow || workflow.status.name === 'COMPLETED') return result;
-        // A run that Temporal closed any other way never recorded this completion.
+        // Completed, cancelled and abandoned Goals all end by returning from the workflow. Any other close is abnormal.
         requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_abnormal');
         // Resume the run that wrote this projection. A different open run is never adopted.
         const runId = z.uuid().parse(workflow.runId);
@@ -1233,7 +1232,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
           throw error;
         });
-        await (polling ? close() : control(close));
+        await (polling ? close() : control(close, 'terminal_workflow_pending'));
         return result;
       };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.

@@ -2,7 +2,7 @@ import { runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, Connection } from '@temporalio/client';
+import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, planBytes, planDigest } from '../src/contracts/digests.ts';
 import { GoalStateSchema } from '../src/contracts/domain.ts';
@@ -893,11 +893,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
   }
   const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
-  async function control<T>(run: () => Promise<T>) {
+  async function control<T>(run: () => Promise<T>, connectFailure = 'temporal_control') {
     const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
       import('@temporalio/worker'), import('../src/temporal/worker.ts'),
     ]);
-    const native = await permitted('temporal_control', () => NativeConnection.connect({
+    const native = await permitted(connectFailure, () => NativeConnection.connect({
       address: config.temporal.frontendAddress,
     }));
     try {
@@ -907,8 +907,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       return await poller.runUntil(run);
     } finally { await native.close(); }
   }
-  async function waitFor<T>(work: () => Promise<T | null>, reason: string) {
-    const deadline = Date.now() + 35_000;
+  async function waitFor<T>(work: () => Promise<T | null>, reason: string, deadline = Date.now() + 35_000) {
     while (Date.now() < deadline) {
       const value = await work();
       if (value !== null) return value;
@@ -1205,7 +1204,39 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       };
       const terminalResult = (head: Awaited<ReturnType<typeof readHead>>) =>
         ['completed', 'cancelled', 'abandoned'].includes(head.workflow_phase ?? '')
-          ? { status: head.workflow_phase, sequence: head.workflow_sequence } : null;
+          ? { status: head.workflow_phase, sequence: head.workflow_sequence, lineage: head.workflow_lineage } : null;
+      // PostgreSQL projects the terminal step before Temporal records that activity result, and only a
+      // control poller of this CLI can deliver it. A finalizer that stops at the projection strands the run.
+      const closeProjectedRun = async (projected: NonNullable<ReturnType<typeof terminalResult>>
+        | { status: 'reconciliation_required' }, deadline: number, polling: boolean) => {
+        if (!('lineage' in projected)) return projected;
+        const { lineage, ...result } = projected;
+        const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, goalPath));
+        const beforeDeadline = <R>(work: () => Promise<R>) => permitted('terminal_workflow_pending',
+          () => connection.withDeadline(deadline, work));
+        const workflow = await beforeDeadline(() => client.workflow.getHandle(workflowId).describe()).catch((error: unknown) => {
+          // Retention deletes closed runs only, so a projected Goal without history has nothing left to close.
+          if (error instanceof PilotBlocked && error.cause instanceof WorkflowNotFoundError) return undefined;
+          throw error;
+        });
+        if (!workflow || workflow.status.name === 'COMPLETED') return result;
+        // Completed, cancelled and abandoned Goals all end by returning from the workflow. Any other close is abnormal.
+        requirePilot(workflow.status.name === 'RUNNING', 'terminal_workflow_abnormal');
+        // Resume the run that wrote this projection. A different open run is never adopted.
+        const runId = z.uuid().parse(workflow.runId);
+        const firstRunId = runId === lineage ? runId
+          : workflow.raw.workflowExecutionInfo?.firstRunId || (await beforeDeadline(() =>
+            connection.workflowService.getWorkflowExecutionHistory({
+              namespace: settings.namespace, execution: { workflowId, runId }, maximumPageSize: 1,
+            }))).history?.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
+        requirePilot(lineage && firstRunId === lineage, 'terminal_workflow_pending');
+        const close = () => beforeDeadline(() => client.workflow.getHandle(workflowId, runId).result()).catch((error: unknown) => {
+          if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
+          throw error;
+        });
+        await (polling ? close() : control(close, 'terminal_workflow_pending'));
+        return result;
+      };
       // A concurrent caller can commit or project the terminal command between the Owner and worker reads.
       const afterMissingProof = async (sequence: number) => {
         const current = await readHead();
@@ -1219,16 +1250,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       requirePilot(planDigest(plan) === expectedDigest && commandEpochCurrent(plan, principal.context), 'pilot_queue_binding');
       path = plan.path;
       const projected = terminalResult(initial);
-      if (projected) return projected;
+      if (projected) return await closeProjectedRun(projected, Date.now() + 35_000, false);
       const disposition = (phase: string | null | undefined) => phase === 'cancelling' ? 'finish_cancel'
         : verb === 'abandon' ? 'abandon' : 'complete';
       if (!initial.workflow_terminal_pending && initial.sequence === initial.workflow_sequence
           && !await lifecycleEvidence(disposition(initial.workflow_phase))) {
         const result = await afterMissingProof(initial.sequence);
-        if (result) return result;
+        if (result) return await closeProjectedRun(result, Date.now() + 35_000, false);
       }
       await permitted('temporal_frontend', () => connection.ensureConnected());
-      return await control(() => waitFor(async () => {
+      const advance = async () => {
         const head = await readHead();
         const projected = terminalResult(head);
         if (projected) return projected;
@@ -1253,7 +1284,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           if (!['revision_conflict', 'goal_terminal', 'command_id_conflict'].includes(error.message)) throw error;
         }
         return null;
-      }, 'terminal_projection_pending'));
+      };
+      return await control(async () => {
+        const deadline = Date.now() + 35_000;
+        const result = await waitFor(advance, 'terminal_projection_pending', deadline);
+        return closeProjectedRun(result, deadline, true);
+      });
     }
     await permitted('temporal_frontend', () => connection.ensureConnected());
     if (verb === 'renew') {

@@ -181,6 +181,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let builderRenewed = false;
   let authorizationFenced = false;
   let terminalPhase: 'completed' | 'cancelled' | 'abandoned' | undefined;
+  let terminalLineage: string | undefined;
   let revokedGrantId: string | undefined;
   let mutationLocked = false;
   // One recorded command of the scope: the ledger row is scope-wide, the inbox row is visible to its recorder only.
@@ -425,6 +426,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: terminalPhase ? 4 : 3, sequence: terminalPhase ? 4 : 3,
           scope_epoch: goalEpoch, plan_id: currentPlan.path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: terminalPhase ? 4 : 3,
           workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
+          ...(terminalLineage && { workflow_lineage: terminalLineage,
+            workflow_key: workflowKey(config.environmentId, goalPath) }),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
@@ -669,11 +672,22 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       });
       return runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']);
     },
-    finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
+    finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned', lineage?: string) => {
+      terminalPhase = phase;
+      terminalLineage = lineage;
+    },
+    mockFinalizeControl() {
+      t.mock.method(ConnectionBroker.prototype, 'run', (context: unknown, request: unknown, work: (sql: Sql) => Promise<unknown>) => {
+        assert.equal(context, ownerSession);
+        assert.deepEqual(request, { purpose: 'command', action: 'read' });
+        return work(sql);
+      });
+    },
     abandonPlan: (selected: PlanVersion, confirmation: string) =>
       runPilotDispatch(deployment, host, ['abandon', path.goalId, planDigest(selected), confirmation, 'Owner ended the pilot.']),
     finalizePlan: (selected: PlanVersion, confirmation: string) =>
       runPilotDispatch(deployment, host, ['finalize', path.goalId, planDigest(selected), confirmation]),
+    abandon: () => runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']),
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };

@@ -32,7 +32,7 @@ import type { TestContext } from 'node:test';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
-import { bindTenantSettings, migrate, postgresPool, scopeKey, transaction, untilAborted, withConnection } from '../../src/persistence/postgres.ts';
+import { bindTenantSettings, latestRecoveryRelease, migrate, postgresPool, scopeKey, transaction, untilAborted, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Recovery } from '../../src/persistence/journal.ts';
 import type { DenialJournal } from '../../src/persistence/journal.ts';
@@ -2481,7 +2481,7 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
             [phase.handle, 'd2-worker-workload', { ...phase.binding, head }, nonce, xid]));
         const claimId = (await openClaim(claimed, restoreNonce, await proof())).rows[0]?.claim_id;
         assert.ok(typeof claimId === 'string');
-        await migrate(db.admin, undefined, 'recovery/081');
+        await migrate(db.admin, undefined, latestRecoveryRelease);
         assert.equal((await consume('d2-worker-workload', issued.hash, issued.ticket)).rowCount, 0, 'closed restore gate');
         const replayed = { kind: 'revoke_grant' as const, scope: organization,
           targetId: 'd2-unrelated-restore-grant', commandId: 'd2-restore-journal-suffix' };

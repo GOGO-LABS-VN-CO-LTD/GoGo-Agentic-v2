@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -810,7 +810,7 @@ function appCheckFixture(subject: Ctx['subject'], policy: Ctx['policy'], now: Ct
   return { ctx, runs, list };
 }
 
-async function appExpiryFixture(t: TestContext) {
+async function appExpiryFixture(t: TestContext, signedMargin?: number) {
   const { repo, revision } = gitFixture(t);
   const policyText = readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8');
   const approvalPolicy = approvalPolicySchema.parse(JSON.parse(policyText));
@@ -821,8 +821,9 @@ async function appExpiryFixture(t: TestContext) {
   const appId = approvalPolicy.appId;
   const pr = 82;
   const name = canonicalName(subject.target);
-  let now = new Date('2026-11-22T00:00:00.000Z');
-  const { ctx, runs, list } = appCheckFixture(subject, approvalPolicy, () => now);
+  let now = new Date(signedMargin === undefined ? '2026-11-22T00:00:00.000Z' : '2026-11-21T22:08:00.000Z');
+  const { ctx, runs, list } = appCheckFixture(subject,
+    { ...approvalPolicy, invalidateMarginMinutes: signedMargin ?? approvalPolicy.invalidateMarginMinutes }, () => now);
   const active = hash('protected policy');
   const proposed = hash('proposed policy');
   const receipt: Receipt = {
@@ -836,7 +837,7 @@ async function appExpiryFixture(t: TestContext) {
   };
   const owner = approvalPolicy.ownerIds![0]!;
   await approve(ctx, receipt.binding, { candidate_sha: sha, scope: 'full', proposed_digest: proposed,
-    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '3' }, owner,
+    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '6' }, owner,
   { runId: 700, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner,
     senderId: owner, actor: 'owner', triggeringActor: 'owner' });
   await withLock(ctx, 'publish', receipt.controllerArtifact, held => publish(ctx, held, receipt));
@@ -853,6 +854,7 @@ async function appExpiryFixture(t: TestContext) {
     subject, pr, appId, checkedAt: now.toISOString(), decision: admitted, latestId: before.id,
     checks: [{ id: before.id, externalId: before.external_id, conclusion: before.conclusion }],
   };
+  ctx.policy = approvalPolicy;
   const listing = (checkName: string, filter: 'all' | 'latest', checks: CheckRun[]) => {
     const query = new URLSearchParams({ check_name: checkName, filter, app_id: String(appId), per_page: '100' });
     if (filter === 'all') query.set('page', '1');
@@ -879,6 +881,8 @@ async function appExpiryFixture(t: TestContext) {
       [`${api}/actions/runs/${priorRun.id}`]: priorRun,
       [`${api}/compare/${revision}...${revision}`]: { status: 'identical' },
     }, { [`${priorRun.id}/${priorRun.run_attempt}/admission-e2e-${priorRun.run_attempt}`]: { artifact, text } });
+    appendFileSync(preload, `\nimport { mock } from 'node:test';
+mock.timers.enable({ apis: ['Date'], now: ${now.getTime()} });\n`);
     const { manifest } = runAppEvidence(repo, revision, {
       app_ready: 'true', app_expected: mode, branch: subject.target, pull_request: String(pullRequest),
       candidate_sha: sha, ...(prior ? { prior_run: String(priorRun.id) } : {}),
@@ -887,12 +891,30 @@ async function appExpiryFixture(t: TestContext) {
       decision: Decision; checkedAt: string; latestId: number;
       checks: { id: number; conclusion: string }[];
       transition?: { before: { id: number }; after: { id: number } };
-      expiry?: { approvalId: string; invalidateBy: string; expiresAt: string; sweepDoneId: number };
+      expiry?: { approvalId: string; invalidateBy: string; effectiveInvalidateBy: string; expiresAt: string;
+        readBackAt: string; sweepDoneId: number };
     } };
   }
   return { ctx, owner, active, admitted, deadline: Date.parse(admitted.invalidateBy), before, runs, verify,
     moveClock: (ms: number) => { now = new Date(ms); } };
 }
+
+void test('#412 Astra F-03 expiry harness accepts an older signed deadline and proves UTC read-back before expiry', async t => {
+  const { ctx, active, admitted, before, verify, moveClock } = await appExpiryFixture(t, 120);
+  assert.equal(admitted.invalidateBy, '2026-11-22T02:08:00.000Z');
+  assert.equal(admitted.approval?.expiresAt, '2026-11-22T04:08:00.000Z');
+  moveClock(Date.parse('2026-11-22T00:17:00.000Z'));
+  assert.equal(await sweep(ctx, active), 'lowered');
+  moveClock(Date.parse('2026-11-22T00:17:01.000Z'));
+  const { status, result } = verify('expiry');
+  assert.equal(status, 'PASS');
+  assert.equal(result.transition?.after.id, before.id);
+  assert.equal(result.expiry?.invalidateBy, admitted.invalidateBy);
+  assert.equal(result.expiry?.effectiveInvalidateBy, '2026-11-22T00:08:00.000Z');
+  assert.equal(result.expiry?.readBackAt, '2026-11-22T00:17:01.000Z');
+  moveClock(Date.parse(admitted.approval.expiresAt));
+  assert.throws(() => verify('expiry'), /Canonical failure was read back at or after expiresAt/);
+});
 
 void test('S4 expiry proof rejects a real revoke on the same PR, SHA and canonical ID', async t => {
   const { ctx, owner, admitted, deadline, before, verify, moveClock } = await appExpiryFixture(t);
@@ -967,7 +989,7 @@ void test('S4 rejects a post-deadline receipt when the journal records lowering 
   assert.equal(await sweep(ctx, active), 'kept');
   const { result } = verify('failure');
   assert.ok(Date.parse(result.checkedAt) >= deadline);
-  assert.throws(() => verify('expiry'), /Check was lowered before invalidateBy/);
+  assert.throws(() => verify('expiry'), /Check was lowered before effective invalidateBy/);
 });
 
 void test('S4 newest-failed harness offline requires the provider to select the newer failure over an older success', async t => {
@@ -1661,6 +1683,29 @@ void test('TAS4-F-04 the publisher job starts only for its own producers, a merg
   }
   assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
   assert.equal(starts(completed(executor, title, 'skipped')), false, 'bound executor skipped');
+});
+
+void test('#412 master push uses a secret-free signal and the protected publisher job', () => {
+  const signal = parse(workflowText('master-signal')) as {
+    name: string; on: unknown; permissions: unknown; jobs: Record<string, unknown>;
+  };
+  assert.deepEqual(signal.on, { push: { branches: ['master'] } });
+  assert.deepEqual(signal.permissions, {});
+  assert.deepEqual(signal.jobs, { signal: { 'runs-on': 'ubuntu-24.04', steps: [{ run: 'true' }] } });
+  const publish = workflowText('publish');
+  const triggers = parse(publish) as { on: { workflow_run: { workflows: string[]; types: string[] } } };
+  assert.ok(triggers.on.workflow_run.workflows.includes(signal.name));
+  assert.deepEqual(triggers.on.workflow_run.types, ['completed']);
+  const starts = jobCondition(publish, 'publish');
+  const workflow_run = { path: '.github/workflows/trusted-admission-master-signal.yml@refs/heads/master',
+    event: 'push', head_branch: 'master', repository: { id: 819 }, head_repository: { id: 819 } };
+  const context = { repository_id: 819, ref: 'refs/heads/develop', event_name: 'workflow_run' };
+  assert.equal(starts({ ...context, event: { action: 'completed', workflow_run } }), true);
+  for (const different of [{ event: 'workflow_dispatch' }, { head_branch: 'develop' },
+    { repository: { id: 1 } }, { head_repository: { id: 1 } }, { path: workflow_run.path + '/other' }]) {
+    assert.equal(starts({ ...context, event: { action: 'completed', workflow_run: { ...workflow_run, ...different } } }), false);
+  }
+  assert.equal(starts({ ...context, ref: 'refs/heads/master', event: { action: 'completed', workflow_run } }), false);
 });
 
 void test('Fable240 F-03 a secret-free job reports failed, skipped and cancelled scheduled publishes', t => {

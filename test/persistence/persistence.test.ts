@@ -78,7 +78,7 @@ void test('#290 stop authority forces RLS and scopes key access by environment',
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql')), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0081_g5_publish_verification.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
@@ -148,16 +148,21 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   await assert.rejects(migrate(pool, undefined, 'recovery/080'), /recovery_080_unapproved_prefix/u);
   const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
   const generationDigest = generation.digest;
-  generation.digest = '0'.repeat(64);
-  await assert.rejects(migrate(pool, undefined, 'recovery/081'), /recovery_081_manifest_mismatch/u);
   assert.equal(restores, 0);
-  generation.digest = generationDigest;
   for (const cut of ['081', '080', '079', '078', '077', '076', '075', '074'] as const) {
-    const expectedRestores: number = restores + 1;
+    const restoresBefore: number = restores;
+    const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`, 'u');
+    if (cut === '081' || cut === '080') {
+      generation.digest = '0'.repeat(64);
+      await assert.rejects(migrate(pool, undefined, `recovery/${cut}`), mismatch);
+      assert.equal(restores, restoresBefore);
+      generation.digest = generationDigest;
+    }
+    const expectedRestores: number = restoresBefore + 1;
     await migrate(pool, undefined, `recovery/${cut}`);
     assert.equal(restores, expectedRestores);
     history.at(-1)!.digest = '0'.repeat(64);
-    await assert.rejects(migrate(pool, undefined, `recovery/${cut}`), new RegExp(`recovery_${cut}_manifest_mismatch`, 'u'));
+    await assert.rejects(migrate(pool, undefined, `recovery/${cut}`), mismatch);
     assert.equal(restores, expectedRestores);
     history.pop();
   }

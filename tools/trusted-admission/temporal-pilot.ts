@@ -1,39 +1,17 @@
 import { readFileSync } from 'node:fs';
+import policy from './policy.json' with { type: 'json' };
 
 export const temporalPilotSlot = 'integration-temporal-pilot';
 export const temporalPilotDispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const temporalPilotCritiqueSlot = 'integration-temporal-pilot-critique';
 
-const dispatchPlannerCases = [
-  '#245 G5 approved pilot task reaches durable dispatchability',
-  '#327 production dispatch preload keeps the off-host attempt bound through replay',
-  '#382 Temporal replacement worker recovers claim and custody receipts',
-  '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
-  '#383 G5 material revision preserves the logical run and requires fresh approval',
-  '#383 G5 unrelated base movement preserves the approved revision',
-  '#383 G5 forged base refresh cannot move the publish base',
-  'F-06 G5 exported manifest denies out-of-scope workload changes',
-  'G5 worker proof is denied on an upgraded deployment before explicit commission',
-  ...[
-    'prepare binds a loopback planner settlement before critique',
-    'Owner approval rejects a revoked planner grant snapshot',
-    'restart retains an ambiguous planner reservation without a second call',
-    'rejects a different served model before candidate custody',
-    'credential and switch refusals happen before provider start',
-    'restart settles a retained authenticated planner response once',
-  ].map(name => `#331 G5 ${name}`),
-  '#374 G5 prepare grants a fresh turn to an old Goal',
-] as const;
-
-const critiqueCases = [
-  ...[
-    'closed', 'pass', 'wrong-model', 'lost', 'busy', 'grant', 'evidence', 'kill', 'objection', 'publish',
-    'deadline', 'final-grant', 'final-evidence', 'cleanup-pending', 'relay',
-  ].map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
-  '#381 G5 prepare resumes after pending, author and critic process deaths',
-  ...['long-run', 'concurrent', 'prestart-retry', 'window-expired']
-    .map(name => `#332 G5 prepare through pinned shell and durable critic fences: critic-${name}`),
-] as const;
+function policyCases(slot: string): string[] {
+  const cases = policy.roster.find(entry => entry.slot === slot)?.pilotCases;
+  if (!cases) throw new Error(`Missing protected pilot cases for ${slot}`);
+  return cases;
+}
+const dispatchPlannerCases = policyCases(temporalPilotDispatchPlannerSlot);
+const critiqueCases = policyCases(temporalPilotCritiqueSlot);
 
 export const pilotCasesBySlot = {
   [temporalPilotSlot]: [...dispatchPlannerCases, ...critiqueCases],
@@ -83,8 +61,7 @@ function observeTemporalPilot(tap: string, minimum: number, cases: readonly stri
   return { tests, directPassed, failed: 0, skipped: 0, todo: 0 };
 }
 
-export function observePilotSlot(slot: string, tap: string, minimum: number) {
-  const cases = protectedPilotCases(slot);
+export function observePilotSlot(slot: string, tap: string, minimum: number, cases = protectedPilotCases(slot)) {
   if (!cases) throw new Error('Unknown Temporal pilot slot');
   return observeTemporalPilot(tap, minimum, cases);
 }

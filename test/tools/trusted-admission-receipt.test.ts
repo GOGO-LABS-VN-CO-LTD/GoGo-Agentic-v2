@@ -214,7 +214,9 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
   for (const shard of integrationShards) {
     if (shard.kind === 'launcher') continue;
-    assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
+    const { pilotCases, ...gate } = gates.find(({ slot }) => slot === shard.name)!;
+    assert.deepEqual(pilotCases?.toSorted(), pilotNamesFor(shard.name)?.toSorted());
+    assert.deepEqual(gate, {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
       ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
@@ -363,9 +365,12 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   }
 });
 
-for (const [slot, minimum] of [['integration-postgres-a', 209], [dispatchPlannerSlot, 16]] as const) {
-  void test(`#426 verifyReceipt requires exactly ${minimum} direct passes for ${slot}`, () => {
+for (const slot of ['integration-postgres-a', dispatchPlannerSlot]) {
+  void test(`#426 verifyReceipt requires the exact roster minimum for ${slot}`, () => {
     const f = fixture();
+    const gate = f.request.roster.find(entry => entry.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    const { minimum } = gate;
     const observation = f.result.proofs.find(proof => proof.slot === slot)?.observation;
     assert.ok(observation?.kind === 'tap');
     assert.equal(observation.directPassed, minimum);

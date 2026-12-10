@@ -137,7 +137,7 @@ export function observeSuite(gate: Gate, tap: string): Observation {
   if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
   if (protectedPilotCases(gate.slot)) {
     return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
-      suiteCount: 0, suitePassed: false, ...observePilotSlot(gate.slot, tap, gate.minimum) };
+      suiteCount: 0, suitePassed: false, ...observePilotSlot(gate.slot, tap, gate.minimum, gate.pilotCases) };
   }
   const lines = tap.split(/\r?\n/);
   const summary = (field: string) => {

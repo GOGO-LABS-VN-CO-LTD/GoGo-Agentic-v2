@@ -5,11 +5,15 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash, policyPath, policySchema, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
-import { pilotSlots } from './temporal-tap-fixtures.ts';
+import { observeSuite } from '../../tools/trusted-admission/gate.ts';
+import { requireObservation } from '../../tools/trusted-admission/verify.ts';
+import { decide } from '../../tools/trusted-admission/ledger.ts';
+import { protectedPilotCases } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { critiqueSlot, pilotTap, pilotSlots } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -367,9 +371,7 @@ void test('S2 DoD 4 rejects the candidate roster and a substituted protected pol
   const inactive = inspect(dir, 'develop', base, base, base);
   write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
   const candidate = snapshot('Candidate removes most shards', base);
-  const changed = inspect(dir, 'develop', base, candidate, base);
-  assert.equal(changed.policy.roster.length, 14);
-  assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
+  assert.throws(() => inspect(dir, 'develop', base, candidate, base), /minimum/);
   const substituted = inspect(dir, 'develop', base, base, candidate);
   assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);
 });
@@ -395,4 +397,68 @@ void test('S4 docs-only scope: only root Markdown other than README, docs/adr an
     });
     assert.equal(legacy.stdout, `v2=${scope !== 'none'}\nintegration=false\n`, path);
   }
+});
+
+void test('#426 evaluates the same 210 PostgreSQL passes against the digest-bound proposal', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const slot = 'integration-postgres-a';
+  const gate = { slot, kind: 'tap', script: 'test:it:a', title: 'PostgreSQL suite', requiredCases: ['original case'] };
+  const policyFor = (minimum: number) => ({ ...protectedPolicy, roster: [protectedPolicy.roster[0], { ...gate, minimum }] });
+  write(policyPath, JSON.stringify(policyFor(209)));
+  const base = snapshot('Develop minimum 209');
+  const labels = [...gate.requiredCases];
+  while (labels.length < 210) labels.push(`case ${labels.length + 1}`);
+  const tap = [`# Subtest: ${gate.title}`, ...labels.map((name, i) => `    ok ${i + 1} - ${name}`),
+    '    1..210', `ok 1 - ${gate.title}`, '1..1', '# tests 210', '# fail 0', '# skipped 0', '# todo 0'].join('\n');
+  const evaluate = (minimum: number) => {
+    write(policyPath, JSON.stringify(policyFor(minimum)));
+    const candidate = snapshot(`Proposal ${minimum}`, base);
+    return inspect(dir, 'develop', base, candidate, base);
+  };
+  const verify = ({ policy }: ReturnType<typeof evaluate>) => {
+    const effective = policy.roster.find(entry => entry.slot === slot)!;
+    requireObservation(observeSuite(effective, tap), effective);
+  };
+  assert.throws(() => verify(evaluate(209)), /raise .*209 -> 210/);
+  const raised = evaluate(210);
+  verify(raised);
+  assert.equal(raised.evaluation.rosterDigest, rosterDigest(raised.policy.roster));
+  const { evaluation } = raised;
+  const subject = { repositoryId: 1, target: evaluation.target, candidateSha: evaluation.candidateSha };
+  const receipt = { binding: { ...evaluation, ...subject, pullRequest: 426 }, verifiedJobs: [{ jobId: 1 }],
+    controllerArtifact: { runId: 1, attempt: 1 }, executorArtifact: { runId: 2, attempt: 1 } };
+  const approvalPolicy = { version: 1, appId: 2, ownerIds: [3], approverEpoch: 1, maxTtlHours: 48, invalidateMarginMinutes: 120 };
+  const now = new Date('2026-12-10T00:00:00Z');
+  const approval = { schemaVersion: 1, type: 'approval', kind: 'ci-policy', approvalId: 'f'.repeat(32), ...subject,
+    scope: evaluation.scope, policySha: base, policyVersion: evaluation.policyVersion, policyDigest: evaluation.policyDigest,
+    proposedDigest: evaluation.proposedDigest, approvalPolicyVersion: 1, approverEpoch: 1, approverId: 3,
+    reviewedSha: subject.candidateSha, reviewRef: 'https://github.com/example/repo/pull/426', issuedAt: now.toISOString(),
+    expiresAt: '2026-12-11T00:00:00Z', supersedes: null } as const;
+  assert.equal(decide(receipt, [], approvalPolicy, subject, now).admit, false);
+  assert.equal(decide(receipt, [{ ...approval, proposedDigest: evaluation.policyDigest }], approvalPolicy, subject, now).admit, false);
+  assert.equal(decide(receipt, [approval], approvalPolicy, subject, now).admit, true);
+  assert.throws(() => evaluate(208), /minimum/);
+
+  // A branch forked before develop's raise does not propose its own policy edit.
+  write(policyPath, JSON.stringify(policyFor(209)));
+  write('src/runtime.ts', 'export {};');
+  const stale = snapshot('Runtime-only proposal', base);
+  verify(inspect(dir, 'develop', evaluation.candidateSha, stale, evaluation.candidateSha));
+});
+
+void test('#426 proposed pilot list accepts an addition and rejects loss of an existing name', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const policyFor = (pilotCases: readonly string[]) => ({ ...protectedPolicy, roster: protectedPolicy.roster.map(entry =>
+    entry.slot === critiqueSlot ? { ...entry, minimum: pilotCases.length, pilotCases } : entry) });
+  const base = snapshot('Protected pilot names');
+  const oldNames = protectedPilotCases(critiqueSlot);
+  assert.ok(oldNames?.length);
+  const names = [...oldNames, 'new pilot case'];
+  const evaluate = (pilotCases: string[]) => {
+    write(policyPath, JSON.stringify(policyFor(pilotCases)));
+    return inspect(dir, 'develop', base, snapshot('Proposed pilot list', base), base);
+  };
+  const gate = evaluate(names).policy.roster.find(entry => entry.slot === critiqueSlot)!;
+  requireObservation(observeSuite(gate, pilotTap(names)), gate);
+  assert.throws(() => evaluate(['replacement', ...names.slice(1)]), /protected pilot case/);
 });

@@ -43,12 +43,13 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
   const pilot = protectedPilotCases(gate.slot);
   let names: string[];
   if (pilot) {
+    const protectedNames = gate.pilotCases ?? pilot;
     names = topLevelNames(lines);
     report.failed = lines.filter(line => /^not ok \d+ - /.test(line) || /^ok \d+ - .* # (?:SKIP|TODO)/iu.test(line)).length;
-    report.missingRequired = pilot.filter(name => names.filter(entry => entry === name).length !== 1);
-    report.unprotectedTopLevel = names.filter(name => !pilot.includes(name));
+    report.missingRequired = protectedNames.filter(name => names.filter(entry => entry === name).length !== 1);
+    report.unprotectedTopLevel = names.filter(name => !protectedNames.includes(name));
     for (const name of report.unprotectedTopLevel) {
-      report.edits.push(`tools/trusted-admission/temporal-pilot.ts: add '${name}' to the ${gate.slot} protected list`);
+      report.edits.push(`tools/trusted-admission/policy.json: add '${name}' to the ${gate.slot} protected list`);
     }
   } else {
     const suite = directNames(lines, gate.title);

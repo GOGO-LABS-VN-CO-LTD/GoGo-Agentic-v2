@@ -55,14 +55,54 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 16
+      "minimum": 16,
+      "pilotCases": [
+        "#245 G5 approved pilot task reaches durable dispatchability",
+        "#327 production dispatch preload keeps the off-host attempt bound through replay",
+        "#382 Temporal replacement worker recovers claim and custody receipts",
+        "#384 G5 terminal policy projects abandon and cancellation through the Goal worker",
+        "#383 G5 material revision preserves the logical run and requires fresh approval",
+        "#383 G5 unrelated base movement preserves the approved revision",
+        "#383 G5 forged base refresh cannot move the publish base",
+        "F-06 G5 exported manifest denies out-of-scope workload changes",
+        "G5 worker proof is denied on an upgraded deployment before explicit commission",
+        "#331 G5 prepare binds a loopback planner settlement before critique",
+        "#331 G5 Owner approval rejects a revoked planner grant snapshot",
+        "#331 G5 restart retains an ambiguous planner reservation without a second call",
+        "#331 G5 rejects a different served model before candidate custody",
+        "#331 G5 credential and switch refusals happen before provider start",
+        "#331 G5 restart settles a retained authenticated planner response once",
+        "#374 G5 prepare grants a fresh turn to an old Goal"
+      ]
     },
     {
       "slot": "integration-temporal-pilot-critique",
       "kind": "tap",
       "script": "test:temporal-pilot-critique:it",
       "title": "Temporal G5 pilot critique",
-      "minimum": 20
+      "minimum": 20,
+      "pilotCases": [
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-closed",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-pass",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-wrong-model",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-lost",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-busy",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-grant",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-evidence",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-kill",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-objection",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-publish",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-deadline",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-final-grant",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-final-evidence",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-cleanup-pending",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-relay",
+        "#381 G5 prepare resumes after pending, author and critic process deaths",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-long-run",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-concurrent",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-prestart-retry",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired"
+      ]
     },
     {
       "slot": "integration-temporal-workflow",

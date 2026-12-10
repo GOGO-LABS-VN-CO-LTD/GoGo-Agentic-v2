@@ -5,6 +5,7 @@ import { classify } from '../ci-scope.ts';
 import { distPath } from '../inputs.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
+import { protectedPilotCases } from './temporal-pilot.ts';
 
 type Entry = { mode: string; oid: string };
 type Tree = Map<string, Entry>;
@@ -159,6 +160,28 @@ const gitEnv = {
   ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0',
 };
 
+// Only monotonic TAP expectations cross the candidate boundary. Commands, suite titles,
+// required cases, gate version and slot selection remain owned by the protected checkout.
+function effectivePolicy(active: Policy, proposed: Policy): Policy {
+  const roster = active.roster.map(gate => {
+    if (gate.kind !== 'tap') return gate;
+    const next = proposed.roster.find(entry => entry.slot === gate.slot);
+    if (next?.kind !== 'tap' || next.minimum < gate.minimum) {
+      throw new Error(`Proposed ${gate.slot} minimum must be at least ${gate.minimum}`);
+    }
+    const minimum = next.minimum;
+    const previousCases = gate.pilotCases ?? protectedPilotCases(gate.slot);
+    if (!previousCases) return { ...gate, minimum };
+    // Older policy blobs kept pilot names in protected code.
+    const pilotCases = next.pilotCases ?? (gate.pilotCases ? [] : [...previousCases]);
+    if (!previousCases.every(name => pilotCases.includes(name))) {
+      throw new Error(`Proposal removes a protected pilot case from ${gate.slot}`);
+    }
+    return { ...gate, minimum, pilotCases };
+  });
+  return { ...active, roster };
+}
+
 /** The caller resolves the protected target tip and trusted control revision before inspecting Git objects. */
 export function inspect(
   directory: string, targetName: unknown, base: unknown, candidate: unknown, control: unknown,
@@ -210,10 +233,14 @@ export function inspect(
     if (checked.toString() !== expected) throw new Error('Missing or invalid diff/policy blob');
   }
 
-  const policyEntry = treeFor(policySha).get(policyPath);
-  if (policyEntry?.mode !== '100644') throw new Error('Protected policy must be a regular Git blob');
-  const policyContent: unknown = JSON.parse(decoder.decode(git(['cat-file', 'blob', policyEntry.oid])));
-  const policy = policySchema.parse(policyContent);
+  const readPolicy = (entry: Entry | undefined) => {
+    if (entry?.mode !== '100644') throw new Error('Admission policy must be a regular Git blob');
+    return policySchema.parse(JSON.parse(decoder.decode(git(['cat-file', 'blob', entry.oid]))));
+  };
+  const activeEntry = treeFor(policySha).get(policyPath);
+  const activePolicy = readPolicy(activeEntry);
+  const policyEdit = changes.find(change => change.path === policyPath);
+  const policy = policyEdit ? effectivePolicy(activePolicy, readPolicy(policyEdit.after)) : activePolicy;
   const changedPaths = changes.map(change => change.path);
   const classified = classify(changedPaths, () => true);
   const scope = classified.integration ? 'full' : classified.v2 || !allPlainMarkdown(changes, git) ? 'v2' : 'none';

@@ -28,7 +28,8 @@ jobs:
     name: ${{ inputs.slot }}
     if: github.ref == 'refs/heads/develop'
     runs-on: blacksmith-4vcpu-ubuntu-2604
-    timeout-minutes: 30
+    # Same bounds as ci.yml: job 20 minutes, slot step 19 minutes.
+    timeout-minutes: 20
     steps:
       - name: Validate inputs
         env:
@@ -56,11 +57,17 @@ jobs:
           REF: ${{ inputs.ref }}
         run: |
           test "$(git rev-parse HEAD)" = "$REF"
+          # The slot's script comes from the trusted-admission roster, the same source the gate uses.
           script=$(node --import tsx --input-type=module -e "
+            import { readFileSync } from 'node:fs';
             import { integrationShards } from './tools/ci-shards.ts';
-            const shard = integrationShards.find(entry => entry.name === process.env.SLOT);
-            if (!shard) { console.error('unknown slot ' + process.env.SLOT); process.exit(1); }
-            process.stdout.write(shard.script);
+            import { policySchema } from './tools/trusted-admission/contract.ts';
+            const policy = policySchema.parse(JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
+            const gate = policy.roster.find(entry => entry.slot === process.env.SLOT);
+            if (!integrationShards.some(entry => entry.name === process.env.SLOT) || gate?.kind !== 'tap' || !gate.script) {
+              console.error('unknown integration slot ' + process.env.SLOT); process.exit(1);
+            }
+            process.stdout.write(gate.script);
           ")
           printf 'script=%s\n' "$script" >> "$GITHUB_OUTPUT"
       - name: Check Docker on the runner
@@ -68,16 +75,24 @@ jobs:
           docker version --format 'client={{.Client.Version}} server={{.Server.Version}}' ||
             { echo '::error::Docker daemon unreachable for the runner user'; exit 1; }
       - name: Run ${{ steps.slot.outputs.script }}
+        timeout-minutes: 19
         env:
           SCRIPT: ${{ steps.slot.outputs.script }}
           PATTERN: ${{ inputs.test_name_pattern }}
         run: |
           set -o pipefail
+          # npm appends arguments after the script's test file paths, where node reads them as more paths.
+          # NODE_OPTIONS puts the filter on every test process instead.
           if [ -n "$PATTERN" ]; then
-            npm run "$SCRIPT" -- --test-name-pattern="$PATTERN" 2>&1 | tee integration.log
+            NODE_OPTIONS="--test-name-pattern=$PATTERN" npm run "$SCRIPT" 2>&1 | tee integration.log
           else
             npm run "$SCRIPT" 2>&1 | tee integration.log
           fi
+      - name: Apply the slot gate
+        env:
+          SLOT: ${{ inputs.slot }}
+          PATTERN: ${{ inputs.test_name_pattern }}
+        run: node --import tsx tools/integration-one-gate.ts "$SLOT" integration.log "$PATTERN"
       - name: Summarise TAP result
         if: always()
         run: |

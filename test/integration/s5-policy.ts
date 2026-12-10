@@ -43,6 +43,8 @@ import type { OperationId } from '../../src/contracts/policy.ts';
 import { args, gogo, hash, isolation, model, organization, personal, planAuthority, planningMetadata, productB, tool } from '../contracts/fixtures.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
+import { ALL, criticTables, logicalPublishTables, S5_TABLE_RULES } from './s5-table-rules.ts';
+import type { Cell, Op, Privilege, Role } from './s5-table-rules.ts';
 import { fixtureBroker, fixtureDeployment, fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 
 // V2-014 S5: RLS matrix, B-principal denials, escalation write-sets, settings switch, cache revocation and the gate boundary.
@@ -53,10 +55,7 @@ export type S5Database = { admin: ConnectionPool; app: ConnectionPool; single: C
 const epoch = 1;
 const early = '2020-01-01T00:00:00Z';
 const future = '2999-01-01T00:00:00Z';
-const ALL = ['read', 'export', 'goal_read', 'command', 'jobs', 'dispatch', 'finance'] as const;
 const PURPOSES = ['command', 'planning', 'execution', 'knowledge', 'verify', 'reason', 'metering', 'owner-review'];
-type Privilege = typeof ALL[number];
-type Role = 'owner' | 'admin' | 'employee' | 'specialist' | 'service' | 'external_agent';
 type Seat = { scope: Scope; role: Role; privileges: readonly Privilege[]; channel: 'api' | 'cli' | 'worker' };
 
 // I-MTX-1 principals (design 5.2). GoGo and B Owners also seed Goals; they are matrix rows like the others.
@@ -174,10 +173,6 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
     WHERE ${where} ORDER BY operation,outcome,command_id`, params))).rows;
 }
 
-const logicalPublishTables = ['g5_logical_publish_effects', 'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches',
-  'g5_publish_absences', 'g5_publish_pull_successors', 'g5_publish_quarantines', 'g5_publish_quarantine_resolutions', 'g5_publish_adopted_receipts',
-  'g5_publish_push_readbacks', 'g5_publish_pull_readbacks'] as const;
-const criticTables = ['pilot_critic_turns', 'pilot_critique_outbox', 'pilot_critique_runs'] as const;
 const pilotSubjectTables = ['pilot_planner_turns', 'pilot_planning_envelopes', ...criticTables];
 const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 
@@ -465,105 +460,6 @@ async function seedS5(db: S5Database) {
 // insert(p, goalOwner): a valid payload (all constraints met, FK parents in the principal's scope) commits iff the principal
 //   holds one of p, and, for goalOwner, is the Owner of that scope's Goal. The same payload in another scope, and for inbox,
 //   audit and approvals the payload with only the actor or only the principal changed, is refused by RLS.
-type Op = 'select' | 'insert' | 'update' | 'delete';
-type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privilege[]; readonly roles?: readonly Role[];
-  readonly goalOwner?: true; readonly actor?: true; readonly acl?: true; readonly referenced?: true };
-type Cell = ({ readonly kind: 'none' } | Rows
-  | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
-  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
-  & { readonly serviceWorker?: true; readonly actor?: true };
-type TableRule = Readonly<Record<Op, Cell>>;
-const none: Cell = { kind: 'none' };
-const rows = (privileges: readonly Privilege[], extra: Omit<Rows, 'kind' | 'privileges'> = {}): Rows => ({ kind: 'rows', privileges, ...extra });
-const insert = (privileges: readonly Privilege[], goalOwner?: true): Cell => ({ kind: 'insert', privileges, ...(goalOwner && { goalOwner }) });
-const update = (using: readonly Privilege[], check: readonly Privilege[] = using): Cell => ({ kind: 'update', using, check });
-const rule = (select: Cell, add: Cell = none, change: Cell = none, remove: Cell = none): TableRule =>
-  ({ select, insert: add, update: change, delete: remove });
-const command = insert(['command']);
-const ownerOnly = insert(['command'], true);
-const acl = rule(rows(['read'], { acl: true }));
-const goalReaders = rows(['goal_read', 'command', 'dispatch']);
-const workers = rows(['command', 'dispatch']);
-const schedulerRead = { ...rows(['dispatch']), serviceWorker: true } as const;
-const schedulerInsert = { ...insert(['dispatch']), serviceWorker: true } as const;
-const schedulerUpdate = { ...update(['dispatch']), serviceWorker: true } as const;
-export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
-  action_intents: rule(workers, command), approvals: rule(goalReaders, ownerOnly),
-  artifact_documents: acl, artifacts: acl, audit: rule(rows(['goal_read', 'command']), command),
-  benchmark_records: rule(rows(['command']), command), brain_turn_records: rule(rows(['command', 'goal_read']), command),
-  brain_turn_snapshots: rule(rows(['command', 'goal_read']), command),
-  // D2 exposes only gated functions to v2_app. No principal has direct table access, including for audit.
-  brain_first_issuance_inventory: rule(none), brain_inventory_receipts: rule(none), brain_forward_claims: rule(none), brain_jwt_issuances: rule(none),
-  brain_read_receipt_bindings: rule(none), brain_read_service_logins: rule(none),
-  brain_read_tickets: rule(none), brain_read_worker_logins: rule(none), brain_ticket_consumptions: rule(none),
-  brain_registry_denials: rule(none), brain_registry_native_revocations: rule(none),
-  brain_registry_recovery_receipts: rule(none),
-  brain_principal_credentials: rule(rows([])), brain_provider_events: rule(rows([])),
-  brain_route_generations: rule(rows([])), brain_source_registrations: rule(rows([])),
-  budget_accounts: rule(none), budget_window_bindings: rule(rows(['command'])), pilot_window_owners: rule(none),
-  brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
-  delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
-  denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
-  effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
-  findings: rule(goalReaders, command), g3_reservations: rule(workers),
-  // Publication evidence is read-only to v2_app. The matrix binds command purpose.
-  ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]))])),
-  g5_publish_adoption_proofs: rule(rows(['dispatch'])),
-  g5_abandon_decisions: rule(none),
-  g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
-  g5_readback_attestations: rule(schedulerRead),
-  // The named pilot logins are outside the v2_app principal matrix.
-  g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
-  // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
-  goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
-  goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
-  goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
-  grant_epochs: rule(none), grants: rule(none), identity_bindings: rule(none),
-  inbox: rule(rows(['command'], { actor: true }), command), leases: rule(goalReaders, command, update(['command', 'dispatch'], ['command'])),
-  memberships: rule(none), memory_identities: rule(none), memory_versions: acl,
-  outbox: rule(rows(['command', 'jobs', 'dispatch']), command, update(['jobs'])),
-  owner_question_answers: rule(rows(['command'])), owner_replan_requests: rule(rows(['command']), ownerOnly),
-  owner_review_responses: rule(rows(['command']), ownerOnly), owner_reviews: rule(rows(['command']), ownerOnly),
-  owner_run_requirements: rule(rows(['command']), ownerOnly), plan_critique_drafts: rule(workers), plan_critique_entries: rule(workers),
-  pilot_critique_runs: rule({ ...schedulerRead, actor: true }, schedulerInsert),
-  pilot_critic_turns: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
-  pilot_critique_outbox: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
-  pilot_planning_envelopes: rule({ ...schedulerRead, actor: true }, schedulerInsert),
-  pilot_planner_turns: rule({ ...schedulerRead, actor: true }, schedulerInsert, { ...schedulerUpdate, actor: true }),
-  plan_tasks: rule(goalReaders, command), plan_versions: rule(goalReaders, command),
-  policy_decisions: rule(rows(['goal_read'], { roles: ['owner', 'admin'] })),
-  // reasoning_content is readable only under a non-control purpose; the matrix binds purpose 'command'.
-  reasoning_content: rule(rows([]), command), reasoning_legacy_content: rule(none),
-  reasoning_notices: rule(rows(['command', 'jobs']), command, update(['command'])),
-  reasoning_requests: rule(workers), reasoning_retries: rule(workers),
-  // A seeded reasoning turn references the segment: the reachable DELETE is refused by that FK (23503).
-  reasoning_segments: rule(workers, command, update(['command']), rows(['command'], { referenced: true })),
-  reasoning_turns: rule(workers, command), reasoning_windows: rule(workers), recovery_gate: rule(none),
-  replan_decisions: rule(goalReaders, command), replan_resolutions: rule(rows(['command']), ownerOnly),
-  replan_triggers: rule(workers, command),
-  request_bindings: rule(rows(['command', 'goal_read']), ownerOnly),
-  request_revisions: rule(rows(['command'], { goalOwner: true }), ownerOnly),
-  // The matrix binds command purpose, outside an authorized checkpoint read.
-  run_checkpoints: rule(rows([]), insert([])), run_checkpoint_outbox: rule(rows([]), insert([])),
-  // 0068 grants v2_app nothing on the edge table: definer functions read it as v2_policy inside the selected scope,
-  // and only v2.record_run_renewal writes it for the pinned control login.
-  run_renewals: rule(none),
-  // A command-purpose session cannot read or append a dispatch succession.
-  scheduler_claim_successions: rule(rows([]), insert([])),
-  scheduler_claims: rule(schedulerRead, schedulerInsert), scheduler_turns: rule(schedulerRead, schedulerInsert, schedulerUpdate),
-  scopes: rule(none), skill_versions: rule(workers), source_acl: rule(none), sources: acl,
-  task_fences: rule(goalReaders, command), tool_enablement: rule(workers), tool_manifests: rule(workers),
-  // Matrix sessions have no Telegram channel or bot binding, so RLS filters every granted operation.
-  telegram_bindings: rule(rows([])),
-  telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([])),
-  // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
-  telegram_poll_resets: rule(none),
-  usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
-  usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
-  v1_import_history: rule(rows(['goal_read', 'command'])),
-  v1_import_manifest_pins: rule(none),
-  workflow_steps: rule(workers, command),
-};
 
 const OPS: readonly Op[] = ['select', 'insert', 'update', 'delete'];
 type Observed = { code: string; own?: number; foreign?: number };
@@ -781,6 +677,18 @@ async function matrixCase(f: Fixture, t: TestContext) {
     'v2 tables with no I-MTX-1 expectation');
   assert.deepEqual(Object.keys(S5_TABLE_RULES).filter(name => !tables.some(table => table.name === name)), [],
     'I-MTX-1 expectations for missing tables');
+  // Issue #425 catalog invariants (additive; the cells below stay authored, never derived from these):
+  // a table v2_app can touch at all is RLS-enabled and FORCE RLS, and no v2 table grants anything to PUBLIC.
+  const catalog = await withConnection(db.admin, sql => sql.query(`SELECT c.relname AS name,
+      c.relrowsecurity AND c.relforcerowsecurity AS forced,
+      has_table_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE,DELETE')
+        OR has_any_column_privilege('v2_app', c.oid, 'SELECT,INSERT,UPDATE') AS app_reachable,
+      EXISTS (SELECT 1 FROM aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a WHERE a.grantee = 0) AS public_grant
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='v2' AND c.relkind IN ('r','p') ORDER BY 1`));
+  const catalogRows = catalog.rows as { name: string; forced: boolean; app_reachable: boolean; public_grant: boolean }[];
+  assert.deepEqual(catalogRows.filter(row => row.app_reachable && !row.forced).map(row => row.name), [],
+    'v2 tables reachable by v2_app without RLS and FORCE RLS');
+  assert.deepEqual(catalogRows.filter(row => row.public_grant).map(row => row.name), [], 'v2 tables with a PUBLIC grant');
   // Assert the complete column grants, including columns omitted by the normal INSERT probe.
   const grants = await withConnection(db.admin, sql => sql.query(`SELECT table_name, privilege_type,
       array_agg(column_name::text ORDER BY ordinal_position) AS columns

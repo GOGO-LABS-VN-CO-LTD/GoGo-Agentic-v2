@@ -5,6 +5,8 @@ export const critiqueSlot = 'integration-temporal-pilot-critique';
 export const dispatchPlannerNames = [
   '#245 G5 approved pilot task reaches durable dispatchability',
   '#327 production dispatch preload keeps the off-host attempt bound through replay',
+  '#339 G5 B waits for the 0060 completion commit of A',
+  '#339 production planner and critique dispatch A before leasing B',
   '#382 Temporal replacement worker recovers claim and custody receipts',
   '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
   '#383 G5 material revision preserves the logical run and requires fresh approval',

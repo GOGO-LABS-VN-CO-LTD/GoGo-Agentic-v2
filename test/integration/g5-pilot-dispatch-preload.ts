@@ -4,6 +4,7 @@ import { isMainThread } from 'node:worker_threads';
 if (isMainThread) {
   const configFile = process.env.G5_TEST_PLANNER_CONFIG;
   const fixture = process.env.G5_TEST_DISPATCH_FIXTURE;
+  if (process.env.G5_TEST_DISPATCH_READBACK === '1') await import('./fixtures/g5-preload-driver.ts');
   const { pilotPlannerModuleAvailable, setupChild } = await import('./g5-pilot-dispatch.ts');
   if (configFile && await pilotPlannerModuleAvailable()) {
     const { appendFile, readFile } = await import('node:fs/promises');
@@ -159,6 +160,10 @@ if (isMainThread) {
           }
           return process.env.G5_TEST_PLANNER_CLOSED !== '1';
         },
+        ...(host.brief.profile && { async executionReady(plan: import('../../src/contracts/domain.ts').PlanVersion) {
+          const route = await host.readExecutionRoute?.(plan);
+          return !route ? 'blocked' : route.busy ? 'queued' : 'eligible';
+        } }),
         ...(critic && { critic }),
         effectiveConfig: () => Promise.resolve({ policy: config.policyDigest, route: loopback?.href ?? openRouterEndpoint }),
       }, async () => {

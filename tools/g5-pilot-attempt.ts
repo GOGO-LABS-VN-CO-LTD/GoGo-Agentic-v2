@@ -37,6 +37,7 @@ import type { PilotIdentity } from './g5-pilot-dispatch.ts';
 import { permitted, PilotBlocked, pilotTarget, requirePilot } from './g5-pilot-dispatch.ts';
 
 export type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { matchesPilotLeaseEpoch, pilotTaskGraph, pilotWriteKey } from '../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotAttemptPorts } from '../src/entry/g5-pilot-dispatch-config.ts';
 export type ControlReadback = NonNullable<PilotAttemptPorts['readRemote']>;
 
@@ -247,14 +248,17 @@ function bindingFor(manifest: G5Manifest) {
   });
 }
 
-export async function exportAttempt(settings: Settings, manifest: G5Manifest, ensureBinding: () => Promise<void>) {
-  const { path, claimRequestId } = manifest.request;
-  const { directory, manifestFile, requestFile } = paths(settings, path.scope, claimRequestId);
+export async function exportAttempt(settings: Settings, scope: Scope, requestId: string,
+  buildManifest: (stored: G5Manifest | undefined) => Promise<G5Manifest>, ensureBinding: (manifest: G5Manifest) => Promise<void>) {
+  const { directory, manifestFile, requestFile } = paths(settings, scope, requestId);
   await checkPaths(settings, directory, true);
   return withAttemptLock(directory, async () => {
+    const raw = await readOptionalJson(manifestFile);
+    const stored = raw === undefined ? undefined : G5ManifestSchema.parse(raw);
+    const manifest = await buildManifest(stored);
     await writeOnce(directory, manifestFile, manifest);
     requirePilot(canonicalDigest(G5ManifestSchema.parse(await readJson(manifestFile))) === canonicalDigest(manifest), 'attempt_manifest_binding');
-    await ensureBinding();
+    await ensureBinding(manifest);
     const worktree = ensureLinkedWorktree(settings.repository, manifest.workspace, bindingFor(manifest));
     await writeOnce(directory, requestFile, manifest.request);
     requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(requestFile))) === canonicalDigest(manifest.request),
@@ -352,12 +356,16 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
       return readManifest(directory);
     });
     const request = manifest.request;
+    const { taskId } = request.path;
+    const initialPlan = samePlan(request.path, path);
+    const task = initialPlan ? pilotTaskGraph(settings.profile).find(task => task.taskId === taskId) : undefined;
     const ids = attemptIds({ scope: path.scope, requestId: request.claimRequestId });
     const requestDigest = canonicalDigest(request);
     requirePilot(id.safeParse(input.attemptId).success && digest.safeParse(input.requestDigest).success
       && input.attemptId === ids.attemptId && input.requestDigest === requestDigest
       && sameGoal(request.path, path) && request.path.executionRunId === ids.executionRunId
-      && (!samePlan(request.path, path) || request.path.taskId === 'g5-proof')
+      && (!initialPlan || Boolean(task))
+      && (!initialPlan || !settings.profile || request.write?.key === pilotWriteKey(path, taskId))
       && request.attemptId === ids.attemptId && request.leaseId === ids.leaseId
       && request.invocationId === ids.invocationId && request.reservationId === ids.reservationId
       && manifest.queueId === attempt.queueId && sameSubject(manifest.subject, config.identities.worker.subject),
@@ -374,15 +382,20 @@ export async function cancelAttempt(config: PilotConfig, settings: Settings, pat
       });
       requirePilot(policy.grant, 'cancel_control_grant');
       requirePilot((await cancellation.lockGoal(sql, true)).rowCount === 1, 'cancel_goal_binding');
-      const claim = await sql.query(`SELECT to_jsonb(s)->>'successor_lease_epoch' AS successor_lease_epoch
+      const claim = await sql.query(`SELECT to_jsonb(s)->>'successor_lease_epoch' AS successor_lease_epoch,
+          c.lease_epoch,c.request_digest
         FROM v2.scheduler_claims c LEFT JOIN v2.scheduler_claim_successions s
           ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.request_id)=
             (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)
         WHERE (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.plan_digest,c.scope_epoch,c.approval_id,c.request_id)=($1,$2,$3,$4,$5,$6,$7,$8)`,
       [scopeKey(path.scope), path.goalId, request.path.planId, request.path.taskId, request.planDigest, request.scopeEpoch,
         request.approvalId, claimRequestId]);
-      requirePilot(claim.rowCount === 1 && request.leaseEpoch === Number(claim.rows[0]?.successor_lease_epoch ?? attempt.leaseEpoch)
-        && await checkExecutionBinding(sql, manifest), 'cancel_claim_binding');
+      const row = claim.rows[0];
+      const currentEpoch = row?.successor_lease_epoch != null || !task?.dependencies.length
+        ? request.leaseEpoch === Number(row?.successor_lease_epoch ?? attempt.leaseEpoch)
+        : matchesPilotLeaseEpoch(attempt.leaseEpoch, request.leaseEpoch, task)
+          && (row?.lease_epoch == null || (request.leaseEpoch === Number(row.lease_epoch) && requestDigest === row.request_digest));
+      requirePilot(claim.rowCount === 1 && currentEpoch && await checkExecutionBinding(sql, manifest), 'cancel_claim_binding');
       return cancellation.record(sql, claimRequestId, correlationId, policy.grant);
     });
   } catch (error) {

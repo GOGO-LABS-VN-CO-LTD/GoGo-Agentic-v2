@@ -42,9 +42,10 @@ import { goalEdges } from '../src/temporal/workflows/goal-edges.ts';
 import { WORKFLOW_TYPE } from '../src/temporal/workflows/protocol.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
-import { pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
+import { matchesPilotChecks, matchesPilotTasks, pilotBriefEvidence, pilotProofAcceptance, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import type { G5Manifest } from '../src/entry/g5-attempt-contracts.ts';
+import { assertPilotWindowHint, matchesPilotLeaseEpoch, permitted, PilotBlocked, pilotDispatchBinding, pilotTarget, pilotTaskGraph, pilotWriteKey, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
 const pilotAttemptSchema = z.strictObject({
@@ -56,7 +57,7 @@ const pilotAttemptSchema = z.strictObject({
 
 const maxBuilderGrantLifetimeMs = 24 * 60 * 60_000;
 export const pilotDispatchSchema = z.strictObject({
-  runId: id, createdAt: timestamp, grantExpiresAt: timestamp, namespace: id, agentId: id,
+  runId: id, profile: z.literal('two-task').optional(), createdAt: timestamp, grantExpiresAt: timestamp, namespace: id, agentId: id,
   approvalCapabilityId: id, repository: z.string().min(1), tenantRoot: z.string().min(1), worktreeRoot: z.string().min(1),
   credentialRef: id, baseSha: z.string().regex(/^[0-9a-f]{40}$/u), attempt: pilotAttemptSchema.optional(),
 }).refine(({ createdAt, grantExpiresAt }) => {
@@ -251,6 +252,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     runId: settings.runId, content: settings.runId + '\n', file: 'g5-proof.txt',
     baseSha: settings.baseSha, createdAt: settings.createdAt, expiresAt: settings.grantExpiresAt,
     owner: Object.freeze({ ...config.identities.owner.subject }),
+    ...(settings.profile && { profile: settings.profile }),
     repositoryId: (await permitted('sandbox_workspace', () =>
       Promise.resolve(inspectRepository(settings.repository, 'refs/heads/main')))).repositoryId,
   }) : undefined;
@@ -482,20 +484,40 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   const file = 'g5-proof.txt';
   const defaultWrite = { key: path.goalId, baseSha: settings.baseSha, baseRef: 'refs/heads/main', file };
+  const graph = pilotTaskGraph(settings.profile);
+  const writeFor = (taskId: string) => ({ ...defaultWrite, key: pilotWriteKey(rootPath, taskId) });
   let write = defaultWrite;
   let workspace = await permitted('sandbox_workspace', () => Promise.resolve(workspaceEntry({
     scope: config.scope, repository: settings.repository, ref: write.baseRef, tenantRoot: settings.tenantRoot,
     worktreeRoot: settings.worktreeRoot, credentialRef: settings.credentialRef, allowedPaths: [file],
   })));
   const repositoryId = workspace.repositoryId;
-  let taskPath = { ...path, taskId: 'g5-proof' };
+  let taskPath = { ...path, taskId: graph[0]!.taskId };
   const repositoryGrant = makeGrant('dispatch', 'repository', repositoryId);
   const builderGrants = [agentGrant, repositoryGrant];
-  const actions = builderGrants.map(grant => ({
+  const actionsFor = (taskWrite: typeof write) => builderGrants.map(grant => ({
     capability: grant.capability, grant: grantRef(grant), tool: null,
-    argumentsDigest: grant.capability.action === 'dispatch' ? sandboxPublishArguments(write, pilotTarget.repositoryId)
-      : canonicalDigest({ write, agentId: settings.agentId }),
+    argumentsDigest: grant.capability.action === 'dispatch' ? sandboxPublishArguments(taskWrite, pilotTarget.repositoryId)
+      : canonicalDigest({ write: taskWrite, agentId: settings.agentId }),
   }));
+  const commandId = 'verify-file';
+  const dodId = 'proof-file';
+  const tasks: PlanTask[] = graph.map(({ taskId, dependencies }, index) => ({
+    version: 1, path: { ...path, taskId }, title: index === 0 ? 'Write g5-proof.txt' : 'Write g5-proof.txt after A',
+    repositoryId, baseRevision: write.baseSha, risk: 'low', dependencies, allowedPaths: [file],
+    commands: [{ commandId, argv: ['test', '-s', file] }], evidence: [], allowedActions: actionsFor(writeFor(taskId)),
+    dod: [{ version: 1, dodId, assertion: 'The only change is g5-proof.txt with the run ID',
+      verificationCheckId: commandId, evidenceRequired: true }],
+  }));
+  const [task, dependentTask] = tasks;
+  const acceptance = brief ? [{ assertionId: pilotProofAcceptance, evidence: pilotBriefEvidence(path, brief).evidence.ref }] : [];
+  const checksFor = (owner: PilotBrief['owner']) => tasks.map(({ path: { taskId } }) => ({
+    taskId, bindings: [{ dodId, commandId, owner, environmentId: config.environmentId, acceptance }],
+  }));
+  const matchesBrief = (plan: PlanVersion) => !brief || (
+    matchesPilotChecks(plan.planning.checks, checksFor(brief.owner))
+    && acceptance.every(({ evidence }) => plan.evidence.some(ref => canonicalDigest(ref) === canonicalDigest(evidence)))
+  );
   const info = { path, taskPath, write, repositoryId, target: pilotTarget, builderGrants: builderGrants.map(grantRef) };
   const fields = (kind: string, expectedRevision: number) => {
     const commandId = canonicalDigest({ path, kind });
@@ -529,15 +551,17 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       return plan;
     }
     const task = plan?.tasks[0];
-    requirePilot(plan && task && samePlan(plan.path, path) && plan.tasks.length === 1 && sameTask(task.path, taskPath)
-      && plan.risk === 'low' && task.risk === 'low' && task.dependencies.length === 0
+    const taskBinding = dependentTask ? plan && matchesPilotTasks(plan.tasks, tasks) && matchesBrief(plan)
+      : plan?.tasks.length === 1 && task && sameTask(task.path, taskPath) && task.risk === 'low' && task.dependencies.length === 0
+        && task.repositoryId === repositoryId && task.baseRevision === defaultWrite.baseSha
+        && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
+        && canonicalDigest(task.allowedActions.map(canonicalDigest).sort()) === canonicalDigest(actionsFor(defaultWrite).map(canonicalDigest).sort());
+    requirePilot(plan && taskBinding && samePlan(plan.path, path)
+      && plan.risk === 'low'
       && plan.scopeEpoch === principal.context.scopeEpoch
       && plan.approvalCapabilityId === settings.approvalCapabilityId
       && sameSubject(plan.requestedBy, config.identities.worker.subject)
       && !plan.planning.parent && !plan.planning.replan
-      && task.repositoryId === repositoryId && task.baseRevision === defaultWrite.baseSha
-      && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
-      && canonicalDigest(task.allowedActions.map(canonicalDigest).sort()) === canonicalDigest(actions.map(canonicalDigest).sort())
       && plan.planning.repositories.length === 1
       && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId)
       && (!(attemptVerb || usesDeployment) || plan.planning.repositories[0].repositoryId === repositoryId),
@@ -562,7 +586,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
 
   function taskWrite(task: PlanTask) {
     const file = task.allowedPaths[0]!;
-    const key = file === defaultWrite.file && task.path.taskId === 'g5-proof' ? defaultWrite.key
+    const key = dependentTask && samePlan(task.path, rootPath) ? pilotWriteKey(task.path, task.path.taskId)
+      : file === defaultWrite.file && task.path.taskId === 'g5-proof' ? defaultWrite.key
       : canonicalDigest({ goal: goalPath, taskId: task.path.taskId, file });
     return { ...defaultWrite, key, baseSha: task.baseRevision, file };
   }
@@ -665,20 +690,45 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       }
     }
     const queue = { path, planDigest: exactDigest, scopeEpoch: assertedEpoch };
-    const legacyReceiptGoalId = readback && requestId === canonicalDigest({ queue, taskPath }) ? path.goalId : undefined;
+    const profileClaim = dependentTask && samePlan(path, rootPath) ? await db.run(context, dispatchRead, async sql => {
+      const { rows: [claim] } = await sql.query(`SELECT task_id,approval_id,lease_epoch,request_digest
+        FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id,request_id,plan_digest,scope_epoch)=($1,$2,$3,$4,$5,$6)`,
+      [...goalKey(path), path.planId, requestId, exactDigest, assertedEpoch]);
+      return claim;
+    }) : undefined;
+    const profileTask = profileClaim && tasks.find(task => task.path.taskId === profileClaim.task_id);
+    if (dependentTask && samePlan(path, rootPath)) {
+      requirePilot(profileTask, readback ? 'receipt_scheduler_claim' : 'scheduler_admit');
+      taskPath = profileTask.path;
+      write = { ...write, key: pilotWriteKey(path, taskPath.taskId) };
+    }
+    const legacyReceiptGoalId = readback && !dependentTask && requestId === canonicalDigest({ queue, taskPath }) ? path.goalId : undefined;
     const succession = await db.run(context, dispatchRead, sql => readClaimSuccession(sql, taskPath, requestId, 'successor'));
-    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string, legacy = false) => {
+    const expectedEpoch = succession?.leaseEpoch ?? attempt.leaseEpoch;
+    const dependent = Boolean(profileTask?.dependencies.length);
+    const buildManifest = (approvalId: string, approvalGrantPolicyVersion: string, leaseEpoch = expectedEpoch, legacy = false) => {
+      requirePilot(succession || !profileTask || matchesPilotLeaseEpoch(attempt.leaseEpoch, leaseEpoch, profileTask),
+        'attempt_manifest_binding');
       const { executionRunId, ...identifiers } = attemptIds(legacy ? { task: taskPath } : { scope: path.scope, requestId });
       return G5ManifestSchema.parse({
         request: { version: 2, path: { ...taskPath, executionRunId }, ...identifiers, provider: 'codex', role: 'builder',
           operation: 'start', planDigest: exactDigest, scopeEpoch: assertedEpoch, approvalId, claimRequestId: requestId,
           sessionId: context.sessionId,
-          repositoryId, worktreeId: workspace.worktreeId, leaseEpoch: succession?.leaseEpoch ?? attempt.leaseEpoch, write },
+          repositoryId, worktreeId: workspace.worktreeId, leaseEpoch, write },
         workspace: { ...workspace, baseOid: write.baseSha },
         subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
         queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
         prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to ' + write.file + '. Do not modify other files.',
       });
+    };
+    const boundEpoch = (manifest: G5Manifest) => {
+      if (!dependent || succession) return expectedEpoch;
+      const { leaseEpoch } = manifest.request;
+      if (profileClaim?.lease_epoch != null) {
+        requirePilot(leaseEpoch === Number(profileClaim.lease_epoch)
+          && canonicalDigest(manifest.request) === profileClaim.request_digest, 'attempt_manifest_binding');
+      }
+      return leaseEpoch;
     };
     if (handover) {
       return permitted('claim_handover', () => db.run(context, dispatchRead, async sql => {
@@ -714,7 +764,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     if (previous) {
       if (readback && previous.request.write) write = { ...write, baseSha: previous.request.write.baseSha };
       requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
-        config.rolePolicy.policyId, stored.legacy)), 'attempt_manifest_binding');
+        config.rolePolicy.policyId, boundEpoch(previous), stored.legacy)), 'attempt_manifest_binding');
       if (readback) {
         const boundReadback = <T>(read: (sql: Sql) => Promise<T>) => permitted('attempt_receipt', () =>
           db.run(context, executionRead, async sql => {
@@ -762,10 +812,10 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     }
 
     const plan = requirePlan((await read(principal)).plan);
-    requirePilot(planDigest(plan) === exactDigest, 'pilot_queue_binding');
+    requirePilot(planDigest(plan) === exactDigest && plan.tasks.some(task => sameTask(task.path, taskPath)), 'pilot_queue_binding');
     await requireCurrentBase(plan);
     const approval = await db.run(context, dispatchRead, sql => latestPlanDecision(sql, path));
-    requirePilot(approval?.decision === 'approve', 'owner_approval');
+    requirePilot(approval?.decision === 'approve' && (!profileClaim || profileClaim.approval_id === approval.approvalId), 'owner_approval');
     const grant = await ownerGrant();
     requirePilot(grant.policyVersion === config.rolePolicy.policyId, 'owner_approval_binding');
     const checkAttemptGrants = (sql: Sql) => permitted('attempt_live_grants', async () => {
@@ -783,14 +833,27 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       await db.run(context, dispatchRead, checkAttemptGrants);
       throw new PilotBlocked('scheduler_admit');
     }
-    const manifest = buildManifest(approval.approvalId, grant.policyVersion);
-    const bound = () => db.run(context, dispatchRead, sql => checkExecutionBinding(sql, manifest));
-    if (verb === 'export') return permitted('attempt_export', () => exportAttempt(settings, manifest, async () => {
-      if (!await bound() && runtime.attempt?.provision) await runtime.attempt.provision(isolationFor(manifest));
-      requirePilot(await bound(), 'execution_binding');
+    const bound = (manifest: G5Manifest) => db.run(context, dispatchRead, sql => checkExecutionBinding(sql, manifest));
+    if (verb === 'export') return permitted('attempt_export', () => exportAttempt(settings, path.scope, requestId, async stored => {
+      let epoch = expectedEpoch;
+      if (stored) epoch = boundEpoch(stored);
+      else if (dependent && !succession) {
+        requirePilot(profileClaim?.lease_epoch == null, 'attempt_manifest_binding');
+        // Released leases still contribute to the worktree epoch.
+        const { rows: [history] } = await db.run(context, dispatchRead, sql => sql.query(
+          'SELECT COALESCE(MAX(epoch),0)::text AS epoch FROM v2.leases WHERE scope_id=$1 AND worktree_id=$2',
+          [scopeKey(path.scope), workspace.worktreeId]));
+        epoch = revision.parse(Math.max(epoch, Number(history!.epoch)) + 1);
+      }
+      return buildManifest(approval.approvalId, grant.policyVersion, epoch);
+    }, async manifest => {
+      if (!await bound(manifest) && runtime.attempt?.provision) await runtime.attempt.provision(isolationFor(manifest));
+      requirePilot(await bound(manifest), 'execution_binding');
       requirePilot(await admit(), 'scheduler_admit');
     }));
-    requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(), 'attempt_manifest_binding');
+    requirePilot(previous, 'attempt_manifest_binding');
+    const manifest = buildManifest(approval.approvalId, grant.policyVersion, boundEpoch(previous));
+    requirePilot(canonicalDigest(previous) === canonicalDigest(manifest) && await bound(manifest), 'attempt_manifest_binding');
     if (verb === 'attest-import') {
       requirePilot(args[5] === '--in' && args[6], 'attempt_attest_usage');
       const input = args[6];
@@ -919,12 +982,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     requirePilot(workspace.baseOid === defaultWrite.baseSha, 'sandbox_base_moved');
     if (usesDeployment) requirePilot(brief && sameSubject(brief.owner, reviewer.context.principal.subject)
       && brief.baseSha === write.baseSha && brief.repositoryId === repositoryId && brief.file === file, 'pilot_brief');
-    const acceptance = brief ? [{ assertionId: pilotProofAcceptance, evidence: pilotBriefEvidence(path, brief).evidence.ref }] : [];
-    const commandId = 'verify-file';
-    const dodId = 'proof-file';
-    const checks = [{ taskId: taskPath.taskId, bindings: [{
-      dodId, commandId, owner: brief?.owner ?? builder.context.principal.subject, environmentId: config.environmentId, acceptance,
-    }] }];
+    const checks = checksFor(brief?.owner ?? builder.context.principal.subject);
     const check = async (who: Identity, operation: OperationId, resource: Resource, purpose: string) => {
       const request = await ingressRequest(policy, who.context, operation, resource, purpose);
       await permitted(operation, () => db.run(who.context, { purpose, action: 'read' }, sql =>
@@ -956,8 +1014,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       requirePlan(plan);
       if (!brief) return;
       const task = plan.tasks[0]!;
-      requirePilot(canonicalDigest(plan.planning.checks) === canonicalDigest(checks)
-        && acceptance.every(({ evidence }) => plan.evidence.some(ref => canonicalDigest(ref) === canonicalDigest(evidence)))
+      requirePilot(matchesBrief(plan)
         && task.dod.length === 1 && task.commands.length === 1, 'pilot_plan_binding');
     };
     if (existing?.plan) requirePreparePlan(existing.plan);
@@ -1000,15 +1057,11 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       : (await ingress.submit(reviewer.context, { ...fields('create', 0), kind: 'create_goal',
         request: { requestNamespace: pilotRequestNamespace, requestId: settings!.runId, requestRevision: 1 },
         goal: { version: 1, path: goalPath, owner: brief?.owner ?? reviewer.context.principal.subject, environmentId: config.environmentId,
-          phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: 'Write one G5 proof file', createdAt: settings!.createdAt } })).event;
+          phase: 'intake', workflowSequence: 0, projectionLag: 0, objective: dependentTask ? 'Write the G5 proof in dependency order A then B' : 'Write one G5 proof file',
+          createdAt: settings!.createdAt } })).event;
     if (existing) await ingress.wake(reviewer.context, created.path, true);
     let plan = existing?.plan;
     if (!plan) {
-      const task: PlanTask = { version: 1, path: taskPath, title: 'Write g5-proof.txt', repositoryId,
-        baseRevision: write.baseSha, risk: 'low', dependencies: [], allowedPaths: [file],
-        commands: [{ commandId, argv: ['test', '-s', file] }], evidence: [], allowedActions: actions,
-        dod: [{ version: 1, dodId, assertion: 'The only change is g5-proof.txt with the run ID',
-          verificationCheckId: commandId, evidenceRequired: true }] };
       const digests = await permitted('plan_authority', () => authority.resolvePlanDigests(builder.context, path));
       const { review, ...planDigests } = digests;
       if (brief) requirePilot(review?.requirements?.acceptance?.includes(pilotProofAcceptance)
@@ -1018,7 +1071,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         revision, signal,
         workflowFence: pilotPlanningFence(client, created, config.environmentId),
         envelope: {
-          task, installationId: String(pilotTarget.installationId),
+          task: task!, ...(dependentTask && { dependentTask }), installationId: String(pilotTarget.installationId),
           plan: { ...planDigests, path, revision: revision + 1, scopeEpoch: builder.context.scopeEpoch,
             requestedBy: builder.context.principal.subject, risk: 'low', approvalCapabilityId: settings!.approvalCapabilityId },
           checks: structuredClone(checks),
@@ -1327,7 +1380,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       requirePilot('confirmationDigest' in card && card.confirmationDigest === planDigest(plan), 'pilot_review_binding');
       const buttons = card.buttons.map(({ kind, label, optionId }) => ({ kind, label, ...(optionId && { optionId }) }));
       const review = { ...card, buttons, ...info, path, taskPath: plan.tasks[0]!.path, planDigest: card.confirmationDigest,
-        scopeEpoch: plan.scopeEpoch, task: plan.tasks[0], ...(plan.planning.replan && { tasks: plan.tasks }) };
+        scopeEpoch: plan.scopeEpoch, task: plan.tasks[0], ...((dependentTask || plan.planning.replan) && { tasks: plan.tasks }) };
       if (!runApprovalId) return review;
       requirePilot(buttons.some(({ kind }) => kind === 'run'), 'pilot_run_card_unavailable');
       return { status: 'signature_required', approvalId: runApprovalId, card: review };

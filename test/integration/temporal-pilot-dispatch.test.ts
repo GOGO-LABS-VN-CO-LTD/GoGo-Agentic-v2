@@ -2,12 +2,23 @@ import { test } from 'node:test';
 import { g5PilotAdmissionCase, g5PilotDispatchCase, g5PilotLegacyRequestCase } from './g5-pilot-dispatch.ts';
 
 void test('#245 G5 approved pilot task reaches durable dispatchability', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotLegacyRequestCase(t));
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
+}, async t => {
+  await t.test('single-task pilot', { timeout: 240_000 }, st => g5PilotDispatchCase(st));
+  await t.test('pre-upgrade request identity', { timeout: 240_000 }, st => g5PilotLegacyRequestCase(st));
+});
 
 void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
+
+void test('#339 G5 B waits for the 0060 completion commit of A', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false, undefined, undefined, true));
+
+void test('#339 production planner and critique dispatch A before leasing B', {
+  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 420_000,
+}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-pass', undefined, false, undefined, undefined, true));
 
 void test('#382 Temporal replacement worker recovers claim and custody receipts', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,

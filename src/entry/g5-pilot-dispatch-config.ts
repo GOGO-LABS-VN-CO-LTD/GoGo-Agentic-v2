@@ -27,8 +27,23 @@ export type PilotPlanRequest = {
   workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
   successor?: PlanVersion;
 };
+export type PilotProfile = 'two-task';
+
+export function pilotTaskGraph(profile?: PilotProfile) {
+  const a = { taskId: 'g5-proof', dependencies: [] as string[] };
+  return profile === 'two-task' ? [a, { taskId: 'g5-proof-b', dependencies: [a.taskId] }] : [a];
+}
+
+export function matchesPilotLeaseEpoch(initial: number, epoch: number, task: { dependencies: readonly string[] }) {
+  return task.dependencies.length ? epoch > initial : epoch === initial;
+}
+
+export function pilotWriteKey(path: PlanPath, taskId: string) {
+  return taskId === 'g5-proof' ? path.goalId : canonicalDigest({ path, taskId });
+}
+
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;
-  file: 'g5-proof.txt'; createdAt: string; expiresAt: string; owner: TenantContext['principal']['subject'] }>;
+  file: 'g5-proof.txt'; profile?: PilotProfile; createdAt: string; expiresAt: string; owner: TenantContext['principal']['subject'] }>;
 
 export type PilotAttemptPorts = {
   provision?: (isolation: z.infer<typeof ExecutionIsolationSchema>) => Promise<void>;

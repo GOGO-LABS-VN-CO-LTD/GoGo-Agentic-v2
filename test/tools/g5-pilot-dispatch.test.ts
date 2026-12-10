@@ -32,6 +32,7 @@ import { PolicyAdmin } from '../../src/persistence/policy.ts';
 import { ConnectionBroker, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
 import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
@@ -515,6 +516,84 @@ void test('#411 F-01 builder records allow receipts and G5 cancellation prevents
 void test('#411 F-02 denied builder usage leaves no launch or usage and releases the lease on submit and replay',
   t => verifyBuilderUsage(t, 'invalid'));
 
+void test('#383 Astra F-01 exports the verified execution base under the original plan digest', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim('neutral-export');
+  const git = (...args: string[]) => execFileSync('git', ['-C', repository, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  const next = git('commit-tree', baseSha + '^{tree}', '-p', baseSha, '-m', 'Advance verified fixture main');
+  git('update-ref', write.baseRef, next, baseSha);
+  t.after(() => { git('update-ref', write.baseRef, baseSha, next); });
+  pilot.verifyBase(next);
+  await pilot.claim('neutral-export');
+  const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor('neutral-export', 'export'));
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  assert.equal(manifest.request.planDigest, planDigest(plan));
+  assert.equal(manifest.request.write?.baseSha, next);
+  assert.equal(manifest.workspace.baseOid, next);
+});
+
+function successorPlans() {
+  const nextPath = { ...path, planId: 'resume-b-plan' };
+  const file = 'g5-proof-b.txt';
+  const nextTask = { ...plan.tasks[0]!, path: { ...nextPath, taskId: 'proof-b' }, allowedPaths: [file],
+    commands: plan.tasks[0]!.commands.map(command => ({ ...command, argv: ['test', '-s', file] })) };
+  const nextWrite = { ...write, file, key: canonicalDigest({ goal: { scope: path.scope, goalId: path.goalId },
+    taskId: nextTask.path.taskId, file }) };
+  nextTask.allowedActions = nextTask.allowedActions.map(action => ({ ...action, argumentsDigest: action.capability.action === 'dispatch'
+    ? sandboxPublishArguments(nextWrite, pilotTarget.repositoryId) : canonicalDigest({ write: nextWrite, agentId: dispatch.agentId }) }));
+  const pinned = PlanVersionSchema.parse({ ...plan, path: nextPath, revision: plan.revision + 1,
+    scopeEpoch: epoch + 1, tasks: [nextTask], planning: { ...plan.planning,
+      checks: plan.planning.checks.map(check => ({ ...check, taskId: nextTask.path.taskId })),
+      parent: { planId: path.planId, revision: plan.revision, digest: planDigest(plan) } } });
+  const successor = PlanVersionSchema.parse({ ...pinned, planning: { ...pinned.planning, replan: {
+    triggers: [{ path, planDigest: planDigest(plan), source: plan.evidence[0], taskIds: [taskPath.taskId], kind: 'scope_change' }],
+    rationale: 'paths', diff: { added: ['proof-b'], removed: [taskPath.taskId], changed: [], bindings: [], scope: [], dod: [] },
+    affected: ['proof-b'], carried: [], findings: [],
+  } } });
+  return { successor, pinned, nextTask };
+}
+
+void test('#383 Astra F-02 resumes B using the successor claim and rejects a stale head', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { successor, pinned, nextTask } = successorPlans();
+  const requestId = 'resume-successor-b';
+  pilot.setSuccessor(successor, pinned, requestId);
+  seedEmptyPublishLedger(attempt.ledgerPath);
+  t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+  const ledger = new DatabaseSync(attempt.ledgerPath);
+  try {
+    ledger.prepare('INSERT INTO g5_publish (key,prepared) VALUES (?,?)')
+      .run(canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key }), '{}');
+  } finally { ledger.close(); }
+  const checkpoint = pilot.persistResumeCheckpoint();
+  const resumed = await pilot.resumeSuccessor(successor, requestId, checkpoint);
+  assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, predecessorRequestId: requestId,
+    claim: { path: nextTask.path, planDigest: planDigest(successor), scopeEpoch: epoch + 1 } });
+  assert.deepEqual(await pilot.resumeSuccessor(successor, requestId, checkpoint), resumed);
+  pilot.moveGoalEpoch();
+  await assert.rejects(pilot.resumeSuccessor(successor, requestId, checkpoint), blocked('pilot_queue_binding'));
+});
+
+void test('#383 a terminal command binds the successor plan epoch while the membership epoch stays', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { successor, pinned } = successorPlans();
+  pilot.setSuccessor(successor, pinned, 'terminal-successor-b');
+  pilot.finishGoal('abandoned');
+  assert.equal(successor.scopeEpoch, epoch + 1);
+  // The membership epoch is still the predecessor's. Only the successor plan epoch names this plan.
+  await assert.rejects(pilot.abandonPlan(successor, String(epoch)), blocked('pilot_queue_binding'));
+  assert.deepEqual(await pilot.abandonPlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
+  assert.deepEqual(await pilot.finalizePlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
+});
+
+void test('#383 a terminal command for an original plan still requires the membership epoch', async t => {
+  const pilot = fixture(t, 'ordered');
+  pilot.finishGoal('abandoned');
+  await assert.rejects(pilot.abandonPlan(plan, String(epoch + 1)), blocked('pilot_queue_binding'));
+  assert.deepEqual(await pilot.abandonPlan(plan, String(epoch)), { status: 'abandoned', sequence: 4 });
+});
+
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
@@ -669,6 +748,11 @@ for (const [scenario, title] of [
           if (statement.includes('FROM v2.g5_publish_effect_dispatches WHERE')) return answer([]);
           if (statement.includes('FROM v2.delivery_attempts d')) return answer(pending ? [{}] : []);
           if (statement.includes('FROM v2.effect_receipts')) return answer([]);
+          if (statement.startsWith("SELECT task->>'baseRevision' AS base")) {
+            // The approved plan keeps the base it was approved on.
+            assert.deepEqual(parameters?.slice(2), [path.planId, request.planDigest, taskPath.taskId]);
+            return answer([{ base: plan.tasks[0]!.baseRevision }]);
+          }
           assert.match(statement, /v2.append_g5_publish_evidence/u);
           const [kind, payload, , claim, requestHash, attempt] = parameters ?? [];
           assert.deepEqual([claim, requestHash, attempt], [requestId, canonicalDigest(request), attemptId]);
@@ -867,6 +951,24 @@ void test('F-02 attests the exported manifest, reaches the entry broker, and bin
 function blocked(reason: string) {
   return (error: unknown) => error instanceof PilotBlocked && error.message === reason;
 }
+
+void test('#383 pilot forwards recorded base evidence to ordered Goal ingress', async t => {
+  const pilot = fixture(t, 'ordered');
+  const commandId = 'observed-base-movement';
+  const command = { path: { scope: path.scope, goalId: path.goalId }, commandId, eventId: commandId,
+    correlationId: commandId, expectedRevision: 3, kind: 'record_replan_evidence',
+    source: { evidenceId: commandId, revision: 1, digest: canonicalDigest('reviewed base movement') } };
+  const file = join(root, commandId + '.json');
+  writeFileSync(file, JSON.stringify(command), { mode: 0o600 });
+  const receipt = { delivery: 'sent' };
+  const submit = t.mock.method(GoalIngress.prototype, 'submit', (context: unknown, input: unknown) => {
+    assert.equal(context, workerContext);
+    assert.deepEqual(input, command);
+    return Promise.resolve(receipt);
+  });
+  assert.deepEqual(await pilot.replan(file), receipt);
+  assert.equal(submit.mock.callCount(), 1);
+});
 
 for (const [grantId, reason] of [[approval.authorization.grantId, 'approve/owner-review'], [agent.grantId, 'use/agent']] as const) {
   void test('#379 await-claim checks ' + reason + ' before allocating an ordered task', async t => {

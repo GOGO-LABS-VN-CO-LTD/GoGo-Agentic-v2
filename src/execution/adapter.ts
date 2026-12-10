@@ -15,6 +15,7 @@ import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { ProviderSlots } from '../launcher/slots.ts';
 import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
+import { verifiedBase } from '../persistence/replan.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
 import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
@@ -22,7 +23,7 @@ import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
-import { SandboxPublisher } from './internal/publisher.ts';
+import { approvedPublishInput, SandboxPublisher } from './internal/publisher.ts';
 import type { PublishConnection, PublishTarget } from './internal/publisher.ts';
 import { InventoryStopAuthority, SavedWorkStore } from './internal/saved-work.ts';
 import { WorkspaceLeaseCoordinator } from './internal/workspace-leases.ts';
@@ -182,15 +183,17 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         path.planId, expected.scopeEpoch)) fail();
       const { plan, owner } = await loadPlan(sql, context, path, head);
       const task = plan.tasks.find(item => item.path.taskId === path.taskId);
+      const approvedWrite = task ? { ...write, baseSha: task.baseRevision } : write;
       if (!task || ['high', 'critical'].some(risk => plan.risk === risk || task.risk === risk)
-          || task.repositoryId !== bound.repositoryId || task.baseRevision !== write.baseSha
+          || task.repositoryId !== bound.repositoryId
+          || (task.baseRevision !== write.baseSha && (await verifiedBase(sql, path, path.taskId)) !== write.baseSha)
           || canonicalDigest(task.allowedPaths) !== bound.allowedPathsDigest || planDigest(plan) !== expected.planDigest
           || plan.scopeEpoch !== expected.scopeEpoch
           || !plan.planning?.repositories.some(repo => repo.repositoryId === bound.repositoryId
             && repo.installationId === String(target.installationId))
           || (await sql.query('SELECT 1 FROM v2.task_fences WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,$4)',
             [scope, path.goalId, path.planId, path.taskId])).rowCount) fail();
-      const publishAction = task?.allowedActions.find(action => action.argumentsDigest === sandboxPublishArguments(write, target.repositoryId)
+      const publishAction = task?.allowedActions.find(action => action.argumentsDigest === sandboxPublishArguments(approvedWrite, target.repositoryId)
         && action.capability.action === 'dispatch' && action.capability.purpose === 'execution'
         && action.capability.resource.kind === 'repository' && action.capability.resource.resourceId === bound.repositoryId
         && sameScope(action.capability.resource.scope, path.scope) && !action.capability.exportAllowed);
@@ -298,9 +301,11 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           if (!await cancellation.bindClaim(sql)) throw new PolicyProofDenied('current_owner_approval_required');
         },
       });
+      const approvedInputDigest = await principals.transactions.run(context, { purpose: 'execution', action: 'read' },
+        sql => approvedPublishInput(sql, expected, target.repositoryId));
       const publish = { write, target, binding: bound,
         logical: { runId: 'goal-' + workflowKey(principals.environmentId, path), request: expected,
-          approvedInputDigest: sandboxPublishArguments(write, target.repositoryId), approvalPolicyVersion: grantPolicyVersion },
+          approvedInputDigest, approvalPolicyVersion: grantPolicyVersion },
         attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };

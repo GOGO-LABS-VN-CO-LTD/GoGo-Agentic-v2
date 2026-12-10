@@ -1,4 +1,4 @@
-import { digest } from '../contracts/scope.ts';
+import { digest, id } from '../contracts/scope.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { PlanPath } from '../contracts/scope.ts';
@@ -40,14 +40,15 @@ export async function relayPilotCritiqueNotices(broker: Pick<ConnectionBroker, '
   path: PlanPath, notify: (notice: PilotCriticNotice) => Promise<void>) {
   const keys = [scopeKey(path.scope), path.goalId];
   const request = { purpose: 'reason', action: 'read' } as const;
-  const pending = await broker.run(context, request, async sql => (await sql.query(`SELECT turn_id,reason,event_id
+  const pending = await broker.run(context, request, async sql => (await sql.query(`SELECT turn_id,reason,event_id,plan_id
     FROM v2.pilot_critique_outbox WHERE (scope_id,goal_id)=($1,$2) AND delivered_at IS NULL ORDER BY event_id`, keys)).rows);
   for (const row of pending) {
     const turnId = digest.parse(row.turn_id);
     const reason = DeferReason.parse(row.reason);
     const eventId = digest.parse(row.event_id);
-    requirePilot(eventId === pilotNoticeId(path, turnId, reason), 'pilot_critique_notice_conflict');
-    await notify({ path, turnId, reason, eventId });
+    const target = { ...path, planId: row.plan_id == null ? path.planId : id.parse(row.plan_id) };
+    requirePilot(eventId === pilotNoticeId(target, turnId, reason), 'pilot_critique_notice_conflict');
+    await notify({ path: target, turnId, reason, eventId });
     await broker.run(context, request, async sql => {
       await sql.query(`UPDATE v2.pilot_critique_outbox SET delivered_at=clock_timestamp()
         WHERE (scope_id,goal_id,event_id)=($1,$2,$3) AND delivered_at IS NULL`, [...keys, eventId]);

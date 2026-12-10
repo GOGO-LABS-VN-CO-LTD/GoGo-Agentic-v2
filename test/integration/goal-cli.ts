@@ -459,7 +459,7 @@ const checkpointCliReceipt = z.object({
       costs: z.array(z.object({ invocationId: z.string(), cost: z.looseObject({ amount: z.string().optional() }) })) }) }),
 });
 
-async function seedCheckpointTurns(db: ConnectionPool, target: GoalPath, plan: string, slots: readonly string[]) {
+async function seedCheckpointTurns(db: ConnectionPool, target: GoalPath, plan: string, slots: readonly string[], generation = 1) {
   const keys = [...goalKey(target)];
   const reservedAt = '2026-01-01T00:00:00Z';
   const expiresAt = '2026-01-01T00:01:00Z';
@@ -469,20 +469,21 @@ async function seedCheckpointTurns(db: ConnectionPool, target: GoalPath, plan: s
   const micros = reasoningApiReserveMicros(ROUTES.synthesis);
   await withConnection(db, client => transaction(client, async sql => {
     if (slots.includes('planner')) {
-      await sql.query(`INSERT INTO v2.reasoning_windows
+      if (generation === 1) await sql.query(`INSERT INTO v2.reasoning_windows
         (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane,reserved_micros,calls)
         VALUES ($1,$2,$3,$4,5,$5,'g3',$5,1)`, [keys[0], window, reservedAt, expiresAt, micros]);
       await sql.query(`INSERT INTO v2.pilot_planning_envelopes
-        (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest) VALUES ($1,$2,$3,$4,1,$5,$6)`,
-      [...keys, ...worker, ...envelope]);
+        (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [...keys, ...worker, generation, ...envelope]);
     }
     for (const slot of slots) {
       const planner = slot === 'planner';
       const role = planner ? 'synthesis' : 'challenger';
       const route = ROUTES[role];
       const requested = { provider: route.provider, family: route.family, model: route.model };
-      const invocationId = 'checkpoint-' + slot;
-      const responseId = 'response-' + slot;
+      const suffix = generation === 1 ? slot : `${generation}-${slot}`;
+      const invocationId = 'checkpoint-' + suffix;
+      const responseId = 'response-' + suffix;
       const invocation = {
         version: 1, invocationId, scope: target.scope, brainId: null,
         work: { kind: 'planning', goalId: target.goalId, planningWorkId: invocationId },
@@ -507,10 +508,11 @@ async function seedCheckpointTurns(db: ConnectionPool, target: GoalPath, plan: s
           observationDigest: observation.digest, invocationId, providerRequestId: responseId };
         await sql.query(`INSERT INTO v2.pilot_planner_turns (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,
           manifest_digest,invocation_id,lease_id,fence_digest,started_at,lease_expires_at,observation,author)
-          VALUES ($1,$2,$3,$4,1,$5,$6,$7,$7,$8,$9,$10,$11,$12)`,
-        [...keys, ...worker, ...envelope, invocationId, fence, reservedAt, expiresAt, observation, author]);
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$10,$11,$12,$13)`,
+        [...keys, ...worker, generation, ...envelope, invocationId, fence, reservedAt, expiresAt, observation, author]);
         await sql.query(`INSERT INTO v2.pilot_critique_runs (scope_id,goal_id,actor_id,principal_id,revision,
-          envelope_digest,manifest_digest,plan_digest) VALUES ($1,$2,$3,$4,1,$5,$6,$7)`, [...keys, ...worker, ...envelope, plan]);
+          envelope_digest,manifest_digest,plan_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [...keys, ...worker, generation, ...envelope, plan]);
       } else {
         await sql.query(`INSERT INTO v2.pilot_critic_turns (scope_id,goal_id,actor_id,principal_id,plan_digest,slot,
           turn_id,request_digest,invocation_id,lease_id,fence_digest,started_at,lease_expires_at,lease_closed,observation,session_id)
@@ -547,7 +549,8 @@ async function seedCheckpointAdjustments(db: ConnectionPool, target: GoalPath) {
   }));
 }
 
-export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig, upgradeLegacyTurns = false) {
+export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig, scenario?: 'legacy-upgrade' | 'successor-generation') {
+  const upgradeLegacyTurns = scenario === 'legacy-upgrade';
   const alias = 'pilot-lifecycle-checkpoint';
   const goalId = 'g5-' + canonicalDigest({ scope: productB, runId: alias });
   const target = { scope: productB, goalId };
@@ -638,6 +641,26 @@ export async function runCheckpointCliCase(db: ConnectionPool, base: BaseConfig,
       const beforeUpgrade = await read();
       await migrate(db);
       assert.deepEqual(await read(), beforeUpgrade);
+      assert.deepEqual(await commit(next), next);
+      return;
+    }
+
+    if (scenario === 'successor-generation') {
+      const successor = canonicalDigest('pilot successor candidate');
+      await seedCheckpointTurns(db, target, successor, ['planner', 'ba'], 4);
+      const latest = checkpointCliReceipt.parse(await read());
+      assert.equal(latest.manifest.logicalRunId, partial.manifest.logicalRunId);
+      assert.equal(latest.manifest.parentDigest, next.digest);
+      assert.equal(latest.manifest.planDigest, successor);
+      assert.equal(latest.projection.firstPendingStep, 'ba');
+      assert.equal(latest.projection.budget.reservations, 4);
+      assert.equal(latest.projection.budget.settlements, 4);
+      assert.equal(latest.projection.budget.bookedMicros, 2 * reasoningApiReserveMicros(ROUTES.synthesis));
+      for (const ref of partial.manifest.refs.filter(ref => ref.source.startsWith('pilot_') || ref.source === 'usage_ledger')) {
+        assert.ok(latest.manifest.refs.some(current => canonicalDigest(current) === canonicalDigest(ref)));
+      }
+      assert.equal(latest.manifest.refs.filter(ref => ref.source === 'pilot_critic_turns').length, 2);
+      assert.deepEqual(await commit({ manifest: latest.manifest, digest: latest.digest }), { manifest: latest.manifest, digest: latest.digest });
       assert.deepEqual(await commit(next), next);
       return;
     }

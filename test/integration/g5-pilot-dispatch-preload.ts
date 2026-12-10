@@ -12,7 +12,7 @@ if (isMainThread) {
     const { composePilotPlanning, readPilotOpenRouterKey } = await import('../../src/entry/g5-pilot-planning.ts');
     const { openRouterEndpoint, openRouterTurn } = await import('../../src/reasoning/api-turn.ts');
     const { ArtifactEncryption } = await import('../../src/persistence/brain.ts');
-    const { postgresPool, scopeKey, withConnection } = await import('../../src/persistence/postgres.ts');
+    const { postgresPool, scopeKey, transaction, withConnection } = await import('../../src/persistence/postgres.ts');
     const { canonicalDigest } = await import('../../src/contracts/digests.ts');
     const config = JSON.parse(await readFile(configFile, 'utf8')) as import('../../tools/g5-pilot.ts').PilotConfig;
     const provision = postgresPool((await readFile(config.database.provision!, 'utf8')).trim(), 1, { allowExitOnIdle: true });
@@ -94,13 +94,14 @@ if (isMainThread) {
           if (request.slot !== 'ba' && mode === 'long-run') {
             // Age the finished turns and the run by 41 seconds per slot, so critique spans over 120 seconds
             // of database time without sleeping.
-            await withConnection(fixtureAdmin, async sql => {
+            await withConnection(fixtureAdmin, client => transaction(client, async sql => {
+              await sql.query('SET LOCAL session_replication_role=replica');
               await sql.query(`UPDATE v2.pilot_critic_turns SET granted_at=granted_at-interval '41 seconds',
                 started_at=started_at-interval '41 seconds', lease_expires_at=lease_expires_at-interval '41 seconds'
                 WHERE scope_id=$1 AND goal_id=$2 AND lease_closed`, [scopeKey(host.scope), host.plan.goalId]);
               await sql.query(`UPDATE v2.pilot_critique_runs SET deadline=deadline-interval '41 seconds'
                 WHERE scope_id=$1 AND goal_id=$2`, [scopeKey(host.scope), host.plan.goalId]);
-            });
+            }));
           }
           if (request.slot === 'architecture' && mode === 'deadline') {
             await withConnection(fixtureAdmin, sql => sql.query(`UPDATE v2.pilot_critique_runs SET deadline=clock_timestamp()-interval '1 second'

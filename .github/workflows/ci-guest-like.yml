@@ -29,7 +29,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [containers, integration-postgres-a, integration-postgres-b, integration-postgres-c, integration-launcher, integration-g5-stop]
+        group:
+          - containers
+          - integration-postgres-a
+          - integration-postgres-b-publication
+          - integration-postgres-b-recovery
+          - integration-postgres-c
+          - integration-launcher
+          - integration-g5-stop
+          - integration-temporal-pilot-dispatch-planner
+          - integration-temporal-pilot-critique
     timeout-minutes: 110
     env:
       GUEST_LIKE_GROUP: ${{ matrix.group }}
@@ -78,8 +87,30 @@ jobs:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
+      - name: Select guest-like group from protected roster
+        id: group
+        run: |
+          group=$GUEST_LIKE_GROUP
+          kvm=true
+          if [[ ! -f protected/tools/ci-guest-like-vm.ts ]]; then
+            # Older protected harnesses run the entire roster in one invocation.
+            [[ "$group" == containers ]] || exit 0
+            group=
+          else
+            if ! grep -Fq '"integration-postgres-b-publication"' protected/tools/trusted-admission/policy.json; then
+              # A manually selected older protected revision still owns the unsplit roster.
+              case "$group" in
+                integration-postgres-b-publication) group=integration-postgres-b ;;
+                integration-postgres-b-recovery|integration-temporal-pilot-*) exit 0 ;;
+              esac
+            fi
+            case "$group" in
+              containers|integration-temporal-pilot-*) kvm=false ;;
+            esac
+          fi
+          printf 'run=true\ngroup=%s\nkvm=%s\n' "$group" "$kvm" >> "$GITHUB_OUTPUT"
       - name: Prepare KVM for guest-like VM slots
-        if: (matrix.group == 'containers') == (hashFiles('protected/tools/ci-guest-like-vm.ts') == '')
+        if: steps.group.outputs.kvm == 'true'
         id: g5-kvm
         continue-on-error: ${{ matrix.group == 'containers' }}
         run: |
@@ -106,16 +137,13 @@ jobs:
           fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Run guest-like checks
+        if: steps.group.outputs.run == 'true'
         env:
+          GUEST_LIKE_GROUP: ${{ steps.group.outputs.group }}
           GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
         run: |
-          # Older protected harnesses run the entire roster in one invocation.
-          if [[ ! -f protected/tools/ci-guest-like-vm.ts ]]; then
-            [[ "$GUEST_LIKE_GROUP" == containers ]] || exit 0
-            unset GUEST_LIKE_GROUP
-          fi
           node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA" || {
-            if [[ "${GUEST_LIKE_GROUP:-}" == integration-* ]]; then
+            if [[ "${GUEST_LIKE_GROUP:-}" == integration-* && "$GUEST_LIKE_GROUP" != integration-temporal-pilot-* ]]; then
               id || true
               getfacl -p /dev/kvm || true
               grep -E '^(MemAvailable|SwapFree):' /proc/meminfo || true

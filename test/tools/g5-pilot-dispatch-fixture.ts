@@ -214,6 +214,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
   let committedCheckpoint: ReturnType<typeof checkpoint> | undefined;
   const receiptRows = new Map<string, Record<string, unknown>>();
+  const evidenceWrites: unknown[][] = [];
   let workerSession = workerContext;
   let ownerSession = ownerContext;
   let ownerUnavailable = false;
@@ -281,6 +282,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ replaced: true }];
         }
         for (const [table, row] of receiptRows) if (statement.includes('FROM v2.' + table)) return [row];
+        if (statement.includes('v2.append_g5_publish_evidence')) {
+          evidenceWrites.push(parameters ?? []);
+          return [{}];
+        }
         if (statement.includes('FROM v2.g5_publish_adopted_receipts')) return [];
         if (statement.includes('FROM v2.g5_publish_quarantine_resolutions')) return [];
         if (statement.includes('INSERT INTO v2.g5_attempt_cancellations')) {
@@ -416,8 +421,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return goals > 0 ? [{ body: goal }] : [];
         }
         if (statement.includes('v2.goal_heads')) return noGoal
-          || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: 3, sequence: 3,
-          scope_epoch: goalEpoch, plan_id: currentPlan.path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: 3,
+          || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: terminalPhase ? 4 : 3, sequence: terminalPhase ? 4 : 3,
+          scope_epoch: goalEpoch, plan_id: currentPlan.path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: terminalPhase ? 4 : 3,
           workflow_phase: terminalPhase ?? (setup === 'ordered' ? 'executing' : 'awaiting_approval'),
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
@@ -636,9 +641,22 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       t.after(() => { planningAvailable = true; });
     },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
-    attemptFor, scheduler: new Scheduler(transactions), receiptRows,
+    attemptFor, scheduler: new Scheduler(transactions), receiptRows, evidenceWrites,
+    useControlFixture() {
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+        work(sql));
+    },
     expireClaim: () => { saved!.unexpired = false; },
     fenceGoal: () => { authorizationFenced = true; },
+    abandonDuringProofRead() {
+      t.mock.method(ConnectionBroker.prototype, 'run', (context: unknown, request: { snapshot?: boolean }, work: (sql: Sql) => Promise<unknown>) => {
+        assert.equal(context, workerSession);
+        assert.equal(request.snapshot, true);
+        terminalPhase = 'abandoned';
+        return work(sql);
+      });
+      return runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']);
+    },
     finishGoal: (phase: 'completed' | 'cancelled' | 'abandoned') => { terminalPhase = phase; },
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,

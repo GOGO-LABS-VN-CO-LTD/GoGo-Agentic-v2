@@ -448,6 +448,29 @@ void test('PostgreSQL + pgvector persistence and restore', {
   let recoveryPool = pool('test', 'recovery');
   let runtimeAdmin = pool('test', 'runtime_admin', 2);
   await bootstrap(admin);
+  await t.test('#415/A-01 dispatched pilot turns keep their slot', { timeout: 480_000 }, async t => {
+    const { g5PilotDispatchCase } = await import('./g5-pilot-dispatch.ts');
+    await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'lost', undefined, false, 'A-01');
+    await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-lost', undefined, false, 'A-01');
+    await withGoalCliDatabase(host, databaseUri('postgres'), async db => {
+      await applyHistoricalMigrations(db, '0076_builder_usage_record_link.sql');
+      const history = () => withConnection(db, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+      const before = (await history()).rows;
+      await migrate(db);
+      const after = (await history()).rows;
+      assert.deepEqual(after.slice(0, before.length), before);
+      assert.deepEqual(after.slice(before.length).map(row => row.name), [
+        '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql',
+      ]);
+      await migrate(db);
+      assert.deepEqual((await history()).rows, after);
+    }, true);
+  });
+  await t.test('#415/A-04 authenticated pre-start readback controls critic retirement', { timeout: 480_000 }, async t => {
+    const { g5PilotDispatchCase } = await import('./g5-pilot-dispatch.ts');
+    await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-final-evidence', undefined, false, 'A-04');
+    await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-prestart-retry');
+  });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));

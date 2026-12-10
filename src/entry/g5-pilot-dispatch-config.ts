@@ -110,6 +110,7 @@ export type PilotPlanningHost = Pick<PilotDispatchHost, 'scope' | 'environmentId
   successorPlan?(path: PlanPath): PlanVersion | undefined;
   grant: IngressPolicy['grant'];
   approvalCurrent(approval: Approval): Promise<boolean>;
+  criticReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>;
   readExecutionRoute?(plan: PlanVersion): Promise<PilotExecutionRoute | undefined>;
   principal(context: TenantContext): { broker: Pick<ConnectionBroker, 'run'>; gate: EffectsPolicy['gate'] & IngressPolicy['gate'] };
 };

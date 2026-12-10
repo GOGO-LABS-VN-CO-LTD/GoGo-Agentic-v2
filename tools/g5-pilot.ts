@@ -65,7 +65,7 @@ const loginNames = {
 const purpose = 'g5-readiness';
 const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
   'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
-  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, finalize: 5, abandon: 6, quarantines: 5,
+  attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
   'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'relay-notices': 2,
   'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
 

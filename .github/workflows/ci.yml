@@ -314,10 +314,12 @@ jobs:
         run: |
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
-          if [[ "$TEMPORAL_SLOT" == integration-temporal-pilot ]]; then
-            node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM"
-            exit
-          fi
+          case "$TEMPORAL_SLOT" in
+            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-critique)
+              node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
+              exit
+              ;;
+          esac
           grep -Eq '^# tests [1-9]' temporal-integration.log
           grep -Eq '^# fail 0$' temporal-integration.log
           grep -Eq '^# skipped 0$' temporal-integration.log
@@ -445,27 +447,41 @@ jobs:
           const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
           const matrix = JSON.parse(process.env.INTEGRATION_MATRIX).include;
           const matrixNames = new Set(matrix.map(({ name }) => name));
-          // A base predating #314 requires the original PostgreSQL gate. All
-          // replacement jobs must complete that same gate on the candidate.
-          const postgresSlots = ['integration-postgres-a', 'integration-postgres-b', 'integration-postgres-c'];
-          const legacyPostgresGate = expected.get('integration-postgres');
+          // Inherit the protected gate for each replacement, even before the base adopts the new roster.
+          const replaceShard = (previous, replacements) => {
+            const selected = replacements.filter(slot => matrixNames.has(slot));
+            const gate = expected.get(previous);
+            if (matrixNames.has(previous)) {
+              if (!gate || selected.length) throw new Error(`Unexpected legacy shard: ${previous}`);
+            } else if (gate) {
+              const missing = replacements.filter(slot => !matrixNames.has(slot));
+              if (missing.length) throw new Error(`Missing integration shards: ${missing.join(', ')}`);
+              expected.delete(previous);
+              for (const slot of replacements) expected.set(slot, gate);
+            }
+          };
+          const postgresB = 'integration-postgres-b';
+          const postgresSplit = ['integration-postgres-b-publication', 'integration-postgres-b-recovery'];
+          const postgresSlots = ['integration-postgres-a', 'integration-postgres-c',
+            ...(postgresSplit.some(slot => matrixNames.has(slot)) || postgresSplit.some(slot => expected.has(slot))
+              ? postgresSplit : [postgresB])];
+          const legacyPostgresGate = expected.has('integration-postgres');
           if (matrixNames.has('integration-postgres')) {
-            if (!legacyPostgresGate || postgresSlots.some(slot => matrixNames.has(slot))) {
+            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit].some(slot => matrixNames.has(slot))) {
               throw new Error('Unexpected legacy PostgreSQL shard');
             }
           } else {
-            const missingPostgres = postgresSlots.filter(slot => !matrixNames.has(slot));
-            if (missingPostgres.length) throw new Error(`Missing integration shards: ${missingPostgres.join(', ')}`);
-            if (legacyPostgresGate) {
-              expected.delete('integration-postgres');
-              for (const slot of postgresSlots) expected.set(slot, legacyPostgresGate);
-            } else if (!expected.has('integration-postgres-c')) {
+            if (!legacyPostgresGate && !expected.has('integration-postgres-c')) {
               // C inherits the protected gate of B, the shard it was split from.
-              const postgresGate = expected.get('integration-postgres-b');
-              if (!postgresGate) throw new Error('Missing protected PostgreSQL gate');
-              expected.set('integration-postgres-c', postgresGate);
+              const gate = expected.get(postgresB);
+              if (!gate) throw new Error('Missing protected PostgreSQL gate');
+              expected.set('integration-postgres-c', gate);
             }
+            replaceShard('integration-postgres', postgresSlots);
+            replaceShard(postgresB, postgresSplit);
           }
+          replaceShard('integration-temporal-pilot',
+            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);
           for (const { name, gate } of matrix) {
             if (!expected.has(name)) {
               if (typeof gate !== 'string' || !gate.trim()) throw new Error(`Missing gate for shard: ${name}`);

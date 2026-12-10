@@ -88,7 +88,12 @@ export async function taskReady(sql: Sql, plan: PlanVersion, expectedDigest: str
   const task = plan.tasks.find(item => item.path.taskId === taskId);
   if (!task) return false;
   const completed = await completedTasks(sql, plan, expectedDigest);
-  return !completed.has(taskId) && task.dependencies.every(dependency => completed.has(dependency));
+  return !completed.has(taskId) && predecessorsComplete(plan, task, completed);
+}
+
+function predecessorsComplete(plan: PlanVersion, task: PlanVersion['tasks'][number], completed: Set<string>) {
+  return task.dependencies.every(dependency => completed.has(dependency))
+    && plan.planning.contracts.every(edge => !edge.consumers.includes(task.path.taskId) || completed.has(edge.producer));
 }
 
 async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
@@ -102,13 +107,15 @@ async function nextTask(sql: Sql, plan: PlanVersion, expectedDigest: string) {
     requestId: id.parse(row.request_id), reclaimable: row.reclaimable === true,
   }]));
   const completed = await completedTasks(sql, plan, expectedDigest);
-  const task = plan.tasks.find(({ path, dependencies }) =>
-    (!claimed.has(path.taskId) || claimed.get(path.taskId)?.reclaimable === true)
-    && !completed.has(path.taskId) && dependencies.every(dep => completed.has(dep)));
+  const task = plan.tasks.find(task => {
+    const { taskId } = task.path;
+    return (!claimed.has(taskId) || claimed.get(taskId)?.reclaimable === true)
+      && !completed.has(taskId) && predecessorsComplete(plan, task, completed);
+  });
   return task && { task, priorRequestId: claimed.get(task.path.taskId)?.requestId };
 }
 
-async function findClaim(sql: Sql, scope: Queue['path']['scope'], requestId: string) {
+export async function readSchedulerClaim(sql: Sql, scope: Queue['path']['scope'], requestId: string) {
   const { rows: [row] } = await sql.query(`SELECT goal_id,plan_id,task_id,plan_digest,scope_epoch,approval_id,disposition,
     c.expires_at <= clock_timestamp() AS expired,
     c.disposition='active' AND expires_at > clock_timestamp() AND NOT EXISTS (
@@ -180,7 +187,7 @@ export class Scheduler {
       // Replan only locks its Goal and never acquires the scheduler turn lock.
       const last = await lockTurn(sql, key);
 
-      const found = await findClaim(sql, scope, requestId);
+      const found = await readSchedulerClaim(sql, scope, requestId);
       if (found) {
         const { claim: prior } = found;
         const queue = queues.find(queue => samePlan(queue.path, prior.path)
@@ -230,17 +237,19 @@ export class Scheduler {
     requireWorker(context);
     const request = ResumeClaimSchema.parse(input);
     const { path, planDigest, scopeEpoch, predecessorRequestId, checkpointDigest, expectedGeneration, commandId } = request;
-    requireContext(context, path.scope, scopeEpoch);
+    // Membership epoch authenticates the worker. The locked Goal head authenticates the plan epoch.
+    requireContext(context, path.scope, context.scopeEpoch);
     const key = scopeKey(path.scope);
     return this.broker.run(context, dispatch, async sql => {
       const { rows: [authority] } = await sql.query('SELECT v2.claim_successor_dispatch($1,$2) AS allowed', [...goalKey(path)]);
       if (authority?.allowed !== true) return deny('scheduler_resume_denied');
       await lockTurn(sql, key);
-      const prior = await findClaim(sql, path.scope, predecessorRequestId);
+      const prior = await readSchedulerClaim(sql, path.scope, predecessorRequestId);
       if (!prior || !sameTask(prior.claim.path, path) || prior.claim.planDigest !== planDigest
           || prior.claim.scopeEpoch !== scopeEpoch) return { status: 'stale_checkpoint' } as const;
       const head = await lockGoal(sql, path);
       if (await requestGoalClosed(sql, path, head)) return { status: 'terminal' } as const;
+      if (head.plan_id !== path.planId || head.scope_epoch !== scopeEpoch) return { status: 'stale_checkpoint' } as const;
       const receipt = await readClaimSuccession(sql, path, predecessorRequestId, 'predecessor');
       if (receipt) {
         if (receipt.checkpointDigest !== checkpointDigest || receipt.expectedGeneration !== expectedGeneration) {
@@ -303,7 +312,7 @@ export class Scheduler {
     return this.broker.run(context, dispatch, async sql => {
       const current = await currentPlan(sql, context, claim);
       if (current?.approvalId !== claim.approvalId) return false;
-      const found = await findClaim(sql, claim.path.scope, claim.requestId);
+      const found = await readSchedulerClaim(sql, claim.path.scope, claim.requestId);
       if (!found?.preLease) return false;
       const { claim: saved } = found;
       if (!sameTask(saved.path, claim.path) || saved.planDigest !== claim.planDigest

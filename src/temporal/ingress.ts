@@ -263,3 +263,19 @@ export function pilotPlanningFence(client: Client, created: Event, environmentId
         && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation));
   };
 }
+
+export function pilotReplanFence(client: Client, key: string) {
+  return async (goal: string, lineage: string, sequence: number, token: string) => {
+    if (goal !== key) return false;
+    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
+      client.workflow.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY)).catch(() => null);
+    const state = snapshotSchema.safeParse(result).data;
+    return state?.goal === goal && state.lineage === lineage && state.phase === 'replanning'
+      && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
+      && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
+      && !state.wait && !state.reasoning && !state.approvedReasoning && !state.reasoningTrigger
+      && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
+        && !state.recovery.readback && !state.recovery.through && !state.recovery.turn && !state.recovery.cleanup
+        && !state.recovery.reasonOperation));
+  };
+}

@@ -613,10 +613,10 @@ export class PilotPlannerStore {
     await this.#run(async sql => {
       await sql.query(`INSERT INTO v2.pilot_planning_envelopes
         (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,goal_id) DO NOTHING`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,goal_id,revision) DO NOTHING`,
       [...goalKey(this.path), actorId, principalId, this.sequence, this.envelopeDigest, this.manifestDigest]);
       const row = (await sql.query(`SELECT revision,envelope_digest,manifest_digest FROM v2.pilot_planning_envelopes
-        WHERE (scope_id,goal_id)=($1,$2)`, [...goalKey(this.path)])).rows[0];
+        WHERE (scope_id,goal_id,revision)=($1,$2,$3)`, [...goalKey(this.path), this.sequence])).rows[0];
       if (!row || Number(row.revision) !== this.sequence || row.envelope_digest !== this.envelopeDigest
           || row.manifest_digest !== this.manifestDigest) return deny('pilot_planner_envelope_changed');
     });
@@ -627,8 +627,8 @@ export class PilotPlannerStore {
         GREATEST(0, ceil(extract(epoch FROM (p.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM v2.pilot_planner_turns p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
       LEFT JOIN v2.usage_ledger l ON (l.scope_id,l.invocation_id,l.kind)=(p.scope_id,p.invocation_id,'settlement')
-      WHERE (p.scope_id,p.goal_id)=($1,$2) AND p.dispatch_state IS DISTINCT FROM 'absent'
-      ${lock ? 'FOR UPDATE OF p' : ''}`, [...goalKey(this.path)])).rows[0];
+      WHERE (p.scope_id,p.goal_id,p.revision)=($1,$2,$3) AND p.dispatch_state IS DISTINCT FROM 'absent'
+      ${lock ? 'FOR UPDATE OF p' : ''}`, [...goalKey(this.path), this.sequence])).rows[0];
     if (row && (row.envelope_digest !== this.envelopeDigest || row.manifest_digest !== this.manifestDigest
         || Number(row.revision) !== this.sequence)) return deny('pilot_planner_envelope_changed');
     return row;
@@ -753,7 +753,7 @@ export class PilotCriticStore {
       const keys = goalKey(this.path);
       await sql.query(`INSERT INTO v2.pilot_critique_runs
         (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest,plan_digest)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id) DO NOTHING`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id,revision) DO NOTHING`,
       [...keys, actorId, principalId, this.sequence, envelopeDigest, manifestDigest, this.planDigest]);
       const row = (await sql.query(`SELECT 1 FROM v2.pilot_critique_runs WHERE
         (scope_id,goal_id,revision,envelope_digest,manifest_digest,plan_digest)=($1,$2,$3,$4,$5,$6)`,
@@ -767,9 +767,9 @@ export class PilotCriticStore {
     return this.#run(async sql => {
       const keys = goalKey(this.path);
       await sql.query(`INSERT INTO v2.pilot_critique_outbox
-        (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,reason,event_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id,turn_id,reason) DO NOTHING`,
-      [...keys, actorId, principalId, this.planDigest, turnId, reason, eventId]);
+        (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,reason,event_id,plan_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (scope_id,goal_id,turn_id,reason) DO NOTHING`,
+      [...keys, actorId, principalId, this.planDigest, turnId, reason, eventId, this.path.planId]);
       const saved = (await sql.query(`SELECT event_id FROM v2.pilot_critique_outbox
         WHERE (scope_id,goal_id,plan_digest,turn_id,reason)=($1,$2,$3,$4,$5)`,
       [...keys, this.planDigest, turnId, reason])).rows[0];
@@ -798,9 +798,10 @@ export class PilotCriticStore {
     const rowFor = async (sql: Sql, exactInvocation?: string, lock = false) => (await sql.query(`SELECT c.*,r.body AS invocation,
         GREATEST(0, ceil(extract(epoch FROM (c.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
-      WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3)
-        AND (${exactInvocation ? 'c.invocation_id=$4' : "c.dispatch_state IS DISTINCT FROM 'absent'"})
-      ${lock ? 'FOR UPDATE OF c' : ''}`, [...goalKey(this.path), binding.slot, ...(exactInvocation ? [exactInvocation] : [])])).rows[0];
+      WHERE (c.scope_id,c.goal_id,c.slot,c.plan_digest)=($1,$2,$3,$4)
+        AND (${exactInvocation ? 'c.invocation_id=$5' : "c.dispatch_state IS DISTINCT FROM 'absent'"})
+      ${lock ? 'FOR UPDATE OF c' : ''}`, [...goalKey(this.path), binding.slot, this.planDigest,
+      ...(exactInvocation ? [exactInvocation] : [])])).rows[0];
     const snapshot = await this.#run(sql => rowFor(sql, attemptId));
     if (!snapshot) return { kind: 'missing' as const };
     const invocationId = pilotAttemptInvocation(binding.invocationId, Number(snapshot.attempt ?? 1));

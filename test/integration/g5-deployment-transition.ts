@@ -298,13 +298,31 @@ export async function completeTransitionRun(t: TestContext, fixture: TransitionF
       while ((await pending()).rowCount) await delay(50, undefined, { signal });
     }
   });
-  const ready = checkpoint.parse(await cli('resume-checkpoint', path.goalId));
+  const readyReceipt = await cli('resume-checkpoint', path.goalId);
+  const ready = checkpoint.parse(readyReceipt);
   assert.deepEqual(ready.manifest, current.manifest);
   assert.deepEqual(ready.projection, current.projection);
   seedEmptyPublishLedger(target.dispatch!.attempt!.ledgerPath);
   const args = [path.goalId, planDigest(plan), String(plan.scopeEpoch), predecessor];
-  const successor = admittedSuccessorSchema.parse(await cli('resume-claim', ...args, ready.digest,
-    String(ready.projection.expectedGeneration), 'transition-resume'));
+  const resumed = await cli('resume-claim', ...args, ready.digest, String(ready.projection.expectedGeneration), 'transition-resume');
+  if (!admittedSuccessorSchema.safeParse(resumed).success) {
+    // Diagnostic only: a refused resume exits 0, so record what it returned and the state it read.
+    const pinned = z.object({ manifest: z.object({ stepCursor: z.unknown(), requestRevision: z.unknown(),
+      refs: z.array(z.object({ source: z.string() })) }) }).safeParse(readyReceipt).data?.manifest;
+    const sources: Record<string, number> = {};
+    for (const { source } of pinned?.refs ?? []) sources[source] = (sources[source] ?? 0) + 1;
+    const state = await withConnection(fixture.admin, async sql => ({
+      head: (await sql.query(`SELECT plan_id,admission_open,workflow_phase,workflow_fenced,workflow_needs_reconciliation,
+        workflow_terminal_pending,recovery_readback,recovery_generation::int,sequence::int,workflow_sequence::int,
+        workflow_resume_sequence::int FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, [scopeKey(path.scope), path.goalId])).rows,
+      claims: (await sql.query(`SELECT request_id,plan_id,disposition,expires_at<=clock_timestamp() AS expired
+        FROM v2.scheduler_claims WHERE (scope_id,goal_id)=($1,$2)`, [scopeKey(path.scope), path.goalId])).rows,
+      deployment: (await sql.query('SELECT policy_digest FROM v2.deployment')).rows,
+    }));
+    t.diagnostic('resume-claim refused: ' + JSON.stringify({ resumed, stepCursor: pinned?.stepCursor,
+      requestRevision: pinned?.requestRevision, sources, ...state }));
+  }
+  const successor = admittedSuccessorSchema.parse(resumed);
   assert.notEqual(successor.requestId, predecessor);
   assert.partialDeepStrictEqual(successor, { logicalRunId, predecessorRequestId: predecessor, admitted: true });
 

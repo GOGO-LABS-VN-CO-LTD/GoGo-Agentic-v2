@@ -384,6 +384,36 @@ export async function completeTransitionRun(t: TestContext, fixture: TransitionF
   await reconcile(manifest, z.object({ ref: z.string(), sha: z.string() }).parse(await json(env.G5_TEST_EFFECTS!)));
   const terminal = () => cli('finalize', ...args.slice(0, 3));
   const completed = await terminal();
+  if (z.object({ status: z.literal('completed') }).safeParse(completed).success === false) {
+    // Diagnostic only: record the lifecycle evidence that finalize read. Each list mirrors one clause of the worker's proof.
+    const keys = [scopeKey(path.scope), path.goalId];
+    const rows = async (statement: string) => (await withConnection(fixture.admin, sql => sql.query(statement, keys))).rows;
+    const pick = (table: string, fields: string[], extra = '') => rows(`SELECT ${fields.map(field =>
+      `to_jsonb(t)->'${field}' AS ${field}`).join(',')} FROM v2.${table} t WHERE (t.scope_id,t.goal_id)=($1,$2)${extra}`);
+    const state = async () => ({ completed,
+      head: await pick('goal_heads', ['plan_id', 'scope_epoch', 'sequence', 'workflow_sequence', 'workflow_phase', 'intake_digest',
+        'workflow_fenced', 'workflow_terminal_pending', 'recovery_readback', 'workflow_needs_reconciliation', 'admission_open']),
+      claims: await pick('scheduler_claims', ['request_id', 'plan_id', 'approval_id', 'disposition', 'run_id', 'attempt_id',
+        'lease_id', 'lease_epoch', 'session_id', 'worktree_id', 'verified_stop_digest', 'completion']),
+      leases: await pick('leases', ['lease_id', 'epoch', 'state']),
+      executions: await rows(`SELECT run_id,body->>'state' AS state,body->>'invocationId' AS invocation,body->>'sessionId' AS session,
+        body->>'leaseEpoch' AS lease_epoch,body#>>'{isolation,leaseId}' AS lease_id,body#>>'{isolation,worktreeId}' AS worktree,
+        exit_receipt->>'digest' AS receipt FROM v2.executions WHERE (scope_id,goal_id)=($1,$2)`),
+      attestations: (await withConnection(fixture.admin, sql => sql.query(`SELECT environment_id,request_id,attempt_id,receipt_digest
+        FROM v2.g5_readback_attestations WHERE scope_id=$1`, [keys[0]]))).rows,
+      deliveries: await rows(`SELECT d.run_id,d.attempt_id,(SELECT array_agg(r.status ORDER BY r.sequence) FROM v2.effect_receipts r
+        WHERE (r.scope_id,r.goal_id,r.attempt_id)=(d.scope_id,d.goal_id,d.attempt_id)) AS receipts
+        FROM v2.delivery_attempts d WHERE (d.scope_id,d.goal_id)=($1,$2)`),
+      usage: await rows(`SELECT u.invocation_id,u.body->>'agentRole' AS role,u.run_id,
+        (SELECT jsonb_agg(jsonb_build_array(l.kind,l.body->>'outcome',l.body#>>'{cost,kind}')) FROM v2.usage_ledger l
+          WHERE (l.scope_id,l.invocation_id,l.account_id)=(u.scope_id,u.invocation_id,u.account_id)) AS ledger
+        FROM v2.usage_reservations u WHERE (u.scope_id,u.goal_id)=($1,$2)`),
+      segments: await pick('reasoning_segments', ['sequence', 'status']),
+      critics: await pick('pilot_critic_turns', ['slot', 'attempt', 'lease_closed']),
+      quarantines: await pick('g5_publish_quarantines', ['task_id', 'action_id']),
+    });
+    t.diagnostic('finalize not completed: ' + JSON.stringify(await state().catch((error: unknown) => ({ completed, error: String(error) }))));
+  }
   assert.partialDeepStrictEqual(completed, { status: 'completed' });
   assert.deepEqual(await terminal(), completed);
 }

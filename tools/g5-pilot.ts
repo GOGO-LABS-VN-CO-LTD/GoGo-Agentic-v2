@@ -750,7 +750,10 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         const cwd = fileURLToPath(new URL('..', import.meta.url));
         const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
           GIT_OPTIONAL_LOCKS: '0' };
-        const git = (...parameters: string[]) => execFileSync('/usr/bin/git', parameters, {
+        // TA mounts the measured checkout read-only under supervisor ownership.
+        const fixtureOptions = !productionUser && testInventoryPinPath !== undefined
+          ? ['-c', 'safe.directory=' + resolve(cwd)] : [];
+        const git = (...parameters: string[]) => execFileSync('/usr/bin/git', [...fixtureOptions, ...parameters], {
           cwd, env, encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
         }).trim();
         requireCheck(!productionUser || git('status', '--porcelain', '--untracked-files=no') === '', 'transition_release');

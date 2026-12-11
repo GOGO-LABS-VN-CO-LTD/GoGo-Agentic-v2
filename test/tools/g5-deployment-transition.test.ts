@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { generateKeyPairSync, verify } from 'node:crypto';
+import childProcess, { execFileSync, spawnSync, type ExecFileSyncOptions } from 'node:child_process';
+import { generateKeyPairSync, sign, verify } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { deploymentTransitionBytes, SignedDeploymentTransitionSchema } from '../../src/contracts/deployment-transition.ts';
 import { legacyDeploymentPolicyDigest, requireDeploymentPolicyDelta } from '../../src/persistence/deployment-transition.ts';
-import { configSchema } from '../../tools/g5-pilot.ts';
+import { configSchema, runPilotCli } from '../../tools/g5-pilot.ts';
 import { decisions, generate } from './g5-config-fixture.ts';
 
 void test('#441 transition-deployment reaches the release guard through the pilot CLI', async t => {
@@ -64,4 +65,23 @@ void test('#441 transition-deployment reaches the release guard through the pilo
     join(root, 'test-pin'), 'transition-deployment', configPath, sourcePath, proofPath], { encoding: 'utf8' });
   assert.equal(run.status, 1);
   assert.match(run.stderr, /^transition_release\n$/u);
+
+  await t.test('TA checkout owned by the supervisor accepts only its actual HEAD', async t => {
+    const head = execFileSync('/usr/bin/git', ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' }).trim();
+    const git = execFileSync;
+    // Exercise Git's ownership check even on a developer-owned checkout.
+    const mock = t.mock.method(childProcess, 'execFileSync', (file: string, args: string[], options: ExecFileSyncOptions) =>
+      git(file, args, { ...options, env: { ...options.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } }));
+    syncBuiltinESMExports();
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    const transition = () => runPilotCli(['transition-deployment', configPath, sourcePath, proofPath], join(root, 'test-pin'));
+    await assert.rejects(transition(), { message: 'transition_release' });
+    // Stop at the next guard so this positive release check stays offline.
+    await rm(config.dispatch!.attempt!.workerProofPublicKey);
+    const current = { ...proof.claims, releaseSha: head };
+    await writeFile(proofPath, JSON.stringify({ claims: current,
+      signature: sign(null, deploymentTransitionBytes(current), keys.privateKey).toString('base64url') }));
+    await assert.rejects(transition(), { message: 'worker_key_pin' });
+  });
 });

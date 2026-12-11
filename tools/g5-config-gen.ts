@@ -15,6 +15,7 @@ const absolutePath = z.string().refine(path => isAbsolute(path) && !path.include
 const identity = z.strictObject({ epoch: revision, sessionId: id, proofFile: absolutePath, publicKeyFile: absolutePath });
 const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile: absolutePath });
 const decisionsSchema = z.strictObject({
+  policyProfile: z.literal('telegram-v3').optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
   database: z.record(configSchema.shape.database.keyof(), absolutePath),
   githubReadbackTokenFile: absolutePath.optional(),
@@ -65,11 +66,20 @@ const allowlist: Partial<Record<OperationId, Restriction>> = {
   'grant.revoke': owner(['agent', 'repository'], 'access-control'),
 };
 
+const telegramGoal: Restriction = { ...owner(['goal'], 'owner-review'), channels: ['gogo_telegram'] };
+const telegramV3Allowlist: typeof allowlist = {
+  ...allowlist,
+  'goal.read': { ...telegramGoal, channels: ['cli', 'gogo_telegram'] },
+  'telegram.command.goal-status': telegramGoal,
+  'telegram.command.goal-question': telegramGoal,
+};
+
 function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) {
+  const profile = input.policyProfile === 'telegram-v3' ? telegramV3Allowlist : allowlist;
   const rolePolicy: RolePolicy = {
     version: 1, policyId: 'g5-macmini-pilot',
     operations: OPERATION_REGISTRY.flatMap(row => {
-      const restriction = allowlist[row.operationId];
+      const restriction = profile[row.operationId];
       return restriction ? [{ ...row, ...restriction }] : [];
     }),
   };

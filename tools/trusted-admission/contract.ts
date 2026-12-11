@@ -22,6 +22,7 @@ const checkGate = z.strictObject({
 const tapGate = z.strictObject({
   slot: slot.refine(value => value !== 'v2'), kind: z.literal('tap'), script,
   title: label, minimum: id, requiredCase: label.optional(), requiredCases: z.array(label).min(1).optional(),
+  pilotCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate pilot case').optional(),
 });
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 export const policySchema = z.strictObject({
@@ -257,7 +258,7 @@ export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDiges
 }
 
 /**
- * A candidate that proposes a policy change still runs the protected roster. Only the S3
+ * A candidate that proposes a policy change runs protected commands with monotonic proposed TAP expectations. Only the S3
  * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
  */
 export function policyUnchanged(evaluation: Evaluation): boolean {

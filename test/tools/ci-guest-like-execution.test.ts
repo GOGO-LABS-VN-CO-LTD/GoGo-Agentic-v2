@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerSlot, pilotSlots } from './temporal-tap-fixtures.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
@@ -15,7 +15,7 @@ const guestSlots = ['integration-postgres-a', 'integration-postgres-b-publicatio
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
-void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
+function guestLikeFixture(t: TestContext) {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
@@ -172,6 +172,7 @@ if (args[0] === 'run' && gate) {
     'await t.test(' + JSON.stringify(gate.requiredCases?.[i] ?? (i === 0 ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i)) + ', () => {});').join('');
   const protectedNames = ${JSON.stringify({ [dispatchPlannerSlot]: dispatchPlannerNames, [critiqueSlot]: critiqueNames })}[gate.slot];
+  if (gate.slot === '${critiqueSlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
   const source = 'const {test} = require("node:test");' + (protectedNames
     ? protectedNames.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
     : 'test(' + JSON.stringify(gate.title) + ', async t => {' + cases + '});');
@@ -200,7 +201,7 @@ const { execFileSync } = require('node:child_process');
 const { appendFileSync, chmodSync, existsSync, readFileSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const head = readFileSync('seed/head', 'utf8').trim();
-assert.equal(head, ${JSON.stringify(head)});
+assert.equal(head, readFileSync(join(__dirname, 'expected-head'), 'utf8'));
 // Keep Git's host warnings out of the fixture's QEMU stderr.
 const packStdio = ['ignore', 'pipe', 'pipe'];
 execFileSync('git', ['index-pack', 'seed/candidate.pack'], { stdio: packStdio });
@@ -263,7 +264,8 @@ writeFileSync('status', 'admission-v1 ' + receiptHead + ' ' + exit + measurement
 const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'short') ||
   (gate.slot === 'integration-postgres-b-publication' && scenario === 'short-b') ||
   (gate.slot === 'integration-postgres-c' && scenario === 'short-c');
-const count = (g5 ? 12 : gate.minimum) - Number(short);
+const count = (g5 ? 12 : gate.minimum) - Number(short) +
+  Number(gate.slot === 'integration-postgres-b-recovery' && scenario === 'extra-case');
 const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
 const cases = Array.from({ length: count }, (_, i) =>
   '    ok ' + (i + 1) + ' - ' + (gate.requiredCases?.[i] ?? (i === 0 && requiredCase ? requiredCase : 'fixture case ' + i)));
@@ -302,11 +304,12 @@ cp.spawnSync = function(tool, args, options) {
 require('node:module').syncBuiltinESMExports();`);
   const eventsPath = join(bin, 'guest-events');
   const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
-  const run = (scenario: string, image = '', kvmReady = '', group = '') => {
+  const run = (scenario: string, image = '', kvmReady = '', group = '', candidate = fixture, candidateHead = head) => {
     // Host tools receive only PATH and HOME.
     writeFileSync(join(bin, 'guest-scenario'), scenario);
+    writeFileSync(join(bin, 'expected-head'), candidateHead);
     writeFileSync(eventsPath, '');
-    return spawnSync(process.execPath, ['tools/ci-guest-like.ts', fixture, fixture, head], {
+    return spawnSync(process.execPath, ['tools/ci-guest-like.ts', fixture, candidate, candidateHead], {
       cwd: repository, encoding: 'utf8', env: {
         ...process.env, ...(scenario === 'postgres-timeout' ? { NODE_OPTIONS: '--require=' + clock } : {}), PATH: `${bin}:${process.env.PATH}`,
         GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
@@ -319,6 +322,57 @@ require('node:module').syncBuiltinESMExports();`);
       assert.ok(slot && argv);
       return { slot, args: JSON.parse(argv) as string[] };
     });
+  return { bin, fixture, head, temp, guestPin, guestDigest, pinPath, guestEvents, run, slotArgs };
+}
+
+void test('#426 Guest-like grades recovery and pilot TAP against the candidate increase', async t => {
+  const { bin, fixture, run } = guestLikeFixture(t);
+  const candidate = join(bin, 'proposal');
+  execFileSync('git', ['clone', '--quiet', fixture, candidate]);
+  const policyFile = join(candidate, 'tools/trusted-admission/policy.json');
+  const policy = policySchema.parse(JSON.parse(readFileSync(policyFile, 'utf8')));
+  const recoverySlot = 'integration-postgres-b-recovery';
+  for (const gate of policy.roster) {
+    if (gate.kind !== 'tap' || (gate.slot !== recoverySlot && gate.slot !== critiqueSlot)) continue;
+    gate.minimum++;
+    gate.script = 'untrusted-command';
+    if (gate.slot === critiqueSlot) gate.pilotCases?.push('new critique case');
+  }
+  writeFileSync(policyFile, JSON.stringify(policy));
+  execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--quiet', '-am', 'Raise TAP expectations'], { cwd: candidate });
+  const proposal = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
+  for (const slot of [recoverySlot, critiqueSlot]) await t.test(slot, () => {
+    const increased = run('extra-case', '', 'true', slot, candidate, proposal);
+    assert.equal(increased.status, 0, increased.stderr);
+    assert.ok(increased.stdout.includes(slot + ' PASS'));
+    const unchanged = run('extra-case', '', 'true', slot);
+    assert.equal(unchanged.status, 1, unchanged.stderr);
+    assert.ok(unchanged.stderr.includes(slot + ' FAIL:'));
+  });
+});
+
+void test('#426 a candidate with an unedited older policy uses the current protected minimum', t => {
+  const { bin, fixture, head, run } = guestLikeFixture(t);
+  const candidate = join(bin, 'older');
+  execFileSync('git', ['clone', '--quiet', fixture, candidate]);
+  const slot = 'integration-postgres-b-recovery';
+  const policyFile = join(fixture, 'tools/trusted-admission/policy.json');
+  const policy = policySchema.parse(JSON.parse(readFileSync(policyFile, 'utf8')));
+  const recovery = policy.roster.find(gate => gate.slot === slot);
+  assert.ok(recovery?.kind === 'tap');
+  recovery.minimum++;
+  writeFileSync(policyFile, JSON.stringify(policy));
+  execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--quiet', '-am', 'Advance protected minimum'], { cwd: fixture });
+  execFileSync('git', ['fetch', '--quiet', 'origin'], { cwd: candidate });
+  const result = run('full', '', 'true', slot, candidate, head);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(slot + ' PASS'));
+});
+
+void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
+  const { fixture, head, temp, guestPin, guestDigest, pinPath, guestEvents, run, slotArgs } = guestLikeFixture(t);
   await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
     const shared = run('runner-reuse', '', 'true');
     assert.equal(shared.status, 1);
@@ -471,7 +525,8 @@ require('node:module').syncBuiltinESMExports();`);
     ['legacy', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
     ['no-fixture', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
     ['no-residue', 'integration-g5-stop', 'Guest supervisor did not confirm G5 fixture and residue'],
-    ['g5-short', 'integration-g5-stop', 'G5 requires all 12 supervised stop subtests'],
+    // #426: the g5-stop minimum is now the 12 supervised subtests, so the policy gate refuses 11 first.
+    ['g5-short', 'integration-g5-stop', 'Suite observation did not satisfy the policy'],
   ] as const) {
     await t.test(`VM rejects ${scenario} for ${slot}`, () => {
       const result = run(scenario, '', 'true');

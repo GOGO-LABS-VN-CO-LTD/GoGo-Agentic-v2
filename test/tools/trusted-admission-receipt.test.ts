@@ -214,7 +214,9 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
   for (const shard of integrationShards) {
     if (shard.kind === 'launcher') continue;
-    assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
+    const { pilotCases, ...gate } = gates.find(({ slot }) => slot === shard.name)!;
+    assert.deepEqual(pilotCases?.toSorted(), pilotNamesFor(shard.name)?.toSorted());
+    assert.deepEqual(gate, {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
       ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
@@ -363,18 +365,24 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   }
 });
 
-void test('#407 verifyReceipt accepts 17 direct dispatch/planner passes with a policy minimum of 16', () => {
-  const f = fixture();
-  const observation = f.result.proofs.find(proof => proof.slot === dispatchPlannerSlot)?.observation;
-  assert.ok(observation?.kind === 'tap');
-  assert.equal(observation.minimum, 16);
-  observation.tests = 17;
-  observation.directPassed = 17;
-  f.repackResult();
-  assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === dispatchPlannerSlot));
-});
+for (const slot of ['integration-postgres-a', dispatchPlannerSlot]) {
+  void test(`#426 verifyReceipt requires the exact roster minimum for ${slot}`, () => {
+    const f = fixture();
+    const gate = f.request.roster.find(entry => entry.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    const { minimum } = gate;
+    const observation = f.result.proofs.find(proof => proof.slot === slot)?.observation;
+    assert.ok(observation?.kind === 'tap');
+    assert.equal(observation.directPassed, minimum);
+    assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === slot));
+    observation.directPassed++;
+    observation.tests++;
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), new RegExp(`raise ${slot} minimum ${minimum} -> ${minimum + 1}`));
+  });
+}
 
-void test('#408/#420 pilot guest results bind protected names and accept additional direct passes', async t => {
+void test('#408/#420/#426 pilot guest results bind every direct pass to a protected name', async t => {
   for (const slot of pilotSlots) {
     for (const report of pilotReportsFor(slot)) {
       await t.test(`${slot}: ${report.label}`, () => {
@@ -385,7 +393,7 @@ void test('#408/#420 pilot guest results bind protected names and accept additio
         const head = f.request.binding.candidateSha;
         const observe = () => guestResult(head, gate, `admission-v1 ${head} 0\n`, report.log);
         if (!report.passes) {
-          assert.throws(observe, /Temporal pilot TAP/);
+          assert.throws(observe, report.expectedError ?? /Temporal pilot TAP/);
           return;
         }
         proof.observation = observe();
@@ -479,7 +487,9 @@ void test('S2 keeps S1 receipts without a declared minimum valid and rejects a c
   delete observation.minimum;
   f.repackResult();
   assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, f.context.policy.roster.length);
-  observation.minimum = 2;
+  const gate = f.context.policy.roster.find(entry => entry.slot === 'integration-temporal-brain');
+  assert.ok(gate?.kind === 'tap');
+  observation.minimum = gate.minimum + 1;
   f.repackResult();
   assert.throws(() => verifyReceipt(f.context, f.evidence), /Suite observation/);
 });

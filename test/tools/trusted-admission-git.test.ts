@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash, policyPath, policySchema, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
-import { pilotSlots } from './temporal-tap-fixtures.ts';
+import { observeSuite } from '../../tools/trusted-admission/gate.ts';
+import { requireObservation } from '../../tools/trusted-admission/verify.ts';
+import { critiqueNames, critiqueSlot, pilotTap, pilotSlots } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -367,9 +369,7 @@ void test('S2 DoD 4 rejects the candidate roster and a substituted protected pol
   const inactive = inspect(dir, 'develop', base, base, base);
   write(policyPath, JSON.stringify({ ...inactive.policy, roster: inactive.policy.roster.slice(0, 2) }));
   const candidate = snapshot('Candidate removes most shards', base);
-  const changed = inspect(dir, 'develop', base, candidate, base);
-  assert.equal(changed.policy.roster.length, 14);
-  assert.throws(() => requireUnchangedPolicy(changed.evaluation), /policy changed/);
+  assert.throws(() => inspect(dir, 'develop', base, candidate, base), /minimum/);
   const substituted = inspect(dir, 'develop', base, base, candidate);
   assert.throws(() => requireUnchangedPolicy(substituted.evaluation), /differs from protected develop/);
 });
@@ -395,4 +395,72 @@ void test('S4 docs-only scope: only root Markdown other than README, docs/adr an
     });
     assert.equal(legacy.stdout, `v2=${scope !== 'none'}\nintegration=false\n`, path);
   }
+});
+
+void test('#426 recovery requires a matching raise on each successive proposal', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const slot = 'integration-postgres-b-recovery';
+  const gate = { slot, kind: 'tap', script: 'test:it:b:recovery', title: 'Recovery', requiredCases: ['original case'] };
+  const policyFor = (minimum: number) => ({ ...protectedPolicy, roster: [protectedPolicy.roster[0], { ...gate, minimum }] });
+  write(policyPath, JSON.stringify(policyFor(10)));
+  let base = snapshot('Develop minimum 10');
+  for (const count of [11, 12]) {
+    const labels = Array.from({ length: count }, (_, i) => i === 0 ? 'original case' : `case ${i + 1}`);
+    const tap = [`# Subtest: ${gate.title}`, ...labels.map((name, i) => `    ok ${i + 1} - ${name}`),
+      `    1..${count}`, `ok 1 - ${gate.title}`, '1..1', `# tests ${count}`, '# fail 0', '# skipped 0', '# todo 0'].join('\n');
+    write('src/runtime.ts', `export const cases = ${count};\n`);
+    const unchanged = snapshot('Runtime-only change', base);
+    const verify = (target: string, candidate: string) => {
+      const { policy, evaluation } = inspect(dir, 'develop', target, candidate, target);
+      assert.equal(evaluation.rosterDigest, rosterDigest(policy.roster));
+      const effective = policy.roster.find(entry => entry.slot === slot)!;
+      requireObservation(observeSuite(effective, tap), effective);
+    };
+    assert.throws(() => verify(base, unchanged), new RegExp(`raise .* ${count - 1} -> ${count}`));
+    write(policyPath, JSON.stringify(policyFor(count)));
+    const proposed = snapshot('Raise minimum with the extra test', base);
+    verify(base, proposed);
+    // A sibling branch without a policy edit inherits the newly merged minimum.
+    verify(proposed, unchanged);
+    base = proposed;
+  }
+});
+
+void test('#426 inspect rejects a lower recovery minimum before approval', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Protected policy');
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate =>
+    gate.kind === 'tap' && gate.slot === 'integration-postgres-b-recovery' ? { ...gate, minimum: gate.minimum - 1 } : gate) }));
+  assert.throws(() => inspect(dir, 'develop', base, snapshot('Lower minimum', base), base), /minimum/);
+});
+
+for (const removing of [false, true]) {
+  void test(`#426 inspect ${removing ? 'rejects replacing a protected pilot name' : 'accepts an additional pilot name'}`, t => {
+    const { dir, write, snapshot } = newRepo(t);
+    const base = snapshot('Protected pilot names');
+    const pilotCases = [...(removing ? critiqueNames.slice(1) : critiqueNames), 'new pilot case'];
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(entry =>
+      entry.slot === critiqueSlot ? { ...entry, minimum: pilotCases.length, pilotCases } : entry) }));
+    const candidate = snapshot('Proposed pilot list', base);
+    const evaluate = () => inspect(dir, 'develop', base, candidate, base);
+    if (removing) {
+      assert.throws(evaluate, /protected pilot case/);
+    } else {
+      const gate = evaluate().policy.roster.find(entry => entry.slot === critiqueSlot)!;
+      requireObservation(observeSuite(gate, pilotTap(pilotCases)), gate);
+    }
+  });
+}
+
+void test('#426 a new pilot slot enforces its named roster only after merge', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Protected slots');
+  const slot = 'integration-temporal-pilot-next';
+  const next = { slot, kind: 'tap', script: 'test:next', title: 'Next pilot', minimum: 1, pilotCases: ['first pilot'] };
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: [...protectedPolicy.roster, next] }));
+  const merged = snapshot('Add a pilot slot', base);
+  assert.equal(inspect(dir, 'develop', base, merged, base).policy.roster.some(entry => entry.slot === slot), false);
+  const gate = inspect(dir, 'develop', merged, merged, merged).policy.roster.find(entry => entry.slot === slot)!;
+  requireObservation(observeSuite(gate, pilotTap(next.pilotCases)), gate);
+  assert.throws(() => observeSuite(gate, pilotTap(['replacement'])), /protected list/);
 });

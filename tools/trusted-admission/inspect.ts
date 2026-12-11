@@ -3,8 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { classify } from '../ci-scope.ts';
 import { distPath } from '../inputs.ts';
-import { hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
+import { hash, policyPath, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
+import { effectivePolicy, parsePolicyBlob } from './effective-policy.ts';
 
 type Entry = { mode: string; oid: string };
 type Tree = Map<string, Entry>;
@@ -210,10 +211,14 @@ export function inspect(
     if (checked.toString() !== expected) throw new Error('Missing or invalid diff/policy blob');
   }
 
-  const policyEntry = treeFor(policySha).get(policyPath);
-  if (policyEntry?.mode !== '100644') throw new Error('Protected policy must be a regular Git blob');
-  const policyContent: unknown = JSON.parse(decoder.decode(git(['cat-file', 'blob', policyEntry.oid])));
-  const policy = policySchema.parse(policyContent);
+  const readPolicy = (entry: Entry | undefined) => {
+    if (entry?.mode !== '100644') throw new Error('Admission policy must be a regular Git blob');
+    return parsePolicyBlob(git(['cat-file', 'blob', entry.oid]));
+  };
+  const activeEntry = treeFor(policySha).get(policyPath);
+  const activePolicy = readPolicy(activeEntry);
+  const policyEdit = changes.find(change => change.path === policyPath);
+  const policy = policyEdit ? effectivePolicy(activePolicy, readPolicy(policyEdit.after)) : activePolicy;
   const changedPaths = changes.map(change => change.path);
   const classified = classify(changedPaths, () => true);
   const scope = classified.integration ? 'full' : classified.v2 || !allPlainMarkdown(changes, git) ? 'v2' : 'none';

@@ -1194,7 +1194,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const result = generate(input, output);
     assert.equal(result.status, 0, result.stderr);
     const { rolePolicy } = configSchema.parse(await readJson(join(output, 'pilot.json')));
-    policy = pilotReplanFixturePolicy(rolePolicy);
+    policy = pilotReplanFixturePolicy(rolePolicy, verifierLoss === 'revoke');
     if (transitionMode) {
       targetPolicy = transitionMode === 'terminal' ? rolePolicy : policy;
       policy = transitionSource(policy);

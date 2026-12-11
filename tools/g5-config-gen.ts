@@ -17,7 +17,7 @@ const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile
 const decisionsSchema = z.strictObject({
   policyProfile: z.literal('telegram-v3').optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
-  database: configSchema.shape.database.required().partial({ verification: true })
+  database: configSchema.shape.database.required()
     .and(z.record(z.string(), absolutePath)),
   githubReadbackTokenFile: absolutePath.optional(),
   custody: z.strictObject({ directory: absolutePath, witness: absolutePath, keyFile: absolutePath }),

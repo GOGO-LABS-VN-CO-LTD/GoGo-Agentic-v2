@@ -17,7 +17,7 @@ export function decisions(root: string) {
     database: {
       bootstrap: path('bootstrap.dsn'), migrator: path('migrator.dsn'), provision: path('provision.dsn'),
       control: path('control.dsn'), app: path('app.dsn'), recovery: path('recovery.dsn'), verifier: path('verifier.dsn'),
-      doctor: path('doctor.dsn'),
+      verification: path('verification.dsn'), doctor: path('doctor.dsn'),
     },
     githubReadbackTokenFile: path('github-readback.token'),
     custody: { directory: path('journal'), witness: path('witness/head.json'), keyFile: path('journal.hmac') },
@@ -49,7 +49,7 @@ export const generate = (input: string, destination: string) => {
   return result;
 };
 
-export function pilotReplanFixturePolicy(rolePolicy: RolePolicy): RolePolicy {
+export function pilotReplanFixturePolicy(rolePolicy: RolePolicy, includeTaskRevocation = false): RolePolicy {
   const generated = new Set(rolePolicy.operations.map(row => row.operationId));
   for (const operation of ['usage.append', 'grant.issue_root'] as const) {
     assert.ok(generated.has(operation), `Generated pilot policy missing ${operation}`);
@@ -57,8 +57,14 @@ export function pilotReplanFixturePolicy(rolePolicy: RolePolicy): RolePolicy {
   const replan = OPERATION_REGISTRY.filter(row => !generated.has(row.operationId)
     && (row.operationId === 'replan.record_evidence' || row.operationId === 'replan.apply'));
   // The fixture also calls GoalIngress.status as the CLI Owner, with a planning read grant.
-  const operations = rolePolicy.operations.map(row => row.operationId === 'goal.read' && !row.purposes.includes('planning')
-    ? { ...row, purposes: [...row.purposes, 'planning'] }
-    : row);
+  const operations = rolePolicy.operations.map(row => {
+    if (row.operationId === 'goal.read' && !row.purposes.includes('planning')) {
+      return { ...row, purposes: [...row.purposes, 'planning'] };
+    }
+    if (row.operationId === 'grant.revoke' && includeTaskRevocation && !row.resourceKinds.includes('task')) {
+      return OperationSchema.parse({ ...row, resourceKinds: [...row.resourceKinds, 'task'] });
+    }
+    return row;
+  });
   return { ...rolePolicy, operations: [...operations, ...replan.map(row => OperationSchema.parse(row))] };
 }

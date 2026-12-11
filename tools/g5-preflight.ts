@@ -321,7 +321,7 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
     const pairs = await check('public_keys', 'invalid_or_mismatched_ed25519_keys', () => checkKeys(commission, doctor));
     if (pairs) results.push(...pairs);
     const target = await check('runtime_dsn', 'invalid_dsn_or_target_mismatch', async () => {
-      const first = await checkDsns(commission, dsnNames.filter(name => name !== 'verification'));
+      const first = await checkDsns(commission, dsnNames);
       const second = await checkDsns(doctor, ['app', 'doctor']);
       const admin = first.get('bootstrap')!;
       requireValid([...first.values(), ...second.values()].every(url =>

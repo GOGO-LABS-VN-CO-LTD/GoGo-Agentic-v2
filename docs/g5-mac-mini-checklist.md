@@ -76,7 +76,7 @@ toàn bộ giá trị trong dấu `<...>` bằng quyết định đã xác minh,
   "database": {
     "bootstrap": "<bootstrap-dsn-path>", "migrator": "<migrator-dsn-path>", "provision": "<provision-dsn-path>",
     "control": "<control-dsn-path>", "app": "<app-dsn-path>", "recovery": "<recovery-dsn-path>",
-    "verifier": "<verifier-dsn-path>", "doctor": "<doctor-dsn-path>"
+    "verifier": "<verifier-dsn-path>", "verification": "<verification-dsn-path>", "doctor": "<doctor-dsn-path>"
   },
   "githubReadbackTokenFile": "<control-github-readback-token-path>",
   "custody": { "directory": "<journal-dir>", "witness": "<witness-path>", "keyFile": "<hmac-key-path>" },
@@ -312,6 +312,7 @@ lại với cùng biến và secret. Host kit chỉ mở lại datastore đang �
 | `app` / `runtime-app.dsn` | `g5_exec_app`, app qua tenant RLS và đọc digest worker pin |
 | `recovery` / `runtime-recovery.dsn` | `g5_recovery`, recovery gate |
 | `verifier` / `runtime-verifier.dsn` | `g5_inventory_verifier`, verify inventory |
+| `verification` / `runtime-verification.dsn` | `g5_check_ingest`, ghi signed verification cho pilot dispatch |
 | `doctor` / `runtime-doctor.dsn` | `g5_doctor`, đọc gate và pin theo §7 |
 
 Chuẩn bị mật khẩu cho các login G5 trước bootstrap. Commission tạo role và

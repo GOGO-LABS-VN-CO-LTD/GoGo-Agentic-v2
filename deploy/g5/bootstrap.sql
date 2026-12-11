@@ -100,8 +100,10 @@ BEGIN
   ELSIF 'g5_doctor' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_doctor', current_database());
   END IF;
-  IF login_roles ? 'g5_check_ingest' THEN
+  IF 'g5_check_ingest' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_check_ingest', current_database());
+  END IF;
+  IF login_roles ? 'g5_check_ingest' THEN
     IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
       WHERE n.nspname='v2' AND p.proname='record_g5_verification') THEN
       GRANT USAGE ON SCHEMA v2 TO g5_check_ingest;

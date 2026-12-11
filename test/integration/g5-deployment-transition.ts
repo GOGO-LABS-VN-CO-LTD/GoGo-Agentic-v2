@@ -359,6 +359,9 @@ export async function completeTransitionRun(t: TestContext, fixture: TransitionF
   const env = await executionHost(worktree, requestFile, manifestFile, proofFile);
   env.G5_USAGE_BINDING_PATH = await file('transition-usage-binding.json', JSON.stringify(usageBinding));
   delete env.G5_TEST_VERIFICATION_DB_FILE;
+  // The fixture builder reports its turn usage only on this path. The barrier is released before the launch.
+  env.G5_TEST_USAGE_LAUNCH_BARRIER = await file('transition-usage-barrier', '');
+  await file('transition-usage-barrier.release', '');
   const run = () => exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
     '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', requestFile], { env: { ...process.env, ...env }, signal: t.signal });
   await assert.rejects(run(), (error: { stdout?: string }) => {
@@ -382,6 +385,14 @@ export async function completeTransitionRun(t: TestContext, fixture: TransitionF
   const published: unknown = JSON.parse((await run()).stdout);
   assert.partialDeepStrictEqual(published, { status: 'published', sha });
   await reconcile(manifest, z.object({ ref: z.string(), sha: z.string() }).parse(await json(env.G5_TEST_EFFECTS!)));
+  // Completion needs the builder's own settlement: a lost response keeps the lifecycle proof outstanding.
+  assert.deepEqual((await withConnection(fixture.admin, sql => sql.query(`SELECT c.request_id,l.body->>'outcome' AS outcome,
+    l.body#>>'{cost,kind}' AS cost FROM v2.scheduler_claims c
+    JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+    JOIN v2.usage_reservations u ON (u.scope_id,u.goal_id,u.run_id,u.invocation_id)=(c.scope_id,c.goal_id,c.run_id,e.body->>'invocationId')
+    JOIN v2.usage_ledger l ON (l.scope_id,l.invocation_id,l.account_id,l.kind)=(u.scope_id,u.invocation_id,u.account_id,'settlement')
+    WHERE (c.scope_id,c.goal_id)=($1,$2)`, [scopeKey(path.scope), path.goalId]))).rows,
+  [{ request_id: successor.requestId, outcome: 'succeeded', cost: 'cli_without_bill' }]);
   const terminal = () => cli('finalize', ...args.slice(0, 3));
   const completed = await terminal();
   if (z.object({ status: z.literal('completed') }).safeParse(completed).success === false) {

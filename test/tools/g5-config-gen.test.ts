@@ -245,7 +245,7 @@ void test('the explicit Telegram policy profile changes only Goal status and que
   ] as const) {
     assert.deepEqual(telegramRows.get(operationId), { ...common, operationId, channels, action, privilege, approvalClass });
   }
-  assert.equal(v3.rolePolicy.operations.length, 16);
+  assert.equal(v3.rolePolicy.operations.length, v2.rolePolicy.operations.length + 2);
   assert.deepEqual(v3.rolePolicy.operations.map(row => row.operationId),
     OPERATION_REGISTRY.map(row => row.operationId).filter(operation => telegramRows.has(operation)));
   assert.deepEqual(v3.rolePolicy.operations.filter(row => !['goal.read', status, question].includes(row.operationId)),

@@ -10,10 +10,9 @@ import { promisify } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { NativeConnection, Worker } from '@temporalio/worker';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize } from '../../src/contracts/digests.ts';
 import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
 import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
-import { preplanGoalCloseBytes } from '../../src/contracts/preplan-goal-close.ts';
 import type { PreplanGoalCloseClaims } from '../../src/contracts/preplan-goal-close.ts';
 import { Commands, HeadSchema, goalKey, workflowKey } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
@@ -156,7 +155,8 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       reason: { ...evidence, evidenceId: 'owner-ended-pilot' }, evidence: { ...evidence, evidenceId: 'owner-reviewed-empty-pilot' },
     };
     // Keep the lifecycle regression runnable against the base CLI before either new verb existed.
-    const signClaims = (draft: PreplanGoalCloseClaims) => sign(null, preplanGoalCloseBytes(draft), files.ownerKey.privateKey).toString('base64url');
+    const signClaims = (draft: PreplanGoalCloseClaims) =>
+      sign(null, Buffer.from(canonicalize(draft.version, draft), 'utf8'), files.ownerKey.privateKey).toString('base64url');
     const proof = { claims, signature: signClaims(claims) };
     const closeFile = await files.file(runId + '.close-proof.json', JSON.stringify(proof));
     const proofDigest = canonicalDigest(proof);

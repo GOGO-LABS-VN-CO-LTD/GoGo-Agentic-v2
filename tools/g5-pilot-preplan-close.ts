@@ -161,8 +161,9 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
   const observe = () => db.run(owner.context, read, baseline);
 
   try {
-    const { head } = await observe();
+    const observed = await observe();
     const initial = await describe();
+    const { head } = initial.status.name === 'COMPLETED' ? await observe() : observed;
     requirePilot(initial.status.name === 'RUNNING' || head.workflow_sequence === 3, 'preplan_close_lineage');
     // Replay the deterministic command through the gate on every invocation.
     const resume = () => submit(head.sequence === 3 ? finishCommand : cancelCommand);
@@ -185,7 +186,8 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
             const { head: current } = await observe();
             const execution = await describe();
             if (execution.status.name === 'COMPLETED') {
-              requirePilot(current.workflow_sequence === 3, 'preplan_close_projection');
+              const { head: completed } = await observe();
+              requirePilot(completed.workflow_sequence === 3, 'preplan_close_projection');
               return;
             }
             if (current.sequence === 2 && current.workflow_sequence === 2

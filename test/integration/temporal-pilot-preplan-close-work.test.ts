@@ -20,9 +20,9 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
   const { actorId, principalId } = config.identities.worker.subject;
   for (const { kind, target } of goals) {
     const { keys, path } = target;
-    const reservation = async () => query(`INSERT INTO v2.usage_reservations
+    const reservation = (goalId: string | null = path.goalId) => query(`INSERT INTO v2.usage_reservations
       (scope_id,goal_id,invocation_id,account_id,body) VALUES ($1,$2,$3,'pilot',$4)`,
-    [...keys, 'invocation-' + kind, { scope: path.scope, invocationId: 'invocation-' + kind, billingAccountId: 'pilot' }]);
+    [keys[0], goalId, 'invocation-' + kind, { scope: path.scope, invocationId: 'invocation-' + kind, billingAccountId: 'pilot' }]);
     if (kind === 'after-cancel') {
       const { files } = fixture;
       const reached = join(files.directory, 'finish-ready');
@@ -59,7 +59,8 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
     } else if (kind === 'cursor') {
       await query('UPDATE v2.goal_heads SET workflow_token=$3 WHERE (scope_id,goal_id)=($1,$2)', [...keys, 'e'.repeat(64)]);
     } else {
-      await reservation();
+      // Turn foreign keys need a reservation, but only the turn should block this Goal.
+      await reservation(kind === 'reservation' ? path.goalId : null);
       if (kind !== 'reservation') {
         const envelope = [...keys, actorId, principalId, hash];
         await query('INSERT INTO v2.pilot_planning_envelopes VALUES ($1,$2,$3,$4,1,$5,$5)', envelope);

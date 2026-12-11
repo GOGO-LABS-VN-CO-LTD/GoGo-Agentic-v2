@@ -13,6 +13,8 @@ import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifie
 import { verificationClaims } from '../src/persistence/g5-verification.ts';
 import { g5OwnerApprovalClaims, g5OwnerRunClaims } from '../src/persistence/g5-owner-key.ts';
 
+import { pilotGrantBytes, pilotGrantClaims, pilotGrantExpiry } from './g5-pilot-grant.ts';
+
 const proofClaims = z.strictObject({
   channel: z.enum(['cli', 'worker']), externalId: z.string().min(1).max(512),
   sessionId: id, subject: SubjectSchema, scope: ProductSchema, environmentId: id,
@@ -84,8 +86,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -117,9 +119,14 @@ async function main(args: string[]) {
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
     return;
   }
-  if (command === 'verification') {
-    const claims = verificationClaims.parse(JSON.parse(input.toString('utf8')));
-    const bytes = Buffer.from(canonicalDigest(claims), 'ascii');
+  if (command === 'verification' || command === 'grant') {
+    const draft: unknown = JSON.parse(input.toString('utf8'));
+    const claims = command === 'grant' ? pilotGrantClaims.parse(draft) : verificationClaims.parse(draft);
+    if (claims.action === 'issue-grant' && (Date.parse(claims.issuedAt) > Date.now()
+        || Date.parse(pilotGrantExpiry(claims)) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519')) {
+      throw new Error('signing_claims_or_key');
+    }
+    const bytes = claims.action === 'issue-grant' ? pilotGrantBytes(claims) : Buffer.from(canonicalDigest(claims), 'ascii');
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

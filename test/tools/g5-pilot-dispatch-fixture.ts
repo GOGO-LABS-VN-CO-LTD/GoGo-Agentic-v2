@@ -572,6 +572,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
+    grantCommand: (verb: 'issue-grant' | 'record-verification', file: string) =>
+      runPilotDispatch(deployment, { ...host, provision: () => Promise.resolve(pool) }, [verb, path.goalId, file]),
     verifyBase: (revision: string, marked = true) => { verifiedRevision = revision; verifiedRevisionMarked = marked; },
     setSuccessor: (selected: PlanVersion, pinned: PlanVersion, requestId: string) => {
       currentPlan = selected;

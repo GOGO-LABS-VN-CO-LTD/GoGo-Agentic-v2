@@ -12,6 +12,7 @@ const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
 const lifecycleFile = 'test/integration/temporal.test.ts';
 const pilotFiles = [
   'test/integration/temporal-pilot-dispatch.test.ts',
+  'test/integration/temporal-pilot-dispatch-policy.test.ts',
   'test/integration/temporal-pilot-planner.test.ts',
   'test/integration/temporal-pilot-critique.test.ts',
 ];
@@ -24,8 +25,8 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   assert.deepEqual(testFiles(pilot), pilotFiles);
   const dispatchPlanner = manifest.scripts['test:temporal-pilot-dispatch-planner:it'];
   const critique = manifest.scripts['test:temporal-pilot-critique:it'];
-  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, 2));
-  assert.deepEqual(testFiles(critique), pilotFiles.slice(2));
+  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, -1));
+  assert.deepEqual(testFiles(critique), pilotFiles.slice(-1));
   for (const script of [lifecycle, pilot, dispatchPlanner, critique]) {
     assert.match(script, /^V2_TEMPORAL_IT=1 /u);
     assert.match(script, / --test-reporter=tap --test-concurrency=1 --test-timeout=540000 /u);

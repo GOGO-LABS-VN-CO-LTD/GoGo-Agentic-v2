@@ -10,16 +10,23 @@ export const verificationClaims = z.strictObject({ action: z.literal('record-ver
   check: CompletionReadback.shape.checks.element });
 const signedVerification = z.strictObject({ claims: verificationClaims, signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u) });
 
-export async function ingestPilotVerification(input: unknown, environmentId: string, goal: GoalPath, verifier: Subject,
+export async function ingestPilotVerification(input: unknown, environmentId: string, policyDigest: string, goal: GoalPath, verifier: Subject,
   key: KeyObject, read: Sql, write: (work: (sql: Sql) => Promise<void>) => Promise<void>) {
   const { claims, signature } = signedVerification.parse(input);
   const { check } = claims;
   const { path, grant } = check;
   if (key.asymmetricKeyType !== 'ed25519' || !verify(null, Buffer.from(canonicalDigest(claims), 'ascii'), key,
     Buffer.from(signature, 'base64url'))) throw new Error('verification_signature');
+  // The live grant's capability ID commits to the original Owner-signed issue claims.
+  const capabilityId = 'g5-pilot-' + canonicalDigest({
+    version: 1, action: 'issue-grant', kind: 'verification', environmentId, policyDigest,
+    path: { scope: path.scope, goalId: path.goalId }, planId: path.planId, taskId: path.taskId,
+    grantId: grant.grantId, grantee: grant.grantee, issuedAt: grant.issuedAt, expiresAt: grant.expiresAt,
+  });
   if (claims.environmentId !== environmentId || !sameGoal(path, goal) || !sameSubject(check.verifiedBy, verifier)
       || !sameSubject(grant.grantee, verifier) || !sameScope(grant.granteeScope, goal.scope)
-      || grant.capability.action !== 'verify'
+      || grant.kind !== 'direct' || grant.capability.capabilityId !== capabilityId
+      || grant.capability.action !== 'verify' || grant.capability.purpose !== 'verify'
       || grant.capability.resource.kind !== 'task' || grant.capability.resource.resourceId !== path.taskId
       || !sameScope(grant.capability.resource.scope, path.scope)) throw new Error('verification_binding');
   await assertControlGrant(read, grant);

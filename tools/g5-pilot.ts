@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, createPublicKey, pbkdf2Sync, randomBytes, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -5,8 +6,9 @@ import { lstat, open, readFile, realpath } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import type { UserInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { SignedDeploymentTransitionSchema } from '../src/contracts/deployment-transition.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../src/contracts/digests.ts';
 import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
@@ -15,6 +17,7 @@ import { assertPilotWindowHint, pilotPlanningWindow } from '../src/entry/g5-pilo
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
+import { DeploymentTransitionDenied, transitionDeployment } from '../src/persistence/deployment-transition.ts';
 import { pilotRequestNamespace, workflowKey } from '../src/persistence/commands.ts';
 import { opaqueWorkflowId } from '../src/temporal/wire.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
@@ -701,7 +704,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     return preflightPilotExecution(process.env);
   }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, 'provision-planning-window': 3, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, ...dispatchLengths,
   };
   const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
   requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy) && configPath, 'usage');
@@ -736,6 +739,46 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     const appUrl = await check('app_dsn', () => dsn('app'));
     const doctorUrl = await check('doctor_dsn', () => dsn('doctor'));
     requireCheck(appUrl.host === doctorUrl.host && appUrl.pathname === doctorUrl.pathname, 'database_target');
+    if (command === 'transition-deployment') {
+      const provisionUrl = await check('provision_dsn', () => dsn('provision'));
+      requireCheck(provisionUrl.host === appUrl.host && provisionUrl.pathname === appUrl.pathname, 'database_target');
+      const sourcePolicy = await check('transition_source_policy', async () =>
+        RolePolicySchema.parse(JSON.parse((await readPilotSecret(args[2]!)).toString())));
+      const proof = await check('transition_proof', async () =>
+        SignedDeploymentTransitionSchema.parse(JSON.parse((await readPilotSecret(args[3]!)).toString())));
+      const releaseSha = await check('transition_release', () => {
+        const cwd = fileURLToPath(new URL('..', import.meta.url));
+        const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
+          GIT_OPTIONAL_LOCKS: '0' };
+        // TA mounts the measured checkout read-only under supervisor ownership.
+        const fixtureOptions = !productionUser && testInventoryPinPath !== undefined
+          ? ['-c', 'safe.directory=' + resolve(cwd)] : [];
+        const git = (...parameters: string[]) => execFileSync('/usr/bin/git', [...fixtureOptions, ...parameters], {
+          cwd, env, encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        requireCheck(!productionUser || git('status', '--porcelain', '--untracked-files=no') === '', 'transition_release');
+        return Promise.resolve(git('rev-parse', '--verify', 'HEAD'));
+      });
+      requireCheck(proof.claims.releaseSha === releaseSha, 'transition_release');
+      const runId = config.dispatch?.runId;
+      requireCheck(runId, 'transition_run');
+      const workerKey = await check('worker_key_pin', () => workerIssuer(config));
+      await check('app_login', () => requireG5AppLogin(pool(appUrl.href)));
+      const journalHead = async () => {
+        const journal = await journalFor(config);
+        requireCheck(await custodyPresent(config), 'signed_witness');
+        return journal.head();
+      };
+      try {
+        return await transitionDeployment(pool(provisionUrl.href), {
+          environmentId: config.environmentId, path: pilotPlanPath(config, runId), runId,
+          releaseSha, sourcePolicy, targetPolicy: config.rolePolicy, identities: config.identities,
+          workerKey, journalHead,
+        }, proof);
+      } catch (error) {
+        throw new PilotFailure(error instanceof DeploymentTransitionDenied ? error.message : 'transition_failed');
+      }
+    }
     if (command === 'provision-planning-window') {
       const provisionUrl = await check('provision_dsn', () => dsn('provision'));
       requireCheck(provisionUrl.host === appUrl.host && provisionUrl.pathname === appUrl.pathname, 'database_target');

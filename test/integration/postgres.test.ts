@@ -469,6 +469,23 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-final-evidence', undefined, false, 'A-04');
     await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-prestart-retry');
   });
+  await t.test('#441/A-03 transition receipt writes require the pilot provision login', async () => {
+    await withGoalCliDatabase(host, databaseUri('postgres'), async db => {
+      await applyHistoricalMigrations(db, '0082_g5_pilot_root_grants.sql');
+      const deployment = () => withConnection(db, sql => sql.query('SELECT * FROM v2.deployment'));
+      const before = (await deployment()).rows;
+      await migrate(db);
+      assert.deepEqual((await deployment()).rows, before);
+      assert.equal(await withConnection(db, async sql => (await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount), 0);
+    }, true);
+    const attempt = (sql: Sql) => sql.query(`INSERT INTO v2.deployment_transition_receipts
+      (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,$2,$3,$4,$5)`,
+    ['dev-fixture', 'unauthorized', 'a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)]);
+    await assert.rejects(withConnection(app, attempt), { code: '42501' });
+    await assert.rejects(provision(admin, async sql => { await attempt(sql); }), { code: '42501' });
+    await assert.rejects(withConnection(app, sql => sql.query('SELECT v2.freeze_deployment_transition_baseline()')), { code: '42501' });
+    assert.equal(await withConnection(admin, async sql => (await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount), 0);
+  });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));

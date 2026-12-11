@@ -16,6 +16,7 @@ const authorityCases = {
   a: [
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
+    '#441/A-03 transition receipt writes require the pilot provision login',
   ],
   'b-publication': [
     '#415/A-03 publication requires a bound publisher',
@@ -213,7 +214,7 @@ void test('Checkpoint cases run once in PostgreSQL A with matching trusted-admis
   assert.deepEqual(registrations, labels.map(label => [label, 'integration-postgres-a']));
 });
 
-void test('#415 requires every authority case in exactly one PostgreSQL slot', () => {
+void test('Trusted admission requires every authority case in exactly one PostgreSQL slot', () => {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
     const file = scripts[shard.script]?.split(' ').at(-1);
@@ -221,7 +222,7 @@ void test('#415 requires every authority case in exactly one PostgreSQL slot', (
     const source = readFileSync(new URL(file, root), 'utf8');
     const registrations = source.match(/import \{ register(?:Publication|Recovery)Cases \} from '(\.\/[^']+)'/u);
     const cases = registrations?.[1] ? readFileSync(new URL(registrations[1], new URL(file, root)), 'utf8') : source;
-    return [...cases.matchAll(/await t\.test\('(#415\/[^']+)'/g)]
+    return [...cases.matchAll(/await t\.test\('(#(?:415|441)\/[^']+)'/g)]
       .map(([, label]) => [label, shard.name]);
   });
   assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>

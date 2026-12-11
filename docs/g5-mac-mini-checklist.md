@@ -149,11 +149,27 @@ Hai row evidence chỉ cho phép cùng Product scope (`sharedRead: false`).
 3. Owner ký lại owner proof trên máy riêng, custodian ký lại worker proof.
    Đối chiếu custody plan đã duyệt với digest mới. Dừng nếu proof hoặc
    custody plan còn ghim digest cũ.
-4. Recommission theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini).
-   Deployment đã ghim digest cũ sẽ trả `deployment_binding`. Giữ gate đóng
-   và dừng chờ phương án chuyển deployment được Owner duyệt.
-5. Chỉ chạy pilot `prepare` sau khi `doctor` báo **READY** cho đúng deployment
-   với digest mới. Dừng nếu digest lệch hoặc `doctor` chưa **READY**.
+4. Trên clone đã restore, áp migration `0083_deployment_transition.sql` qua
+   migrator bằng login `g5_migrate`. Giữ gate gọi model đóng. Chuẩn bị JSON
+   RolePolicy nguồn và [claims theo schema](../src/contracts/deployment-transition.ts)
+   khớp baseline đã đo gồm environment, full release SHA, hai digest,
+   delta #439, RUN/Goal/Workflow và lineage, recovery generation, plan digest,
+   approval ID, nonce và expiry. Owner ký proof trên máy riêng.
+
+   ```sh
+   node --import tsx tools/g5-owner-sign.ts transition-deployment "$OWNER_KEY_FILE" owner.pub transition-claims.json transition-proof.json
+   ./deploy/g5/host/g5-pilot.sh transition-deployment "$G5_PILOT_CONFIG" from-role-policy.json transition-proof.json
+   ```
+
+   Chạy lệnh thứ hai dưới `gogo-runtime` từ checkout của release Owner đã ký.
+   `G5_PILOT_CONFIG` dùng bundle `TO`. Ba file đầu vào trên host dùng mode
+   `0600`. Lưu receipt từ stdout và đối chiếu environment, hai digest, nonce.
+   Nếu mất ACK, gửi lại cùng proof để đọc lại receipt.
+5. Sau khi nhận receipt, recommission theo
+   [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini)
+   bằng proof và custody plan đã ghim `TO`. Chỉ chạy `prepare --bind-legacy`
+   khi `doctor` báo **READY** trên đúng deployment và digest `TO`.
+   Cutover live #385 cần proof Owner riêng cho baseline thực đo.
 
 Pilot #439 cần hai proof Owner ký trên máy riêng sau khi Goal và authority tương ứng
 đã có. Claims dùng `version: 1`, `action: "issue-grant"`, `environmentId`,
@@ -172,7 +188,7 @@ node --import tsx tools/g5-owner-sign.ts grant "$OWNER_KEY_FILE" owner.pub grant
 ```
 
 Lệnh host chạy dưới `gogo-runtime`. #385 cần dời REL, sinh lại artifacts, ký lại
-proof gắn digest và recommission trước khi diễn tập S-04b-2.
+proof gắn digest và chạy transition, giữ receipt rồi recommission trước khi diễn tập S-04b-2.
 
 ### Ký và bàn giao artifact
 

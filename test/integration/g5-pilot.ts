@@ -25,7 +25,7 @@ const logins = {
 } as const;
 
 export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal) {
-  return async (command: 'grant' | 'verification', name: string, claims: unknown) => {
+  return async (command: 'grant' | 'verification' | 'transition-deployment' | 'renew', name: string, claims: unknown) => {
     const attempt = await mkdtemp(join(directory, name + '-'));
     const input = join(attempt, 'claims.json');
     const output = join(attempt, 'proof.json');
@@ -77,6 +77,7 @@ export async function pilotFiles(t: TestContext, adminUrl: string, environmentId
     database[use] = await file(use + '.dsn', url.href);
   }
   const ownerKey = generateKeyPairSync('ed25519');
+  const workerKey = generateKeyPairSync('ed25519');
   const workerIssuer = generateKeyPairSync('ed25519').publicKey;
   const attemptIssuer = await file('worker-issuer.pub', workerIssuer.export({ type: 'spki', format: 'pem' }));
   const createdAt = Date.now();
@@ -88,10 +89,10 @@ export async function pilotFiles(t: TestContext, adminUrl: string, environmentId
       inventoryRoot: join(directory, 'inventory'), ledgerPath: join(directory, 'publish.sqlite'),
       hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' } };
   const config = {
-    ...deployment, scope, identities: { owner: await binding('owner', 'owner', 'owner', ownerKey), worker: await binding('worker') },
+    ...deployment, scope, identities: { owner: await binding('owner', 'owner', 'owner', ownerKey), worker: await binding('worker', 'worker', 'worker', workerKey) },
     database, custody, inventory: { artifact, signature }, dispatch,
   };
-  return { directory, config, file, binding, testPinPath, ownerKey, workerIssuer, async run(this: void,
+  return { directory, config, file, binding, testPinPath, ownerKey, workerKey, workerIssuer, async run(this: void,
     command: 'commission' | 'doctor', temporal: PilotConfig['temporal'],
     overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory' | 'dispatch'>> = {}, pinPath = testPinPath) {
     const inputs = command === 'doctor' ? {

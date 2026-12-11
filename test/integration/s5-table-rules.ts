@@ -46,7 +46,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   budget_accounts: rule(none), budget_window_bindings: rule(rows(['command'])), pilot_window_owners: rule(none),
   brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
-  denials: rule(none), deployment: rule(none), document_acl: rule(none), documents: acl,
+  denials: rule(none), deployment: rule(none), deployment_transition_receipts: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
   // Publication evidence is read-only to v2_app. The matrix binds command purpose.

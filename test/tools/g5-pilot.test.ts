@@ -23,12 +23,23 @@ import { bootstrapPilot, pilotDispatchPools, pilotGitHubReadback, provisionPilot
 import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
-import { assertPilotWindowPrepare } from '../integration/g5-pilot-dispatch.ts';
+import { assertPilotWindowPrepare, transitionDispatchEnv } from '../integration/g5-pilot-dispatch.ts';
 
 const temporal = {
   configFile: '/unused/production.yaml', serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
   frontendAddress: '127.0.0.1:7233', persistence: { version: '1.1' }, visibility: { version: '1.1' },
 };
+
+void test('#441 restored dispatch config loads the same planning fixture as the original pilot', async t => {
+  const { config, file } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/transition_clone');
+  const restored = await file('restored-pilot.json', JSON.stringify(config));
+  const ports = await file('ports.json', JSON.stringify({ configPath: restored + '.old', callerGrants: {},
+    approvalFile: '', candidateFile: '', preparedFile: '', gateTrace: '', appDsn: '' }));
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/g5-pilot-dispatch-preload.ts',
+    '--eval', ''], { encoding: 'utf8', env: { PATH: process.env.PATH, G5_TEST_PRODUCTION_DISPATCH: '1',
+    G5_TEST_DISPATCH_FIXTURE: ports, ...transitionDispatchEnv(restored) } });
+  assert.equal(child.status, 0, child.stderr);
+});
 
 void test('#381 repeated critic attestations during prepare share the verified control pool', t => {
   const opened: ConnectionPool[] = [];

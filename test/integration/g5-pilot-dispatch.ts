@@ -179,7 +179,7 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
 
 export async function setupChild(path: string) {
   const fixture = fixtureFiles.parse(await readJson(path));
-  const config = await readJson(fixture.configPath) as PilotConfig;
+  const config = await readJson(process.env.G5_TEST_DISPATCH_CONFIG ?? fixture.configPath) as PilotConfig;
   const bindings = { ...defaultBindings, budgetPolicyDigest: fixture.budgetPolicyDigest ?? defaultBindings.budgetPolicyDigest };
   const requestPath = process.env.G5_TEST_DISPATCH_EXECUTION;
   if (requestPath) {
@@ -1162,6 +1162,10 @@ export function assertPilotWindowPrepare(result: unknown, window: string, otherW
     [`fixture_cross_window_denied ${window} → ${otherWindow}`]);
 }
 
+export function transitionDispatchEnv(configFile: string): NodeJS.ProcessEnv {
+  return { G5_TEST_DISPATCH_CONFIG: configFile };
+}
+
 export function g5DeploymentTransitionCase(t: TestContext, mode: 'terminal' | 'denial-race') {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, undefined, false, undefined, 'material', mode);
 }
@@ -1395,7 +1399,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
       const callerConfig = workerProof ? await files.file('worker-cancel-config.json', JSON.stringify({
         ...config, identities: { ...config.identities, owner: { ...config.identities.owner, proofFile: workerProof } },
-      })) : extraEnv.G5_TEST_PLANNER_CONFIG ?? configPath;
+      })) : extraEnv.G5_TEST_DISPATCH_CONFIG ?? extraEnv.G5_TEST_PLANNER_CONFIG ?? configPath;
       const options = { env: { ...env, ...wrapperEnv, ...extraEnv }, signal };
       if (production) {
         assert.deepEqual(extraPreload, []);
@@ -3000,7 +3004,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               return ['transition-deployment', 'commission', 'doctor'].includes(verb)
                 ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
                   files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
-                : await invoke([], { G5_TEST_PLANNER_CONFIG: configFile }, verb, ...args);
+                : await invoke([], transitionDispatchEnv(configFile), verb, ...args);
             } finally { await rm(input, { recursive: true, force: true }); }
           };
           const withProjection = async (current: PilotConfig, work: () => Promise<void>) => {

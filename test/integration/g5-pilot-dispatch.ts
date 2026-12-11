@@ -66,6 +66,7 @@ import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
+import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
@@ -1962,7 +1963,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                       'push', effect.target_digest, intent, approvedInput, manifest.approvalGrantPolicyVersion, dispatch]));
               assert.deepEqual((await writeEffect(request, pilotTarget, effect.intent_digest, false)).rows, [{ written: true }]);
               // The real worker's exact prepared delivery cannot dispatch before a verifier records evidence.
-              assert.deepEqual((await writeEffect(request, pilotTarget, effect.intent_digest, true)).rows, [{ written: false }]);
+              await assert.rejects(writeEffect(request, pilotTarget, effect.intent_digest, true),
+                { code: '42501', message: 'g5_publish_verification_required' });
+              await seedPublishVerification(admin, request, await fixtureVerificationCredentials(hostEnv.G5_TEST_VERIFICATION_CREDENTIALS!));
+              const verified = await authority.workerBroker.run(authority.worker, { purpose: 'execution', action: 'read' },
+                sql => sql.query('SELECT v2.g5_publish_verified($1,$2,$3,$4,$5,$6,$7) AS verified',
+                  [...keys, request.planDigest, effect.sha]));
+              assert.deepEqual(verified.rows, [{ verified: true }]);
               for (const dispatch of [false, true]) {
                 const changedRequest: typeof request = { ...request, invocationId: 'different-invocation' };
                 assert.deepEqual((await writeEffect(changedRequest, pilotTarget, effect.intent_digest, dispatch)).rows, [{ written: false }]);

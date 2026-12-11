@@ -1,3 +1,4 @@
+import { decisions, generate, generatorArgs, pilotReplanFixturePolicy } from './g5-config-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
@@ -29,57 +30,15 @@ const operations = [
   ['plan.admit', ['worker'], ['service'], 'execution', ['approval']],
   ['owner_review.open', ['cli'], ['owner'], 'owner-review', ['approval']],
   ['owner_review.respond', ['cli'], ['owner'], 'owner-review', ['approval']],
+  ['usage.append', ['worker'], ['service'], 'metering', ['usage']],
   ['effect.dispatch', ['worker'], ['service'], 'execution', ['repository']],
   ['effect.preplan_read', ['worker'], ['service'], 'reason', ['tool']],
   ['evidence.read', ['cli', 'worker'], ['owner', 'service'], 'reason', ['brain']],
   ['evidence.export', ['cli', 'worker'], ['owner', 'service'], 'verify', ['brain']],
   ['agent.use', ['worker'], ['service'], 'execution', ['agent']],
   ['grant.revoke', ['cli'], ['owner'], 'access-control', ['agent', 'repository']],
-  ['grant.issue_root', ['cli'], ['owner'], 'access-control', ['agent', 'repository']],
+  ['grant.issue_root', ['cli'], ['owner'], 'access-control', ['agent', 'repository', 'task', 'usage']],
 ] as const;
-
-function decisions(root: string) {
-  const path = (name: string) => join(root, name);
-  const { dispatch } = commissionTemplate;
-  return {
-    identities: {
-      owner: { epoch: 2, sessionId: 'owner-session', proofFile: path('owner-proof.json'), publicKeyFile: path('owner.pub') },
-      worker: { epoch: 3, sessionId: 'worker-session', proofFile: path('worker-proof.json'), publicKeyFile: path('worker.pub') },
-    },
-    database: {
-      bootstrap: path('bootstrap.dsn'), migrator: path('migrator.dsn'), provision: path('provision.dsn'),
-      control: path('control.dsn'), app: path('app.dsn'), recovery: path('recovery.dsn'), verifier: path('verifier.dsn'),
-      doctor: path('doctor.dsn'),
-    },
-    githubReadbackTokenFile: path('github-readback.token'),
-    custody: { directory: path('journal'), witness: path('witness/head.json'), keyFile: path('journal.hmac') },
-    inventory: { signature: path('inventory.sig') },
-    temporal: {
-      configFile: path('temporal/production.yaml'),
-      persistence: { passwordFile: path('persistence.password'), probePasswordFile: path('persistence-probe.password') },
-      visibility: { passwordFile: path('visibility.password'), probePasswordFile: path('visibility-probe.password') },
-    },
-    dispatch: {
-      ...dispatch, runId: 'g5-sandbox-pilot', createdAt: '2026-12-04T00:00:00Z', grantExpiresAt: '2026-12-05T00:00:00Z',
-      repository: path('GoGo-Agentic-v2-sandbox'), tenantRoot: root, worktreeRoot: path('work/worktrees'),
-      baseSha: '850747dabcd0123456789abcd0123456789abcde',
-      attempt: { ...dispatch.attempt, workerProofPublicKey: path('attempt-issuer.pub'), inventoryRoot: path('receipt/inventory'),
-        ledgerPath: path('receipt/publish.sqlite'), hostId: 'macmini-pilot', bootId: 'b13b1653-9d96-4e98-a4a2-126ab0cd3e12',
-        daemonId: 'pilot-daemon:1' },
-    },
-  };
-}
-
-const generatorArgs = (input: string, destination: string) =>
-  ['--import', 'tsx', 'tools/g5-config-gen.ts', input, destination];
-
-const generate = (input: string, destination: string) => {
-  const result = spawnSync(process.execPath, generatorArgs(input, destination), {
-    cwd: repo, encoding: 'utf8',
-  });
-  assert.ifError(result.error);
-  return result;
-};
 
 void test('generator writes the pilot allowlist and scope through its CLI', async t => {
   const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-'));
@@ -114,7 +73,7 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
     purposes: [purpose], resourceKinds, sharedRead: false,
   }));
   const policyDigest = rolePolicyDigest(commission.rolePolicy);
-  assert.equal(policyDigest, '49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f');
+  assert.equal(policyDigest, '6ec0090ac661eb837389c0a51e35af9d2fc436019ce4e7f81f00d760ab91dac8');
   for (const config of [commission, doctor, pilot]) {
     assert.deepEqual(config.scope, scope);
     assert.equal(config.environmentId, environmentId);
@@ -681,4 +640,25 @@ void test('the checklist retires the bootstrap DSN and preserves the generated p
   assert.equal(result.status, 0, result.stderr);
   await assert.rejects(lstat(chosen.database.bootstrap), { code: 'ENOENT' });
   assert.deepEqual(await readFile(pilot), before);
+});
+
+void test('#439 pilot replan fixture requires both generated grant operations', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, result.stderr);
+  const { rolePolicy } = configSchema.parse(JSON.parse(await readFile(join(destination, 'pilot.json'), 'utf8')));
+  const fixture = pilotReplanFixturePolicy(rolePolicy);
+  const generated = new Set(rolePolicy.operations.map(row => row.operationId));
+  assert.deepEqual(fixture.operations.filter(row => !generated.has(row.operationId))
+    .map(row => row.operationId).sort(), ['replan.apply', 'replan.record_evidence']);
+  for (const operation of ['usage.append', 'grant.issue_root'] as const) {
+    assert.deepEqual(fixture.operations.find(row => row.operationId === operation),
+      rolePolicy.operations.find(row => row.operationId === operation));
+    assert.throws(() => pilotReplanFixturePolicy({ ...rolePolicy,
+      operations: rolePolicy.operations.filter(row => row.operationId !== operation) }), new RegExp(operation, 'u'));
+  }
 });

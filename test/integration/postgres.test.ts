@@ -113,7 +113,7 @@ import { applyHistoricalMigrations, assertPolicyDenial, resolveFixtureIdentity, 
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 import copiedState from '../fixtures/g1-5/copied-state.manifest.json' with { type: 'json' };
-import v1Journal from '../fixtures/g1-5/v1-journal.json' with { type: 'json' };
+import archivedV1Journal from '../fixtures/g1-5/v1-journal.json' with { type: 'json' };
 
 function latch() {
   let open!: () => void;
@@ -5338,6 +5338,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
     currentRepositoryRevision = moved.to;
     assert.equal(await dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
       () => Promise.resolve(remoteSuccess)), 'confirmed');
+
+    // A G5 lease uses only refreshes marked by the pilot control session.
+    const sandbox = await seedDispatch('v2-012-g5-effect', original, 8);
+    assert.equal((await withConnection(admin, sql => sql.query(`UPDATE v2.leases SET launch_intent=$6, launch_started=true
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+    [...sandbox.runKey, sandbox.attempt.deliveryAttemptId]))).rowCount, 1);
+    await assertPolicyDenial(admin, dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => assert.fail('unmarked refresh reached a G5 effect')), 'g5_unverified_base_refresh');
+    currentRepositoryRevision = task.baseRevision;
+    assert.equal(await dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => Promise.resolve(remoteSuccess)), 'confirmed');
   });
 
   await t.test('V2-012 in-flight effect stays fenced across replacement, quarantine and late acknowledgement', async () => {
@@ -5739,7 +5750,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const manifestDigest = '144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69';
     assert.equal(sha256(manifestBytes), manifestDigest);
     const journalDigest = '4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a';
-    const journalManifestPin = '57895e240aa04e07e1db7fe45f37b1bb932b214e5ce6216552eea166eec8c67f';
+    const archivedManifestPin = '57895e240aa04e07e1db7fe45f37b1bb932b214e5ce6216552eea166eec8c67f';
+    const { journal: archivedJournal, ...archivedManifest } = archivedV1Journal;
+    assert.equal(canonicalDigest(archivedManifest), archivedManifestPin);
+    assert.equal(archivedManifest.mapping.target.policyDigest, copiedState.rolePolicyDigest);
+    // The archive keeps the original policy; a fresh import decision pins the current fixture deployment.
+    const manifest = { ...archivedManifest, mapping: { ...archivedManifest.mapping,
+      target: { ...archivedManifest.mapping.target, policyDigest: fixturePolicyDigest } } };
+    const journalManifestPin = canonicalDigest(manifest);
+    const v1Journal = { ...manifest, journal: archivedJournal };
     const journalBytes = await readFile(new URL('../fixtures/g1-5/v1-journal.json', import.meta.url));
     assert.equal(sha256(journalBytes), journalDigest);
     assert.equal(v1Journal.copiedStateManifestDigest, manifestDigest);
@@ -6129,6 +6148,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
       });
 
       await freshCandidate(async () => {
+        assert.equal(await callImport(variant, archivedV1Journal), 'history_only');
+        assert.partialDeepStrictEqual(await readImport(variant, contexts.gogo),
+          [{ receipt: { target: archivedManifest.mapping.target } }]);
+      });
+
+      await freshCandidate(async () => {
         assert.equal(await callImport(variant, v1Journal), 'eligible');
         const maintenance = pool(variant);
         try {
@@ -6205,8 +6230,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const goalBodyBytes = canonicalize(1, row?.goal_body);
           assert.equal(sha256(goalRowBytes), v1Journal.expected.targetGoalRowDigest);
           assert.equal(sha256(goalBodyBytes), v1Journal.expected.targetGoalDigest);
-          await sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$2,$3)',
-            [journalManifestPin, goalRowBytes, goalBodyBytes]);
+          await sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$3,$4),($2,$3,$4)',
+            [archivedManifestPin, journalManifestPin, goalRowBytes, goalBodyBytes]);
         });
         const before = await withConnection(db, snapshot);
         for (const entry of before) {
@@ -6286,9 +6311,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
         assert.equal(emitted.length, 0);
 
         const { rows } = await withConnection(db, sql => sql.query('SELECT environment_id, policy_digest FROM v2.deployment'));
-        assert.deepEqual(rows, [{ environment_id: copiedState.environmentId, policy_digest: copiedState.rolePolicyDigest }]);
+        assert.deepEqual(rows, [{ environment_id: copiedState.environmentId, policy_digest: fixturePolicyDigest }]);
         assert.equal(binding.environmentId, copiedState.environmentId);
-        assert.equal(binding.policyDigest, copiedState.rolePolicyDigest);
+        assert.equal(binding.policyDigest, fixturePolicyDigest);
         suite.diagnostic(`deployment environment=${binding.environmentId} policy=${binding.policyDigest} denied export count=0`);
         for (const { name, expected, content } of payloads) {
           assert.equal(scopeKey(caller[name].principal.scope), expected.scopeKey);

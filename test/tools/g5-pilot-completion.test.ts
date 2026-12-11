@@ -34,10 +34,14 @@ void test('#383 Astra F-03 requires a persisted verifier receipt for every carri
   assert.deepEqual(await readPilotCompletion(sql, observation), observation.readback);
 });
 
-void test('#383 the verifier ingests only a signed check for the exact revision before carry', async () => {
+void test('#439 verifier binds the signed check to its grant Goal, plan and task', async () => {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-  const path = { ...planPath, taskId: 'proof-a', executionRunId: 'completed-a' };
-  const grant = { ...ownerGrant, capability: { ...ownerGrant.capability, purpose: 'verify', action: 'verify',
+  const path = { ...planPath, taskId: 'g5-proof', executionRunId: 'completed-a' };
+  const policyDigest = canonicalDigest('pilot-policy');
+  const capabilityId = 'g5-pilot-' + canonicalDigest({ version: 1, action: 'issue-grant', environmentId: 'pilot',
+    policyDigest, path: { scope: path.scope, goalId: path.goalId }, kind: 'verification', grantId: ownerGrant.grantId,
+    grantee: owner, issuedAt: ownerGrant.issuedAt, expiresAt: ownerGrant.expiresAt, planId: path.planId, taskId: path.taskId });
+  const grant = { ...ownerGrant, capability: { ...ownerGrant.capability, capabilityId, purpose: 'verify', action: 'verify',
     resource: { scope: path.scope, kind: 'task' as const, resourceId: path.taskId } } };
   const revision = 'a'.repeat(40);
   const receipt = { evidenceId: 'exit', revision: 1, digest: canonicalDigest(path) };
@@ -53,8 +57,10 @@ void test('#383 the verifier ingests only a signed check for the exact revision 
   const sql: Sql = { query(statement, keys) {
     if (statement.includes('v2.control_grant')) return Promise.resolve({ rowCount: 1, rows: [{ allowed: authorized }] });
     if (statement.includes('INSERT INTO v2.g5_verification_receipts')) {
-      assert.deepEqual(keys, [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId,
-        check.verificationCheckId, revision, keys?.[7]]);
+      const written = keys?.[7] as typeof check;
+      const target = written.path;
+      assert.deepEqual(keys, [scopeKey(target.scope), target.goalId, target.planId, target.taskId, target.executionRunId,
+        check.verificationCheckId, revision, written]);
       if (rows.length) return Promise.resolve({ rowCount: 0, rows: [] });
       rows.push({ body: keys?.[7] });
       return Promise.resolve({ rowCount: 1, rows: [] });
@@ -62,7 +68,7 @@ void test('#383 the verifier ingests only a signed check for the exact revision 
     const result = statement.includes('FROM v2.executions') ? [{ exit_receipt: receipt }] : rows;
     return Promise.resolve({ rowCount: result.length, rows: result });
   } };
-  const ingest = (input: unknown) => ingestPilotVerification(input, 'pilot', planPath, owner, publicKey,
+  const ingest = (input: unknown, goal = planPath) => ingestPilotVerification(input, 'pilot', policyDigest, goal, owner, publicKey,
     sql, work => work(sql));
   const signed = attestation(claims);
   await assert.rejects(ingest({ ...signed, claims: { ...claims, check: { ...check, exactRevision: 'b'.repeat(40) } } }),
@@ -72,6 +78,12 @@ void test('#383 the verifier ingests only a signed check for the exact revision 
   await assert.rejects(ingest(signed), /grant_unavailable/u);
   assert.equal(rows.length, 0);
   authorized = true;
+  for (const target of [{ ...path, goalId: 'another-goal', planId: 'another-goal-plan' },
+    { ...path, planId: 'successor-plan' }]) {
+    await assert.rejects(ingest(attestation({ ...claims, check: { ...check, path: target } }), target),
+      /verification_binding/u);
+  }
+  assert.equal(rows.length, 0);
   await ingest(signed);
   await ingest(signed);
   await assert.rejects(ingest(attestation({ ...claims, check: { ...check, evidence: { ...receipt, revision: 2 } } })),

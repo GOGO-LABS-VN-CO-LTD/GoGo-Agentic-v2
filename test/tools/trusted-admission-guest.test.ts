@@ -353,9 +353,9 @@ void test('#405 reports the first failed pilot case within the pilot slot', t =>
 });
 
 void test('#405 pilot diagnostics are bound to the pilot slot', t => {
-  const name = '#382 Temporal replacement worker recovers claim and custody receipts';
-  const file = 'temporal-pilot-dispatch.test.ts';
-  const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:12:6'\n  ...\n`;
+  const name = '#383 G5 material revision preserves the logical run and requires fresh approval';
+  const file = 'temporal-pilot-dispatch-policy.test.ts';
+  const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:4:6'\n  ...\n`;
   const pilot = slotFailure(t, tap, dispatchPlannerSlot).diagnostic;
   assert.deepEqual([pilot.file, pilot.name], [file, name]);
   const critique = slotFailure(t, tap, critiqueSlot).diagnostic;

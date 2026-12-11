@@ -133,9 +133,12 @@ const fileLabels = {
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
+    'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
   ],
-  [temporalPilotDispatchPlannerSlot]: ['temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts'],
+  [temporalPilotDispatchPlannerSlot]: [
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
+  ],
   [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],

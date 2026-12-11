@@ -67,7 +67,7 @@ const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, ap
   'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
   attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
   'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'relay-notices': 2,
-  'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
+  'issue-grant': 4, 'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -194,9 +194,19 @@ export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, 
       const channel = owner ? 'cli' : 'worker';
       const role = owner ? 'owner' : 'service';
       const externalDigest = sha256(binding.externalId);
+      // Preserve existing memberships on recommission. Only the policy's bound metering worker gains finance.
+      const metering = !owner && config.rolePolicy.policyId === 'g5-macmini-pilot' && config.rolePolicy.operations.some(row => row.operationId === 'usage.append'
+        && row.channels.includes('worker') && row.roles.includes('service') && row.resourceKinds.includes('usage')
+        && row.purposes.includes('metering') && row.privilege === 'finance');
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,$5,ARRAY[$6]::v2.id[],$7) ON CONFLICT DO NOTHING`,
       [scope, subject.principalId, subject.actorId, role, epoch, purpose, owner ? ['goal_read'] : []]);
+      if (metering) await sql.query(`UPDATE v2.memberships SET
+        purposes=CASE WHEN 'metering'=ANY(purposes) THEN purposes ELSE purposes || ARRAY['metering']::v2.id[] END,
+        privileges=CASE WHEN 'finance'=ANY(privileges) THEN privileges ELSE privileges || ARRAY['finance']::v2.id[] END
+        WHERE (scope_id,principal_id,actor_id,role,epoch)=($1,$2,$3,$4,$5) AND active
+          AND (NOT 'metering'=ANY(purposes) OR NOT 'finance'=ANY(privileges))`,
+      [scope, subject.principalId, subject.actorId, role, epoch]);
       const member = await sql.query(`SELECT 1 FROM v2.memberships WHERE scope_id=$1 AND principal_id=$2 AND actor_id=$3
         AND role=$4 AND epoch=$5 AND active AND $6=ANY(purposes) AND (NOT $7 OR 'goal_read'=ANY(privileges))`,
       [scope, subject.principalId, subject.actorId, role, epoch, purpose, owner]);

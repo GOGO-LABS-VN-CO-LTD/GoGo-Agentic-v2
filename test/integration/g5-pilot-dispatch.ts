@@ -284,8 +284,6 @@ export async function setupChild(path: string) {
         },
         planCandidate: async (context, request) => {
           assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry rebuilt the plan');
-          const trace = process.env.G5_TEST_TRANSITION_MODEL_TRACE;
-          if (trace) await appendFile(trace, 'planner\n');
           if (request.successor) return { plan: request.successor, canonicalBytes: planBytes(request.successor), digest: planDigest(request.successor) };
           const { plan } = await services.planCandidate(context, request);
           if (pilot) {
@@ -300,8 +298,6 @@ export async function setupChild(path: string) {
           collector: { use: async (_context, _path, items, _stage, signal, consume) => consume(items.map(x => collect(x.ref)), signal) },
           dispatch: { run: async (context, request) => {
             assert.notEqual(process.env.G5_TEST_PREPARE_RETRY, '1', 'retry dispatched critique again');
-            const trace = process.env.G5_TEST_TRANSITION_MODEL_TRACE;
-            if (trace) await appendFile(trace, 'critic\n');
             if (!request.plan.planning.replan || process.env.G5_TEST_MATERIAL_CRITIQUE !== '1') return confirmedCritique(request);
             const { broker } = host.principal(context);
             try {
@@ -401,7 +397,8 @@ export const pilotCriticCases = {
 
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
-  | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel';
+  | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
+  | 'transition';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
@@ -1167,7 +1164,7 @@ export function transitionDispatchEnv(configFile: string): NodeJS.ProcessEnv {
 }
 
 export function g5DeploymentTransitionCase(t: TestContext, mode: 'terminal' | 'denial-race') {
-  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, undefined, false, undefined, 'material', mode);
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, 'transition', false, undefined, undefined, mode);
 }
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
@@ -1280,7 +1277,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     }
     const { approval, callerGrants } = goalGrants(path);
     const billingAccountId = scopedGrants ? 'pilot' : 'fixture-codex-account';
-    const costCenterId = 'fixture-builder-cost-center';
+    // The metered planner pins the cost center of its window in the approved budget.
+    const costCenterId = transitionMode ? 'pilot' : 'fixture-builder-cost-center';
     const budgetWindow = { window_id: runWindow, starts_at: new Date(createdAt), ends_at: new Date(createdAt + 600_000),
       max_calls: 1, openrouter_cap_micros: 0, lane: 'g3' as const };
     const usageGrant = makeGrant('pilot-builder-usage', worker.subject, 'append', 'metering',
@@ -1322,12 +1320,9 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       candidateFile, preparedFile, gateTrace, appDsn,
       ...(scopedGrants && { budgetPolicyDigest: pilotBudgetDigest(budgetWindow, billingAccountId, costCenterId) }),
       ...(!production && { signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }) }));
-    const transitionTrace = join(tenantRoot, 'transition-models.log');
-    if (transitionMode) await writeFile(transitionTrace, '', { mode: 0o600 });
     const env: NodeJS.ProcessEnv = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture, G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'notices'),
       ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }),
-      ...(revisionCase === 'material' && !transitionMode && { G5_TEST_MATERIAL_CRITIQUE: '1' }),
-      ...(transitionMode && { G5_TEST_TRANSITION_MODEL_TRACE: transitionTrace }) };
+      ...(revisionCase === 'material' && { G5_TEST_MATERIAL_CRITIQUE: '1' }) };
     async function approveCustody(approvalGrant: DirectGrant, planPath = path, grants = callerGrants, replans?: unknown[],
       baseReviewer?: { subject: typeof owner.subject; publicKey: string }, policyDigest = config.policyDigest) {
       const proposal = { environmentId: config.environmentId, policyDigest, path: planPath,
@@ -1381,7 +1376,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
-        ...((['expired', 'renewal-revoked'].includes(admission) || usesClaimSuccessor(admission))
+        ...((['expired', 'renewal-revoked', 'transition'].includes(admission) || usesClaimSuccessor(admission))
           && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
         G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: runWindow,
@@ -1458,7 +1453,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await sql.query(`UPDATE v2.memberships SET purposes=purposes || $3::v2.id[],
           privileges=privileges || $4::v2.id[] WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId,
           ['command', 'planning', 'execution', 'dispatch', 'jobs', ...(!scopedGrants ? ['metering'] : [])],
-          ['command', 'dispatch', 'jobs', ...(!scopedGrants ? ['finance'] : [])]]);
+          // Metered planning books its usage as the worker, so the RUN 1 worker held finance before the transition.
+          ['command', 'dispatch', 'jobs', ...(!scopedGrants || transitionMode ? ['finance'] : [])]]);
         await storeGrant(sql, approval, reviewer.context);
         for (const grant of Object.values(callerGrants)) await storeGrant(sql, grant, reviewer.context);
         if (nextGrants) {
@@ -1509,7 +1505,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         openRouterCapMicros: micros * 2, openRouterSecretRef: '/fixtures/pilot', claudeSecretRef: '/fixtures/pilot-critic',
       });
       const dbTime = async () => z.date().parse((await query('SELECT clock_timestamp() AS now', [])).rows[0]?.now).getTime();
-      if (scopedGrants) {
+      if (scopedGrants && !admission) {
         await withConnection(admin, connection => transaction(connection, async sql => {
           await sql.query('INSERT INTO v2.budget_accounts VALUES ($1,1,0)', [billingAccountId]);
           await sql.query(`INSERT INTO v2.reasoning_windows
@@ -1654,6 +1650,186 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         };
       }
       if (admission) {
+        if (admission === 'transition') {
+          assert.ok(transitionMode && targetPolicy);
+          // RUN 1 shape: one metered plan, one approval and one claim that expires before any lease.
+          const runKeys = keys.slice(0, 2);
+          // RUN 1 was created before request aliases existed.
+          const seeded = await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!);
+          const firstPrepare = await cli('prepare');
+          const prepared = receipt.parse(firstPrepare);
+          const { logicalRunId, createReceipt } = requestIdentity.parse(firstPrepare);
+          assert.deepEqual(createReceipt, seeded);
+          const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await cli('review', path.goalId));
+          assert.equal(card.planDigest, prepared.planDigest);
+          const cardClaims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: card.planDigest,
+            expiresAt: new Date(Date.now() + 120_000).toISOString() };
+          const approved = z.object({ event: z.object({ reference: z.object({ evidenceId: id }) }) }).parse(await cli('approve',
+            cardClaims.goalId, cardClaims.reviewId, cardClaims.planDigest, cardClaims.expiresAt,
+            sign(null, Buffer.from(canonicalDigest(cardClaims), 'ascii'), files.ownerKey.privateKey).toString('base64url')));
+          const approvalId = approved.event.reference.evidenceId;
+          const plans = (await query('SELECT body FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', runKeys)).rows;
+          assert.equal(plans.length, 1);
+          const plan = PlanVersionSchema.parse(plans[0]?.body);
+          assert.equal(planDigest(plan), prepared.planDigest);
+          const predecessor = 'transition-predecessor';
+          assert.partialDeepStrictEqual(await cli('await-claim', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), predecessor),
+            { admitted: true });
+          await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
+            WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...runKeys, predecessor]);
+          const decision = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)',
+            [...runKeys, approvalId])).rows[0]?.body);
+          const rootIds = prepared.builderGrants.map(ref => ref.grantId);
+          assert.equal(decision.authorization.grantId, approval.grantId);
+          const expired = new Date(Date.parse(decision.decidedAt) + 1).toISOString();
+          assert.equal((await query(`UPDATE v2.grants
+            SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
+            WHERE scope_id=$1 AND grant_id=ANY($2::text[]) AND clock_timestamp()>$3::text::timestamptz`,
+          [key, [...rootIds, decision.authorization.grantId], expired])).rowCount, 3);
+          // The inventory of RUN 1: dev/test-evidence/agentic-v2/run1-inventory-20261206T085941Z/pg.json.
+          assert.deepEqual((await query(`SELECT
+            (SELECT count(*)::int FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)) AS plans,
+            (SELECT count(*)::int FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2)) AS approvals,
+            (SELECT count(*)::int FROM v2.scheduler_claims WHERE (scope_id,goal_id)=($1,$2)
+              AND disposition='active' AND expires_at<=clock_timestamp()) AS expired_claims,
+            (SELECT count(*)::int FROM v2.scheduler_claims WHERE (scope_id,goal_id)=($1,$2)) AS claims,
+            (SELECT count(*)::int FROM v2.leases WHERE (scope_id,goal_id)=($1,$2)) AS leases,
+            (SELECT count(*)::int FROM v2.executions WHERE (scope_id,goal_id)=($1,$2)) AS executions,
+            (SELECT count(*)::int FROM v2.usage_reservations WHERE (scope_id,goal_id)=($1,$2)) AS reservations,
+            (SELECT count(*)::int FROM v2.pilot_planner_turns WHERE (scope_id,goal_id)=($1,$2)) AS planner_turns,
+            (SELECT count(*)::int FROM v2.pilot_critic_turns WHERE (scope_id,goal_id)=($1,$2) AND lease_closed) AS critic_turns`,
+          runKeys)).rows, [{ plans: 1, approvals: 1, expired_claims: 1, claims: 1, leases: 0, executions: 0, reservations: 5,
+            planner_turns: 1, critic_turns: 4 }]);
+          const checkpointBefore = await cli('resume-checkpoint', path.goalId);
+          assert.partialDeepStrictEqual(checkpointBefore, { manifest: { stepCursor: null, planDigest: prepared.planDigest, approvalId,
+            claimRequestId: predecessor }, projection: { resumeFrom: 'claim_successor' } });
+          await files.file('transition-checkpoint.json', JSON.stringify(checkpointBefore));
+          const history = async () => {
+            const connection = Connection.lazy({ address: temporal.frontendAddress });
+            try {
+              const run = new Client({ connection, namespace }).workflow.getHandle(logicalRunId);
+              return { runId: (await run.describe()).runId, events: (await run.fetchHistory()).events ?? [] };
+            } finally { await connection.close(); }
+          };
+          const temporalBefore = await history();
+          assert.ok(temporalBefore.events.length > 0);
+          const callsBefore = await readFile(admissionModelTrace, 'utf8');
+          assert.deepEqual(callsBefore.trim().split('\n').toSorted(), ['critic', 'critic', 'critic', 'critic', 'planner']);
+          // Recreate the legacy unbound snapshot shape while preserving the committed create receipt.
+          await query("DELETE FROM v2.request_revisions WHERE (environment_id,scope_id,request_id)=($1,$2,$3)",
+            [config.environmentId, key, runId]);
+          await query("DELETE FROM v2.request_bindings WHERE (scope_id,goal_id)=($1,$2)", runKeys);
+          await Promise.all([app.end(), observer.end()]);
+          sourcePoolsClosed = true;
+          // Snapshot the installed pre-#440 deployment binding for the terminal rehearsal.
+          const from = transitionMode === 'terminal' ? legacyPilotPolicyDigest : config.policyDigest;
+          if (transitionMode === 'terminal') {
+            assert.equal((await query(`UPDATE v2.deployment SET policy_digest=$1
+              WHERE singleton AND environment_id=$2 AND policy_digest=$3`,
+            [from, config.environmentId, config.policyDigest])).rowCount, 1);
+          }
+          const database = await restoreTransitionDatabase(admin, config, files.file);
+          const clone = postgresPool(await dsn(database.bootstrap!), 2);
+          t.after(() => clone.end());
+          const source = { ...config, database, policyDigest: from, rolePolicy: transitionSource(targetPolicy) };
+          const to = rolePolicyDigest(targetPolicy);
+          const identitySource = { ...source, identities: {
+            ...source.identities, owner: { ...source.identities.owner, publicKeyFile: files.config.identities.owner.publicKeyFile },
+          } };
+          if (transitionMode === 'terminal') {
+            assert.notEqual(rolePolicyDigest(source.rolePolicy), from);
+            source.identities = await resignTransitionIdentities(identitySource, from, files.ownerKey.privateKey, files.workerKey.privateKey,
+              (name, body) => files.file('historical-' + name, body));
+          }
+          const identities = await resignTransitionIdentities(identitySource, to, files.ownerKey.privateKey, files.workerKey.privateKey, files.file);
+          const target = { ...source, identities, rolePolicy: targetPolicy, policyDigest: to };
+          const configCli = async (current: PilotConfig, verb: string, ...args: string[]) => {
+            const { database, temporal } = current;
+            const inputs = verb === 'doctor' ? { ...current, database: { app: database.app, doctor: database.doctor },
+              temporal: { ...temporal, persistence: { ...temporal.persistence, passwordFile: undefined },
+                visibility: { ...temporal.visibility, passwordFile: undefined } } } : current;
+            const input = await mkdtemp(join(hostRoot, 'transition-config-'));
+            const configFile = join(input, 'pilot.json');
+            await writeFile(configFile, JSON.stringify(inputs), { mode: 0o600 });
+            try {
+              return ['transition-deployment', 'commission', 'doctor'].includes(verb)
+                ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
+                  files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
+                : await invoke([], transitionDispatchEnv(configFile), verb, ...args);
+            } finally { await rm(input, { recursive: true, force: true }); }
+          };
+          const withProjection = async (current: PilotConfig, work: () => Promise<void>) => {
+            const [{ NativeConnection }, { createGoalWorker }, { GoalOrder }] = await Promise.all([
+              import('@temporalio/worker'), import('../../src/temporal/worker.ts'), import('../../src/temporal/store.ts'),
+            ]);
+            const app = postgresPool(await dsn(current.database.app), 2);
+            const observer = postgresPool(await dsn(current.database.doctor), 1);
+            try {
+              const identity = await identityResolver(current, app, journal, observer)('worker');
+              const broker = identity.broker.transactions;
+              const commands = new Commands(broker, { gate: new PolicyGate(identity.broker), grant: (_context, { operation }) => {
+                const grant = callerGrants[operation];
+                return Promise.resolve(grant && GrantRefSchema.parse({ grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch }));
+              } }, emptyGoalIntake);
+              const connection = await NativeConnection.connect({ address: temporal.frontendAddress });
+              try {
+                const poller = await createGoalWorker({ connection, namespace, buildId: 'g5-pilot', scope: config.scope,
+                  environmentId: current.environmentId, order: new GoalOrder(broker, identity.context, config.scope, commands),
+                  notifyWorkflow: () => Promise.resolve() });
+                await poller.runUntil(work);
+              } finally { await connection.close(); }
+            } finally { await Promise.all([app.end(), observer.end()]); }
+          };
+          const fixture = { source, target, admin: clone, file: files.file, configCli,
+            cli: (verb: string, ...args: string[]) => configCli(source, verb, ...args),
+            plan, approvalId, logicalRunId, ownerKey: files.ownerKey,
+            prepareTargetCustody: () => approveCustody(approval, path, callerGrants, undefined, undefined, to),
+            withProjection };
+          if (transitionMode === 'denial-race') {
+            // Commit a real old-digest edge in the original DB. The restore clone
+            // retains the snapshot from before that edge for the race and rollback checks.
+            await cli('prepare', '--bind-legacy');
+            const draft = await cli('renew-export', path.goalId, 'agent', 'old-agent-successor', 'old-renew-agent', 'old-agent-nonce', '1200');
+            const ownerPrivate = await files.file('old-renew-owner.key', files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+            const signOldRenewal = pilotArtifactSigner(hostRoot, ownerPrivate, files.config.identities.owner.publicKeyFile, t.signal);
+            await withProjection(config, async () => {
+              await cli('renew', path.goalId, await signOldRenewal('renew', 'old-agent', draft));
+              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]), async () => (await query(`SELECT 1
+                FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, runKeys)).rowCount === 1, 25);
+            });
+            await rehearsalTransition(t, 'prior-edge', { ...fixture, admin, source: config,
+              target: { ...target, database: config.database }, cli });
+          }
+          await rehearsalTransition(t, transitionMode, fixture);
+          if (transitionMode === 'denial-race') return;
+          appDsn = await dsn(target.database.app);
+          Object.assign(config, target);
+          await completeTransitionRun(t, fixture, predecessor, checkpointBefore, signing.privateKey, costCenterId, executionHost,
+            async (manifest, effects) => {
+              const { readReceipt, reconcileAttempt } = await import('../../tools/g5-pilot-attempt.ts');
+              const activeApp = postgresPool(appDsn, 1);
+              const activeObserver = postgresPool(await dsn(target.database.doctor), 1);
+              const control = postgresPool(await dsn(target.database.control!), 1);
+              try {
+                const worker = await identityResolver(target, activeApp, journal, activeObserver)('worker');
+                const local = await worker.broker.transactions.run(worker.context, { purpose: 'dispatch', action: 'read' },
+                  sql => readReceipt(settings, manifest, pilotTarget, sql));
+                const broker = new ConnectionBroker(control, journal, true, target);
+                await reconcileAttempt(settings, manifest, pilotTarget, local, (_target, ref, file) => {
+                  assert.equal(effects.ref, ref);
+                  return Promise.resolve({ refSha: effects.sha, parents: git('show', '--format=%P', '-s', effects.sha).split(' '),
+                    content: git('show', effects.sha + ':' + file),
+                    pulls: [{ sha: effects.sha, number: 7, url: 'https://github.com/' + pilotTarget.owner + '/' + pilotTarget.repo + '/pull/7' }] });
+                }, target.environmentId, work => broker.run(worker.context, { purpose: 'execution', action: 'read' }, work));
+              } finally { await Promise.all([activeApp.end(), activeObserver.end(), control.end()]); }
+            });
+          const temporalAfter = await history();
+          assert.equal(temporalAfter.runId, temporalBefore.runId);
+          assert.equal(temporalAfter.events.filter(event => event.workflowExecutionCompletedEventAttributes).length, 1);
+          assert.equal(await readFile(admissionModelTrace, 'utf8'), callsBefore);
+          t.diagnostic('planner calls delta=0, critic calls delta=0');
+          return;
+        }
         const control = finding && finding !== 'A-03' ? postgresPool(await dsn(config.database.control!), 1) : undefined;
         if (control) t.after(() => control.end());
         const authority = finding && finding !== 'A-01' && finding !== 'A-04' ? {
@@ -1862,10 +2038,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         }, authority);
         return;
       }
-      // The missing-acceptance prepare probe can commit the create command before it refuses planning.
-      const transitionCreateReceipt = transitionMode
-        ? await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!)
-        : undefined;
       if (production) {
         await assert.rejects(exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
           files.testPinPath, 'prepare', configPath], { signal: t.signal }), /BLOCKED deployment_adapters/u);
@@ -2492,10 +2664,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await files.file('prepared.json', JSON.stringify(prepared));
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
-      if (transitionCreateReceipt) {
-        assert.deepEqual(requestIdentity.parse(firstPrepare).createReceipt, transitionCreateReceipt);
-        assert.deepEqual(requestIdentity.parse(retryPrepare).createReceipt, transitionCreateReceipt);
-      }
       if (baseline) {
         assert.deepEqual(prepared.taskPath, { ...path, taskId: 'g5-proof' });
         assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
@@ -2925,160 +3093,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           };
           return { input, apply };
         };
-        if (transitionMode && targetPolicy) {
-          const original = candidate.tasks[0]!;
-          const next = successor(candidate, (await head()).revision, 'transition-plan-2',
-            [{ ...original, title: 'Write the approved sandbox proof',
-              dod: original.dod.map(item => ({ ...item, assertion: 'Verify the approved sandbox proof' })) }]);
-          const second = await (await stage(candidate, next, approvalId, [original.path.taskId])).apply();
-          const approvedSecond = await reviewAndApprove(second);
-          const predecessor = 'transition-predecessor';
-          assert.partialDeepStrictEqual(await cli('await-claim', ...claimArgs(second, predecessor)), { admitted: true });
-          await query(`UPDATE v2.scheduler_claims SET expires_at=clock_timestamp()-interval '1 second'
-            WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...runKeys, predecessor]);
-          // The renewal path requires both memberships to share the approved plan's epoch.
-          for (const role of ['owner', 'worker'] as const) {
-            const binding = config.identities[role];
-            const identity = [key, binding.subject.principalId, binding.subject.actorId, second.scopeEpoch];
-            await query('UPDATE v2.memberships SET epoch=$4 WHERE (scope_id,principal_id,actor_id)=($1,$2,$3)', identity);
-            await query('UPDATE v2.identity_bindings SET epoch=$4 WHERE (scope_id,principal_id,actor_id)=($1,$2,$3)', identity);
-            binding.epoch = second.scopeEpoch;
-          }
-          await files.file('g5-dispatch.json', JSON.stringify(config));
-          const approval = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)',
-            [...runKeys, approvedSecond.approvalId])).rows[0]?.body);
-          const rootIds = [...new Set(second.tasks.flatMap(task => task.allowedActions
-            .filter(action => action.capability.purpose === 'execution')
-            .map(action => action.grant.grantId)))];
-          assert.equal(rootIds.length, 2);
-          const expired = new Date(Date.parse(approval.decidedAt) + 1).toISOString();
-          assert.equal((await query(`UPDATE v2.grants
-            SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
-            WHERE scope_id=$1 AND grant_id=ANY($2::text[]) AND clock_timestamp()>$3::text::timestamptz`,
-          [key, [...rootIds, approval.authorization.grantId], expired])).rowCount, 3);
-          const checkpointBefore = await cli('resume-checkpoint', path.goalId);
-          await files.file('transition-checkpoint.json', JSON.stringify(checkpointBefore));
-          const temporalBefore = await history();
-          assert.ok(temporalBefore.events.length > 0);
-          const callsBefore = await readFile(transitionTrace, 'utf8');
-          assert.match(callsBefore, /planner/u);
-          assert.match(callsBefore, /critic/u);
-          // Recreate the legacy unbound snapshot shape while preserving the committed create receipt.
-          await query("DELETE FROM v2.request_revisions WHERE (environment_id,scope_id,request_id)=($1,$2,$3)",
-            [config.environmentId, key, runId]);
-          await query("DELETE FROM v2.request_bindings WHERE (scope_id,goal_id)=($1,$2)", runKeys);
-          await Promise.all([app.end(), observer.end()]);
-          sourcePoolsClosed = true;
-          // The setup uses fixture replan privileges to build the approved rev2.
-          // Snapshot the installed pre-#440 deployment binding for the terminal rehearsal.
-          const from = transitionMode === 'terminal' ? legacyPilotPolicyDigest : config.policyDigest;
-          if (transitionMode === 'terminal') {
-            assert.equal((await query(`UPDATE v2.deployment SET policy_digest=$1
-              WHERE singleton AND environment_id=$2 AND policy_digest=$3`,
-            [from, config.environmentId, config.policyDigest])).rowCount, 1);
-          }
-          const database = await restoreTransitionDatabase(admin, config, files.file);
-          const clone = postgresPool(await dsn(database.bootstrap!), 2);
-          t.after(() => clone.end());
-          const source = { ...config, database, policyDigest: from, rolePolicy: transitionSource(targetPolicy) };
-          const to = rolePolicyDigest(targetPolicy);
-          const identitySource = { ...source, identities: {
-            ...source.identities, owner: { ...source.identities.owner, publicKeyFile: files.config.identities.owner.publicKeyFile },
-          } };
-          if (transitionMode === 'terminal') {
-            assert.notEqual(rolePolicyDigest(source.rolePolicy), from);
-            source.identities = await resignTransitionIdentities(identitySource, from, files.ownerKey.privateKey, files.workerKey.privateKey,
-              (name, body) => files.file('historical-' + name, body));
-          }
-          const identities = await resignTransitionIdentities(identitySource, to, files.ownerKey.privateKey, files.workerKey.privateKey, files.file);
-          const target = { ...source, identities, rolePolicy: targetPolicy, policyDigest: to };
-          const configCli = async (current: PilotConfig, verb: string, ...args: string[]) => {
-            const { database, temporal } = current;
-            const inputs = verb === 'doctor' ? { ...current, database: { app: database.app, doctor: database.doctor },
-              temporal: { ...temporal, persistence: { ...temporal.persistence, passwordFile: undefined },
-                visibility: { ...temporal.visibility, passwordFile: undefined } } } : current;
-            const input = await mkdtemp(join(hostRoot, 'transition-config-'));
-            const configFile = join(input, 'pilot.json');
-            await writeFile(configFile, JSON.stringify(inputs), { mode: 0o600 });
-            try {
-              return ['transition-deployment', 'commission', 'doctor'].includes(verb)
-                ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
-                  files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
-                : await invoke([], transitionDispatchEnv(configFile), verb, ...args);
-            } finally { await rm(input, { recursive: true, force: true }); }
-          };
-          const withProjection = async (current: PilotConfig, work: () => Promise<void>) => {
-            const [{ NativeConnection }, { createGoalWorker }, { GoalOrder }] = await Promise.all([
-              import('@temporalio/worker'), import('../../src/temporal/worker.ts'), import('../../src/temporal/store.ts'),
-            ]);
-            const app = postgresPool(await dsn(current.database.app), 2);
-            const observer = postgresPool(await dsn(current.database.doctor), 1);
-            try {
-              const identity = await identityResolver(current, app, journal, observer)('worker');
-              const broker = identity.broker.transactions;
-              const commands = new Commands(broker, { gate: new PolicyGate(identity.broker), grant: (_context, { operation }) => {
-                const grant = callerGrants[operation];
-                return Promise.resolve(grant && GrantRefSchema.parse({ grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch }));
-              } }, emptyGoalIntake);
-              const connection = await NativeConnection.connect({ address: temporal.frontendAddress });
-              try {
-                const poller = await createGoalWorker({ connection, namespace, buildId: 'g5-pilot', scope: config.scope,
-                  environmentId: current.environmentId, order: new GoalOrder(broker, identity.context, config.scope, commands),
-                  notifyWorkflow: () => Promise.resolve() });
-                await poller.runUntil(work);
-              } finally { await connection.close(); }
-            } finally { await Promise.all([app.end(), observer.end()]); }
-          };
-          const fixture = { source, target, admin: clone, file: files.file, configCli,
-            cli: (verb: string, ...args: string[]) => configCli(source, verb, ...args),
-            plan: second, approvalId: approvedSecond.approvalId, logicalRunId, ownerKey: files.ownerKey,
-            prepareTargetCustody: () => approveCustody(restored, path, callerGrants, decisions, undefined, to),
-            withProjection };
-          if (transitionMode === 'denial-race') {
-            // Commit a real old-digest edge in the original DB. The restore clone
-            // retains the snapshot from before that edge for the race and rollback checks.
-            await cli('prepare', '--bind-legacy');
-            const draft = await cli('renew-export', path.goalId, 'agent', 'old-agent-successor', 'old-renew-agent', 'old-agent-nonce', '1200');
-            const ownerPrivate = await files.file('old-renew-owner.key', files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }));
-            const signOldRenewal = pilotArtifactSigner(hostRoot, ownerPrivate, files.config.identities.owner.publicKeyFile, t.signal);
-            await withProjection(config, async () => {
-              await cli('renew', path.goalId, await signOldRenewal('renew', 'old-agent', draft));
-              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]), async () => (await query(`SELECT 1
-                FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, runKeys)).rowCount === 1, 25);
-            });
-            await rehearsalTransition(t, 'prior-edge', { ...fixture, admin, source: config,
-              target: { ...target, database: config.database }, cli });
-          }
-          await rehearsalTransition(t, transitionMode, fixture);
-          if (transitionMode === 'denial-race') return;
-          appDsn = await dsn(target.database.app);
-          Object.assign(config, target);
-          await completeTransitionRun(t, fixture, predecessor, checkpointBefore, signing.privateKey, costCenterId, executionHost,
-            async (manifest, effects) => {
-              const { readReceipt, reconcileAttempt } = await import('../../tools/g5-pilot-attempt.ts');
-              const activeApp = postgresPool(appDsn, 1);
-              const activeObserver = postgresPool(await dsn(target.database.doctor), 1);
-              const control = postgresPool(await dsn(target.database.control!), 1);
-              try {
-                const worker = await identityResolver(target, activeApp, journal, activeObserver)('worker');
-                const local = await worker.broker.transactions.run(worker.context, { purpose: 'dispatch', action: 'read' },
-                  sql => readReceipt(settings, manifest, pilotTarget, sql));
-                const broker = new ConnectionBroker(control, journal, true, target);
-                await reconcileAttempt(settings, manifest, pilotTarget, local, (_target, ref, file) => {
-                  assert.equal(effects.ref, ref);
-                  return Promise.resolve({ refSha: effects.sha, parents: git('show', '--format=%P', '-s', effects.sha).split(' '),
-                    content: git('show', effects.sha + ':' + file),
-                    pulls: [{ sha: effects.sha, number: 7, url: 'https://github.com/' + pilotTarget.owner + '/' + pilotTarget.repo + '/pull/7' }] });
-                }, target.environmentId, work => broker.run(worker.context, { purpose: 'execution', action: 'read' }, work));
-              } finally { await Promise.all([activeApp.end(), activeObserver.end(), control.end()]); }
-            });
-          const temporalAfter = await history();
-          assert.equal(temporalAfter.runId, temporalBefore.runId);
-          assert.equal(temporalAfter.events.filter(event => event.workflowExecutionCompletedEventAttributes).length, 1);
-          assert.equal(await readFile(transitionTrace, 'utf8'), callsBefore);
-          t.diagnostic('planner calls delta=0, critic calls delta=0');
-          return;
-        }
         await query(`UPDATE v2.memberships SET privileges=privileges || ARRAY['finance']::v2.id[]
           WHERE scope_id=$1 AND actor_id=$2`, [key, worker.subject.actorId]);
         await query(`INSERT INTO v2.reasoning_windows

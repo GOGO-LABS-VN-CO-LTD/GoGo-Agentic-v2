@@ -112,7 +112,7 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
     assert.equal((await query('SELECT receipt_id FROM v2.deployment_transition_receipts')).rowCount, receiptCount);
   };
   const baseline = await snapshot();
-  assert.equal(baseline.plan.length, 2);
+  assert.equal(baseline.plan.length, 1);
   assert.equal(baseline.bindings.length, mode === 'prior-edge' ? 1 : 0);
   const beforeMembers = await members();
   if (mode !== 'terminal') assert.partialDeepStrictEqual(await fixture.cli('doctor'), { policyDigest: from });
@@ -261,9 +261,14 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
   assert.partialDeepStrictEqual(await configCli(target, 'doctor'), { policyDigest: to, environmentId: target.environmentId, temporal: { frontend: 'serving' } });
   assert.deepEqual(await snapshot(), baseline);
   const memberFields = z.object({ purposes: z.array(z.string()), privileges: z.array(z.string()) });
+  // Metered planning booked its usage as the worker, so finance predates the transition. Commission adds metering only.
+  const workerBefore = beforeMembers.filter(row => row.scope_id === scope && row.actor_id === target.identities.worker.subject.actorId
+    && row.principal_id === target.identities.worker.subject.principalId).map(row => memberFields.parse(row));
+  assert.equal(workerBefore.length, 1);
+  assert.ok(workerBefore[0]?.privileges.includes('finance') && !workerBefore[0].purposes.includes('metering'));
   assert.deepEqual(await members(), beforeMembers.map(row => row.scope_id === scope && row.actor_id === target.identities.worker.subject.actorId
     && row.principal_id === target.identities.worker.subject.principalId
-    ? { ...row, purposes: [...memberFields.parse(row).purposes, 'metering'], privileges: [...memberFields.parse(row).privileges, 'finance'] } : row));
+    ? { ...row, purposes: [...memberFields.parse(row).purposes, 'metering'] } : row));
   const bound = await configCli(target, 'prepare', '--bind-legacy');
   assert.partialDeepStrictEqual(bound, { goalId: claims.goalId, logicalRunId, legacyPilotRunId: claims.runId,
     createReceipt: baseline.receipt[0]?.body, planDigest: claims.planDigest });

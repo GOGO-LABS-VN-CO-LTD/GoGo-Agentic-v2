@@ -19,6 +19,8 @@ export const dispatchPlannerNames = [
   '#331 G5 credential and switch refusals happen before provider start',
   '#331 G5 restart settles a retained authenticated planner response once',
   '#374 G5 prepare grants a fresh turn to an old Goal',
+  '#441 Owner transition preserves and completes the original pilot RUN',
+  '#441 Owner transition rejects drift and serializes receipt commits',
 ] as const;
 
 export const critiqueNames = [

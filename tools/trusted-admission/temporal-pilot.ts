@@ -23,6 +23,8 @@ const dispatchPlannerCases = [
     'restart settles a retained authenticated planner response once',
   ].map(name => `#331 G5 ${name}`),
   '#374 G5 prepare grants a fresh turn to an old Goal',
+  '#441 Owner transition preserves and completes the original pilot RUN',
+  '#441 Owner transition rejects drift and serializes receipt commits',
 ] as const;
 
 const critiqueCases = [

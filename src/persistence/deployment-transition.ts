@@ -1,0 +1,187 @@
+import { verify, type KeyObject } from 'node:crypto';
+import { z } from 'zod';
+import { deploymentTransitionBytes, type SignedDeploymentTransition } from '../contracts/deployment-transition.ts';
+import { canonicalDigest, planBytes, sha256 } from '../contracts/digests.ts';
+import { EventSchema, GoalSchema, PlanVersionSchema } from '../contracts/domain.ts';
+import { OPERATION_REGISTRY, OperationSchema, rolePolicyDigest, type RolePolicy } from '../contracts/policy.ts';
+import { sameGoal, samePlan, sameSubject, type GoalPath, type Subject } from '../contracts/scope.ts';
+import { opaqueWorkflowId } from '../temporal/wire.ts';
+import { latestPlanDecision, pilotRequestNamespace, runRenewalRoots, workflowKey } from './commands.ts';
+import { readG5OwnerKey, requireG5WorkerKeyPin } from './g5-owner-key.ts';
+import { type ConnectionPool, type Sql, scopeKey, transaction, withConnection } from './postgres.ts';
+
+export class DeploymentTransitionDenied extends Error {}
+
+function requireTransition(condition: unknown, code: string): asserts condition {
+  if (!condition) throw new DeploymentTransitionDenied(code);
+}
+
+// #440 expanded the registry as well as the pilot allowlist. Reconstruct the
+// historical registry so an installed pre-#440 digest can match the source bundle.
+export function legacyDeploymentPolicyDigest(policy: RolePolicy) {
+  const registry = OPERATION_REGISTRY.map(row => row.operationId === 'grant.issue_root'
+    ? { ...row, resourceKinds: row.resourceKinds.filter(kind => kind !== 'usage') } : row);
+  return canonicalDigest({ policy, registry });
+}
+
+export function requireDeploymentPolicyDelta(source: RolePolicy, target: RolePolicy) {
+  const root = source.operations.find(row => row.operationId === 'grant.issue_root');
+  const rootOperation = OPERATION_REGISTRY.find(row => row.operationId === 'grant.issue_root')!;
+  const usage = OPERATION_REGISTRY.find(row => row.operationId === 'usage.append')!;
+  requireTransition(source.policyId === 'g5-macmini-pilot' && root && canonicalDigest(root) === canonicalDigest({
+    ...rootOperation, channels: ['cli'], roles: ['owner'], purposes: ['access-control'],
+    resourceKinds: ['agent', 'repository'], sharedRead: false,
+  }) && !source.operations.some(row => row.operationId === usage.operationId), 'transition_policy_delta');
+  const expected: RolePolicy = { ...source, operations: [
+    ...source.operations.map(row => row === root ? OperationSchema.parse({ ...root, resourceKinds: ['agent', 'repository', 'task', 'usage'] }) : row),
+    { ...usage, channels: ['worker'], roles: ['service'], purposes: ['metering'], resourceKinds: ['usage'], sharedRead: false },
+  ] };
+  const ordered = (policy: RolePolicy) => ({ ...policy, operations: policy.operations.toSorted((a, b) =>
+    a.operationId.localeCompare(b.operationId)) });
+  requireTransition(canonicalDigest(ordered(expected)) === canonicalDigest(ordered(target)), 'transition_policy_delta');
+}
+
+const receiptSchema = z.object({
+  receiptId: z.string(), environmentId: z.string(), nonce: z.string(),
+  fromPolicyDigest: z.string(), toPolicyDigest: z.string(), committedAt: z.date(),
+});
+
+const receiptColumns = `receipt_id AS "receiptId", environment_id AS "environmentId", nonce,
+  from_policy_digest AS "fromPolicyDigest", to_policy_digest AS "toPolicyDigest", committed_at AS "committedAt"`;
+
+type TransitionIdentity = { subject: Subject; epoch: number; externalId: string };
+
+type TransitionBaseline = {
+  environmentId: string;
+  path: GoalPath;
+  runId: string;
+  releaseSha: string;
+  sourcePolicy: RolePolicy;
+  targetPolicy: RolePolicy;
+  identities: { owner: TransitionIdentity; worker: TransitionIdentity };
+  workerKey: KeyObject;
+  journalHead: () => Promise<{ sequence: number; hash: string }>;
+};
+
+async function checkGoalBaseline(sql: Sql, baseline: TransitionBaseline, { claims }: SignedDeploymentTransition) {
+  await sql.query('SELECT v2.freeze_deployment_transition_baseline()');
+  const { rows } = await sql.query(`SELECT g.scope_id,g.goal_id,g.body,h.plan_id,h.workflow_phase,h.workflow_key,
+    h.workflow_lineage,h.workflow_fenced,h.recovery_readback,h.recovery_generation,h.scope_epoch,h.admission_open,
+    h.workflow_terminal_pending,h.workflow_needs_reconciliation,h.intake_digest,h.sequence,h.workflow_sequence
+    FROM v2.goals g LEFT JOIN v2.goal_heads h USING (scope_id,goal_id)
+    WHERE h.workflow_phase IS NULL OR h.workflow_phase NOT IN ('completed','cancelled','abandoned')
+      OR h.workflow_terminal_pending LIMIT 2`);
+  const [row] = rows;
+  const { path, environmentId } = baseline;
+  const scope = scopeKey(path.scope);
+  const key = workflowKey(environmentId, path);
+  requireTransition(rows.length === 1 && row?.scope_id === scope && row.goal_id === claims.goalId
+    && claims.goalId === path.goalId && row.workflow_key === key && opaqueWorkflowId(key) === claims.workflowId
+    && claims.logicalRunId === claims.workflowId && row.workflow_lineage === claims.workflowLineage
+    && Number(row.recovery_generation) === claims.expectedGeneration, 'transition_goal_lineage');
+  const goal = GoalSchema.parse(row.body);
+  requireTransition(goal.environmentId === environmentId && sameGoal(goal.path, path)
+    && sameSubject(goal.owner, baseline.identities.owner.subject) && row.plan_id && row.workflow_phase === 'executing'
+    && row.admission_open && row.sequence === row.workflow_sequence && !row.workflow_fenced && !row.recovery_readback
+    && !row.workflow_terminal_pending && !row.workflow_needs_reconciliation && !row.intake_digest,
+    'transition_goal_baseline');
+
+  for (const [name, channel, role] of [['owner', 'cli', 'owner'], ['worker', 'worker', 'service']] as const) {
+    const { subject, epoch, externalId } = baseline.identities[name];
+    const identity = await sql.query(`SELECT 1 FROM v2.memberships m JOIN v2.identity_bindings i
+      USING (scope_id,principal_id,actor_id,epoch)
+      WHERE (m.scope_id,m.principal_id,m.actor_id,m.epoch,m.role,i.channel,i.external_digest)=($1,$2,$3,$4,$5,$6,$7)
+        AND m.active AND i.active AND i.named_by IS NULL`,
+    [scope, subject.principalId, subject.actorId, epoch, role, channel, sha256(externalId)]);
+    requireTransition(epoch === Number(row.scope_epoch) && identity.rows.length === 1, 'transition_identity_binding');
+  }
+
+  const keys = [scope, path.goalId];
+  const { rows: bindings } = await sql.query(`SELECT environment_id,request_namespace,request_id,create_command_id
+    FROM v2.request_bindings WHERE (scope_id,goal_id)=($1,$2)`, keys);
+  const create = await sql.query(`SELECT body FROM v2.inbox WHERE (scope_id,goal_id)=($1,$2)
+    AND body->>'sequence'='1' AND body->>'kind'='goal_phase'`, keys);
+  requireTransition(create.rows.length === 1, 'transition_create_receipt');
+  const event = EventSchema.parse(create.rows[0]?.body);
+  requireTransition(sameGoal(event.path, path) && event.reference.evidenceId === path.goalId
+    && event.reference.digest === canonicalDigest(goal), 'transition_create_receipt');
+  const [binding] = bindings;
+  requireTransition(binding ? bindings.length === 1 && binding.environment_id === environmentId
+    && binding.request_namespace === pilotRequestNamespace && binding.request_id === claims.runId
+    && binding.create_command_id === event.commandId
+    : path.goalId === 'g5-' + canonicalDigest({ scope: path.scope, runId: claims.runId }), 'transition_request_binding');
+
+  const planPath = { ...path, planId: z.string().parse(row.plan_id) };
+  const { rows: plans } = await sql.query(`SELECT digest,body,canonical_bytes FROM v2.plan_versions
+    WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`, [...keys, planPath.planId]);
+  const plan = PlanVersionSchema.parse(plans[0]?.body);
+  const bytes = planBytes(plan);
+  const approval = await latestPlanDecision(sql, planPath);
+  requireTransition(samePlan(plan.path, planPath) && plan.scopeEpoch === Number(row.scope_epoch)
+    && plans[0]?.digest === claims.planDigest && plans[0].canonical_bytes === bytes && sha256(bytes) === claims.planDigest
+    && approval?.decision === 'approve' && samePlan(approval.path, planPath) && approval.approvalId === claims.approvalId
+    && sameSubject(approval.owner, goal.owner) && approval.planRevision === plan.revision
+    && approval.planDigest === claims.planDigest && approval.scopeEpoch === plan.scopeEpoch
+    && approval.effectiveConfigDigest === plan.effectiveConfigDigest
+    && approval.grantSnapshotDigest === plan.grantSnapshotDigest, 'transition_plan_approval');
+
+  const roots = runRenewalRoots(plan, approval);
+  const grantIds = ['approval', 'agent', 'repository'].map(kind => {
+    const refs = roots.filter(root => root.kind === kind).map(root => root.ref);
+    const unique = [...new Map(refs.map(ref => [canonicalDigest(ref), ref])).values()];
+    requireTransition(unique.length === 1, 'transition_renewal_roots');
+    return unique[0]!.grantId;
+  });
+  // A reused root can already have a successor under an earlier plan or approval.
+  // The renewal reader cannot follow that edge and the predecessor cannot fork.
+  const edges = await sql.query(`SELECT 1 FROM v2.run_renewals
+    WHERE scope_id=$1 AND predecessor=ANY($2::text[])
+      AND (environment_id,goal_id,plan_digest,approval_id,policy_digest) IS DISTINCT FROM
+        ($3::text,$4::text,$5::text,$6::text,$7::text) LIMIT 1`,
+  [scope, grantIds, environmentId, path.goalId, claims.planDigest, claims.approvalId, claims.toPolicyDigest]);
+  requireTransition(edges.rows.length === 0, 'transition_renewal_chain');
+}
+
+export async function transitionDeployment(pool: ConnectionPool, baseline: TransitionBaseline, proof: SignedDeploymentTransition) {
+  const { claims, signature } = proof;
+  const bytes = deploymentTransitionBytes(claims);
+  const receiptId = sha256(bytes);
+  requireTransition(claims.environmentId === baseline.environmentId && claims.runId === baseline.runId,
+    'transition_environment_run');
+  requireTransition(claims.releaseSha === baseline.releaseSha, 'transition_release');
+  requireTransition([rolePolicyDigest(baseline.sourcePolicy), legacyDeploymentPolicyDigest(baseline.sourcePolicy)].includes(claims.fromPolicyDigest)
+    && claims.toPolicyDigest === rolePolicyDigest(baseline.targetPolicy), 'transition_policy_digest');
+  requireDeploymentPolicyDelta(baseline.sourcePolicy, baseline.targetPolicy);
+
+  return withConnection(pool, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_provision');
+    const { rows: [gate] } = await sql.query('SELECT * FROM v2.lock_deployment_transition_gate()');
+    const head = await baseline.journalHead();
+    requireTransition(gate?.is_open && !gate.pending && !gate.restore_required && gate.proof
+      && Number(gate.watermark) === head.sequence && gate.head === head.hash, 'transition_recovery_gate');
+    const key = await readG5OwnerKey(sql, claims.environmentId);
+    await requireG5WorkerKeyPin(sql, claims.environmentId, baseline.workerKey);
+    requireTransition(verify(null, bytes, key, Buffer.from(signature, 'base64url')), 'transition_owner_signature');
+
+    const nonceKey = [claims.environmentId, claims.nonce];
+    const saved = await sql.query(`SELECT ${receiptColumns} FROM v2.deployment_transition_receipts
+      WHERE (environment_id,nonce)=($1,$2)`, nonceKey);
+    if (saved.rows.length) {
+      requireTransition(saved.rows[0]?.receiptId === receiptId, 'transition_nonce_conflict');
+      return receiptSchema.parse(saved.rows[0]);
+    }
+    requireTransition(Date.parse(claims.expiresAt) > Date.now(), 'transition_expired');
+    const { rows: [deployment] } = await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton');
+    requireTransition(deployment?.environment_id === claims.environmentId
+      && deployment.policy_digest === claims.fromPolicyDigest, 'transition_deployment_binding');
+    await checkGoalBaseline(sql, baseline, proof);
+    const digests = [claims.fromPolicyDigest, claims.toPolicyDigest];
+    const updated = await sql.query(`UPDATE v2.deployment SET policy_digest=$3
+      WHERE singleton AND environment_id=$1 AND policy_digest=$2`, [claims.environmentId, ...digests]);
+    requireTransition(updated.rowCount === 1, 'transition_deployment_binding');
+    const committed = await sql.query(`INSERT INTO v2.deployment_transition_receipts
+      (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,$2,$3,$4,$5)
+      RETURNING ${receiptColumns}`, [...nonceKey, receiptId, ...digests]);
+    return receiptSchema.parse(committed.rows[0]);
+  }));
+}

@@ -85,6 +85,7 @@ const caseLabels = {
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
+    '#441/A-03 transition receipt writes require the pilot provision login',
   ],
   // Stored schema-v1 canonical decisions still carry this slot.
   'integration-postgres-b': legacyPostgresBCases,
@@ -134,10 +135,10 @@ const fileLabels = {
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
-    'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts', 'temporal-pilot-critique.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
   ],
   [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
   'integration-temporal-workflow': ['workflow.test.ts'],

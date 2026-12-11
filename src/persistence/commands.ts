@@ -362,11 +362,14 @@ async function renewalDecision(sql: Sql, context: TenantContext, path: GoalPath,
       || approval.planDigest !== planDigest(plan) || approval.planRevision !== plan.revision
       || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
       || approval.effectiveConfigDigest !== plan.effectiveConfigDigest) return deny('renewal_binding');
-  const roots = [{ kind: 'approval', ref: approval.authorization }, ...plan.tasks.flatMap(task => task.allowedActions
+  return { plan, owner, approval, roots: runRenewalRoots(plan, approval) };
+}
+
+export function runRenewalRoots(plan: PlanVersion, approval: Approval) {
+  return [{ kind: 'approval', ref: approval.authorization }, ...plan.tasks.flatMap(task => task.allowedActions
     .filter(({ capability: c }) => c.purpose === 'execution'
       && ((c.resource.kind === 'agent' && c.action === 'use') || (c.resource.kind === 'repository' && c.action === 'dispatch')))
     .map(({ capability, grant }) => ({ kind: capability.resource.kind, ref: grant })))];
-  return { plan, owner, approval, roots };
 }
 
 async function renewalRequestRevision(sql: Sql, environmentId: string, path: GoalPath) {

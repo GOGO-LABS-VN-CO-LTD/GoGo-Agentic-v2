@@ -8,10 +8,11 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 48,
+      "minimum": 49,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
-        "#415/A-04 authenticated pre-start readback controls critic retirement"
+        "#415/A-04 authenticated pre-start readback controls critic retirement",
+        "#441/A-03 transition receipt writes require the pilot provision login"
       ]
     },
     {
@@ -55,7 +56,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 16
+      "minimum": 18
     },
     {
       "slot": "integration-temporal-pilot-critique",

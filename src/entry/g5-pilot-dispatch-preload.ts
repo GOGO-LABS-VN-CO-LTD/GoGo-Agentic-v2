@@ -321,6 +321,7 @@ configurePilotDispatch({
     requirePilot(host.environmentId === g5PilotEnvironment, 'pilot_environment');
     return relayPilotCritiqueNotices(broker, context, host.plan, event => deliverNotice(host, event.path, event.eventId, event));
   },
+  preplanNotice: (host, event) => deliverNotice(host, event.path, event.eventId, event),
   async cancelGrant(host) {
     await requireSandboxHost(host);
     return grantLookup((await permitted('grant_lookup', () => custodyGrants(host))).grants);

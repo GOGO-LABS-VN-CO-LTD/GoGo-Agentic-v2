@@ -59,15 +59,19 @@ export class PrincipalBroker<Credential> {
   readonly #mint: (session: VerifiedSession) => TenantContext;
   readonly #deployment;
   readonly #rolePolicy;
+  readonly #legacyPreplanClose;
   readonly transactions: ConnectionBroker;
 
   constructor(private readonly pool: ConnectionPool, private readonly journal: DenialAuthority, deployment: DeploymentPolicy,
     private readonly verify: CredentialVerifier<Credential>, telegramProduct?: Product) {
     this.#rolePolicy = RolePolicySchema.parse(deployment.rolePolicy);
-    this.#deployment = Object.freeze({ environmentId: id.parse(deployment.environmentId), policyDigest: rolePolicyDigest(this.#rolePolicy) });
+    this.#legacyPreplanClose = deployment.legacyPreplanClose;
+    this.#deployment = Object.freeze({ environmentId: id.parse(deployment.environmentId),
+      policyDigest: rolePolicyDigest(this.#rolePolicy, this.#legacyPreplanClose) });
     this.#mint = createTrustedAdapter(session => session, telegramProduct);
     this.transactions = new ConnectionBroker(pool, journal, true, {
       environmentId: this.#deployment.environmentId, rolePolicy: this.#rolePolicy,
+      ...(this.#legacyPreplanClose && { legacyPreplanClose: this.#legacyPreplanClose }),
     });
   }
 
@@ -159,7 +163,8 @@ export class PrincipalBroker<Credential> {
         purposes: member?.purposes ?? [], privileges: member?.privileges ?? [],
       },
       // Pass a copy to transaction-local consumers so they cannot mutate the broker's release configuration.
-      rolePolicy: RolePolicySchema.parse(this.#rolePolicy), ...(registryRow && { registryRow }),
+      rolePolicy: RolePolicySchema.parse(this.#rolePolicy),
+      ...(this.#legacyPreplanClose && { legacyPreplanClose: this.#legacyPreplanClose }), ...(registryRow && { registryRow }),
       grants: {
         version: 1, now, policyVersion: this.#rolePolicy.policyId, denyWatermark: head.sequence,
         replayedDenyWatermark: head.sequence, grants: [], revokedGrantIds: [],

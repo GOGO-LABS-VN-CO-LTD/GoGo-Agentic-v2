@@ -21,6 +21,12 @@ export const dispatchPlannerNames = [
   '#374 G5 prepare grants a fresh turn to an old Goal',
   '#441 Owner transition preserves and completes the original pilot RUN',
   '#441 Owner transition rejects drift and serializes receipt commits',
+  '#450 pre-plan close rejects invalid Owner proof and Temporal lineage',
+  '#450 start_reasoning and pre-plan cancel serialize under the Goal lock',
+  '#450 retry resumes a committed cancel before projection',
+  '#450 retry waits for Temporal completion after finish_cancel commits',
+  '#450 closes the old Goal before transitioning the approved RUN',
+  '#450 pre-plan close refuses durable work and recovery at both steps',
 ] as const;
 
 export const critiqueNames = [

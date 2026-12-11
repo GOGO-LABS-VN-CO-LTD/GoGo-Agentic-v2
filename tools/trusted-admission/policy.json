@@ -8,11 +8,12 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 210,
+      "minimum": 211,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
         "#415/A-04 authenticated pre-start readback controls critic retirement",
-        "#441/A-03 transition receipt writes require the pilot provision login"
+        "#441/A-03 transition receipt writes require the pilot provision login",
+        "#450/A-02 pre-plan close SQL requires the pilot control login"
       ]
     },
     {
@@ -56,7 +57,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 18,
+      "minimum": 24,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -75,7 +76,13 @@
         "#331 G5 restart settles a retained authenticated planner response once",
         "#374 G5 prepare grants a fresh turn to an old Goal",
         "#441 Owner transition preserves and completes the original pilot RUN",
-        "#441 Owner transition rejects drift and serializes receipt commits"
+        "#441 Owner transition rejects drift and serializes receipt commits",
+        "#450 pre-plan close rejects invalid Owner proof and Temporal lineage",
+        "#450 start_reasoning and pre-plan cancel serialize under the Goal lock",
+        "#450 retry resumes a committed cancel before projection",
+        "#450 retry waits for Temporal completion after finish_cancel commits",
+        "#450 closes the old Goal before transitioning the approved RUN",
+        "#450 pre-plan close refuses durable work and recovery at both steps"
       ]
     },
     {

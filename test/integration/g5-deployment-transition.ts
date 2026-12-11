@@ -84,7 +84,7 @@ type TransitionFixture = {
   withProjection: (config: PilotConfig, work: () => Promise<void>) => Promise<void>;
 };
 
-export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'denial-race' | 'prior-edge', fixture: TransitionFixture) {
+export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'denial-race' | 'prior-edge' | 'preplan', fixture: TransitionFixture, closePreplan?: () => Promise<void>) {
   const { source, target, admin, file, configCli, plan, approvalId, logicalRunId, ownerKey } = fixture;
   const query = (statement: string, parameters: unknown[] = []) => withConnection(admin, sql => sql.query(statement, parameters));
   const scope = scopeKey(plan.path.scope);
@@ -115,7 +115,7 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
   assert.equal(baseline.plan.length, 1);
   assert.equal(baseline.bindings.length, mode === 'prior-edge' ? 1 : 0);
   const beforeMembers = await members();
-  if (mode !== 'terminal') assert.partialDeepStrictEqual(await fixture.cli('doctor'), { policyDigest: from });
+  if (mode !== 'terminal' && mode !== 'preplan') assert.partialDeepStrictEqual(await fixture.cli('doctor'), { policyDigest: from });
   await assert.rejects(configCli(target, 'commission'), /deployment_binding/u);
   await state(from, 0);
   const sourcePath = await file('source-role-policy.json', JSON.stringify(source.rolePolicy));
@@ -140,6 +140,25 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
     return file('transition-negative.json', JSON.stringify({ claims: revised,
       signature: sign(null, deploymentTransitionBytes(revised), key).toString('base64url') }));
   };
+
+  if (mode === 'preplan') {
+    assert.equal(plan.revision, 2);
+    assert.ok(closePreplan);
+    await assert.rejects(invoke(proof), /transition_goal_lineage/u);
+    t.diagnostic('Two Goals: transition-deployment returned transition_goal_lineage as expected');
+    await state(from, 0);
+    await closePreplan();
+    const receipt = await invoke(proof);
+    assert.partialDeepStrictEqual(receipt, { environmentId: source.environmentId, fromPolicyDigest: from, toPolicyDigest: to,
+      nonce: claims.nonce, receiptId: sha256(deploymentTransitionBytes(claims)) });
+    assert.deepEqual(await invoke(proof), receipt);
+    await state(to, 1);
+    assert.deepEqual(await snapshot(), baseline);
+    assert.deepEqual(await members(), beforeMembers);
+    t.diagnostic(JSON.stringify({ receipt, releaseSha, goalId: claims.goalId, planRevision: plan.revision,
+      planDigest: claims.planDigest, approvalId }));
+    return;
+  }
 
   if (mode === 'prior-edge') {
     const edges = await query('SELECT policy_digest FROM v2.run_renewals WHERE (scope_id,goal_id)=($1,$2)', keys);

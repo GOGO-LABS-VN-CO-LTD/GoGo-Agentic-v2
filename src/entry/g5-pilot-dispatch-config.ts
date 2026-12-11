@@ -149,6 +149,7 @@ export const pilotTarget = {
 type Deployment = {
   dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts>;
   cancelGrant(host: PilotCustodyHost): Promise<IngressPolicy['grant']>;
+  preplanNotice?: (host: PilotCustodyHost, event: Parameters<PilotDispatchPorts['notifyWorkflow']>[0]) => Promise<void>;
   relayNotices?: (host: PilotCustodyHost, broker: Pick<ConnectionBroker, 'run'>, context: TenantContext) => Promise<number>;
 };
 let deployment: PilotDispatchPorts | Deployment | undefined;

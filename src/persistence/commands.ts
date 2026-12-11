@@ -181,6 +181,8 @@ export type CommandAuthority = {
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   verifyLifecycleCompletion?(context: TenantContext, path: GoalPath): Promise<boolean>;
+  authorizePreplanCancel?(context: TenantContext, path: GoalPath,
+    control: Extract<OwnerControl, { kind: 'cancel' }>, transaction: { sql: Sql; commandId: string }): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
     kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete' | 'abandon'
   }>, transaction: { sql: Sql; commandId: string }): Promise<boolean>;
@@ -213,6 +215,7 @@ export const HeadSchema = z.object({
   workflow_sequence: z.coerce.number().pipe(revision).default(0), workflow_token: digest.nullish(),
   workflow_fenced: z.boolean().default(false),
   intake_digest: digest.nullish(),
+  preplan_close_digest: digest.nullish(),
   workflow_block: WorkflowBlockSchema.nullish(),
   recovery_generation: z.coerce.number().pipe(revision).default(0),
   recovery_readback: z.uuid().nullish(),
@@ -269,11 +272,11 @@ export async function lockGoal(sql: Sql, path: GoalPath, read: 'projection' | 'm
   return await findGoalHead(sql, path, read) ?? deny('goal_unavailable');
 }
 
-export async function readGoalHead(sql: Sql, path: GoalPath, environmentId: string) {
+export async function readGoalHead(sql: Sql, path: GoalPath, environmentId: string, read: 'projection' | 'metadata' = 'metadata') {
   const { rows } = await sql.query(`SELECT h.* FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
     WHERE (h.scope_id,h.goal_id)=($1,$2) AND g.body->>'environmentId'=$3`, [...goalKey(path), environmentId]);
   if (rows.length !== 1) return deny('goal_unavailable');
-  const head = HeadSchema.parse({ ...rows[0], workflow_wait: null });
+  const head = HeadSchema.parse(read === 'metadata' ? { ...rows[0], workflow_wait: null } : rows[0]);
   if (head.workflow_key && head.workflow_key !== workflowKey(environmentId, path)) return deny('workflow_identity_mismatch');
   return head;
 }
@@ -485,10 +488,15 @@ export async function runConfirmation(sql: Sql, approval: Approval) {
 }
 
 export class Commands {
+  constructor(broker: ConnectionBroker, policy: IngressPolicy, intake: undefined,
+    authority: CommandAuthority & Required<Pick<CommandAuthority, 'authorizePreplanCancel' | 'reconcileLifecycle'>>);
+  constructor(broker: ConnectionBroker, policy: IngressPolicy, intake: GoalArtifactIntake, authority?: CommandAuthority,
+    verifiedAnswerBroker?: ConnectionBroker);
   constructor(private readonly broker: ConnectionBroker, private readonly policy: IngressPolicy,
-    private readonly intake: GoalArtifactIntake, private readonly authority?: CommandAuthority,
+    private readonly intake: GoalArtifactIntake | undefined, private readonly authority?: CommandAuthority,
     private readonly verifiedAnswerBroker?: ConnectionBroker) {
-    if (typeof intake?.resolve !== 'function' || typeof intake.pool?.connect !== 'function' || typeof intake.encryption?.seal !== 'function') {
+    if (!(intake === undefined && authority?.authorizePreplanCancel)
+        && (typeof intake?.resolve !== 'function' || typeof intake.pool?.connect !== 'function' || typeof intake.encryption?.seal !== 'function')) {
       throw new Error('goal_artifact_intake_required');
     }
   }
@@ -883,7 +891,8 @@ export class Commands {
   }
 
   async #resolveIntake(context: TenantContext, goal: Goal): Promise<ResolvedGoalIntake> {
-    const artifacts = await transactionIO(() => this.intake.resolve(context, goal));
+    const intake = this.intake ?? deny('goal_artifact_intake_required');
+    const artifacts = await transactionIO(() => intake.resolve(context, goal));
     // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
     const manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
       ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
@@ -894,7 +903,7 @@ export class Commands {
 
   async #finishIntake(context: TenantContext, target: GoalPath, { artifacts, manifest }: ResolvedGoalIntake) {
     if (!artifacts.length) return;
-    const intake = this.intake;
+    const intake = this.intake ?? deny('goal_artifact_intake_required');
     for (const artifact of artifacts) {
       if ('bytes' in artifact) {
         await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
@@ -1221,6 +1230,11 @@ export class Commands {
       head = await lockGoal(sql, command.path);
     }
     if (!head) return deny('goal_unavailable');
+    if (head.preplan_close_digest && command.kind !== 'workflow_block'
+        && !(command.kind === 'goal_control' && command.control.kind === 'finish_cancel'
+          && this.authority?.authorizePreplanCancel && command.correlationId === head.preplan_close_digest)) {
+      return deny('goal_terminal');
+    }
     const cancellingIntake = Boolean(head.intake_digest) && command.kind === 'goal_control' && command.control.kind === 'cancel';
     if (head.intake_digest && !cancellingIntake) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
@@ -1702,6 +1716,10 @@ export class Commands {
             || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof)))) {
           return deny('workflow_order_required');
         }
+        if (control.kind === 'cancel' && this.authority?.authorizePreplanCancel
+            && !await transactionIO(() => this.authority!.authorizePreplanCancel!(context, command.path, control,
+              { sql, commandId: command.commandId }))) return deny('preplan_cancel_unavailable');
+        if (control.kind === 'start_reasoning' && await requestGoalClosed(sql, command.path, head)) return deny('goal_terminal');
         if ((control.kind === 'start_reasoning' || control.kind === 'start_approved_reasoning')
             && await replanEscalated(sql, command.path)) return deny('replan_budget_exhausted');
         if (control.kind === 'resume_blocked') {

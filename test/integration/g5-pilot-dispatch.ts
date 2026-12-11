@@ -43,6 +43,7 @@ import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { normalizeCliUsage, UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { legacyDeploymentPolicyDigest } from '../../src/persistence/deployment-transition.ts';
 import { ConnectionBroker, postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
@@ -1163,7 +1164,7 @@ export function transitionDispatchEnv(configFile: string): NodeJS.ProcessEnv {
   return { G5_TEST_DISPATCH_CONFIG: configFile };
 }
 
-export function g5DeploymentTransitionCase(t: TestContext, mode: 'terminal' | 'denial-race') {
+export function g5DeploymentTransitionCase(t: TestContext, mode: 'terminal' | 'denial-race' | 'preplan') {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, 'transition', false, undefined, undefined, mode);
 }
 
@@ -1171,7 +1172,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
-  revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: 'terminal' | 'denial-race') {
+  revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: 'terminal' | 'denial-race' | 'preplan') {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -1721,8 +1722,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await Promise.all([app.end(), observer.end()]);
           sourcePoolsClosed = true;
           // Snapshot the installed pre-#440 deployment binding for the terminal rehearsal.
-          const from = transitionMode === 'terminal' ? legacyPilotPolicyDigest : config.policyDigest;
+          const historicalPin = transitionMode !== 'denial-race';
+          const from = historicalPin ? legacyDeploymentPolicyDigest(transitionSource(targetPolicy)) : config.policyDigest;
           if (transitionMode === 'terminal') {
+            assert.equal(from, legacyPilotPolicyDigest);
             assert.equal((await query(`UPDATE v2.deployment SET policy_digest=$1
               WHERE singleton AND environment_id=$2 AND policy_digest=$3`,
             [from, config.environmentId, config.policyDigest])).rowCount, 1);
@@ -1798,6 +1801,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             });
             await rehearsalTransition(t, 'prior-edge', { ...fixture, admin, source: config,
               target: { ...target, database: config.database }, cli });
+          }
+          if (transitionMode === 'preplan') {
+            const { preplanFixture } = await import('./g5-preplan-close.ts');
+            const legacy = await preplanFixture(t, { ...source, policyDigest: config.policyDigest }, files, clone);
+            const old = await legacy.withWorker(() => legacy.create('retired-preplan-pilot'));
+            const identities = await resignTransitionIdentities(identitySource, from, files.ownerKey.privateKey, files.workerKey.privateKey,
+              (name, body) => files.file('preplan-historical-' + name, body));
+            await old.updateConfig({ ...old.config, identities, policyDigest: from });
+            await withConnection(clone, async sql => {
+              assert.equal((await sql.query(`UPDATE v2.deployment SET policy_digest=$1
+                WHERE singleton AND environment_id=$2 AND policy_digest=$3`, [from, config.environmentId, config.policyDigest])).rowCount, 1);
+            });
+            await rehearsalTransition(t, transitionMode, fixture, () => old.assertClosed());
+            return;
           }
           await rehearsalTransition(t, transitionMode, fixture);
           if (transitionMode === 'denial-race') return;

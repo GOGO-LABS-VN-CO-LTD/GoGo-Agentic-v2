@@ -466,9 +466,7 @@ export async function checkClaimCheckpoint(sql: Sql, path: TaskPath, checkpointD
     UNION ALL SELECT 'request_revisions',to_jsonb(t) FROM v2.request_revisions t JOIN binding b
       USING (scope_id,environment_id,request_namespace,request_id)`,
   [...keys, path.planId, predecessor.approvalId, predecessor.requestId, environmentId, pilotRequestNamespace]);
-  // A replanned Goal pins every plan version. The claim resumes on its own plan, whose digest is pinned above.
   const relevant = manifest.refs.filter(ref => resumeSources.some(source => source === ref.source)
-    && (ref.source !== 'plan_versions' || ref.key[0] === path.planId)
     && (ref.source !== 'approvals' || ref.key[0] === predecessor.approvalId)
     && (ref.source !== 'scheduler_claims' || ref.key[0] === predecessor.requestId));
   if (rows.length !== relevant.length || Math.max(1, rows.filter(row => row.source === 'request_revisions').length) !== manifest.requestRevision) return null;

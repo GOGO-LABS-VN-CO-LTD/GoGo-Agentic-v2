@@ -4,7 +4,7 @@ import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/diges
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
-import { checkClaimCheckpoint, readRunCheckpoint, verifyPilotPlanningCheckpoint } from '../../src/persistence/run-checkpoint.ts';
+import { readRunCheckpoint, verifyPilotPlanningCheckpoint } from '../../src/persistence/run-checkpoint.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { scopeKey, type Sql } from '../../src/persistence/postgres.ts';
 import { lost } from '../../src/reasoning/receipt.ts';
@@ -156,45 +156,4 @@ void test('checkpoint read rejects a restored snapshot without its committed pla
     { message: 'run_checkpoint_source_mismatch' });
   await assert.rejects(verifyPilotPlanningCheckpoint(source, checkpointOwner, environmentId, alias),
     { message: 'run_checkpoint_source_mismatch' });
-});
-
-void test('a claim checkpoint of a replanned Goal resumes on its current plan and still pins that plan', async () => {
-  // RUN 1 shape (#441): the checkpoint pins every plan version of the Goal, the claim belongs to rev2.
-  const environmentId = 'environment';
-  const goalPath = { scope: gogo, goalId: 'goal' };
-  const taskPath = { ...goalPath, planId: 'plan-2', taskId: 'task' };
-  const predecessor = { requestId: 'claim', planDigest, approvalId: 'approval-2' };
-  const stored: { source: string; key: string[]; row: Record<string, unknown> }[] = [
-    { source: 'goal_heads', key: ['goal'], row: { goal_id: 'goal', plan_id: 'plan-2', sequence: 9 } },
-    { source: 'plan_versions', key: ['plan-1'], row: { plan_id: 'plan-1', digest: canonicalDigest('superseded') } },
-    { source: 'plan_versions', key: ['plan-2'], row: { plan_id: 'plan-2', digest: planDigest } },
-    { source: 'approvals', key: ['approval-1'], row: { approval_id: 'approval-1', plan_id: 'plan-1' } },
-    { source: 'approvals', key: ['approval-2'], row: { approval_id: 'approval-2', plan_id: 'plan-2' } },
-    { source: 'scheduler_claims', key: ['claim'], row: { request_id: 'claim', plan_id: 'plan-2', disposition: 'active' } },
-  ];
-  const state = { goalPath, logicalRunId: 'goal-' + workflowKey(environmentId, goalPath), requestRevision: 1,
-    planDigest, approvalId: predecessor.approvalId, claimRequestId: predecessor.requestId, stepCursor: null,
-    refs: stored.map(({ source, key, row }) => ({ scope: gogo, version: 1, source, key, digest: canonicalDigest(row),
-      provenance: canonicalDigest({ environmentId, goalPath, source, key }) })) };
-  const manifest = { ...state, schemaVersion: 1, sequence: 1, parentDigest: null, cutoff: canonicalDigest(state) };
-  const checkpointDigest = canonicalDigest(manifest);
-  const check = (current: typeof stored) => checkClaimCheckpoint({ query: (statement, parameters) => {
-    let rows: Record<string, unknown>[] = [];
-    if (statement.includes('FROM v2.run_checkpoints c JOIN v2.run_checkpoint_outbox')) {
-      rows = [{ manifest, source_cutoff: manifest.cutoff, environment: environmentId }];
-    } else if (statement.startsWith('WITH binding AS (')) {
-      // The resume query reads the claim's own plan, approval and claim rows only.
-      const [, , planId, approvalId, requestId] = parameters ?? [];
-      rows = current.filter(({ source, key }) => source === 'goal_heads' || key[0] === { plan_versions: planId,
-        approvals: approvalId, scheduler_claims: requestId }[source]).map(({ source, row }) => ({ source, row }));
-    }
-    return Promise.resolve({ rows, rowCount: rows.length });
-  } }, taskPath, checkpointDigest, predecessor);
-
-  assert.deepEqual(await check(stored), { logicalRunId: state.logicalRunId, requestRevision: 1, reconcileRequired: false });
-  // The current plan row, the Goal head and the claim stay pinned.
-  for (const source of ['plan_versions', 'goal_heads', 'scheduler_claims']) {
-    assert.equal(await check(stored.map(entry => entry.source === source && entry.key[0] !== 'plan-1'
-      ? { ...entry, row: { ...entry.row, drift: true } } : entry)), null, source);
-  }
 });

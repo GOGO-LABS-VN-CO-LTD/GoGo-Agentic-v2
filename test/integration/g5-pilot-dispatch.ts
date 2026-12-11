@@ -1378,6 +1378,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         G5_TEST_ADMISSION_HOME: runtimeHome,
         ...((['expired', 'renewal-revoked', 'transition'].includes(admission) || usesClaimSuccessor(admission))
           && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
+        ...(admission === 'transition' && { G5_TEST_BLOCKED_CAUSE: '1' }),
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
         G5_PILOT_ARTIFACT_KEY: artifact, G5_PILOT_ARTIFACT_KEY_ID: 'pilot-artifact-key', G5_PILOT_WINDOW: runWindow,
         G5_PILOT_COST_CENTER: 'pilot', G5_PILOT_BILLING_ACCOUNT: 'pilot', G5_PILOT_CRITIC_SKILL: hash,
@@ -1654,12 +1655,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.ok(transitionMode && targetPolicy);
           // RUN 1 shape: one metered plan, one approval and one claim that expires before any lease.
           const runKeys = keys.slice(0, 2);
-          // RUN 1 was created before request aliases existed.
-          const seeded = await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!);
+          // The production create stages the brief that the metered planner reads. The alias is removed below.
           const firstPrepare = await cli('prepare');
           const prepared = receipt.parse(firstPrepare);
-          const { logicalRunId, createReceipt } = requestIdentity.parse(firstPrepare);
-          assert.deepEqual(createReceipt, seeded);
+          const { logicalRunId } = requestIdentity.parse(firstPrepare);
           const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await cli('review', path.goalId));
           assert.equal(card.planDigest, prepared.planDigest);
           const cardClaims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: card.planDigest,

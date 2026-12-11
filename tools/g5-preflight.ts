@@ -17,7 +17,7 @@ import { temporalSchema } from './g5-pilot-temporal.ts';
 
 const logins = {
   bootstrap: undefined, migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
-  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
+  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 type DsnName = keyof typeof logins;
 const dsnNames = Object.keys(logins) as DsnName[];
@@ -321,7 +321,7 @@ export async function preflight(args: string[], probe = probePostgres): Promise<
     const pairs = await check('public_keys', 'invalid_or_mismatched_ed25519_keys', () => checkKeys(commission, doctor));
     if (pairs) results.push(...pairs);
     const target = await check('runtime_dsn', 'invalid_dsn_or_target_mismatch', async () => {
-      const first = await checkDsns(commission, dsnNames);
+      const first = await checkDsns(commission, dsnNames.filter(name => name !== 'verification'));
       const second = await checkDsns(doctor, ['app', 'doctor']);
       const admin = first.get('bootstrap')!;
       requireValid([...first.values(), ...second.values()].every(url =>

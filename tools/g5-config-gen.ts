@@ -17,7 +17,8 @@ const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile
 const decisionsSchema = z.strictObject({
   policyProfile: z.literal('telegram-v3').optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
-  database: z.record(configSchema.shape.database.keyof(), absolutePath),
+  database: configSchema.shape.database.required().partial({ verification: true })
+    .and(z.record(z.string(), absolutePath)),
   githubReadbackTokenFile: absolutePath.optional(),
   custody: z.strictObject({ directory: absolutePath, witness: absolutePath, keyFile: absolutePath }),
   inventory: z.strictObject({ signature: absolutePath }),
@@ -85,7 +86,7 @@ function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) 
   };
   const policyDigest = rolePolicyDigest(rolePolicy);
   const { database, custody, dispatch } = input;
-  const { app, doctor, control, recovery, provision } = database;
+  const { app, doctor, control, recovery, provision, verification } = database;
   const inventory = { ...input.inventory, artifact: join(destination, 'inventory.bin') };
 
   function bind(role: 'owner' | 'worker', channel: 'cli' | 'worker') {
@@ -120,7 +121,7 @@ function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) 
     ...doctorTemplate, ...common, database: { app, doctor }, temporal: temporal(doctorTemplate.temporal, 'probePasswordFile'),
   });
   const pilot = configSchema.parse({
-    ...commission, database: { app, doctor, control, recovery, provision }, githubReadbackTokenFile: input.githubReadbackTokenFile,
+    ...commission, database: { app, doctor, control, recovery, provision, verification }, githubReadbackTokenFile: input.githubReadbackTokenFile,
   });
   const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
   return {

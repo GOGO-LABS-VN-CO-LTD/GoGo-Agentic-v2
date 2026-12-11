@@ -51,7 +51,7 @@ export const configSchema = z.strictObject({
     bootstrap: z.string().min(1).optional(), migrator: z.string().min(1).optional(),
     provision: z.string().min(1).optional(), control: z.string().min(1).optional(),
     app: z.string().min(1), recovery: z.string().min(1).optional(), verifier: z.string().min(1).optional(),
-    doctor: z.string().min(1),
+    verification: z.string().min(1).optional(), doctor: z.string().min(1),
   }),
   custody: z.strictObject({ directory: z.string().min(1), witness: z.string().min(1), keyFile: z.string().min(1) }),
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
@@ -63,7 +63,7 @@ export const configSchema = z.strictObject({
 export type PilotConfig = z.infer<typeof configSchema>;
 const loginNames = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
-  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
+  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 const purpose = 'g5-readiness';
 const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
@@ -796,10 +796,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       const observer = pool(doctorUrl.href);
       const { journal } = await readyCustody(config, app, observer);
       const dispatchPool = command === 'prepare' ? pilotDispatchPools(pool) : pool;
-      const privilegedPool = (name: 'control' | 'recovery' | 'provision', max: number) => check(name + '_dsn', async () => {
-        if (name === 'control') {
-          requireCheck(config.database.control, 'control_dsn');
-          await requirePilotCustody({ controlSecret: config.database.control }, account);
+      const privilegedPool = (name: 'control' | 'recovery' | 'provision' | 'verification', max: number) => check(name + '_dsn', async () => {
+        if (name === 'control' || name === 'verification') {
+          const secret = config.database[name];
+          requireCheck(secret, name + '_dsn');
+          await requirePilotCustody({ controlSecret: secret }, account);
         }
         const url = await dsn(name);
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
@@ -810,6 +811,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
         provision: () => privilegedPool('provision', 1),
+        verification: () => privilegedPool('verification', 1),
         ...(loopbackReadback || config.githubReadbackTokenFile ? {
           readRemote: pilotGitHubReadback(config, account,
             loopbackReadback ? (path, options) => fetch(readbackOrigin + path, options) : undefined),
@@ -833,7 +835,9 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
       await check('commission_dsns', () => Promise.all([
         dsn('bootstrap'), dsn('migrator'), dsn('provision'), dsn('control'), dsn('verifier'), dsn('recovery'),
       ]));
-    const urls = [migrateUrl, provisionUrl, controlUrl, appUrl, recoveryUrl, verifierUrl, doctorUrl];
+    const verificationUrl = config.database.verification ? await dsn('verification') : undefined;
+    const urls = [migrateUrl, provisionUrl, controlUrl, appUrl, recoveryUrl, verifierUrl, doctorUrl,
+      ...(verificationUrl ? [verificationUrl] : [])];
     requireCheck(urls.every(url => url.host === adminUrl.host && url.pathname === adminUrl.pathname), 'database_target');
     const recovery = pool(recoveryUrl.href);
     const admin = pool(adminUrl.href);

@@ -237,6 +237,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
     else if (name === 'command_id' || (name === 'event_id' && type !== 'v2.digest')) row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
     else if (['actor_id', 'principal_id', 'owner_id', 'owner_actor'].includes(name)) row[name] = owner;
+    else if (table === 'g5_verification_receipts' && !column.notnull) continue; // Seed pre-migration history only.
     else if (column.hasdefault && !keyColumns.has(name)) continue;
     else if (name === 'verified') row[name] = true;
     else if (name === 'seal_digest') row[name] = `s5-seal-${sha256(scopeKey(scope)).slice(0, 8)}${suffix}`;

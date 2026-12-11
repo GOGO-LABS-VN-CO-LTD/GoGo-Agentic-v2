@@ -666,7 +666,10 @@ export class SandboxPublisher {
       return observation.result ? saveReceipt(observation.result, current, 'dispatch') : recoveryRequired;
     } catch (error) {
       if (error instanceof AttemptCancelled) return finishCancellation();
-      if (error instanceof PublishVerificationRequired) return { status: 'blocked', reason: 'g5_publish_verification_required' };
+      if (error instanceof PublishVerificationRequired || (error instanceof Error
+          && 'code' in error && error.code === '42501' && error.message === 'g5_publish_verification_required')) {
+        return { status: 'blocked', reason: 'g5_publish_verification_required' };
+      }
       if (error instanceof PublishReadUnavailable) {
         if (recoverRead(error)) return recoveryRequired;
         throw error.cause;

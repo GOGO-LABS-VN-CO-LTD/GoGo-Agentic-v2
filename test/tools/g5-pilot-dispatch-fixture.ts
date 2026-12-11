@@ -26,7 +26,7 @@ import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
-import { receipt } from '../../src/persistence/principal-broker.ts';
+import { PrincipalBroker, receipt } from '../../src/persistence/principal-broker.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
@@ -485,6 +485,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   const pool: ConnectionPool = { connect: () => Promise.resolve({ ...sql, release() {} }), end: () => Promise.resolve() };
   const head = genesis;
   const journal = new FileDenialJournal(root, 'unused', Buffer.alloc(32));
+  t.mock.method(journal, 'head', () => Promise.resolve(head));
   const transactions = new ConnectionBroker(pool, { head: () => Promise.resolve(head) });
   t.mock.method(transactions, 'run', async (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) => {
     const prior = saved;
@@ -572,8 +573,20 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
-    grantCommand: (verb: 'issue-grant' | 'record-verification', file: string) =>
-      runPilotDispatch(deployment, { ...host, provision: () => Promise.resolve(pool) }, [verb, path.goalId, file]),
+    grantCommand(verb: 'issue-grant' | 'record-verification', file: string) {
+      const verificationHost = {
+        ...host, verification: () => Promise.resolve(pool),
+        async resolve(role: 'owner' | 'worker') {
+          const identity = await host.resolve(role);
+          if (verb !== 'record-verification' || role !== 'worker') return identity;
+          const resolver = new PrincipalBroker(pool, journal, deployment, () => Promise.resolve({
+            channel: 'worker' as const, externalId: 'fixture-worker', sessionId: identity.context.sessionId,
+          }));
+          return { ...identity, context: await resolver.resolve(undefined, path.scope) };
+        },
+      };
+      return runPilotDispatch(deployment, verificationHost, [verb, path.goalId, file]);
+    },
     verifyBase: (revision: string, marked = true) => { verifiedRevision = revision; verifiedRevisionMarked = marked; },
     setSuccessor: (selected: PlanVersion, pinned: PlanVersion, requestId: string) => {
       currentPlan = selected;

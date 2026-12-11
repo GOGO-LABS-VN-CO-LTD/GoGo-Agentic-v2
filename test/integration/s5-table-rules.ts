@@ -54,7 +54,9 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   g5_publish_adoption_proofs: rule(rows(['dispatch'])),
   g5_abandon_decisions: rule(none),
   g5_attempt_cancellations: rule(rows([]), insert([])), g5_publish_dispatches: rule(rows([]), insert([])),
-  g5_readback_attestations: rule(schedulerRead), g5_verification_receipts: rule(rows([])),
+  g5_readback_attestations: rule(schedulerRead),
+  // App can read receipts in execution purpose. The isolated ingest login has function access only.
+  g5_verification_receipts: rule(rows([])),
   // The named pilot logins are outside the v2_app principal matrix.
   g5_owner_key_pin: rule(none), g5_worker_key_pin: rule(none), g5_stop_authority: rule(none),
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.

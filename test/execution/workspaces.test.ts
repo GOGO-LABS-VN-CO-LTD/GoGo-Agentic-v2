@@ -610,7 +610,7 @@ function publishReplayFixture(t: TestContext, logicalPublish = false) {
   const cancellation = attemptCancellation(request, target, bound);
   const verificationKeys = new Set<string>();
   const state = { expired: false, confirmed: undefined as string | undefined,
-    pushes: 0, pulls: 0, fenceEntries: 0 };
+    pushes: 0, pulls: 0, fenceEntries: 0, pushReadback: false, verificationExpiredAtDispatch: undefined as 'push' | 'pull' | undefined };
   let delivery: Record<string, unknown> | undefined;
   let cancellationRow: Record<string, unknown> | undefined;
   let dispatched = false;
@@ -619,9 +619,13 @@ function publishReplayFixture(t: TestContext, logicalPublish = false) {
     if (statement.includes("to_regclass('v2.g5_logical_publish_effects')")) return result([{ ready: true }]);
     if (statement.includes('FROM v2.scheduler_claim_successions') || statement.includes('FROM v2.g5_publish_quarantines')) return result();
     if (statement.includes('v2.write_g5_publish_effect')) {
+      if (args?.[18] === true && state.verificationExpiredAtDispatch === args[13]) {
+        return Promise.reject(Object.assign(new Error('g5_publish_verification_required'), { code: '42501' }));
+      }
       if (args?.[18] === true) dispatched = true;
       return result([{ written: true }]);
     }
+    if (statement.includes('FROM v2.g5_publish_push_readbacks')) return result([], Number(state.pushReadback));
     if (statement.includes('v2.g5_publish_verified')) {
       return result([{ verified: verificationKeys.has(JSON.stringify(args)) }]);
     }
@@ -707,6 +711,14 @@ void test('#383 G5 publisher waits for receipts for the prepared head and bound 
   assert.deepEqual(await publisher.publish(input), blocked);
   assert.deepEqual([state.pushes, state.pulls], [0, 0]);
   verify(executionRunId, sha);
+  state.verificationExpiredAtDispatch = 'push';
+  assert.deepEqual(await publisher.publish(input), blocked);
+  assert.deepEqual([state.pushes, state.pulls], [0, 0]);
+  state.verificationExpiredAtDispatch = 'pull';
+  assert.deepEqual(await publisher.publish(input), blocked);
+  assert.deepEqual([state.pushes, state.pulls], [1, 0]);
+  state.verificationExpiredAtDispatch = undefined;
+  state.pushReadback = true;
   assert.partialDeepStrictEqual(await publisher.publish(input), { status: 'published', sha });
   assert.deepEqual([state.pushes, state.pulls], [1, 1]);
 });

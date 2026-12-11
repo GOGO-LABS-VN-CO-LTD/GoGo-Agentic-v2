@@ -42,7 +42,8 @@ import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { normalizeCliUsage, UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../../src/persistence/ingress-policy.ts';
-import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { PolicyAdmin } from '../../src/persistence/policy.ts';
+import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import { ConnectionBroker, postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
@@ -1167,11 +1168,17 @@ export function g5DeploymentTransitionCase(t: TestContext, mode: 'terminal' | 'd
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, 'transition', false, undefined, undefined, mode);
 }
 
+export function g5VerifierAuthorityCase(t: TestContext, loss: 'revoke' | 'expiry') {
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, undefined, false,
+    undefined, 'neutral', undefined, loss);
+}
+
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
-  revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: 'terminal' | 'denial-race') {
+  revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: 'terminal' | 'denial-race',
+  verifierLoss?: 'revoke' | 'expiry') {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -1630,7 +1637,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const installation = fixtureInstallation();
         const effects = join(hostRoot, 'effects.json');
         return { G5_TEST_ROOT: hostRoot, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: exportedRequest,
-          ...(!revisionCase && { G5_TEST_VERIFICATION_DB_FILE: config.database.bootstrap }),
+          ...(!revisionCase && { G5_TEST_VERIFICATION_DB_FILE: config.database.bootstrap,
+            G5_TEST_VERIFICATION_CREDENTIALS: await saveHostFile('fixture-verification.json', JSON.stringify({
+              dsn: await dsn(config.database.verification!),
+              privateKey: files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }), policyVersion: config.rolePolicy.policyId,
+            })) }),
           G5_TEST_PROOF_CONTENT: runId, G5_MANIFEST_PATH: manifestFile, G5_WORKER_PROOF: proofFile,
           G5_WORKER_PUBLIC_KEY: await realpath(workerProofPublicKey),
           G5_POLICY_PATH: await saveHostFile('execution-policy.json', JSON.stringify({ environmentId: config.environmentId, rolePolicy: config.rolePolicy })),
@@ -2985,9 +2996,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(git('diff-tree', '--no-commit-id', '--name-only', '-r', prepared.sha), request.write?.file);
           assert.equal(git('show', prepared.sha + ':' + request.write!.file), runId);
           const task = candidate.tasks[0]!;
-          const verification = { ...grantClaims, kind: 'verification', grantId: 'verify-prepared-publish',
+          const verificationStart = await dbTime();
+          const verification = { ...grantClaims, issuedAt: new Date(verificationStart).toISOString(),
+            kind: 'verification', grantId: 'verify-prepared-publish',
             grantee: owner.subject, planId: candidate.path.planId, taskId: task.path.taskId,
-            expiresAt: new Date(budgetStart + 600_000).toISOString() } as const;
+            expiresAt: new Date(verificationStart + (verifierLoss === 'expiry' ? 45_000 : 600_000)).toISOString() } as const;
           const verificationProof = async (executionRunId: string, exactRevision: string, verificationCheckId: string, grant: DirectGrant) => {
             const checkPath = { ...request.path, executionRunId };
             const digest = canonicalDigest({ checkPath, verificationCheckId, exactRevision, grant });
@@ -3010,23 +3023,54 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.deepEqual(verifier, noGrant);
           assert.equal(verifier.expiresAt, verification.expiresAt);
           assert.equal(verifier.delegationAllowed, false);
-          const recordVerification = async (executionRunId: string, exactRevision: string) => {
+          const recordVerification = async (executionRunId: string, exactRevision: string, grant = verifier) => {
             for (const verificationCheckId of checkIds) {
-              const { proof, result } = await verificationProof(executionRunId, exactRevision, verificationCheckId, verifier);
+              const { proof, result } = await verificationProof(executionRunId, exactRevision, verificationCheckId, grant);
               assert.deepEqual(await cli('record-verification', path.goalId, proof), result);
               assert.deepEqual(await cli('record-verification', path.goalId, proof), result);
             }
           };
-          const otherRun = 'other-verified-execution';
-          assert.equal((await query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body)
-            SELECT scope_id,goal_id,plan_id,task_id,$6::text,jsonb_set(body,'{path,executionRunId}',to_jsonb($6::text))
-            FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
-          [...runKeys, request.path.planId, request.path.taskId, request.path.executionRunId, otherRun])).rowCount, 1);
-          await recordVerification(otherRun, prepared.sha);
-          await blocked();
-          await recordVerification(request.path.executionRunId, target);
-          await blocked();
+          if (!verifierLoss) {
+            const otherRun = 'other-verified-execution';
+            assert.equal((await query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body)
+              SELECT scope_id,goal_id,plan_id,task_id,$6::text,jsonb_set(body,'{path,executionRunId}',to_jsonb($6::text))
+              FROM v2.executions WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+            [...runKeys, request.path.planId, request.path.taskId, request.path.executionRunId, otherRun])).rowCount, 1);
+            await recordVerification(otherRun, prepared.sha);
+            await blocked();
+            await recordVerification(request.path.executionRunId, target);
+            await blocked();
+          }
           await recordVerification(request.path.executionRunId, prepared.sha);
+          if (verifierLoss) {
+            if (verifierLoss === 'revoke') {
+              const control = postgresPool(await dsn(config.database.control!), 1);
+              const recovery = postgresPool(await dsn(config.database.recovery!), 1);
+              try {
+                await new PolicyAdmin(reviewer.broker, control, new Recovery(recovery, journal))
+                  .revoke(reviewer.context, { grant: { grantId: verifier.grantId, revision: verifier.revision, revokeEpoch: verifier.revokeEpoch }, resource: verifier.capability.resource }, 'a443-verifier-revoke');
+              } finally {
+                await Promise.all([control.end(), recovery.end()]);
+              }
+            } else {
+              await waitForCondition(t.signal, async () => await dbTime() >= Date.parse(verifier.expiresAt), 250);
+            }
+            await blocked();
+            const replacementStart = await dbTime();
+            const { grant: replacement } = await issueTwice({ ...verification, grantId: 'verify-prepared-replacement',
+              issuedAt: new Date(replacementStart).toISOString(), expiresAt: new Date(replacementStart + 600_000).toISOString() });
+            await blocked();
+            await recordVerification(request.path.executionRunId, prepared.sha, replacement);
+            assert.partialDeepStrictEqual(JSON.parse((await run()).stdout), { status: 'published', sha: prepared.sha });
+            assert.partialDeepStrictEqual(JSON.parse((await run()).stdout), { status: 'published', sha: prepared.sha });
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
+            assert.deepEqual(await publishRows(), [{ logical: 2, deliveries: 2, dispatches: 2 }]);
+            const history = await query(`SELECT count(*)::int AS n, count(DISTINCT grant_key)::int AS grants
+              FROM v2.g5_verification_receipts WHERE (scope_id,goal_id,plan_id,task_id,run_id,exact_revision)=($1,$2,$3,$4,$5,$6)`,
+            [...runKeys, request.path.planId, request.path.taskId, request.path.executionRunId, prepared.sha]);
+            assert.deepEqual(history.rows, [{ n: checkIds.length * 2, grants: 2 }]);
+            return;
+          }
           assert.partialDeepStrictEqual(JSON.parse((await run()).stdout), { status: 'published', sha: prepared.sha });
           assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
           const receipts = (await query(`SELECT run_id,check_id,exact_revision,body#>>'{evidence,evidenceId}' AS receipt_id
@@ -3121,7 +3165,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           issuedAt: settings.createdAt, expiresAt: settings.grantExpiresAt, planId: parent.path.planId, taskId: completed.path.taskId };
         const verifier = makeGrant(verifierClaims.grantId, owner.subject, 'verify', 'verify',
           { scope: path.scope, kind: 'task', resourceId: completed.path.taskId }, 'g5-pilot-' + canonicalDigest(verifierClaims));
-        await provision(admin, sql => storeGrant(sql, verifier, reviewer.context));
+        await withConnection(admin, client => transaction(client, async sql => {
+          await storeGrant(sql, verifier, reviewer.context);
+          await sql.query('UPDATE v2.grants SET issued_policy_digest=$3 WHERE (scope_id,grant_id)=($1,$2)',
+            [key, verifier.grantId, config.policyDigest]);
+        }));
         const authorUsage = fixtureAuthor(parent).usage;
         await withConnection(admin, sql => transaction(sql, async tx => {
           await tx.query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body,exit_receipt)

@@ -93,6 +93,9 @@ const caseLabels = {
   'integration-postgres-b-publication': [
     '#415/A-03 publication requires a bound publisher',
     '#415/A-06 publication evidence requires the independent reader',
+    '#443/A1 provisioning login cannot write verifier receipts',
+    '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
+    '#443/A1 verifier ingest serializes with production revoke',
     ...legacyPostgresBCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
@@ -136,10 +139,13 @@ const fileLabels = {
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
-    'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
+    'temporal-pilot-verifier-revoke.test.ts', 'temporal-pilot-verifier-expiry.test.ts',
+    'temporal-pilot-critique.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
+    'temporal-pilot-verifier-revoke.test.ts', 'temporal-pilot-verifier-expiry.test.ts',
   ],
   [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
   'integration-temporal-workflow': ['workflow.test.ts'],

@@ -20,10 +20,13 @@
       "kind": "tap",
       "script": "test:it:b:publication",
       "title": "PostgreSQL G5 publication",
-      "minimum": 15,
+      "minimum": 18,
       "requiredCases": [
         "#415/A-03 publication requires a bound publisher",
-        "#415/A-06 publication evidence requires the independent reader"
+        "#415/A-06 publication evidence requires the independent reader",
+        "#443/A1 provisioning login cannot write verifier receipts",
+        "#443/A1 signed verifier proof binds the receipt and conflicts preserve the original",
+        "#443/A1 verifier ingest serializes with production revoke"
       ]
     },
     {
@@ -56,7 +59,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 18,
+      "minimum": 20,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -75,7 +78,9 @@
         "#331 G5 restart settles a retained authenticated planner response once",
         "#374 G5 prepare grants a fresh turn to an old Goal",
         "#441 Owner transition preserves and completes the original pilot RUN",
-        "#441 Owner transition rejects drift and serializes receipt commits"
+        "#441 Owner transition rejects drift and serializes receipt commits",
+        "#443 G5 publish denies a revoked verifier until the same tuple is signed again",
+        "#443 G5 publish denies an expired verifier until the same tuple is signed again"
       ]
     },
     {

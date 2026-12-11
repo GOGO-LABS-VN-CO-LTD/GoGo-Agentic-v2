@@ -37,7 +37,7 @@ import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
-import { ConnectionBroker, transaction } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
@@ -1362,19 +1362,25 @@ void test('#439 Owner-signed task grant unlocks record-verification and receipt 
   const receipts: unknown[] = [];
   const query = pilot.sql.query.bind(pilot.sql);
   t.mock.method(pilot.sql, 'query', (statement: string, args?: unknown[]) => {
-    if (['BEGIN', 'COMMIT', 'ROLLBACK', 'SET LOCAL ROLE v2_provision'].includes(statement)) {
+    if (['BEGIN', 'COMMIT', 'ROLLBACK', 'SET LOCAL ROLE v2_app'].includes(statement) || statement.includes('set_config(')) {
       return Promise.resolve({ rows: [], rowCount: 0 });
     }
+    if (statement.includes('v2.resolve_principal')) {
+      const principal = workerContext.principal;
+      return Promise.resolve({ rows: [{ scope_id: scopeKey(path.scope), role: principal.role,
+        actor_id: principal.subject.actorId, principal_id: principal.subject.principalId, epoch: workerContext.scopeEpoch }], rowCount: 1 });
+    }
+    if (statement.includes('v2.policy_facts')) return Promise.resolve({
+      rows: [{ environment_id: config.environmentId, policy_digest: config.policyDigest }], rowCount: 1,
+    });
+    if (statement.includes('v2.lock_open_gate')) return Promise.resolve({ rows: [{ ready: true }], rowCount: 1 });
     if (statement.includes('v2.control_grant') && args?.[1] === grantClaims.grantId) {
       return Promise.resolve({ rows: [{ allowed: Boolean(stored) }], rowCount: 1 });
     }
-    if (statement.includes('INSERT INTO v2.g5_verification_receipts')) {
+    if (statement.includes('v2.record_g5_verification')) {
       if (receipts.length) return Promise.resolve({ rows: [], rowCount: 0 });
-      receipts.push(args?.at(-1));
+      receipts.push(args?.[0]);
       return Promise.resolve({ rows: [], rowCount: 1 });
-    }
-    if (statement.includes('FROM v2.g5_verification_receipts')) {
-      return Promise.resolve({ rows: receipts.map(body => ({ body })), rowCount: receipts.length });
     }
     return query(statement, args);
   });

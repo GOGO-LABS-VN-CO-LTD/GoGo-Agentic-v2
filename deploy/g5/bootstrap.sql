@@ -9,17 +9,18 @@ DECLARE
     'v2_brain_issuance_definer', 'v2_brain_inventory_definer', 'v2_brain_inventory_verifier',
     'v2_brain_broker', 'v2_brain_ingress'
   ];
+  verifiers constant jsonb := current_setting('g5.bootstrap_verifiers')::jsonb;
   login_roles constant jsonb := '{
     "g5_migrate":["v2_owner"], "g5_provision":["v2_provision"],
     "g5_control":["v2_app","v2_runtime_admin"], "g5_exec_app":["v2_app"],
     "g5_recovery":["v2_recovery"], "g5_inventory_verifier":["v2_brain_inventory_verifier"],
     "g5_doctor":[]
-  }';
+  }'::jsonb || CASE WHEN verifiers ? 'g5_check_ingest' OR EXISTS (SELECT FROM pg_roles WHERE rolname='g5_check_ingest')
+    THEN '{"g5_check_ingest":[]}'::jsonb ELSE '{}'::jsonb END;
   owner_grants constant text[] := ARRAY[
     'v2_brain_receipt_definer', 'v2_brain_issuance_definer', 'v2_brain_inventory_definer',
     'v2_policy', 'v2_recovery', 'v2_registry_controller', 'v2_credential_provisioner', 'v2_registry_audit'
   ];
-  verifiers constant jsonb := current_setting('g5.bootstrap_verifiers')::jsonb;
   names constant text[] := groups || ARRAY(SELECT jsonb_object_keys(login_roles));
   fresh text[] := '{}';
   role_name text;
@@ -98,6 +99,16 @@ BEGIN
       (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(login_roles) AS name));
   ELSIF 'g5_doctor' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_doctor', current_database());
+  END IF;
+  IF login_roles ? 'g5_check_ingest' THEN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_check_ingest', current_database());
+    IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='v2' AND p.proname='record_g5_verification') THEN
+      GRANT USAGE ON SCHEMA v2 TO g5_check_ingest;
+      GRANT EXECUTE ON FUNCTION v2.record_g5_verification(jsonb,text,v2.digest), v2.lock_open_gate(text,text),
+        v2.control_grant(text,text,bigint,bigint,text,text,text,text,text,text,text,text,text,text,text) TO g5_check_ingest;
+      GRANT SELECT (singleton,environment_id,spki_digest,spki) ON v2.g5_owner_key_pin TO g5_check_ingest;
+    END IF;
   END IF;
   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
   GRANT CREATE ON SCHEMA public TO v2_owner;

@@ -113,6 +113,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const leaseBeforeReplan = variant === 'lease_before_material_replan';
   const upgradeVariant = claimUpgradeVariants.find(candidate => candidate === variant);
   const stopAuthorityKey = randomBytes(32);
+  const verifierCredentials = { privateKey: generateKeyPairSync('ed25519').privateKey,
+    policyVersion: fixtureDeployment.rolePolicy.policyId };
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
   const readbackUpgrade = variant === 'completion_readback_upgrade';
@@ -469,6 +471,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const inventoryRoot = folder(join(state, 'inventory'));
     const env = { G5_TEST_ROOT: root, G5_TEST_TREE: tree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: input,
       G5_TEST_VERIFICATION_DB_FILE: save('fixture-verification.dsn', adminUri),
+      G5_TEST_VERIFICATION_CREDENTIALS: save('fixture-verification.json', JSON.stringify({
+        ...verifierCredentials, privateKey: verifierCredentials.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      })),
       G5_TEST_UNSAFE_DIFF: variant === 'host_preload_unsafe_diff' ? '1' : '',
       G5_TEST_PROBE_UNAVAILABLE: '',
       G5_TEST_PROBE_LOST: variant === 'host_preload_probe_lost' ? '1' : '',
@@ -1035,7 +1040,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
             if (variant === 'expired_before_push' || variant === 'expired_before_pull' && pushes === 1) {
               leaseExpiredAtWrite = true;
             }
-            return withConnection(admin, sql => seedPublishVerification(sql, request)).then(() => baseSha);
+            return seedPublishVerification(admin, request, verifierCredentials).then(() => baseSha);
           }
           if (branch && variant === 'moved_head' && ++headReadsAfterPush > 1) return Promise.resolve('e'.repeat(40));
           return Promise.resolve(branch);

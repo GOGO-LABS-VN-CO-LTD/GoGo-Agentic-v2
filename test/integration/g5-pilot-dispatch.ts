@@ -66,7 +66,7 @@ import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
-import { completeTransitionRun, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
+import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -1176,6 +1176,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
   let policy: PilotConfig['rolePolicy'] | undefined;
+  let targetPolicy: PilotConfig['rolePolicy'] | undefined;
   if (scopedGrants) {
     const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
     t.after(() => rm(root, { recursive: true, force: true }));
@@ -1186,9 +1187,11 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     assert.equal(result.status, 0, result.stderr);
     const { rolePolicy } = configSchema.parse(await readJson(join(output, 'pilot.json')));
     policy = pilotReplanFixturePolicy(rolePolicy);
+    if (transitionMode) {
+      targetPolicy = transitionMode === 'terminal' ? rolePolicy : policy;
+      policy = transitionSource(policy);
+    }
   }
-  const targetPolicy = transitionMode && policy;
-  if (targetPolicy) policy = transitionSource(targetPolicy);
   return withPilotTopology(t, async ({ files, temporal, admin }) => {
     const namespace = 'pilot-dispatch';
     const conn = Connection.lazy({ address: temporal.frontendAddress, connectTimeout: '4 seconds' });
@@ -2427,6 +2430,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.deepEqual(await readLedger(), ledger);
         return;
       }
+      if (transitionMode) await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!);
       let critiquedDigest: string | undefined;
       if (production) {
         await assert.rejects(invoke([], { G5_TEST_CRASH_BEFORE_PUBLISH: '1' }, 'prepare'), { signal: 'SIGKILL' });
@@ -2472,7 +2476,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.partialDeepStrictEqual(legacyStatus.status, { goalId: path.goalId, logicalRunId: legacyPilotVector.workflowId, legacyPilotRunId: null,
           temporalRunId: null, claimRequestId: null, attemptId: null, planId: null, phase: 'intake', commandRevision: 1 });
       }
-      if (transitionMode) await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!);
       const firstPrepare = await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare');
       const prepared = receipt.parse(firstPrepare);
       const beforeClaim = await pilotStatus();
@@ -2955,14 +2958,28 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await query("DELETE FROM v2.request_bindings WHERE (scope_id,goal_id)=($1,$2)", runKeys);
           await Promise.all([app.end(), observer.end()]);
           sourcePoolsClosed = true;
+          // The setup uses fixture replan privileges to build the approved rev2.
+          // Snapshot the installed pre-#440 deployment binding for the terminal rehearsal.
+          const from = transitionMode === 'terminal' ? legacyPilotPolicyDigest : config.policyDigest;
+          if (transitionMode === 'terminal') {
+            assert.equal((await query(`UPDATE v2.deployment SET policy_digest=$1
+              WHERE singleton AND environment_id=$2 AND policy_digest=$3`,
+            [from, config.environmentId, config.policyDigest])).rowCount, 1);
+          }
           const database = await restoreTransitionDatabase(admin, config, files.file);
           const clone = postgresPool(await dsn(database.bootstrap!), 2);
           t.after(() => clone.end());
-          const source = { ...config, database };
+          const source = { ...config, database, policyDigest: from, rolePolicy: transitionSource(targetPolicy) };
           const to = rolePolicyDigest(targetPolicy);
-          const identities = await resignTransitionIdentities({ ...source, identities: {
+          const identitySource = { ...source, identities: {
             ...source.identities, owner: { ...source.identities.owner, publicKeyFile: files.config.identities.owner.publicKeyFile },
-          } }, to, files.ownerKey.privateKey, files.workerKey.privateKey, files.file);
+          } };
+          if (transitionMode === 'terminal') {
+            assert.notEqual(rolePolicyDigest(source.rolePolicy), from);
+            source.identities = await resignTransitionIdentities(identitySource, from, files.ownerKey.privateKey, files.workerKey.privateKey,
+              (name, body) => files.file('historical-' + name, body));
+          }
+          const identities = await resignTransitionIdentities(identitySource, to, files.ownerKey.privateKey, files.workerKey.privateKey, files.file);
           const target = { ...source, identities, rolePolicy: targetPolicy, policyDigest: to };
           const configCli = async (current: PilotConfig, verb: string, ...args: string[]) => {
             const { database, temporal } = current;

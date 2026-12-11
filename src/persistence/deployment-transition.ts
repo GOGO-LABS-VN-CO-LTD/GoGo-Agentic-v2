@@ -126,11 +126,11 @@ async function checkGoalBaseline(sql: Sql, baseline: TransitionBaseline, { claim
     && approval.grantSnapshotDigest === plan.grantSnapshotDigest, 'transition_plan_approval');
 
   const roots = runRenewalRoots(plan, approval);
-  const grantIds = ['approval', 'agent', 'repository'].map(kind => {
+  const requiredRoots = ['approval', 'agent', 'repository'].map(kind => {
     const refs = roots.filter(root => root.kind === kind).map(root => root.ref);
     const unique = [...new Map(refs.map(ref => [canonicalDigest(ref), ref])).values()];
     requireTransition(unique.length === 1, 'transition_renewal_roots');
-    return unique[0]!.grantId;
+    return { kind, ref: unique[0]! };
   });
   // A reused root can already have a successor under an earlier plan or approval.
   // The renewal reader cannot follow that edge and the predecessor cannot fork.
@@ -138,8 +138,14 @@ async function checkGoalBaseline(sql: Sql, baseline: TransitionBaseline, { claim
     WHERE scope_id=$1 AND predecessor=ANY($2::text[])
       AND (environment_id,goal_id,plan_digest,approval_id,policy_digest) IS DISTINCT FROM
         ($3::text,$4::text,$5::text,$6::text,$7::text) LIMIT 1`,
-  [scope, grantIds, environmentId, path.goalId, claims.planDigest, claims.approvalId, claims.toPolicyDigest]);
+  [scope, requiredRoots.map(({ ref }) => ref.grantId), environmentId, path.goalId, claims.planDigest, claims.approvalId, claims.toPolicyDigest]);
   requireTransition(edges.rows.length === 0, 'transition_renewal_chain');
+  for (const { kind, ref } of requiredRoots) {
+    const { rows: [root] } = await sql.query(
+      'SELECT v2.deployment_transition_renewal_root($1,$2,$3,$4,$5,$6,$7,$8) AS valid',
+      [...keys, kind, ref.grantId, ref.revision, ref.revokeEpoch, plan, approval]);
+    requireTransition(root?.valid === true, 'transition_renewal_roots');
+  }
 }
 
 export async function transitionDeployment(pool: ConnectionPool, baseline: TransitionBaseline, proof: SignedDeploymentTransition) {

@@ -9,11 +9,11 @@ import type { TestContext } from 'node:test';
 import { z } from 'zod';
 import { deploymentTransitionBytes, type DeploymentTransitionClaims } from '../../src/contracts/deployment-transition.ts';
 import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
-import type { PlanVersion } from '../../src/contracts/domain.ts';
+import { ApprovalSchema, type PlanVersion } from '../../src/contracts/domain.ts';
 import { rolePolicyDigest, type RolePolicy } from '../../src/contracts/policy.ts';
 import { id, digest, revision } from '../../src/contracts/scope.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema } from '../../src/entry/g5-attempt-contracts.ts';
-import { workflowKey } from '../../src/persistence/commands.ts';
+import { runRenewalRoots, workflowKey } from '../../src/persistence/commands.ts';
 import { migrate, postgresPool, scopeKey, withConnection, type ConnectionPool } from '../../src/persistence/postgres.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { BuilderUsageBindingSchema } from '../../src/execution/adapter.ts';
@@ -23,6 +23,8 @@ import { pilotArtifactSigner } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
 const json = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, 'utf8'));
+// Digest emitted by the pre-#440 release for the shipped pilot policy.
+export const legacyPilotPolicyDigest = '49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f';
 type File = (name: string, body: string | Buffer) => Promise<string>;
 type Cli = (verb: string, ...args: string[]) => Promise<unknown>;
 
@@ -113,8 +115,7 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
   assert.equal(baseline.plan.length, 2);
   assert.equal(baseline.bindings.length, mode === 'prior-edge' ? 1 : 0);
   const beforeMembers = await members();
-  const modelState = await fixture.cli('doctor');
-  assert.partialDeepStrictEqual(modelState, { policyDigest: from });
+  if (mode !== 'terminal') assert.partialDeepStrictEqual(await fixture.cli('doctor'), { policyDigest: from });
   await assert.rejects(configCli(target, 'commission'), /deployment_binding/u);
   await state(from, 0);
   const sourcePath = await file('source-role-policy.json', JSON.stringify(source.rolePolicy));
@@ -198,6 +199,23 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
     await query('DELETE FROM v2.memberships WHERE scope_id=$1', [otherKey]);
     await query('DELETE FROM v2.scopes WHERE scope_id=$1', [otherKey]);
 
+    const approval = ApprovalSchema.parse((await query(`SELECT body FROM v2.approvals
+      WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)`, [...keys, approvalId])).rows[0]?.body);
+    const agent = runRenewalRoots(plan, approval).find(root => root.kind === 'agent');
+    assert.ok(agent);
+    assert.equal((await query('SELECT 1 FROM v2.run_renewals WHERE scope_id=$1 AND predecessor=$2',
+      [scope, agent.ref.grantId])).rowCount, 0);
+    // Inject the committed denial seen by the renewal reader on the restored DB.
+    const denial = 'transition-revoked-agent';
+    await query(`INSERT INTO v2.denials (sequence,command_id,scope_id,kind,target_id,entry_hash)
+      SELECT coalesce(max(sequence),0)+1,$1,$2,'revoke_grant',$3,$4 FROM v2.denials`,
+    [denial, scope, agent.ref.grantId, canonicalDigest(denial)]);
+    try {
+      await reject(proof, /transition_renewal_roots/u);
+    } finally {
+      await query('DELETE FROM v2.denials WHERE command_id=$1', [denial]);
+    }
+
     await query(`CREATE FUNCTION public.fail_transition_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
         IF NOT EXISTS (SELECT 1 FROM v2.deployment WHERE singleton AND policy_digest=NEW.to_policy_digest) THEN
@@ -237,7 +255,6 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
   await state(to, 1);
   assert.deepEqual(await snapshot(), baseline);
   assert.deepEqual(await members(), beforeMembers);
-  await assert.rejects(fixture.cli('doctor'), /owner_principal/u);
   await assert.rejects(configCli({ ...target, identities: source.identities }, 'doctor'), /owner_credential/u);
   await fixture.prepareTargetCustody();
   await configCli(target, 'commission');

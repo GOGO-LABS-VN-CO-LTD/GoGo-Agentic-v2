@@ -115,7 +115,7 @@ export const OPERATION_REGISTRY = Object.freeze([
   // The grantor or the scope Owner may revoke; decide() applies that rule using the trusted revocation fact.
   operation('grant.revoke', 'revoke', rootKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control'],
     { grantSubject: 'none' }),
-  operation('grant.issue_root', 'issue', rootKinds, provisioning, owner, 'command',
+  operation('grant.issue_root', 'issue', [...rootKinds, 'usage'], provisioning, owner, 'command',
     ['access-control'], scopeSigned),
   operation('identity.bind', 'bind', scopeKinds, provisioning, owner, 'command', ['access-control'], scopeSigned),
   telegram('goal-status', 'read', 'read'),

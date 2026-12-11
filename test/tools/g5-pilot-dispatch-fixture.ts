@@ -170,6 +170,7 @@ configurePilotDispatch({
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance',
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
+  let verifiedRevisionMarked = true;
   let verifiedRevision: string | undefined;
   let currentPlan: PlanVersion = plan;
   let currentApproval = approval;
@@ -430,7 +431,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           ...(authorizationFenced && { workflow_fenced: true, workflow_block: {
             id: '11111111-1111-4111-8111-111111111111', reason: 'GOAL_AUTHORIZATION_EXPIRED',
           } }) }];
-        if (statement.includes('FROM v2.replan_decisions')) return verifiedRevision ? [{ revision: verifiedRevision }] : [];
+        if (statement.includes('FROM v2.replan_decisions')) {
+          return verifiedRevision && (verifiedRevisionMarked || !statement.includes("->>'g5_control_recorded'='true'"))
+            ? [{ revision: verifiedRevision }] : [];
+        }
         if (statement.includes('v2.plan_versions')) return [{ plan: currentPlan, goal, digest: planDigest(currentPlan), canonical_bytes: planBytes(currentPlan) }];
         if (statement.includes('FROM v2.approvals')) return [{ body: currentApproval }];
         if (statement.includes('FROM v2.owner_run_requirements')) {
@@ -568,7 +572,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   return {
-    verifyBase: (revision: string) => { verifiedRevision = revision; },
+    grantCommand: (verb: 'issue-grant' | 'record-verification', file: string) =>
+      runPilotDispatch(deployment, { ...host, provision: () => Promise.resolve(pool) }, [verb, path.goalId, file]),
+    verifyBase: (revision: string, marked = true) => { verifiedRevision = revision; verifiedRevisionMarked = marked; },
     setSuccessor: (selected: PlanVersion, pinned: PlanVersion, requestId: string) => {
       currentPlan = selected;
       goalEpoch = selected.scopeEpoch;
@@ -683,6 +689,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       runPilotDispatch(deployment, host, ['abandon', path.goalId, planDigest(selected), confirmation, 'Owner ended the pilot.']),
     finalizePlan: (selected: PlanVersion, confirmation: string) =>
       runPilotDispatch(deployment, host, ['finalize', path.goalId, planDigest(selected), confirmation]),
+    abandon: () => runPilotDispatch(deployment, host, ['abandon', path.goalId, approval.planDigest, String(epoch), 'Owner ended the pilot.']),
     restoreLegacyClaim: () => {
       saved = { goal_id: path.goalId, plan_id: path.planId, task_id: taskPath.taskId, plan_digest: approval.planDigest,
         scope_epoch: epoch, approval_id: approval.approvalId, request_id: legacyRequestId, disposition: 'active', unexpired: false };

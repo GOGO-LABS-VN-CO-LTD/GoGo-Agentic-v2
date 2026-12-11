@@ -5,7 +5,7 @@
     "policyId": "replace-with-release-policy",
     "operations": []
   },
-  "policyDigest": "40b9d9ed0f3431942d80a83112339f5f24e2a713edb46ac91abc269be492a9af",
+  "policyDigest": "680d4219c909e7742441ac2809225ab5eda55abcb44af6fc8db66ea6801e3487",
   "scope": {
     "version": 1,
     "kind": "organization",

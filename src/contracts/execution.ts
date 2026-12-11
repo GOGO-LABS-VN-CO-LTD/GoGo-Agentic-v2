@@ -112,5 +112,5 @@ export const StopResultSchema = z.discriminatedUnion('outcome', [neverStarted, v
 });
 export type StopResult = z.infer<typeof StopResultSchema>;
 
-export const ExecutionDenialReasonSchema = z.enum(['policy_unavailable', 'invalid_request', 'approval_required']);
+export const ExecutionDenialReasonSchema = z.enum(['policy_unavailable', 'invalid_request', 'approval_required', 'g5_unverified_base_refresh']);
 export type ExecutionDenialReason = z.infer<typeof ExecutionDenialReasonSchema>;

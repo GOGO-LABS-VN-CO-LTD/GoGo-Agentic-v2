@@ -43,6 +43,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
@@ -215,6 +216,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       for (const file of ['0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']) {
         await sql.query(await readFile(new URL('../../migrations/' + file, import.meta.url), 'utf8'));
       }
+      await sql.query(await readFile(new URL('../../migrations/0079_g5_verification_receipts.sql', import.meta.url), 'utf8'));
+      const verification = await readFile(new URL('../../migrations/0081_g5_publish_verification.sql', import.meta.url), 'utf8');
+      await sql.query(verification.split('CREATE OR REPLACE FUNCTION v2.write_g5_publish_effect')[0]!);
       await sql.query(`ALTER INDEX v2.one_policy_allow_per_usage_record RENAME TO fixture_usage_record_allow;
         ALTER TABLE v2.policy_decisions RENAME COLUMN usage_record_id TO fixture_usage_record_id;
         ALTER TABLE v2.policy_decisions RENAME CONSTRAINT builder_usage_record_link TO fixture_usage_record_link`);
@@ -225,6 +229,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`, [scope, request.invocationId]));
     const before = (await usage()).rows;
     assert.deepEqual(before.map(row => row.kind), ['reservation', 'settlement']);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`DROP FUNCTION v2.g5_publish_verified(text,v2.id,v2.id,v2.id,v2.id,v2.digest,text);
+        DROP TABLE v2.g5_verification_receipts`);
+    }));
     await migrate(admin);
     await withConnection(admin, client => transaction(client, async sql => {
       await sql.query('SET LOCAL ROLE v2_owner');
@@ -423,7 +432,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
     allowedPathsDigest: workspaceSpec.allowedPathsDigest });
   if (subprocess) {
-    assert.ok(appUri);
+    assert.ok(appUri && adminUri);
     const state = join(root, 'private');
     const save = (name: string, data: string | Buffer) => {
       const path = join(state, name);
@@ -459,6 +468,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const ledgerPath = join(state, 'publish.sqlite');
     const inventoryRoot = folder(join(state, 'inventory'));
     const env = { G5_TEST_ROOT: root, G5_TEST_TREE: tree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: input,
+      G5_TEST_VERIFICATION_DB_FILE: save('fixture-verification.dsn', adminUri),
       G5_TEST_UNSAFE_DIFF: variant === 'host_preload_unsafe_diff' ? '1' : '',
       G5_TEST_PROBE_UNAVAILABLE: '',
       G5_TEST_PROBE_LOST: variant === 'host_preload_probe_lost' ? '1' : '',
@@ -1025,7 +1035,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
             if (variant === 'expired_before_push' || variant === 'expired_before_pull' && pushes === 1) {
               leaseExpiredAtWrite = true;
             }
-            return Promise.resolve(baseSha);
+            return withConnection(admin, sql => seedPublishVerification(sql, request)).then(() => baseSha);
           }
           if (branch && variant === 'moved_head' && ++headReadsAfterPush > 1) return Promise.resolve('e'.repeat(40));
           return Promise.resolve(branch);

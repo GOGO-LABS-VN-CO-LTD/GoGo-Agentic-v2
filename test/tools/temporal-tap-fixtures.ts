@@ -63,7 +63,7 @@ export function pilotTap(names: readonly string[] = legacyPilotNames) {
 }
 
 type PilotReport = { label: string; log: string } & (
-  { passes: true; directPassed: number; tests: number } | { passes: false }
+  { passes: true; directPassed: number; tests: number } | { passes: false; expectedError?: RegExp }
 );
 
 export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] {
@@ -81,8 +81,8 @@ export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] 
     { label: 'protected cases', log: base, passes: true, directPassed: names.length, tests: names.length },
     { label: 'protected cases with nested evidence', log: nested(base, 'export, attest, execution entry', names.length),
       passes: true, directPassed: names.length, tests: names.length + 1 },
-    { label: 'protected cases plus an extra pass', log: expanded, passes: true,
-      directPassed: names.length + 1, tests: names.length + 1 },
+    { label: 'protected cases plus an extra pass', log: expanded, passes: false,
+      expectedError: new RegExp(`add '${extra}'.*raise minimum ${names.length} -> ${names.length + 1}`) },
     { label: 'other slot case replaces a protected name', log: pilotTap([other, ...names.slice(1)]), passes: false },
     ...names.filter(name => name.startsWith('#381 ') || name.startsWith('#383 ')).map(name => ({
       label: `extra case replaces ${name}`, log: pilotTap(names.map(candidate => candidate === name ? extra : candidate)), passes: false as const,
@@ -92,10 +92,10 @@ export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] 
       log: nested(pilotTap([extra, ...names.slice(1)]), names[0], names.length), passes: false },
     { label: 'extra protected duplicate', log: pilotTap([...names, names[0]]), passes: false },
     { label: 'missing direct case', log: pilotTap(names.slice(1)), passes: false },
-    { label: 'failed direct case', log: expanded.replace(/^ok /m, 'not ok '), passes: false },
-    { label: 'old plan', log: expanded.replace(`1..${names.length + 1}\n`, `1..${names.length}\n`), passes: false },
-    { label: 'skip directive', log: expanded.replace(extra, extra + ' # SKIP'), passes: false },
-    { label: 'TODO directive', log: expanded.replace(extra, extra + ' # TODO'), passes: false },
+    { label: 'failed direct case', log: base.replace(/^ok /m, 'not ok '), passes: false },
+    { label: 'old plan', log: base.replace(`1..${names.length}\n`, `1..${names.length - 1}\n`), passes: false },
+    { label: 'skip directive', log: base.replace(/^ok 1 - .*$/m, '$& # SKIP'), passes: false },
+    { label: 'TODO directive', log: base.replace(/^ok 1 - .*$/m, '$& # TODO'), passes: false },
     ...['fail', 'skipped', 'todo', 'cancelled'].map(field => ({
       label: `nonzero ${field} summary`, log: base.replace(`# ${field} 0`, `# ${field} 1`), passes: false as const,
     })),

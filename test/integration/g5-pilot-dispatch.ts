@@ -1858,6 +1858,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         }, authority);
         return;
       }
+      // The missing-acceptance prepare probe can commit the create command before it refuses planning.
+      const transitionCreateReceipt = transitionMode
+        ? await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!)
+        : undefined;
       if (production) {
         await assert.rejects(exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
           files.testPinPath, 'prepare', configPath], { signal: t.signal }), /BLOCKED deployment_adapters/u);
@@ -2430,7 +2434,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         assert.deepEqual(await readLedger(), ledger);
         return;
       }
-      if (transitionMode) await seedLegacyPilotGoal(reviewer, config, path, settings.createdAt, callerGrants['goal.create']!);
       let critiquedDigest: string | undefined;
       if (production) {
         await assert.rejects(invoke([], { G5_TEST_CRASH_BEFORE_PUBLISH: '1' }, 'prepare'), { signal: 'SIGKILL' });
@@ -2485,6 +2488,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await files.file('prepared.json', JSON.stringify(prepared));
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
+      if (transitionCreateReceipt) {
+        assert.deepEqual(requestIdentity.parse(firstPrepare).createReceipt, transitionCreateReceipt);
+        assert.deepEqual(requestIdentity.parse(retryPrepare).createReceipt, transitionCreateReceipt);
+      }
       if (baseline) {
         assert.deepEqual(prepared.taskPath, { ...path, taskId: 'g5-proof' });
         assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,

@@ -18,8 +18,8 @@ export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { i
     if ('error' in prepared) throw prepared.error;
     const { image, host } = prepared;
 
-    // The Actions checkout is shallow and its HEAD was checked before dispatch. Pack only that exact revision.
-    const pack = execFileSync('git', ['pack-objects', '--stdout', '--revs'], {
+    // Pack the depth-one staged checkout, which can already be owned by root.
+    const pack = execFileSync('git', ['-c', `safe.directory=${candidate}`, 'pack-objects', '--stdout', '--revs'], {
       cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
     });

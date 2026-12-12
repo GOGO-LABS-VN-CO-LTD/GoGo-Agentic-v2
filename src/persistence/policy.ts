@@ -66,6 +66,7 @@ type PolicyChecks = {
   beforeCommandReceipt?: () => Promise<void>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
   commandReplay?: { requestHash: string };
+  commandRequestHash?: string;
   brainRead?: BrainInvocation;
 };
 
@@ -192,6 +193,15 @@ export class PolicyGate {
     if (!request || !row || !decision.binding || decision.binding.kind === 'policy_mutation'
         || (record && decision.binding.kind === 'explain')) {
       return reject(refusal(decision, 'policy_binding_required'));
+    }
+    if (request.grant?.grantId.startsWith('g5-preplan-close-')) {
+      const allowed = row.operationId === 'goal.control.owner' && decision.binding.kind === 'command'
+        && checks.commandRequestHash && (await sql.query(
+          'SELECT v2.preplan_close_grant_allows($1,$2,$3,$4,$5,$6) AS allowed',
+          [request.grant.grantId, decision.binding.goalId, decision.binding.commandId,
+            checks.commandRequestHash, request.correlationId, request.expectedRevision],
+        )).rows[0]?.allowed === true;
+      if (!allowed) return reject(refusal(decision, 'preplan_close_grant_binding'));
     }
     if (checks.recheck && await checks.recheck(sql, structuredClone(decision)) !== true) {
       return reject(refusal(decision, 'policy_sql_recheck_denied'));

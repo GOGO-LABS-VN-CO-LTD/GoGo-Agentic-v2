@@ -1,15 +1,35 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { preplanCase, preplanOptions } from './g5-preplan-close.ts';
+import { eventually, preplanCase, preplanOptions } from './g5-preplan-close.ts';
 
 void test('#450 retry resumes a committed cancel before projection', preplanOptions, t => preplanCase(t, async fixture => {
-  const target = await fixture.withWorker(() => fixture.create('old-pilot-retry-cancel'));
+  const [target, other] = await fixture.withWorker(async () => [
+    await fixture.create('old-pilot-retry-cancel', true, {}),
+    await fixture.create('other-pilot-for-close-grant'),
+  ]);
+  let initialIssuance: unknown;
   let cancel: unknown;
   await target.interrupt(2, false, async () => {
     assert.partialDeepStrictEqual(await target.head(), { sequence: 2, workflow_sequence: 1, workflow_phase: 'intake' });
     cancel = (await target.events())[1];
     assert.ok(cancel);
+    initialIssuance = await target.assertIssuance();
+    await target.assertReplacementDenied(other.path);
   });
   await target.assertClosed();
+  assert.deepEqual(await target.assertIssuance(), initialIssuance);
   assert.deepEqual((await target.events())[1], cancel);
+
+  const expiring = await fixture.withWorker(() => fixture.create('old-pilot-close-expiry', true, { proofTtlMs: 30_000 }));
+  await expiring.interrupt(2, false, async () => {
+    assert.equal((await expiring.head()).sequence, 2);
+  });
+  const receipt = await expiring.assertIssuance();
+  await eventually(t.signal, async () => (await fixture.query(
+    'SELECT clock_timestamp() >= $1::timestamptz AS expired', [receipt.expires_at],
+  )).rows[0]?.expired === true ? true : undefined, 35_000);
+  await assert.rejects(expiring.close(), /preplan_finish_cancel/u);
+  assert.equal((await expiring.head()).sequence, 2);
+  assert.equal((await expiring.events()).length, 2);
+  assert.deepEqual(await expiring.issuances(), [receipt]);
 }));

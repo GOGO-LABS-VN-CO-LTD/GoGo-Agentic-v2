@@ -1817,7 +1817,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           if (transitionMode === 'preplan') {
             const { preplanFixture } = await import('./g5-preplan-close.ts');
             const legacy = await preplanFixture(t, { ...source, policyDigest: config.policyDigest }, files, clone);
-            const old = await legacy.withWorker(() => legacy.create('retired-preplan-pilot'));
+            const old = await legacy.withWorker(() => legacy.create('retired-preplan-pilot', true, { from, productionCustody: true }));
             const identities = await resignTransitionIdentities(identitySource, from, files.ownerKey.privateKey, files.workerKey.privateKey,
               (name, body) => files.file('preplan-historical-' + name, body));
             await old.updateConfig({ ...old.config, identities, policyDigest: from });
@@ -1825,7 +1825,32 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.equal((await sql.query(`UPDATE v2.deployment SET policy_digest=$1
                 WHERE singleton AND environment_id=$2 AND policy_digest=$3`, [from, config.environmentId, config.policyDigest])).rowCount, 1);
             });
-            await rehearsalTransition(t, transitionMode, fixture, () => old.assertClosed());
+            await old.configureProductionCustody();
+            const legacyProof = await old.makeProof({}, true, true);
+            const legacyDigest = canonicalDigest(JSON.parse(await readFile(legacyProof, 'utf8')));
+            const error: unknown = await old.close(legacyProof).then(
+              () => assert.fail('legacy proof unexpectedly closed with an expired grant'), (failure: unknown) => failure,
+            );
+            assert.match(String(error), /preplan_cancel/u);
+            const denial = await withConnection(clone, sql => sql.query(`SELECT outcome,code,grant_id
+              FROM v2.policy_decisions WHERE scope_id=$1 AND correlation_id=$2`, [old.keys[0], legacyDigest]));
+            assert.deepEqual(denial.rows, [{ outcome: 'deny', code: 'grant_invalid_or_expired', grant_id: old.grantId }]);
+            assert.equal((await old.head()).sequence, 1);
+            // Run the fixture-only changes on aed6c3b to report a failing close after checking the denial.
+            if (process.env.G5_TEST_PREPLAN_FAIL_BEFORE === '1') {
+              t.diagnostic(JSON.stringify({ base: 'aed6c3b', stage: 'preplan_cancel', denial: denial.rows, sequence: 1 }));
+              throw error;
+            }
+            assert.deepEqual(await old.issuances(), []);
+            await rehearsalTransition(t, transitionMode, fixture, {
+              grantId: 'g5-preplan-close-' + old.proofDigest,
+              async run() {
+                const [one, two] = await Promise.all([old.close(), old.close()]);
+                assert.deepEqual(one, two);
+                await old.assertClosed();
+                t.diagnostic(JSON.stringify({ issuance: await old.assertIssuance(), terminal: one }));
+              },
+            });
             return;
           }
           await rehearsalTransition(t, transitionMode, fixture);

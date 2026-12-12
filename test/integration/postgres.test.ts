@@ -493,6 +493,10 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(provision(admin, async sql => { await check(sql); }), { code: '42501' });
     await assert.rejects(withConnection(app, sql => sql.query('UPDATE v2.goal_heads SET preplan_close_digest=$1', [args[2]])),
       { code: '42501' });
+    const issue = (sql: Sql) => sql.query('SELECT v2.resolve_preplan_close_grant($1,$2,$3,$4,$5,$6,true) AS grant',
+      [args[0], args[1], {}, {}, args[2], 'policy']);
+    assert.deepEqual((await withConnection(app, issue)).rows, [{ grant: null }]);
+    await assert.rejects(provision(admin, async sql => { await issue(sql); }), { code: '42501' });
   });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {

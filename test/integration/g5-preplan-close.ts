@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { sign } from 'node:crypto';
-import { access } from 'node:fs/promises';
+import { access, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
@@ -12,6 +12,7 @@ import { msToTs } from '@temporalio/common/time';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { canonicalDigest, canonicalize } from '../../src/contracts/digests.ts';
 import type { Grant, GrantRef } from '../../src/contracts/expansion.ts';
+import type { GoalPath } from '../../src/contracts/scope.ts';
 import { LifecycleRecordSchema } from '../../src/contracts/lifecycle.ts';
 import type { PreplanGoalCloseClaims } from '../../src/contracts/preplan-goal-close.ts';
 import { Commands, HeadSchema, goalKey, workflowKey } from '../../src/persistence/commands.ts';
@@ -19,7 +20,7 @@ import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
-import { postgresPool, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, postgresPool, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -106,7 +107,8 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
     } finally { await native.close(); }
   }
 
-  async function create(runId: string, withControl = true) {
+  async function create(runId: string, withControl = true,
+    closeGrant?: { from?: string; productionCustody?: true; proofTtlMs?: number }) {
     const current = { ...config, dispatch: { ...config.dispatch!, runId } };
     const { scope, goalId } = pilotPlanPath(current, runId);
     const path = { scope, goalId };
@@ -116,10 +118,11 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
     const now = new Date();
     const makeGrant = (action: 'create' | 'control', purpose: 'planning' | 'execution'): DirectGrant => {
       const grantId = canonicalDigest({ path, action });
+      const expired = action === 'control' && Boolean(closeGrant);
       return {
         version: 1, kind: 'direct', grantId, revision: 1, revokeEpoch: 0, policyVersion: config.rolePolicy.policyId,
-        grantor: subject, grantee: subject, granteeScope: scope, issuedAt: new Date(now.getTime() - 1000).toISOString(),
-        expiresAt: new Date(now.getTime() + 600_000).toISOString(), delegationAllowed: false,
+        grantor: subject, grantee: subject, granteeScope: scope, issuedAt: new Date(now.getTime() - (expired ? 120_000 : 1_000)).toISOString(),
+        expiresAt: new Date(now.getTime() + (expired ? -60_000 : 600_000)).toISOString(), delegationAllowed: false,
         capability: { version: 1, capabilityId: grantId, action, purpose, resource: goalResource(path), exportAllowed: false },
       };
     };
@@ -131,14 +134,21 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
     });
     grantRefs.set('goal.create/' + goalId, { grantId: createGrant.grantId, revision: 1, revokeEpoch: 0 });
     if (withControl) grantRefs.set('goal.control.owner/' + goalId, { grantId: controlGrant.grantId, revision: 1, revokeEpoch: 0 });
-    const updateConfig = (value: PilotConfig) => files.file(runId + '.config.json', JSON.stringify(value));
+    let currentConfig = current;
+    const plan = pilotPlanPath(current, runId);
+    const noticeInbox = join(files.directory, runId + '-notices');
+    if (closeGrant?.productionCustody) await mkdir(noticeInbox, { mode: 0o700 });
+    const updateConfig = (value: PilotConfig) => {
+      currentConfig = { ...value, dispatch: value.dispatch! };
+      return files.file(runId + '.config.json', JSON.stringify(value));
+    };
     const configFile = await updateConfig(current);
     const { grantId, revision, revokeEpoch } = controlGrant;
     const grantFile = await files.file(runId + '.grant.json', JSON.stringify({ grantId, revision, revokeEpoch }));
     const handle = client.workflow.getHandle(workflowId);
     const head = async () => HeadSchema.parse((await query('SELECT * FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', keys)).rows[0]);
     const events = async () => (await query(`SELECT o.sequence::int,o.command_id,o.workflow_control,a.correlation_id,a.actor_id,a.principal_id
-      FROM v2.outbox o JOIN v2.audit a USING (scope_id,goal_id,sequence,command_id)
+      FROM v2.outbox o LEFT JOIN v2.audit a USING (scope_id,goal_id,sequence,command_id)
       WHERE (o.scope_id,o.goal_id)=($1,$2) ORDER BY o.sequence`, keys)).rows;
     const commandId = canonicalDigest({ path, operation: 'fixture-create' });
     const created = await ingress.submit(owner.context, { kind: 'create_goal', path, expectedRevision: 0, commandId,
@@ -158,6 +168,8 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       workflowKey: goal, lineage: initial.workflow_lineage, generation: initial.recovery_generation,
       createCursor: { sequence: 1, token: initial.workflow_token },
       reason: { ...evidence, evidenceId: 'owner-ended-pilot' }, evidence: { ...evidence, evidenceId: 'owner-reviewed-empty-pilot' },
+      ...(closeGrant && { fromPolicyDigest: closeGrant.from ?? current.policyDigest,
+        expiresAt: new Date(Date.now() + (closeGrant.proofTtlMs ?? 15 * 60_000)).toISOString() }),
     };
     // Keep the lifecycle regression runnable against the base CLI before either new verb existed.
     const signClaims = (draft: PreplanGoalCloseClaims) =>
@@ -165,17 +177,83 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
     const proof = { claims, signature: signClaims(claims) };
     const closeFile = await files.file(runId + '.close-proof.json', JSON.stringify(proof));
     const proofDigest = canonicalDigest(proof);
-    const makeProof = (overrides: Partial<PreplanGoalCloseClaims>, trusted = true) => {
-      const next = { ...claims, ...overrides };
+    const makeProof = (overrides: Partial<PreplanGoalCloseClaims>, trusted = true, legacy = false) => {
+      const { fromPolicyDigest, expiresAt, ...legacyClaims } = claims;
+      const next = { ...(legacy ? legacyClaims : { ...legacyClaims, fromPolicyDigest, expiresAt }), ...overrides };
+      // Omit undefined fields so legacy canonical bytes match the base signer.
+      if (next.fromPolicyDigest === undefined) delete next.fromPolicyDigest;
+      if (next.expiresAt === undefined) delete next.expiresAt;
       return files.file(runId + '.modified.json', JSON.stringify({ claims: next, signature: trusted ? signClaims(next) : proof.signature }));
     };
+    const prepareProductionCustody = async () => {
+      const custody = { environmentId: currentConfig.environmentId, policyDigest: currentConfig.policyDigest,
+        path: plan, memberships: [], grants: { ['goal.control.owner/' + goalId]: controlGrant } };
+      const checksum = canonicalDigest(custody);
+      const file = await files.file(runId + '.custody.json', JSON.stringify({ ...custody, planDigest: checksum }));
+      return { G5_APPROVED_CUSTODY_PLAN: file, G5_APPROVED_CUSTODY_DIGEST: checksum, G5_OWNER_NOTICE_INBOX: noticeInbox };
+    };
+    let productionEnv: Awaited<ReturnType<typeof prepareProductionCustody>> | undefined;
     const launch = (input = closeFile, barrier?: string) => exec(process.execPath, ['--import', 'tsx', '--import',
-      './test/integration/fixtures/g5-preplan-close-preload.ts', 'test/integration/g5-pilot-cli.ts',
-      files.testPinPath, 'close-preplan-goal', configFile, goalId, input], {
-      signal: t.signal, env: { ...process.env, G5_PILOT_WINDOW: undefined, G5_TEST_PREPLAN_GRANT: grantFile,
-        G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_GOAL: goal },
+      closeGrant?.productionCustody ? './src/entry/g5-pilot-dispatch-preload.ts' : './test/integration/fixtures/g5-preplan-close-preload.ts',
+      'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-preplan-goal', configFile, goalId, input], {
+      signal: t.signal, env: { ...process.env, ...productionEnv, G5_PILOT_WINDOW: undefined,
+        G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_GOAL: goal },
     });
     const close = async (input?: string) => JSON.parse((await launch(input)).stdout) as unknown;
+    const issuances = async () => (await query('SELECT * FROM v2.preplan_close_issuances WHERE (scope_id,goal_id)=($1,$2)', keys)).rows;
+    const original = async () => (await query('SELECT * FROM v2.grants WHERE scope_id=$1 AND grant_id=$2', [keys[0], grantId])).rows;
+    const decisions = async () => (await query(`SELECT operation,outcome,code,grant_id,command_id,correlation_id
+      FROM v2.policy_decisions WHERE scope_id=$1 AND correlation_id=$2 ORDER BY recorded_at`, [keys[0], proofDigest])).rows;
+    const assertIssuance = async () => {
+      const receipts = await issuances();
+      assert.equal(receipts.length, 1);
+      const receipt = receipts[0]!;
+      assert.partialDeepStrictEqual(receipt, { proof_digest: proofDigest, old_grant: { grantId, revision, revokeEpoch }, claims,
+        cancel_binding: { commandId: canonicalDigest({ proofDigest, operation: 'cancel' }) },
+        finish_binding: { commandId: canonicalDigest({ proofDigest, operation: 'finish_cancel' }) } });
+      const { rows } = await query(`SELECT issued_at,expires_at,issued_policy_digest,body FROM v2.grants
+        WHERE scope_id=$1 AND grant_id=$2`, [keys[0], receipt.grant_id]);
+      assert.equal(rows.length, 1);
+      assert.partialDeepStrictEqual(rows[0]!, { issued_at: receipt.issued_at, expires_at: receipt.expires_at,
+        issued_policy_digest: claims.fromPolicyDigest, body: { capability: controlGrant.capability, grantee: subject } });
+      assert.ok(receipt.expires_at instanceof Date && receipt.issued_at instanceof Date);
+      const ttl = receipt.expires_at.getTime() - receipt.issued_at.getTime();
+      assert.ok(ttl > 0 && ttl <= 300_000);
+      assert.ok(receipt.expires_at.getTime() <= Date.parse(claims.expiresAt!));
+      assert.deepEqual(await original(), originalBefore);
+      return receipt;
+    };
+    const originalBefore = await original();
+    async function assertReplacementDenied(other: GoalPath) {
+      const receipt = await assertIssuance();
+      assert.equal(typeof receipt.grant_id, 'string');
+      const restrictedPolicy = { gate: policy.gate,
+        grant: () => Promise.resolve({ grantId: String(receipt.grant_id), revision: 1, revokeEpoch: 0 }) };
+      const pool = postgresPool(await dsn(currentConfig.database.control!), 1);
+      try {
+        const commands = new Commands(new ConnectionBroker(pool, journal, true, currentConfig), restrictedPolicy, emptyGoalIntake);
+        const before = await head();
+        const beforeEvents = await events();
+        const otherKeys = [...goalKey(other)];
+        const otherState = () => query(`SELECT h.*, (SELECT count(*) FROM v2.outbox o
+          WHERE (o.scope_id,o.goal_id)=(h.scope_id,h.goal_id)) AS events FROM v2.goal_heads h WHERE (scope_id,goal_id)=($1,$2)`, otherKeys);
+        const beforeOther = (await otherState()).rows;
+        const reject = (target: GoalPath, commandId: string, control: object, expectedRevision: number) =>
+          commands.execute(owner.context, { kind: 'goal_control', path: target, commandId, eventId: commandId,
+            correlationId: proofDigest, control, expectedRevision }, config.environmentId);
+        await assert.rejects(reject(path, 'close-grant-reuse', { kind: 'start_reasoning' }, before.revision),
+          { code: 'preplan_close_grant_binding' });
+        await assert.rejects(reject(path, canonicalDigest({ proofDigest, operation: 'finish_cancel' }),
+          { kind: 'finish_cancel', evidence: { ...claims.evidence, evidenceId: 'different-close-evidence' } }, 2),
+        { code: 'preplan_close_grant_binding' });
+        await assert.rejects(reject(other, 'close-grant-other-goal', { kind: 'start_reasoning' }, 1),
+          { code: 'grant_invalid_or_expired' });
+        assert.deepEqual(await head(), before);
+        assert.deepEqual(await events(), beforeEvents);
+        assert.deepEqual((await otherState()).rows, beforeOther);
+        assert.deepEqual(await issuances(), [receipt]);
+      } finally { await pool.end(); }
+    }
     const startReasoning = (expectedRevision = 1) => ingress.submit(owner.context, {
       kind: 'goal_control', control: { kind: 'start_reasoning' }, commandId: 'reason-' + goalId,
       eventId: 'reason-' + goalId, correlationId: 'reason-' + goalId, path, expectedRevision,
@@ -205,6 +283,9 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       const completed = await handle.describe();
       assert.equal(completed.status.name, 'COMPLETED');
       assert.equal(completed.runId, claims.lineage);
+      assert.deepEqual((await query(`SELECT sequence::int,lineage FROM v2.workflow_steps
+        WHERE (scope_id,goal_id)=($1,$2) AND phase='cancelled'`, keys)).rows,
+      [{ sequence: 3, lineage: claims.lineage }]);
       const rows = await events();
       assert.deepEqual(rows.map(row => LifecycleRecordSchema.parse(row.workflow_control).kind), ['create', 'cancel', 'finish_cancel']);
       for (const [index, control] of [
@@ -214,8 +295,14 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
         assert.deepEqual(rows[index + 1], { sequence: index + 2, workflow_control: control, correlation_id: proofDigest,
           command_id: canonicalDigest({ proofDigest, operation: control.kind }), actor_id: subject.actorId, principal_id: subject.principalId });
       }
+      const issuance = closeGrant && await assertIssuance();
+      if (issuance) assert.deepEqual((await decisions()).filter(row => row.outcome === 'allow'), ['cancel', 'finish_cancel'].map(operation => ({
+        operation: 'goal.control.owner', outcome: 'allow', code: 'allow', grant_id: issuance.grant_id,
+        command_id: canonicalDigest({ proofDigest, operation }), correlation_id: proofDigest,
+      })));
       assert.deepEqual(await close(), terminal);
       assert.deepEqual(await events(), rows);
+      if (issuance) assert.deepEqual(await issuances(), [issuance]);
     };
     const selectEmptyNamespace = async () => {
       const empty = namespace + '-empty';
@@ -224,7 +311,9 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       return new Client({ connection, namespace: empty }).workflow.getHandle(workflowId);
     };
     return { path, keys, workflowId, handle, claims, config: current, updateConfig, head, events, close, launch, makeProof, assertClosed,
-      startReasoning, interrupt, selectEmptyNamespace };
+      startReasoning, interrupt, selectEmptyNamespace, issuances, original, assertIssuance, assertReplacementDenied, proofDigest, grantId,
+      async configureProductionCustody() { productionEnv = await prepareProductionCustody(); },
+    };
   }
 
   const startReplacement = async (workflowId: string) => {

@@ -14,7 +14,7 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
   const types = ['plan', 'reservation', 'publication', 'reasoning', 'planner', 'critic', 'recovery', 'admission', 'cursor', 'after-cancel'] as const;
   const goals = await fixture.withWorker(async () => {
     const result = [];
-    for (const kind of types) result.push({ kind, target: await fixture.create('old-pilot-' + kind) });
+    for (const kind of types) result.push({ kind, target: await fixture.create('old-pilot-' + kind, true, {}) });
     return result;
   });
   const { actorId, principalId } = config.identities.worker.subject;
@@ -29,15 +29,18 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
       const release = join(files.directory, 'finish-release');
       const barrier = await files.file('hold-finish.json', JSON.stringify({ reached, release }));
       const result = assert.rejects(target.launch(undefined, barrier), /preplan_close_baseline/u);
+      let issuance: unknown;
       try {
         await eventually(t.signal, () => access(reached).then(() => true, () => undefined));
         assert.partialDeepStrictEqual(await target.head(), { sequence: 2, workflow_sequence: 2, workflow_phase: 'cancelling' });
+        issuance = await target.assertIssuance();
         await assert.rejects(reservation(), /preplan_goal_closed/u);
         // A write after the orchestration read must still be refused by the resolver's locked read.
         await fixture.seedOpenAdmission(keys);
       } finally { await files.file('finish-release', ''); }
       await result;
       assert.equal((await target.events()).length, 2);
+      assert.deepEqual(await target.issuances(), [issuance]);
       continue;
     }
     if (kind === 'plan') {
@@ -81,5 +84,6 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
     await assert.rejects(target.close(), /preplan_cancel|preplan_close_(baseline|chain)/u);
     assert.deepEqual(await target.head(), initial, kind);
     assert.equal((await target.events()).length, 1, kind);
+    assert.deepEqual(await target.issuances(), [], kind);
   }
 }));

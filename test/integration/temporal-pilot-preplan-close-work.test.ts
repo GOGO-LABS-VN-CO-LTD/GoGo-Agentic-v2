@@ -11,7 +11,7 @@ import { eventually, preplanCase, preplanOptions } from './g5-preplan-close.ts';
 
 void test('#450 pre-plan close refuses durable work and recovery at both steps', preplanOptions, t => preplanCase(t, async fixture => {
   const { query, config } = fixture;
-  const types = ['plan', 'reservation', 'publication', 'reasoning', 'planner', 'critic', 'recovery', 'admission', 'cursor', 'after-cancel'] as const;
+  const types = ['plan', 'reservation', 'publication', 'reasoning', 'planner', 'critic', 'recovery', 'admission', 'cursor', 'snapshot', 'after-cancel'] as const;
   const goals = await fixture.withWorker(async () => {
     const result = [];
     for (const kind of types) result.push({ kind, target: await fixture.create('old-pilot-' + kind, true, {}) });
@@ -23,6 +23,15 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
     const reservation = (goalId: string | null = path.goalId) => query(`INSERT INTO v2.usage_reservations
       (scope_id,goal_id,invocation_id,account_id,body) VALUES ($1,$2,$3,'pilot',$4)`,
     [keys[0], goalId, 'invocation-' + kind, { scope: path.scope, invocationId: 'invocation-' + kind, billingAccountId: 'pilot' }]);
+    if (kind === 'snapshot') {
+      const initial = await target.head();
+      await assert.rejects(target.closeWithDelayedPoll({ releaseAfterMs: 3_500, mismatchUnderLock: true }),
+        { code: 1, stderr: /^BLOCKED snapshot_mismatch$/mu });
+      assert.deepEqual(await target.head(), initial);
+      assert.equal((await target.events()).length, 1);
+      assert.deepEqual(await target.issuances(), []);
+      continue;
+    }
     if (kind === 'after-cancel') {
       const { files } = fixture;
       const reached = join(files.directory, 'finish-ready');
@@ -81,7 +90,9 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
       }
     }
     const initial = await target.head();
-    await assert.rejects(target.close(), /preplan_cancel|preplan_close_(baseline|chain)/u);
+    const denial = kind === 'cursor' ? 'preplan_close_chain'
+      : kind === 'recovery' || kind === 'admission' ? 'preplan_close_baseline' : 'sql_ineligible';
+    await assert.rejects(target.launch(), { code: 1, stderr: new RegExp(`^BLOCKED ${denial}$`, 'mu') });
     assert.deepEqual(await target.head(), initial, kind);
     assert.equal((await target.events()).length, 1, kind);
     assert.deepEqual(await target.issuances(), [], kind);

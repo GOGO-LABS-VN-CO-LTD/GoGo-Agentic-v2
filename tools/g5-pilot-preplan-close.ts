@@ -1,14 +1,15 @@
 import { verify } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Client, Connection, WorkflowClient } from '@temporalio/client';
+import { status as grpcStatus } from '@grpc/grpc-js';
+import { Client, Connection, isGrpcServiceError, QueryRejectedError, ServiceError, WorkflowClient } from '@temporalio/client';
+import proto from '@temporalio/proto';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { GrantRefSchema } from '../src/contracts/expansion.ts';
 import { EventSchema } from '../src/contracts/domain.ts';
 import { LifecycleRecordSchema } from '../src/contracts/lifecycle.ts';
 import { preplanGoalCloseBytes, SignedPreplanGoalCloseSchema } from '../src/contracts/preplan-goal-close.ts';
 import { digest, sameGoal, sameSubject } from '../src/contracts/scope.ts';
-import { assertPilotWindowHint } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { permitted, pilotDispatchBinding, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { assertPilotWindowHint, permitted, PilotBlocked, pilotDispatchBinding, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { Commands, CommandSchema, goalKey, readGoalHead, readGoalOwner, workflowKey } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey } from '../src/persistence/g5-owner-key.ts';
@@ -125,11 +126,39 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
   const openWorkflows = new WorkflowClient({ ...client.workflow.options, connection, queryRejectCondition: 'NOT_OPEN' });
   const describe = () => permitted('preplan_close_lineage', () => describePreplanExecution(client, config.environmentId, path, claims.lineage));
 
-  async function readyToFinish(execution: Awaited<ReturnType<typeof describe>>, token: string | null | undefined) {
-    const state = await connection.withDeadline(Date.now() + 2_000, () =>
-      openWorkflows.getHandle(execution.workflowId, execution.runId).query<unknown>(STATE_QUERY)).catch(() => null);
-    const snapshot = snapshotSchema.safeParse(state).data;
-    return snapshot && snapshot.goal === claims.workflowKey && snapshot.lineage === claims.lineage
+  let readinessDeadline: number | undefined;
+  async function readState(query: () => Promise<unknown>, retry: boolean) {
+    const deadline = readinessDeadline ??= Date.now() + 30_000;
+    for (;;) {
+      const now = Date.now();
+      requirePilot(now < deadline, 'query_timeout');
+      let result: unknown;
+      try {
+        result = await connection.withDeadline(Math.min(deadline, now + 2_000), query);
+      } catch (error) {
+        const rpc = error instanceof ServiceError ? error.cause : error;
+        const code = isGrpcServiceError(rpc) ? rpc.code : undefined;
+        const temporary = code === grpcStatus.DEADLINE_EXCEEDED || code === grpcStatus.UNAVAILABLE;
+        if (!retry || !temporary) {
+          throw new PilotBlocked(code === grpcStatus.DEADLINE_EXCEEDED ? 'query_timeout' : 'preplan_close_query', { cause: error });
+        }
+        const remaining = deadline - Date.now();
+        requirePilot(remaining > 0, 'query_timeout');
+        await delay(Math.min(150, remaining));
+        continue;
+      }
+      const snapshot = snapshotSchema.safeParse(result).data;
+      requirePilot(snapshot, 'snapshot_mismatch');
+      return snapshot;
+    }
+  }
+
+  const queryExecution = (execution: Awaited<ReturnType<typeof describe>>, retry: boolean) =>
+    readState(() => openWorkflows.getHandle(execution.workflowId, execution.runId).query<unknown>(STATE_QUERY), retry);
+
+  async function readyToFinish(execution: Awaited<ReturnType<typeof describe>>, token: string | null | undefined, retry: boolean) {
+    const snapshot = await queryExecution(execution, retry);
+    return snapshot.goal === claims.workflowKey && snapshot.lineage === claims.lineage
       && snapshot.phase === 'cancelling' && snapshot.cursor.sequence === 2 && snapshot.cursor.token === token
       && !snapshot.admission && !snapshot.pending && !snapshot.fence && !snapshot.blocked && !snapshot.wait
       && !snapshot.reasoning && !snapshot.approvedReasoning && !snapshot.reasoningTrigger && !snapshot.stallPending
@@ -140,19 +169,21 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
     // Commands already holds the Goal head row lock. SQL reads all six tables,
     // including work that the caller's purpose-specific RLS policies hide.
     const { created, head } = await baseline(sql);
-    if (head.sequence !== (closing ? 1 : 2) || head.sequence !== head.workflow_sequence) return false;
+    requirePilot(head.sequence === (closing ? 1 : 2) && head.sequence === head.workflow_sequence, 'snapshot_mismatch');
     const execution = await describe();
-    if (execution.status.name !== 'RUNNING') return false;
+    requirePilot(execution.status.name === 'RUNNING', 'preplan_close_lineage');
     if (closing) {
-      if (!await pilotPlanningFence(client, created, config.environmentId)(
+      const matches = await pilotPlanningFence(client, created, config.environmentId)(
         claims.workflowKey, claims.lineage, claims.createCursor.sequence, claims.createCursor.token,
-        { runId: execution.runId, generation: claims.generation })) return false;
+        { runId: execution.runId, generation: claims.generation, readState: query => readState(query, false) });
+      requirePilot(matches, 'snapshot_mismatch');
     } else {
-      if (!await readyToFinish(execution, head.workflow_token)) return false;
+      requirePilot(await readyToFinish(execution, head.workflow_token, false), 'snapshot_mismatch');
     }
     const { rows } = await sql.query('SELECT v2.check_preplan_goal_close($1,$2,$3,$4) AS eligible',
       [...goalKey(path), proofDigest, closing]);
-    return rows[0]?.eligible === true;
+    requirePilot(rows[0]?.eligible === true, 'sql_ineligible');
+    return true;
   }
 
   const resolvePreplanCloseGrant: CommandAuthority['resolvePreplanCloseGrant'] = claims.fromPolicyDigest === undefined
@@ -174,7 +205,7 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
       if (saved) return { grant: saved };
       requirePilot(state === 'expired', state === 'proof_expired' ? 'preplan_close_proof_expired' : 'preplan_close_original_grant');
       if (!closing || replay) return;
-      requirePilot(await guard(sql, true), 'preplan_cancel_unavailable');
+      await guard(sql, true);
       requirePilot(host.provision, 'preplan_close_provision');
       // Claims and proofDigest come from the proof verified against the Owner pin above.
       // The separate provision login can attest them without holding the Goal lock itself.
@@ -226,20 +257,39 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
         const poller = await createGoalWorker({ connection: native, namespace: settings.namespace, buildId: 'g5-pilot',
           scope: path.scope, environmentId: config.environmentId, order, notifyWorkflow });
         await poller.runUntil(async () => {
+          // Worker readiness can take longer than a Commands transaction.
+          if (head.sequence === 1) await queryExecution(initial, true);
           await resume();
           const deadline = Date.now() + 35_000;
           for (;;) {
             const { head: current } = await observe();
-            const execution = await describe();
+            let execution = await describe();
+            let wait = 150;
+            if (execution.status.name === 'RUNNING' && current.sequence === 2 && current.workflow_sequence === 2) {
+              const ready = await readyToFinish(execution, current.workflow_token, true).catch(async (error: unknown) => {
+                const cause = error instanceof PilotBlocked ? error.cause : undefined;
+                if (!(cause instanceof QueryRejectedError)
+                    || cause.status !== proto.temporal.api.enums.v1.WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED) throw error;
+                // Another closer may have finished between Describe and the NOT_OPEN query.
+                const completed = await describe();
+                requirePilot(completed.status.name === 'COMPLETED' && completed.runId === execution.runId, 'preplan_close_lineage');
+                return completed;
+              });
+              if (typeof ready !== 'boolean') execution = ready;
+              else if (ready) await submit(finishCommand);
+              else if (readinessDeadline !== undefined) {
+                const remaining = readinessDeadline - Date.now();
+                requirePilot(remaining > 0, 'query_timeout');
+                wait = Math.min(wait, remaining);
+              }
+            }
             if (execution.status.name === 'COMPLETED') {
               const { head: completed } = await observe();
               requirePilot(completed.workflow_sequence === 3, 'preplan_close_projection');
               return;
             }
-            if (current.sequence === 2 && current.workflow_sequence === 2
-                && await readyToFinish(execution, current.workflow_token)) await submit(finishCommand);
             requirePilot(Date.now() < deadline, 'preplan_close_pending');
-            await delay(150);
+            await delay(wait);
           }
         });
       } finally { await native.close(); }

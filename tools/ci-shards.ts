@@ -71,7 +71,7 @@ export const integrationShards = [
     kind: 'temporal',
     script: 'test:temporal-pilot-dispatch-planner:it',
     title: 'Temporal G5 pilot dispatch and planner',
-    minimum: 26,
+    minimum: 28,
     gate: temporalGate,
     runner: 'blacksmith',
   },

@@ -155,7 +155,6 @@ const fileLabels = {
   ],
   [temporalPilotDispatchPlannerSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
-    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-verifier-revoke.test.ts', 'temporal-pilot-verifier-expiry.test.ts',
     'temporal-pilot-preplan-close-proof.test.ts',
     'temporal-pilot-preplan-close-race.test.ts',
@@ -165,7 +164,10 @@ const fileLabels = {
     'temporal-pilot-preplan-close-work.test.ts',
     'temporal-pilot-preplan-close-readiness.test.ts',
   ],
-  [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
+  [temporalPilotCritiqueSlot]: [
+    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
+  ],
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],
   'integration-temporal-br20': ['br20-stock.test.ts'],

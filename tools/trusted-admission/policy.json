@@ -61,7 +61,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 30,
+      "minimum": 28,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -81,8 +81,6 @@
         "#374 G5 prepare grants a fresh turn to an old Goal",
         "#441 Owner transition preserves and completes the original pilot RUN",
         "#441 Owner transition rejects drift and serializes receipt commits",
-        "#454 expired Owner callers renew three roots and admit the original RUN successor",
-        "#454 Owner caller proof rejects drift and concurrent retries share one receipt",
         "#443 G5 publish denies a revoked verifier until the same tuple is signed again",
         "#443 G5 publish denies an expired verifier until the same tuple is signed again",
         "#450 pre-plan close rejects invalid Owner proof and Temporal lineage",
@@ -100,7 +98,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-critique:it",
       "title": "Temporal G5 pilot critique",
-      "minimum": 20,
+      "minimum": 22,
       "pilotCases": [
         "#332 G5 prepare through pinned shell and durable critic fences: critic-closed",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-pass",
@@ -121,7 +119,9 @@
         "#332 G5 prepare through pinned shell and durable critic fences: critic-long-run",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-concurrent",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-prestart-retry",
-        "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired"
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired",
+        "#454 expired Owner callers renew three roots and admit the original RUN successor",
+        "#454 Owner caller proof rejects drift and concurrent retries share one receipt"
       ]
     },
     {

@@ -58,6 +58,23 @@ function decide(context: Parameters<typeof decideRaw>[0], request: unknown, auth
   return decideRaw(context, request, authority, binding);
 }
 
+await test('#450 legacy policy authorizes only Owner Goal control with a live grant', () => {
+  const legacy = (authority: PolicyAuthority): PolicyAuthority => {
+    const rolePolicy = { ...authority.rolePolicy, policyId: 'g5-macmini-pilot',
+      operations: authority.rolePolicy.operations.filter(row => row.operationId !== 'usage.append') };
+    return { ...authority, legacyPreplanClose: true, rolePolicy,
+      epoch: { ...authority.epoch, rolePolicyDigest: rolePolicyDigest(rolePolicy, true) } };
+  };
+  const control = scenario('goal.control.owner', goal, { channel: 'cli' });
+  const authority = legacy(control.authority);
+  const binding = { kind: 'command', goalId: goal.resourceId, commandId: 'close-command' };
+  assert.equal(decide(control.context, control.request, authority, binding).code, 'allow');
+  assert.equal(decide(control.context, control.request, { ...authority, grants: grantAuthority([]) }, binding).code,
+    'grant_invalid_or_expired');
+  const create = scenario('goal.create', goal, { channel: 'cli' });
+  assert.equal(decide(create.context, create.request, legacy(create.authority), binding).code, 'role_not_allowed');
+});
+
 await test('U-DEC-1/2 deny unknown inputs and evaluate failures in order', () => {
   const { context, request, authority } = scenario('goal.create', goal);
   const allowed = PolicyDecisionSchema.parse(decide(context, request, authority));

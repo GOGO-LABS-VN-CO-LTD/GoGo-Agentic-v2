@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
 import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes } from '../src/contracts/deployment-transition.ts';
+import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
@@ -87,8 +88,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -115,6 +116,15 @@ async function main(args: string[]) {
     }
     const bytes = runRenewalBytes(claims);
     if ('claims' in draft && !Buffer.from(draft.signingBytesBase64, 'base64').equals(bytes)) throw new Error('renewal_draft_bytes');
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'close-preplan-goal') {
+    const claims = PreplanGoalCloseClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
+    const bytes = preplanGoalCloseBytes(claims);
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

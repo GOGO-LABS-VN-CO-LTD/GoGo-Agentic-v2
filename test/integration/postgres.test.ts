@@ -486,6 +486,14 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(withConnection(app, sql => sql.query('SELECT v2.freeze_deployment_transition_baseline()')), { code: '42501' });
     assert.equal(await withConnection(admin, async sql => (await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount), 0);
   });
+  await t.test('#450/A-02 pre-plan close SQL requires the pilot control login', async () => {
+    const args = ['pilot/product', 'old-pilot-goal', 'a'.repeat(64)];
+    const check = (sql: Sql) => sql.query('SELECT v2.check_preplan_goal_close($1,$2,$3,true) AS allowed', args);
+    assert.deepEqual((await withConnection(app, check)).rows, [{ allowed: false }]);
+    await assert.rejects(provision(admin, async sql => { await check(sql); }), { code: '42501' });
+    await assert.rejects(withConnection(app, sql => sql.query('UPDATE v2.goal_heads SET preplan_close_digest=$1', [args[2]])),
+      { code: '42501' });
+  });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));

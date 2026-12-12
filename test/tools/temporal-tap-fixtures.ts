@@ -23,6 +23,12 @@ export const dispatchPlannerNames = [
   '#441 Owner transition rejects drift and serializes receipt commits',
   '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
   '#443 G5 publish denies an expired verifier until the same tuple is signed again',
+  '#450 pre-plan close rejects invalid Owner proof and Temporal lineage',
+  '#450 start_reasoning and pre-plan cancel serialize under the Goal lock',
+  '#450 retry resumes a committed cancel before projection',
+  '#450 retry waits for Temporal completion after finish_cancel commits',
+  '#450 closes the old Goal before transitioning the approved RUN',
+  '#450 pre-plan close refuses durable work and recovery at both steps',
 ] as const;
 
 export const critiqueNames = [

@@ -642,7 +642,7 @@ async function readyCustody(config: PilotConfig, app: ConnectionPool, observer: 
 }
 
 export function identityResolver(config: PilotConfig, app: ConnectionPool, journal: FileDenialJournal, observer: ConnectionPool,
-  useDoctorKeyFile = false) {
+  useDoctorKeyFile = false, legacyPreplanClose = false) {
   return async (role: 'owner' | 'worker') => check(role + '_principal', async () => {
     const verifyDoctorKeyFile = role === 'owner' && useDoctorKeyFile && config.identities.owner.publicKeyFile !== undefined;
     const key = role === 'owner' && !verifyDoctorKeyFile ? await check('owner_key_pin', () =>
@@ -650,7 +650,9 @@ export function identityResolver(config: PilotConfig, app: ConnectionPool, journ
     const auth = await verifiedIdentity(config, role, key);
     if (verifyDoctorKeyFile) await check('owner_key_pin', () =>
       withConnection(observer, sql => requireG5OwnerKeyPin(sql, config.environmentId, auth.key)));
-    const broker = new PrincipalBroker(app, journal, config, auth.verify);
+    const broker = new PrincipalBroker(app, journal, {
+      ...config, ...(legacyPreplanClose && { legacyPreplanClose: true }),
+    }, auth.verify);
     const context = await broker.resolve(auth.proof, config.scope);
     const binding = config.identities[role];
     requirePrincipalOrigin(context, { environmentId: config.environmentId, policyDigest: config.policyDigest });
@@ -704,7 +706,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     return preflightPilotExecution(process.env);
   }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, ...dispatchLengths,
   };
   const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
   requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy) && configPath, 'usage');
@@ -720,7 +722,9 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   requireCheck(loopbackReadback ? /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/u.test(readbackOrigin)
     : readbackOrigin === 'https://api.github.com', 'github_readback_api_origin');
   await check('custody', () => requirePilotCustody(config.custody, account));
-  requireCheck(rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
+  const legacyPreplanClose = command === 'close-preplan-goal' && config.rolePolicy.policyId === 'g5-macmini-pilot'
+    && config.policyDigest === rolePolicyDigest(config.rolePolicy, true);
+  requireCheck(legacyPreplanClose || rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'policy_digest');
   requireCheck(config.identities.owner.subject.actorId !== config.identities.worker.subject.actorId
     && config.identities.owner.subject.principalId !== config.identities.worker.subject.principalId
     && config.identities.owner.externalId !== config.identities.worker.externalId, 'distinct_identities');
@@ -806,8 +810,8 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         requireCheck(url.host === appUrl.host && url.pathname === appUrl.pathname, 'database_target');
         return dispatchPool(url.href, max);
       });
-      return await runPilotDispatch(config, {
-        resolve: identityResolver(config, app, journal, observer), journal, observer,
+      const host = {
+        resolve: identityResolver(config, app, journal, observer, false, legacyPreplanClose), journal, observer,
         recovery: () => privilegedPool('recovery', 1),
         control: () => privilegedPool('control', 2),
         provision: () => privilegedPool('provision', 1),
@@ -816,7 +820,13 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
           readRemote: pilotGitHubReadback(config, account,
             loopbackReadback ? (path, options) => fetch(readbackOrigin + path, options) : undefined),
         } : {}),
-      }, [command, ...args.slice(2)]);
+      };
+      if (command === 'close-preplan-goal') {
+        const { closePreplanGoal } = await import('./g5-pilot-preplan-close.ts');
+        const proof = await check('preplan_close_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
+        return await closePreplanGoal(config, host, args[2]!, proof, legacyPreplanClose);
+      }
+      return await runPilotDispatch(config, host, [command, ...args.slice(2)]);
     }
 
     const ownerKey = await check('identity_credentials', async () => {

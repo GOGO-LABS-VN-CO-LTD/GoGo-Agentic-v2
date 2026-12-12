@@ -30,7 +30,7 @@ if ! verify_preload "$preload" "${G5_DISPATCH_PRELOAD_SHA256:-}"; then
 fi
 export G5_DISPATCH_PRELOAD="$checked_preload"
 case "${1:-}" in
-  cancel-attempt|relay-notices) unset G5_DISPATCH_SERVICES G5_DISPATCH_SERVICES_SHA256 ;;
+  cancel-attempt|close-preplan-goal|relay-notices) unset G5_DISPATCH_SERVICES G5_DISPATCH_SERVICES_SHA256 ;;
 esac
 if [ -n "${G5_DISPATCH_SERVICES:-}${G5_DISPATCH_SERVICES_SHA256:-}" ]; then
   if ! verify_preload "${G5_DISPATCH_SERVICES:-}" "${G5_DISPATCH_SERVICES_SHA256:-}"; then

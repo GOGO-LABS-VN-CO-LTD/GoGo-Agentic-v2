@@ -168,10 +168,18 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     const kitDir = join(tenantRoot, 'kit');
     await mkdir(kitDir);
     const release = join(tenantRoot, 'release');
-    const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: 'pipe' }).trim();
-    const head = git('rev-parse', 'HEAD');
-    git('clone', '--quiet', '--shared', '--no-checkout', '.', release);
-    git('-C', release, 'checkout', '--quiet', '--detach', head);
+    // Model the guest's supervisor-owned checkout with only the worktree trusted.
+    const sourceGit = (...args: string[]) => execFileSync('git', args, {
+      encoding: 'utf8', stdio: 'pipe', env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1',
+        GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: process.cwd() },
+    }).trim();
+    const head = sourceGit('rev-parse', 'HEAD');
+    // Share readable objects without asking upload-pack to reopen the supervisor's .git.
+    execFileSync('git', ['init', '--quiet', release]);
+    const objects = sourceGit('rev-parse', '--path-format=absolute', '--git-path', 'objects');
+    await writeFile(join(release, '.git', 'objects', 'info', 'alternates'), objects + '\n');
+    execFileSync('git', ['-C', release, 'checkout', '--quiet', '--detach', head]);
     await writeFile(join(release, '.git', 'info', 'exclude'), '/node_modules\n');
     await symlink(resolve('node_modules'), join(release, 'node_modules'));
 

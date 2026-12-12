@@ -117,6 +117,7 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
       [{ path: { ...claims.path, goalId: 'other-goal' } }, 'caller_reissue_binding'],
       [{ workflowLineage: '614776bd-c42a-4cfb-a2bf-268a8545f65f' }, 'caller_reissue_goal_head'],
       [{ expectedGeneration: claims.expectedGeneration + 1 }, 'caller_reissue_goal_head'],
+      [{ approvalId: approvalId + '-other' }, 'caller_reissue_plan_approval'],
       [{ policyDigest: 'f'.repeat(64) }, 'caller_reissue_binding'],
       [{ transitionReceiptId: 'f'.repeat(64) }, 'caller_reissue_transition'],
       [{ owner: { actorId: 'another-owner', principalId: 'another-owner' } }, 'caller_reissue_owner'],
@@ -143,6 +144,7 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   assert.deepEqual(await counts(), empty);
   const [first, second] = await Promise.all([submit(), submit()]);
   const receipt = CallerGrantReissueReceiptSchema.parse(first);
+  assert.equal(receipt.claims.approvalId, approvalId);
   assert.deepEqual(first, second);
   assert.deepEqual(await submit(), receipt);
   const committed = { grants: 2, epochs: 2, receipts: 1 };
@@ -189,7 +191,8 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   const resumed = admittedSuccessorSchema.parse(await cli('resume-claim', goalId, claims.planDigest, String(plan.scopeEpoch),
     predecessor, ready.digest, String(ready.projection.expectedGeneration), 'reissue-resume'));
   assert.notEqual(resumed.requestId, predecessor);
-  assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, logicalRunId, predecessorRequestId: predecessor });
+  assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, logicalRunId, predecessorRequestId: predecessor,
+    claim: { approvalId } });
   assert.deepEqual(await snapshot(), baseline);
   t.diagnostic(JSON.stringify({ proofDigest: receipt.proofDigest, successors: receipt.successors,
     grantSnapshotDigest: plan.grantSnapshotDigest, approvalId, status: resumed.status, admitted: resumed.admitted,

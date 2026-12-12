@@ -1683,14 +1683,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(card.planDigest, prepared.planDigest);
           const cardClaims = { goalId: path.goalId, reviewId: card.reviewId, planDigest: card.planDigest,
             expiresAt: new Date(Date.now() + 120_000).toISOString() };
-          const approve = (verb: string, ...args: string[]) => callerReissue
-            ? invoke([], { G5_TEST_FIXED_APPROVAL_ID: '534a4595-500c-4376-96e2-3389086675f0' }, verb, ...args)
-            : cli(verb, ...args);
-          const approved = z.object({ event: z.object({ reference: z.object({ evidenceId: id }) }) }).parse(await approve('approve',
+          const approved = z.object({ event: z.object({ reference: z.object({ evidenceId: id }) }) }).parse(await cli('approve',
             cardClaims.goalId, cardClaims.reviewId, cardClaims.planDigest, cardClaims.expiresAt,
             sign(null, Buffer.from(canonicalDigest(cardClaims), 'ascii'), files.ownerKey.privateKey).toString('base64url')));
           const approvalId = approved.event.reference.evidenceId;
-          if (callerReissue) assert.equal(approvalId, '534a4595-500c-4376-96e2-3389086675f0');
           const plans = (await query('SELECT body FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', runKeys)).rows;
           assert.equal(plans.length, 1);
           const plan = PlanVersionSchema.parse(plans[0]?.body);
@@ -1702,6 +1698,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...runKeys, predecessor]);
           const decision = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)',
             [...runKeys, approvalId])).rows[0]?.body);
+          assert.equal(decision.approvalId, approvalId);
           const rootIds = prepared.builderGrants.map(ref => ref.grantId);
           assert.equal(decision.authorization.grantId, approval.grantId);
           const expired = new Date(Date.parse(decision.decidedAt) + 1).toISOString();

@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import { syncBuiltinESMExports } from 'node:module';
 import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock } from 'node:test';
@@ -17,18 +15,6 @@ const modelTrace = process.env.G5_TEST_ADMISSION_MODEL_TRACE;
 if (!home || !gate) throw new Error('missing_admission_fixture');
 pilotPlanningHostIO(mock, gate, home, join(home, '.colima', 'g5rt', 'docker.sock'));
 pilotExecutionProbeIO(mock, () => process.env.G5_DAEMON_ID);
-
-const approvalId = process.env.G5_TEST_FIXED_APPROVAL_ID;
-if (approvalId) {
-  const fixed = z.uuid().parse(approvalId) as ReturnType<typeof crypto.randomUUID>;
-  const randomUUID = crypto.randomUUID;
-  // Fix the response command ID at its source. Keep production review, signing, and persistence.
-  mock.method(crypto, 'randomUUID', () => {
-    const stack = new Error().stack;
-    return stack?.includes('at #submitResponse') && stack.includes('at #fields') ? fixed : randomUUID();
-  });
-  syncBuiltinESMExports();
-}
 
 if (process.env.G5_TEST_BLOCKED_CAUSE === '1') {
   // Diagnostic only: the CLI prints a refusal without its cause. Report each cause chain once on stderr.

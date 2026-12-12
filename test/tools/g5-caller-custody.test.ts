@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, verify } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, verify } from 'node:crypto';
 import { link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -53,11 +53,12 @@ void test('#454 kit rollover produces TO custody that the production preload acc
   };
   const fromPath = await privateFile(join(tenantRoot, 'plan.json'), JSON.stringify({ ...from, planDigest: canonicalDigest(from) }));
   const oldBytes = await readFile(fromPath);
+  const approvalId = randomUUID();
   const claims = {
     version: 1, action: 'reissue-caller-grants', environmentId: g5PilotEnvironment, policyDigest: toPolicyDigest,
     transitionReceiptId: 'c'.repeat(64), owner, ownerEpoch: 1, path, runId, logicalRunId: 'logical-run',
     workflowLineage: 'a3a732a2-edbe-4cb5-82aa-e59eca3acc6d', expectedGeneration: 0, planDigest: 'd'.repeat(64),
-    approvalId: '534a4595-500c-4376-96e2-3389086675f0',
+    approvalId,
     predecessors: { 'goal.control.owner': callerGrantRef(control), 'goal.read': callerGrantRef(read) },
     nonce: 'nonce-1', issuedAt, expiresAt,
   } as const;
@@ -73,6 +74,7 @@ void test('#454 kit rollover produces TO custody that the production preload acc
   assert.throws(() => signer(extended, signed));
   signer(draft, signed);
   const proof = SignedCallerGrantReissueSchema.parse(JSON.parse(await readFile(signed, 'utf8')));
+  assert.equal(proof.claims.approvalId, approvalId);
   assert.deepEqual(proof.claims, claims);
   assert.equal(verify(null, callerGrantReissueBytes(claims), keys.publicKey, Buffer.from(proof.signature, 'base64url')), true);
 

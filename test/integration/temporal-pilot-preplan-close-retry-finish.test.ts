@@ -15,6 +15,7 @@ void test('#450 retry waits for Temporal completion after finish_cancel commits'
   await target.interrupt(3, true, async () => {
     assert.partialDeepStrictEqual(await target.head(), {
       sequence: 3, workflow_sequence: 3, workflow_phase: 'cancelled', workflow_terminal_pending: false,
+      workflow_wake_sequence: 3, workflow_needs_reconciliation: false,
     });
     assert.equal((await target.handle.describe()).status.name, 'RUNNING');
     assert.deepEqual((await target.events())[2], finish);

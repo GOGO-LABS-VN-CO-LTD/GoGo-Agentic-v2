@@ -116,7 +116,7 @@ export class GoalOrder {
       const preplanClosed = Boolean(head.preplan_close_digest) && phase === 'cancelled' && pending.control.kind === 'finish_cancel';
       await sql.query(`UPDATE v2.goal_heads SET workflow_sequence=$3,workflow_token=$4,workflow_phase=$5,workflow_wait=$6,workflow_approval_requested=$7,
         workflow_terminal_pending=workflow_terminal_pending AND NOT $8,workflow_needs_reconciliation=workflow_needs_reconciliation AND NOT $8,
-        workflow_wake_sequence=CASE WHEN $8 THEN GREATEST(workflow_wake_sequence,$3) ELSE workflow_wake_sequence END
+        workflow_wake_sequence=CASE WHEN $8 THEN GREATEST(workflow_wake_sequence,$3::v2.counter) ELSE workflow_wake_sequence END
         WHERE scope_id=$1 AND goal_id=$2`, [...keys, token, phase, step.wait, step.admission, preplanClosed]);
       return { kind: 'ok', cursor };
     }, () => ({ kind: 'fenced' }));

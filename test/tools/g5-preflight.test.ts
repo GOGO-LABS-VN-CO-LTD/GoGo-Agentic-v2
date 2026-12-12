@@ -123,7 +123,7 @@ async function fixture(t: TestContext) {
   const save = () => Promise.all([write(commissionPath, JSON.stringify(commission)), write(doctorPath, JSON.stringify(doctor))]);
   const logins = {
     bootstrap: 'postgres', migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
-    app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
+    app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
   };
   for (const name of Object.keys(logins) as (keyof typeof logins)[]) {
     await write(commission.database[name], dsn(logins[name], name === 'bootstrap' ? '127.0.0.1:5432' : 'localhost') + '\r\n');
@@ -218,6 +218,13 @@ function statusOf(results: Awaited<ReturnType<typeof preflight>>, name: string) 
 }
 
 const noProbe = (): never => assert.fail('PostgreSQL probe must not run');
+
+void test('#443 commission preflight requires a verification DSN for dispatch', async t => {
+  const f = await fixture(t);
+  f.asRuntime();
+  await f.write(f.commissionPath, JSON.stringify({ ...f.commission, database: { ...f.commission.database, verification: undefined } }));
+  assert.equal(statusOf(await preflight(f.args, noProbe), 'runtime_dsn'), 'FAIL');
+});
 
 void test('DSNs reject individual target, login and URL errors', async t => {
   const f = await fixture(t);

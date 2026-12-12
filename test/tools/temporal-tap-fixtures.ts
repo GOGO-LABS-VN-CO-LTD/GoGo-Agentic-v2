@@ -1,4 +1,4 @@
-// Independent roster from the Temporal integration file registrations at #420's base.
+// Independent roster for the Temporal integration file registrations.
 export const dispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const critiqueSlot = 'integration-temporal-pilot-critique';
 
@@ -21,6 +21,8 @@ export const dispatchPlannerNames = [
   '#374 G5 prepare grants a fresh turn to an old Goal',
   '#441 Owner transition preserves and completes the original pilot RUN',
   '#441 Owner transition rejects drift and serializes receipt commits',
+  '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
+  '#443 G5 publish denies an expired verifier until the same tuple is signed again',
   '#450 pre-plan close rejects invalid Owner proof and Temporal lineage',
   '#450 start_reasoning and pre-plan cancel serialize under the Goal lock',
   '#450 retry resumes a committed cancel before projection',

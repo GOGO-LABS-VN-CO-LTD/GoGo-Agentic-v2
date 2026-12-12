@@ -21,7 +21,7 @@ const exec = promisify(execFile);
 const scope = { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' } as const;
 const logins = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control', app: 'g5_exec_app',
-  recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
+  recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 
 export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal) {
@@ -406,21 +406,24 @@ export async function pgPilotRegressionCases(t: TestContext, admin: ConnectionPo
   const { config, run } = files;
   const inspect = (statement: string, args?: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
 
-  await t.test('F-01 failed commission preserves revoked app and control CONNECT', async () => {
+  await t.test('F-01 failed commission preserves revoked app, control and check ingest CONNECT', async () => {
     const acl = async () => (await inspect(`SELECT
       has_database_privilege('g5_exec_app', current_database(), 'CONNECT') AS app,
-      has_database_privilege('g5_control', current_database(), 'CONNECT') AS control`)).rows;
+      has_database_privilege('g5_control', current_database(), 'CONNECT') AS control,
+      has_database_privilege('g5_check_ingest', current_database(), 'CONNECT') AS verification`)).rows;
     const { rows } = await inspect("SELECT quote_ident(current_database()) AS name");
     const database = String(rows[0]?.name);
-    await inspect(`REVOKE CONNECT ON DATABASE ${database} FROM g5_exec_app, g5_control`);
+    const logins = 'g5_exec_app, g5_control, g5_check_ingest';
+    const revoked = [{ app: false, control: false, verification: false }];
+    await inspect(`REVOKE CONNECT ON DATABASE ${database} FROM ${logins}`);
     try {
-      assert.deepEqual(await acl(), [{ app: false, control: false }]);
+      assert.deepEqual(await acl(), revoked);
       await assert.rejects(run('commission', {
         ...temporal, persistence: { ...temporal.persistence, passwordFile: join(files.directory, 'missing.password') },
       }), /database_logins|temporal_config/u);
-      assert.deepEqual(await acl(), [{ app: false, control: false }]);
+      assert.deepEqual(await acl(), revoked);
     } finally {
-      await inspect(`GRANT CONNECT ON DATABASE ${database} TO g5_exec_app, g5_control`);
+      await inspect(`GRANT CONNECT ON DATABASE ${database} TO ${logins}`);
     }
   });
 

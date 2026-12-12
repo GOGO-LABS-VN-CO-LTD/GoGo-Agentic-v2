@@ -146,7 +146,7 @@ export async function readPilotCompletion(sql: Sql, observation: {
   const receipt = EvidenceRefSchema.safeParse(row?.exit_receipt).data;
   if (!receipt || canonicalDigest(observation.receipt) !== canonicalDigest(receipt)) return null;
   const { rows } = await sql.query(`SELECT body FROM v2.g5_verification_receipts
-    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, keys);
+    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5) AND signed_claims IS NOT NULL`, keys);
   const persisted = new Map(rows.map(({ body }) => [canonicalDigest(body), body]));
   const readback = CompletionReadback.safeParse({
     revision: observation.proof.exactRevision,

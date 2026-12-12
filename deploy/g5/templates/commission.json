@@ -43,6 +43,7 @@
     "app": "/Users/gogo-runtime/g5/inputs/runtime-app.dsn",
     "recovery": "/Users/gogo-runtime/g5/inputs/runtime-recovery.dsn",
     "verifier": "/Users/gogo-runtime/g5/inputs/runtime-verifier.dsn",
+    "verification": "/Users/gogo-runtime/g5/inputs/runtime-verification.dsn",
     "doctor": "/Users/gogo-runtime/g5/inputs/runtime-doctor.dsn"
   },
   "custody": {

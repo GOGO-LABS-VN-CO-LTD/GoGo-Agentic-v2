@@ -98,10 +98,10 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
     }
   }
   t.diagnostic(`commission.json, doctor.json, pilot.json, owner-claims.json, worker-claims.json policyDigest=${policyDigest}`);
-  const { app, doctor: doctorDsn, control, recovery, provision } = chosen.database;
+  const { app, doctor: doctorDsn, control, recovery, provision, verification } = chosen.database;
   assert.deepEqual(commission.database, chosen.database);
   assert.deepEqual(doctor.database, { app, doctor: doctorDsn });
-  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery, provision });
+  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery, provision, verification });
   for (const [store, version] of [['persistence', '1.19'], ['visibility', '1.14']] as const) {
     assert.deepEqual(commission.temporal[store], { version, passwordFile: chosen.temporal[store].passwordFile });
     assert.deepEqual(doctor.temporal[store], { version, probePasswordFile: chosen.temporal[store].probePasswordFile });
@@ -271,7 +271,7 @@ void test('the explicit Telegram policy profile changes only Goal status and que
   await authorize(v3, status, 'grant_invalid_or_expired', { hasGrant: false });
 });
 
-void test('the generated pilot policy authorizes Owner revocation of both builder grants', async t => {
+void test('Owner can revoke builder grants and the verifier grant in the revoke fixture', async t => {
   const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-revoke-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const input = join(root, 'decisions.json');
@@ -297,13 +297,15 @@ void test('the generated pilot policy authorizes Owner revocation of both builde
     revocation: { grantor: subject, grantorActive: true },
   };
 
-  for (const [kind, resourceId] of [['agent', chosen.dispatch.agentId], ['repository', hash]] as const) {
+  for (const [kind, resourceId] of [['agent', chosen.dispatch.agentId], ['repository', hash], ['task', 'g5-proof']] as const) {
     await t.test(kind, () => {
+      const rolePolicy = kind === 'task' ? pilotReplanFixturePolicy(pilot.rolePolicy, true) : pilot.rolePolicy;
       const commandId = `revoke-${kind}`;
       const decision = decide(context, {
         version: 1, operation: 'grant.revoke', resource: { kind, scope: pilot.scope, resourceId },
         purpose: 'access-control', correlationId: commandId,
-      }, authority, { kind: 'policy_mutation', commandId });
+      }, { ...authority, rolePolicy, epoch: { ...authority.epoch, rolePolicyDigest: rolePolicyDigest(rolePolicy) } },
+      { kind: 'policy_mutation', commandId });
       assert.equal(decision.outcome, 'allow', decision.code);
     });
   }
@@ -470,12 +472,13 @@ void test('invalid operator decisions fail before creating the output directory'
   const input = join(root, 'decisions.json');
   const destination = join(root, 'generated');
   const chosen = decisions(root);
-  for (const [dispatch, field] of [
-    [{ ...chosen.dispatch, baseSha: undefined }, 'dispatch.baseSha'],
-    [{ ...chosen.dispatch, grantExpiresAt: chosen.dispatch.createdAt }, 'dispatch.grantExpiresAt'],
-    [{ ...chosen.dispatch, grantExpiresAt: '2026-12-05T00:00:01Z' }, 'dispatch.grantExpiresAt'],
+  for (const [overrides, field] of [
+    [{ dispatch: { ...chosen.dispatch, baseSha: undefined } }, 'dispatch.baseSha'],
+    [{ dispatch: { ...chosen.dispatch, grantExpiresAt: chosen.dispatch.createdAt } }, 'dispatch.grantExpiresAt'],
+    [{ dispatch: { ...chosen.dispatch, grantExpiresAt: '2026-12-05T00:00:01Z' } }, 'dispatch.grantExpiresAt'],
+    [{ database: { ...chosen.database, verification: undefined } }, 'database.verification'],
   ] as const) {
-    await writeFile(input, JSON.stringify({ ...chosen, dispatch }));
+    await writeFile(input, JSON.stringify({ ...chosen, ...overrides }));
     const result = generate(input, destination);
     assert.equal(result.status, 1);
     assert.ok(result.stderr.includes(field), result.stderr);

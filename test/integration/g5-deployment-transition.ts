@@ -69,7 +69,7 @@ export async function resignTransitionIdentities(source: PilotConfig, policyDige
   return { owner: await identity('owner', ownerKey), worker: await identity('worker', workerKey) };
 }
 
-type TransitionFixture = {
+export type TransitionFixture = {
   source: PilotConfig;
   target: PilotConfig;
   admin: ConnectionPool;
@@ -296,6 +296,7 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
     && row.principal_id === target.identities.worker.subject.principalId
     ? { ...row, purposes: [...memberFields.parse(row).purposes, 'metering'] } : row));
   const bound = await configCli(target, 'prepare', '--bind-legacy');
+  t.diagnostic('prepare --bind-legacy committed before reissue using the live goal.create/planning grant');
   assert.partialDeepStrictEqual(bound, { goalId: claims.goalId, logicalRunId, legacyPilotRunId: claims.runId,
     createReceipt: baseline.receipt[0]?.body, planDigest: claims.planDigest });
   assert.deepEqual(await configCli(target, 'prepare', '--bind-legacy'), bound);

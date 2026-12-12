@@ -8,12 +8,13 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 211,
+      "minimum": 212,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
         "#415/A-04 authenticated pre-start readback controls critic retirement",
         "#441/A-03 transition receipt writes require the pilot provision login",
-        "#450/A-02 pre-plan close SQL requires the pilot control login"
+        "#450/A-02 pre-plan close SQL requires the pilot control login",
+        "#454/A-01 caller grant receipts require the pilot provision login"
       ]
     },
     {
@@ -60,7 +61,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 28,
+      "minimum": 30,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -80,6 +81,8 @@
         "#374 G5 prepare grants a fresh turn to an old Goal",
         "#441 Owner transition preserves and completes the original pilot RUN",
         "#441 Owner transition rejects drift and serializes receipt commits",
+        "#454 expired Owner callers renew three roots and admit the original RUN successor",
+        "#454 Owner caller proof rejects drift and concurrent retries share one receipt",
         "#443 G5 publish denies a revoked verifier until the same tuple is signed again",
         "#443 G5 publish denies an expired verifier until the same tuple is signed again",
         "#450 pre-plan close rejects invalid Owner proof and Temporal lineage",

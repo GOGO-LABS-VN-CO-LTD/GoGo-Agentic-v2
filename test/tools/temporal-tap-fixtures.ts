@@ -21,6 +21,8 @@ export const dispatchPlannerNames = [
   '#374 G5 prepare grants a fresh turn to an old Goal',
   '#441 Owner transition preserves and completes the original pilot RUN',
   '#441 Owner transition rejects drift and serializes receipt commits',
+  '#454 expired Owner callers renew three roots and admit the original RUN successor',
+  '#454 Owner caller proof rejects drift and concurrent retries share one receipt',
   '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
   '#443 G5 publish denies an expired verifier until the same tuple is signed again',
   '#450 pre-plan close rejects invalid Owner proof and Temporal lineage',

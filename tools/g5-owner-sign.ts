@@ -4,6 +4,7 @@ import { link, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/prom
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
+import { CallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../src/contracts/caller-grant-reissue.ts';
 import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes } from '../src/contracts/deployment-transition.ts';
 import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
@@ -88,8 +89,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'reissue-caller-grants'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|reissue-caller-grants> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -125,6 +126,16 @@ async function main(args: string[]) {
     const claims = PreplanGoalCloseClaimsSchema.parse(JSON.parse(input.toString('utf8')));
     if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
     const bytes = preplanGoalCloseBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'reissue-caller-grants') {
+    const claims = CallerGrantReissueClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    if (Date.parse(claims.issuedAt) > Date.now() || Date.parse(claims.expiresAt) <= Date.now()
+        || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
+    const bytes = callerGrantReissueBytes(claims);
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

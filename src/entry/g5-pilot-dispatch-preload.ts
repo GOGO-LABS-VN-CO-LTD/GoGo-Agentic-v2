@@ -5,11 +5,10 @@ import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, planDigest, sha256 } from '../contracts/digests.ts';
-import { PlanVersionSchema, ReplanDecisionSchema } from '../contracts/domain.ts';
-import { ReplanCompletionSchema, ReplanEvidenceSchema } from '../contracts/replan.ts';
-import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
+import { ReplanCompletionSchema } from '../contracts/replan.ts';
+import { GrantRefSchema } from '../contracts/expansion.ts';
 import { githubToken } from '../contracts/github.ts';
-import { digest, EvidenceRefSchema, id, PlanPathSchema, sameGoal, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
+import { digest, EvidenceRefSchema, PlanPathSchema, sameGoal, samePlan, sameSubject } from '../contracts/scope.ts';
 import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
 import { CompletionReadback, requireReplanReconciliation } from '../persistence/replan.ts';
@@ -19,6 +18,7 @@ import { scopeKey, transaction, withConnection } from '../persistence/postgres.t
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
 import { relayPilotCritiqueNotices } from './g5-pilot-critique.ts';
+import { PilotCustodyPlanSchema } from './g5-pilot-custody.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
 import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
 import { configurePilotDispatch, permitted, pilotPlanningServices, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
@@ -41,35 +41,18 @@ export const g5ReadTokenBundle = z.strictObject({
   }),
 });
 
-const custodyPlan = z.strictObject({
-  environmentId: id, policyDigest: digest, path: PlanPathSchema, planDigest: digest,
-  memberships: z.array(z.strictObject({
-    name: z.enum(['owner', 'worker']), role: z.enum(['owner', 'service']), subject: SubjectSchema,
-    epoch: revision, purposes: z.array(id), privileges: z.array(id),
-  })),
-  grants: z.record(z.string(), GrantSchema.refine(grant => grant.kind === 'direct')),
-  baseReviewer: z.strictObject({ subject: SubjectSchema, publicKey: z.string().max(512) }).optional(),
-  replans: z.array(z.strictObject({
-    decision: ReplanDecisionSchema,
-    evidence: ReplanEvidenceSchema.array().min(1),
-    candidate: PlanVersionSchema.optional(),
-    completions: z.array(z.strictObject({ proof: ReplanCompletionSchema, receipt: EvidenceRefSchema, readback: CompletionReadback })).max(128).optional(),
-    baseReviewSignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
-  })).max(8).optional(),
-});
-
 async function custodyGrants(host: PilotCustodyHost) {
   const file = process.env.G5_APPROVED_CUSTODY_PLAN;
   requirePilot(file && isAbsolute(file) && await realpath(file) === file && inside(host.tenantRoot, file)
     && !inside(host.worktreeRoot, file), 'grant_lookup');
-  const { planDigest: checksum, ...proposal } = custodyPlan.parse(JSON.parse((await privateBytes(file)).toString('utf8')));
+  const { planDigest: checksum, ...proposal } = PilotCustodyPlanSchema.parse(JSON.parse((await privateBytes(file)).toString('utf8')));
   requirePilot(checksum === process.env.G5_APPROVED_CUSTODY_DIGEST && checksum === canonicalDigest(proposal)
     && proposal.environmentId === host.environmentId && proposal.policyDigest === host.policyDigest
     && samePlan(proposal.path, host.plan), 'grant_lookup');
   return proposal;
 }
 
-function grantLookup(grants: z.infer<typeof custodyPlan>['grants']): IngressPolicy['grant'] {
+function grantLookup(grants: z.infer<typeof PilotCustodyPlanSchema>['grants']): IngressPolicy['grant'] {
   return (context, { operation, resource }) => {
     const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
       : operation === 'evidence.export' ? grants.ownerEvidenceExport : undefined;

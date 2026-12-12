@@ -506,6 +506,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.deepEqual(rows, [{ old_entry_removed: true, app_attests: false, provision_attests: true,
       app_reads_key: false, provision_reads_key: false }]);
   });
+  await t.test('#454/A-01 caller grant receipts require the pilot provision login', async () => {
+    const insert = (sql: Sql) => sql.query(`INSERT INTO v2.caller_grant_reissue_receipts
+      (environment_id,nonce,scope_id,goal_id,transition_receipt_id,proof_digest,predecessor_control,predecessor_read,body)
+      VALUES ('dev-fixture','unauthorized','organization|pilot|work|product','goal',$1,$2,'control','read','{}')`,
+    ['a'.repeat(64), 'b'.repeat(64)]);
+    await assert.rejects(withConnection(app, insert), { code: '42501' });
+    await assert.rejects(provision(admin, async sql => { await insert(sql); }), { code: '42501' });
+    await assert.rejects(withConnection(runtimeAdmin, insert), { code: '42501' });
+    assert.equal(await withConnection(admin, async sql =>
+      (await sql.query('SELECT 1 FROM v2.caller_grant_reissue_receipts')).rowCount), 0);
+  });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));

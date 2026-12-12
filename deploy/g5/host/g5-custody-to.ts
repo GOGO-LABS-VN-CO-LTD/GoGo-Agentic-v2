@@ -1,0 +1,131 @@
+import { constants } from 'node:fs';
+import { link, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import {
+  callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, matchesCallerGrant,
+} from '../../../src/contracts/caller-grant-reissue.ts';
+import { canonicalDigest, sha256 } from '../../../src/contracts/digests.ts';
+import { rolePolicyDigest } from '../../../src/contracts/policy.ts';
+import { digest, samePlan, sameSubject } from '../../../src/contracts/scope.ts';
+import { g5PilotEnvironment } from '../../../src/entry/g5-attempt-contracts.ts';
+import { PilotCustodyPlanSchema } from '../../../src/entry/g5-pilot-custody.ts';
+import { pilotPlanPath } from '../../../tools/g5-pilot-dispatch.ts';
+import { configSchema } from '../../../tools/g5-pilot.ts';
+
+const maxFileSize = 256 * 1024;
+const operations = ['goal.control.owner', 'goal.read'] as const;
+
+function requireCustody(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new Error(reason);
+}
+
+function inside(root: string, path: string) {
+  const delta = relative(root, path);
+  return delta !== '..' && !delta.startsWith('..' + sep) && !isAbsolute(delta);
+}
+
+async function privateJson(path: string, installed = false) {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    requireCustody(info.isFile() && info.uid === process.getuid?.() && info.nlink === 1 && info.size <= maxFileSize
+      && (installed ? (info.mode & 0o7777) === 0o600 : [0o400, 0o600].includes(info.mode & 0o7777)), 'custody_file');
+    return JSON.parse(await handle.readFile('utf8')) as unknown;
+  } finally { await handle.close(); }
+}
+
+async function installPlan(path: string, bytes: string) {
+  const parent = dirname(path);
+  const directory = await mkdtemp(join(parent, '.custody-to-'));
+  try {
+    const temporary = join(directory, 'plan.json');
+    const file = await open(temporary, 'wx', 0o600);
+    try {
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally { await file.close(); }
+    try { await link(temporary, path); }
+    catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
+  const directoryHandle = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+}
+
+function shellValue(value: string) {
+  return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+}
+
+async function main(args: string[]) {
+  const [mode, configFile, fromPath, pinnedFrom, receiptFile, approvedTo] = args;
+  if (mode === 'review' && args.length === 2 && configFile) {
+    const { planDigest, ...proposal } = PilotCustodyPlanSchema.parse(await privateJson(configFile));
+    requireCustody(proposal.environmentId === g5PilotEnvironment && canonicalDigest(proposal) === planDigest, 'custody_review_digest');
+    console.error(JSON.stringify({ ...proposal, planDigest }, null, 2));
+    const input = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      requireCustody(await input.question('Enter the full reviewed planDigest: ') === planDigest, 'custody_owner_digest');
+    } finally { input.close(); }
+    console.log(planDigest);
+    return;
+  }
+  requireCustody(configFile && fromPath && pinnedFrom && receiptFile
+    && ((mode === 'propose' && args.length === 5) || (mode === 'install' && args.length === 6 && digest.safeParse(approvedTo).success))
+    && digest.safeParse(pinnedFrom).success, 'custody_to_usage');
+  const config = configSchema.parse(await privateJson(configFile));
+  const settings = config.dispatch;
+  requireCustody(settings && config.environmentId === g5PilotEnvironment
+    && rolePolicyDigest(config.rolePolicy) === config.policyDigest, 'custody_to_config');
+  const path = pilotPlanPath(config, settings.runId);
+  requireCustody(isAbsolute(fromPath) && inside(settings.tenantRoot, fromPath) && !inside(settings.worktreeRoot, fromPath)
+    && await realpath(fromPath) === fromPath, 'custody_from_path');
+  const { planDigest: checksum, ...from } = PilotCustodyPlanSchema.parse(await privateJson(fromPath));
+  requireCustody(checksum === pinnedFrom && canonicalDigest(from) === pinnedFrom && from.environmentId === config.environmentId
+    && samePlan(from.path, path) && from.policyDigest !== config.policyDigest, 'custody_from_binding');
+
+  const receipt = CallerGrantReissueReceiptSchema.parse(await privateJson(receiptFile));
+  const { claims } = receipt;
+  requireCustody(sha256(callerGrantReissueBytes(claims)) === receipt.proofDigest
+    && claims.environmentId === config.environmentId && samePlan(claims.path, path) && claims.runId === settings.runId
+    && sameSubject(claims.owner, config.identities.owner.subject) && claims.ownerEpoch === config.identities.owner.epoch
+    && receipt.fromPolicyDigest === from.policyDigest && claims.policyDigest === config.policyDigest, 'custody_receipt_binding');
+  const grants = { ...from.grants };
+  for (const operation of operations) {
+    const predecessor = from.grants[operation];
+    const successor = receipt.grants[operation];
+    requireCustody(predecessor?.kind === 'direct'
+      && canonicalDigest(callerGrantRef(predecessor)) === canonicalDigest(claims.predecessors[operation])
+      && matchesCallerGrant(predecessor, claims, operation) && matchesCallerGrant(successor, claims, operation)
+      && successor.grantId !== predecessor.grantId && successor.revision === 1 && successor.revokeEpoch === 0
+      && successor.policyVersion === config.rolePolicy.policyId && successor.issuedAt === receipt.committedAt
+      && successor.expiresAt === claims.expiresAt
+      && canonicalDigest(callerGrantRef(successor)) === canonicalDigest(receipt.successors[operation]), 'custody_receipt_grant');
+    grants[operation] = successor;
+  }
+  const proposal = { ...from, policyDigest: claims.policyDigest, grants };
+  const proposalDigest = canonicalDigest(proposal);
+  const document = { ...proposal, planDigest: proposalDigest };
+  if (mode === 'propose') {
+    console.log(JSON.stringify(document, null, 2));
+    return;
+  }
+  requireCustody(proposalDigest === approvedTo, 'custody_owner_digest');
+  const destination = join(dirname(fromPath), 'plan-to-' + claims.policyDigest + '.json');
+  requireCustody(destination !== fromPath && !inside(settings.worktreeRoot, destination), 'custody_destination');
+  const bytes = JSON.stringify(document) + '\n';
+  requireCustody(Buffer.byteLength(bytes) <= maxFileSize, 'custody_size');
+  await installPlan(destination, bytes);
+  requireCustody(await realpath(destination) === destination && canonicalDigest(await privateJson(destination, true)) === canonicalDigest(document),
+    'custody_destination_conflict');
+  console.log('export G5_APPROVED_CUSTODY_PLAN=' + shellValue(destination));
+  console.log('export G5_APPROVED_CUSTODY_DIGEST=' + shellValue(proposalDigest));
+}
+
+try { await main(process.argv.slice(2)); }
+catch (error) {
+  const reason = error instanceof Error && /^custody_[a-z_]+$/u.test(error.message) ? error.message : 'custody_to_failed';
+  console.error('BLOCKED ' + reason);
+  process.exitCode = 1;
+}

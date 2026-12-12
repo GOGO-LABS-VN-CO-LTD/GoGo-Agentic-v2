@@ -17,7 +17,7 @@ import { temporalSchema } from './g5-pilot-temporal.ts';
 
 const logins = {
   bootstrap: undefined, migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
-  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
+  app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 type DsnName = keyof typeof logins;
 const dsnNames = Object.keys(logins) as DsnName[];

@@ -354,7 +354,8 @@ const recovery079Migrations = [...recovery078Migrations, '0079_g5_verification_r
 const recovery080Migrations = [...recovery079Migrations, '0080_g5_publish_rebase.sql'] as const;
 const recovery081Migrations = [...recovery080Migrations, '0081_g5_publish_verification.sql'] as const;
 const recovery082Migrations = [...recovery081Migrations, '0082_g5_pilot_root_grants.sql'] as const;
-export const migrations = [...recovery082Migrations, '0083_deployment_transition.sql'] as const;
+const recovery083Migrations = [...recovery082Migrations, '0083_deployment_transition.sql'] as const;
+export const migrations = [...recovery083Migrations, '0084_g5_verifier_authority.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -578,6 +579,8 @@ const recovery081Manifest = new Map([...recovery080Manifest,
   ['0081_g5_publish_verification.sql', 'cb0cc22bb70c001d4e70e998e56d7b2e0f6960097635396e5bbcfd0e812800c2']]);
 const recovery082Manifest = new Map([...recovery081Manifest,
   ['0082_g5_pilot_root_grants.sql', 'a5ebfd836326b518f805d8247f36d43248ea700364d98184f5662f42461b5ffe']]);
+const recovery083Manifest = new Map([...recovery082Manifest,
+  ['0083_deployment_transition.sql', 'cfe7b0ebb7d02a2b6651419a3f664d33da660d68690ccff6517fcfaf718fae20']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -624,8 +627,9 @@ const registryRecoveryCuts = {
   'recovery/080': { names: recovery080Migrations, manifest: recovery080Manifest, failure: 'recovery_080' },
   'recovery/081': { names: recovery081Migrations, manifest: recovery081Manifest, failure: 'recovery_081' },
   'recovery/082': { names: recovery082Migrations, manifest: recovery082Manifest, failure: 'recovery_082' },
-  'recovery/083': { names: migrations, manifest: new Map([...recovery082Manifest,
-    ['0083_deployment_transition.sql', 'cfe7b0ebb7d02a2b6651419a3f664d33da660d68690ccff6517fcfaf718fae20']]), failure: 'recovery_083' },
+  'recovery/083': { names: recovery083Migrations, manifest: recovery083Manifest, failure: 'recovery_083' },
+  'recovery/084': { names: migrations, manifest: new Map([...recovery083Manifest,
+    ['0084_g5_verifier_authority.sql', '8053c374b3adda8b2d2adf31d91b5289bd250615aa8a093274af4a530e70521a']]), failure: 'recovery_084' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

@@ -30,7 +30,7 @@ import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { verifyPilotPlanningCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
-import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
@@ -103,6 +103,7 @@ export type Host = {
   journal: FileDenialJournal;
   observer: ConnectionPool;
   provision?(this: void): Promise<ConnectionPool>;
+  verification?(): Promise<ConnectionPool>;
 };
 
 const commandRead = { purpose: 'command', action: 'read' } as const;
@@ -153,16 +154,19 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   if (verb === 'record-verification') {
     const verifier = await host.resolve('owner');
     const reader = await host.resolve('worker');
-    requirePilot(host.provision && reviewId, 'verification_input');
-    const provision = host.provision;
+    requirePilot(host.verification && reviewId, 'verification_input');
     const input: unknown = JSON.parse(await readFile(reviewId, 'utf8'));
-    const key = await withConnection(await host.control(), sql => readG5OwnerKey(sql, config.environmentId));
-    return reader.broker.transactions.run(reader.context, executionRead, sql => ingestPilotVerification(input,
-      config.environmentId, config.policyDigest, goalPath, verifier.context.principal.subject, key, sql, async work =>
-        withConnection(await provision(), connection => transaction(connection, async tx => {
-          await tx.query('SET LOCAL ROLE v2_provision');
-          await work(tx);
-        }))));
+    const broker = new ConnectionBroker(await host.verification(), host.journal, false, config);
+    return broker.run(reader.context, executionRead, async sql => {
+      const key = await readG5OwnerKey(sql, config.environmentId);
+      return ingestPilotVerification(input, config.environmentId, config.policyDigest, goalPath,
+        verifier.context.principal.subject, key, sql);
+    }).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === '23505' && error.message === 'verification_conflict') {
+        throw new PilotBlocked(error.message, { cause: error });
+      }
+      throw error;
+    });
   }
   let signedApproval: { reviewId: string; planDigest: string; expiresAt: string } | undefined;
   // The internal adoption reader persists remote evidence before the Owner makes a decision.

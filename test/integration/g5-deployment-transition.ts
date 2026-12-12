@@ -43,7 +43,7 @@ export async function restoreTransitionDatabase(admin: ConnectionPool, source: P
     await sql.query(`REVOKE CONNECT, TEMPORARY ON DATABASE transition_clone FROM PUBLIC;
       GRANT CREATE ON DATABASE transition_clone TO v2_owner;
       GRANT CONNECT ON DATABASE transition_clone TO
-        g5_migrate,g5_provision,g5_control,g5_exec_app,g5_recovery,g5_inventory_verifier,g5_doctor`);
+        g5_migrate,g5_provision,g5_control,g5_exec_app,g5_recovery,g5_inventory_verifier,g5_doctor,g5_check_ingest`);
   });
   const database: PilotConfig['database'] = { app: '', doctor: '' };
   for (const [use, path] of Object.entries(source.database) as [keyof PilotConfig['database'], string][]) {

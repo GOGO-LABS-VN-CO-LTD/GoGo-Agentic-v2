@@ -4,7 +4,7 @@ import { preplanCase, preplanOptions } from './g5-preplan-close.ts';
 
 void test('#450 pre-plan cancel waits for a slow worker with an expired grant', preplanOptions, t => preplanCase(t, async fixture => {
   const target = await fixture.withWorker(() => fixture.create('old-pilot-slow-close', true, {}));
-  await target.assertClosed(() => target.closeWithDelayedPoll(3_500));
+  await target.assertClosed(() => target.closeWithDelayedPoll({ releaseAfterMs: 3_500 }));
 }));
 
 void test('#450 pre-plan cancel times out when the worker never polls', preplanOptions, t => preplanCase(t, async fixture => {
@@ -12,7 +12,11 @@ void test('#450 pre-plan cancel times out when the worker never polls', preplanO
   const head = await target.head();
   const events = await target.events();
   const original = await target.original();
-  await assert.rejects(target.closeWithDelayedPoll(), { code: 1, stderr: /^BLOCKED query_timeout$/mu });
+  await assert.rejects(target.closeWithDelayedPoll({
+    onDenial: elapsed => {
+      assert.ok(elapsed >= 29_000 && elapsed <= 37_000, `expected denial near the 30 s readiness deadline, got ${elapsed} ms`);
+    },
+  }), { code: 1, stderr: /^BLOCKED query_timeout$/mu });
   assert.deepEqual(await target.head(), head);
   assert.deepEqual(await target.events(), events);
   assert.deepEqual(events.map(event => event.workflow_control), [{ kind: 'create' }]);

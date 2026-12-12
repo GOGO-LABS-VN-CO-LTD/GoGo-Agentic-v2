@@ -25,8 +25,8 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
     [keys[0], goalId, 'invocation-' + kind, { scope: path.scope, invocationId: 'invocation-' + kind, billingAccountId: 'pilot' }]);
     if (kind === 'snapshot') {
       const initial = await target.head();
-      const probe = await fixture.files.file('stale-locked-snapshot.json', JSON.stringify({ mismatchAt: 2 }));
-      await assert.rejects(target.launch(undefined, undefined, probe), { code: 1, stderr: /^BLOCKED snapshot_mismatch$/mu });
+      await assert.rejects(target.closeWithDelayedPoll({ releaseAfterMs: 3_500, mismatchUnderLock: true }),
+        { code: 1, stderr: /^BLOCKED snapshot_mismatch$/mu });
       assert.deepEqual(await target.head(), initial);
       assert.equal((await target.events()).length, 1);
       assert.deepEqual(await target.issuances(), []);

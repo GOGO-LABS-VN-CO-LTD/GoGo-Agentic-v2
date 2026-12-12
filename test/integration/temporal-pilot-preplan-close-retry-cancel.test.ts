@@ -16,12 +16,20 @@ void test('#450 retry resumes a committed cancel before projection', preplanOpti
     initialIssuance = await target.assertIssuance();
     await target.assertReplacementDenied(other.path);
   });
-  // Drain the already committed cancel, then restart the CLI from a durable cancelling head.
-  await fixture.withWorker(() => eventually(t.signal, async () => (await target.head()).workflow_sequence === 2 ? true : undefined));
-  assert.partialDeepStrictEqual(await target.head(), { sequence: 2, workflow_sequence: 2, workflow_phase: 'cancelling' });
-  await target.assertClosed(() => target.closeWithDelayedPoll(3_500));
+  assert.partialDeepStrictEqual(await target.head(), { sequence: 2, workflow_sequence: 1, workflow_phase: 'intake' });
+  await target.assertClosed();
   assert.deepEqual(await target.assertIssuance(), initialIssuance);
   assert.deepEqual((await target.events())[1], cancel);
+
+  const projected = await fixture.withWorker(() => fixture.create('old-pilot-retry-projected-cancel', true, {}));
+  await projected.interrupt(2, false, async () => {
+    assert.partialDeepStrictEqual(await projected.head(), { sequence: 2, workflow_sequence: 1, workflow_phase: 'intake' });
+  });
+  await fixture.withWorker(() => eventually(t.signal, async () => (await projected.head()).workflow_sequence === 2 ? true : undefined));
+  assert.partialDeepStrictEqual(await projected.head(), { sequence: 2, workflow_sequence: 2, workflow_phase: 'cancelling' });
+  const projectedIssuance = await projected.assertIssuance();
+  await projected.assertClosed(() => projected.closeWithDelayedPoll({ releaseAfterMs: 3_500 }));
+  assert.deepEqual(await projected.assertIssuance(), projectedIssuance);
 
   const expiring = await fixture.withWorker(() => fixture.create('old-pilot-close-expiry', true, { proofTtlMs: 30_000 }));
   await expiring.interrupt(2, false, async () => {

@@ -1,7 +1,8 @@
 import { verify } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { status as grpcStatus } from '@grpc/grpc-js';
-import { Client, Connection, isGrpcServiceError, ServiceError, WorkflowClient } from '@temporalio/client';
+import { Client, Connection, isGrpcServiceError, QueryRejectedError, ServiceError, WorkflowClient } from '@temporalio/client';
+import proto from '@temporalio/proto';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { GrantRefSchema } from '../src/contracts/expansion.ts';
 import { EventSchema } from '../src/contracts/domain.ts';
@@ -262,20 +263,30 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
           const deadline = Date.now() + 35_000;
           for (;;) {
             const { head: current } = await observe();
-            const execution = await describe();
-            if (execution.status.name === 'COMPLETED') {
-              const { head: completed } = await observe();
-              requirePilot(completed.workflow_sequence === 3, 'preplan_close_projection');
-              return;
-            }
+            let execution = await describe();
             let wait = 150;
-            if (current.sequence === 2 && current.workflow_sequence === 2) {
-              if (await readyToFinish(execution, current.workflow_token, true)) await submit(finishCommand);
+            if (execution.status.name === 'RUNNING' && current.sequence === 2 && current.workflow_sequence === 2) {
+              const ready = await readyToFinish(execution, current.workflow_token, true).catch(async (error: unknown) => {
+                const cause = error instanceof PilotBlocked ? error.cause : undefined;
+                if (!(cause instanceof QueryRejectedError)
+                    || cause.status !== proto.temporal.api.enums.v1.WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED) throw error;
+                // Another closer may have finished between Describe and the NOT_OPEN query.
+                const completed = await describe();
+                requirePilot(completed.status.name === 'COMPLETED' && completed.runId === execution.runId, 'preplan_close_lineage');
+                return completed;
+              });
+              if (typeof ready !== 'boolean') execution = ready;
+              else if (ready) await submit(finishCommand);
               else if (readinessDeadline !== undefined) {
                 const remaining = readinessDeadline - Date.now();
                 requirePilot(remaining > 0, 'query_timeout');
                 wait = Math.min(wait, remaining);
               }
+            }
+            if (execution.status.name === 'COMPLETED') {
+              const { head: completed } = await observe();
+              requirePilot(completed.workflow_sequence === 3, 'preplan_close_projection');
+              return;
             }
             requirePilot(Date.now() < deadline, 'preplan_close_pending');
             await delay(wait);

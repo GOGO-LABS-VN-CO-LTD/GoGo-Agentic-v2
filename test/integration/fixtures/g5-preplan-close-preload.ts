@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
@@ -20,26 +21,39 @@ if (isMainThread) {
     const { WorkflowClient } = await import('@temporalio/client');
     const { Worker } = await import('@temporalio/worker');
     const { STATE_QUERY } = await import('../../../src/temporal/workflows/protocol.ts');
-    const { reached, release, mismatchAt } = JSON.parse(await readFile(queryFixture, 'utf8')) as {
-      reached?: string; release?: string; mismatchAt?: number;
+    const { reached, release, mismatchUnderLock } = JSON.parse(await readFile(queryFixture, 'utf8')) as {
+      reached?: string; release?: string; mismatchUnderLock?: boolean;
     };
+    const cancelCommand = new AsyncLocalStorage<boolean>();
+    if (mismatchUnderLock) {
+      const { Commands, CommandSchema, workflowKey } = await import('../../../src/persistence/commands.ts');
+      const execute = Object.getOwnPropertyDescriptor(Commands.prototype, 'execute')?.value as InstanceType<typeof Commands>['execute'];
+      Commands.prototype.execute = async function (context, input, environmentId) {
+        const command = CommandSchema.parse(input);
+        if (environmentId && command.kind === 'goal_control' && command.control.kind === 'cancel'
+            && workflowKey(environmentId, command.path) === G5_TEST_PREPLAN_GOAL) {
+          return cancelCommand.run(true, () => execute.call(this, context, input, environmentId));
+        }
+        return execute.call(this, context, input, environmentId);
+      };
+    }
     const prototype = WorkflowClient.prototype as unknown as {
       _queryWorkflowHandler: (input: import('@temporalio/client').WorkflowQueryInput) => Promise<unknown>;
     };
     const query = prototype._queryWorkflowHandler;
-    let attempts = 0;
+    let marked = false;
     prototype._queryWorkflowHandler = async function (input) {
       if (input.queryType !== STATE_QUERY || input.workflowExecution.workflowId !== 'goal-' + G5_TEST_PREPLAN_GOAL) {
         return query.call(this, input);
       }
-      const attempt = ++attempts;
-      if (attempt === 1 && reached) {
+      if (!marked && reached) {
+        marked = true;
         await writeFile(reached + '.tmp', JSON.stringify({ at: Date.now(), runId: input.workflowExecution.runId }), { mode: 0o600 });
         await rename(reached + '.tmp', reached);
       }
       const result = await query.call(this, input);
-      // Simulate a stale reply from before the create projection after the real query succeeds.
-      if (attempt === mismatchAt) {
+      // The cancel command queries Temporal only from its guard under the Goal lock.
+      if (cancelCommand.getStore()) {
         return { ...(result as object), cursor: { sequence: 0, token: null } };
       }
       return result;

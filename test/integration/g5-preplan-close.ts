@@ -212,10 +212,12 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
         G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_QUERY: queryFixture, G5_TEST_PREPLAN_GOAL: goal },
     });
     const close = async (input?: string) => JSON.parse((await launch(input)).stdout) as unknown;
-    const closeWithDelayedPoll = async (releaseAfterMs?: number) => {
+    const closeWithDelayedPoll = async ({ releaseAfterMs, mismatchUnderLock, onDenial }: {
+      releaseAfterMs?: number; mismatchUnderLock?: boolean; onDenial?: (elapsedMs: number) => void;
+    }) => {
       const reached = join(files.directory, runId + '.query-reached');
       const release = join(files.directory, runId + '.poll-release');
-      const queryFixture = await files.file(runId + '.query.json', JSON.stringify({ reached, release }));
+      const queryFixture = await files.file(runId + '.query.json', JSON.stringify({ reached, release, mismatchUnderLock }));
       const run = launch(undefined, undefined, queryFixture);
       const outcome = run.then(value => ({ value, at: Date.now() }), (error: unknown) => ({ error, at: Date.now() }));
       let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -238,7 +240,10 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
         const result = await outcome;
         const elapsed = result.at - first.at;
         t.diagnostic(`${runId}: close CLI elapsed ${elapsed} ms from its first goalState query`);
-        if ('error' in result) throw result.error;
+        if ('error' in result) {
+          onDenial?.(elapsed);
+          throw result.error;
+        }
         if (releaseAfterMs !== undefined) assert.ok(elapsed >= releaseAfterMs, 'CLI exited before the workflow poll was released');
         return JSON.parse(result.value.stdout) as unknown;
       } finally {

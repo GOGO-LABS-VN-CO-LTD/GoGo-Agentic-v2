@@ -136,6 +136,12 @@ void test('#384 workflow threads can start with the interrupted-finalize preload
   assert.deepEqual(await once(worker, 'exit'), [0]);
 });
 
+void test('#450 workflow threads can start with the pre-plan close preload', async () => {
+  const worker = new Worker(new URL('data:text/javascript,0'), {
+    execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preplan-close-preload.ts'] });
+  assert.deepEqual(await once(worker, 'exit'), [0]);
+});
+
 void test('#332 host wrapper refuses an exact-hash preload and a symlinked dependency outside the release', async t => {
   await mkdir('dist', { recursive: true });
   const internal = await mkdtemp(resolve('dist', 'g5-host-dependency-'));

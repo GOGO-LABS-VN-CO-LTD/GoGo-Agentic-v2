@@ -1,12 +1,10 @@
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
-import { GrantRefSchema } from '../../../src/contracts/expansion.ts';
-import { configurePilotDispatch } from '../../../src/entry/g5-pilot-dispatch-config.ts';
-import { Commands, CommandSchema, workflowKey } from '../../../src/persistence/commands.ts';
-import { GoalOrder } from '../../../src/temporal/store.ts';
 
 if (isMainThread) {
+  const { GrantRefSchema } = await import('../../../src/contracts/expansion.ts');
+  const { configurePilotDispatch } = await import('../../../src/entry/g5-pilot-dispatch-config.ts');
   const { G5_TEST_PREPLAN_GRANT, G5_TEST_PREPLAN_BARRIER, G5_TEST_PREPLAN_GOAL } = process.env;
   configurePilotDispatch({
     dispatch: () => Promise.reject(new Error('preplan_fixture_requires_lifecycle_only')),
@@ -22,7 +20,8 @@ if (isMainThread) {
       sequence: number; after: boolean; reached: string; release?: string;
     };
     if (release) {
-      const execute = Object.getOwnPropertyDescriptor(Commands.prototype, 'execute')?.value as Commands['execute'];
+      const { Commands, CommandSchema, workflowKey } = await import('../../../src/persistence/commands.ts');
+      const execute = Object.getOwnPropertyDescriptor(Commands.prototype, 'execute')?.value as InstanceType<typeof Commands>['execute'];
       Commands.prototype.execute = async function (context, input, environmentId) {
         const command = CommandSchema.parse(input);
         if (environmentId && command.kind === 'goal_control' && command.control.kind === 'finish_cancel'
@@ -34,7 +33,8 @@ if (isMainThread) {
         return execute.call(this, context, input, environmentId);
       };
     } else {
-      const commit = Object.getOwnPropertyDescriptor(GoalOrder.prototype, 'commit')?.value as GoalOrder['commit'];
+      const { GoalOrder } = await import('../../../src/temporal/store.ts');
+      const commit = Object.getOwnPropertyDescriptor(GoalOrder.prototype, 'commit')?.value as InstanceType<typeof GoalOrder>['commit'];
       GoalOrder.prototype.commit = async function (step) {
         if (step.ref.goal !== G5_TEST_PREPLAN_GOAL || step.pending.sequence !== sequence) return commit.call(this, step);
         if (after) await commit.call(this, step);

@@ -1,5 +1,5 @@
-import { constants } from 'node:fs';
-import { link, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { link, lstat, mkdtemp, open, readdir, realpath, rm, rmdir, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
@@ -25,17 +25,44 @@ function inside(root: string, path: string) {
   return delta !== '..' && !delta.startsWith('..' + sep) && !isAbsolute(delta);
 }
 
-async function privateJson(path: string, installed = false) {
+async function privateJson(path: string, installed = false, staged?: Stats) {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
-    requireCustody(info.isFile() && info.uid === process.getuid?.() && info.nlink === 1 && info.size <= maxFileSize
+    const links = staged ? info.dev === staged.dev && info.ino === staged.ino && info.nlink <= 2 : info.nlink === 1;
+    requireCustody(info.isFile() && info.uid === process.getuid?.() && links && info.size <= maxFileSize
       && (installed ? (info.mode & 0o7777) === 0o600 : [0o400, 0o600].includes(info.mode & 0o7777)), 'custody_file');
     return JSON.parse(await handle.readFile('utf8')) as unknown;
   } finally { await handle.close(); }
 }
 
-async function installPlan(path: string, bytes: string) {
+function isMissing(error: unknown) {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+async function recoverPlanLink(path: string, checksum: string) {
+  const published = await lstat(path);
+  if (!published.isFile() || published.nlink !== 2) return;
+  const parent = dirname(path);
+  for (const entry of await readdir(parent, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^\.custody-to-[a-zA-Z0-9]{6}$/u.test(entry.name)) continue;
+    const directory = join(parent, entry.name);
+    const staging = await lstat(directory).catch((error: unknown) => { if (!isMissing(error)) throw error; });
+    if (!staging || !staging.isDirectory() || staging.uid !== process.getuid?.() || (staging.mode & 0o7777) !== 0o700) continue;
+    const temporary = join(directory, 'plan.json');
+    const staged = await lstat(temporary).catch((error: unknown) => { if (!isMissing(error)) throw error; });
+    if (!staged || staged.dev !== published.dev || staged.ino !== published.ino) continue;
+    requireCustody(canonicalDigest(await privateJson(path, true, staged)) === checksum, 'custody_destination_conflict');
+    await unlink(temporary).catch((error: unknown) => { if (!isMissing(error)) throw error; });
+    await rmdir(directory).catch((error: unknown) => {
+      // Leave any unrelated staging contents in place.
+      if (!isMissing(error) && !(error instanceof Error && 'code' in error && error.code === 'ENOTEMPTY')) throw error;
+    });
+    return;
+  }
+}
+
+async function installPlan(path: string, bytes: string, checksum: string) {
   const parent = dirname(path);
   const directory = await mkdtemp(join(parent, '.custody-to-'));
   try {
@@ -48,6 +75,7 @@ async function installPlan(path: string, bytes: string) {
     try { await link(temporary, path); }
     catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+      await recoverPlanLink(path, checksum);
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
   const directoryHandle = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -116,8 +144,9 @@ async function main(args: string[]) {
   requireCustody(destination !== fromPath && !inside(settings.worktreeRoot, destination), 'custody_destination');
   const bytes = JSON.stringify(document) + '\n';
   requireCustody(Buffer.byteLength(bytes) <= maxFileSize, 'custody_size');
-  await installPlan(destination, bytes);
-  requireCustody(await realpath(destination) === destination && canonicalDigest(await privateJson(destination, true)) === canonicalDigest(document),
+  const checksumTo = canonicalDigest(document);
+  await installPlan(destination, bytes, checksumTo);
+  requireCustody(await realpath(destination) === destination && canonicalDigest(await privateJson(destination, true)) === checksumTo,
     'custody_destination_conflict');
   console.log('export G5_APPROVED_CUSTODY_PLAN=' + shellValue(destination));
   console.log('export G5_APPROVED_CUSTODY_DIGEST=' + shellValue(proposalDigest));

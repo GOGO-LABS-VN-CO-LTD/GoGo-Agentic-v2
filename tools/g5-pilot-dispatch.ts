@@ -1371,7 +1371,13 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const { head, plan: existing } = await read(owner!);
       requirePilot(!head.intake_digest, 'incomplete_goal_intake');
       const plan = requirePlan(existing);
-      const createReceipt = await commands.bindLegacyPilotRequest(owner!.context, goalPath, config.environmentId, settings.runId);
+      const createReceipt = await commands.bindLegacyPilotRequest(owner!.context, goalPath, config.environmentId, settings.runId)
+        .catch((error: unknown) => {
+          if (error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') {
+            throw new PilotBlocked('bind_legacy_goal_create grant_invalid_or_expired decision=' + error.decisionId, { cause: error });
+          }
+          throw error;
+        });
       return { ...info, goalId: path.goalId, logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
         legacyPilotRunId: settings.runId, createReceipt, planDigest: planDigest(plan), scopeEpoch: plan.scopeEpoch };
     }

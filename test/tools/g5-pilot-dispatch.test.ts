@@ -36,7 +36,7 @@ import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
-import { PolicyAdmin } from '../../src/persistence/policy.ts';
+import { PolicyAdmin, PolicyDenied } from '../../src/persistence/policy.ts';
 import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
@@ -1526,6 +1526,18 @@ void test('#379 prepare --bind-legacy returns the existing identity without a ne
   assert.equal(issue.mock.callCount(), 0);
   assert.equal(pilot.goals(), goals);
   assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#454 prepare --bind-legacy identifies a refused goal.create grant', async t => {
+  const pilot = fixture(t, 'ordered');
+  const decisionId = 'a'.repeat(64);
+  const denial = new PolicyDenied(decisionId, 'grant_invalid_or_expired');
+  const bind = t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.reject(denial));
+  await assert.rejects(pilot.bindLegacy(), {
+    message: 'bind_legacy_goal_create grant_invalid_or_expired decision=' + decisionId,
+    cause: denial,
+  });
+  assert.equal(bind.mock.callCount(), 1);
 });
 
 void test('Fable F-03 review output strips callback data', async t => {

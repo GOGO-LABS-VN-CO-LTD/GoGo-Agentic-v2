@@ -1749,11 +1749,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             'goal.control.owner': callerGrantRef(callerGrants['goal.control.owner']!),
             'goal.read': callerGrantRef(callerGrants['goal.read']!),
           };
+          // The unbound legacy rehearsal uses the same expiry for all three kit caller grants.
+          const expiredLegacyCreateGrantId = transitionMode === 'caller-proofs' ? callerGrants['goal.create']!.grantId : undefined;
           if (callerReissue) {
+            const expiredCallerIds = Object.values(reissuePredecessors).map(ref => ref.grantId);
+            if (expiredLegacyCreateGrantId) expiredCallerIds.push(expiredLegacyCreateGrantId);
             assert.equal((await query(`UPDATE v2.grants
               SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
               WHERE scope_id=$1 AND grant_id=ANY($2::text[]) AND clock_timestamp()>$3::text::timestamptz`,
-            [key, Object.values(reissuePredecessors).map(ref => ref.grantId), expired])).rowCount, 2);
+            [key, expiredCallerIds, expired])).rowCount, expiredCallerIds.length);
+            for (const [operation, grant] of Object.entries(callerGrants)) {
+              if (expiredCallerIds.includes(grant.grantId)) callerGrants[operation] = { ...grant, expiresAt: expired };
+            }
           }
           const historicalPin = transitionMode !== 'denial-race';
           const from = historicalPin ? legacyDeploymentPolicyDigest(transitionSource(targetPolicy)) : config.policyDigest;
@@ -1820,6 +1827,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const fixture = { source, target, admin: clone, file: files.file, configCli,
             cli: (verb: string, ...args: string[]) => configCli(source, verb, ...args),
             plan, approvalId, logicalRunId, ownerKey: files.ownerKey,
+            ...(expiredLegacyCreateGrantId && { expiredLegacyCallers: {
+              createGrantId: expiredLegacyCreateGrantId, expiresAt: expired,
+              grantIds: [expiredLegacyCreateGrantId, ...Object.values(reissuePredecessors).map(ref => ref.grantId)],
+            } }),
             prepareTargetCustody: async () => { await approveCustody(approval, path, callerGrants, undefined, undefined, to); },
             withProjection };
           if (transitionMode === 'denial-race') {

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   callerGrantOperations, callerGrantRef, callerGrantReissueBytes, SignedCallerGrantReissueSchema, type CallerGrant,
@@ -161,4 +161,59 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     assert.deepEqual(ref, receipt.successors[operation]);
   }
   assert.equal(proposed.grants['goal.create']?.grantId, 'create');
+
+  await t.test('F-02 Owner reviews through the kit entrypoint using the pinned checkout', async () => {
+    const kitDir = join(tenantRoot, 'kit');
+    await mkdir(kitDir);
+    const release = join(tenantRoot, 'release');
+    const git = (...args: string[]) => execFileSync('git', args, { encoding: 'utf8', stdio: 'pipe' }).trim();
+    const head = git('rev-parse', 'HEAD');
+    git('clone', '--quiet', '--shared', '--no-checkout', '.', release);
+    git('-C', release, 'checkout', '--quiet', '--detach', head);
+    await writeFile(join(release, '.git', 'info', 'exclude'), '/node_modules\n');
+    await symlink(resolve('node_modules'), join(release, 'node_modules'));
+
+    // Test the patch against the kit's dispatch entrypoint and its release/login guards.
+    const kitSource = process.env.G5_TEST_UPGRADE_KIT;
+    for (const name of ['g5-upgrade-00.sh', 'g5-early-common.sh']) {
+      const source = kitSource ? join(kitSource, name) : `test/fixtures/g5-upgrade-kit/${name}.fixture`;
+      await writeFile(join(kitDir, name), await readFile(source));
+    }
+    const commonPath = join(kitDir, 'g5-early-common.sh');
+    await writeFile(commonPath, (await readFile(commonPath, 'utf8')).replace(/^sha=.*$/mu, 'sha=' + head));
+    execFileSync('git', ['apply'], {
+      cwd: kitDir, input: await readFile('deploy/g5/host/g5-upgrade-00-custody-to.patch'), stdio: 'pipe',
+    });
+    const entrypoint = (verb: string, input = planDigest) =>
+      execFileSync('/bin/bash', [join(kitDir, 'g5-upgrade-00.sh'), 'custody-to', verb, basename(proposalFile)], {
+        cwd: tenantRoot,
+        env: { ...process.env, HOME: tenantRoot, OWNER_RELEASE: release,
+          PATH: dirname(process.execPath) + ':' + process.env.PATH },
+        encoding: 'utf8', stdio: 'pipe', input: input + '\n',
+      });
+    assert.equal(entrypoint('review').trim(), planDigest);
+    assert.throws(() => entrypoint('review', planDigest.slice(0, 12)), refusal('custody_owner_digest'));
+    await privateFile(join(release, 'untracked'), '');
+    assert.throws(() => entrypoint('review'), refusal('Kiểm tra SHA và checkout sạch'));
+    for (const verb of ['propose', 'install']) {
+      assert.throws(() => entrypoint(verb), refusal('login shell của gogo-runtime'));
+    }
+  });
+
+  await t.test('F-03 install retries after interruption between link and cleanup', async () => {
+    const staging = await mkdtemp(join(tenantRoot, '.custody-to-'));
+    const stagedPlan = join(staging, 'plan.json');
+    // Reproduce the on-disk state immediately after link() has published the staged file.
+    await link(planPath, stagedPlan);
+    assert.equal((await stat(planPath)).nlink, 2);
+    assert.equal(kit('install', fromPath, undefined, approved), installed);
+    assert.equal((await stat(planPath)).nlink, 1);
+    await assert.rejects(stat(stagedPlan), { code: 'ENOENT' });
+    assert.equal(kit('install', fromPath, undefined, approved), installed);
+
+    const foreignLink = join(tenantRoot, 'other-custody.json');
+    await link(planPath, foreignLink);
+    assert.throws(() => kit('install', fromPath, undefined, approved), refusal('custody_file'));
+    assert.equal((await stat(foreignLink)).nlink, 2);
+  });
 });

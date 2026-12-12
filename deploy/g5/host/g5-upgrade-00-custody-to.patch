@@ -1,23 +1,29 @@
 --- a/g5-upgrade-00.sh
 +++ b/g5-upgrade-00.sh
-@@ -3,6 +3,11 @@
+@@ -3,6 +3,17 @@
  # shellcheck source-path=SCRIPTDIR
  source "$(dirname "$0")/g5-early-common.sh"
  case ${1:-} in
 +custody-to)
-+  runtime
 +  shift
++  if [[ ${1:-} == review ]]; then
++    if [[ $# == 2 && -n $2 && $2 != /* ]]; then set -- review "$PWD/$2"; fi
++    unset NODE_OPTIONS NODE_PATH
++    release "${OWNER_RELEASE:-$owner_release}"
++  else
++    runtime
++  fi
 +  exec ./deploy/g5/host/g5-custody-to.sh "$@"
 +  ;;
  checkout|dispatch-checkout)
    bundle=$kit/$release_bundle
    [[ $bundle_digest =~ ^[0-9a-f]{64}$ ]] || die "Owner cần ghim SHA-256 bundle"
-@@ -43,7 +48,7 @@
+@@ -43,7 +54,7 @@
    bash "$kit/setup-runtime-checkout.sh" "$bundle" "$sha" commissioned
    exit;;
  backup|logins|binding|migrate|close-preplan|transition|doctor) ;;
 -*) die "Admin: dispatch-checkout, checkout. Runtime: backup, logins, binding, migrate, close-preplan, transition, doctor";;
-+*) die "Admin: dispatch-checkout, checkout. Runtime: backup, logins, binding, migrate, close-preplan, transition, custody-to, doctor";;
++*) die "Owner: custody-to review. Admin: dispatch-checkout, checkout. Runtime: backup, logins, binding, migrate, close-preplan, transition, custody-to propose/install, doctor";;
  esac
  pg_target=(-h 127.0.0.1 -p 55432 -d g5_runtime)
  dsn_dir=$root/secrets/dsn

@@ -738,6 +738,12 @@ prepare chỉ ghi binding cho Goal và plan đã có. Kiểm receipt trả về 
 ./deploy/g5/host/g5-pilot.sh prepare "$CONFIG" --bind-legacy
 ```
 
+Nếu cả ba grant caller đã hết hạn cùng `grantExpiresAt`, RUN legacy chưa bind
+dừng ở `prepare --bind-legacy` với `BLOCKED bind_legacy_goal_create`. Lưu
+decision ID để đối chiếu. Dừng trước bước `renew`. Lệnh
+`reissue-caller-grants` cấp lại hai grant `goal.control.owner` và `goal.read`.
+Bước bind vẫn cần grant `goal.create` có hiệu lực cho purpose `planning`.
+
 Xuất một bộ claims cho mỗi grant đã hết hạn cần gia hạn. Dùng kind
 `approval`, `agent` hoặc `repository`, cùng successor ID, command ID và nonce
 riêng cho từng proof. Chọn TTL đủ cho handoff và các thao tác còn lại, tối đa

@@ -82,6 +82,7 @@ export type TransitionFixture = {
   ownerKey: { privateKey: KeyObject; publicKey: KeyObject };
   prepareTargetCustody: () => Promise<void>;
   withProjection: (config: PilotConfig, work: () => Promise<void>) => Promise<void>;
+  expiredLegacyCallers?: { createGrantId: string; expiresAt: string; grantIds: string[] };
 };
 
 export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'denial-race' | 'prior-edge' | 'preplan',
@@ -295,6 +296,26 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
   assert.deepEqual(await members(), beforeMembers.map(row => row.scope_id === scope && row.actor_id === target.identities.worker.subject.actorId
     && row.principal_id === target.identities.worker.subject.principalId
     ? { ...row, purposes: [...memberFields.parse(row).purposes, 'metering'] } : row));
+  if (fixture.expiredLegacyCallers) {
+    const { createGrantId, expiresAt, grantIds } = fixture.expiredLegacyCallers;
+    const callers = await query(`SELECT grant_id FROM v2.grants WHERE scope_id=$1 AND grant_id=ANY($2::text[])
+      AND expires_at=$3::text::timestamptz AND body->>'expiresAt'=$3::text AND expires_at<=clock_timestamp()`,
+    [scope, grantIds, expiresAt]);
+    assert.equal(callers.rowCount, 3);
+    let decisionId: string | undefined;
+    await assert.rejects(configCli(target, 'prepare', '--bind-legacy'), (error: { stdout?: string; stderr?: string }) => {
+      assert.equal(error.stdout, '');
+      decisionId = /^BLOCKED bind_legacy_goal_create grant_invalid_or_expired decision=([0-9a-f]{64})$/mu.exec(error.stderr ?? '')?.[1];
+      return Boolean(decisionId);
+    });
+    assert.deepEqual((await query(`SELECT operation,code,outcome,grant_id FROM v2.policy_decisions WHERE decision_id=$1`, [decisionId])).rows,
+      [{ operation: 'goal.create', code: 'grant_invalid_or_expired', outcome: 'deny', grant_id: createGrantId }]);
+    assert.deepEqual(await snapshot(), baseline);
+    assert.equal((await query(`SELECT 1 FROM v2.request_revisions WHERE (environment_id,scope_id,request_id)=($1,$2,$3)`,
+      [target.environmentId, scope, claims.runId])).rowCount, 0);
+    t.diagnostic('BLOCKED at prepare --bind-legacy: goal.create/planning expired with both caller grants');
+    return;
+  }
   const bound = await configCli(target, 'prepare', '--bind-legacy');
   t.diagnostic('prepare --bind-legacy committed before reissue using the live goal.create/planning grant');
   assert.partialDeepStrictEqual(bound, { goalId: claims.goalId, logicalRunId, legacyPilotRunId: claims.runId,

@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/g5-early-common.sh"
+case ${1:-} in
+checkout|dispatch-checkout)
+  bundle=$kit/$release_bundle
+  [[ $bundle_digest =~ ^[0-9a-f]{64}$ ]] || die "Owner cần ghim SHA-256 bundle"
+  exit 99;;
+esac
+case ${1:-} in
+checkout)
+  bash "$kit/setup-runtime-checkout.sh" "$bundle" "$sha" commissioned
+  exit;;
+backup|logins|binding|migrate|close-preplan|transition|doctor) ;;
+*) die "Admin: dispatch-checkout, checkout. Runtime: backup, logins, binding, migrate, close-preplan, transition, doctor";;
+esac
+pg_target=(-h 127.0.0.1 -p 55432 -d g5_runtime)
+dsn_dir=$root/secrets/dsn
+exit 99

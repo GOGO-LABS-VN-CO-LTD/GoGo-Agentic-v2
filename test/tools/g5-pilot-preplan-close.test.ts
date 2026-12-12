@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, verify } from 'node:crypto';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { WorkflowClient } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -20,8 +21,21 @@ import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import { pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
 import { closePreplanGoal } from '../../tools/g5-pilot-preplan-close.ts';
 import { evidence } from '../contracts/fixtures.ts';
+import { assertCrashSignal } from '../integration/g5-preplan-close.ts';
 import { goalFor, ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { config, root } from './g5-pilot-dispatch-fixture.ts';
+
+void test('#450 crash barrier checks the actual execFile termination signal', async () => {
+  for (const signal of ['SIGKILL', 'SIGTERM'] as const) {
+    const child = promisify(execFile)(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+    assert.ok(child.child.kill(signal));
+    await assert.rejects(child, (error: unknown) => {
+      if (signal === 'SIGKILL') assertCrashSignal(error);
+      else assert.throws(() => assertCrashSignal(error));
+      return true;
+    });
+  }
+});
 
 void test('#450 close-preplan-goal reaches pilot config validation', () => {
   const result = spawnSync(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { WorkflowNotFoundError } from '@temporalio/client';
 import type { PreplanGoalCloseClaims } from '../../src/contracts/preplan-goal-close.ts';
-import { eventually, preplanCase, preplanOptions } from './g5-preplan-close.ts';
+import { preplanCase, preplanOptions } from './g5-preplan-close.ts';
 
 void test('#450 pre-plan close rejects invalid Owner proof and Temporal lineage', preplanOptions, t => preplanCase(t, async fixture => {
   const [target, noGrant, noHistory, replacement] = await fixture.withWorker(async () => [
@@ -37,11 +38,10 @@ void test('#450 pre-plan close rejects invalid Owner proof and Temporal lineage'
 
   await assert.rejects(noGrant.close(), /preplan_cancel/u);
   assert.equal((await noGrant.events()).length, 1);
-  await noHistory.handle.terminate('Isolated fixture removes its old history');
-  await noHistory.removeHistory();
-  await eventually(t.signal, () => noHistory.handle.describe().then(() => undefined, () => true));
+  const missing = await noHistory.selectEmptyNamespace();
+  await assert.rejects(missing.describe(), WorkflowNotFoundError);
   await assert.rejects(noHistory.close(), /preplan_close_lineage/u);
-  await assert.rejects(noHistory.handle.describe());
+  await assert.rejects(missing.describe(), WorkflowNotFoundError);
   assert.equal((await noHistory.events()).length, 1);
 
   await replacement.handle.terminate('Isolated fixture replaces its old history');

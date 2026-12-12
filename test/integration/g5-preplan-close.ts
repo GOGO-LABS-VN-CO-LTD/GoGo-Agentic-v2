@@ -19,7 +19,7 @@ import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../../src/persistence/ingress-policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
-import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import { postgresPool, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
@@ -37,6 +37,11 @@ import { provision, storeGrant } from './pg-fixture.ts';
 import { withPilotTopology } from './temporal-topology.ts';
 
 const exec = promisify(execFile);
+export function assertCrashSignal(error: unknown) {
+  assert.ok(error instanceof Error && 'signal' in error);
+  assert.equal(error.signal, 'SIGKILL');
+}
+
 type DirectGrant = Extract<Grant, { kind: 'direct' }>;
 export const preplanOptions = { skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 290_000 };
 
@@ -189,7 +194,7 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       } finally {
         run.child.kill('SIGKILL');
         const error = await outcome;
-        assert.partialDeepStrictEqual(error, { signal: 'SIGKILL' });
+        assertCrashSignal(error);
       }
     };
     const assertClosed = async () => {
@@ -212,11 +217,14 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       assert.deepEqual(await close(), terminal);
       assert.deepEqual(await events(), rows);
     };
-    const removeHistory = () => connection.workflowService.deleteWorkflowExecution({
-      namespace, workflowExecution: { workflowId, runId: claims.lineage },
-    });
+    const selectEmptyNamespace = async () => {
+      const empty = namespace + '-empty';
+      await connection.workflowService.registerNamespace({ namespace: empty, workflowExecutionRetentionPeriod: msToTs('1 day') });
+      await updateConfig({ ...current, dispatch: { ...current.dispatch, namespace: empty } });
+      return new Client({ connection, namespace: empty }).workflow.getHandle(workflowId);
+    };
     return { path, keys, workflowId, handle, claims, config: current, updateConfig, head, events, close, launch, makeProof, assertClosed,
-      startReasoning, interrupt, removeHistory };
+      startReasoning, interrupt, selectEmptyNamespace };
   }
 
   const startReplacement = async (workflowId: string) => {
@@ -233,5 +241,13 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
     } finally { await native.close(); }
   };
 
-  return { create, withWorker, query, startReplacement, config, files };
+  // An intake Goal cannot open admission legitimately. Seed only this inconsistent flag for the denial test.
+  const seedOpenAdmission = (keys: string[]) => withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('ALTER TABLE v2.goal_heads DISABLE TRIGGER goal_head_admission_guard');
+    const result = await sql.query('UPDATE v2.goal_heads SET admission_open=true WHERE (scope_id,goal_id)=($1,$2)', keys);
+    assert.equal(result.rowCount, 1);
+    await sql.query('ALTER TABLE v2.goal_heads ENABLE TRIGGER goal_head_admission_guard');
+  }));
+
+  return { create, withWorker, query, seedOpenAdmission, startReplacement, config, files };
 }

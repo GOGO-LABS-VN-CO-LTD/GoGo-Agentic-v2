@@ -34,7 +34,7 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
         assert.partialDeepStrictEqual(await target.head(), { sequence: 2, workflow_sequence: 2, workflow_phase: 'cancelling' });
         await assert.rejects(reservation(), /preplan_goal_closed/u);
         // A write after the orchestration read must still be refused by the resolver's locked read.
-        await query('UPDATE v2.goal_heads SET admission_open=true WHERE (scope_id,goal_id)=($1,$2)', keys);
+        await fixture.seedOpenAdmission(keys);
       } finally { await files.file('finish-release', ''); }
       await result;
       assert.equal((await target.events()).length, 2);
@@ -55,7 +55,7 @@ void test('#450 pre-plan close refuses durable work and recovery at both steps',
     } else if (kind === 'recovery') {
       await query('UPDATE v2.goal_heads SET recovery_readback=$3 WHERE (scope_id,goal_id)=($1,$2)', [...keys, randomUUID()]);
     } else if (kind === 'admission') {
-      await query('UPDATE v2.goal_heads SET admission_open=true WHERE (scope_id,goal_id)=($1,$2)', keys);
+      await fixture.seedOpenAdmission(keys);
     } else if (kind === 'cursor') {
       await query('UPDATE v2.goal_heads SET workflow_token=$3 WHERE (scope_id,goal_id)=($1,$2)', [...keys, 'e'.repeat(64)]);
     } else {

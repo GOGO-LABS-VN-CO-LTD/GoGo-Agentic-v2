@@ -230,7 +230,8 @@ export interface DenialAuthority {
 }
 
 export type DeploymentPolicy = { environmentId: string; rolePolicy: RolePolicy; legacyPreplanClose?: true };
-type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: boolean; order?: { lineage: string; sequence: number; token: string } };
+type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: boolean;
+  preplanCloseIssuance?: true; order?: { lineage: string; sequence: number; token: string } };
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
@@ -288,7 +289,9 @@ export class ConnectionBroker {
     return withConnection(this.pool, client => transaction(client, async sql => {
       if (this.assumeAppRole) await sql.query('SET LOCAL ROLE v2_app');
       const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));
-      const gate = await sql.query('SELECT v2.lock_open_gate($1, $2) AS ready', [String(head.sequence), head.hash]);
+      const gate = await sql.query(request.preplanCloseIssuance
+        ? 'SELECT v2.lock_preplan_close_gate($1, $2) AS ready'
+        : 'SELECT v2.lock_open_gate($1, $2) AS ready', [String(head.sequence), head.hash]);
       if (gate.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
       await bindTenantSettings(sql, context, request, head, this.deployment);
       return work(sql);
@@ -356,7 +359,8 @@ const recovery081Migrations = [...recovery080Migrations, '0081_g5_publish_verifi
 const recovery082Migrations = [...recovery081Migrations, '0082_g5_pilot_root_grants.sql'] as const;
 const recovery083Migrations = [...recovery082Migrations, '0083_deployment_transition.sql'] as const;
 const recovery084Migrations = [...recovery083Migrations, '0084_g5_verifier_authority.sql'] as const;
-export const migrations = [...recovery084Migrations, '0085_preplan_goal_close.sql'] as const;
+const recovery085Migrations = [...recovery084Migrations, '0085_preplan_goal_close.sql'] as const;
+export const migrations = [...recovery085Migrations, '0086_preplan_close_grants.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -584,6 +588,8 @@ const recovery083Manifest = new Map([...recovery082Manifest,
   ['0083_deployment_transition.sql', 'cfe7b0ebb7d02a2b6651419a3f664d33da660d68690ccff6517fcfaf718fae20']]);
 const recovery084Manifest = new Map([...recovery083Manifest,
   ['0084_g5_verifier_authority.sql', '8053c374b3adda8b2d2adf31d91b5289bd250615aa8a093274af4a530e70521a']]);
+const recovery085Manifest = new Map([...recovery084Manifest,
+  ['0085_preplan_goal_close.sql', 'd75b7feeccb7ccfab7cd7bf96e2d1671ec0aeb878714fb932dff518cc41b4d64']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -632,8 +638,9 @@ const registryRecoveryCuts = {
   'recovery/082': { names: recovery082Migrations, manifest: recovery082Manifest, failure: 'recovery_082' },
   'recovery/083': { names: recovery083Migrations, manifest: recovery083Manifest, failure: 'recovery_083' },
   'recovery/084': { names: recovery084Migrations, manifest: recovery084Manifest, failure: 'recovery_084' },
-  'recovery/085': { names: migrations, manifest: new Map([...recovery084Manifest,
-    ['0085_preplan_goal_close.sql', 'd75b7feeccb7ccfab7cd7bf96e2d1671ec0aeb878714fb932dff518cc41b4d64']]), failure: 'recovery_085' },
+  'recovery/085': { names: recovery085Migrations, manifest: recovery085Manifest, failure: 'recovery_085' },
+  'recovery/086': { names: migrations, manifest: new Map([...recovery085Manifest,
+    ['0086_preplan_close_grants.sql', 'c346c074683bdca54774233080c25e9d71b9ed9464e20f5c3589195f475546c8']]), failure: 'recovery_086' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

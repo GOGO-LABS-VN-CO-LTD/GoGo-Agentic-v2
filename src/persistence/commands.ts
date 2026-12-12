@@ -181,6 +181,10 @@ export type CommandAuthority = {
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   verifyLifecycleCompletion?(context: TenantContext, path: GoalPath): Promise<boolean>;
+  resolvePreplanCloseGrant?: (context: TenantContext, command: Extract<Command, { kind: 'goal_control' }>,
+    transaction: { sql: Sql; original: PolicyRequest['grant']; replay: boolean }) => Promise<{
+    grant: NonNullable<PolicyRequest['grant']>; cancelGuardDone?: true;
+  } | undefined>;
   authorizePreplanCancel?(context: TenantContext, path: GoalPath,
     control: Extract<OwnerControl, { kind: 'cancel' }>, transaction: { sql: Sql; commandId: string }): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
@@ -241,6 +245,7 @@ async function withArtifactPurpose(sql: Sql, purpose: string, work: () => Promis
 }
 
 type PreparedCommand = {
+  preplanCancelGuardDone?: true;
   responseTicket?: () => Promise<ReviewTicket>;
   decision?: { live: PlanAuthority; decision: DecisionAuthority };
   replan?: { plan: PlanVersion; evidence: ReplanEvidence } | undefined;
@@ -342,6 +347,7 @@ export async function assertControlGrant(sql: Sql, grant: Grant | undefined,
 
 export async function controlGrantCurrent(sql: Sql, grant: Grant, approvalTarget?: { path: PlanPath; taskId: string | null }) {
   const { capability, grantee, grantId, revokeEpoch, revision, policyVersion } = grant;
+  if (grantId.startsWith('g5-preplan-close-')) return false;
   const result = await sql.query('SELECT v2.control_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS allowed', [
     scopeKey(capability.resource.scope), grantId, revision, revokeEpoch, grantee.actorId, grantee.principalId,
     capability.resource.kind, capability.resource.resourceId, capability.action, capability.purpose,
@@ -926,7 +932,10 @@ export class Commands {
   #runCommand(context: TenantContext, command: IngressCommand, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate) {
     const operation = commandOperation(command);
     const purpose = operationRegistry.get(operation ?? '')?.purposes[0] ?? 'access-control';
-    return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }) },
+    const preplanCloseIssuance = command.kind === 'goal_control' && command.control.kind === 'cancel'
+      && Boolean(this.authority?.resolvePreplanCloseGrant);
+    return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }),
+      ...(preplanCloseIssuance && { preplanCloseIssuance: true }) },
       sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake, telegramUpdate));
   }
 
@@ -985,8 +994,17 @@ export class Commands {
     }
     const request = await ingressRequest(this.policy, context, operation, resource, purpose,
       { expectedRevision, correlationId, ...(approval && { approval }) });
+    if (head && command.kind === 'goal_control' && this.authority?.resolvePreplanCloseGrant) {
+      const resolved = await transactionIO(() => this.authority!.resolvePreplanCloseGrant!(context, command,
+        { sql, original: request.grant, replay: Boolean(replay) }));
+      if (resolved) {
+        request.grant = resolved.grant;
+        if (resolved.cancelGuardDone) prepared.preplanCancelGuardDone = true;
+      }
+    }
     let staleTicket: DomainDenial | undefined;
     await this.policy.gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId: command.commandId }, {
+      ...(request.grant?.grantId.startsWith('g5-preplan-close-') && { commandRequestHash: requestHash }),
       ...(replay && { commandReplay: { requestHash } }),
       ...(checkCommandId && { beforeCommandReceipt: checkCommandId }),
       recheck: async (_, decision) => {
@@ -1716,7 +1734,7 @@ export class Commands {
             || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof)))) {
           return deny('workflow_order_required');
         }
-        if (control.kind === 'cancel' && this.authority?.authorizePreplanCancel
+        if (control.kind === 'cancel' && this.authority?.authorizePreplanCancel && !prepared?.preplanCancelGuardDone
             && !await transactionIO(() => this.authority!.authorizePreplanCancel!(context, command.path, control,
               { sql, commandId: command.commandId }))) return deny('preplan_cancel_unavailable');
         if (control.kind === 'start_reasoning' && await requestGoalClosed(sql, command.path, head)) return deny('goal_terminal');

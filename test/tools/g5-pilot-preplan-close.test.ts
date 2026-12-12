@@ -57,6 +57,7 @@ void test('#450 Owner signer binds the full Goal, create cursor, reason and evid
     path: { scope: { version: 1, kind: 'organization', organizationId: 'gogo', workspaceId: 'pilot', productId: 'product' },
       goalId: 'g5-' + 'a'.repeat(64) },
     owner: { actorId: 'owner-actor', principalId: 'owner-principal' },
+    fromPolicyDigest: 'f'.repeat(64), expiresAt: '2030-01-01T00:00:00.000Z',
     workflowKey: 'b'.repeat(64), lineage: '88dddb88-342f-4670-a4e3-1265c66ccdb4', generation: 0,
     createCursor: { sequence: 1, token: 'c'.repeat(64) },
     reason: { evidenceId: 'close-reason', revision: 1, digest: 'd'.repeat(64) },
@@ -72,6 +73,8 @@ void test('#450 Owner signer binds the full Goal, create cursor, reason and evid
   assert.deepEqual(proof.claims, claims);
   const signature = Buffer.from(proof.signature, 'base64url');
   assert.equal(verify(null, preplanGoalCloseBytes(proof.claims), publicKey, signature), true);
+  assert.equal(verify(null, preplanGoalCloseBytes({ ...proof.claims, fromPolicyDigest: 'a'.repeat(64) }), publicKey, signature), false);
+  assert.equal(verify(null, preplanGoalCloseBytes({ ...proof.claims, expiresAt: '2030-01-01T00:05:00.000Z' }), publicKey, signature), false);
   const { reason, evidence } = proof.claims;
   assert.equal(verify(null, preplanGoalCloseBytes({ ...proof.claims, reason: evidence }), publicKey, signature), false);
   assert.equal(verify(null, preplanGoalCloseBytes({ ...proof.claims, evidence: reason }), publicKey, signature), false);

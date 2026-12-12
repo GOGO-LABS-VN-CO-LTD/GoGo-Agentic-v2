@@ -493,6 +493,18 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(provision(admin, async sql => { await check(sql); }), { code: '42501' });
     await assert.rejects(withConnection(app, sql => sql.query('UPDATE v2.goal_heads SET preplan_close_digest=$1', [args[2]])),
       { code: '42501' });
+    const issue = (sql: Sql) => sql.query('SELECT v2.resolve_preplan_close_grant($1,$2,$3,$4,$5,$6,true,NULL) AS grant',
+      [args[0], args[1], {}, {}, args[2], 'policy']);
+    assert.deepEqual((await withConnection(app, issue)).rows, [{ grant: null }]);
+    await assert.rejects(provision(admin, async sql => { await issue(sql); }), { code: '42501' });
+    const { rows } = await withConnection(admin, sql => sql.query(`SELECT
+      to_regprocedure('v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean)') IS NULL AS old_entry_removed,
+      has_function_privilege('v2_app','v2.preplan_close_attestation(jsonb,v2.digest)','EXECUTE') AS app_attests,
+      has_function_privilege('v2_provision','v2.preplan_close_attestation(jsonb,v2.digest)','EXECUTE') AS provision_attests,
+      has_table_privilege('v2_app','v2.preplan_close_attestation_key','SELECT') AS app_reads_key,
+      has_table_privilege('v2_provision','v2.preplan_close_attestation_key','SELECT') AS provision_reads_key`));
+    assert.deepEqual(rows, [{ old_entry_removed: true, app_attests: false, provision_attests: true,
+      app_reads_key: false, provision_reads_key: false }]);
   });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {

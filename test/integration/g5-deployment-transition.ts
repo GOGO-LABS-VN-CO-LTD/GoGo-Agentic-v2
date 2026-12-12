@@ -84,7 +84,8 @@ type TransitionFixture = {
   withProjection: (config: PilotConfig, work: () => Promise<void>) => Promise<void>;
 };
 
-export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'denial-race' | 'prior-edge' | 'preplan', fixture: TransitionFixture, closePreplan?: () => Promise<void>) {
+export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'denial-race' | 'prior-edge' | 'preplan',
+  fixture: TransitionFixture, closePreplan?: { run: () => Promise<void>; grantId: string }) {
   const { source, target, admin, file, configCli, plan, approvalId, logicalRunId, ownerKey } = fixture;
   const query = (statement: string, parameters: unknown[] = []) => withConnection(admin, sql => sql.query(statement, parameters));
   const scope = scopeKey(plan.path.scope);
@@ -96,12 +97,17 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
     approval: (await query('SELECT body::text AS bytes FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2) ORDER BY decision_sequence', keys)).rows,
     head: (await query(`SELECT workflow_lineage,recovery_generation::int,workflow_key,plan_id,sequence
       FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0],
+    ...(mode === 'preplan' && {
+      goal: (await query('SELECT * FROM v2.goals WHERE (scope_id,goal_id)=($1,$2)', keys)).rows,
+      fullHead: (await query('SELECT * FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', keys)).rows,
+    }),
     receipt: (await query("SELECT body FROM v2.inbox WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'", keys)).rows,
     ownerPin: (await query('SELECT * FROM v2.g5_owner_key_pin')).rows,
     workerPin: (await query('SELECT * FROM v2.g5_worker_key_pin')).rows,
     gate: (await query('SELECT * FROM v2.recovery_gate')).rows,
     journal: [await readFile(source.custody.witness), await readFile(join(source.custody.directory, 'denials.jsonl'))],
-    roots: (await query('SELECT body::text AS bytes FROM v2.grants WHERE scope_id=$1 ORDER BY grant_id', [scope])).rows,
+    roots: (await query(`SELECT body::text AS bytes FROM v2.grants WHERE scope_id=$1
+      AND grant_id IS DISTINCT FROM $2 ORDER BY grant_id`, [scope, closePreplan?.grantId ?? null])).rows,
     bindings: (await query('SELECT * FROM v2.request_bindings')).rows,
   });
   const members = async () => (await query('SELECT to_jsonb(m) AS body FROM v2.memberships m ORDER BY scope_id,actor_id,principal_id'))
@@ -147,7 +153,8 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
     await assert.rejects(invoke(proof), /transition_goal_lineage/u);
     t.diagnostic('Two Goals: transition-deployment returned transition_goal_lineage as expected');
     await state(from, 0);
-    await closePreplan();
+    await closePreplan.run();
+    assert.deepEqual(await snapshot(), baseline);
     const receipt = await invoke(proof);
     assert.partialDeepStrictEqual(receipt, { environmentId: source.environmentId, fromPolicyDigest: from, toPolicyDigest: to,
       nonce: claims.nonce, receiptId: sha256(deploymentTransitionBytes(claims)) });

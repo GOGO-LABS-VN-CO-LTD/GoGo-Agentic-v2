@@ -2,17 +2,18 @@ import { verify } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection, WorkflowClient } from '@temporalio/client';
 import { canonicalDigest } from '../src/contracts/digests.ts';
+import { GrantRefSchema } from '../src/contracts/expansion.ts';
 import { EventSchema } from '../src/contracts/domain.ts';
 import { LifecycleRecordSchema } from '../src/contracts/lifecycle.ts';
 import { preplanGoalCloseBytes, SignedPreplanGoalCloseSchema } from '../src/contracts/preplan-goal-close.ts';
-import { sameGoal, sameSubject } from '../src/contracts/scope.ts';
+import { digest, sameGoal, sameSubject } from '../src/contracts/scope.ts';
 import { assertPilotWindowHint } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { permitted, pilotDispatchBinding, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { Commands, goalKey, readGoalHead, readGoalOwner, workflowKey } from '../src/persistence/commands.ts';
+import { Commands, CommandSchema, goalKey, readGoalHead, readGoalOwner, workflowKey } from '../src/persistence/commands.ts';
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { readG5OwnerKey } from '../src/persistence/g5-owner-key.ts';
 import { PolicyGate } from '../src/persistence/policy.ts';
-import { ConnectionBroker, withConnection } from '../src/persistence/postgres.ts';
+import { ConnectionBroker, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { Sql } from '../src/persistence/postgres.ts';
 import { describePreplanExecution, GoalIngress, pilotPlanningFence, preplanWorkflowHasNoRecovery } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
@@ -39,6 +40,7 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
   requirePilot(goalId === plan.goalId && sameGoal(claims.path, path)
     && claims.environmentId === config.environmentId && claims.workflowKey === workflowKey(config.environmentId, path)
     && sameSubject(claims.owner, config.identities.owner.subject), 'preplan_close_binding');
+  requirePilot(claims.fromPolicyDigest === undefined || claims.fromPolicyDigest === config.policyDigest, 'preplan_close_from');
   const key = await withConnection(host.observer, sql => readG5OwnerKey(sql, config.environmentId));
   requirePilot(verify(null, preplanGoalCloseBytes(claims), key, Buffer.from(proof.signature, 'base64url')), 'preplan_close_signature');
 
@@ -62,12 +64,19 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
   const finish = { kind: 'finish_cancel', evidence: claims.evidence } as const;
   const command = (control: typeof cancel | typeof finish, expectedRevision: number) => {
     const commandId = canonicalDigest({ proofDigest, operation: control.kind });
-    return { kind: 'goal_control', control, path, commandId, eventId: commandId, correlationId: proofDigest, expectedRevision };
+    return { kind: 'goal_control', control, path, commandId, eventId: commandId, correlationId: proofDigest, expectedRevision } as const;
   };
   const cancelCommand = command(cancel, 1);
   const finishCommand = command(finish, 2);
+  const cancelHash = canonicalDigest(CommandSchema.parse(cancelCommand));
+  const finishHash = canonicalDigest(CommandSchema.parse(finishCommand));
 
   async function baseline(sql: Sql) {
+    if (claims.fromPolicyDigest !== undefined) {
+      const { rows: [deployment] } = await sql.query('SELECT environment_id,policy_digest FROM v2.policy_facts()');
+      requirePilot(deployment?.environment_id === claims.environmentId
+        && deployment.policy_digest === claims.fromPolicyDigest, 'preplan_close_from');
+    }
     const head = await readGoalHead(sql, path, config.environmentId, 'projection');
     const goal = await readGoalOwner(sql, path);
     requirePilot(sameSubject(goal.owner, claims.owner) && head.workflow_key === claims.workflowKey
@@ -146,8 +155,43 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
     return rows[0]?.eligible === true;
   }
 
+  const resolvePreplanCloseGrant: CommandAuthority['resolvePreplanCloseGrant'] = claims.fromPolicyDigest === undefined
+    ? undefined : async (context, candidate, { sql, original, replay }) => {
+      if (context !== owner.context) return;
+      const hash = canonicalDigest(candidate);
+      const closing = hash === cancelHash;
+      requirePilot(closing || hash === finishHash, 'preplan_close_binding');
+      requirePilot(original, 'preplan_close_original_grant');
+      const resolve = async (attestation: string | null) => {
+        const { rows } = await sql.query('SELECT v2.resolve_preplan_close_grant($1,$2,$3,$4,$5,$6,$7,$8) AS result', [
+          ...goalKey(path), original, claims, proofDigest, config.rolePolicy.policyId, attestation !== null, attestation,
+        ]);
+        return rows[0]?.result;
+      };
+      const state = await resolve(null);
+      if (state === 'live') return;
+      const saved = GrantRefSchema.safeParse(state).data;
+      if (saved) return { grant: saved };
+      requirePilot(state === 'expired', state === 'proof_expired' ? 'preplan_close_proof_expired' : 'preplan_close_original_grant');
+      if (!closing || replay) return;
+      requirePilot(await guard(sql, true), 'preplan_cancel_unavailable');
+      requirePilot(host.provision, 'preplan_close_provision');
+      // Claims and proofDigest come from the proof verified against the Owner pin above.
+      // The separate provision login can attest them without holding the Goal lock itself.
+      const attestation = await withConnection(await host.provision(), client => transaction(client, async provision => {
+        await provision.query('SET LOCAL ROLE v2_provision');
+        const { rows } = await provision.query('SELECT v2.preplan_close_attestation($1,$2) AS tag', [claims, proofDigest]);
+        const tag = digest.safeParse(rows[0]?.tag).data;
+        requirePilot(tag, 'preplan_close_attestation');
+        return tag;
+      }));
+      const replacement = GrantRefSchema.safeParse(await resolve(attestation)).data;
+      requirePilot(replacement, 'preplan_close_issuance');
+      return { grant: replacement, cancelGuardDone: true };
+    };
   const authority = {
     resolvePlanDigests: unused, resolveDecision: unused, resolveReplan: unused,
+    ...(resolvePreplanCloseGrant && { resolvePreplanCloseGrant }),
     authorizePreplanCancel: (context, target, control, { sql, commandId }) =>
       context === owner.context && sameGoal(target, path) && commandId === cancelCommand.commandId
       && canonicalDigest(control) === canonicalDigest(cancel) ? guard(sql, true) : Promise.resolve(false),
@@ -165,8 +209,10 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
     const initial = await describe();
     const { head } = initial.status.name === 'COMPLETED' ? await observe() : observed;
     requirePilot(initial.status.name === 'RUNNING' || head.workflow_sequence === 3, 'preplan_close_lineage');
-    // Replay the deterministic command through the gate on every invocation.
-    const resume = () => submit(head.sequence === 3 ? finishCommand : cancelCommand);
+    // A signed retry can wake committed work after its grant expires. Issuance and mutations still go through Commands.
+    const resume = () => claims.fromPolicyDigest !== undefined && head.sequence >= 2
+      ? initial.status.name === 'COMPLETED' ? Promise.resolve() : ingress.wake(owner.context, path)
+      : submit(head.sequence === 3 ? finishCommand : cancelCommand);
     if (initial.status.name === 'COMPLETED') await resume();
     else {
       const worker = await host.resolve('worker');

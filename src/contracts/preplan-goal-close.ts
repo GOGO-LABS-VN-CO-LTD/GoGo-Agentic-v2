@@ -8,6 +8,9 @@ export const PreplanGoalCloseClaimsSchema = z.strictObject({
   owner: SubjectSchema, workflowKey: digest, lineage: z.uuid(), generation: revision,
   createCursor: z.strictObject({ sequence: z.literal(1), token: digest }),
   reason: EvidenceRefSchema, evidence: EvidenceRefSchema,
+  fromPolicyDigest: digest.optional(), expiresAt: z.iso.datetime().optional(),
+}).refine(claims => (claims.fromPolicyDigest === undefined) === (claims.expiresAt === undefined), {
+  message: 'FROM policy and expiry must be signed together',
 });
 
 export const SignedPreplanGoalCloseSchema = z.strictObject({

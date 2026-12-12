@@ -818,6 +818,14 @@ chỉ dùng được cho đúng plan đã duyệt và hết hạn theo TTL đã 
    0060 sau khi xác định nguyên nhân. Snapshot 0059 phải qua 0060 trước khi
    cho phép dispatch để áp dụng cùng kiểm tra dependency.
 
+### Đóng Goal trước planning khi grant gốc đã hết hạn
+
+Kit `close-preplan` xuất claims chứa `fromPolicyDigest` và `expiresAt` để Owner
+ký trên máy giữ private key. Khi cần cấp grant thay thế, CLI kiểm chữ ký bằng
+Owner key đã pin rồi dùng DSN `database.provision` để lấy attestation.
+Transaction dùng `g5_control` kiểm attestation trước khi ghi grant và `cancel`.
+Grant được cấp tối đa 5 phút và hết hạn chậm nhất tại `expiresAt` của proof.
+
 ## 6. Reconcile lease
 
 Nếu cần recovery, retry chính execution entry với cùng request. Entry

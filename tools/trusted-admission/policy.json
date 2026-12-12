@@ -60,7 +60,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-dispatch-planner:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 26,
+      "minimum": 28,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -87,7 +87,9 @@
         "#450 retry resumes a committed cancel before projection",
         "#450 retry waits for Temporal completion after finish_cancel commits",
         "#450 closes the old Goal before transitioning the approved RUN",
-        "#450 pre-plan close refuses durable work and recovery at both steps"
+        "#450 pre-plan close refuses durable work and recovery at both steps",
+        "#450 pre-plan cancel waits for a slow worker with an expired grant",
+        "#450 pre-plan cancel times out when the worker never polls"
       ]
     },
     {

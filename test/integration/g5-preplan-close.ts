@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { sign } from 'node:crypto';
-import { access, mkdir } from 'node:fs/promises';
+import { access, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
@@ -206,12 +206,48 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preplan-close-preload.ts'],
       env: {},
     };
-    const launch = (input = closeFile, barrier?: string) => exec(process.execPath, [...preload.execArgv,
+    const launch = (input = closeFile, barrier?: string, queryFixture?: string) => exec(process.execPath, [...preload.execArgv,
       'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-preplan-goal', configFile, goalId, input], {
       signal: t.signal, env: { ...process.env, ...preload.env, ...productionEnv, G5_PILOT_WINDOW: undefined,
-        G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_GOAL: goal },
+        G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_QUERY: queryFixture, G5_TEST_PREPLAN_GOAL: goal },
     });
     const close = async (input?: string) => JSON.parse((await launch(input)).stdout) as unknown;
+    const closeWithDelayedPoll = async (releaseAfterMs?: number) => {
+      const reached = join(files.directory, runId + '.query-reached');
+      const release = join(files.directory, runId + '.poll-release');
+      const queryFixture = await files.file(runId + '.query.json', JSON.stringify({ reached, release }));
+      const run = launch(undefined, undefined, queryFixture);
+      const outcome = run.then(value => ({ value, at: Date.now() }), (error: unknown) => ({ error, at: Date.now() }));
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const first = await eventually(t.signal, async () => {
+          const marker = await readFile(reached, 'utf8').then(value => JSON.parse(value) as { at: number; runId: string },
+            () => undefined);
+          if (marker) return marker;
+          await Promise.race([outcome.then(result => { throw 'error' in result ? result.error : new Error('CLI sent no query'); }), delay(0)]);
+          return undefined;
+        });
+        assert.equal(first.runId, claims.lineage);
+        watchdog = setTimeout(() => run.child.kill('SIGKILL'), 39_000);
+        if (releaseAfterMs !== undefined) {
+          releaseTimer = setTimeout(() => {
+            void files.file(runId + '.poll-release', '').catch(() => run.child.kill('SIGKILL'));
+          }, Math.max(0, first.at + releaseAfterMs - Date.now()));
+        }
+        const result = await outcome;
+        const elapsed = result.at - first.at;
+        t.diagnostic(`${runId}: close CLI elapsed ${elapsed} ms from its first goalState query`);
+        if ('error' in result) throw result.error;
+        if (releaseAfterMs !== undefined) assert.ok(elapsed >= releaseAfterMs, 'CLI exited before the workflow poll was released');
+        return JSON.parse(result.value.stdout) as unknown;
+      } finally {
+        clearTimeout(watchdog);
+        clearTimeout(releaseTimer);
+        if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill('SIGKILL');
+        await outcome;
+      }
+    };
     const issuances = async () => (await query('SELECT * FROM v2.preplan_close_issuances WHERE (scope_id,goal_id)=($1,$2)', keys)).rows;
     const original = async () => (await query('SELECT * FROM v2.grants WHERE scope_id=$1 AND grant_id=$2', [keys[0], grantId])).rows;
     const decisions = async () => (await query(`SELECT operation,outcome,code,grant_id,command_id,correlation_id
@@ -287,9 +323,9 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
         assertCrashSignal(error);
       }
     };
-    const assertClosed = async () => {
+    const assertClosed = async (initialClose: () => Promise<unknown> = close) => {
       const terminal = { status: 'cancelled', goalId, sequence: 3, lineage: claims.lineage, proofDigest };
-      assert.deepEqual(await close(), terminal);
+      assert.deepEqual(await initialClose(), terminal);
       assert.partialDeepStrictEqual(await head(), { workflow_phase: 'cancelled', workflow_sequence: 3, sequence: 3,
         workflow_terminal_pending: false, preplan_close_digest: proofDigest });
       const completed = await handle.describe();
@@ -322,7 +358,7 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       await updateConfig({ ...current, dispatch: { ...current.dispatch, namespace: empty } });
       return new Client({ connection, namespace: empty }).workflow.getHandle(workflowId);
     };
-    return { path, keys, workflowId, handle, claims, config: current, updateConfig, head, events, close, launch, makeProof, assertClosed,
+    return { path, keys, workflowId, handle, claims, config: current, updateConfig, head, events, close, closeWithDelayedPoll, launch, makeProof, assertClosed,
       startReasoning, interrupt, selectEmptyNamespace, issuances, original, assertIssuance, assertReplacementDenied, proofDigest, grantId,
       async configureProductionCustody() { productionEnv = await prepareProductionCustody(); },
     };

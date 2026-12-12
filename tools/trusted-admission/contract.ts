@@ -148,6 +148,7 @@ const fileLabels = {
     'temporal-pilot-preplan-close-retry-finish.test.ts',
     'temporal-pilot-preplan-close-transition.test.ts',
     'temporal-pilot-preplan-close-work.test.ts',
+    'temporal-pilot-preplan-close-readiness.test.ts',
     'temporal-pilot-critique.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
@@ -159,6 +160,7 @@ const fileLabels = {
     'temporal-pilot-preplan-close-retry-finish.test.ts',
     'temporal-pilot-preplan-close-transition.test.ts',
     'temporal-pilot-preplan-close-work.test.ts',
+    'temporal-pilot-preplan-close-readiness.test.ts',
   ],
   [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
   'integration-temporal-workflow': ['workflow.test.ts'],

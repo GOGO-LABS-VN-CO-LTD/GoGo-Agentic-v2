@@ -283,12 +283,13 @@ export function pilotPlanningFence(client: Client, created: Event, environmentId
   const pending = project(created, { kind: 'create' });
   const key = workflowKey(environmentId, created.path);
   return async (goal: string, lineage: string, sequence: number, token: string,
-    preplan?: { runId: string; generation: number }) => {
+    preplan?: { runId: string; generation: number; readState?: (query: () => Promise<unknown>) => Promise<unknown> }) => {
     if (goal !== key || sequence !== pending.sequence || sequence !== 1
         || token !== canonicalDigest({ ref: { goal, lineage }, before: { sequence: 0, token: null },
           pending, phase: 'intake', wait: null, admission: false })) return false;
-    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
-      workflows.getHandle(opaqueWorkflowId(goal), preplan?.runId ?? lineage).query<unknown>(STATE_QUERY)).catch(() => null);
+    const query = () => workflows.getHandle(opaqueWorkflowId(goal), preplan?.runId ?? lineage).query<unknown>(STATE_QUERY);
+    const result = preplan?.readState ? await preplan.readState(query)
+      : await client.connection.withDeadline(Date.now() + 2_000, query).catch(() => null);
     const state = snapshotSchema.safeParse(result).data;
     return state?.goal === goal && state.lineage === lineage && state.phase === 'intake'
       && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending

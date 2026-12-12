@@ -29,6 +29,8 @@ export const dispatchPlannerNames = [
   '#450 retry waits for Temporal completion after finish_cancel commits',
   '#450 closes the old Goal before transitioning the approved RUN',
   '#450 pre-plan close refuses durable work and recovery at both steps',
+  '#450 pre-plan cancel waits for a slow worker with an expired grant',
+  '#450 pre-plan cancel times out when the worker never polls',
 ] as const;
 
 export const critiqueNames = [

@@ -16,7 +16,10 @@ void test('#450 retry resumes a committed cancel before projection', preplanOpti
     initialIssuance = await target.assertIssuance();
     await target.assertReplacementDenied(other.path);
   });
-  await target.assertClosed();
+  // Drain the already committed cancel, then restart the CLI from a durable cancelling head.
+  await fixture.withWorker(() => eventually(t.signal, async () => (await target.head()).workflow_sequence === 2 ? true : undefined));
+  assert.partialDeepStrictEqual(await target.head(), { sequence: 2, workflow_sequence: 2, workflow_phase: 'cancelling' });
+  await target.assertClosed(() => target.closeWithDelayedPoll(3_500));
   assert.deepEqual(await target.assertIssuance(), initialIssuance);
   assert.deepEqual((await target.events())[1], cancel);
 

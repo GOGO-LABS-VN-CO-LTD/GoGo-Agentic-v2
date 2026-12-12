@@ -6,18 +6,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { WorkflowClient } from '@temporalio/client';
+import { Metadata, status as grpcStatus } from '@grpc/grpc-js';
+import { ServiceError, WorkflowClient } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { preplanGoalCloseBytes, SignedPreplanGoalCloseSchema } from '../../src/contracts/preplan-goal-close.ts';
-import { workflowKey } from '../../src/persistence/commands.ts';
+import { CommandSchema, workflowKey } from '../../src/persistence/commands.ts';
 import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
-import { project, workflowQueues } from '../../src/temporal/wire.ts';
-import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import { opaqueWorkflowId, project, workflowQueues } from '../../src/temporal/wire.ts';
+import { STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import { pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
 import { closePreplanGoal } from '../../tools/g5-pilot-preplan-close.ts';
 import { evidence } from '../contracts/fixtures.ts';
@@ -80,7 +81,7 @@ void test('#450 Owner signer binds the full Goal, create cursor, reason and evid
   assert.equal(verify(null, preplanGoalCloseBytes({ ...proof.claims, evidence: reason }), publicKey, signature), false);
 });
 
-void test('#450 reads the committed projection after Temporal reports completion', async t => {
+void test('#450 close caller waits for its worker and reads the committed terminal projection', async t => {
   const unavailable = () => Promise.reject(new Error('unexpected fixture call'));
   const { scope, goalId } = pilotPlanPath(config, config.dispatch!.runId);
   const path = { scope, goalId };
@@ -113,22 +114,33 @@ void test('#450 reads the committed projection after Temporal reports completion
   const cancelled = step(1, { sequence: 1, token: created.token }, proofDigest);
   const finished = step(2, { sequence: 2, token: cancelled.token }, proofDigest);
 
-  for (const completion of ['startup', 'poll'] as const) {
+  for (const completion of ['startup', 'poll', 'slow cancel', 'slow restart', 'no query reply'] as const) {
     await t.test(completion, async t => {
+      const noReply = completion === 'no query reply';
+      const slow = completion.startsWith('slow') || noReply;
+      const sequence = completion === 'slow cancel' || noReply ? 1 : completion === 'slow restart' ? 2 : 3;
+      const current = [created, cancelled, finished][sequence - 1]!;
       let projected = false;
+      let terminal = !slow;
       let describes = 0;
+      let queries = 0;
+      let firstQueryDescribe = 0;
       const sql: Sql = { query: statement => {
         if (statement.includes('FROM v2.g5_owner_key_pin')) return Promise.resolve({ rowCount: 1,
           rows: [{ spki: publicKey.export({ format: 'der', type: 'spki' }), spki_digest: g5OwnerSpkiDigest(publicKey) }] });
         if (statement.includes('FROM v2.goal_heads')) return Promise.resolve({ rowCount: 1, rows: [{
-          revision: 3, sequence: 3, scope_epoch: 1, plan_id: null, admission_open: false,
-          workflow_key: key, workflow_lineage: lineage, workflow_sequence: projected ? 3 : 2,
-          workflow_phase: projected ? finished.phase : cancelled.phase, workflow_token: projected ? finished.token : cancelled.token,
-          workflow_terminal_pending: !projected, workflow_needs_reconciliation: !projected, preplan_close_digest: proofDigest,
+          revision: terminal ? 3 : sequence, sequence: terminal ? 3 : sequence, scope_epoch: 1, plan_id: null, admission_open: false,
+          workflow_key: key, workflow_lineage: lineage, workflow_sequence: projected ? 3 : terminal ? 2 : sequence,
+          workflow_phase: projected ? finished.phase : terminal ? cancelled.phase : current.phase,
+          workflow_token: projected ? finished.token : terminal ? cancelled.token : current.token,
+          workflow_terminal_pending: terminal && !projected,
+          workflow_needs_reconciliation: !projected && (terminal || sequence === 2),
+          preplan_close_digest: !terminal && sequence === 1 ? null : proofDigest,
         }] });
         if (statement.includes('FROM v2.goals')) return Promise.resolve({ rowCount: 1, rows: [{ body: goal }] });
         assert.match(statement, /FROM v2.outbox/u);
-        return Promise.resolve({ rowCount: 3, rows: [created, cancelled, finished] });
+        const rows = [created, cancelled, finished].slice(0, terminal ? 3 : sequence);
+        return Promise.resolve({ rowCount: rows.length, rows });
       } };
       const pool = { connect: () => Promise.resolve({ ...sql, release() {} }), end: () => Promise.resolve() };
       const journal = new FileDenialJournal(root, 'unused', Buffer.alloc(32));
@@ -137,19 +149,61 @@ void test('#450 reads the committed projection after Temporal reports completion
       const host = { resolve: (role: 'owner' | 'worker') =>
         Promise.resolve({ context: role === 'owner' ? ownerContext : workerContext, broker }),
         control: () => Promise.resolve(pool), observer: pool, recovery: unavailable, journal };
-      t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe: () => {
-        projected = ++describes >= (completion === 'startup' ? 1 : 2);
-        return Promise.resolve({ runId: lineage, type: WORKFLOW_TYPE, taskQueue: workflowQueues(config.environmentId, scope).control,
-          status: { name: projected ? 'COMPLETED' : 'RUNNING' } });
-      } }));
+      t.mock.method(WorkflowClient.prototype, 'getHandle', function (this: WorkflowClient, workflowId: string, runId?: string) {
+        return {
+          describe: () => {
+            describes++;
+            projected = terminal && describes >= (completion === 'startup' ? 1 : 2);
+            return Promise.resolve({ workflowId: opaqueWorkflowId(key), runId: lineage, type: WORKFLOW_TYPE,
+              taskQueue: workflowQueues(config.environmentId, scope).control, status: { name: projected ? 'COMPLETED' : 'RUNNING' } });
+          },
+          query: (name: string) => {
+            assert.equal(name, STATE_QUERY);
+            assert.equal(workflowId, opaqueWorkflowId(key));
+            assert.equal(runId, lineage);
+            assert.equal(this.options.queryRejectCondition, 'NOT_OPEN');
+            if (++queries === 1) {
+              firstQueryDescribe = describes;
+              if (noReply) {
+                const expired = Date.now() + 30_001;
+                t.mock.method(Date, 'now', () => expired);
+              }
+              const cause = Object.assign(new Error('workflow task outstanding'), {
+                code: grpcStatus.DEADLINE_EXCEEDED, details: '', metadata: new Metadata(),
+              });
+              return Promise.reject(new ServiceError('Failed to query Workflow', { cause }));
+            }
+            assert.equal(describes, firstQueryDescribe, 'retry must stay on the execution that timed out');
+            return Promise.resolve({ goal: key, lineage, cursor: { sequence, token: current.token }, phase: current.phase,
+              reasoningQueue: 'reasoning', wait: null, admission: false, reasoning: false, pausedFrom: null,
+              fence: false, pending: null, wake: sequence });
+          },
+        };
+      });
       t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
       t.mock.method(Worker, 'create', () => Promise.resolve({ runUntil: <T>(work: () => Promise<T>) => work() }));
-      const replay = t.mock.method(GoalIngress.prototype, 'submit', () => Promise.resolve());
+      const submitted: string[] = [];
+      t.mock.method(GoalIngress.prototype, 'submit', (_context: unknown, input: unknown) => {
+        const command = CommandSchema.parse(input);
+        assert.equal(command.kind, 'goal_control');
+        assert.ok(!slow || (sequence === 2 && command.control.kind === 'cancel') || queries === 2,
+          'submit ran before the worker served the query');
+        submitted.push(command.control.kind);
+        if (slow && (sequence === 1 || command.control.kind === 'finish_cancel')) terminal = true;
+        return Promise.resolve();
+      });
 
-      assert.deepEqual(await closePreplanGoal(config, host, goalId, proof, false),
+      const close = closePreplanGoal(config, host, goalId, proof, false);
+      if (noReply) {
+        await assert.rejects(close, { message: 'query_timeout' });
+        assert.equal(queries, 1);
+        assert.deepEqual(submitted, []);
+        return;
+      }
+      assert.deepEqual(await close,
         { status: 'cancelled', goalId, lineage, sequence: 3, proofDigest });
-      assert.equal(replay.mock.callCount(), 1);
-      assert.partialDeepStrictEqual(replay.mock.calls[0]?.arguments[1], { control: { kind: 'finish_cancel' } });
+      assert.deepEqual(submitted,
+        sequence === 1 ? ['cancel'] : sequence === 2 ? ['cancel', 'finish_cancel'] : ['finish_cancel']);
     });
   }
 });

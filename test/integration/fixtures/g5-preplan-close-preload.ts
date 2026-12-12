@@ -1,4 +1,4 @@
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, readFile, rename, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 
@@ -14,6 +14,51 @@ if (isMainThread) {
       return (_context, request) => Promise.resolve(request.operation === 'goal.control.owner' ? ref : undefined);
     },
   });
+
+  const queryFixture = process.env.G5_TEST_PREPLAN_QUERY;
+  if (queryFixture) {
+    const { WorkflowClient } = await import('@temporalio/client');
+    const { Worker } = await import('@temporalio/worker');
+    const { STATE_QUERY } = await import('../../../src/temporal/workflows/protocol.ts');
+    const { reached, release, mismatchAt } = JSON.parse(await readFile(queryFixture, 'utf8')) as {
+      reached?: string; release?: string; mismatchAt?: number;
+    };
+    const prototype = WorkflowClient.prototype as unknown as {
+      _queryWorkflowHandler: (input: import('@temporalio/client').WorkflowQueryInput) => Promise<unknown>;
+    };
+    const query = prototype._queryWorkflowHandler;
+    let attempts = 0;
+    prototype._queryWorkflowHandler = async function (input) {
+      if (input.queryType !== STATE_QUERY || input.workflowExecution.workflowId !== 'goal-' + G5_TEST_PREPLAN_GOAL) {
+        return query.call(this, input);
+      }
+      const attempt = ++attempts;
+      if (attempt === 1 && reached) {
+        await writeFile(reached + '.tmp', JSON.stringify({ at: Date.now(), runId: input.workflowExecution.runId }), { mode: 0o600 });
+        await rename(reached + '.tmp', reached);
+      }
+      const result = await query.call(this, input);
+      // Simulate a stale reply from before the create projection after the real query succeeds.
+      if (attempt === mismatchAt) {
+        return { ...(result as object), cursor: { sequence: 0, token: null } };
+      }
+      return result;
+    };
+    if (release) {
+      const create = Worker.create.bind(Worker);
+      Worker.create = async options => {
+        const worker = await create(options);
+        const native = Reflect.get(worker, 'nativeWorker') as { pollWorkflowActivation(): Promise<Buffer> };
+        const poll = native.pollWorkflowActivation.bind(native);
+        native.pollWorkflowActivation = async () => {
+          // Hold the local worker at the actual poll boundary while real queries reach the server.
+          while (worker.getState() === 'RUNNING' && !await access(release).then(() => true, () => false)) await delay(25);
+          return poll();
+        };
+        return worker;
+      };
+    }
+  }
 
   if (G5_TEST_PREPLAN_BARRIER) {
     const { sequence, after, reached, release } = JSON.parse(await readFile(G5_TEST_PREPLAN_BARRIER, 'utf8')) as {

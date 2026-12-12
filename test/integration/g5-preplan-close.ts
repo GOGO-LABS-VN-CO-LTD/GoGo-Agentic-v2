@@ -216,7 +216,7 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       releaseAfterMs?: number; mismatchUnderLock?: boolean; onDenial?: (elapsedMs: number) => void;
     }) => {
       const reached = join(files.directory, runId + '.query-reached');
-      const release = join(files.directory, runId + '.poll-release');
+      const release = releaseAfterMs === undefined ? undefined : join(files.directory, runId + '.poll-release');
       const queryFixture = await files.file(runId + '.query.json', JSON.stringify({ reached, release, mismatchUnderLock }));
       const run = launch(undefined, undefined, queryFixture);
       const outcome = run.then(value => ({ value, at: Date.now() }), (error: unknown) => ({ error, at: Date.now() }));

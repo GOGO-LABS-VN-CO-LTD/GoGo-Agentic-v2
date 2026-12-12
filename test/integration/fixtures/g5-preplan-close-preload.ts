@@ -58,8 +58,8 @@ if (isMainThread) {
       }
       return result;
     };
+    const create = Worker.create.bind(Worker);
     if (release) {
-      const create = Worker.create.bind(Worker);
       Worker.create = async options => {
         const worker = await create(options);
         const native = Reflect.get(worker, 'nativeWorker') as { pollWorkflowActivation(): Promise<Buffer> };
@@ -71,6 +71,9 @@ if (isMainThread) {
         };
         return worker;
       };
+    } else {
+      // Isolate the native poller while the real client queries the original workflow.
+      Worker.create = options => create({ ...options, taskQueue: options.taskQueue + '-no-poll' });
     }
   }
 

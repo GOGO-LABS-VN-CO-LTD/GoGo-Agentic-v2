@@ -15,6 +15,29 @@ REVOKE CREATE ON SCHEMA v2 FROM v2_recovery;
 REVOKE ALL ON FUNCTION v2.lock_preplan_close_gate(text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.lock_preplan_close_gate(text,text) TO v2_app;
 
+-- Only the trusted signing path (v2_provision) and the grant resolver
+-- (v2_policy) may compute tags. The control login holds neither role.
+CREATE TABLE v2.preplan_close_attestation_key (
+  singleton boolean PRIMARY KEY CHECK (singleton),
+  secret bytea NOT NULL CHECK (octet_length(secret)=32)
+);
+REVOKE ALL ON v2.preplan_close_attestation_key FROM PUBLIC;
+INSERT INTO v2.preplan_close_attestation_key VALUES (true,v2_stop_crypto.gen_random_bytes(32));
+ALTER TABLE v2.preplan_close_attestation_key ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.preplan_close_attestation_key FORCE ROW LEVEL SECURITY;
+CREATE POLICY preplan_close_attestation_key_read ON v2.preplan_close_attestation_key
+  FOR SELECT TO v2_owner USING (singleton);
+
+CREATE FUNCTION v2.preplan_close_attestation(claims jsonb,proof v2.digest)
+RETURNS v2.digest LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
+  SELECT encode(v2_stop_crypto.hmac(
+    convert_to(v2.g5_canonical_digest(jsonb_build_array('g5-preplan-close-v1',claims,proof)),'UTF8'),
+    k.secret,'sha256'),'hex')::v2.digest
+  FROM v2.preplan_close_attestation_key k WHERE k.singleton
+$$;
+REVOKE ALL ON FUNCTION v2.preplan_close_attestation(jsonb,v2.digest) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.preplan_close_attestation(jsonb,v2.digest) TO v2_policy,v2_provision;
+
 CREATE TABLE v2.preplan_close_issuances (
   scope_id text NOT NULL,
   goal_id v2.id NOT NULL,
@@ -55,7 +78,8 @@ GRANT SELECT (revision,sequence,workflow_sequence,workflow_phase,workflow_lineag
 GRANT SELECT (grant_revision,grant_epoch) ON v2.policy_decisions TO v2_policy;
 
 GRANT CREATE ON SCHEMA v2 TO v2_policy;
-CREATE FUNCTION v2.resolve_preplan_close_grant(s text,g text,old_ref jsonb,claims jsonb,proof v2.digest,policy_id text,issue boolean)
+CREATE FUNCTION v2.resolve_preplan_close_grant(s text,g text,old_ref jsonb,claims jsonb,proof v2.digest,policy_id text,
+  issue boolean,attestation v2.digest)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,v2,pg_temp AS $$
 DECLARE
   original v2.grants;
@@ -102,10 +126,14 @@ BEGIN
   END IF;
   IF until_time <= at_time THEN RETURN '"proof_expired"'::jsonb; END IF;
   IF original.expires_at > at_time THEN RETURN '"live"'::jsonb; END IF;
-  IF NOT issue THEN RETURN '"expired"'::jsonb; END IF;
+  IF issue IS NOT TRUE THEN RETURN '"expired"'::jsonb; END IF;
+  IF attestation IS NULL OR sha256(decode(attestation,'hex'))
+      IS DISTINCT FROM sha256(decode(v2.preplan_close_attestation(claims,proof),'hex')) THEN
+    RETURN NULL;
+  END IF;
 
-  -- The CLI has already checked signed claims, the create event and the pinned Temporal execution
-  -- while holding this Goal lock. The existing close fence must be recorded before we can issue.
+  -- The attestation binds the Owner-signed proof. The CLI also checks the create
+  -- event and pinned Temporal execution before recording the close fence.
   IF NOT EXISTS (SELECT 1 FROM v2.goal_heads h WHERE (h.scope_id,h.goal_id)=(s,g)
       AND (h.preplan_close_digest,h.workflow_key,h.workflow_lineage::text,h.recovery_generation::text)
         =(proof,claims->>'workflowKey',claims->>'lineage',claims->>'generation')
@@ -131,9 +159,9 @@ BEGIN
     VALUES (s,g,proof,old_ref,grant_key,claims,at_time,until_time,cancel_binding,finish_binding);
   RETURN jsonb_build_object('grantId',grant_key,'revision',1,'revokeEpoch',0);
 END $$;
-ALTER FUNCTION v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean) OWNER TO v2_policy;
-REVOKE ALL ON FUNCTION v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean) TO v2_app;
+ALTER FUNCTION v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean,v2.digest) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean,v2.digest) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean,v2.digest) TO v2_app;
 
 CREATE FUNCTION v2.preplan_close_grant_allows(grant_key text,goal_key text,command_key text,request_hash text,
   correlation text,expected_revision bigint)

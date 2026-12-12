@@ -38,6 +38,15 @@ import { provision, storeGrant } from './pg-fixture.ts';
 import { withPilotTopology } from './temporal-topology.ts';
 
 const exec = promisify(execFile);
+
+export const productionClosePreload = {
+  execArgv: ['--import', './tools/g5-pilot-host-preload.ts'],
+  env: {
+    G5_DISPATCH_PRELOAD: fileURLToPath(new URL('../../src/entry/g5-pilot-dispatch-preload.ts', import.meta.url)),
+    G5_DISPATCH_SERVICES: undefined, G5_DISPATCH_SERVICES_SHA256: undefined, NODE_OPTIONS: undefined, NODE_PATH: undefined,
+  },
+};
+
 export function assertCrashSignal(error: unknown) {
   assert.ok(error instanceof Error && 'signal' in error);
   assert.equal(error.signal, 'SIGKILL');
@@ -193,10 +202,13 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       return { G5_APPROVED_CUSTODY_PLAN: file, G5_APPROVED_CUSTODY_DIGEST: checksum, G5_OWNER_NOTICE_INBOX: noticeInbox };
     };
     let productionEnv: Awaited<ReturnType<typeof prepareProductionCustody>> | undefined;
-    const launch = (input = closeFile, barrier?: string) => exec(process.execPath, ['--import', 'tsx', '--import',
-      closeGrant?.productionCustody ? './src/entry/g5-pilot-dispatch-preload.ts' : './test/integration/fixtures/g5-preplan-close-preload.ts',
+    const preload = closeGrant?.productionCustody ? productionClosePreload : {
+      execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preplan-close-preload.ts'],
+      env: {},
+    };
+    const launch = (input = closeFile, barrier?: string) => exec(process.execPath, [...preload.execArgv,
       'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-preplan-goal', configFile, goalId, input], {
-      signal: t.signal, env: { ...process.env, ...productionEnv, G5_PILOT_WINDOW: undefined,
+      signal: t.signal, env: { ...process.env, ...preload.env, ...productionEnv, G5_PILOT_WINDOW: undefined,
         G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_GOAL: goal },
     });
     const close = async (input?: string) => JSON.parse((await launch(input)).stdout) as unknown;

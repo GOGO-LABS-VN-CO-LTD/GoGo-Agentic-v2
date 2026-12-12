@@ -22,6 +22,7 @@ import { bootstrapPilot, pilotDispatchPools, pilotGitHubReadback, provisionPilot
   verifiedIdentity } from '../../tools/g5-pilot.ts';
 import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
+import { productionClosePreload } from '../integration/g5-preplan-close.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
 import { assertPilotWindowPrepare, transitionDispatchEnv } from '../integration/g5-pilot-dispatch.ts';
 
@@ -139,6 +140,17 @@ void test('#384 workflow threads can start with the interrupted-finalize preload
 void test('#450 workflow threads can start with the pre-plan close preload', async () => {
   const worker = new Worker(new URL('data:text/javascript,0'), {
     execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preplan-close-preload.ts'] });
+  assert.deepEqual(await once(worker, 'exit'), [0]);
+});
+
+void test('#450 production custody close starts a workflow thread with the CLI preload', async t => {
+  await mkdir('dist', { recursive: true });
+  const dir = await mkdtemp(resolve('dist', 'g5-close-worker-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const entry = join(dir, 'worker.cjs');
+  await writeFile(entry, '');
+  const worker = new Worker(entry, { execArgv: productionClosePreload.execArgv,
+    env: { ...process.env, ...productionClosePreload.env } });
   assert.deepEqual(await once(worker, 'exit'), [0]);
 });
 

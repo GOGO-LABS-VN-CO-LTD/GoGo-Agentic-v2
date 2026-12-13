@@ -88,6 +88,7 @@ const caseLabels = {
     '#415/A-04 authenticated pre-start readback controls critic retirement',
     '#441/A-03 transition receipt writes require the pilot provision login',
     '#450/A-02 pre-plan close SQL requires the pilot control login',
+    '#454/A-01 caller grant receipts require the pilot provision login',
   ],
   // Stored schema-v1 canonical decisions still carry this slot.
   'integration-postgres-b': legacyPostgresBCases,
@@ -141,6 +142,7 @@ const fileLabels = {
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
     'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-verifier-revoke.test.ts', 'temporal-pilot-verifier-expiry.test.ts',
     'temporal-pilot-preplan-close-proof.test.ts',
     'temporal-pilot-preplan-close-race.test.ts',
@@ -162,7 +164,10 @@ const fileLabels = {
     'temporal-pilot-preplan-close-work.test.ts',
     'temporal-pilot-preplan-close-readiness.test.ts',
   ],
-  [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
+  [temporalPilotCritiqueSlot]: [
+    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
+  ],
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],
   'integration-temporal-br20': ['br20-stock.test.ts'],

@@ -1365,13 +1365,20 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     if (verb === 'renew') {
       const proof: unknown = JSON.parse(await readFile(z.string().min(1).parse(reviewId), 'utf8'));
       // Serialize with prepare and revoke for this Goal. A retry with the same proof returns the same receipt.
-      return withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof)));
+      // The committed event still needs this connection to wake its workflow before the finally block closes it.
+      return await withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof)));
     }
     if (verb === 'prepare' && goalId === '--bind-legacy') {
       const { head, plan: existing } = await read(owner!);
       requirePilot(!head.intake_digest, 'incomplete_goal_intake');
       const plan = requirePlan(existing);
-      const createReceipt = await commands.bindLegacyPilotRequest(owner!.context, goalPath, config.environmentId, settings.runId);
+      const createReceipt = await commands.bindLegacyPilotRequest(owner!.context, goalPath, config.environmentId, settings.runId)
+        .catch((error: unknown) => {
+          if (error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') {
+            throw new PilotBlocked('bind_legacy_goal_create grant_invalid_or_expired decision=' + error.decisionId, { cause: error });
+          }
+          throw error;
+        });
       return { ...info, goalId: path.goalId, logicalRunId: opaqueWorkflowId(workflowKey(config.environmentId, goalPath)),
         legacyPilotRunId: settings.runId, createReceipt, planDigest: planDigest(plan), scopeEpoch: plan.scopeEpoch };
     }

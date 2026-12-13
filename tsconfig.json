@@ -18,5 +18,5 @@
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["eslint.config.ts", "src/**/*", "tools/**/*", "test/**/*"]
+  "include": ["eslint.config.ts", "src/**/*", "tools/**/*", "test/**/*", "deploy/g5/host/*.ts"]
 }

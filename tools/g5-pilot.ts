@@ -70,7 +70,7 @@ const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, ap
   'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
   attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
   'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'relay-notices': 2,
-  'issue-grant': 4, 'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
+  'reissue-caller-grants': 4, 'issue-grant': 4, 'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -826,6 +826,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         const proof = await check('preplan_close_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
         return await closePreplanGoal(config, host, args[2]!, proof, legacyPreplanClose);
       }
+      if (command === 'reissue-caller-grants') {
+        const { reissuePilotCallerGrants } = await import('./g5-pilot-caller-reissue.ts');
+        const proof = await check('caller_reissue_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
+        return await reissuePilotCallerGrants(config, host, args[2]!, proof);
+      }
       return await runPilotDispatch(config, host, [command, ...args.slice(2)]);
     }
 
@@ -901,6 +906,14 @@ export async function pilotMain(args: string[], testInventoryPinPath?: string) {
     if ('status' in result && result.status === 'denied') process.exitCode = 1;
   }
   catch (error) {
+    if (testInventoryPinPath && error instanceof PilotBlocked && error.message === 'preplan_close_query') {
+      for (let cause = error.cause; cause instanceof Error; cause = cause.cause) {
+        process.stderr.write('goalState RPC ' + JSON.stringify({
+          name: cause.name, message: cause.message, code: 'code' in cause ? cause.code : undefined,
+          details: 'details' in cause ? cause.details : undefined,
+        }) + '\n');
+      }
+    }
     const dispatch = Object.hasOwn(dispatchLengths, (args[0] === '--test-loopback-readback' ? args[1] : args[0]) ?? '');
     process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
       : error instanceof PolicyDenied ? 'denied ' + error.decisionId

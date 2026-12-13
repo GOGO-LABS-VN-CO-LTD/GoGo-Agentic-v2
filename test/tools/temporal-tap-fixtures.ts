@@ -54,6 +54,8 @@ export const critiqueNames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-cleanup-pending',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-relay',
   '#381 G5 prepare resumes after pending, author and critic process deaths',
+  '#454 expired Owner callers renew three roots and admit the original RUN successor',
+  '#454 Owner caller proof rejects drift and concurrent retries share one receipt',
 ] as const;
 
 const legacyPilotNames = [...dispatchPlannerNames, ...critiqueNames];

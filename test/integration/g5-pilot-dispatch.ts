@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
+import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
@@ -1166,7 +1167,9 @@ export function transitionDispatchEnv(configFile: string): NodeJS.ProcessEnv {
   return { G5_TEST_DISPATCH_CONFIG: configFile };
 }
 
-export function g5DeploymentTransitionCase(t: TestContext, mode: 'terminal' | 'denial-race' | 'preplan') {
+type TransitionMode = 'terminal' | 'denial-race' | 'preplan' | 'caller-resume' | 'caller-proofs';
+
+export function g5DeploymentTransitionCase(t: TestContext, mode: TransitionMode) {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, 'transition', false, undefined, undefined, mode);
 }
 
@@ -1179,11 +1182,13 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
-  revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: 'terminal' | 'denial-race' | 'preplan',
+  revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
   verifierLoss?: 'revoke' | 'expiry') {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
+  const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs';
+  const historicalTransition = transitionMode === 'terminal' || callerReissue;
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
   let policy: PilotConfig['rolePolicy'] | undefined;
   let targetPolicy: PilotConfig['rolePolicy'] | undefined;
@@ -1198,7 +1203,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const { rolePolicy } = configSchema.parse(await readJson(join(output, 'pilot.json')));
     policy = pilotReplanFixturePolicy(rolePolicy, verifierLoss === 'revoke');
     if (transitionMode) {
-      targetPolicy = transitionMode === 'terminal' ? rolePolicy : policy;
+      targetPolicy = historicalTransition ? rolePolicy : policy;
       policy = transitionSource(policy);
     }
   }
@@ -1333,12 +1338,14 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }),
       ...(revisionCase === 'material' && { G5_TEST_MATERIAL_CRITIQUE: '1' }) };
     async function approveCustody(approvalGrant: DirectGrant, planPath = path, grants = callerGrants, replans?: unknown[],
-      baseReviewer?: { subject: typeof owner.subject; publicKey: string }, policyDigest = config.policyDigest) {
+      baseReviewer?: { subject: typeof owner.subject; publicKey: string }, policyDigest = config.policyDigest, name = 'custody-plan.json') {
       const proposal = { environmentId: config.environmentId, policyDigest, path: planPath,
         memberships: [], grants: { ...grants, approvalGrant }, ...(replans && { replans }), ...(baseReviewer && { baseReviewer }) };
       const checksum = canonicalDigest(proposal);
-      env.G5_APPROVED_CUSTODY_PLAN = await files.file('custody-plan.json', JSON.stringify({ ...proposal, planDigest: checksum }));
+      const custodyPath = await files.file(name, JSON.stringify({ ...proposal, planDigest: checksum }));
+      env.G5_APPROVED_CUSTODY_PLAN = custodyPath;
       env.G5_APPROVED_CUSTODY_DIGEST = checksum;
+      return { custodyPath, checksum };
     }
     if (production) await approveCustody(approval);
     const wrapperEnv: NodeJS.ProcessEnv = {};
@@ -1691,6 +1698,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...runKeys, predecessor]);
           const decision = ApprovalSchema.parse((await query('SELECT body FROM v2.approvals WHERE (scope_id,goal_id,approval_id)=($1,$2,$3)',
             [...runKeys, approvalId])).rows[0]?.body);
+          assert.equal(decision.approvalId, approvalId);
           const rootIds = prepared.builderGrants.map(ref => ref.grantId);
           assert.equal(decision.authorization.grantId, approval.grantId);
           const expired = new Date(Date.parse(decision.decidedAt) + 1).toISOString();
@@ -1734,9 +1742,26 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await Promise.all([app.end(), observer.end()]);
           sourcePoolsClosed = true;
           // Snapshot the installed pre-#440 deployment binding for the terminal rehearsal.
+          const reissuePredecessors = {
+            'goal.control.owner': callerGrantRef(callerGrants['goal.control.owner']!),
+            'goal.read': callerGrantRef(callerGrants['goal.read']!),
+          };
+          // The unbound legacy rehearsal uses the same expiry for all three kit caller grants.
+          const expiredLegacyCreateGrantId = transitionMode === 'caller-proofs' ? callerGrants['goal.create']!.grantId : undefined;
+          if (callerReissue) {
+            const expiredCallerIds = Object.values(reissuePredecessors).map(ref => ref.grantId);
+            if (expiredLegacyCreateGrantId) expiredCallerIds.push(expiredLegacyCreateGrantId);
+            assert.equal((await query(`UPDATE v2.grants
+              SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
+              WHERE scope_id=$1 AND grant_id=ANY($2::text[]) AND clock_timestamp()>$3::text::timestamptz`,
+            [key, expiredCallerIds, expired])).rowCount, expiredCallerIds.length);
+            for (const [operation, grant] of Object.entries(callerGrants)) {
+              if (expiredCallerIds.includes(grant.grantId)) callerGrants[operation] = { ...grant, expiresAt: expired };
+            }
+          }
           const historicalPin = transitionMode !== 'denial-race';
           const from = historicalPin ? legacyDeploymentPolicyDigest(transitionSource(targetPolicy)) : config.policyDigest;
-          if (transitionMode === 'terminal') {
+          if (historicalTransition) {
             assert.equal(from, legacyPilotPolicyDigest);
             assert.equal((await query(`UPDATE v2.deployment SET policy_digest=$1
               WHERE singleton AND environment_id=$2 AND policy_digest=$3`,
@@ -1750,7 +1775,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const identitySource = { ...source, identities: {
             ...source.identities, owner: { ...source.identities.owner, publicKeyFile: files.config.identities.owner.publicKeyFile },
           } };
-          if (transitionMode === 'terminal') {
+          if (historicalTransition) {
             assert.notEqual(rolePolicyDigest(source.rolePolicy), from);
             source.identities = await resignTransitionIdentities(identitySource, from, files.ownerKey.privateKey, files.workerKey.privateKey,
               (name, body) => files.file('historical-' + name, body));
@@ -1794,10 +1819,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               } finally { await connection.close(); }
             } finally { await Promise.all([app.end(), observer.end()]); }
           };
+          const fromCustody = callerReissue
+            ? await approveCustody(approval, path, callerGrants, undefined, undefined, from, 'custody-from.json') : undefined;
           const fixture = { source, target, admin: clone, file: files.file, configCli,
             cli: (verb: string, ...args: string[]) => configCli(source, verb, ...args),
             plan, approvalId, logicalRunId, ownerKey: files.ownerKey,
-            prepareTargetCustody: () => approveCustody(approval, path, callerGrants, undefined, undefined, to),
+            ...(expiredLegacyCreateGrantId && { expiredLegacyCallers: {
+              createGrantId: expiredLegacyCreateGrantId, expiresAt: expired,
+              grantIds: [expiredLegacyCreateGrantId, ...Object.values(reissuePredecessors).map(ref => ref.grantId)],
+            } }),
+            prepareTargetCustody: async () => { await approveCustody(approval, path, callerGrants, undefined, undefined, to); },
             withProjection };
           if (transitionMode === 'denial-race') {
             // Commit a real old-digest edge in the original DB. The restore clone
@@ -1853,7 +1884,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             });
             return;
           }
-          await rehearsalTransition(t, transitionMode, fixture);
+          await rehearsalTransition(t, transitionMode === 'denial-race' ? 'denial-race' : 'terminal', fixture);
+          if (callerReissue) {
+            assert.ok(fromCustody);
+            const { exerciseCallerGrantReissue } = await import('./g5-caller-grant-reissue.ts');
+            await exerciseCallerGrantReissue(t, {
+              ...fixture, mode: transitionMode, predecessor, predecessors: reissuePredecessors,
+              rootIds: [...rootIds, decision.authorization.grantId], checkpointBefore, fromCustody,
+              setCustody(custodyPath, checksum) {
+                env.G5_APPROVED_CUSTODY_PLAN = custodyPath;
+                env.G5_APPROVED_CUSTODY_DIGEST = checksum;
+              },
+              modelCalls: () => readFile(admissionModelTrace, 'utf8'),
+            });
+            assert.equal((await history()).runId, temporalBefore.runId);
+            assert.equal(await readFile(admissionModelTrace, 'utf8'), callsBefore);
+            return;
+          }
           if (transitionMode === 'denial-race') return;
           appDsn = await dsn(target.database.app);
           Object.assign(config, target);

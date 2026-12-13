@@ -10,11 +10,16 @@ import policy from '../../tools/trusted-admission/policy.json' with { type: 'jso
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
 
 const lifecycleFile = 'test/integration/temporal.test.ts';
+const reissueFiles = [
+  'test/integration/temporal-pilot-caller-reissue.test.ts',
+  'test/integration/temporal-pilot-caller-reissue-proofs.test.ts',
+];
 const pilotFiles = [
   'test/integration/temporal-pilot-dispatch.test.ts',
   'test/integration/temporal-pilot-dispatch-policy.test.ts',
   'test/integration/temporal-pilot-planner.test.ts',
   'test/integration/temporal-pilot-deployment-transition.test.ts',
+  ...reissueFiles,
   'test/integration/temporal-pilot-verifier-revoke.test.ts',
   'test/integration/temporal-pilot-verifier-expiry.test.ts',
   'test/integration/temporal-pilot-preplan-close-proof.test.ts',
@@ -35,8 +40,8 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   assert.deepEqual(testFiles(pilot), pilotFiles);
   const dispatchPlanner = manifest.scripts['test:temporal-pilot-dispatch-planner:it'];
   const critique = manifest.scripts['test:temporal-pilot-critique:it'];
-  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, -1));
-  assert.deepEqual(testFiles(critique), pilotFiles.slice(-1));
+  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, -1).filter(file => !reissueFiles.includes(file)));
+  assert.deepEqual(testFiles(critique), [...pilotFiles.slice(-1), ...reissueFiles]);
   for (const script of [lifecycle, pilot, dispatchPlanner, critique]) {
     assert.match(script, /^V2_TEMPORAL_IT=1 /u);
     assert.match(script, / --test-reporter=tap --test-concurrency=1 --test-timeout=540000 /u);
@@ -45,7 +50,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   for (const script of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
     assert.deepEqual(testFiles(script).filter(file => files.includes(file)), files);
   }
-  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [dispatchPlannerSlot, 28], [critiqueSlot, 20]] as const) {
+  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [dispatchPlannerSlot, 28], [critiqueSlot, 22]] as const) {
     const shard = integrationShards.find(entry => entry.name === slot);
     const gate = policy.roster.find(entry => entry.slot === slot);
     assert.ok(shard?.kind === 'temporal' && gate?.kind === 'tap');
@@ -99,7 +104,7 @@ void test('#420 CI matrix CLI publishes both pilot slots with their protected sc
   });
   assert.match(matrix, /^integration_matrix=/u);
   const { include } = JSON.parse(matrix.slice('integration_matrix='.length)) as { include: { name: string; script: keyof typeof manifest.scripts; title: string; minimum: number }[] };
-  const expected = [['dispatch-planner', 28], ['critique', 20]] as const;
+  const expected = [['dispatch-planner', 28], ['critique', 22]] as const;
   const slots = expected.map(([suffix]) => `integration-temporal-pilot-${suffix}`);
   assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
   for (const [suffix, minimum] of expected) {

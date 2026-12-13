@@ -19,7 +19,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
-import { TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
+import { Connection, TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
@@ -36,7 +36,7 @@ import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
-import { PolicyAdmin } from '../../src/persistence/policy.ts';
+import { PolicyAdmin, PolicyDenied } from '../../src/persistence/policy.ts';
 import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
@@ -209,6 +209,23 @@ void test('#379 exports the exact unsigned bytes for Owner renewal of the commit
   assert.equal(Date.parse(claims.expiresAt) - Date.parse(claims.notBefore), 1_200_000);
   assert.deepEqual(Buffer.from(signingBytesBase64, 'base64'), runRenewalBytes(claims));
   assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#441 renew keeps Temporal connected through the committed event wake', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('agent'));
+  const close = t.mock.method(Connection.prototype, 'close');
+  const event = { commandId: claims.commandId, sequence: 2, path: { scope: path.scope, goalId: path.goalId } };
+  t.mock.method(Commands.prototype, 'renewRunAuthorization', () => Promise.resolve(event));
+  const wake = t.mock.method(GoalIngress.prototype, 'wake', async (_context: unknown, target: unknown) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(target, event.path);
+    if (close.mock.callCount()) throw new Error('Temporal connection already closed');
+    return 'sent';
+  });
+  assert.deepEqual(await pilot.renewAgainstLedger(claims), { event, delivery: 'sent' });
+  assert.equal(wake.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
 });
 
 void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {
@@ -1526,6 +1543,18 @@ void test('#379 prepare --bind-legacy returns the existing identity without a ne
   assert.equal(issue.mock.callCount(), 0);
   assert.equal(pilot.goals(), goals);
   assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#454 prepare --bind-legacy identifies a refused goal.create grant', async t => {
+  const pilot = fixture(t, 'ordered');
+  const decisionId = 'a'.repeat(64);
+  const denial = new PolicyDenied(decisionId, 'grant_invalid_or_expired');
+  const bind = t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.reject(denial));
+  await assert.rejects(pilot.bindLegacy(), {
+    message: 'bind_legacy_goal_create grant_invalid_or_expired decision=' + decisionId,
+    cause: denial,
+  });
+  assert.equal(bind.mock.callCount(), 1);
 });
 
 void test('Fable F-03 review output strips callback data', async t => {

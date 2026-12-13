@@ -25,7 +25,7 @@ const logins = {
 } as const;
 
 export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal) {
-  return async (command: 'grant' | 'verification' | 'transition-deployment' | 'renew', name: string, claims: unknown) => {
+  return async (command: 'grant' | 'verification' | 'transition-deployment' | 'renew' | 'reissue-caller-grants', name: string, claims: unknown) => {
     const attempt = await mkdtemp(join(directory, name + '-'));
     const input = join(attempt, 'claims.json');
     const output = join(attempt, 'proof.json');

@@ -738,13 +738,43 @@ prepare chỉ ghi binding cho Goal và plan đã có. Kiểm receipt trả về 
 ./deploy/g5/host/g5-pilot.sh prepare "$CONFIG" --bind-legacy
 ```
 
-Nếu cả ba grant caller đã hết hạn cùng `grantExpiresAt`, RUN legacy chưa bind
-dừng ở `prepare --bind-legacy` với `BLOCKED bind_legacy_goal_create`. Lưu
-decision ID để đối chiếu. Dừng trước bước `renew`. Lệnh
-`reissue-caller-grants` cấp lại hai grant `goal.control.owner` và `goal.read`.
-Bước bind vẫn cần grant `goal.create` có hiệu lực cho purpose `planning`.
+Nếu `prepare --bind-legacy` trả `BLOCKED bind_legacy_goal_create` do cả
+ba caller grant hết hạn, lưu decision ID rồi chạy `reissue-caller-grants`
+trước khi bind. Owner ký proof với ba ref đúng Goal và epoch:
+`goal.create/planning`, `goal.control.owner/execution`, `goal.read/owner-review`.
+Dùng nonce mới và TTL tối đa 15 phút. Lần đầu, lấy cả ba ref từ plan FROM.
+Nếu RUN đã cài custody TO từ receipt hai grant, lấy `goal.create` gốc cùng
+hai successor `control/read` trong receipt cũ. Điền `priorReceiptDigest` bằng
+SHA-256 của canonical JSON toàn bộ receipt cũ. Cả ba predecessor phải đã hết
+hạn tự nhiên. Proof hai grant cũ vẫn dùng được để đọc lại receipt đã commit.
 
-Xuất một bộ claims cho mỗi grant đã hết hạn cần gia hạn. Dùng kind
+Owner ký draft bằng `g5-owner-sign.ts reissue-caller-grants`. Trên runtime
+host, ghi receipt mới vào file riêng tư, rồi dùng plan nguồn đã pin để
+tạo proposal. Khi nối tiếp receipt hai grant, `SOURCE_PLAN` là file TO đang
+dùng, `SOURCE_DIGEST` là digest đã pin của file đó và `PRIOR_RECEIPT` là
+file receipt hai grant. Lần đầu bỏ đối số `PRIOR_RECEIPT`.
+
+```sh
+umask 077
+./deploy/g5/host/g5-pilot.sh reissue-caller-grants "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF" > "$RECEIPT"
+./deploy/g5/host/g5-custody-to.sh propose "$CONFIG" "$SOURCE_PLAN" "$SOURCE_DIGEST" "$RECEIPT" \
+  ${PRIOR_RECEIPT:+"$PRIOR_RECEIPT"} > "$PROPOSAL"
+```
+
+Owner chạy `g5-custody-to.sh review "$PROPOSAL"`, kiểm đủ ba grant body rồi nhập
+toàn bộ digest 64 ký tự hex. Trên runtime host, cài proposal đã duyệt:
+
+```sh
+./deploy/g5/host/g5-custody-to.sh install "$CONFIG" "$SOURCE_PLAN" "$SOURCE_DIGEST" "$RECEIPT" \
+  "$APPROVED_PROPOSAL_DIGEST" ${PRIOR_RECEIPT:+"$PRIOR_RECEIPT"}
+```
+
+File mới `plan-to-<proposalDigest>.json` có mode `0600`. Giữ file nguồn.
+Nạp hai export `G5_APPROVED_CUSTODY_PLAN` và `G5_APPROVED_CUSTODY_DIGEST`
+từ kết quả cài đặt vào môi trường cho process CLI mới. Chạy lại
+`prepare --bind-legacy` trên cùng RUN và đối chiếu create receipt.
+
+Xuất đủ ba bộ claims trước khi chạy `renew` lần đầu nếu cả ba root đã hết hạn. Dùng kind
 `approval`, `agent` hoặc `repository`, cùng successor ID, command ID và nonce
 riêng cho từng proof. Chọn TTL đủ cho handoff và các thao tác còn lại, tối đa
 86.400 giây tính từ giờ PostgreSQL lúc xuất.

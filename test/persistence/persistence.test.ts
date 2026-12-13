@@ -152,10 +152,11 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   await assert.rejects(migrate(pool, undefined, 'recovery/084'), /recovery_084_unapproved_prefix/u);
   await assert.rejects(migrate(pool, undefined, 'recovery/085'), /recovery_085_unapproved_prefix/u);
   await assert.rejects(migrate(pool, undefined, 'recovery/086'), /recovery_086_unapproved_prefix/u);
+  await assert.rejects(migrate(pool, undefined, 'recovery/087'), /recovery_087_unapproved_prefix/u);
   const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
   const generationDigest = generation.digest;
   assert.equal(restores, 0);
-  for (const cut of ['087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+  for (const cut of ['088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
     const restoresBefore: number = restores;
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`, 'u');
     if (cut >= '080') {

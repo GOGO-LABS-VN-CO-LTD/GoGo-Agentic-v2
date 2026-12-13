@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  callerGrantOperations, callerGrantRef, callerGrantReissueBytes, SignedCallerGrantReissueSchema, type CallerGrant,
+  callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema,
+  SignedCallerGrantReissueSchema, type CallerGrant,
 } from '../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY, RolePolicySchema, rolePolicyDigest } from '../../src/contracts/policy.ts';
@@ -54,7 +55,7 @@ void test('#454 kit rollover produces TO custody that the production preload acc
   const fromPath = await privateFile(join(tenantRoot, 'plan.json'), JSON.stringify({ ...from, planDigest: canonicalDigest(from) }));
   const oldBytes = await readFile(fromPath);
   const approvalId = randomUUID();
-  const claims = {
+  const legacyClaims = {
     version: 1, action: 'reissue-caller-grants', environmentId: g5PilotEnvironment, policyDigest: toPolicyDigest,
     transitionReceiptId: 'c'.repeat(64), owner, ownerEpoch: 1, path, runId, logicalRunId: 'logical-run',
     workflowLineage: 'a3a732a2-edbe-4cb5-82aa-e59eca3acc6d', expectedGeneration: 0, planDigest: 'd'.repeat(64),
@@ -62,6 +63,9 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     predecessors: { 'goal.control.owner': callerGrantRef(control), 'goal.read': callerGrantRef(read) },
     nonce: 'nonce-1', issuedAt, expiresAt,
   } as const;
+  const claims = { ...legacyClaims, nonce: 'current', predecessors: {
+    ...legacyClaims.predecessors, 'goal.create': callerGrantRef(originalGrants['goal.create']),
+  } };
   const keys = generateKeyPairSync('ed25519');
   const privateKey = await privateFile(join(tenantRoot, 'owner-key'), keys.privateKey.export({ type: 'pkcs8', format: 'pem' }));
   const publicKey = await privateFile(join(tenantRoot, 'owner-public'), keys.publicKey.export({ type: 'spki', format: 'pem' }));
@@ -72,19 +76,36 @@ void test('#454 kit rollover produces TO custody that the production preload acc
   const extended = await privateFile(join(tenantRoot, 'extended.json'),
     JSON.stringify({ ...claims, expiresAt: new Date(Date.parse(issuedAt) + 15 * 60_000 + 1).toISOString() }));
   assert.throws(() => signer(extended, signed));
+  const legacyDraft = await privateFile(join(tenantRoot, 'legacy-draft.json'), JSON.stringify(legacyClaims));
+  assert.throws(() => signer(legacyDraft, signed));
   signer(draft, signed);
   const proof = SignedCallerGrantReissueSchema.parse(JSON.parse(await readFile(signed, 'utf8')));
   assert.equal(proof.claims.approvalId, approvalId);
   assert.deepEqual(proof.claims, claims);
   assert.equal(verify(null, callerGrantReissueBytes(claims), keys.publicKey, Buffer.from(proof.signature, 'base64url')), true);
 
-  const proofDigest = sha256(callerGrantReissueBytes(claims));
-  const successor = (old: CallerGrant, operation: keyof typeof callerGrantOperations) => ({
+  const successor = (old: CallerGrant, operation: keyof typeof callerGrantOperations, proofDigest: string) => ({
     ...old, grantId: 'g5-caller-' + canonicalDigest({ proofDigest, operation }), issuedAt, expiresAt,
   });
-  const grants = { 'goal.control.owner': successor(control, 'goal.control.owner'), 'goal.read': successor(read, 'goal.read') };
-  const receipt = { version: 1, proofDigest, claims, fromPolicyDigest, committedAt: issuedAt, grants,
-    successors: { 'goal.control.owner': callerGrantRef(grants['goal.control.owner']), 'goal.read': callerGrantRef(grants['goal.read']) } };
+  const proofDigest = sha256(callerGrantReissueBytes(claims));
+  const grants = {
+    'goal.create': successor(originalGrants['goal.create'], 'goal.create', proofDigest),
+    'goal.control.owner': successor(control, 'goal.control.owner', proofDigest),
+    'goal.read': successor(read, 'goal.read', proofDigest),
+  };
+  const refs = (bodies: Record<string, CallerGrant>) =>
+    Object.fromEntries(Object.entries(bodies).map(([operation, body]) => [operation, callerGrantRef(body)]));
+  const receipt = { version: 1, proofDigest, claims, fromPolicyDigest, committedAt: issuedAt, grants, successors: refs(grants) };
+  const legacyProofDigest = sha256(callerGrantReissueBytes(legacyClaims));
+  const legacyGrants = {
+    'goal.control.owner': successor(control, 'goal.control.owner', legacyProofDigest),
+    'goal.read': successor(read, 'goal.read', legacyProofDigest),
+  };
+  const legacyReceipt = { ...receipt, claims: legacyClaims, proofDigest: legacyProofDigest, grants: legacyGrants,
+    successors: { 'goal.control.owner': callerGrantRef(legacyGrants['goal.control.owner']), 'goal.read': callerGrantRef(legacyGrants['goal.read']) } };
+  assert.deepEqual(CallerGrantReissueReceiptSchema.parse(legacyReceipt), legacyReceipt);
+  assert.throws(() => CallerGrantReissueReceiptSchema.parse({ ...legacyReceipt, grants }));
+  assert.throws(() => CallerGrantReissueReceiptSchema.parse({ ...receipt, successors: legacyReceipt.successors }));
   const receiptPath = await privateFile(join(tenantRoot, 'receipt.json'), JSON.stringify(receipt));
   const identity = { externalId: 'owner', subject: owner, epoch: 1, proofFile: 'owner-proof', publicKeyFile: publicKey };
   const config: PilotConfig = {
@@ -140,7 +161,7 @@ void test('#454 kit rollover produces TO custody that the production preload acc
   assert.throws(() => review(planDigest.slice(0, 12)), refusal('custody_owner_digest'));
   const approved = review(planDigest).trim();
   assert.throws(() => kit('install', fromPath, undefined, '0'.repeat(64)), refusal('custody_owner_digest'));
-  const planPath = join(tenantRoot, 'plan-to-' + toPolicyDigest + '.json');
+  const planPath = join(tenantRoot, 'plan-to-' + planDigest + '.json');
   await privateFile(planPath, '{}');
   assert.throws(() => kit('install', fromPath, undefined, planDigest), refusal('custody_destination_conflict'));
   assert.equal(await readFile(planPath, 'utf8'), '{}');
@@ -162,7 +183,7 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     const ref = await lookup(context, { version: 1, operation, resource, purpose, correlationId: 'custody-test' });
     assert.deepEqual(ref, receipt.successors[operation]);
   }
-  assert.equal(proposed.grants['goal.create']?.grantId, 'create');
+  assert.deepEqual(proposed.grants['goal.create'], grants['goal.create']);
 
   await t.test('F-02 Owner reviews through the kit entrypoint using the pinned checkout', async () => {
     const kitDir = join(tenantRoot, 'kit');
@@ -225,5 +246,51 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     await link(planPath, foreignLink);
     assert.throws(() => kit('install', fromPath, undefined, approved), refusal('custody_file'));
     assert.equal((await stat(foreignLink)).nlink, 2);
+  });
+  await t.test('legacy TO plan can roll forward with all three caller grants', async () => {
+    const legacyPlan = { ...from, policyDigest: toPolicyDigest, grants: { ...from.grants, ...legacyGrants } };
+    const legacyDigest = canonicalDigest(legacyPlan);
+    const legacyPath = await privateFile(join(tenantRoot, 'plan-to-' + toPolicyDigest + '.json'),
+      JSON.stringify({ ...legacyPlan, planDigest: legacyDigest }));
+    const legacyBytes = await readFile(legacyPath);
+    const priorFile = await privateFile(join(tenantRoot, 'prior-receipt.json'), JSON.stringify(legacyReceipt));
+    const next = { ...claims, nonce: 'nonce-2', priorReceiptDigest: canonicalDigest(legacyReceipt),
+      predecessors: { ...legacyReceipt.successors, 'goal.create': callerGrantRef(originalGrants['goal.create']) } };
+    const nextDraft = await privateFile(join(tenantRoot, 'next-draft.json'), JSON.stringify(next));
+    const nextSigned = join(tenantRoot, 'next-signed.json');
+    signer(nextDraft, nextSigned);
+    const nextProof = SignedCallerGrantReissueSchema.parse(JSON.parse(await readFile(nextSigned, 'utf8')));
+    assert.deepEqual(nextProof.claims, next);
+    assert.equal(verify(null, callerGrantReissueBytes(next), keys.publicKey, Buffer.from(nextProof.signature, 'base64url')), true);
+    const nextProofDigest = canonicalDigest(next);
+    const nextGrants = {
+      'goal.create': successor(originalGrants['goal.create'], 'goal.create', nextProofDigest),
+      'goal.control.owner': successor(legacyGrants['goal.control.owner'], 'goal.control.owner', nextProofDigest),
+      'goal.read': successor(legacyGrants['goal.read'], 'goal.read', nextProofDigest),
+    };
+    const nextReceipt = await privateFile(join(tenantRoot, 'next-receipt.json'), JSON.stringify({
+      ...receipt, claims: next, proofDigest: nextProofDigest, grants: nextGrants, successors: refs(nextGrants),
+    }));
+    const rollover = (verb: string, ...args: string[]) => execFileSync('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', verb,
+      configPath, legacyPath, legacyDigest, nextReceipt, ...args], { encoding: 'utf8', stdio: 'pipe' });
+    assert.throws(() => rollover('propose'), refusal('custody_prior_receipt'));
+    const otherReceipt = await privateFile(join(tenantRoot, 'different-receipt.json'),
+      JSON.stringify({ ...legacyReceipt, claims: { ...legacyClaims, nonce: 'other' } }));
+    assert.throws(() => rollover('propose', otherReceipt), refusal('custody_prior_receipt'));
+    const output = rollover('propose', priorFile);
+    const { planDigest: nextDigest, ...nextPlan } = PilotCustodyPlanSchema.parse(JSON.parse(output));
+    assert.deepEqual(nextPlan, { ...legacyPlan, grants: nextGrants });
+    const nextPath = join(tenantRoot, 'plan-to-' + nextDigest + '.json');
+    assert.equal(rollover('install', nextDigest, priorFile),
+      `export G5_APPROVED_CUSTODY_PLAN='${nextPath}'\nexport G5_APPROVED_CUSTODY_DIGEST='${nextDigest}'\n`);
+    assert.deepEqual(await readFile(legacyPath), legacyBytes);
+    process.env.G5_APPROVED_CUSTODY_PLAN = nextPath;
+    process.env.G5_APPROVED_CUSTODY_DIGEST = nextDigest;
+    const load = await preload.cancelGrant(host);
+    for (const operation of Object.keys(callerGrantOperations) as (keyof typeof callerGrantOperations)[]) {
+      const { resource, purpose } = nextGrants[operation].capability;
+      assert.deepEqual(await load(context, { version: 1, operation, resource, purpose, correlationId: 'legacy-rollover' }),
+        callerGrantRef(nextGrants[operation]));
+    }
   });
 });

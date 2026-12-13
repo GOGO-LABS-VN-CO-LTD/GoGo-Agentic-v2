@@ -19,6 +19,7 @@ const authorityCases = {
     '#441/A-03 transition receipt writes require the pilot provision login',
     '#450/A-02 pre-plan close SQL requires the pilot control login',
     '#454/A-01 caller grant receipts require the pilot provision login',
+    '#454/A-02 create predecessor migration preserves historical caller receipts',
   ],
   'b-publication': [
     '#415/A-03 publication requires a bound publisher',

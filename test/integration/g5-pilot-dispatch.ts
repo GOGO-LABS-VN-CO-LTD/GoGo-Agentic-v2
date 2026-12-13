@@ -1167,7 +1167,7 @@ export function transitionDispatchEnv(configFile: string): NodeJS.ProcessEnv {
   return { G5_TEST_DISPATCH_CONFIG: configFile };
 }
 
-type TransitionMode = 'terminal' | 'denial-race' | 'preplan' | 'caller-resume' | 'caller-proofs';
+type TransitionMode = 'terminal' | 'denial-race' | 'preplan' | 'caller-resume' | 'caller-proofs' | 'caller-legacy-resume';
 
 export function g5DeploymentTransitionCase(t: TestContext, mode: TransitionMode) {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, 'transition', false, undefined, undefined, mode);
@@ -1187,7 +1187,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
-  const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs';
+  const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs' || transitionMode === 'caller-legacy-resume';
   const historicalTransition = transitionMode === 'terminal' || callerReissue;
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
   let policy: PilotConfig['rolePolicy'] | undefined;
@@ -1743,18 +1743,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           sourcePoolsClosed = true;
           // Snapshot the installed pre-#440 deployment binding for the terminal rehearsal.
           const reissuePredecessors = {
+            'goal.create': callerGrantRef(callerGrants['goal.create']!),
             'goal.control.owner': callerGrantRef(callerGrants['goal.control.owner']!),
             'goal.read': callerGrantRef(callerGrants['goal.read']!),
           };
           // The unbound legacy rehearsal uses the same expiry for all three kit caller grants.
-          const expiredLegacyCreateGrantId = transitionMode === 'caller-proofs' ? callerGrants['goal.create']!.grantId : undefined;
+          const expiredLegacyCreateGrantId = transitionMode === 'caller-proofs' || transitionMode === 'caller-legacy-resume'
+            ? reissuePredecessors['goal.create'].grantId : undefined;
+          const expireCallers = (ids: string[]) => query(`UPDATE v2.grants
+            SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
+            WHERE scope_id=$1 AND grant_id=ANY($2::text[]) AND clock_timestamp()>$3::text::timestamptz`, [key, ids, expired]);
           if (callerReissue) {
-            const expiredCallerIds = Object.values(reissuePredecessors).map(ref => ref.grantId);
+            const expiredCallerIds = [reissuePredecessors['goal.control.owner'].grantId, reissuePredecessors['goal.read'].grantId];
             if (expiredLegacyCreateGrantId) expiredCallerIds.push(expiredLegacyCreateGrantId);
-            assert.equal((await query(`UPDATE v2.grants
-              SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
-              WHERE scope_id=$1 AND grant_id=ANY($2::text[]) AND clock_timestamp()>$3::text::timestamptz`,
-            [key, expiredCallerIds, expired])).rowCount, expiredCallerIds.length);
+            assert.equal((await expireCallers(expiredCallerIds)).rowCount, expiredCallerIds.length);
             for (const [operation, grant] of Object.entries(callerGrants)) {
               if (expiredCallerIds.includes(grant.grantId)) callerGrants[operation] = { ...grant, expiresAt: expired };
             }
@@ -1782,7 +1784,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           }
           const identities = await resignTransitionIdentities(identitySource, to, files.ownerKey.privateKey, files.workerKey.privateKey, files.file);
           const target = { ...source, identities, rolePolicy: targetPolicy, policyDigest: to };
-          const configCli = async (current: PilotConfig, verb: string, ...args: string[]) => {
+          const configuredCli = async (release: string | undefined, current: PilotConfig, verb: string, ...args: string[]) => {
             const { database, temporal } = current;
             const inputs = verb === 'doctor' ? { ...current, database: { app: database.app, doctor: database.doctor },
               temporal: { ...temporal, persistence: { ...temporal.persistence, passwordFile: undefined },
@@ -1791,12 +1793,23 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const configFile = join(input, 'pilot.json');
             await writeFile(configFile, JSON.stringify(inputs), { mode: 0o600 });
             try {
+              if (release) {
+                const entry = join(release, productionPreload);
+                const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
+                const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configFile, ...args], {
+                  cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
+                    G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
+                    G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
+                });
+                return JSON.parse(stdout) as unknown;
+              }
               return ['transition-deployment', 'commission', 'doctor'].includes(verb)
                 ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
                   files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
                 : await invoke([], transitionDispatchEnv(configFile), verb, ...args);
             } finally { await rm(input, { recursive: true, force: true }); }
           };
+          const configCli = configuredCli.bind(null, undefined);
           const withProjection = async (current: PilotConfig, work: () => Promise<void>) => {
             const [{ NativeConnection }, { createGoalWorker }, { GoalOrder }] = await Promise.all([
               import('@temporalio/worker'), import('../../src/temporal/worker.ts'), import('../../src/temporal/store.ts'),
@@ -1824,9 +1837,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const fixture = { source, target, admin: clone, file: files.file, configCli,
             cli: (verb: string, ...args: string[]) => configCli(source, verb, ...args),
             plan, approvalId, logicalRunId, ownerKey: files.ownerKey,
+            deferLegacyBind: transitionMode === 'caller-legacy-resume',
             ...(expiredLegacyCreateGrantId && { expiredLegacyCallers: {
               createGrantId: expiredLegacyCreateGrantId, expiresAt: expired,
-              grantIds: [expiredLegacyCreateGrantId, ...Object.values(reissuePredecessors).map(ref => ref.grantId)],
+              grantIds: Object.values(reissuePredecessors).map(ref => ref.grantId),
             } }),
             prepareTargetCustody: async () => { await approveCustody(approval, path, callerGrants, undefined, undefined, to); },
             withProjection };
@@ -1887,9 +1901,17 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await rehearsalTransition(t, transitionMode === 'denial-race' ? 'denial-race' : 'terminal', fixture);
           if (callerReissue) {
             assert.ok(fromCustody);
+            if (transitionMode === 'caller-resume') {
+              // Preserve first-issuance coverage with the already-bound request.
+              const createId = reissuePredecessors['goal.create'].grantId;
+              assert.equal((await withConnection(clone, sql => sql.query(`UPDATE v2.grants
+                SET expires_at=$3::text::timestamptz,body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text))
+                WHERE scope_id=$1 AND grant_id=$2 AND clock_timestamp()>$3::text::timestamptz`, [key, createId, expired]))).rowCount, 1);
+            }
             const { exerciseCallerGrantReissue } = await import('./g5-caller-grant-reissue.ts');
             await exerciseCallerGrantReissue(t, {
               ...fixture, mode: transitionMode, predecessor, predecessors: reissuePredecessors,
+              baseCli: (release, verb, ...args) => configuredCli(release, target, verb, ...args),
               rootIds: [...rootIds, decision.authorization.grantId], checkpointBefore, fromCustody,
               setCustody(custodyPath, checksum) {
                 env.G5_APPROVED_CUSTODY_PLAN = custodyPath;

@@ -12,7 +12,7 @@ import { SignedDeploymentTransitionSchema } from '../src/contracts/deployment-tr
 import { canonicalDigest, canonicalize, sha256 } from '../src/contracts/digests.ts';
 import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
-import { digest, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
+import { digest, DomainDenial, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
 import { assertPilotWindowHint, pilotPlanningWindow } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
@@ -29,7 +29,7 @@ import { PrincipalBroker, requirePrincipalOrigin } from '../src/persistence/prin
 import { checkDefaultMigrationHistory, JournalHeadSchema, migrate, postgresPool, requireTransaction, scopeKey, scopeParts, transaction,
   withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
-import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema, loadRouteRegistry } from '../src/reasoning/routes.ts';
 import { parsePilotDsn } from './g5-loopback.ts';
 import { readTemporal, renderTemporalConfig, temporalSchema } from './g5-pilot-temporal.ts';
 import { permitted, pilotDispatchSchema, pilotPlanPath, PilotBlocked, runPilotDispatch } from './g5-pilot-dispatch.ts';
@@ -706,7 +706,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     return preflightPilotExecution(process.env);
   }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, 'route-change': 3, ...dispatchLengths,
   };
   const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
   requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy) && configPath, 'usage');
@@ -821,6 +821,25 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
             loopbackReadback ? (path, options) => fetch(readbackOrigin + path, options) : undefined),
         } : {}),
       };
+      if (command === 'route-change') {
+        const { changeRoleRoute } = await import('../src/persistence/role-route-change.ts');
+        const runId = config.dispatch?.runId;
+        requireCheck(runId, 'route_change_run');
+        const registry = loadRouteRegistry();
+        const proof = await check('route_change_proof', async () => JSON.parse((await readPilotSecret(args[2]!)).toString()) as unknown);
+        const { broker, context } = await host.resolve('owner');
+        const key = await withConnection(observer, sql => readG5OwnerKey(sql, config.environmentId));
+        return await permitted('route_change', async () => {
+          try {
+            return await changeRoleRoute(broker.transactions, context, {
+              path: pilotPlanPath(config, runId), runId, environmentId: config.environmentId, key,
+            }, registry, proof);
+          } catch (error) {
+            if (error instanceof DomainDenial) throw new PilotBlocked(error.message);
+            throw error;
+          }
+        });
+      }
       if (command === 'close-preplan-goal') {
         const { closePreplanGoal } = await import('./g5-pilot-preplan-close.ts');
         const proof = await check('preplan_close_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);

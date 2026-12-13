@@ -507,7 +507,8 @@ type PilotStart = {
   parent?: PlanVersion['planning']['parent'];
   parentScopeEpoch?: number;
 };
-type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
+type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string;
+  route?: import('../reasoning/routes.ts').CriticModel };
 
 export class PilotTurnInProgress extends DomainDenial {
   constructor(readonly retryAfterMs: number) {
@@ -540,7 +541,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const phase = critic ? 'critique' : 'plan';
   const role = critic ? 'challenger' : 'synthesis';
   const tool = launcherTool(route.provider, input.window);
-  const requested = { provider: route.provider, model: route.model, family: route.family };
+  const requested = critic?.route ?? { provider: route.provider, model: route.model, family: route.family };
   if (seed.phase !== phase || seed.agentRole !== role || seed.work.kind !== 'planning'
       || seed.work.goalId !== path.goalId || seed.work.planningWorkId !== path.planId
       || canonicalDigest(seed.requested) !== canonicalDigest(requested)

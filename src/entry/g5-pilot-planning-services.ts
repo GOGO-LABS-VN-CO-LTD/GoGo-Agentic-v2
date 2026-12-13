@@ -9,6 +9,7 @@ import { digest, id, samePlan } from '../contracts/scope.ts';
 import type { Product } from '../contracts/scope.ts';
 import { dockerClient, DockerLauncher } from '../launcher/docker.ts';
 import { exactPath } from '../launcher/snapshot.ts';
+import { loadRouteRegistry } from '../reasoning/routes.ts';
 import { ArtifactEncryption } from '../persistence/brain.ts';
 import { configurePilotPlanning, permitted, requirePilot } from './g5-pilot-dispatch-config.ts';
 import type { PilotCustodyHost } from './g5-pilot-dispatch-config.ts';
@@ -112,7 +113,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
     return bytes.length === 32 && bytes.toString('base64url') === encoded ? bytes : undefined;
   });
   return createPilotPlanning(host, {
-    artifactPool: await custody.provision(), encryption, keyId, ...(config.G5_PILOT_WINDOW && { window: config.G5_PILOT_WINDOW }),
+    routes: loadRouteRegistry(), artifactPool: await custody.provision(), encryption, keyId, ...(config.G5_PILOT_WINDOW && { window: config.G5_PILOT_WINDOW }),
     costCenterId: config.G5_PILOT_COST_CENTER, billingAccountId: config.G5_PILOT_BILLING_ACCOUNT,
     skillDigest: config.G5_PILOT_CRITIC_SKILL, credentialFile: config.G5_PILOT_OPENROUTER_KEY,
     forbiddenCredentialRoots: forbidden, enabled,
@@ -134,7 +135,7 @@ configurePilotPlanning(host => permitted('planning_services', async () => {
       async prepare(context, request, prompt, signal) {
         const runtime = await reconcile(signal);
         return runtime.prepare({ provider: 'claude', tenant: canonicalDigest(context.principal.scope),
-          request: request.turnId, nonce: randomUUID() }, 'challenger', '', prompt, signal);
+          request: request.turnId, nonce: randomUUID() }, 'challenger', '', prompt, signal, request.route);
       },
     },
   });

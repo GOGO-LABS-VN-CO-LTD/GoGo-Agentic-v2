@@ -7,7 +7,7 @@ import type { CritiqueDispatch } from '../planning/critique.ts';
 import { parseTurn } from './store.ts';
 import type { PlanPath } from '../contracts/scope.ts';
 import { slotsFor } from '../planning/critique-ledger.ts';
-import { CLI_ROUTES, LAUNCH_MS } from './routes.ts';
+import { modelIdentity, pinnedCritic, LAUNCH_MS } from './routes.ts';
 
 type Request = Parameters<CritiqueDispatch['run']>[1];
 type Reply = Awaited<ReturnType<CritiqueDispatch['run']>>;
@@ -30,18 +30,19 @@ export function requireCritiqueTurn(request: Request, input: unknown) {
   const evidence = new Set(request.evidence.map(canonicalDigest));
   const supplied = new Set([args.input, ...args.evidence].map(canonicalDigest));
   if (!sameGoal(intent.path, request.plan.path) || args.critiqueRequestDigest !== canonicalDigest(request)
+      || canonicalDigest(invocation.requested) !== canonicalDigest(request.route)
       || invocation.phase !== 'critique' || supplied.size !== evidence.size
       || ![...supplied].every(ref => evidence.has(ref))) return deny('critique_dispatch_binding_mismatch');
   return turn;
 }
 
 export function requirePilotCritiqueRequest(request: Request, path: PlanPath, exact: string, manifestDigest: string) {
-  const { provider, model, family } = CLI_ROUTES.challenger;
+  const route = pinnedCritic(request.plan.pinnedModels);
   if (!samePlan(request.plan.path, path) || request.planDigest !== exact || planDigest(request.plan) !== exact
       || request.profile !== 'standard' || !slotsFor('standard').some(slot => slot === request.slot)
       || request.review.length !== 1 || request.review[0]?.discipline !== request.slot
       || !request.freshSession || !request.readOnly || request.manifestDigest !== manifestDigest
-      || canonicalDigest(request.route) !== canonicalDigest({ provider, model, family })) return deny('pilot_critique_binding');
+      || !route || canonicalDigest(request.route) !== canonicalDigest(modelIdentity(route))) return deny('pilot_critique_binding');
 }
 
 export function critiqueDispatch(prepare: Prepare, queueAndNotify: CritiqueDispatch['queueAndNotify']): CritiqueDispatch {

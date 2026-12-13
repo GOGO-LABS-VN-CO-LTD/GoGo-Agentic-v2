@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "roles": {
+    "challenger": {
+      "default": {
+        "provider": "claude",
+        "model": "claude-opus-5-5",
+        "family": "claude"
+      },
+      "allow": [
+        {
+          "provider": "claude",
+          "model": "claude-fable-5-2",
+          "family": "claude"
+        },
+        {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "family": "claude"
+        }
+      ]
+    },
+    "supervisor": {
+      "default": {
+        "provider": "codex",
+        "model": "gpt-6.2-astra",
+        "family": "gpt"
+      },
+      "allow": [
+        {
+          "provider": "codex",
+          "model": "gpt-6.2-astra",
+          "family": "gpt"
+        }
+      ]
+    },
+    "investigator": {
+      "default": {
+        "provider": "openrouter",
+        "model": "openai/gpt-6.2-sol",
+        "family": "gpt",
+        "upstream": "openai",
+        "maxPrice": {
+          "prompt": 5,
+          "completion": 30,
+          "request": 0,
+          "image": 0
+        }
+      },
+      "allow": [
+        {
+          "provider": "openrouter",
+          "model": "openai/gpt-6.2-sol",
+          "family": "gpt",
+          "upstream": "openai",
+          "maxPrice": {
+            "prompt": 5,
+            "completion": 30,
+            "request": 0,
+            "image": 0
+          }
+        }
+      ]
+    },
+    "synthesis": {
+      "default": {
+        "provider": "openrouter",
+        "model": "openai/gpt-6.2-astra",
+        "family": "gpt",
+        "upstream": "openai",
+        "maxPrice": {
+          "prompt": 8,
+          "completion": 40,
+          "request": 0,
+          "image": 0
+        }
+      },
+      "allow": [
+        {
+          "provider": "openrouter",
+          "model": "openai/gpt-6.2-astra",
+          "family": "gpt",
+          "upstream": "openai",
+          "maxPrice": {
+            "prompt": 8,
+            "completion": 40,
+            "request": 0,
+            "image": 0
+          }
+        }
+      ]
+    }
+  }
+}

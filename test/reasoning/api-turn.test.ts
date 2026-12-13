@@ -53,6 +53,21 @@ void test('OpenRouter pins the route and records the echoed identity, usage and 
   assert.equal(providerVerifiedModel({ ...row, providerRequestId: 'other-event' }), null);
 });
 
+void test('#459 OpenRouter uses the bound price policy for the request and reserve', async () => {
+  const selected = { provider, model: ROUTES.synthesis.model, family, upstream: 'openai' as const,
+    maxPrice: { prompt: 8, completion: 40, request: 0.05, image: 0 } };
+  const turn = openRouterTurn('stub-key', (_url, init) => {
+    assert.ok(typeof init?.body === 'string');
+    assert.partialDeepStrictEqual(JSON.parse(init.body), { model: selected.model,
+      provider: { max_price: selected.maxPrice, only: ['openai'], allow_fallbacks: false } });
+    return Promise.resolve(Response.json({ ...body, model: selected.model, usage: { ...tokens, cost: 0.46 } }));
+  });
+  assert.equal(apiReserveMicros({ ...invocation, requested: { provider, model: selected.model, family } }, selected), 475984);
+  const result = await turn('investigator', 'bound prompt', new AbortController().signal, selected);
+  assert.deepEqual(result.proposal, { kind: 'proposal' });
+  assert.equal(result.receipt.served?.model, selected.model);
+});
+
 for (const [name, usage] of [['cost', tokens], ['usage', undefined]] as const) {
   void test('OpenRouter retains a terminal receipt when the provider omits ' + name, async () => {
     const turn = openRouterTurn('stub-key', () => Promise.resolve(Response.json({ ...body, usage })));

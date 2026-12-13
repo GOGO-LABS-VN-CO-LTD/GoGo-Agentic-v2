@@ -14,7 +14,7 @@ import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { verificationClaims } from '../src/persistence/g5-verification.ts';
-import { g5OwnerApprovalClaims, g5OwnerRunClaims } from '../src/persistence/g5-owner-key.ts';
+import { g5OwnerApprovalClaims, g5OwnerRunClaims, RouteChangeClaims, routeChangeSigningBytes } from '../src/persistence/g5-owner-key.ts';
 
 import { pilotGrantBytes, pilotGrantClaims, pilotGrantExpiry } from './g5-pilot-grant.ts';
 
@@ -89,8 +89,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'reissue-caller-grants'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|reissue-caller-grants> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'reissue-caller-grants', 'route-change'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|reissue-caller-grants|route-change> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -126,6 +126,16 @@ async function main(args: string[]) {
     const claims = PreplanGoalCloseClaimsSchema.parse(JSON.parse(input.toString('utf8')));
     if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
     const bytes = preplanGoalCloseBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'route-change') {
+    const claims = RouteChangeClaims.parse(JSON.parse(input.toString('utf8')));
+    const ttl = Date.parse(claims.expiresAt) - Date.now();
+    if (ttl <= 0 || ttl > 5 * 60_000 || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
+    const bytes = routeChangeSigningBytes(claims);
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

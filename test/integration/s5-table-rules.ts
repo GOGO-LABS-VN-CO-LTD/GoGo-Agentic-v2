@@ -63,6 +63,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
   goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
+  goal_reasoning_defaults: rule(workers, schedulerInsert), goal_role_routes: rule(workers, ownerOnly),
   goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
   grant_epochs: rule(none), grants: rule(none), identity_bindings: rule(none),
   inbox: rule(rows(['command'], { actor: true }), command), leases: rule(goalReaders, command, update(['command', 'dispatch'], ['command'])),

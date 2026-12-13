@@ -98,7 +98,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-critique:it",
       "title": "Temporal G5 pilot critique",
-      "minimum": 22,
+      "minimum": 24,
       "pilotCases": [
         "#332 G5 prepare through pinned shell and durable critic fences: critic-closed",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-pass",
@@ -121,7 +121,9 @@
         "#332 G5 prepare through pinned shell and durable critic fences: critic-prestart-retry",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired",
         "#454 expired Owner callers renew three roots and admit the original RUN successor",
-        "#454 Owner caller proof rejects drift and concurrent retries share one receipt"
+        "#454 Owner caller proof rejects drift and concurrent retries share one receipt",
+        "#459 signed Owner route changes are scoped, replayable and used by G5 prepare",
+        "#459 G5 Owner route change rejects invalid proofs and serializes competing revisions"
       ]
     },
     {

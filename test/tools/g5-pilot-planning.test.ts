@@ -87,9 +87,10 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   const checked: unknown[] = [];
   const pins: unknown[] = [];
   const revoked = new Set<unknown>();
+  let historical: Record<string, unknown> = {};
   const sql: Sql = { query(statement, args) {
     const rows = statement.includes('reasoning_windows')
-      ? [{ window_id: args?.[1], starts_at: new Date(start), ends_at: new Date(end), max_calls: 1, openrouter_cap_micros: 425984, lane: 'g3' }]
+      ? [{ window_id: args?.[1], starts_at: new Date(start), ends_at: new Date(end), max_calls: 1, openrouter_cap_micros: 425984, lane: 'g3', ...historical }]
       : statement.includes('control_grant') ? [{ allowed: !revoked.has(args?.[1]) }]
       : statement.includes('tool_manifests') ? [{ digest: hash }] : assert.fail(statement);
     if (statement.includes('control_grant')) checked.push(args?.[1]);
@@ -127,19 +128,40 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   assert.deepEqual(pins, []);
   const { authority } = planning();
   const binding = await authority.resolvePlanDigests(context, planPath);
+  const artifact = pilotBriefEvidence(planPath, host.brief);
+  assert.equal(binding.effectiveConfigDigest, canonicalDigest({
+    registered: hash, config: {}, environmentId: host.environmentId, brief: host.brief,
+    evidence: artifact.evidence, origin: artifact.origin, skillDigest: hash,
+    authorModel: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt' },
+    criticModel: { provider: 'claude', model: 'claude-opus-5-5', family: 'claude' },
+  }));
   assert.deepEqual(pins, [launcherTool('openrouter', 'run-' + canonicalDigest(host.brief.runId)).manifestVersion]);
   assert.equal(binding.grantSnapshotDigest, canonicalDigest([builder, modelGrant, evidenceRead, evidenceExport]));
   assert.deepEqual(checked, [builder.grantId, modelGrant.grantId, evidenceRead.grantId, evidenceExport.grantId]);
   revoked.add(builder.grantId);
   await assert.rejects(authority.resolvePlanDigests(context, planPath), /grant_unavailable/u);
+  // Captured from the base caller before changing the default.
+  const legacyDigest = '971c4bf0fdbe95c8db8ffda9c57c4152ec4609efb5aa71c02390580c2b5aceec';
+  const legacy = { ...planAuthority().plan, path: planPath,
+    effectiveConfigDigest: legacyDigest, budgetPolicyDigest: binding.budgetPolicyDigest,
+    pinnedModels: [
+      { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt' },
+      { provider: 'claude', model: 'claude-fable-5-2', family: 'claude' },
+    ] };
+  const oldBytes = planBytes(legacy);
+  historical = { historical_digest: legacy.budgetPolicyDigest, historical_plan: legacy,
+    historical_plan_bytes: oldBytes, historical_plan_digest: planDigest(legacy) };
   checked.length = 0;
   const renewed = await authority.resolveRenewalDigests!(context, planPath);
-  assert.deepEqual(renewed, { effectiveConfigDigest: binding.effectiveConfigDigest,
+  assert.deepEqual(renewed, { effectiveConfigDigest: legacyDigest,
     grantSnapshotDigest: binding.grantSnapshotDigest, budgetPolicyDigest: binding.budgetPolicyDigest });
   assert.deepEqual(checked, []);
   revoked.delete(builder.grantId);
   revoked.add(modelGrant.grantId);
   await assert.rejects(authority.resolvePlanDigests(context, planPath), /pilot_planning_grant/u);
+  assert.equal(planBytes(legacy), oldBytes);
+  historical.historical_plan_bytes = oldBytes + '\n';
+  await assert.rejects(authority.resolveRenewalDigests!(context, planPath), /plan_digest_mismatch/u);
 });
 
 void test('#380 planner passes the predecessor envelope through launcher recheck for an authorized successor', async t => {
@@ -163,6 +185,10 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
   const predecessor = window('run-' + canonicalDigest(brief.runId), new Date(start), new Date(end));
   const successor = window('bw-' + hash, new Date(end), new Date(Date.parse(end) + 60_000));
   const historical = pilotBudgetDigest(predecessor, 'pilot', 'pilot');
+  const approvedPlan = { ...plan, budgetPolicyDigest: historical, pinnedModels: [...plan.pinnedModels,
+    { provider: 'claude', model: 'claude-fable-5-2', family: 'claude' }] };
+  const authorityRow = { historical_digest: historical, historical_plan: approvedPlan,
+    historical_plan_digest: planDigest(approvedPlan), historical_plan_bytes: planBytes(approvedPlan) };
   const successorTool = launcherTool('openrouter', successor.window_id);
   const capability = { version: 1 as const, capabilityId: successorTool.capabilityId, purpose: 'reason', action: 'read',
     resource: { scope: gogo, kind: 'tool' as const, resourceId: successorTool.manifestId }, exportAllowed: true };
@@ -191,9 +217,9 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
   const sql: Sql = { query(statement, args) {
     let rows: Record<string, unknown>[] = [];
     if (statement.includes('reasoning_windows')) {
-      rows = [{ ...predecessor, generation: 0, account_id: 'pilot', cost_center_id: 'pilot', historical_digest: historical }];
+      rows = [{ ...predecessor, generation: 0, account_id: 'pilot', cost_center_id: 'pilot', ...authorityRow }];
       if (issued) rows.unshift({ ...successor, generation: 1, authorized_cap_ref: capRef,
-        account_id: 'pilot', cost_center_id: 'pilot', historical_digest: historical });
+        account_id: 'pilot', cost_center_id: 'pilot', ...authorityRow });
     }
     else if (statement.includes('control_grant')) rows = [{ allowed: true }];
     else if (statement.includes('tool_manifests')) rows = args?.[2] === successorTool.manifestVersion

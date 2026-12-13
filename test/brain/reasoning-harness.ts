@@ -18,7 +18,7 @@ import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
 import { createProductionReasoning } from '../../src/reasoning/root.ts';
-import { ROUTES } from '../../src/reasoning/routes.ts';
+import { modelIdentity, ROUTES } from '../../src/reasoning/routes.ts';
 import type { Role } from '../../src/reasoning/routes.ts';
 import { parseTurn, ReasoningStore } from '../../src/reasoning/store.ts';
 import type { Checkpoint } from '../../src/reasoning/store.ts';
@@ -78,7 +78,8 @@ export async function harness(t: TestContext, role: Role,
     outcomes.push(outcome);
     return outcome;
   };
-  const request = critiqueRequests(planAuthority().plan, policy, requirements, [world.evidence], hash)[0];
+  const { plan } = planAuthority();
+  const request = critiqueRequests({ ...plan, pinnedModels: [...plan.pinnedModels, modelIdentity(ROUTES.challenger)] }, policy, requirements, [world.evidence], hash)[0];
   assert.ok(request);
   const turn = turnFor(role, world.evidence, options.critique ? canonicalDigest(request) : undefined);
   const item: Collected = { bytes: world.bytes, ref: world.evidence.ref, provenance: {

@@ -66,7 +66,8 @@ function slotTwo(item: Collected) {
   const { ref, provenance } = item;
   const live = planAuthority([{ ...planTask, baseRevision: commit, evidence: [ref] }]);
   const manifest = provenanceManifest([item]);
-  const plan = { ...live.plan, evidence: [ref], planning: { ...live.plan.planning, provenance: manifest } };
+  const plan = { ...live.plan, evidence: [ref], pinnedModels: [...live.plan.pinnedModels,
+    { provider: 'claude', model: 'claude-opus-5-5', family: 'claude' }], planning: { ...live.plan.planning, provenance: manifest } };
   const policy = { effectiveConfigDigest: hash, ownerEnabledCompact: false, infrastructure: false,
     securitySensitive: false, skillDigest: hash };
   const authority: CritiqueAuthority = { live: { ...live, plan }, policy, requirements: critique.requirements,
@@ -125,10 +126,10 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const deliveryAttemptId = 'critique-attempt';
   const attempt = { version: 1, path: intent.path, logicalActionId: intent.logicalActionId,
     deliveryAttemptId, sequence: 1, recordedAt: start };
-  const { provider, family, model, ledger } = ROUTES.challenger;
+  const { ledger } = ROUTES.challenger;
   const invocation = { version: 1, invocationId: 'critique-invocation', scope: gogo, costCenterId: 'gogo', brainId: null,
     issueId: '10', agentRole: 'challenger', phase: 'critique', traceId: request.turnId, correlationId: request.turnId,
-    route: ledger, requested: { provider, family, model }, billingAccountId: 'claude-host', reservedAt: start,
+    route: ledger, requested: request.route, billingAccountId: 'claude-host', reservedAt: start,
     work: { kind: 'execution', run: intent.path, deliveryAttemptId, fixRoundId: intent.fixRoundId } };
   const turn = parseTurn({ args, intent, attempt, invocation });
   const fail = () => assert.fail('oversized critique reached launch or persistence');

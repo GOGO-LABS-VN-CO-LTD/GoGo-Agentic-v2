@@ -81,7 +81,7 @@ export const integrationShards = [
     kind: 'temporal',
     script: 'test:temporal-pilot-critique:it',
     title: 'Temporal G5 pilot critique',
-    minimum: 22,
+    minimum: 24,
     gate: temporalGate,
     runner: 'blacksmith',
   },

@@ -210,7 +210,11 @@ export class PolicyGate {
 
     if (checks.commandReplay) {
       if (decision.binding.kind !== 'command') return reject(refusal(decision, 'policy_binding_required'));
-      const replayQuery = checks.commandReplay.legacyPilotBind
+      // Historical recovery cuts can verify the original grant with exact command replay.
+      const supportsReissue = checks.commandReplay.legacyPilotBind && (await sql.query(
+        "SELECT pg_catalog.to_regprocedure('v2.policy_legacy_create_replay(text,text,text,text,text,text,text)') IS NOT NULL AS available",
+      )).rows[0]?.available === true;
+      const replayQuery = supportsReissue
         ? 'SELECT v2.policy_legacy_create_replay($1,$2,$3,$4,$5,$6,$7) AS linked'
         : 'SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked';
       const linked = await sql.query(replayQuery, [

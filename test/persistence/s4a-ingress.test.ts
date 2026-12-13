@@ -738,7 +738,8 @@ void test('#376 a bound pilot retry finishes committed intake before waking the 
   const f = await harness(cli, { grant: true, intake, query(sql, args) {
     if (sql === 'BEGIN') appTransactions++;
     if (sql === 'COMMIT' || sql === 'ROLLBACK') appTransactions--;
-    if (sql.includes('v2.policy_legacy_create_replay')) return [{ linked: true }];
+    if (sql.includes('to_regprocedure')) return [{ available: false }];
+    if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
     if (sql.includes('SELECT b.goal_id, i.request_hash')) return [{ ...inbox(command, created), goal_id: target.goalId }];
     if (sql.includes('SELECT body FROM v2.goals')) return [{ body: goal }];
     if (sql.includes('FROM v2.outbox')) return [];
@@ -774,10 +775,17 @@ void test('#454 only legacy bind can link a create receipt using the successor g
   const create = { ...command, path: target, kind: 'create_goal', goal };
   const created = { ...replayedEvent(create), sequence: 1 };
   const saved = { ...inbox(create, created), goal_id: target.goalId };
+  let migrated = false;
+  let exactMatch = true;
   const f = await harness(cli, { grant: true, query(sql, args) {
+    if (sql.includes('to_regprocedure')) return [{ available: migrated }];
     if (sql.includes('v2.policy_legacy_create_replay') || sql.includes('v2.policy_command_replay')) {
       assert.equal(args[2], saved.request_hash);
-      return [{ linked: sql.includes('v2.policy_legacy_create_replay') }];
+      if (sql.includes('v2.policy_legacy_create_replay')) {
+        assert.ok(migrated, 'legacy create replay requires migration 0088');
+        return [{ linked: true }];
+      }
+      return [{ linked: exactMatch }];
     }
     if (sql.includes('FROM v2.inbox') || sql.includes('SELECT b.goal_id, i.request_hash')) return [saved];
     if (sql.includes('SELECT body FROM v2.goals')) return [{ body: goal }];
@@ -786,6 +794,11 @@ void test('#454 only legacy bind can link a create receipt using the successor g
     if (sql.includes('AS environment')) return [{ environment: goal.environmentId }];
     return undefined;
   } });
+  assert.deepEqual(await f.commands.bindLegacyPilotRequest(f.context, target, goal.environmentId, runId), created);
+  exactMatch = false;
+  await assert.rejects(f.commands.bindLegacyPilotRequest(f.context, target, goal.environmentId, runId),
+    { code: 'policy_command_receipt_mismatch' });
+  migrated = true;
   assert.deepEqual(await f.commands.bindLegacyPilotRequest(f.context, target, goal.environmentId, runId), created);
   await assert.rejects(f.commands.execute(f.context, create, goal.environmentId), { code: 'policy_command_receipt_mismatch' });
 });

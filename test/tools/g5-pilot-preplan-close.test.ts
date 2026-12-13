@@ -5,6 +5,7 @@ import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Metadata, status as grpcStatus } from '@grpc/grpc-js';
 import { QueryRejectedError, ServiceError, WorkflowClient } from '@temporalio/client';
@@ -111,19 +112,22 @@ void test('#450 close caller waits for its worker and reads the committed termin
     workflowKey: key, lineage, generation: 0, createCursor: { sequence: 1, token: created.token },
     reason: evidence, evidence } as const;
   for (const completion of ['startup', 'poll', 'concurrent completion', 'completion without projection',
-    'slow cancel', 'restart before projection', 'slow restart', 'no query reply', 'no recent poller', 'other failed precondition'] as const) {
+    'slow cancel', 'projected cancel with delayed poll', 'finish committed', 'wrong cancel token', 'unavailable frontend',
+    'restart before projection', 'slow restart', 'no query reply', 'no recent poller', 'other failed precondition'] as const) {
     await t.test(completion, async t => {
       const beforeProjection = completion === 'restart before projection';
-      const closeClaims = beforeProjection ? { ...claims, fromPolicyDigest: config.policyDigest,
+      const projectedRetry = completion === 'projected cancel with delayed poll' || completion === 'wrong cancel token';
+      const signedRetry = beforeProjection || projectedRetry || completion === 'finish committed';
+      const closeClaims = signedRetry ? { ...claims, fromPolicyDigest: config.policyDigest,
         expiresAt: '2030-01-01T00:00:00.000Z' } : claims;
       const proof = { claims: closeClaims, signature: sign(null, preplanGoalCloseBytes(closeClaims), privateKey).toString('base64url') };
       const proofDigest = canonicalDigest(proof);
       const cancelled = step(1, { sequence: 1, token: created.token }, proofDigest);
       const finished = step(2, { sequence: 2, token: cancelled.token }, proofDigest);
       const failedPrecondition = completion === 'no recent poller' || completion === 'other failed precondition';
-      const noReply = completion === 'no query reply' || failedPrecondition;
+      const noReply = completion === 'no query reply' || failedPrecondition || completion === 'unavailable frontend';
       const concurrent = completion === 'concurrent completion' || completion === 'completion without projection';
-      const slow = completion.startsWith('slow') || noReply || concurrent || beforeProjection;
+      const slow = completion.startsWith('slow') || noReply || concurrent || beforeProjection || projectedRetry;
       const sequence = completion === 'slow cancel' || noReply ? 1 : slow ? 2 : 3;
       const current = [created, cancelled, finished][sequence - 1]!;
       let cancelProjected = !beforeProjection;
@@ -184,18 +188,27 @@ void test('#450 close caller waits for its worker and reads the committed termin
               return Promise.reject(new QueryRejectedError(
                 proto.temporal.api.enums.v1.WorkflowExecutionStatus.WORKFLOW_EXECUTION_STATUS_COMPLETED));
             }
+            if (completion === 'finish committed') assert.fail('committed finish must await completion without querying');
+            if (completion === 'projected cancel with delayed poll' && queries === 1) {
+              firstQueryDescribe = describes;
+              // The RPC has still not settled when its two-second slice expires.
+              return delay(2_100).then(() => { throw new Error('late transport failure'); });
+            }
             if (queries === 1 || noReply) {
               firstQueryDescribe = describes;
               if (noReply) now += [5_001, 24_899, 101][queries - 1] ?? assert.fail('query retried after its deadline');
               const cause = Object.assign(new Error('workflow task outstanding'), {
-                code: failedPrecondition ? grpcStatus.FAILED_PRECONDITION : grpcStatus.DEADLINE_EXCEEDED,
+                code: completion === 'unavailable frontend' ? grpcStatus.UNAVAILABLE
+                  : failedPrecondition ? grpcStatus.FAILED_PRECONDITION : grpcStatus.DEADLINE_EXCEEDED,
                 details: completion === 'no recent poller' ? 'no poller seen for task queue recently, worker may be down' : '',
                 metadata: new Metadata(),
               });
-              return Promise.reject(new ServiceError('Failed to query Workflow', { cause }));
+              const error = new ServiceError('Failed to query Workflow', { cause });
+              return Promise.reject(completion === 'no query reply' ? new Error('query failed', { cause: error }) : error);
             }
             assert.equal(describes, firstQueryDescribe, 'retry must stay on the execution that timed out');
-            return Promise.resolve({ goal: key, lineage, cursor: { sequence, token: current.token }, phase: current.phase,
+            const token = completion === 'wrong cancel token' ? created.token : current.token;
+            return Promise.resolve({ goal: key, lineage, cursor: { sequence, token }, phase: current.phase,
               reasoningQueue: 'reasoning', wait: null, admission: false, reasoning: false, pausedFrom: null,
               fence: false, pending: null, wake: sequence });
           },
@@ -204,9 +217,11 @@ void test('#450 close caller waits for its worker and reads the committed termin
       t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
       t.mock.method(Worker, 'create', () => Promise.resolve({ runUntil: <T>(work: () => Promise<T>) => work() }));
       const submitted: string[] = [];
-      if (beforeProjection) t.mock.method(GoalIngress.prototype, 'wake', (_context: unknown, target: unknown) => {
+      let wakes = 0;
+      if (signedRetry) t.mock.method(GoalIngress.prototype, 'wake', (_context: unknown, target: unknown) => {
         assert.deepEqual(target, path);
-        assert.equal(cancelProjected, false);
+        assert.equal(cancelProjected, !beforeProjection);
+        wakes++;
         cancelProjected = true;
         return Promise.resolve('delivered');
       });
@@ -221,7 +236,13 @@ void test('#450 close caller waits for its worker and reads the committed termin
       });
 
       const close = closePreplanGoal(config, host, goalId, proof, false);
-      if (completion === 'other failed precondition') {
+      if (completion === 'wrong cancel token') {
+        await assert.rejects(close, { message: 'snapshot_mismatch' });
+        assert.equal(queries, 2);
+        assert.deepEqual(submitted, []);
+        return;
+      }
+      if (completion === 'other failed precondition' || completion === 'unavailable frontend') {
         await assert.rejects(close, { message: 'preplan_close_query' });
         assert.equal(queries, 1);
         assert.deepEqual(submitted, []);
@@ -240,8 +261,9 @@ void test('#450 close caller waits for its worker and reads the committed termin
       }
       assert.deepEqual(await close,
         { status: 'cancelled', goalId, lineage, sequence: 3, proofDigest });
-      const expected = sequence === 1 || concurrent ? ['cancel'] : ['finish_cancel'];
-      if (sequence === 2 && !concurrent && !beforeProjection) expected.unshift('cancel');
+      if (signedRetry) assert.equal(wakes, 1);
+      const expected = completion === 'finish committed' ? [] : sequence === 1 || concurrent ? ['cancel'] : ['finish_cancel'];
+      if (sequence === 2 && !concurrent && !signedRetry) expected.unshift('cancel');
       assert.deepEqual(submitted, expected);
     });
   }

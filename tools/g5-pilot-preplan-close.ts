@@ -1,4 +1,4 @@
-import { verify } from 'node:crypto';
+import { randomUUID, verify } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { status as grpcStatus } from '@grpc/grpc-js';
 import { Client, Connection, isGrpcServiceError, QueryRejectedError, ServiceError, WorkflowClient } from '@temporalio/client';
@@ -18,7 +18,7 @@ import { ConnectionBroker, transaction, withConnection } from '../src/persistenc
 import type { Sql } from '../src/persistence/postgres.ts';
 import { describePreplanExecution, GoalIngress, pilotPlanningFence, preplanWorkflowHasNoRecovery } from '../src/temporal/ingress.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
-import { project } from '../src/temporal/wire.ts';
+import { project, workflowQueues } from '../src/temporal/wire.ts';
 import { STATE_QUERY } from '../src/temporal/workflows/protocol.ts';
 import { snapshotSchema } from '../src/temporal/workflows/schema.ts';
 import { pilotPlanPath } from './g5-pilot-dispatch.ts';
@@ -126,7 +126,29 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
   const openWorkflows = new WorkflowClient({ ...client.workflow.options, connection, queryRejectCondition: 'NOT_OPEN' });
   const describe = () => permitted('preplan_close_lineage', () => describePreplanExecution(client, config.environmentId, path, claims.lineage));
 
+  const workerIdentity = randomUUID();
+  const controlQueue = workflowQueues(config.environmentId, path.scope).control;
+  let workerSeen = false;
   let readinessDeadline: number | undefined;
+
+  async function waitForPoller(deadline: number) {
+    while (!workerSeen) {
+      const now = Date.now();
+      requirePilot(now < deadline, 'query_timeout');
+      try {
+        const queue = await connection.withDeadline(Math.min(now + 2_000, deadline), () =>
+          connection.workflowService.describeTaskQueue({ namespace: client.options.namespace,
+            taskQueue: { name: controlQueue }, taskQueueType: proto.temporal.api.enums.v1.TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW }));
+        workerSeen = queue.pollers.some(poller => poller.identity === workerIdentity);
+      } catch (error) {
+        if (!isGrpcServiceError(error) || (error.code !== grpcStatus.DEADLINE_EXCEEDED && error.code !== grpcStatus.UNAVAILABLE)) {
+          throw new PilotBlocked('preplan_close_query', { cause: error });
+        }
+      }
+      if (!workerSeen) await delay(Math.min(150, Math.max(0, deadline - Date.now())));
+    }
+  }
+
   async function readState(query: () => Promise<unknown>, retry: boolean) {
     const deadline = readinessDeadline ??= Date.now() + 30_000;
     for (;;) {
@@ -137,16 +159,24 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
         result = await connection.withDeadline(Math.min(deadline, now + 2_000), query);
       } catch (error) {
         const rpc = error instanceof ServiceError ? error.cause : error;
-        const code = isGrpcServiceError(rpc) ? rpc.code : undefined;
-        const temporary = code === grpcStatus.DEADLINE_EXCEEDED || code === grpcStatus.UNAVAILABLE;
-        if (!retry || !temporary) {
+        const status = isGrpcServiceError(rpc) ? rpc : undefined;
+        const code = status?.code;
+        const noPoller = code === grpcStatus.FAILED_PRECONDITION
+          && status?.details === 'no poller seen for task queue recently, worker may be down';
+        const temporary = code === grpcStatus.DEADLINE_EXCEEDED || code === grpcStatus.UNAVAILABLE || noPoller;
+        // A failed first dispatch can race this CLI's first poll on the control queue.
+        // Give a fresh poller one attempt after an ambiguous transport cancellation.
+        const startup = !workerSeen && code === grpcStatus.CANCELLED && status?.details === 'context canceled';
+        if (!retry || !(temporary || startup)) {
           throw new PilotBlocked(code === grpcStatus.DEADLINE_EXCEEDED ? 'query_timeout' : 'preplan_close_query', { cause: error });
         }
+        await waitForPoller(deadline);
         const remaining = deadline - Date.now();
         requirePilot(remaining > 0, 'query_timeout');
         await delay(Math.min(150, remaining));
         continue;
       }
+      requirePilot(Date.now() < deadline, 'query_timeout');
       const snapshot = snapshotSchema.safeParse(result).data;
       requirePilot(snapshot, 'snapshot_mismatch');
       return snapshot;
@@ -254,7 +284,7 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
       try {
         const workerDb = worker.broker.transactions;
         const order = new GoalOrder(workerDb, worker.context, path.scope, new Commands(workerDb, policy, undefined, authority));
-        const poller = await createGoalWorker({ connection: native, namespace: settings.namespace, buildId: 'g5-pilot',
+        const poller = await createGoalWorker({ connection: native, namespace: settings.namespace, buildId: 'g5-pilot', identity: workerIdentity,
           scope: path.scope, environmentId: config.environmentId, order, notifyWorkflow });
         await poller.runUntil(async () => {
           // Worker readiness can take longer than a Commands transaction.
@@ -265,6 +295,10 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
             const { head: current } = await observe();
             let execution = await describe();
             let wait = 150;
+            if (execution.status.name === 'RUNNING' && current.workflow_sequence < current.sequence
+                && current.workflow_wake_sequence < current.sequence) {
+              await ingress.wake(owner.context, path);
+            }
             if (execution.status.name === 'RUNNING' && current.sequence === 2 && current.workflow_sequence === 2) {
               const ready = await readyToFinish(execution, current.workflow_token, true).catch(async (error: unknown) => {
                 const cause = error instanceof PilotBlocked ? error.cause : undefined;

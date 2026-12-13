@@ -906,6 +906,14 @@ export async function pilotMain(args: string[], testInventoryPinPath?: string) {
     if ('status' in result && result.status === 'denied') process.exitCode = 1;
   }
   catch (error) {
+    if (testInventoryPinPath && error instanceof PilotBlocked && error.message === 'preplan_close_query') {
+      for (let cause = error.cause; cause instanceof Error; cause = cause.cause) {
+        process.stderr.write('goalState RPC ' + JSON.stringify({
+          name: cause.name, message: cause.message, code: 'code' in cause ? cause.code : undefined,
+          details: 'details' in cause ? cause.details : undefined,
+        }) + '\n');
+      }
+    }
     const dispatch = Object.hasOwn(dispatchLengths, (args[0] === '--test-loopback-readback' ? args[1] : args[0]) ?? '');
     process.stderr.write((error instanceof PilotBlocked ? 'BLOCKED ' + error.message
       : error instanceof PolicyDenied ? 'denied ' + error.decisionId

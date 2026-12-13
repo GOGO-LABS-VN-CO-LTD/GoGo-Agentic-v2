@@ -559,9 +559,7 @@ export class ReasoningStore {
       }
       return { route, revision: 0 };
     }
-    const current = await readRoleRoute(sql, path, role, registry);
-    const selected = role === 'challenger' && current.revision === 0
-      ? { ...current, route: turnRoute(baseTurn(turn)) } : current;
+    const selected = await readRoleRoute(sql, path, role, registry);
     if (!registry.roles[role].allow.some(route => canonicalDigest(route) === canonicalDigest(selected.route))
         || turn.intent.approvedAction.tool?.destination !== launcherTool(selected.route.provider).destination) {
       return deny('role_route_allowlist');

@@ -360,7 +360,7 @@ void test('R49-04 model-less Codex settlement rejects provider provenance and re
 const cliInvocation = invocation;
 
 function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer', routing?: {
-  role: Role; invocationId: string; current: RouteBinding; prepared?: RouteBinding;
+  role: Role; invocationId: string; current: RouteBinding; prepared?: RouteBinding; savedDefault?: RouteBinding['route'];
 }) {
   const path = { scope: gogo, goalId: intent.path.goalId };
   const first = { ...evidence, revision: 2 };
@@ -376,7 +376,8 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer', rout
   const invocation = { ...cliInvocation, ...(routing && { invocationId: routing.invocationId }),
     agentRole: args.role, requested: modelIdentity(route), route: route.ledger };
   const base = planAuthority().plan;
-  const plan = { ...base, pinnedModels: [invocation.requested, ...(routing ? [modelIdentity(routing.current.route)] : [])], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
+  const plan = { ...base, pinnedModels: routing?.savedDefault ? [modelIdentity(routing.savedDefault)]
+    : [invocation.requested, ...(routing ? [modelIdentity(routing.current.route)] : [])], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
   const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence, planDigest: planDigest(plan),
     approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args),
       ...(routing && { tool: { ...intent.approvedAction.tool!, destination: launcherTool(route.provider).destination } }) } },
@@ -402,7 +403,11 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer', rout
           invocation: { ...invocation, invocationId: 'next', work: { ...invocation.work, deliveryAttemptId } } } }];
       } else if (retry.offered && parameters?.includes(invocation.invocationId) && query.includes('FROM v2.reasoning_turns')) {
         rows = [{ body: parameters.includes('retryable') ? {} : retry.body }];
-      } else if (routing && query.includes('FROM v2.goal_role_routes')) rows = [routing.current];
+      } else if (routing && query.includes('FROM v2.goal_role_routes')) {
+        rows = routing.current.revision === 0 ? [] : [routing.current];
+      } else if (routing && query.includes('FROM v2.goal_reasoning_defaults')) {
+        rows = routing.savedDefault ? [{ route: routing.savedDefault }] : [];
+      }
       else if (routing?.prepared && query.includes('FROM v2.reasoning_turns') && parameters?.includes('prepared')) {
         rows = [{ body: { routeBinding: routing.prepared } }];
       } else if (query.includes('FROM v2.delivery_attempts')) {
@@ -454,6 +459,17 @@ for (const start of ['missing', 'started'] as const) {
     assert.deepEqual(result, { status: 'rejected', reason: denied });
   });
 }
+
+void test('#459 graph challenger uses the stored Goal default before checking the plan pin', async t => {
+  const opus = loadRouteRegistry().roles.challenger.default;
+  const { load, turn } = continuationFixture(t, 'answer', { role: 'challenger', invocationId: 'graph-challenger',
+    current: { route: opus, revision: 0 }, savedDefault: opus });
+  assert.equal(turn.invocation.requested.model, 'claude-fable-5-2');
+  const result = await load();
+  assert.ok(result?.kind === 'ready');
+  assert.deepEqual(result.turn.routeBinding, { route: opus, revision: 0 });
+  assert.deepEqual(boundInvocation(result.turn).requested, modelIdentity(opus));
+});
 
 void test('#459 worker readback retains A and selects the new revision for B', async t => {
   const alternatives = {

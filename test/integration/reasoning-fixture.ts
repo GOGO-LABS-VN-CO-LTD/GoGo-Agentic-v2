@@ -100,7 +100,8 @@ export function reasoningFixtureBrain(scope: Product, goalId: string): Brain {
 
 export async function reasoningFixture(admin: ConnectionPool, broker: ConnectionBroker, bindings: FixtureScope, goalId: string,
   { approved = false, wrongTool = false, critique = false, investigator = false, envelopeRevision = 2, startSequence, orderState, legacyManifest,
-    window = `${goalId}-window`, reconcileAdmission, production, workerEntry }: {
+    window = `${goalId}-window`, reconcileAdmission, production, workerEntry, alternateModel }: {
+    alternateModel?: PlanVersion['pinnedModels'][number];
     approved?: boolean; wrongTool?: boolean; critique?: boolean; investigator?: boolean; envelopeRevision?: number;
     legacyManifest?: 'verified' | 'mismatch';
     startSequence?: number; orderState?: Snapshot; window?: string;
@@ -151,7 +152,7 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
       destination: manifest.destination, argumentSchemaVersion: manifest.argumentSchemaVersion } };
   const tasks = [{ ...base.plan.tasks[0]!, path: taskPath, repositoryId: repo, baseRevision: commit,
     allowedPaths: ['proof.txt'], allowedActions: [action], evidence: [ref] }];
-  const envelope: PlanVersion = { ...base.plan, path: planPath, revision: envelopeRevision, pinnedModels: [requested, critic], evidence: [ref], tasks,
+  const envelope: PlanVersion = { ...base.plan, path: planPath, revision: envelopeRevision, pinnedModels: [requested, critic, ...(alternateModel ? [alternateModel] : [])], evidence: [ref], tasks,
     planning: planningMetadata({ requestedBy: base.plan.requestedBy, tasks, evidence: [ref] }, workerEntry?.environmentId ?? environmentId, requested) };
   const callbackAt = (revision: number) => ({ ...callback({ ...base, plan: envelope, revision }), callbackId: `${goalId}-callback`, expiresAt: future });
   const resolvePlanDigests: CommandAuthority['resolvePlanDigests'] = (_context, planPath) => {
@@ -176,11 +177,16 @@ export async function reasoningFixture(admin: ConnectionPool, broker: Connection
     reconcileLifecycle: (_context, _path, control) => Promise.resolve(control.evidence.evidenceId === evidence.evidenceId),
     ...(reconcileAdmission ? { reconcileAdmission } : {}),
   });
+  const artifactReader = new ArtifactEvidenceReader(decrypt);
   const collector = artifactAccess ? goalArtifactCollector(broker, decrypt, artifactAccess)
-    : new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, registeredEvidence([{
-      binding: { path, evidence: input, origin, adapterId: 'pg-artifact', read: null, export: null },
-      reader: new ArtifactEvidenceReader(decrypt),
-    }]), () => {});
+    : new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, (...request) => {
+      const [, , evidence] = request;
+      const source = origins.get(canonicalDigest(evidence));
+      return source ? registeredEvidence([{
+        binding: { path, evidence, origin: source, adapterId: 'pg-artifact', read: null, export: null },
+        reader: artifactReader,
+      }])(...request) : Promise.resolve(undefined);
+    }, () => {});
   const store = new ReasoningStore(broker, workerContext, collector, encryption, brain.keyId);
   const order = new GoalOrder(broker, workerContext, scope, commands);
   const snapshot: Snapshot = orderState ?? { goal: workflowKey(environmentId, path), reasoningQueue: '', lineage: randomUUID(),

@@ -23,10 +23,15 @@ export async function readRoleRoute(sql: Sql, path: GoalPath, role: Role, regist
 }
 
 // The caller holds the Goal lock, as does the Owner command.
-export async function seedGoalRoleRoutes(sql: Sql, path: GoalPath, registry: RouteRegistry) {
+export async function seedGoalRoleRoutes(sql: Sql, path: GoalPath, registry: RouteRegistry, sealCritic = true) {
   const defaults = Object.fromEntries(Role.options.map(role => [role, registry.roles[role].default]));
-  await sql.query(`INSERT INTO v2.goal_reasoning_defaults (scope_id,goal_id,body) VALUES ($1,$2,$3)
-    ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...goalKey(path), defaults]);
+  const keys = goalKey(path);
+  const inserted = await sql.query(`INSERT INTO v2.goal_reasoning_defaults (scope_id,goal_id,body,critic_sealed)
+    VALUES ($1,$2,$3,$4) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...keys, defaults, sealCritic]);
+  if (sealCritic && inserted.rowCount === 0) {
+    await sql.query(`UPDATE v2.goal_reasoning_defaults SET critic_sealed=true
+      WHERE (scope_id,goal_id)=($1,$2) AND NOT critic_sealed`, [...keys]);
+  }
 }
 
 export async function changeRoleRoute(broker: Pick<ConnectionBroker, 'run'>, context: TenantContext,
@@ -70,7 +75,8 @@ export async function changeRoleRoute(broker: Pick<ConnectionBroker, 'run'>, con
     const criticPin = role === 'challenger' && state ? pinnedCritic(state.plan.pinnedModels) : undefined;
     if (role === 'challenger' && !state) {
       // G5 seals the candidate route while holding this Goal lock, before its first reservation.
-      const sealed = await sql.query('SELECT 1 FROM v2.goal_reasoning_defaults WHERE (scope_id,goal_id)=($1,$2)', [...keys]);
+      const sealed = await sql.query(`SELECT 1 FROM v2.goal_reasoning_defaults
+        WHERE (scope_id,goal_id)=($1,$2) AND critic_sealed`, [...keys]);
       if (sealed.rowCount) return deny('role_route_requires_successor');
     }
     if (claims.planDigest !== (state ? planDigest(state.plan) : null)) return deny('role_route_plan');
@@ -83,6 +89,7 @@ export async function changeRoleRoute(broker: Pick<ConnectionBroker, 'run'>, con
     if (current.revision !== claims.expectedRevision || canonicalDigest(selected) !== before) return deny('role_route_stale');
     const audit = auditSchema.parse({ actor, proofDigest, role, revision: current.revision + 1,
       before: selected, after: claims.after });
+    await seedGoalRoleRoutes(sql, path, registry, false);
     await sql.query(`INSERT INTO v2.goal_role_routes (scope_id,goal_id,role,revision,route,nonce,proof_digest,audit)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, role, audit.revision, audit.after, claims.nonce, proofDigest, audit]);
     return audit;

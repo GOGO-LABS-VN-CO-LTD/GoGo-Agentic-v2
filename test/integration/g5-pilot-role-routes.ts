@@ -53,6 +53,8 @@ export async function exerciseRoleChanges(input: {
       assert.partialDeepStrictEqual(receipt, { role, revision: 1, before: value.before, after: value.after,
         proofDigest: canonicalDigest(value) });
       assert.deepEqual(await cli(filename), receipt);
+      assert.deepEqual((await query(`SELECT body FROM v2.goal_reasoning_defaults WHERE goal_id=$1`, [path.goalId])).rows,
+        [{ body: Object.fromEntries(Role.options.map(item => [item, routes[item].default])) }]);
       if (role === 'challenger') {
         const changed = { ...value, expiresAt: new Date(Date.parse(value.expiresAt) - 1_000).toISOString() };
         const conflict = await proof(changed, 'critic-nonce-conflict.json');

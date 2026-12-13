@@ -1,24 +1,30 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import type { DecisionNeed } from '../../src/context/assessment.ts';
+import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import type { Product, Subject } from '../../src/contracts/scope.ts';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Effects } from '../../src/persistence/effects.ts';
+import { changeRoleRoute } from '../../src/persistence/role-route-change.ts';
 import { readFinanceReport } from '../../src/persistence/finance-report.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { openRouterEndpoint, openRouterTurn } from '../../src/reasoning/api-turn.ts';
 import type { ApiTurn } from '../../src/reasoning/api-turn.ts';
-import { ROUTES } from '../../src/reasoning/routes.ts';
+import { defaultSelection, loadRouteRegistry, modelIdentity, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
+import type { OpenRouterRoute, RouteRegistry } from '../../src/reasoning/routes.ts';
 import { ReasoningStore } from '../../src/reasoning/store.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { ReasoningAnchor } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, session } from '../contracts/fixtures.ts';
+import { evidence, gogo, session } from '../contracts/fixtures.ts';
 import { seedPlanCritique } from '../fixtures/critique.ts';
 import { assertPolicyDenial, fixtureBroker, fixtureDispatchCheck, provision, resolveFixtureIdentity, seedFixtureIdentity } from './pg-fixture.ts';
 import { closeWindow, openWindow, proofText, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
@@ -35,7 +41,7 @@ const usage = {
 };
 
 type Fixture = Awaited<ReturnType<typeof reasoningFixture>>;
-type ReplayReceipt = { id: string; model: string; usage: typeof usage };
+type ReplayReceipt = { id: string; model: string; usage: typeof usage; reply?: unknown };
 
 async function beginAdmitted(admin: ConnectionPool, f: Fixture) {
   await f.execute(f.create);
@@ -70,18 +76,21 @@ async function financeReader(admin: ConnectionPool, journal: DenialAuthority, sc
   return resolveFixtureIdentity(admin, context, journal);
 }
 
-function replay(f: Fixture, receipts: ReplayReceipt[], calls: string[]): ApiTurn {
+function replay(f: Fixture, receipts: ReplayReceipt[], calls: string[], expected: readonly OpenRouterRoute[] = []): ApiTurn {
   return openRouterTurn('fixture-key', (url, init) => {
     const receipt = receipts[calls.length] ?? assert.fail('unexpected HTTP dispatch');
     calls.push(receipt.id);
     assert.equal(url, openRouterEndpoint);
     assert.equal(init?.method, 'POST');
     assert.ok(typeof init?.body === 'string');
-    const body = JSON.parse(init.body) as { model: string; provider: { allow_fallbacks: boolean } };
-    assert.equal(body.model, route.model);
+    const body = JSON.parse(init.body) as { model: string; provider: { allow_fallbacks: boolean; max_price: OpenRouterRoute['maxPrice'] } };
+    const selected = expected[calls.length - 1] ?? route;
+    assert.equal(body.model, selected.model);
     assert.equal(body.provider.allow_fallbacks, false);
+    assert.deepEqual(body.provider.max_price, selected.maxPrice);
     const claim = proofText(f.path.goalId);
-    return Promise.resolve(Response.json({ ...receipt, choices: [{ message: { content: JSON.stringify({
+    const { reply, ...response } = receipt;
+    return Promise.resolve(Response.json({ ...response, choices: [{ message: { content: JSON.stringify(reply ?? {
       kind: 'proposal', summary: 'Read the supplied evidence', citations: [f.input.ref],
       claims: [{ kind: 'verified_fact', statement: claim, quote: claim, citation: f.input.ref }],
     }) } }] }));
@@ -101,11 +110,21 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
   });
   const broker = () => fixtureBroker(app, journal, true);
 
-  async function turn(f: Fixture, slots: ProviderSlots, apiTurn?: ApiTurn) {
+  async function turn(f: Fixture, slots: ProviderSlots, apiTurn?: ApiTurn, routes?: RouteRegistry,
+    afterReserve?: () => Promise<void>, decision?: DecisionNeed) {
     const db = broker();
-    const store = new ReasoningStore(db, f.workerContext, f.collector, f.encryption, f.artifact.keyId, f.commands);
+    const store = new ReasoningStore(db, f.workerContext, f.collector, f.encryption, f.artifact.keyId, f.commands, routes);
+    if (afterReserve) {
+      const reserve = store.reserve.bind(store);
+      t.mock.method(store, 'reserve', async (...args: Parameters<typeof reserve>) => {
+        const reserved = await reserve(...args);
+        if (reserved) await afterReserve();
+        return reserved;
+      });
+    }
     const order = new GoalOrder(db, f.workerContext, f.scope, f.commands);
-    const run = await f.runtime(launcher, slots, root, { broker: db, store, ...(apiTurn && { apiTurn }) });
+    const run = await f.runtime(launcher, slots, root, { broker: db, store, ...(apiTurn && { apiTurn }),
+      ...(decision && { decision: () => Promise.resolve(decision) }) });
     // Drive the real PG claim and transition callers without a Temporal runtime.
     async function deliver(anchor: ReasoningAnchor) {
       const candidate = await order.candidate(anchor);
@@ -283,10 +302,104 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
       'current_owner_approval_required');
     assert.deepEqual(await unapproved.dbState(request.attempt.deliveryAttemptId), { start: undefined, statuses: [] });
   });
+  await t.test('#459 one Goal keeps the prepared route for A and its retry, then runs B on the approved route', async st => {
+    const before = defaultSelection('investigator');
+    const astra = defaultSelection('synthesis');
+    assert.ok(before.provider === 'openrouter' && astra.provider === 'openrouter');
+    const after = { ...astra, maxPrice: { ...astra.maxPrice, request: 0.025 } };
+    const registry = loadRouteRegistry();
+    registry.roles.investigator.allow.push(after);
+    const f = await reasoningFixture(admin, broker(), bindings, 'role-route-switch',
+      { investigator: true, alternateModel: modelIdentity(after) });
+    const a = await f.begin();
+    await inWindow(st, f);
+    const delivery = f.anchor();
+    const calls: string[] = [];
+    const bytes = Buffer.from('{"decisionIds":[]}');
+    const register = { ...f.input, ref: { evidenceId: 'decision-register', revision: 1, digest: sha256(bytes) } };
+    await f.provisionArtifact({ evidence: register, bytes,
+      origin: { kind: 'decision', locator: 'decision-register.json', sourceRevision: f.origin.sourceRevision } });
+    const question = { questionId: 'review-order', wording: 'Which part should the review cover first?', options: [
+      { optionId: 'structure', wording: 'Repository structure' }, { optionId: 'behavior', wording: 'Runtime behavior' },
+    ] };
+    const decision = { decisionId: question.questionId, recipient: f.ownerContext.principal.subject,
+      regenerated: question, search: [register] };
+    const replies = [
+      { id: 'role-switch-a', model: after.model, usage },
+      { id: 'role-switch-retry', model: before.model, usage, reply: { kind: 'question', question, citations: [f.input.ref] } },
+      { id: 'role-switch-b', model: after.model, usage },
+    ];
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const change = async () => {
+      const prepared = await withConnection(admin, sql => sql.query(`SELECT body->'routeBinding' AS binding
+        FROM v2.reasoning_turns WHERE (scope_id,goal_id,sequence,stage,invocation_id)=($1,$2,$3,'prepared',$4)`,
+      [...f.keys, f.sequence, a.invocation.invocationId]));
+      assert.deepEqual(prepared.rows, [{ binding: { route: before, revision: 0 } }]);
+      const runId = a.intent.path.executionRunId;
+      const claims = { version: 1, environmentId: f.create.goal.environmentId, scope, goalId: f.path.goalId, runId,
+        role: 'investigator', planDigest: null, registryDigest: canonicalDigest(registry), expectedRevision: 0,
+        before, after, nonce: 'switch-after-a', expiresAt: new Date(Date.now() + 90_000).toISOString() };
+      const signature = sign(null, Buffer.from(canonicalDigest({ domain: 'g5-owner-route-change-v1', claims }), 'ascii'),
+        privateKey).toString('base64url');
+      const audit = await changeRoleRoute(broker(), f.ownerContext, { path: f.path, runId,
+        environmentId: claims.environmentId, key: publicKey }, registry, { claims, signature });
+      assert.partialDeepStrictEqual(audit, { role: 'investigator', before, after, revision: 1 });
+    };
+    const api = replay(f, replies, calls, [before, before, after]);
+    {
+      const slots = new ProviderSlots(slotFile);
+      try { assert.equal(await (await turn(f, slots, api, registry, change)).deliver(delivery), 'queued'); }
+      finally { slots.close(); }
+    }
+    await f.project();
+    const retry = await f.bindTurn(1);
+    const slots = new ProviderSlots(slotFile);
+    st.after(() => slots.close());
+    const restarted = await turn(f, slots, api, registry, undefined, decision);
+    const retryAnchor = { ...f.anchor(), trigger: delivery.cursor };
+    assert.equal(await restarted.deliver(retryAnchor), 'complete');
+    await f.project();
+    assert.equal(f.snapshot.wait?.kind, 'question');
+    const revision = f.anchor().cursor.sequence;
+    const stored = await withConnection(admin, sql => sql.query(`SELECT workflow_control->'checkpoint' AS ref
+      FROM v2.outbox WHERE (scope_id,goal_id,sequence)=($1,$2,$3)`, [...f.keys, revision]));
+    const previous = EvidenceRefSchema.parse(stored.rows[0]?.ref);
+    const answerText = Buffer.from('Review the repository structure first.');
+    const answer = { ...f.input, ref: { ...evidence, digest: sha256(answerText) } };
+    await f.provisionArtifact({ evidence: answer, bytes: answerText,
+      origin: { kind: 'input', locator: 'owner-answer', sourceRevision: f.origin.sourceRevision } });
+    const b = await f.bindTurn(0, undefined, { sequence: revision + 1, previous, answer });
+    await f.execute({ ...fields(f.path, 'answer-b', revision), kind: 'goal_control',
+      control: { kind: 'answer', wait: previous, epoch: f.sequence, answer: answer.ref } });
+    await f.project();
+    assert.equal(await restarted.deliver(f.anchor()), 'complete');
+    assert.deepEqual(calls, replies.map(reply => reply.id));
+
+    const invocations = [a, retry, b];
+    const reserves = await withConnection(admin, sql => sql.query(`SELECT r.invocation_id, r.micros, t.body->'routeBinding' AS binding
+      FROM v2.g3_reservations r JOIN v2.reasoning_turns t USING (scope_id,invocation_id)
+      WHERE t.scope_id=$1 AND t.goal_id=$2 AND t.stage='prepared' ORDER BY t.sequence, r.invocation_id`, f.keys));
+    assert.deepEqual(reserves.rows, invocations.map(({ invocation }, i) => {
+      const selected = i === 2 ? after : before;
+      return { invocation_id: invocation.invocationId, micros: reasoningApiReserveMicros(selected),
+        binding: { route: selected, revision: i === 2 ? 1 : 0 } };
+    }));
+    const audits = await withConnection(admin, sql => sql.query(`SELECT role, revision FROM v2.goal_role_routes
+      WHERE (scope_id,goal_id)=($1,$2)`, f.keys));
+    assert.deepEqual(audits.rows, [{ role: 'investigator', revision: '1' }]);
+    for (const [i, input] of invocations.entries()) {
+      const invocation = { ...input.invocation, requested: modelIdentity(i === 2 ? after : before) };
+      await assertLedger(broker(), finance, { ...input, invocation }, replies[i]!, i === 0 ? null : invocation.requested,
+        i === 0 ? 'failed' : 'succeeded');
+      assert.deepEqual(await f.dbState(input.attempt.deliveryAttemptId), { start: true, statuses: ['confirmed'] });
+    }
+  });
+
 }
 
 async function assertLedger(db: ReturnType<typeof fixtureBroker>, finance: Awaited<ReturnType<typeof financeReader>>,
-  request: Awaited<ReturnType<Fixture['begin']>>, receipt: ReplayReceipt, served: typeof request.invocation.requested | null) {
+  request: Awaited<ReturnType<Fixture['begin']>>, receipt: ReplayReceipt, served: typeof request.invocation.requested | null,
+  outcome?: 'failed' | 'succeeded') {
   const { rows } = await db.run(finance, { purpose: 'metering', action: 'read' }, sql =>
     sql.query(`SELECT body FROM v2.usage_ledger WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`,
       [scopeKey(request.invocation.scope), request.invocation.invocationId]));
@@ -295,6 +408,7 @@ async function assertLedger(db: ReturnType<typeof fixtureBroker>, finance: Await
   for (const record of records) assert.deepEqual(record.invocation, request.invocation);
   const settlement = records[1];
   assert.ok(settlement?.kind === 'settlement');
+  if (outcome) assert.equal(settlement.outcome, outcome);
   assert.equal(settlement.providerRequestId, receipt.id);
   assert.deepEqual(settlement.served, served);
   assert.equal(settlement.servedSource, served ? 'provider_reported' : null);

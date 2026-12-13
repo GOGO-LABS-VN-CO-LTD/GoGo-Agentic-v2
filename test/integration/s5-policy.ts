@@ -562,9 +562,10 @@ async function probeCell(sql: Sql, table: Table, op: Op, own: Target, foreign: T
       return { code: codes.join(' ') };
     }
     const column = table.updatable ?? table.first;
+    const value = table.name === 'goal_reasoning_defaults' ? 'true' : column;
     const returning = table.scoped ? 'scope_id' : 'NULL AS scope_id';
     const result = op === 'update'
-      ? await sql.query(`UPDATE ${target} SET ${column} = ${column} RETURNING ${returning}`)
+      ? await sql.query(`UPDATE ${target} SET ${column} = ${value} RETURNING ${returning}`)
       : await sql.query(`DELETE FROM ${target} RETURNING ${returning}`);
     const changed = result.rows as { scope_id: unknown }[];
     return { code: 'ok', own: changed.filter(row => row.scope_id === scopeKey(own.scope)).length,
@@ -603,7 +604,8 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     return { code: 'own:privilege foreign:privilege' + extra };
   }
   if (cell.kind === 'insert') {
-    const allowed = holds(cell.privileges) && (!cell.goalOwner || GOAL_OWNERS.includes(name));
+    const allowed = (holds(cell.privileges) && (!cell.goalOwner || GOAL_OWNERS.includes(name)))
+      || (cell.ownerCommand && seat.privileges.includes('command') && GOAL_OWNERS.includes(name));
     const seeded = SEEDED_SCOPES.includes(scopeKey(seat.scope));
     const mine = !allowed ? 'rls' : seeded ? (payload(table, own).keyBound ? 'duplicate' : 'ok') : 'admitted';
     const extra = (actorInsertTables.includes(table.name) || table.name === 'approvals') ? ' actor:rls principal:rls' : '';

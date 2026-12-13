@@ -13,12 +13,12 @@ export type Rows = { readonly kind: 'rows'; readonly privileges: readonly Privil
   readonly goalOwner?: true; readonly actor?: true; readonly acl?: true; readonly referenced?: true };
 export type Cell = ({ readonly kind: 'none' } | Rows
   | { readonly kind: 'update'; readonly using: readonly Privilege[]; readonly check: readonly Privilege[]; readonly goalOwner?: true }
-  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true })
+  | { readonly kind: 'insert'; readonly privileges: readonly Privilege[]; readonly goalOwner?: true; readonly ownerCommand?: true })
   & { readonly serviceWorker?: true; readonly actor?: true };
 export type TableRule = Readonly<Record<Op, Cell>>;
 const none: Cell = { kind: 'none' };
 const rows = (privileges: readonly Privilege[], extra: Omit<Rows, 'kind' | 'privileges'> = {}): Rows => ({ kind: 'rows', privileges, ...extra });
-const insert = (privileges: readonly Privilege[], goalOwner?: true): Cell => ({ kind: 'insert', privileges, ...(goalOwner && { goalOwner }) });
+const insert = (privileges: readonly Privilege[], goalOwner?: true): Extract<Cell, { kind: 'insert' }> => ({ kind: 'insert', privileges, ...(goalOwner && { goalOwner }) });
 const update = (using: readonly Privilege[], check: readonly Privilege[] = using): Cell => ({ kind: 'update', using, check });
 const rule = (select: Cell, add: Cell = none, change: Cell = none, remove: Cell = none): TableRule =>
   ({ select, insert: add, update: change, delete: remove });
@@ -63,7 +63,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // The command-purpose matrix covers local rows. The Company cell uses a separate live-purpose grant below.
   goal_evidence_bindings: rule(rows(goalReaders.privileges, { acl: true })),
   goal_evidence_origins: rule(rows(['command', 'goal_read']), command),
-  goal_reasoning_defaults: rule(workers, schedulerInsert), goal_role_routes: rule(workers, ownerOnly),
+  goal_reasoning_defaults: rule(workers, { ...schedulerInsert, ownerCommand: true }, schedulerUpdate),
+  goal_role_routes: rule(workers, ownerOnly),
   goal_heads: rule(goalReaders, command, update(['command', 'dispatch'])), goals: rule(goalReaders, command),
   grant_epochs: rule(none), grants: rule(none), identity_bindings: rule(none),
   inbox: rule(rows(['command'], { actor: true }), command), leases: rule(goalReaders, command, update(['command', 'dispatch'], ['command'])),
@@ -124,6 +125,8 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 
   delivery_attempts: { UPDATE: ['started_at'] },
   // migrations 0003, 0007, 0013, 0015, 0039
   goal_heads: { UPDATE: ['plan_id', 'revision', 'scope_epoch', 'admission_open', 'sequence', 'workflow_key', 'workflow_lineage', 'workflow_sequence', 'workflow_token', 'workflow_phase', 'workflow_wait', 'workflow_approval_requested', 'workflow_wake_sequence', 'workflow_needs_reconciliation', 'workflow_terminal_pending', 'workflow_fenced', 'workflow_block', 'workflow_resume_sequence', 'recovery_generation', 'recovery_readback', 'intake_digest'] },
+  // migrations 0089
+  goal_reasoning_defaults: { UPDATE: ['critic_sealed'] },
   // migrations 0003, 0044
   leases: { UPDATE: ['state', 'body', 'launch_started'] },
   // migrations 0003, 0005

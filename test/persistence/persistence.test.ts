@@ -156,7 +156,7 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
   const generationDigest = generation.digest;
   assert.equal(restores, 0);
-  for (const cut of ['088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+  for (const cut of ['089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
     const restoresBefore: number = restores;
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`, 'u');
     if (cut >= '080') {

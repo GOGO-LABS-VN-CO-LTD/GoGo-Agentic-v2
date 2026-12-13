@@ -1365,7 +1365,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     if (verb === 'renew') {
       const proof: unknown = JSON.parse(await readFile(z.string().min(1).parse(reviewId), 'utf8'));
       // Serialize with prepare and revoke for this Goal. A retry with the same proof returns the same receipt.
-      return withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof)));
+      // The committed event still needs this connection to wake its workflow before the finally block closes it.
+      return await withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof)));
     }
     if (verb === 'prepare' && goalId === '--bind-legacy') {
       const { head, plan: existing } = await read(owner!);

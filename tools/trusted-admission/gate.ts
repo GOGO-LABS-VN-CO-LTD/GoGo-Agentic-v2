@@ -8,7 +8,7 @@ import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervis
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, git } from './github.ts';
-import { observePilotSlot, pilotCasesForGate } from './temporal-pilot.ts';
+import { observePilotSlot, pilotCasesForGate, protectedPilotCases } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
@@ -401,6 +401,18 @@ function readGuest(request: RequestManifest, gate: Gate) {
   return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
 }
 
+function reportPilotDurations(gate: Gate, tap: string) {
+  if (gate.kind !== 'tap') return;
+  const cases = new Set(protectedPilotCases(gate.slot));
+  if (!cases.size) return;
+  // Only emit a protected label once and a bounded numeric field from its own TAP record.
+  const records = /^(ok|not ok) [1-9]\d* - ([^\r\n]+)\r?\n  ---\r?\n  duration_ms: (\d{1,9}(?:\.\d{1,9})?)\r?\n/gm;
+  for (const [, status, label, ms] of tap.matchAll(records)) {
+    const name = label!.replaceAll('\\#', '#');
+    if (cases.delete(name)) console.log(status + ' ' + name + ' duration_ms=' + ms);
+  }
+}
+
 function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest) {
   const { head, status, tap } = read(request, gate);
   const failure = parseGuestFailure(status);
@@ -409,13 +421,16 @@ function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGue
   const text = tap.toString();
   if (failure?.head === head) {
     const { step, exit } = failure;
+    if (step === 'gate') reportPilotDurations(gate, text);
     const details: ReturnType<typeof tapFailure> = step === 'gate' && gate.kind === 'tap' ? tapFailure(gate, text, tapBytes) : {
       ordinal: unknown, name: unknown, failureType: unknown, pass: unknown, fail: unknown, skip: unknown, tapBytes: unknown,
     };
     const diagnostic: GuestFailure['diagnostic'] = { slot: gate.slot, step, exit, ...details };
     return { measuredSha: head, diagnostic };
   }
-  return { measuredSha: head, observation: guestResult(head, gate, status, text) };
+  const observation = guestResult(head, gate, status, text);
+  reportPilotDurations(gate, text);
+  return { measuredSha: head, observation };
 }
 
 export function runGate(destinationArg: string | undefined, input = gateInput, read = readGuest) {

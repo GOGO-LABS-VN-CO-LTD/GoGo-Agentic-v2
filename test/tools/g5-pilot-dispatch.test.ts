@@ -19,7 +19,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
-import { TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
+import { Connection, TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
@@ -209,6 +209,23 @@ void test('#379 exports the exact unsigned bytes for Owner renewal of the commit
   assert.equal(Date.parse(claims.expiresAt) - Date.parse(claims.notBefore), 1_200_000);
   assert.deepEqual(Buffer.from(signingBytesBase64, 'base64'), runRenewalBytes(claims));
   assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#441 renew keeps Temporal connected through the committed event wake', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('agent'));
+  const close = t.mock.method(Connection.prototype, 'close');
+  const event = { commandId: claims.commandId, sequence: 2, path: { scope: path.scope, goalId: path.goalId } };
+  t.mock.method(Commands.prototype, 'renewRunAuthorization', () => Promise.resolve(event));
+  const wake = t.mock.method(GoalIngress.prototype, 'wake', async (_context: unknown, target: unknown) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(target, event.path);
+    if (close.mock.callCount()) throw new Error('Temporal connection already closed');
+    return 'sent';
+  });
+  assert.deepEqual(await pilot.renewAgainstLedger(claims), { event, delivery: 'sent' });
+  assert.equal(wake.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
 });
 
 void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {

@@ -18,7 +18,7 @@ if (isMainThread) {
 
   const queryFixture = process.env.G5_TEST_PREPLAN_QUERY;
   if (queryFixture) {
-    const { WorkflowClient } = await import('@temporalio/client');
+    const { WorkflowClient, ServiceError, isGrpcServiceError } = await import('@temporalio/client');
     const { Worker } = await import('@temporalio/worker');
     const { STATE_QUERY } = await import('../../../src/temporal/workflows/protocol.ts');
     const { reached, release, mismatchUnderLock } = JSON.parse(await readFile(queryFixture, 'utf8')) as {
@@ -51,7 +51,11 @@ if (isMainThread) {
         await writeFile(reached + '.tmp', JSON.stringify({ at: Date.now(), runId: input.workflowExecution.runId }), { mode: 0o600 });
         await rename(reached + '.tmp', reached);
       }
-      const result = await query.call(this, input);
+      const result = await query.call(this, input).catch((error: unknown) => {
+        const rpc = error instanceof ServiceError ? error.cause : error;
+        if (!release && isGrpcServiceError(rpc)) console.error('no-poll goalState RPC', rpc.code, rpc.details);
+        throw error;
+      });
       // The cancel command queries Temporal only from its guard under the Goal lock.
       if (cancelCommand.getStore()) {
         return { ...(result as object), cursor: { sequence: 0, token: null } };

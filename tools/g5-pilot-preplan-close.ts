@@ -137,8 +137,12 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
         result = await connection.withDeadline(Math.min(deadline, now + 2_000), query);
       } catch (error) {
         const rpc = error instanceof ServiceError ? error.cause : error;
-        const code = isGrpcServiceError(rpc) ? rpc.code : undefined;
-        const temporary = code === grpcStatus.DEADLINE_EXCEEDED || code === grpcStatus.UNAVAILABLE;
+        const status = isGrpcServiceError(rpc) ? rpc : undefined;
+        const code = status?.code;
+        // Temporal matching can fail a query early when the queue has no recent poller.
+        const noRecentPoller = status?.code === grpcStatus.FAILED_PRECONDITION
+          && status.details === 'no poller seen for task queue recently, worker may be down';
+        const temporary = code === grpcStatus.DEADLINE_EXCEEDED || code === grpcStatus.UNAVAILABLE || noRecentPoller;
         if (!retry || !temporary) {
           throw new PilotBlocked(code === grpcStatus.DEADLINE_EXCEEDED ? 'query_timeout' : 'preplan_close_query', { cause: error });
         }

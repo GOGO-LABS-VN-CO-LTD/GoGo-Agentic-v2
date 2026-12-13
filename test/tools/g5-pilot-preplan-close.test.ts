@@ -111,7 +111,7 @@ void test('#450 close caller waits for its worker and reads the committed termin
     workflowKey: key, lineage, generation: 0, createCursor: { sequence: 1, token: created.token },
     reason: evidence, evidence } as const;
   for (const completion of ['startup', 'poll', 'concurrent completion', 'completion without projection',
-    'slow cancel', 'restart before projection', 'slow restart', 'no query reply'] as const) {
+    'slow cancel', 'restart before projection', 'slow restart', 'no query reply', 'no recent poller', 'other failed precondition'] as const) {
     await t.test(completion, async t => {
       const beforeProjection = completion === 'restart before projection';
       const closeClaims = beforeProjection ? { ...claims, fromPolicyDigest: config.policyDigest,
@@ -120,7 +120,8 @@ void test('#450 close caller waits for its worker and reads the committed termin
       const proofDigest = canonicalDigest(proof);
       const cancelled = step(1, { sequence: 1, token: created.token }, proofDigest);
       const finished = step(2, { sequence: 2, token: cancelled.token }, proofDigest);
-      const noReply = completion === 'no query reply';
+      const failedPrecondition = completion === 'no recent poller' || completion === 'other failed precondition';
+      const noReply = completion === 'no query reply' || failedPrecondition;
       const concurrent = completion === 'concurrent completion' || completion === 'completion without projection';
       const slow = completion.startsWith('slow') || noReply || concurrent || beforeProjection;
       const sequence = completion === 'slow cancel' || noReply ? 1 : slow ? 2 : 3;
@@ -187,7 +188,9 @@ void test('#450 close caller waits for its worker and reads the committed termin
               firstQueryDescribe = describes;
               if (noReply) now += [5_001, 24_899, 101][queries - 1] ?? assert.fail('query retried after its deadline');
               const cause = Object.assign(new Error('workflow task outstanding'), {
-                code: grpcStatus.DEADLINE_EXCEEDED, details: '', metadata: new Metadata(),
+                code: failedPrecondition ? grpcStatus.FAILED_PRECONDITION : grpcStatus.DEADLINE_EXCEEDED,
+                details: completion === 'no recent poller' ? 'no poller seen for task queue recently, worker may be down' : '',
+                metadata: new Metadata(),
               });
               return Promise.reject(new ServiceError('Failed to query Workflow', { cause }));
             }
@@ -218,6 +221,12 @@ void test('#450 close caller waits for its worker and reads the committed termin
       });
 
       const close = closePreplanGoal(config, host, goalId, proof, false);
+      if (completion === 'other failed precondition') {
+        await assert.rejects(close, { message: 'preplan_close_query' });
+        assert.equal(queries, 1);
+        assert.deepEqual(submitted, []);
+        return;
+      }
       if (noReply) {
         await assert.rejects(close, { message: 'query_timeout' });
         assert.equal(queries, 3, 'readiness budget must reach 30 seconds from the first query');

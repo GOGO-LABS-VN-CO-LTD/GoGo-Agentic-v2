@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -36,9 +36,7 @@ type ReissueFixture = TransitionFixture & {
   modelCalls(): Promise<string>;
 };
 
-async function checkoutCallerReissueBase(t: TestContext) {
-  const override = process.env.G5_TEST_CALLER_REISSUE_BASE_RELEASE;
-  const source = process.cwd();
+export async function checkoutCallerReissueBase(t: TestContext, source: string, override?: string) {
   const git = async (cwd: string, ...args: string[]) => (await exec('git', ['--no-replace-objects', ...args],
     { cwd, signal: t.signal })).stdout.trim();
   try {
@@ -48,11 +46,14 @@ async function checkoutCallerReissueBase(t: TestContext) {
       assert.equal(await git(release, 'status', '--porcelain', '--untracked-files=no'), '');
       return release;
     }
-    const objects = await git(source, 'rev-parse', '--path-format=absolute', '--git-path', 'objects');
     const release = await realpath(await mkdtemp(join(tmpdir(), 'g5-caller-reissue-base-')));
     t.after(() => rm(release, { recursive: true, force: true }));
     await git(release, 'init', '--quiet', '--template=');
-    await writeFile(join(release, '.git', 'objects', 'info', 'alternates'), objects + '\n');
+    // The protected executor can ship only the candidate HEAD. Import the historical
+    // commit and its complete tree into the private release, without fetching its history.
+    const pack = await readFile(new URL('../fixtures/caller-reissue-046e8b4.pack', import.meta.url));
+    execFileSync('git', ['index-pack', '--stdin'], { cwd: release, input: pack, stdio: ['pipe', 'pipe', 'pipe'] });
+    await writeFile(join(release, '.git', 'shallow'), callerReissueBaseSha + '\n');
     await git(release, 'checkout', '--quiet', '--detach', callerReissueBaseSha);
     assert.equal(await git(release, 'rev-parse', 'HEAD'), callerReissueBaseSha);
     const lock = (directory: string) => readFile(join(directory, 'package-lock.json'));
@@ -69,7 +70,8 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   const { target, admin, file, configCli, plan, approvalId, logicalRunId, ownerKey, predecessor, predecessors, fromCustody } = fixture;
   const legacy = fixture.mode === 'caller-legacy-resume';
   const failBefore = legacy && process.env.G5_TEST_CALLER_REISSUE_FAIL_BEFORE === '1';
-  const baseRelease = legacy ? await checkoutCallerReissueBase(t) : undefined;
+  const baseRelease = legacy
+    ? await checkoutCallerReissueBase(t, process.cwd(), process.env.G5_TEST_CALLER_REISSUE_BASE_RELEASE) : undefined;
   const [scope, goalId] = goalKey(plan.path);
   const settings = target.dispatch!;
   let custody = fromCustody;

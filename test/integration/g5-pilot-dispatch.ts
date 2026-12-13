@@ -1681,6 +1681,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.ok(legacy);
           registry.roles.challenger.default = legacy;
           const firstPrepare = await invoke([], { V2_REASONING_ROUTE_REGISTRY: JSON.stringify(registry) }, 'prepare');
+          const activeRegistry = loadRouteRegistry();
+          const alternate = activeRegistry.roles.challenger.allow.find(route => route.model === 'claude-opus-5-5');
+          assert.ok(alternate);
+          activeRegistry.roles.challenger.default = alternate;
+          env.V2_REASONING_ROUTE_REGISTRY = JSON.stringify(activeRegistry);
           const prepared = receipt.parse(firstPrepare);
           const { logicalRunId } = requestIdentity.parse(firstPrepare);
           const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await cli('review', path.goalId));
@@ -1698,7 +1703,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.ok(plan.pinnedModels.some(pin => pin.provider === 'claude' && pin.model === 'claude-fable-5-2'));
           if (callerReissue) {
             const { routeChangeSigningBytes, RouteChangeClaims } = await import('../../src/persistence/g5-owner-key.ts');
-            const activeRegistry = loadRouteRegistry();
             const claims = RouteChangeClaims.parse({
               version: 1, environmentId: config.environmentId, scope: path.scope, goalId: path.goalId, runId,
               role: 'challenger', planDigest: prepared.planDigest, registryDigest: canonicalDigest(activeRegistry),
@@ -2609,7 +2613,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(new Set(turns.map(item => item.session_id)).size, 4);
             for (const item of turns) z.strictObject({ keyId: id, digest, ciphertext: z.base64() }).parse(item.observation);
             if (planner === 'critic-pass') {
-              const model = routeSwitch ? 'claude-fable-5-2' : 'claude-opus-5-5';
+              const model = routeSwitch ? 'claude-opus-5-5' : 'claude-fable-5-2';
               const plan = PlanVersionSchema.parse((await query('SELECT body FROM v2.plan_versions WHERE scope_id=$1', [key])).rows[0]?.body);
               assert.ok(plan.pinnedModels.some(pin => pin.provider === 'claude' && pin.model === model && pin.family === 'claude'));
               const { rows } = await query(`SELECT kind, body->'invocation'->'requested'->>'model' AS requested,
@@ -4610,17 +4614,24 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
         max_calls: approved.maxCalls, openrouter_cap_micros: approved.openRouterCapMicros, lane: 'g3',
       }, accountId, costCenterId);
       const seedDecision = (budgetLimitRef: string) => withConnection(admin, client => transaction(client, async sql => {
-        await sql.query('INSERT INTO v2.plan_versions VALUES ($1,$2,$3,2,$4,$5)',
-          [key, goalId, planId, hash, { path: branchA, revision: 2, budgetPolicyDigest: budgetLimitRef }]);
+        const sample = planAuthority().plan;
+        const tasks = sample.tasks.map(task => ({ ...task, path: { ...branchA, taskId: task.path.taskId } }));
+        const plan = PlanVersionSchema.parse({ ...sample, path: branchA, requestedBy: subject, revision: 2, tasks,
+          budgetPolicyDigest: budgetLimitRef, planning: planningMetadata({ requestedBy: subject, tasks, evidence: sample.evidence }),
+          pinnedModels: [model, { provider: 'claude', family: 'claude', model: 'claude-fable-5-2' }] });
+        const approvedPlanDigest = planDigest(plan);
+        await sql.query('INSERT INTO v2.plan_versions VALUES ($1,$2,$3,2,$4,$5,$6)',
+          [key, goalId, planId, approvedPlanDigest, plan, planBytes(plan)]);
         await sql.query('UPDATE v2.goal_heads SET plan_id=$3 WHERE (scope_id,goal_id)=($1,$2)', [key, goalId, planId]);
         await sql.query('INSERT INTO v2.inbox VALUES ($1,$2,$3,$3,$4,$5,$6,$7)',
           [key, goalId, decision, subject.actorId, subject.principalId, hash, {}]);
         await sql.query('INSERT INTO v2.outbox(scope_id,goal_id,sequence,command_id,event_id,body) VALUES ($1,$2,2,$3,$3,$4)',
           [key, goalId, decision, { path: branchA, eventId: decision, commandId: decision, sequence: 2 }]);
-        await sql.query(`INSERT INTO v2.approvals VALUES ($1,$2,$3,NULL,$4,$4,$4,$5,2,$6)`, [key, goalId, planId, decision, hash,
-          { path: branchA, approvalId: decision, commandId: decision, planDigest: hash, decision: 'approve' }]);
+        await sql.query(`INSERT INTO v2.approvals VALUES ($1,$2,$3,NULL,$4,$4,$4,$5,2,$6)`, [key, goalId, planId, decision, approvedPlanDigest,
+          { path: branchA, approvalId: decision, commandId: decision, planDigest: approvedPlanDigest, decision: 'approve' }]);
         await sql.query(`INSERT INTO v2.audit(scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
-          VALUES ($1,$2,2,$3,$4,$5,'owner-review',$3,'approval',$6)`, [key, goalId, decision, subject.actorId, subject.principalId, hash]);
+          VALUES ($1,$2,2,$3,$4,$5,'owner-review',$3,'approval',$6)`, [key, goalId, decision, subject.actorId, subject.principalId, approvedPlanDigest]);
+        return approvedPlanDigest;
       }));
       const now = await dbTime();
       if (testCase === 'C21') {
@@ -4724,13 +4735,13 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
       const unknown = invocation(branchA, 'unknown-api');
       assert.equal(await booked(root, unknown), true);
       const budgetLimitRef = approvedDigest(root, approved);
-      await seedDecision(budgetLimitRef);
+      const approvedPlanDigest = await seedDecision(budgetLimitRef);
       const renewal = 'committed-renewal-fixture';
       await withConnection(admin, client => transaction(client, async sql => {
         await sql.query('INSERT INTO v2.inbox VALUES ($1,$2,$3,$3,$4,$5,$6,$7)',
           [key, goalId, renewal, subject.actorId, subject.principalId, hash, {}]);
         const claims = RenewRunAuthorizationSchema.parse({
-          version: 1, environmentId, scopeId: key, logicalRunId, requestRevision: 1, planDigest: hash, approvalId: decision,
+          version: 1, environmentId, scopeId: key, logicalRunId, requestRevision: 1, planDigest: approvedPlanDigest, approvalId: decision,
           predecessorGrantRef: { grantId: 'predecessor', revision: 1, revokeEpoch: 0 },
           successorGrantRef: { grantId: 'successor', revision: 1, revokeEpoch: 0 },
           grantee: subject, capabilityDigest: hash, allowedActionsDigest: hash, resourceDigest: hash, policyVersion: 'fixture',
@@ -4748,7 +4759,7 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
         }
         await sql.query(`INSERT INTO v2.run_renewals VALUES
           ($1,$2,$3,$4,$5,$6,$7,'predecessor',1,0,'successor',1,0,$4,$8)`,
-        [environmentId, key, goalId, hash, decision, renewal, claims.nonce, proof]);
+        [environmentId, key, goalId, approvedPlanDigest, decision, renewal, claims.nonce, proof]);
       }));
       const grants = (resource: 'tool' | 'brain' | 'agent', resourceId: string, purpose: string, action: string) => {
         const fixtureGrant = grant(subject, {

@@ -238,6 +238,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (name === 'command_id' || (name === 'event_id' && type !== 'v2.digest')) row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
     else if (['actor_id', 'principal_id', 'owner_id', 'owner_actor'].includes(name)) row[name] = owner;
     else if (table === 'g5_verification_receipts' && !column.notnull) continue; // Seed pre-migration history only.
+    // An Owner seeds an unsealed snapshot; the worker probe must be able to seal it.
+    else if (key === 'goal_reasoning_defaults.critic_sealed') row[name] = false;
     else if (column.hasdefault && !keyColumns.has(name)) continue;
     else if (name === 'verified') row[name] = true;
     else if (name === 'seal_digest') row[name] = `s5-seal-${sha256(scopeKey(scope)).slice(0, 8)}${suffix}`;

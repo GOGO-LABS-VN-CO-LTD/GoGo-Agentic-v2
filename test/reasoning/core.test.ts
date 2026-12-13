@@ -460,8 +460,17 @@ for (const start of ['missing', 'started'] as const) {
   });
 }
 
+void test('#459 default registry and deployment template preserve the pilot challenger pin', async () => {
+  const template = await readFile(new URL('../../deploy/g5/templates/reasoning-routes.json', import.meta.url), 'utf8');
+  for (const registry of [loadRouteRegistry(), loadRouteRegistry(template)]) {
+    assert.deepEqual(registry.roles.challenger.default, modelIdentity(CLI_ROUTES.challenger));
+    assert.ok(registry.roles.challenger.allow.some(route => route.model === 'claude-opus-5-5'));
+  }
+});
+
 void test('#459 graph challenger uses the stored Goal default before checking the plan pin', async t => {
-  const opus = loadRouteRegistry().roles.challenger.default;
+  const opus = loadRouteRegistry().roles.challenger.allow.find(route => route.model === 'claude-opus-5-5')!;
+  assert.notDeepEqual(opus, defaultSelection('challenger'));
   const { load, turn } = continuationFixture(t, 'answer', { role: 'challenger', invocationId: 'graph-challenger',
     current: { route: opus, revision: 0 }, savedDefault: opus });
   assert.equal(turn.invocation.requested.model, 'claude-fable-5-2');

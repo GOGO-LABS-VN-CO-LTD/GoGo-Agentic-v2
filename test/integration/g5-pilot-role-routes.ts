@@ -9,7 +9,7 @@ export function fixtureRouteRegistry() {
   const registry = loadRouteRegistry();
   const options = registry.roles;
   const alternate: Record<Role, RouteSelection> = {
-    challenger: { provider: 'claude', family: 'claude', model: 'claude-fable-5-2' },
+    challenger: { provider: 'claude', family: 'claude', model: 'claude-opus-5-5' },
     supervisor: { provider: 'codex', family: 'gpt', model: 'gpt-6.2-sol' },
     investigator: { provider: 'openrouter', family: 'gpt', upstream: 'openai', model: 'openai/gpt-6.2-astra',
       maxPrice: { prompt: 8, completion: 40, request: 0.025, image: 0 } },

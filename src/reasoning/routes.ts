@@ -145,13 +145,13 @@ export function loadRouteRegistry(input = process.env.V2_REASONING_ROUTE_REGISTR
   const supervisor = defaultSelection('supervisor');
   const investigator = defaultSelection('investigator');
   const synthesis = defaultSelection('synthesis');
-  const [legacy, current] = PILOT_CRITIC_ROUTES.map(modelIdentity);
+  const [challenger, alternate] = PILOT_CRITIC_ROUTES.map(modelIdentity);
   return registrySchema.parse({
     version: 1, roles: {
       supervisor: { default: supervisor, allow: [supervisor] },
       investigator: { default: investigator, allow: [investigator] },
       synthesis: { default: synthesis, allow: [synthesis] },
-      challenger: { default: current, allow: [legacy, current] },
+      challenger: { default: challenger, allow: [challenger, alternate] },
     },
   });
 }

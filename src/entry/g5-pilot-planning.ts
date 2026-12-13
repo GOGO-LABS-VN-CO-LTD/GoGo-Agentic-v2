@@ -28,7 +28,7 @@ import { critiqueEvidenceReader } from '../planning/critique-ledger.ts';
 import { runPilotPlannerActivity } from '../reasoning/activity.ts';
 import { openRouterTurn } from '../reasoning/api-turn.ts';
 import type { ApiTurn } from '../reasoning/api-turn.ts';
-import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema, MAX_PROMPT_BYTES, ROUTES, modelIdentity, pinnedCritic, PILOT_CRITIC_ROUTES, type RouteRegistry } from '../reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema, MAX_PROMPT_BYTES, ROUTES, modelIdentity, pinnedCritic, type RouteRegistry } from '../reasoning/routes.ts';
 import { PilotCriticStore, PilotPlannerStore } from '../reasoning/store.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotBrief, PilotPlanningHost, PilotPlanningServices, PilotPlanRequest } from './g5-pilot-dispatch-config.ts';
@@ -261,7 +261,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     const persisted = rows[0]?.historical_plan;
     requirePilot(!rows[0]?.historical_digest || persisted != null, 'plan_digest_mismatch');
     let criticRevision = 0;
-    let criticModel: ReturnType<typeof planCriticModel> = modelIdentity(PILOT_CRITIC_ROUTES[1]);
+    let criticModel: ReturnType<typeof planCriticModel> = modelIdentity(ROUTES.challenger);
     if (successor) {
       criticModel = planCriticModel(successor);
       requirePilot(!options.routes || options.routes.roles.challenger.allow.some(value =>

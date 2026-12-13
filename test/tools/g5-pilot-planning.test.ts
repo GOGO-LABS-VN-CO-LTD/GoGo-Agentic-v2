@@ -133,7 +133,7 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
     registered: hash, config: {}, environmentId: host.environmentId, brief: host.brief,
     evidence: artifact.evidence, origin: artifact.origin, skillDigest: hash,
     authorModel: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt' },
-    criticModel: { provider: 'claude', model: 'claude-opus-5-5', family: 'claude' },
+    criticModel: { provider: 'claude', model: 'claude-fable-5-2', family: 'claude' },
   }));
   assert.deepEqual(pins, [launcherTool('openrouter', 'run-' + canonicalDigest(host.brief.runId)).manifestVersion]);
   assert.equal(binding.grantSnapshotDigest, canonicalDigest([builder, modelGrant, evidenceRead, evidenceExport]));
@@ -142,6 +142,7 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
   await assert.rejects(authority.resolvePlanDigests(context, planPath), /grant_unavailable/u);
   // Captured from the base caller before changing the default.
   const legacyDigest = '971c4bf0fdbe95c8db8ffda9c57c4152ec4609efb5aa71c02390580c2b5aceec';
+  assert.equal(binding.effectiveConfigDigest, legacyDigest);
   const legacy = { ...planAuthority().plan, path: planPath,
     effectiveConfigDigest: legacyDigest, budgetPolicyDigest: binding.budgetPolicyDigest,
     pinnedModels: [

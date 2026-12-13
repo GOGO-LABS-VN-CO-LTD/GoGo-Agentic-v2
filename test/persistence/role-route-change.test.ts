@@ -42,7 +42,8 @@ void test('#459 the first Owner change freezes the untouched defaults before any
   };
   await change('investigator', after);
   const reloaded = loadRouteRegistry();
-  const replacements = { challenger: defaultSelection('challenger'), supervisor: modelIdentity(CLI_ROUTES.investigator),
+  const opus = registry.roles.challenger.allow.find(route => route.model === 'claude-opus-5-5')!;
+  const replacements = { challenger: opus, supervisor: modelIdentity(CLI_ROUTES.investigator),
     synthesis: defaultSelection('investigator') };
   for (const role of ['challenger', 'supervisor', 'synthesis'] as const) {
     const before = registry.roles[role].default;
@@ -50,7 +51,6 @@ void test('#459 the first Owner change freezes the untouched defaults before any
     reloaded.roles[role] = { default: changed, allow: [before, changed] };
     assert.deepEqual(await readRoleRoute(sql, planPath, role, reloaded), { route: before, revision: 0 });
   }
-  const fable = registry.roles.challenger.allow.find(route => route.model === 'claude-fable-5-2')!;
-  await change('challenger', fable);
-  assert.deepEqual(await readRoleRoute(sql, planPath, 'challenger', reloaded), { route: fable, revision: 1 });
+  await change('challenger', opus);
+  assert.deepEqual(await readRoleRoute(sql, planPath, 'challenger', reloaded), { route: opus, revision: 1 });
 });

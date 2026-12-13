@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -57,7 +57,8 @@ async function checkoutCallerReissueBase(t: TestContext) {
     assert.equal(await git(release, 'rev-parse', 'HEAD'), callerReissueBaseSha);
     const lock = (directory: string) => readFile(join(directory, 'package-lock.json'));
     assert.deepEqual(await lock(release), await lock(source), 'base checkout requires its own installed dependencies');
-    await symlink(await realpath(join(source, 'node_modules')), join(release, 'node_modules'));
+    await cp(await realpath(join(source, 'node_modules')), join(release, 'node_modules'),
+      { recursive: true, verbatimSymlinks: true });
     return release;
   } catch (cause) {
     throw new Error('caller_reissue_base_checkout: required Git commit ' + callerReissueBaseSha, { cause });

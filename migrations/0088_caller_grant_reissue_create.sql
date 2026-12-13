@@ -43,10 +43,11 @@ GRANT SELECT ON v2.caller_grant_reissue_receipts TO v2_policy;
 CREATE POLICY caller_grant_reissue_create_replay ON v2.caller_grant_reissue_receipts FOR SELECT TO v2_policy
   USING (session_user = 'g5_exec_app' AND scope_id = v2.selected_scope() AND predecessor_create IS NOT NULL);
 
-CREATE OR REPLACE FUNCTION v2.policy_command_replay(goal_key text, command_key text, command_hash text, operation_name text,
+GRANT CREATE ON SCHEMA v2 TO v2_policy;
+CREATE FUNCTION v2.policy_legacy_create_replay(goal_key text, command_key text, command_hash text, operation_name text,
   policy_request text, target text, correlation text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
-  SELECT v2.binding(CASE WHEN operation_name = 'usage.append' THEN 'finance' ELSE 'command' END)
+  SELECT operation_name = 'goal.create' AND v2.binding('command')
     AND EXISTS (
       SELECT 1 FROM v2.inbox i JOIN v2.policy_decisions d
         USING (scope_id, goal_id, command_id, actor_id, principal_id)
@@ -57,7 +58,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
         AND (d.outcome, d.binding_kind, d.operation, d.target_digest, d.correlation_id) =
         ('allow', 'command', operation_name, target, correlation)
         AND (d.request_digest = policy_request OR (
-          session_user = 'g5_exec_app' AND operation_name = 'goal.create'
+          session_user = 'g5_exec_app'
           AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'cli' AND v2.setting('purpose') = 'planning'
           AND i.body->>'sequence' = '1'
           AND EXISTS (
@@ -92,3 +93,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp A
         ))
     )
 $$;
+ALTER FUNCTION v2.policy_legacy_create_replay(text,text,text,text,text,text,text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.policy_legacy_create_replay(text,text,text,text,text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.policy_legacy_create_replay(text,text,text,text,text,text,text) TO v2_app;
+REVOKE CREATE ON SCHEMA v2 FROM v2_policy;

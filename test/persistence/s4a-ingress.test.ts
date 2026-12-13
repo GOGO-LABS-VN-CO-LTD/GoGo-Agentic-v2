@@ -738,7 +738,7 @@ void test('#376 a bound pilot retry finishes committed intake before waking the 
   const f = await harness(cli, { grant: true, intake, query(sql, args) {
     if (sql === 'BEGIN') appTransactions++;
     if (sql === 'COMMIT' || sql === 'ROLLBACK') appTransactions--;
-    if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
+    if (sql.includes('v2.policy_legacy_create_replay')) return [{ linked: true }];
     if (sql.includes('SELECT b.goal_id, i.request_hash')) return [{ ...inbox(command, created), goal_id: target.goalId }];
     if (sql.includes('SELECT body FROM v2.goals')) return [{ body: goal }];
     if (sql.includes('FROM v2.outbox')) return [];
@@ -764,6 +764,30 @@ void test('#376 a bound pilot retry finishes committed intake before waking the 
   assert.equal(seals, 1);
   assert.equal(pending, null);
   assert.ok(!f.writes.some(sql => sql.startsWith('INSERT INTO v2.request_bindings') || sql.startsWith('INSERT INTO v2.inbox')));
+});
+
+void test('#454 only legacy bind can link a create receipt using the successor grant', async () => {
+  const runId = 'pilot-reissued-create';
+  const target = { scope: gogo, goalId: 'g5-' + canonicalDigest({ scope: gogo, runId }) };
+  const goal = { version: 1, path: target, owner, phase: 'intake', objective: 'Resume existing pilot', workflowSequence: 0,
+    projectionLag: 0, createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId };
+  const create = { ...command, path: target, kind: 'create_goal', goal };
+  const created = { ...replayedEvent(create), sequence: 1 };
+  const saved = { ...inbox(create, created), goal_id: target.goalId };
+  const f = await harness(cli, { grant: true, query(sql, args) {
+    if (sql.includes('v2.policy_legacy_create_replay') || sql.includes('v2.policy_command_replay')) {
+      assert.equal(args[2], saved.request_hash);
+      return [{ linked: sql.includes('v2.policy_legacy_create_replay') }];
+    }
+    if (sql.includes('FROM v2.inbox') || sql.includes('SELECT b.goal_id, i.request_hash')) return [saved];
+    if (sql.includes('SELECT body FROM v2.goals')) return [{ body: goal }];
+    if (sql.includes('SELECT * FROM v2.goal_heads')) return [{ revision: 1, sequence: 1, scope_epoch: cli.scopeEpoch,
+      plan_id: null, admission_open: false }];
+    if (sql.includes('AS environment')) return [{ environment: goal.environmentId }];
+    return undefined;
+  } });
+  assert.deepEqual(await f.commands.bindLegacyPilotRequest(f.context, target, goal.environmentId, runId), created);
+  await assert.rejects(f.commands.execute(f.context, create, goal.environmentId), { code: 'policy_command_receipt_mismatch' });
 });
 
 void test('production refuses to start without Goal intake or historical recovery', async t => {

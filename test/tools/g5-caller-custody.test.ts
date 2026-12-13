@@ -152,6 +152,19 @@ void test('#454 kit rollover produces TO custody that the production preload acc
   const wrongPlan = await privateFile(join(tenantRoot, 'wrong-plan.json'),
     JSON.stringify({ ...otherPath, planDigest: canonicalDigest(otherPath) }));
   assert.throws(() => kit('propose', wrongPlan, canonicalDigest(otherPath)), refusal('custody_from_binding'));
+  await t.test('rejects a receipt whose grant and ref agree on the wrong successor ID', async () => {
+    for (const operation of Object.keys(callerGrantOperations) as (keyof typeof callerGrantOperations)[]) {
+      const forgedGrants = { ...grants, [operation]: { ...grants[operation], grantId: 'wrong-successor' } };
+      const forgedReceipt = await privateFile(join(tenantRoot, 'forged-' + operation + '.json'),
+        JSON.stringify({ ...receipt, grants: forgedGrants, successors: refs(forgedGrants) }));
+      const forgedPlan = canonicalDigest({ ...from, policyDigest: toPolicyDigest, grants: forgedGrants });
+      for (const verb of ['propose', 'install']) {
+        assert.throws(() => execFileSync('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', verb, configPath,
+          fromPath, canonicalDigest(from), forgedReceipt, ...(verb === 'install' ? [forgedPlan] : [])], { encoding: 'utf8', stdio: 'pipe' }),
+        refusal('custody_receipt_grant'));
+      }
+    }
+  });
   const proposalFile = await privateFile(join(tenantRoot, 'proposal.json'), kit('propose'));
   const { planDigest, ...proposed } = PilotCustodyPlanSchema.parse(JSON.parse(await readFile(proposalFile, 'utf8')));
   assert.deepEqual(proposed, { ...from, policyDigest: toPolicyDigest, grants: { ...from.grants, ...grants } });

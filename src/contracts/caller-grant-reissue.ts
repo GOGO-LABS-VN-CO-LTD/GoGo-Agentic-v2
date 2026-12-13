@@ -81,7 +81,7 @@ export function matchesPriorCallerReceipt(
     && (['goal.control.owner', 'goal.read'] as const).every(operation => {
       const grant = grants[operation];
       return matchesCallerGrant(grant, claims, operation) && grant.issuedAt === prior.committedAt
-        && grant.expiresAt === claims.expiresAt && grant.grantId === 'g5-caller-' + canonicalDigest({ proofDigest: prior.proofDigest, operation })
+        && grant.expiresAt === claims.expiresAt && grant.grantId === callerGrantSuccessorId(prior.proofDigest, operation)
         && grant.revision === 1 && grant.revokeEpoch === 0
         && canonicalDigest(callerGrantRef(grant)) === canonicalDigest(successors[operation])
         && canonicalDigest(successors[operation]) === canonicalDigest(next.predecessors[operation]);
@@ -101,4 +101,8 @@ export function matchesCallerGrant(grant: CallerGrant, claims: CallerGrantReissu
 export function callerGrantRef(grant: CallerGrant) {
   const { grantId, revision, revokeEpoch } = grant;
   return { grantId, revision, revokeEpoch };
+}
+
+export function callerGrantSuccessorId(proofDigest: string, operation: CallerGrantOperation) {
+  return 'g5-caller-' + canonicalDigest({ proofDigest, operation });
 }

@@ -5,6 +5,11 @@ export const temporalPilotSlot = 'integration-temporal-pilot';
 export const temporalPilotDispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const temporalPilotCritiqueSlot = 'integration-temporal-pilot-critique';
 
+export const callerReissueBaseSha = '046e8b4b23d93e7529cef0b09687e3b91e30aa96';
+export function needsCallerReissueBase(script: string) {
+  return script === 'test:temporal-pilot-critique:it' || script === 'test:temporal-pilot:it';
+}
+
 function policyCases(slot: string): string[] {
   const cases = policy.roster.find(entry => entry.slot === slot)?.pilotCases;
   if (!cases) throw new Error(`Missing protected pilot cases for ${slot}`);

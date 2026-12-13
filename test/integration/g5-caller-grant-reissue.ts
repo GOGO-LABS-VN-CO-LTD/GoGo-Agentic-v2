@@ -1,23 +1,25 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
-  callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, type CallerGrant, type CallerGrantReissueClaims,
+  callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, type CallerGrantReissueClaims,
 } from '../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import { digest, id, revision } from '../../src/contracts/scope.ts';
 import { PilotCustodyPlanSchema } from '../../src/entry/g5-pilot-custody.ts';
 import { goalKey } from '../../src/persistence/commands.ts';
-import { transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { withConnection } from '../../src/persistence/postgres.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import type { TransitionFixture } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner } from './g5-pilot.ts';
+import { callerReissueBaseSha } from '../../tools/trusted-admission/temporal-pilot.ts';
 
 const exec = promisify(execFile);
 
@@ -29,22 +31,46 @@ type ReissueFixture = TransitionFixture & {
   checkpointBefore: unknown;
   fromCustody: { custodyPath: string; checksum: string };
   setCustody(path: string, digest: string): void;
-  baseCli(release: string, verb: string, ...args: string[]): Promise<unknown>;
+  baseCli(release: string, verb: string, ...args: string[]): Promise<string>;
+  replayCreate(successor: ReturnType<typeof callerGrantRef>): Promise<unknown>;
   modelCalls(): Promise<string>;
 };
 
+async function checkoutCallerReissueBase(t: TestContext) {
+  const override = process.env.G5_TEST_CALLER_REISSUE_BASE_RELEASE;
+  const source = process.cwd();
+  const git = async (cwd: string, ...args: string[]) => (await exec('git', ['--no-replace-objects', ...args],
+    { cwd, signal: t.signal })).stdout.trim();
+  try {
+    if (override) {
+      const release = await realpath(override);
+      assert.equal(await git(release, 'rev-parse', 'HEAD'), callerReissueBaseSha);
+      assert.equal(await git(release, 'status', '--porcelain', '--untracked-files=no'), '');
+      return release;
+    }
+    const objects = await git(source, 'rev-parse', '--path-format=absolute', '--git-path', 'objects');
+    const release = await realpath(await mkdtemp(join(tmpdir(), 'g5-caller-reissue-base-')));
+    t.after(() => rm(release, { recursive: true, force: true }));
+    await git(release, 'init', '--quiet', '--template=');
+    await writeFile(join(release, '.git', 'objects', 'info', 'alternates'), objects + '\n');
+    await git(release, 'checkout', '--quiet', '--detach', callerReissueBaseSha);
+    assert.equal(await git(release, 'rev-parse', 'HEAD'), callerReissueBaseSha);
+    const lock = (directory: string) => readFile(join(directory, 'package-lock.json'));
+    assert.deepEqual(await lock(release), await lock(source), 'base checkout requires its own installed dependencies');
+    await symlink(await realpath(join(source, 'node_modules')), join(release, 'node_modules'));
+    return release;
+  } catch (cause) {
+    throw new Error('caller_reissue_base_checkout: required Git commit ' + callerReissueBaseSha, { cause });
+  }
+}
+
 export async function exerciseCallerGrantReissue(t: TestContext, fixture: ReissueFixture) {
   const { target, admin, file, configCli, plan, approvalId, logicalRunId, ownerKey, predecessor, predecessors, fromCustody } = fixture;
-  const [scope, goalId] = goalKey(plan.path);
-  const settings = target.dispatch!;
   const legacy = fixture.mode === 'caller-legacy-resume';
   const failBefore = legacy && process.env.G5_TEST_CALLER_REISSUE_FAIL_BEFORE === '1';
-  const baseCheckout = legacy ? process.env.G5_TEST_CALLER_REISSUE_BASE_RELEASE : undefined;
-  const baseRelease = baseCheckout ? await realpath(baseCheckout) : undefined;
-  if (baseRelease) {
-    const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: baseRelease, signal: t.signal });
-    assert.equal(stdout.trim(), '046e8b4b23d93e7529cef0b09687e3b91e30aa96');
-  }
+  const baseRelease = legacy ? await checkoutCallerReissueBase(t) : undefined;
+  const [scope, goalId] = goalKey(plan.path);
+  const settings = target.dispatch!;
   let custody = fromCustody;
   const cli = (verb: string, ...args: string[]) => configCli(target, verb, ...args);
   const query = (statement: string, parameters: unknown[] = []) => withConnection(admin, sql => sql.query(statement, parameters));
@@ -159,53 +185,16 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
       (SELECT count(*)::int FROM v2.request_revisions WHERE (scope_id,request_id)=($1,$3)) AS revisions`,
     [scope, goalId, settings.runId])).rows, [{ bindings: 0, revisions: 0 }]);
     await unbound();
-    const fromPlan = PilotCustodyPlanSchema.parse(JSON.parse(await readFile(custody.custodyPath, 'utf8')));
-    const { planDigest: pinnedDigest, ...oldPlan } = fromPlan;
-    assert.equal(pinnedDigest, custody.checksum);
-    let legacyProof: string;
-    const redCli = baseRelease ? fixture.baseCli.bind(null, baseRelease) : cli;
-    if (failBefore || baseRelease) {
-      const baseSigner = pilotArtifactSigner(dirname(ownerPrivate), ownerPrivate, ownerPublic, t.signal, baseRelease);
-      legacyProof = await baseSigner('reissue-caller-grants', 'legacy', legacyClaims);
-      priorReceipt = CallerGrantReissueReceiptSchema.parse(await redCli('reissue-caller-grants', goalId, legacyProof));
-      priorFile = await file('legacy-receipt.json', JSON.stringify(priorReceipt));
-      custody = await install(priorFile, undefined, baseRelease);
-    } else {
-      // Shallow CI/TA checkouts have no base executable. Restore the durable 0087 shape
-      // with a signed proof, spent FROM refs and exactly the two old TO grants.
-      legacyProof = await rawProof('legacy-proof.json', legacyClaims);
-      await assert.rejects(submit(legacyProof), /BLOCKED caller_reissue_legacy_replay_only/u);
-      assert.deepEqual(await counts(), empty);
-      const legacyDigest = canonicalDigest(legacyClaims);
-      const successor = (operation: keyof typeof legacyPredecessors): CallerGrant => {
-        const old = oldPlan.grants[operation];
-        assert.ok(old?.kind === 'direct');
-        return { ...old, grantId: 'g5-caller-' + canonicalDigest({ proofDigest: legacyDigest, operation }),
-          issuedAt: legacyClaims.issuedAt, expiresAt: legacyClaims.expiresAt };
-      };
-      const grants = { 'goal.control.owner': successor('goal.control.owner'), 'goal.read': successor('goal.read') };
-      const successors = { 'goal.control.owner': callerGrantRef(grants['goal.control.owner']), 'goal.read': callerGrantRef(grants['goal.read']) };
-      const historical = { version: 1, proofDigest: legacyDigest, fromPolicyDigest: fixture.source.policyDigest,
-        claims: legacyClaims, committedAt: legacyClaims.issuedAt, grants, successors };
-      await withConnection(admin, client => transaction(client, async sql => {
-        const scope = plan.path.scope;
-        assert.equal(scope.kind, 'organization');
-        await sql.query(`SELECT set_config('v2.root_kind','organization',true),set_config('v2.root_id',$1,true),
-          set_config('v2.workspace',$2,true),set_config('v2.product',$3,true),set_config('v2.policy',$4,true)`,
-        [scope.organizationId, scope.workspaceId, scope.productId, target.policyDigest]);
-        for (const grant of Object.values(grants)) await sql.query('SELECT v2.store_policy_grant(v2.policy_grant_row($1))', [grant]);
-        await sql.query(`INSERT INTO v2.caller_grant_reissue_receipts
-          (environment_id,nonce,scope_id,goal_id,transition_receipt_id,proof_digest,predecessor_control,predecessor_read,body)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [target.environmentId, legacyClaims.nonce, goalKey(plan.path)[0], goalId, head.transition, legacyDigest,
-          legacyPredecessors['goal.control.owner'].grantId, legacyPredecessors['goal.read'].grantId, historical]);
-      }));
-      priorReceipt = CallerGrantReissueReceiptSchema.parse(historical);
-      priorFile = await file('legacy-receipt.json', JSON.stringify(priorReceipt));
-      const legacyPlan = { ...oldPlan, policyDigest: target.policyDigest, grants: { ...oldPlan.grants, ...grants } };
-      const checksum = canonicalDigest(legacyPlan);
-      custody = { checksum, custodyPath: await file('plan-to-' + target.policyDigest + '.json', JSON.stringify({ ...legacyPlan, planDigest: checksum })) };
-    }
+    assert.ok(baseRelease);
+    const redCli = fixture.baseCli.bind(null, baseRelease);
+    const baseSigner = pilotArtifactSigner(dirname(ownerPrivate), ownerPrivate, ownerPublic, t.signal, baseRelease);
+    const legacyProof = await baseSigner('reissue-caller-grants', 'legacy', legacyClaims);
+    const legacyBytes = await redCli('reissue-caller-grants', goalId, legacyProof);
+    priorReceipt = CallerGrantReissueReceiptSchema.parse(JSON.parse(legacyBytes));
+    priorFile = await file('legacy-receipt.json', legacyBytes);
+    custody = await install(priorFile, undefined, baseRelease);
+    const legacyCustody = custody;
+    const custodyBytes = await readFile(legacyCustody.custodyPath);
     fixture.setCustody(custody.custodyPath, custody.checksum);
     let denial: unknown;
     let decisionId: string | undefined;
@@ -245,6 +234,8 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
       count(*) FILTER (WHERE expires_at<=clock_timestamp())::int AS expired
       FROM v2.grants WHERE scope_id=$1 AND grant_id=ANY($2::text[])`,
     [scope, [originalCreate.grantId, ...successorIds, ...fixture.rootIds]])).rows, [{ total: 6, expired: 6 }]);
+    assert.equal(await readFile(priorFile, 'utf8'), legacyBytes);
+    assert.deepEqual(await readFile(legacyCustody.custodyPath), custodyBytes);
     assert.deepEqual(await submit(legacyProof), priorReceipt);
     assert.deepEqual((await readLegacyGrants()).rows, legacyRows);
     assert.deepEqual(await counts(), empty);
@@ -353,6 +344,8 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
       [scope, goalId, settings.runId])).rowCount, 1);
     assert.equal((await query(`SELECT 1 FROM v2.request_revisions WHERE (scope_id,request_id,request_revision)=($1,$2,1)`,
       [scope, settings.runId])).rowCount, 1);
+    assert.ok('goal.create' in receipt.successors);
+    await assert.rejects(fixture.replayCreate(receipt.successors['goal.create']), { code: 'policy_command_receipt_mismatch' });
   }
   const drafts = await Promise.all(kinds.map(exportRenewal));
   const renewals = await Promise.all(kinds.map(async (kind, index) => kind === 'approval' && approvalRenewal

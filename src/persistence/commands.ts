@@ -798,7 +798,7 @@ export class Commands {
       const saved = bound ?? savedCreate.parse((await sql.query(`SELECT goal_id, request_hash, body FROM v2.inbox
         WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'`, [...goalKey(path)])).rows[0]);
       if (!sameGoal(saved.body.path, path)) return deny('goal_unavailable');
-      await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning');
+      await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning', true);
       if (!bound) await saveInitialRequest(sql, key, saved.body, businessDigest(goal.objective));
       const head = await lockGoal(sql, saved.body.path, 'metadata');
       const intake = head.intake_digest && !await requestGoalClosed(sql, saved.body.path, head)
@@ -847,12 +847,13 @@ export class Commands {
     });
   }
 
-  async #authorizeRequestReceipt(sql: Sql, context: TenantContext, goal: Goal, saved: z.infer<typeof savedCreate>, purpose: string) {
+  async #authorizeRequestReceipt(sql: Sql, context: TenantContext, goal: Goal, saved: z.infer<typeof savedCreate>, purpose: string,
+    legacyPilotBind = false) {
     const { body: event, request_hash: requestHash } = saved;
     await this.#authorizeCommand(sql, context, {
       kind: 'create_goal', path: event.path, goal, expectedRevision: 0, commandId: event.commandId,
       eventId: event.eventId, correlationId: event.correlationId,
-    }, purpose, undefined, undefined, false, event, requestHash);
+    }, purpose, undefined, undefined, false, event, requestHash, undefined, undefined, legacyPilotBind);
   }
 
   async executeTelegramReview(context: TenantContext, input: unknown, update: TelegramPollUpdate, environmentId?: string) {
@@ -941,7 +942,8 @@ export class Commands {
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: IngressCommand, purpose: string,
     head: z.infer<typeof HeadSchema> | undefined, proof: OrderedProof | undefined, finishingReasoning: boolean,
-    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate, checkCommandId?: () => Promise<void>) {
+    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate, checkCommandId?: () => Promise<void>,
+    legacyPilotBind = false) {
     const { path, expectedRevision, correlationId } = command;
     const prepared: PreparedCommand = {};
     const answer = command.kind === 'goal_control' && command.control.kind === 'answer' ? command.control : undefined;
@@ -1005,7 +1007,7 @@ export class Commands {
     let staleTicket: DomainDenial | undefined;
     await this.policy.gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId: command.commandId }, {
       ...(request.grant?.grantId.startsWith('g5-preplan-close-') && { commandRequestHash: requestHash }),
-      ...(replay && { commandReplay: { requestHash } }),
+      ...(replay && { commandReplay: { requestHash, legacyPilotBind } }),
       ...(checkCommandId && { beforeCommandReceipt: checkCommandId }),
       recheck: async (_, decision) => {
         if (command.kind === 'answer_plan_question') return false;

@@ -1,7 +1,7 @@
 import { verify } from 'node:crypto';
 import { z } from 'zod';
 import {
-  callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema,
+  callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, callerGrantSuccessorId,
   LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt, NewCallerGrantReissueClaimsSchema,
   NewCallerGrantReissueReceiptSchema,
   type CallerGrant, type CallerGrantOperation, type CallerGrantReissueClaims,
@@ -191,7 +191,7 @@ export async function reissueCallerGrants(pool: ConnectionPool, baseline: Caller
     requireReissue(Date.parse(claims.issuedAt) >= committedAt.getTime() && Date.parse(claims.issuedAt) <= Date.parse(issuedAt)
       && Date.parse(issuedAt) < Date.parse(claims.expiresAt), 'caller_reissue_expired');
     const successor = (operation: CallerGrantOperation): CallerGrant => ({
-      ...predecessorGrants[operation], grantId: 'g5-caller-' + canonicalDigest({ proofDigest, operation }),
+      ...predecessorGrants[operation], grantId: callerGrantSuccessorId(proofDigest, operation),
       revision: 1, revokeEpoch: 0, issuedAt, expiresAt: claims.expiresAt,
     });
     const grants = {

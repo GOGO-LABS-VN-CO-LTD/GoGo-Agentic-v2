@@ -3,7 +3,7 @@ import { link, lstat, mkdtemp, open, readdir, realpath, rm, rmdir, unlink } from
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
-  callerGrantRef, LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt,
+  callerGrantRef, callerGrantSuccessorId, LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt,
   NewCallerGrantReissueReceiptSchema,
 } from '../../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest } from '../../../src/contracts/digests.ts';
@@ -143,7 +143,8 @@ async function main(args: string[]) {
     requireCustody(predecessor?.kind === 'direct' && predecessor.policyVersion === config.rolePolicy.policyId
       && canonicalDigest(callerGrantRef(predecessor)) === canonicalDigest(claims.predecessors[operation])
       && matchesCallerGrant(predecessor, claims, operation) && matchesCallerGrant(successor, claims, operation)
-      && successor.grantId !== predecessor.grantId && successor.revision === 1 && successor.revokeEpoch === 0
+      && successor.grantId !== predecessor.grantId && successor.grantId === callerGrantSuccessorId(receipt.proofDigest, operation)
+      && successor.revision === 1 && successor.revokeEpoch === 0
       && successor.policyVersion === config.rolePolicy.policyId && successor.issuedAt === receipt.committedAt
       && successor.expiresAt === claims.expiresAt
       && canonicalDigest(callerGrantRef(successor)) === canonicalDigest(receipt.successors[operation]), 'custody_receipt_grant');

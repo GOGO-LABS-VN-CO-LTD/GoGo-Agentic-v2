@@ -37,7 +37,7 @@ import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
-import { Commands, CommandSchema, databaseTime, workflowKey } from '../../src/persistence/commands.ts';
+import { Commands, CommandSchema, databaseTime, pilotRequestNamespace, workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
@@ -1784,7 +1784,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           }
           const identities = await resignTransitionIdentities(identitySource, to, files.ownerKey.privateKey, files.workerKey.privateKey, files.file);
           const target = { ...source, identities, rolePolicy: targetPolicy, policyDigest: to };
-          const configuredCli = async (release: string | undefined, current: PilotConfig, verb: string, ...args: string[]) => {
+          const withCliConfig = async <T>(current: PilotConfig, verb: string, run: (configFile: string) => Promise<T>) => {
             const { database, temporal } = current;
             const inputs = verb === 'doctor' ? { ...current, database: { app: database.app, doctor: database.doctor },
               temporal: { ...temporal, persistence: { ...temporal.persistence, passwordFile: undefined },
@@ -1792,24 +1792,41 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const input = await mkdtemp(join(hostRoot, 'transition-config-'));
             const configFile = join(input, 'pilot.json');
             await writeFile(configFile, JSON.stringify(inputs), { mode: 0o600 });
-            try {
-              if (release) {
-                const entry = join(release, productionPreload);
-                const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
-                const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configFile, ...args], {
-                  cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
-                    G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
-                    G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
-                });
-                return JSON.parse(stdout) as unknown;
-              }
-              return ['transition-deployment', 'commission', 'doctor'].includes(verb)
+            try { return await run(configFile); }
+            finally { await rm(input, { recursive: true, force: true }); }
+          };
+          const configCli = (current: PilotConfig, verb: string, ...args: string[]) => withCliConfig(current, verb,
+            async configFile => ['transition-deployment', 'commission', 'doctor'].includes(verb)
                 ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
                   files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
-                : await invoke([], transitionDispatchEnv(configFile), verb, ...args);
-            } finally { await rm(input, { recursive: true, force: true }); }
+                : await invoke([], transitionDispatchEnv(configFile), verb, ...args));
+          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb, async configFile => {
+            const entry = join(release, productionPreload);
+            const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
+            const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configFile, ...args], {
+              cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
+                G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
+                G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
+            });
+            return stdout;
+          });
+          const replayCreate = async (successor: ReturnType<typeof callerGrantRef>) => {
+            const { rows: [saved] } = await withConnection(clone, sql => sql.query(`SELECT i.request_hash, i.body AS event, g.body AS goal
+              FROM v2.inbox i JOIN v2.goals g USING (scope_id, goal_id)
+              WHERE (i.scope_id,i.goal_id)=($1,$2) AND i.body->>'sequence'='1'`, runKeys));
+            const { commandId, eventId, correlationId } = EventSchema.parse(saved?.event);
+            const command = CommandSchema.parse({ kind: 'create_goal', path: goalPath, goal: saved?.goal, expectedRevision: 0,
+              commandId, eventId, correlationId, request: { requestNamespace: pilotRequestNamespace, requestId: runId, requestRevision: 1 } });
+            assert.equal(canonicalDigest(command), saved?.request_hash);
+            const app = postgresPool(await dsn(target.database.app), 1);
+            const observer = postgresPool(await dsn(target.database.doctor), 1);
+            try {
+              const owner = await identityResolver(target, app, journal, observer)('owner');
+              const commands = new Commands(owner.broker.transactions,
+                { gate: new PolicyGate(owner.broker), grant: () => Promise.resolve(successor) }, emptyGoalIntake);
+              return await commands.execute(owner.context, command, target.environmentId);
+            } finally { await Promise.all([app.end(), observer.end()]); }
           };
-          const configCli = configuredCli.bind(null, undefined);
           const withProjection = async (current: PilotConfig, work: () => Promise<void>) => {
             const [{ NativeConnection }, { createGoalWorker }, { GoalOrder }] = await Promise.all([
               import('@temporalio/worker'), import('../../src/temporal/worker.ts'), import('../../src/temporal/store.ts'),
@@ -1911,7 +1928,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const { exerciseCallerGrantReissue } = await import('./g5-caller-grant-reissue.ts');
             await exerciseCallerGrantReissue(t, {
               ...fixture, mode: transitionMode, predecessor, predecessors: reissuePredecessors,
-              baseCli: (release, verb, ...args) => configuredCli(release, target, verb, ...args),
+              baseCli, replayCreate,
               rootIds: [...rootIds, decision.authorization.grantId], checkpointBefore, fromCustody,
               setCustody(custodyPath, checksum) {
                 env.G5_APPROVED_CUSTODY_PLAN = custodyPath;

@@ -65,7 +65,7 @@ type PolicyChecks = {
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
   beforeCommandReceipt?: () => Promise<void>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
-  commandReplay?: { requestHash: string };
+  commandReplay?: { requestHash: string; legacyPilotBind?: boolean };
   commandRequestHash?: string;
   brainRead?: BrainInvocation;
 };
@@ -210,7 +210,10 @@ export class PolicyGate {
 
     if (checks.commandReplay) {
       if (decision.binding.kind !== 'command') return reject(refusal(decision, 'policy_binding_required'));
-      const linked = await sql.query(`SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked`, [
+      const replayQuery = checks.commandReplay.legacyPilotBind
+        ? 'SELECT v2.policy_legacy_create_replay($1,$2,$3,$4,$5,$6,$7) AS linked'
+        : 'SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked';
+      const linked = await sql.query(replayQuery, [
         decision.binding.goalId, decision.binding.commandId, checks.commandReplay.requestHash, row.operationId,
         decision.requestDigest, decision.targetDigest, request.correlationId,
       ]);

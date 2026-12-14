@@ -228,6 +228,35 @@ void test('#441 renew keeps Temporal connected through the committed event wake'
   assert.equal(close.mock.callCount(), 1);
 });
 
+void test('#463 renew waits for projection and can replay a command committed before timeout', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('agent'));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+  let workerCanProject = false;
+  const poller = t.mock.method(Worker, 'create', () => Promise.resolve({
+    async runUntil<T>(work: () => Promise<T>) {
+      const result = work();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (workerCanProject) pilot.projectRenewals();
+      else t.mock.timers.setTime(Date.now() + 35_000);
+      return result;
+    },
+  }));
+  const renew = pilot.signedLedgerRenewal(claims);
+  await assert.rejects(renew().then(result => {
+    assert.fail(`renew returned ${JSON.stringify({ result, head: pilot.renewalHead() })}`);
+  }), blocked('renewal_projection_pending'));
+  assert.deepEqual(pilot.renewalHead(), { sequence: 4, workflowSequence: 3 });
+
+  workerCanProject = true;
+  const replay = await renew();
+  assert.partialDeepStrictEqual(replay, { event: { commandId: claims.commandId, sequence: 4 }, delivery: 'sent' });
+  assert.deepEqual(pilot.renewalHead(), { sequence: 4, workflowSequence: 4 });
+  assert.deepEqual(await renew(), replay);
+  assert.equal(poller.mock.callCount(), 2);
+});
+
 void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {
   const pilot = fixture(t, 'ordered');
   const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));

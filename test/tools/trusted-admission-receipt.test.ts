@@ -10,7 +10,7 @@ import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
 import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueSlot, dispatchPlannerSlot, pilotNamesFor, pilotReportsFor, pilotSlots, pilotTap } from './temporal-tap-fixtures.ts';
+import { critiqueSlot, dispatchPlannerSlot, pilotNamesFor, pilotReportsFor, pilotSlots, pilotTap, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -354,18 +354,18 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
     'v2', 'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, critiqueSlot, 'integration-temporal-workflow',
+    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 14);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 15);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
   }
 });
 
-for (const slot of ['integration-postgres-a', dispatchPlannerSlot]) {
+for (const slot of ['integration-postgres-a', dispatchPlannerSlot, transitionCloseSlot]) {
   void test(`#426 verifyReceipt requires the exact roster minimum for ${slot}`, () => {
     const f = fixture();
     const gate = f.request.roster.find(entry => entry.slot === slot);
@@ -434,6 +434,7 @@ void test('#405 verifyReceipt enforces slot-specific Temporal observations', () 
   for (const [slot, mutate] of [
     ['integration-temporal-lifecycle', (observation: { directPassed: number }) => { observation.directPassed = 38; }],
     [dispatchPlannerSlot, (observation: { directPassed: number }) => { observation.directPassed = 12; }],
+    [transitionCloseSlot, (observation: { directPassed: number }) => { observation.directPassed = 11; }],
     [critiqueSlot, (observation: { directPassed: number }) => { observation.directPassed = 19; }],
     ...pilotSlots.map(slot => [slot, (observation: { suiteCount: number }) => { observation.suiteCount = 1; }] as const),
   ] as const) {

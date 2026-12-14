@@ -220,9 +220,12 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
     return { results, booted, hostMs, timeouts, qemuMs: clock - hostMs };
   };
 
-  assert.equal(roster.length, 14);
-  const full = measure(70_000, 14 * 60_000);
-  assert.equal(full.hostMs, roster.length * 70_000);
+  // Leave shared host time for the final deadline check. QEMU can use its full budget.
+  const slotHostMs = Math.min(hostTimeout - 1, Math.floor((acceptanceHostTimeout - 1) / roster.length));
+  const slotQemuMs = Math.min(guestTimeout, Math.floor(acceptanceQemuTimeout / roster.length));
+  const full = measure(slotHostMs, slotQemuMs);
+  assert.equal(full.hostMs, roster.length * slotHostMs);
+  assert.equal(full.qemuMs, roster.length * slotQemuMs);
   assert.deepEqual(full.booted, roster.map(gate => gate.slot));
   assert.ok(full.results.every(result => result.passed), JSON.stringify(full.results.filter(result => !result.passed)));
 

@@ -314,7 +314,7 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
-            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-critique)
+            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit
               ;;
@@ -498,6 +498,13 @@ jobs:
           }
           replaceShard('integration-temporal-pilot',
             ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);
+          // During the rollout, the candidate adds this slot while the base still owns the original gate.
+          const transitionClose = 'integration-temporal-pilot-transition-close';
+          if (matrixNames.has(transitionClose) && !expected.has(transitionClose)) {
+            const gate = expected.get('integration-temporal-pilot-dispatch-planner');
+            if (!gate) throw new Error('Missing protected pilot dispatch and planner gate');
+            expected.set(transitionClose, gate);
+          }
           for (const { name, gate } of matrix) {
             if (!expected.has(name)) {
               if (typeof gate !== 'string' || !gate.trim()) throw new Error(`Missing gate for shard: ${name}`);

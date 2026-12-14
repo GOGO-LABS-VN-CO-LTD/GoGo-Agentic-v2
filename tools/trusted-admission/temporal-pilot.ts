@@ -3,6 +3,7 @@ import policy from './policy.json' with { type: 'json' };
 
 export const temporalPilotSlot = 'integration-temporal-pilot';
 export const temporalPilotDispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
+export const temporalPilotTransitionCloseSlot = 'integration-temporal-pilot-transition-close';
 export const temporalPilotCritiqueSlot = 'integration-temporal-pilot-critique';
 
 export const callerReissueBaseSha = '046e8b4b23d93e7529cef0b09687e3b91e30aa96';
@@ -16,11 +17,13 @@ function policyCases(slot: string): string[] {
   return cases;
 }
 const dispatchPlannerCases = policyCases(temporalPilotDispatchPlannerSlot);
+const transitionCloseCases = policyCases(temporalPilotTransitionCloseSlot);
 const critiqueCases = policyCases(temporalPilotCritiqueSlot);
 
 export const pilotCasesBySlot = {
-  [temporalPilotSlot]: [...dispatchPlannerCases, ...critiqueCases],
+  [temporalPilotSlot]: [...new Set([...dispatchPlannerCases, ...transitionCloseCases, ...critiqueCases])],
   [temporalPilotDispatchPlannerSlot]: dispatchPlannerCases,
+  [temporalPilotTransitionCloseSlot]: transitionCloseCases,
   [temporalPilotCritiqueSlot]: critiqueCases,
 } satisfies Record<string, readonly string[]>;
 

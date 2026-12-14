@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
+import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 type Job = {
@@ -44,7 +45,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
     group: ['containers', 'integration-postgres-a', 'integration-postgres-b-publication',
       'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
-      'integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique'],
+      'integration-temporal-pilot-dispatch-planner', transitionCloseSlot, 'integration-temporal-pilot-critique'],
   } });
   assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
@@ -129,6 +130,9 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b-publication');
   assert.equal(execute('integration-postgres-b-recovery', 'true'), expected + ' integration-postgres-b-recovery');
   assert.equal(execute('integration-temporal-pilot-critique', 'false'), expected + ' integration-temporal-pilot-critique');
+  assert.equal(execute(transitionCloseSlot), '');
+  writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }, { slot: transitionCloseSlot }] }));
+  assert.equal(execute(transitionCloseSlot, 'false'), expected + ' ' + transitionCloseSlot);
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
@@ -292,7 +296,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 13);
+  assert.equal(slots.length, 14);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {

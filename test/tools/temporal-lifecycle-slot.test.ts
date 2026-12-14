@@ -35,6 +35,24 @@ const pilotFiles = [
 ];
 const testFiles = (script: string) => script.split(' ').filter(arg => arg.endsWith('.test.ts'));
 
+void test('#459 route-change cases run exactly once across all CI and TA integration slots', () => {
+  const file = 'test/integration/temporal-pilot-role-routes.test.ts';
+  const scripts: Record<string, string> = manifest.scripts;
+  const owners = (slots: { slot: string; script: string }[]) => slots.flatMap(({ slot, script }) => {
+    const command = scripts[script];
+    assert.ok(command, script);
+    return testFiles(command).filter(path => path === file).map(() => slot);
+  });
+
+  const ci = integrationShards.map(shard => ({ slot: shard.name, script: 'script' in shard ? shard.script : 'test:launcher:it' }));
+  assert.deepEqual(owners(ci), [critiqueSlot]);
+  assert.deepEqual(owners(policy.roster.filter(gate => gate.kind === 'tap')), [critiqueSlot]);
+  for (const name of critiqueNames.filter(name => name.startsWith('#459 '))) {
+    assert.deepEqual(policy.roster.flatMap(gate => gate.pilotCases?.filter(label => label === name).map(() => gate.slot) ?? []),
+      [critiqueSlot], name);
+  }
+});
+
 void test('#405 Temporal lifecycle and pilot keep their case registrations and per-file deadlines', () => {
   const lifecycle = manifest.scripts['test:temporal-lifecycle:it'];
   const pilot = manifest.scripts['test:temporal-pilot:it'];

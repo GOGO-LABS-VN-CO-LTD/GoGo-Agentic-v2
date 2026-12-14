@@ -805,10 +805,12 @@ host và nộp trước khi hết TTL.
 ./deploy/g5/host/g5-pilot.sh renew "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF"
 ```
 
-Lưu receipt theo từng command ID. Khi retry cùng proof, dùng lại nguyên file
-để nhận đúng receipt đã ghi. Đợi projection xử lý event renewal, rồi tiếp tục
-`await-claim`, `export` và `reconcile` theo request ID và plan digest đã duyệt.
-Nếu còn grant đã hết hạn, hoàn tất renewal tương ứng trước khi chạy tiếp.
+Lưu receipt theo từng command ID. Khi `renew` thành công, projection đã xử lý
+event và có thể chạy ngay `renew` cho grant kế tiếp. Nếu nhận
+`BLOCKED renewal_projection_pending`, chạy lại `renew` với đúng file proof đã
+ký để nhận receipt đã ghi sau khi projection bắt kịp. Khi đã gia hạn mọi grant
+hết hạn, tiếp tục `await-claim`, `export` và `reconcile` theo request ID và plan
+digest đã duyệt.
 
 Renewal gắn với recovery generation lúc ký. Nếu sau renewal Goal gặp một
 recovery incident (worker hoặc host dừng, fence, readback), generation tăng,

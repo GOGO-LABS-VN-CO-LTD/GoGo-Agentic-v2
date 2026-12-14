@@ -181,7 +181,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
   const reason = verb === 'abandon' ? z.string().trim().min(1).max(512).parse(args[4]) : undefined;
-  const worker = workerOnly || verb === 'prepare' || finalize ? await host.resolve('worker') : undefined;
+  const worker = workerOnly || verb === 'prepare' || verb === 'renew' || finalize ? await host.resolve('worker') : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
   let controlTransactions: Promise<ConnectionBroker> | undefined;
@@ -1365,8 +1365,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     if (verb === 'renew') {
       const proof: unknown = JSON.parse(await readFile(z.string().min(1).parse(reviewId), 'utf8'));
       // Serialize with prepare and revoke for this Goal. A retry with the same proof returns the same receipt.
-      // The committed event still needs this connection to wake its workflow before the finally block closes it.
-      return await withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(owner!.context, goalPath, proof)));
+      const context = owner!.context;
+      const receipt = await withGoalMutationLock(() => renewalResult(() => ingress.renewRunAuthorization(context, goalPath, proof)));
+      const projected = () => db.run(context, commandRead, async sql => {
+        const head = await readGoalHead(sql, goalPath, config.environmentId);
+        return head.sequence === head.workflow_sequence && head.workflow_sequence >= receipt.event.sequence ? true : null;
+      });
+      if (!await projected()) await control(() => waitFor(projected, 'renewal_projection_pending'));
+      return receipt;
     }
     if (verb === 'prepare' && goalId === '--bind-legacy') {
       const { head, plan: existing } = await read(owner!);

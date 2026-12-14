@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueSlot, dispatchPlannerSlot } from './temporal-tap-fixtures.ts';
+import { critiqueSlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
 const inheritedPath = process.env.PATH ?? '/usr/bin:/bin';
@@ -341,6 +341,26 @@ void test('#454 reports duration_ms for each protected pilot case when the slot 
     'not ok ' + name + ' duration_ms=71001.25', 'ok ' + plannerCase + ' duration_ms=12000',
   ]);
   assert.doesNotMatch(result.stdout + result.stderr, /PrivateCaseLabel/u);
+});
+
+void test('#458 the transition-close failure receipt identifies readiness and measures only its own cases', t => {
+  const readiness = '#450 pre-plan cancel times out when the worker never polls';
+  const file = 'temporal-pilot-preplan-close-readiness.test.ts';
+  const tap = [
+    `not ok 1 - \\${readiness}`, '  ---', '  duration_ms: 9758',
+    `  location: '/guest/checkout/test/integration/${file}:5:8'`, '  failureType: testCodeFailure', '  ...',
+    `ok 2 - \\${plannerCase}`, '  ---', '  duration_ms: 1000', '  ...',
+  ].join('\n');
+  const dir = scratch(t);
+  const destination = join(dir, 'record');
+  const result = runGateFixture(dir, destination, 'b'.repeat(40), { tap },
+    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\n`, tap: fixture.tap })',
+    transitionCloseSlot);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout.trim(), `not ok ${readiness} duration_ms=9758`);
+  const { diagnostic } = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
+  assert.deepEqual([diagnostic.slot, diagnostic.file, diagnostic.name], [transitionCloseSlot, file, readiness]);
+  assert.ok(!result.stderr.includes(plannerCase));
 });
 
 void test('#405 reports the first failed pilot case within the pilot slot', t => {

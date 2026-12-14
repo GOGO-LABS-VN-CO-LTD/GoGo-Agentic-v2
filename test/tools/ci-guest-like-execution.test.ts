@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerSlot, pilotSlots } from './temporal-tap-fixtures.ts';
+import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerSlot, pilotSlots, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -15,7 +15,7 @@ const guestSlots = ['integration-postgres-a', 'integration-postgres-b-publicatio
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
-function guestLikeFixture(t: TestContext) {
+function guestLikeFixture(t: TestContext, beforeTransitionClose = false) {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
@@ -25,6 +25,11 @@ function guestLikeFixture(t: TestContext) {
   for (const path of ['package.json', 'package-lock.json', 'tools/trusted-admission/policy.json',
     'tools/trusted-admission/guest-image/inputs.lock.json']) {
     copyFileSync(join(repository, path), join(fixture, path));
+  }
+  if (beforeTransitionClose) {
+    const file = join(fixture, 'tools/trusted-admission/policy.json');
+    const policy = policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+    writeFileSync(file, JSON.stringify({ ...policy, roster: policy.roster.filter(gate => gate.slot !== transitionCloseSlot) }));
   }
   execFileSync('git', ['add', '.'], { cwd: fixture });
   const tree = execFileSync('git', ['write-tree'], { cwd: fixture, encoding: 'utf8' }).trim();
@@ -171,7 +176,7 @@ if (args[0] === 'run' && gate) {
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
     'await t.test(' + JSON.stringify(gate.requiredCases?.[i] ?? (i === 0 ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i)) + ', () => {});').join('');
-  const protectedNames = ${JSON.stringify({ [dispatchPlannerSlot]: dispatchPlannerNames, [critiqueSlot]: critiqueNames })}[gate.slot];
+  const protectedNames = ${JSON.stringify({ [dispatchPlannerSlot]: dispatchPlannerNames, [transitionCloseSlot]: transitionCloseNames, [critiqueSlot]: critiqueNames })}[gate.slot];
   if (gate.slot === '${critiqueSlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
   const source = 'const {test} = require("node:test");' + (protectedNames
     ? protectedNames.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
@@ -387,6 +392,22 @@ void test('#426 a candidate with an unedited older policy uses the current prote
   assert.ok(result.stdout.includes(slot + ' PASS'));
 });
 
+void test('#458 guest-like can replay the old pilot group against a candidate with the new slot', t => {
+  const { bin, fixture, run, slotArgs } = guestLikeFixture(t, true);
+  const candidate = join(bin, 'staged-policy');
+  execFileSync('git', ['clone', '--quiet', fixture, candidate]);
+  const policyFile = 'tools/trusted-admission/policy.json';
+  copyFileSync(join(repository, policyFile), join(candidate, policyFile));
+  execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--quiet', '-am', 'Stage transition-close slot'], { cwd: candidate });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
+  const result = run('full', '', '', dispatchPlannerSlot, candidate, head);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
+    [[dispatchPlannerSlot, 'test:temporal-pilot-dispatch-planner:it']]);
+  assert.match(result.stdout, /^guest-like 1\/1 slots PASS$/m);
+});
+
 void test('F-02 the harness executes guest slots and enforces their prerequisites', async t => {
   const { fixture, head, temp, guestPin, guestDigest, pinPath, guestEvents, run, slotArgs } = guestLikeFixture(t);
   await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
@@ -418,13 +439,13 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full fourteen-slot TA roster with six pinned offline VM callers', () => {
+  await t.test('guest-like runs the full fifteen-slot TA roster with six pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 14);
+    assert.equal(roster.length, 15);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
@@ -443,7 +464,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 14\/14 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 15\/15 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -462,6 +483,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual(slotArgs(containers.stdout).map(({ slot }) => slot), ['v2', ...containerSlots]);
     for (const [slot, script] of [
       [dispatchPlannerSlot, 'test:temporal-pilot-dispatch-planner:it'],
+      [transitionCloseSlot, 'test:temporal-pilot-transition-close:it'],
       [critiqueSlot, 'test:temporal-pilot-critique:it'],
     ] as const) {
       const result = run('full', '', '', slot);

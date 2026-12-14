@@ -1,8 +1,9 @@
 // Independent roster for the Temporal integration file registrations.
 export const dispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
+export const transitionCloseSlot = 'integration-temporal-pilot-transition-close';
 export const critiqueSlot = 'integration-temporal-pilot-critique';
 
-export const dispatchPlannerNames = [
+export const dispatchPlannerOnlyNames = [
   '#245 G5 approved pilot task reaches durable dispatchability',
   '#327 production dispatch preload keeps the off-host attempt bound through replay',
   '#382 Temporal replacement worker recovers claim and custody receipts',
@@ -19,6 +20,9 @@ export const dispatchPlannerNames = [
   '#331 G5 credential and switch refusals happen before provider start',
   '#331 G5 restart settles a retained authenticated planner response once',
   '#374 G5 prepare grants a fresh turn to an old Goal',
+] as const;
+
+export const transitionCloseNames = [
   '#441 Owner transition preserves and completes the original pilot RUN',
   '#441 Owner transition rejects drift and serializes receipt commits',
   '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
@@ -32,6 +36,8 @@ export const dispatchPlannerNames = [
   '#450 pre-plan cancel waits for a slow worker with an expired grant',
   '#450 pre-plan cancel times out when the worker never polls',
 ] as const;
+
+export const dispatchPlannerNames = [...dispatchPlannerOnlyNames, ...transitionCloseNames] as const;
 
 export const critiqueNames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-closed',
@@ -60,13 +66,16 @@ export const critiqueNames = [
 ] as const;
 
 const legacyPilotNames = [...dispatchPlannerNames, ...critiqueNames];
-export const pilotSlots = [dispatchPlannerSlot, critiqueSlot] as const;
+const pilotNamesBySlot = {
+  [dispatchPlannerSlot]: dispatchPlannerNames,
+  [transitionCloseSlot]: transitionCloseNames,
+  [critiqueSlot]: critiqueNames,
+};
+export const pilotSlots = [dispatchPlannerSlot, transitionCloseSlot, critiqueSlot] as const;
 
 export function pilotNamesFor(slot: string): readonly string[] | undefined {
-  if (slot === dispatchPlannerSlot) return dispatchPlannerNames;
-  if (slot === critiqueSlot) return critiqueNames;
   if (slot === 'integration-temporal-pilot') return legacyPilotNames;
-  return undefined;
+  return Object.entries(pilotNamesBySlot).find(([key]) => key === slot)?.[1];
 }
 
 export function pilotTap(names: readonly string[] = legacyPilotNames) {
@@ -80,11 +89,12 @@ type PilotReport = { label: string; log: string } & (
 );
 
 export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] {
-  const names = slot === dispatchPlannerSlot ? dispatchPlannerNames : critiqueNames;
-  const other = slot === dispatchPlannerSlot ? critiqueNames[0] : dispatchPlannerNames[0];
+  const names = pilotNamesBySlot[slot];
+  const other = slot === critiqueSlot ? dispatchPlannerNames[0] : critiqueNames[0];
   const extra = 'G5 pilot resumes an approved dispatch after a worker restart';
   const base = pilotTap(names);
   const expanded = pilotTap([...names, extra]);
+  const readiness = names.findIndex(name => name === '#450 pre-plan cancel times out when the worker never polls') + 1;
   const nested = (tap: string, name: string, direct: number) => tap
     .replace(/^ok 1 - /m, `    ok 1 - ${name.replaceAll('#', '\\#')}\n    1..1\nok 1 - `)
     .replace(`# tests ${direct}\n`, `# tests ${direct + 1}\n`)
@@ -105,6 +115,12 @@ export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] 
       log: nested(pilotTap([extra, ...names.slice(1)]), names[0], names.length), passes: false },
     { label: 'extra protected duplicate', log: pilotTap([...names, names[0]]), passes: false },
     { label: 'missing direct case', log: pilotTap(names.slice(1)), passes: false },
+    ...(readiness ? [{
+      label: 'failed readiness case',
+      log: base.replace(`ok ${readiness} - `, `not ok ${readiness} - `)
+        .replace(`# pass ${names.length}`, `# pass ${names.length - 1}`).replace('# fail 0', '# fail 1'),
+      passes: false as const,
+    }] : []),
     { label: 'failed direct case', log: base.replace(/^ok /m, 'not ok '), passes: false },
     { label: 'old plan', log: base.replace(`1..${names.length}\n`, `1..${names.length - 1}\n`), passes: false },
     { label: 'skip directive', log: base.replace(/^ok 1 - .*$/m, '$& # SKIP'), passes: false },

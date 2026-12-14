@@ -1,7 +1,9 @@
 import { verify } from 'node:crypto';
 import { z } from 'zod';
 import {
-  callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, matchesCallerGrant,
+  callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, callerGrantSuccessorId,
+  LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt, NewCallerGrantReissueClaimsSchema,
+  NewCallerGrantReissueReceiptSchema,
   type CallerGrant, type CallerGrantOperation, type CallerGrantReissueClaims,
   type SignedCallerGrantReissue,
 } from '../contracts/caller-grant-reissue.ts';
@@ -20,8 +22,6 @@ export class CallerGrantReissueDenied extends Error {}
 function requireReissue(condition: unknown, code: string): asserts condition {
   if (!condition) throw new CallerGrantReissueDenied(code);
 }
-
-const operations = Object.keys(callerGrantOperations) as CallerGrantOperation[];
 
 async function requireCurrentGoal(sql: Sql, claims: CallerGrantReissueClaims, committedAt: Date) {
   const { path, environmentId, owner, ownerEpoch, runId } = claims;
@@ -60,9 +60,13 @@ async function requireCurrentGoal(sql: Sql, claims: CallerGrantReissueClaims, co
 }
 
 async function readPredecessor(sql: Sql, claims: CallerGrantReissueClaims, operation: CallerGrantOperation,
-  policyVersion: string, fromPolicyDigest: string, transitionTime: Date) {
+  policyVersion: string, policyDigest: string, issuedBy: Date, expected?: CallerGrant) {
   const [scope, goalId] = goalKey(claims.path);
-  const { grantId, revision, revokeEpoch } = claims.predecessors[operation];
+  const ref = operation === 'goal.create'
+    ? ('goal.create' in claims.predecessors ? claims.predecessors['goal.create'] : undefined)
+    : claims.predecessors[operation];
+  requireReissue(ref, 'caller_reissue_predecessor');
+  const { grantId, revision, revokeEpoch } = ref;
   const { owner } = claims;
   const { action, purpose } = callerGrantOperations[operation];
   const { rows: [row] } = await sql.query(`SELECT g.body, g.issued_at, g.expires_at FROM v2.grants g
@@ -72,16 +76,17 @@ async function readPredecessor(sql: Sql, claims: CallerGrantReissueClaims, opera
       AND (g.grantee_scope,g.grantee_actor,g.grantee_principal)=($1,$6,$7)
       AND (g.resource_kind,g.resource_id,g.action,g.purpose)=('goal',$8,$9,$10)
       AND g.parent_id IS NULL AND NOT g.delegation_allowed AND NOT g.export_allowed
-      AND (g.issued_policy_digest IS NULL OR g.issued_policy_digest=$11)
+      AND (g.issued_policy_digest=$11 OR (NOT $13::boolean AND g.issued_policy_digest IS NULL))
       AND g.issued_at<=$12 AND g.expires_at<=clock_timestamp()
       AND NOT v2.caller_grant_reissue_revoked(g.scope_id,g.grant_id)
     FOR SHARE OF e`, [scope, grantId, revision, revokeEpoch, policyVersion, owner.actorId, owner.principalId,
-    goalId, action, purpose, fromPolicyDigest, transitionTime]);
+    goalId, action, purpose, policyDigest, issuedBy, expected !== undefined]);
   const grant = GrantSchema.safeParse(row?.body).data;
   requireReissue(grant?.kind === 'direct' && matchesCallerGrant(grant, claims, operation)
-    && grant.policyVersion === policyVersion && canonicalDigest(callerGrantRef(grant)) === canonicalDigest(claims.predecessors[operation])
+    && grant.policyVersion === policyVersion && canonicalDigest(callerGrantRef(grant)) === canonicalDigest(ref)
     && Date.parse(grant.issuedAt) === z.date().parse(row?.issued_at).getTime()
-    && Date.parse(grant.expiresAt) === z.date().parse(row?.expires_at).getTime(), 'caller_reissue_predecessor');
+    && Date.parse(grant.expiresAt) === z.date().parse(row?.expires_at).getTime()
+    && (!expected || canonicalDigest(grant) === canonicalDigest(expected)), 'caller_reissue_predecessor');
   return grant;
 }
 
@@ -129,7 +134,7 @@ export async function reissueCallerGrants(pool: ConnectionPool, baseline: Caller
     const committedAt = z.date().safeParse(transition?.committed_at).data;
     requireReissue(committedAt && transition, 'caller_reissue_transition');
 
-    const { rows: [membership] } = await sql.query(`SELECT 1 FROM v2.memberships m JOIN v2.identity_bindings i
+    const { rows: [membership] } = await sql.query(`SELECT 'planning'=ANY(m.purposes) AS planning FROM v2.memberships m JOIN v2.identity_bindings i
       USING (scope_id,principal_id,actor_id,epoch)
       WHERE (m.scope_id,m.principal_id,m.actor_id,m.epoch,m.role,i.channel,i.external_digest)=($1,$2,$3,$4,'owner','cli',$5)
         AND m.active AND i.active AND i.named_by IS NULL AND m.purposes @> ARRAY['execution','owner-review']::v2.id[]
@@ -142,36 +147,69 @@ export async function reissueCallerGrants(pool: ConnectionPool, baseline: Caller
       requireReissue(saved.proof_digest === proofDigest, 'caller_reissue_nonce_conflict');
       return CallerGrantReissueReceiptSchema.parse(saved.body);
     }
+    const current = NewCallerGrantReissueClaimsSchema.safeParse(claims).data;
+    requireReissue(current, 'caller_reissue_legacy_replay_only');
+    requireReissue(membership.planning === true, 'caller_reissue_membership');
     await bindTenantSettings(sql, context, { purpose: 'owner-review', action: 'read' }, head, { environmentId, policyDigest });
     await requireCurrentGoal(sql, claims, committedAt);
     const { rowCount } = await sql.query(`SELECT 1 FROM v2.caller_grant_reissue_receipts
-      WHERE scope_id=$1 AND (predecessor_control=$2 OR predecessor_read=$3)`,
-    [scope, predecessors['goal.control.owner'].grantId, predecessors['goal.read'].grantId]);
+      WHERE scope_id=$1 AND (predecessor_create=ANY($2::text[]) OR predecessor_control=ANY($2::text[])
+        OR predecessor_read=ANY($2::text[]))`, [scope, Object.values(predecessors).map(ref => ref.grantId)]);
     requireReissue(rowCount === 0, 'caller_reissue_predecessor_spent');
 
     const fromPolicyDigest = z.string().parse(transition.from_policy_digest);
+    const { policyVersion } = baseline;
+    const readFrom = (operation: CallerGrantOperation, source = claims) =>
+      readPredecessor(sql, source, operation, policyVersion, fromPolicyDigest, committedAt);
+    const legacyOperations = ['goal.control.owner', 'goal.read'] as const;
+    let prior: z.infer<typeof LegacyCallerGrantReissueReceiptSchema> | undefined;
+    if (current.priorReceiptDigest) {
+      const { rows: [row] } = await sql.query(`SELECT body,proof_digest FROM v2.caller_grant_reissue_receipts
+        WHERE (environment_id,scope_id,goal_id,transition_receipt_id)=($1,$2,$3,$4)
+          AND predecessor_create IS NULL
+          AND body->'successors'->'goal.control.owner'->>'grantId'=$5
+          AND body->'successors'->'goal.read'->>'grantId'=$6`,
+      [environmentId, scope, goalId, transitionReceiptId, predecessors['goal.control.owner'].grantId, predecessors['goal.read'].grantId]);
+      prior = LegacyCallerGrantReissueReceiptSchema.safeParse(row?.body).data;
+      requireReissue(prior && row?.proof_digest === prior.proofDigest && matchesPriorCallerReceipt(prior, current, fromPolicyDigest),
+        'caller_reissue_prior_receipt');
+      const create = current.predecessors['goal.create'];
+      const { rows: [original] } = await sql.query('SELECT v2.caller_grant_reissue_original_create($1,$2,$3,$4,$5) AS matches',
+        [scope, goalId, create.grantId, create.revision, create.revokeEpoch]);
+      requireReissue(original?.matches === true, 'caller_reissue_predecessor');
+      for (const operation of legacyOperations) await readFrom(operation, prior.claims);
+    }
+    const readCaller = (operation: (typeof legacyOperations)[number]) => prior
+      ? readPredecessor(sql, claims, operation, policyVersion, policyDigest, new Date(prior.committedAt), prior.grants[operation])
+      : readFrom(operation);
     const predecessorGrants = {
-      'goal.control.owner': await readPredecessor(sql, claims, 'goal.control.owner', baseline.policyVersion, fromPolicyDigest, committedAt),
-      'goal.read': await readPredecessor(sql, claims, 'goal.read', baseline.policyVersion, fromPolicyDigest, committedAt),
+      'goal.create': await readFrom('goal.create'),
+      'goal.control.owner': await readCaller('goal.control.owner'),
+      'goal.read': await readCaller('goal.read'),
     };
     const issuedAt = await databaseTime(sql);
     requireReissue(Date.parse(claims.issuedAt) >= committedAt.getTime() && Date.parse(claims.issuedAt) <= Date.parse(issuedAt)
       && Date.parse(issuedAt) < Date.parse(claims.expiresAt), 'caller_reissue_expired');
     const successor = (operation: CallerGrantOperation): CallerGrant => ({
-      ...predecessorGrants[operation], grantId: 'g5-caller-' + canonicalDigest({ proofDigest, operation }),
+      ...predecessorGrants[operation], grantId: callerGrantSuccessorId(proofDigest, operation),
       revision: 1, revokeEpoch: 0, issuedAt, expiresAt: claims.expiresAt,
     });
-    const grants = { 'goal.control.owner': successor('goal.control.owner'), 'goal.read': successor('goal.read') };
-    for (const operation of operations) await insertGrant(sql, scope, policyDigest, grants[operation]);
-    const successors = { 'goal.control.owner': callerGrantRef(grants['goal.control.owner']), 'goal.read': callerGrantRef(grants['goal.read']) };
-    const receipt = CallerGrantReissueReceiptSchema.parse({
-      version: 1, proofDigest, fromPolicyDigest, claims, committedAt: issuedAt, grants, successors,
+    const grants = {
+      'goal.create': successor('goal.create'), 'goal.control.owner': successor('goal.control.owner'), 'goal.read': successor('goal.read'),
+    };
+    for (const grant of Object.values(grants)) await insertGrant(sql, scope, policyDigest, grant);
+    const successors = {
+      'goal.create': callerGrantRef(grants['goal.create']), 'goal.control.owner': callerGrantRef(grants['goal.control.owner']),
+      'goal.read': callerGrantRef(grants['goal.read']),
+    };
+    const receipt = NewCallerGrantReissueReceiptSchema.parse({
+      version: 1, proofDigest, fromPolicyDigest, claims: current, committedAt: issuedAt, grants, successors,
     });
     await sql.query(`INSERT INTO v2.caller_grant_reissue_receipts
-      (environment_id,nonce,scope_id,goal_id,transition_receipt_id,proof_digest,predecessor_control,predecessor_read,body)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-    [environmentId, nonce, scope, goalId, transitionReceiptId, proofDigest,
-      predecessors['goal.control.owner'].grantId, predecessors['goal.read'].grantId, receipt]);
+      (environment_id,nonce,scope_id,goal_id,transition_receipt_id,proof_digest,predecessor_control,predecessor_read,predecessor_create,body)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [environmentId, nonce, scope, goalId, transitionReceiptId, proofDigest, predecessors['goal.control.owner'].grantId,
+      predecessors['goal.read'].grantId, current.predecessors['goal.create'].grantId, receipt]);
     return receipt;
   }));
 }

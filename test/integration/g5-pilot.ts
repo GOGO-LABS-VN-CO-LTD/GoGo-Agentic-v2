@@ -24,13 +24,13 @@ const logins = {
   recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 
-export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal) {
+export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal, cwd?: string) {
   return async (command: 'grant' | 'verification' | 'transition-deployment' | 'renew' | 'reissue-caller-grants', name: string, claims: unknown) => {
     const attempt = await mkdtemp(join(directory, name + '-'));
     const input = join(attempt, 'claims.json');
     const output = join(attempt, 'proof.json');
     await writeFile(input, JSON.stringify(claims), { mode: 0o600 });
-    await exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', command, privateKey, publicKey, input, output], { signal });
+    await exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', command, privateKey, publicKey, input, output], { signal, cwd });
     return output;
   };
 }

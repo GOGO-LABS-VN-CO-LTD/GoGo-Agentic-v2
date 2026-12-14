@@ -1,7 +1,7 @@
 #!/bin/sh
-# Mini: umask 077, then propose CONFIG FROM FROM_DIGEST RECEIPT > TO_PROPOSAL
+# Mini: umask 077, then propose CONFIG SOURCE SOURCE_DIGEST RECEIPT [PRIOR_RECEIPT] > TO_PROPOSAL
 # MacBook: review TO_PROPOSAL
-# Mini: install CONFIG FROM FROM_DIGEST RECEIPT APPROVED_TO_DIGEST
+# Mini: install CONFIG SOURCE SOURCE_DIGEST RECEIPT APPROVED_TO_DIGEST [PRIOR_RECEIPT]
 set -eu
 release=$(CDPATH= cd -P -- "$(dirname -- "$0")/../../.." && pwd -P)
 cd "$release"

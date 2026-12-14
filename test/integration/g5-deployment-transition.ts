@@ -82,6 +82,7 @@ export type TransitionFixture = {
   ownerKey: { privateKey: KeyObject; publicKey: KeyObject };
   prepareTargetCustody: () => Promise<void>;
   withProjection: (config: PilotConfig, work: () => Promise<void>) => Promise<void>;
+  deferLegacyBind?: boolean;
   expiredLegacyCallers?: { createGrantId: string; expiresAt: string; grantIds: string[] };
 };
 
@@ -296,6 +297,7 @@ export async function rehearsalTransition(t: TestContext, mode: 'terminal' | 'de
   assert.deepEqual(await members(), beforeMembers.map(row => row.scope_id === scope && row.actor_id === target.identities.worker.subject.actorId
     && row.principal_id === target.identities.worker.subject.principalId
     ? { ...row, purposes: [...memberFields.parse(row).purposes, 'metering'] } : row));
+  if (fixture.deferLegacyBind) return;
   if (fixture.expiredLegacyCallers) {
     const { createGrantId, expiresAt, grantIds } = fixture.expiredLegacyCallers;
     const callers = await query(`SELECT grant_id FROM v2.grants WHERE scope_id=$1 AND grant_id=ANY($2::text[])

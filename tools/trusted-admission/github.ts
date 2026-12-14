@@ -213,13 +213,14 @@ export function git(directory: string, args: string[], { authenticate = false, m
     stdio: ['pipe', 'pipe', 'pipe'] });
 }
 
-export function fetchObjects(directory: string, pr: number, shallow = false, target: Evaluation['target'] = 'develop') {
+export function fetchObjects(directory: string, pr: number, shallow = false, target: Evaluation['target'] = 'develop', pinnedBase?: string) {
   const { repository } = repositoryContext();
   git(directory, ['init', '--bare', '--template=']);
   git(directory, ['-c', 'fetch.fsckObjects=true', '-c', 'http.followRedirects=false', 'fetch', '--no-tags', '--no-recurse-submodules',
     '--no-write-fetch-head', ...(shallow ? ['--depth=1'] : []),
     `https://github.com/${repository}.git`, `+refs/heads/${target}:refs/admission/target`,
     ...(target === 'master' ? ['+refs/heads/develop:refs/admission/control'] : []),
+    ...(pinnedBase ? [sha.parse(pinnedBase)] : []),
     `+refs/pull/${numericId.parse(pr)}/head:refs/admission/candidate`], { authenticate: true });
 }
 

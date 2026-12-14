@@ -325,6 +325,22 @@ require('node:module').syncBuiltinESMExports();`);
   return { bin, fixture, head, temp, guestPin, guestDigest, pinPath, guestEvents, run, slotArgs };
 }
 
+void test('#454 Guest-like blocks the legacy caller case when its pinned base is missing', t => {
+  const { bin, fixture, run } = guestLikeFixture(t);
+  const candidate = join(bin, 'legacy-caller');
+  execFileSync('git', ['clone', '--quiet', fixture, candidate]);
+  mkdirSync(join(candidate, 'test/integration'), { recursive: true });
+  const path = 'test/integration/temporal-pilot-caller-reissue-legacy.test.ts';
+  writeFileSync(join(candidate, path), '');
+  execFileSync('git', ['add', path], { cwd: candidate });
+  execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--quiet', '-m', 'Include the legacy caller case'], { cwd: candidate });
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
+  const result = run('full', '', '', critiqueSlot, candidate, head);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /BLOCKED: preparation failed.*046e8b4b23d93e7529cef0b09687e3b91e30aa96/u);
+});
+
 void test('#426 Guest-like grades recovery and pilot TAP against the candidate increase', async t => {
   const { bin, fixture, run } = guestLikeFixture(t);
   const candidate = join(bin, 'proposal');

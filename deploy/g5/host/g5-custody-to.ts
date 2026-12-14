@@ -3,9 +3,10 @@ import { link, lstat, mkdtemp, open, readdir, realpath, rm, rmdir, unlink } from
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
-  callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, matchesCallerGrant,
+  callerGrantRef, callerGrantSuccessorId, LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt,
+  NewCallerGrantReissueReceiptSchema,
 } from '../../../src/contracts/caller-grant-reissue.ts';
-import { canonicalDigest, sha256 } from '../../../src/contracts/digests.ts';
+import { canonicalDigest } from '../../../src/contracts/digests.ts';
 import { rolePolicyDigest } from '../../../src/contracts/policy.ts';
 import { digest, samePlan, sameSubject } from '../../../src/contracts/scope.ts';
 import { g5PilotEnvironment } from '../../../src/entry/g5-attempt-contracts.ts';
@@ -14,7 +15,7 @@ import { pilotPlanPath } from '../../../tools/g5-pilot-dispatch.ts';
 import { configSchema } from '../../../tools/g5-pilot.ts';
 
 const maxFileSize = 256 * 1024;
-const operations = ['goal.control.owner', 'goal.read'] as const;
+const operations = ['goal.create', 'goal.control.owner', 'goal.read'] as const;
 
 function requireCustody(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new Error(reason);
@@ -87,7 +88,7 @@ function shellValue(value: string) {
 }
 
 async function main(args: string[]) {
-  const [mode, configFile, fromPath, pinnedFrom, receiptFile, approvedTo] = args;
+  const [mode, configFile, fromPath, pinnedFrom, receiptFile, ...extra] = args;
   if (mode === 'review' && args.length === 2 && configFile) {
     const { planDigest, ...proposal } = PilotCustodyPlanSchema.parse(await privateJson(configFile));
     requireCustody(proposal.environmentId === g5PilotEnvironment && canonicalDigest(proposal) === planDigest, 'custody_review_digest');
@@ -99,8 +100,11 @@ async function main(args: string[]) {
     console.log(planDigest);
     return;
   }
+  const approvedTo = mode === 'install' ? extra[0] : undefined;
+  const priorFile = mode === 'install' ? extra[1] : extra[0];
   requireCustody(configFile && fromPath && pinnedFrom && receiptFile
-    && ((mode === 'propose' && args.length === 5) || (mode === 'install' && args.length === 6 && digest.safeParse(approvedTo).success))
+    && ((mode === 'propose' && extra.length <= 1)
+      || (mode === 'install' && extra.length <= 2 && digest.safeParse(approvedTo).success))
     && digest.safeParse(pinnedFrom).success, 'custody_to_usage');
   const config = configSchema.parse(await privateJson(configFile));
   const settings = config.dispatch;
@@ -111,22 +115,36 @@ async function main(args: string[]) {
     && await realpath(fromPath) === fromPath, 'custody_from_path');
   const { planDigest: checksum, ...from } = PilotCustodyPlanSchema.parse(await privateJson(fromPath));
   requireCustody(checksum === pinnedFrom && canonicalDigest(from) === pinnedFrom && from.environmentId === config.environmentId
-    && samePlan(from.path, path) && from.policyDigest !== config.policyDigest, 'custody_from_binding');
+    && samePlan(from.path, path), 'custody_from_binding');
 
-  const receipt = CallerGrantReissueReceiptSchema.parse(await privateJson(receiptFile));
+  const receipt = NewCallerGrantReissueReceiptSchema.parse(await privateJson(receiptFile));
   const { claims } = receipt;
-  requireCustody(sha256(callerGrantReissueBytes(claims)) === receipt.proofDigest
+  requireCustody(canonicalDigest(claims) === receipt.proofDigest
     && claims.environmentId === config.environmentId && samePlan(claims.path, path) && claims.runId === settings.runId
     && sameSubject(claims.owner, config.identities.owner.subject) && claims.ownerEpoch === config.identities.owner.epoch
-    && receipt.fromPolicyDigest === from.policyDigest && claims.policyDigest === config.policyDigest, 'custody_receipt_binding');
+    && claims.policyDigest === config.policyDigest, 'custody_receipt_binding');
+  if (claims.priorReceiptDigest) {
+    requireCustody(priorFile && from.policyDigest === config.policyDigest && receipt.fromPolicyDigest !== from.policyDigest,
+      'custody_prior_receipt');
+    const prior = LegacyCallerGrantReissueReceiptSchema.parse(await privateJson(priorFile));
+    requireCustody(matchesPriorCallerReceipt(prior, claims, receipt.fromPolicyDigest)
+      && (['goal.control.owner', 'goal.read'] as const).every(operation => {
+        const installed = from.grants[operation];
+        return installed && canonicalDigest(installed) === canonicalDigest(prior.grants[operation]);
+      }), 'custody_prior_receipt');
+  } else {
+    requireCustody(!priorFile && from.policyDigest !== config.policyDigest && receipt.fromPolicyDigest === from.policyDigest,
+      'custody_receipt_binding');
+  }
   const grants = { ...from.grants };
   for (const operation of operations) {
     const predecessor = from.grants[operation];
     const successor = receipt.grants[operation];
-    requireCustody(predecessor?.kind === 'direct'
+    requireCustody(predecessor?.kind === 'direct' && predecessor.policyVersion === config.rolePolicy.policyId
       && canonicalDigest(callerGrantRef(predecessor)) === canonicalDigest(claims.predecessors[operation])
       && matchesCallerGrant(predecessor, claims, operation) && matchesCallerGrant(successor, claims, operation)
-      && successor.grantId !== predecessor.grantId && successor.revision === 1 && successor.revokeEpoch === 0
+      && successor.grantId !== predecessor.grantId && successor.grantId === callerGrantSuccessorId(receipt.proofDigest, operation)
+      && successor.revision === 1 && successor.revokeEpoch === 0
       && successor.policyVersion === config.rolePolicy.policyId && successor.issuedAt === receipt.committedAt
       && successor.expiresAt === claims.expiresAt
       && canonicalDigest(callerGrantRef(successor)) === canonicalDigest(receipt.successors[operation]), 'custody_receipt_grant');
@@ -140,7 +158,7 @@ async function main(args: string[]) {
     return;
   }
   requireCustody(proposalDigest === approvedTo, 'custody_owner_digest');
-  const destination = join(dirname(fromPath), 'plan-to-' + claims.policyDigest + '.json');
+  const destination = join(dirname(fromPath), 'plan-to-' + proposalDigest + '.json');
   requireCustody(destination !== fromPath && !inside(settings.worktreeRoot, destination), 'custody_destination');
   const bytes = JSON.stringify(document) + '\n';
   requireCustody(Buffer.byteLength(bytes) <= maxFileSize, 'custody_size');

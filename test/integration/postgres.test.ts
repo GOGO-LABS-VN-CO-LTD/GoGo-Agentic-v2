@@ -517,6 +517,56 @@ void test('PostgreSQL + pgvector persistence and restore', {
     assert.equal(await withConnection(admin, async sql =>
       (await sql.query('SELECT 1 FROM v2.caller_grant_reissue_receipts')).rowCount), 0);
   });
+  await t.test('#454/A-02 create predecessor migration preserves historical caller receipts', async () => {
+    await withGoalCliDatabase(host, databaseUri('postgres'), async db => {
+      await applyHistoricalMigrations(db, '0087_caller_grant_reissue.sql');
+      const query = (statement: string, args: unknown[] = []) => withConnection(db, sql => sql.query(statement, args));
+      const scope = scopeKey(goal.path.scope);
+      const transition = 'a'.repeat(64);
+      await query(`INSERT INTO v2.scopes (root_kind,root_id,workspace,product)
+        VALUES ($1,$2,'',''),($1,$2,$3,''),($1,$2,$3,$4)`, scopeParts(goal.path.scope));
+      await query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$3,'owner',1,ARRAY['planning']::v2.id[],ARRAY['command'])`,
+      [scope, goal.owner.principalId, goal.owner.actorId]);
+      await query('INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
+        [scope, goal.path.goalId, goal.owner.principalId, goal.owner.actorId, goal]);
+      await query(`INSERT INTO v2.deployment_transition_receipts
+        (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,'transition',$2,$3,$4)`,
+      [goal.environmentId, transition, 'b'.repeat(64), 'c'.repeat(64)]);
+      await query(`INSERT INTO v2.grant_epochs SELECT $1,grant_id,1,0,'policy'
+        FROM unnest($2::text[]) AS grant_id`, [scope, ['old-control', 'old-read', 'control', 'read', 'create', 'next-control', 'next-read']]);
+      const refs = (create?: string) => ({
+        'goal.control.owner': { grantId: 'old-control', revision: 1, revokeEpoch: 0 },
+        'goal.read': { grantId: 'old-read', revision: 1, revokeEpoch: 0 },
+        ...(create && { 'goal.create': { grantId: create, revision: 1, revokeEpoch: 0 } }),
+      });
+      const legacy = { claims: { predecessors: refs() }, grants: refs(), successors: refs() };
+      await query(`INSERT INTO v2.caller_grant_reissue_receipts
+        (environment_id,scope_id,goal_id,transition_receipt_id,nonce,proof_digest,predecessor_control,predecessor_read,body)
+        VALUES ($1,$2,$3,$4,'legacy',$5,'old-control','old-read',$6)`,
+      [goal.environmentId, scope, goal.path.goalId, transition, 'd'.repeat(64), legacy]);
+      const read = () => query('SELECT nonce,body,predecessor_create FROM v2.caller_grant_reissue_receipts ORDER BY nonce');
+      await migrate(db);
+      assert.deepEqual((await read()).rows, [{ nonce: 'legacy', body: legacy, predecessor_create: null }]);
+      const insert = (nonce: string, create: string | null, bodyCreate = create, later = false) => {
+        const control = later ? 'next-control' : 'control';
+        const read = later ? 'next-read' : 'read';
+        const bindings = { ...refs(bodyCreate ?? undefined), 'goal.control.owner': { grantId: control }, 'goal.read': { grantId: read } };
+        return query(`INSERT INTO v2.caller_grant_reissue_receipts
+          (environment_id,scope_id,goal_id,transition_receipt_id,nonce,proof_digest,predecessor_control,predecessor_read,predecessor_create,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [goal.environmentId, scope, goal.path.goalId, transition, nonce, canonicalDigest(nonce), control, read, create,
+          { claims: { predecessors: bindings }, grants: bindings, successors: bindings }]);
+      };
+      await assert.rejects(insert('unmatched', 'create', null), { code: '23514' });
+      await assert.rejects(insert('null-mixed', null, 'create'), { code: '23514' });
+      await assert.rejects(insert('missing-epoch', 'missing'), { code: '23503' });
+      await insert('current', 'create');
+      await assert.rejects(insert('spent-create', 'create', 'create', true), { code: '23505' });
+      await migrate(db);
+      assert.deepEqual((await read()).rows.map(row => [row.nonce, row.predecessor_create]), [['current', 'create'], ['legacy', null]]);
+    }, true);
+  });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));

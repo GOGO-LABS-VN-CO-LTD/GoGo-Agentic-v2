@@ -49,7 +49,9 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   assert.deepEqual(testFiles(critique), [...pilotFiles.slice(-1), ...reissueFiles]);
   for (const script of [lifecycle, pilot, dispatchPlanner, transitionClose, critique]) {
     assert.match(script, /^V2_TEMPORAL_IT=1 /u);
-    assert.match(script, / --test-reporter=tap --test-concurrency=1 --test-timeout=540000 /u);
+    const fileConcurrency = script === dispatchPlanner ? 2 : 1;
+    assert.ok(script.includes(` --test-reporter=tap --test-concurrency=${fileConcurrency} --test-timeout=540000 `),
+      `expected file concurrency ${fileConcurrency} for ${testFiles(script)[0]}`);
   }
   const files = [lifecycleFile, ...pilotFiles];
   for (const script of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {

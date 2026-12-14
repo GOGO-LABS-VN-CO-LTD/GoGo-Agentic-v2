@@ -8,13 +8,14 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 212,
+      "minimum": 213,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
         "#415/A-04 authenticated pre-start readback controls critic retirement",
         "#441/A-03 transition receipt writes require the pilot provision login",
         "#450/A-02 pre-plan close SQL requires the pilot control login",
-        "#454/A-01 caller grant receipts require the pilot provision login"
+        "#454/A-01 caller grant receipts require the pilot provision login",
+        "#454/A-02 create predecessor migration preserves historical caller receipts"
       ]
     },
     {
@@ -98,7 +99,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-critique:it",
       "title": "Temporal G5 pilot critique",
-      "minimum": 24,
+      "minimum": 25,
       "pilotCases": [
         "#332 G5 prepare through pinned shell and durable critic fences: critic-closed",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-pass",
@@ -122,6 +123,7 @@
         "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired",
         "#454 expired Owner callers renew three roots and admit the original RUN successor",
         "#454 Owner caller proof rejects drift and concurrent retries share one receipt",
+        "#454 legacy TO caller custody binds and admits the original RUN successor",
         "#459 signed Owner route changes are scoped, replayable and used by G5 prepare",
         "#459 G5 Owner route change rejects invalid proofs and serializes competing revisions"
       ]

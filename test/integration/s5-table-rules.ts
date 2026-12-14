@@ -125,7 +125,7 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 
   delivery_attempts: { UPDATE: ['started_at'] },
   // migrations 0003, 0007, 0013, 0015, 0039
   goal_heads: { UPDATE: ['plan_id', 'revision', 'scope_epoch', 'admission_open', 'sequence', 'workflow_key', 'workflow_lineage', 'workflow_sequence', 'workflow_token', 'workflow_phase', 'workflow_wait', 'workflow_approval_requested', 'workflow_wake_sequence', 'workflow_needs_reconciliation', 'workflow_terminal_pending', 'workflow_fenced', 'workflow_block', 'workflow_resume_sequence', 'recovery_generation', 'recovery_readback', 'intake_digest'] },
-  // migrations 0089
+  // migrations 0090
   goal_reasoning_defaults: { UPDATE: ['critic_sealed'] },
   // migrations 0003, 0044
   leases: { UPDATE: ['state', 'body', 'launch_started'] },

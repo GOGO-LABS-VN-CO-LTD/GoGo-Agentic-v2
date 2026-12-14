@@ -13,7 +13,7 @@ CREATE POLICY reasoning_defaults_seal ON v2.goal_reasoning_defaults FOR UPDATE T
   USING (NOT critic_sealed AND v2.owned(scope_id,'dispatch') AND v2.setting('role')='service' AND v2.setting('channel')='worker')
   WITH CHECK (critic_sealed AND v2.owned(scope_id,'dispatch') AND v2.setting('role')='service' AND v2.setting('channel')='worker');
 
--- The 0088 worker omits critic_sealed and uses ON CONFLICT DO NOTHING.
+-- The 0089 worker omits critic_sealed and uses ON CONFLICT DO NOTHING.
 -- It holds the Goal lock, so seal the Owner's snapshot before conflict handling.
 CREATE FUNCTION v2.seal_existing_goal_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

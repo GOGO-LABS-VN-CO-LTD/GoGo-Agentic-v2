@@ -10,7 +10,8 @@ import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
-import { temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot } from './trusted-admission/temporal-pilot.ts';
+import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueSlot,
+  temporalPilotDispatchPlannerSlot } from './trusted-admission/temporal-pilot.ts';
 import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
 
 const checkout = '/checkout';
@@ -193,11 +194,12 @@ function git(cwd: string, args: string[]) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv }).trim();
 }
 
-function stageCheckout(candidate: string, source: string, head: string) {
+function stageCheckout(candidate: string, source: string, head: string, includeCallerReissueBase: boolean) {
   mkdirSync(source, { mode: 0o755 });
   git(source, ['init', '--quiet', '--template=']);
   // Fetch objects locally without carrying the runner checkout's config, hooks or credentials.
-  git(source, ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate, head]);
+  git(source, ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate,
+    head, ...(includeCallerReissueBase ? [callerReissueBaseSha] : [])]);
   git(source, ['checkout', '--quiet', '--detach', head]);
   const files = git(source, ['ls-files', '--stage', '-z']).split('\0');
   if (files.some(file => file && !/^100(?:644|755) /.test(file)) ||
@@ -396,7 +398,13 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   const daemonName = `guest-like-${randomUUID()}`;
   let daemonAttempted = false;
   try {
-    stageCheckout(candidate, config.source, head);
+    const includeCallerReissueBase = roster.some(gate => needsCallerReissueBase(gate.script))
+      && Boolean(git(candidate, ['ls-tree', head, '--', 'test/integration/temporal-pilot-caller-reissue-legacy.test.ts']));
+    if (includeCallerReissueBase) {
+      try { git(candidate, ['cat-file', '-e', callerReissueBaseSha + '^{commit}']); }
+      catch (cause) { throw new Error('Missing pinned caller reissue base ' + callerReissueBaseSha, { cause }); }
+    }
+    stageCheckout(candidate, config.source, head, includeCallerReissueBase);
     // Only the approved lock from the staged, symlink-free tree enters online cache preparation.
     const packageLock = join(config.source, 'package-lock.json');
     if (!lock.npmLocks.includes(hash(readFileSync(packageLock)))) {

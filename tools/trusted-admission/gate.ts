@@ -8,7 +8,7 @@ import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervis
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { fetchObjects, git } from './github.ts';
-import { observePilotSlot, pilotCasesForGate, protectedPilotCases } from './temporal-pilot.ts';
+import { callerReissueBaseSha, needsCallerReissueBase, observePilotSlot, pilotCasesForGate, protectedPilotCases } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
 
 type Gate = Policy['roster'][number];
@@ -379,14 +379,14 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
   return result;
 }
 
-function preparePack(request: RequestManifest) {
+function preparePack(request: RequestManifest, base?: string) {
   const directory = mkdtempSync(join(tmpdir(), 'admission-pack-'));
   try {
-    fetchObjects(directory, request.binding.pullRequest, true);
+    fetchObjects(directory, request.binding.pullRequest, true, 'develop', base);
     const head = git(directory, ['rev-parse', 'refs/admission/candidate']).toString().trim();
     if (head !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
     const pack = git(directory, ['pack-objects', '--stdout', '--revs'],
-      { input: `${head}\n`, maxBuffer: 64 * 1024 * 1024 });
+      { input: [head, ...(base ? [base] : [])].join('\n') + '\n', maxBuffer: 64 * 1024 * 1024 });
     return { head, pack };
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -397,7 +397,7 @@ function readGuest(request: RequestManifest, gate: Gate) {
   const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
-  const { head, pack } = preparePack(request);
+  const { head, pack } = preparePack(request, needsCallerReissueBase(gate.script) ? callerReissueBaseSha : undefined);
   return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
 }
 

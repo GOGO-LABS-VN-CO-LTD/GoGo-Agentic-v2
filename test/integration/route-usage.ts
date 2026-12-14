@@ -153,7 +153,7 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
   };
 
   for (const ownerSeeded of [false, true]) {
-    await t.test(`#459 worker 0088 seals challenger with ownerSeeded=${ownerSeeded}`, async () => {
+    await t.test(`#459 worker 0089 seals challenger with ownerSeeded=${ownerSeeded}`, async () => {
       const f = await makeFixture(bindings, `legacy-worker-${ownerSeeded}`);
       await f.execute(f.create);
       await f.project();
@@ -167,7 +167,7 @@ export async function routeUsageCases(t: TestContext, admin: ConnectionPool, app
       }
       await broker().run(f.workerContext, request, async sql => {
         await lockGoal(sql, f.path, 'metadata');
-        // The 0088 worker omits critic_sealed and ignores a conflicting snapshot.
+        // The 0089 worker omits critic_sealed and ignores a conflicting snapshot.
         const body = Object.fromEntries(Object.entries(registry.roles).map(([role, config]) => [role, config.default]));
         await sql.query(`INSERT INTO v2.goal_reasoning_defaults (scope_id,goal_id,body)
           VALUES ($1,$2,$3) ON CONFLICT (scope_id,goal_id) DO NOTHING`, [...f.keys, body]);

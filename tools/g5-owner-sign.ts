@@ -4,7 +4,7 @@ import { link, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/prom
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
-import { CallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../src/contracts/caller-grant-reissue.ts';
+import { NewCallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../src/contracts/caller-grant-reissue.ts';
 import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes } from '../src/contracts/deployment-transition.ts';
 import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
@@ -142,7 +142,7 @@ async function main(args: string[]) {
     return;
   }
   if (command === 'reissue-caller-grants') {
-    const claims = CallerGrantReissueClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    const claims = NewCallerGrantReissueClaimsSchema.parse(JSON.parse(input.toString('utf8')));
     if (Date.parse(claims.issuedAt) > Date.now() || Date.parse(claims.expiresAt) <= Date.now()
         || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
     const bytes = callerGrantReissueBytes(claims);

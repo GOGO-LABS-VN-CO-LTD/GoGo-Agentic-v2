@@ -38,6 +38,7 @@ jobs:
           - integration-launcher
           - integration-g5-stop
           - integration-temporal-pilot-dispatch-planner
+          - integration-temporal-pilot-transition-close
           - integration-temporal-pilot-critique
     timeout-minutes: 110
     env:
@@ -106,6 +107,10 @@ jobs:
                 integration-postgres-b-publication) group=integration-postgres-b ;;
                 integration-postgres-b-recovery|integration-temporal-pilot-*) exit 0 ;;
               esac
+            fi
+            if [[ "$group" == integration-temporal-pilot-transition-close ]] &&
+               ! grep -Fq '"integration-temporal-pilot-transition-close"' protected/tools/trusted-admission/policy.json; then
+              exit 0
             fi
             case "$group" in
               containers|integration-temporal-pilot-*) kvm=false ;;

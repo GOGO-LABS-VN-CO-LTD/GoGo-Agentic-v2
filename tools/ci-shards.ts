@@ -78,6 +78,15 @@ export const integrationShards = [
     runner: 'blacksmith',
   },
   {
+    name: 'integration-temporal-pilot-transition-close',
+    kind: 'temporal',
+    script: 'test:temporal-pilot-transition-close:it',
+    title: 'Temporal G5 pilot transition and close',
+    minimum: 12,
+    gate: temporalGate,
+    runner: 'blacksmith',
+  },
+  {
     name: 'integration-temporal-pilot-critique',
     kind: 'temporal',
     script: 'test:temporal-pilot-critique:it',

@@ -11,7 +11,8 @@ import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
-import { critiqueNames, critiqueSlot, pilotTap, pilotSlots } from './temporal-tap-fixtures.ts';
+import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerOnlyNames, dispatchPlannerSlot,
+  pilotTap, pilotSlots, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -249,7 +250,7 @@ void test('policy digest covers mode, action pins and roster data from the prote
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 14);
+  assert.equal(active.policy.roster.length, 15);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -359,7 +360,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 14);
+  assert.equal(inspected.policy.roster.length, 15);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -463,4 +464,76 @@ void test('#426 a new pilot slot enforces its named roster only after merge', t 
   const gate = inspect(dir, 'develop', merged, merged, merged).policy.roster.find(entry => entry.slot === slot)!;
   requireObservation(observeSuite(gate, pilotTap(next.pilotCases)), gate);
   assert.throws(() => observeSuite(gate, pilotTap(['replacement'])), /protected list/);
+});
+
+void test('#458 inspect keeps the protected pilot roster through both proposals', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const source = protectedPolicy.roster.find(gate => gate.slot === dispatchPlannerSlot);
+  assert.ok(source?.kind === 'tap');
+  const destination = {
+    slot: transitionCloseSlot, kind: 'tap', script: 'test:temporal-pilot-transition-close:it',
+    title: 'Temporal G5 pilot transition and close', minimum: 12, pilotCases: [...transitionCloseNames],
+  } as const;
+  const original = protectedPolicy.roster.filter(gate => gate.slot !== transitionCloseSlot);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: original }));
+  const base = snapshot('Protected 28');
+  const staged = [...original, destination];
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: staged }));
+  const stagedHead = snapshot('Propose 28 + 12', base);
+  const staging = inspect(dir, 'develop', base, stagedHead, base);
+  assert.deepEqual(staging.policy.roster, original);
+  assert.throws(() => requireUnchangedPolicy(staging.evaluation), /policy changed/);
+
+  const reduced = {
+    ...source, script: 'test:temporal-pilot-planner-only:it', minimum: 16, pilotCases: [...dispatchPlannerOnlyNames],
+  };
+  const split = staged.map(gate => gate.slot === source.slot ? reduced : gate);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split }));
+  const splitHead = snapshot('Propose 16 + 12', stagedHead);
+  assert.throws(() => inspect(dir, 'develop', base, splitHead, base), /minimum must be at least 28/);
+  const proposal = inspect(dir, 'develop', stagedHead, splitHead, stagedHead);
+  assert.deepEqual(proposal.policy.roster, staged);
+  assert.equal(proposal.evaluation.rosterDigest, rosterDigest(proposal.policy.roster));
+  assert.notEqual(proposal.evaluation.proposedDigest, proposal.evaluation.policyDigest);
+  assert.throws(() => requireUnchangedPolicy(proposal.evaluation), /policy changed/);
+  const activeSource = proposal.policy.roster.find(gate => gate.slot === source.slot)!;
+  requireObservation(observeSuite(activeSource, pilotTap(dispatchPlannerNames)), activeSource);
+  assert.throws(() => observeSuite(activeSource, pilotTap(dispatchPlannerOnlyNames)), /every expected top-level case/);
+
+  const merged = inspect(dir, 'develop', splitHead, splitHead, splitHead);
+  assert.deepEqual(merged.policy.roster, split);
+  for (const gate of merged.policy.roster) {
+    if (gate.slot === source.slot) requireObservation(observeSuite(gate, pilotTap(dispatchPlannerOnlyNames)), gate);
+    if (gate.slot === destination.slot) requireObservation(observeSuite(gate, pilotTap(transitionCloseNames)), gate);
+  }
+
+  const missing = dispatchPlannerOnlyNames.slice(1);
+  for (const [reason, pilotCases] of [
+    ['Missing original case', missing],
+    ['Replacement case', [...missing, 'G5 pilot dispatches a replacement RUN']],
+    ['Overlap with transition and close', [...missing, transitionCloseNames[0]]],
+  ] as const) {
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
+      gate.slot === source.slot ? { ...gate, pilotCases } : gate) }));
+    assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot(reason, stagedHead), stagedHead),
+      /minimum must be at least 28/, reason);
+  }
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
+    gate.slot === destination.slot ? { ...gate, script: 'test:temporal-pilot:it' } : gate) }));
+  assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Changed destination command', stagedHead), stagedHead),
+    /minimum must be at least 28/);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
+    gate.slot === source.slot ? { ...gate, minimum: 15 } : gate) }));
+  assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower source minimum', stagedHead), stagedHead),
+    /minimum must be at least 28/);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
+    gate.kind === 'tap' && gate.slot === critiqueSlot ? { ...gate, minimum: 22 } : gate) }));
+  assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower critique minimum', stagedHead), stagedHead),
+    /integration-temporal-pilot-critique minimum must be at least 23/);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: staged.map(gate =>
+    gate.slot === source.slot
+      ? { ...gate, minimum: 29, pilotCases: [...dispatchPlannerNames, 'G5 pilot resumes an approved dispatch after restart'] }
+      : gate) }));
+  const grown = snapshot('Protect a new pilot case before cutover', stagedHead);
+  assert.throws(() => inspect(dir, 'develop', grown, splitHead, grown), /minimum must be at least 29/);
 });

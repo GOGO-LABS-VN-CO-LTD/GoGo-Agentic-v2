@@ -412,7 +412,8 @@ void test('#135 integration rejects a missing named shard even when the matrix s
       matrix: { include: [...previous, forgedGate] },
     }), new RegExp(`Missing successful gate for ${transitionCloseSlot}`));
     pass(run(base, [firstRun]));
-    pass(run(base, [withoutJob], { matrix: { include: previous } }));
+    fail(run(base, [withoutJob], { matrix: { include: previous } }),
+      new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
     fail(run(fullGate, [withoutJob], { matrix: { include: previous } }),
       new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
   });

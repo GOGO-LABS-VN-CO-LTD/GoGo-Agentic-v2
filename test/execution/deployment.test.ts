@@ -18,8 +18,8 @@ void test('#473 missing request emits one safe execution entry diagnostic', t =>
   const directory = mkdtempSync(join(tmpdir(), 'g5-entry-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const canary = 'private-request-canary';
-  const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx',
-    'src/entry/execution.ts', join(directory, canary)], { encoding: 'utf8', timeout: 10_000 });
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--import', './src/entry/g5-host-preload.ts',
+    'src/entry/execution.ts', join(directory, canary)], { env: { PATH: process.env.PATH }, encoding: 'utf8', timeout: 10_000 });
   assert.ifError(child.error);
   assert.equal(child.status, 1);
   assert.equal(child.stdout, '{"status":"blocked","reason":"execution_entry_failed"}\n');

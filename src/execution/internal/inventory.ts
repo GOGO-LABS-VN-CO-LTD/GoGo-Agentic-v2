@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { containerIdSchema, daemonIdSchema, ExecutionProviderSchema, ProcessIdentitySchema, RequestedSignalSchema, SignalDeliverySchema, StopResultSchema } from '../../contracts/execution.ts';
 import { CodexTurnUsageSchema, UnavailableUsageSchema } from '../../contracts/usage.ts';
@@ -82,6 +81,7 @@ export class ExecutionInventory {
   async withStopLock<T>(nonce: string, work: () => Promise<T>): Promise<T | undefined> {
     const directory = join(this.directory, 'stop-locks');
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     const lock = new DatabaseSync(join(directory, z.uuid().parse(nonce) + '.sqlite'), { timeout: 0 });
     try {
       try { lock.exec('BEGIN EXCLUSIVE'); }

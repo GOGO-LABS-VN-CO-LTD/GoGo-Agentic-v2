@@ -1,3 +1,4 @@
+import './execution-sqlite.ts';
 import { readFile } from 'node:fs/promises';
 import { composeExecutionDeployment } from './execution-config.ts';
 import { executionEntryDiagnostic, type EntryFallback } from '../execution/adapter.ts';

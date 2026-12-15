@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { SignedTelegramTransitionSchema, TelegramTransitionDraftSchema, deploymentTransitionBytes } from '../../src/contracts/deployment-transition.ts';
@@ -11,11 +12,17 @@ import { pilotEnvironmentId, pilotRolePolicy } from '../../src/contracts/g5-pilo
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
-import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
-import { identityResolver, type PilotConfig } from '../../tools/g5-pilot.ts';
+import { postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { identityResolver, runPilotCli, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { withPilotTopology } from './temporal-topology.ts';
 
 const exec = promisify(execFile);
+
+function barrier() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
 
 void test('#350 Telegram cutover preserves history and resumes one committed checkpoint',
   { skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000 }, t =>
@@ -104,8 +111,24 @@ void test('#350 Telegram cutover preserves history and resumes one committed che
       t.diagnostic('Base-compatible commission negative control: deployment_binding; readback=' + source.policyDigest
         + ' history=' + JSON.stringify(history));
 
-      const measure = async () => TelegramTransitionDraftSchema.parse(await command('telegram-transition-baseline', sourceDir, targetDir, planning, telegram));
+      const measure = async () => TelegramTransitionDraftSchema.parse(await command('telegram-transition-baseline', active, sourceDir, targetDir, planning, telegram));
       const proofPath = join(targetDir, 'transition-proof.json');
+      // An earlier release retained the terminal ingress flag after projecting complete.
+      const historicalPath = { scope: source.scope, goalId: 'lap-one-completed' };
+      const historicalOwner = source.identities.owner.subject;
+      const historicalKey = [scopeKey(source.scope), historicalPath.goalId];
+      await query(`INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)`,
+        [...historicalKey, historicalOwner.principalId, historicalOwner.actorId, {
+          version: 1, path: historicalPath, owner: historicalOwner, environmentId: source.environmentId,
+          phase: 'completed', workflowSequence: 2, projectionLag: 0, objective: 'Historical lap-one Goal',
+          createdAt: new Date().toISOString(),
+        }]);
+      await query(`INSERT INTO v2.goal_heads (scope_id,goal_id,scope_epoch,sequence,workflow_sequence,
+        workflow_phase,workflow_token,workflow_terminal_pending) VALUES ($1,$2,$3,3,2,'completed',$4,true)`,
+      [...historicalKey, source.identities.owner.epoch, canonicalDigest(historicalPath)]);
+      await assert.rejects(run('telegram-transition-baseline', active, sourceDir, targetDir, planning, telegram),
+        { code: 1, stderr: /transition_lanes_active\n$/u });
+      await query('UPDATE v2.goal_heads SET workflow_sequence=sequence WHERE (scope_id,goal_id)=($1,$2)', historicalKey);
       let draft = await measure();
       async function publish(overrides: Partial<z.infer<typeof SignedTelegramTransitionSchema>['claims']> = {}) {
         const claims = { ...draft, version: 1, action: 'transition-telegram-policy', nonce: 'telegram-lap-two',
@@ -140,24 +163,63 @@ void test('#350 Telegram cutover preserves history and resumes one committed che
       const claims = SignedTelegramTransitionSchema.parse(JSON.parse(signed.toString())).claims;
       const expectedReceipt = sha256(deploymentTransitionBytes(claims));
 
-      await assert.rejects(run('--crash-after-telegram-commit', ...args), { signal: 'SIGKILL' });
-      assert.deepEqual([await deployment(), await realpath(active)], [target.policyDigest, sourceDir]);
-      assert.deepEqual((await inspect()).map(row => [row.receipt_id, row.from_policy_digest, row.to_policy_digest]),
-        [[expectedReceipt, source.policyDigest, target.policyDigest]]);
-      assert.deepEqual(await Promise.all([readFile(planning, 'utf8'), readFile(telegram, 'utf8')]), ['closed\n', 'closed\n']);
-      t.diagnostic('post-commit crash: DB=' + target.policyDigest + ' active=' + source.policyDigest + ' receipt=' + expectedReceipt);
+      const activation = barrier();
+      const callers: Promise<unknown>[] = [];
+      const committed: Promise<void>[] = [];
+      try {
+        await withConnection(admin, db => transaction(db, async sql => {
+          await sql.query('SELECT pg_advisory_xact_lock(171, 1)');
+          callers.push(assert.rejects(run('--crash-after-telegram-commit', ...args), { signal: 'SIGKILL' }));
+          for (let caller = 0; caller < 2; caller++) {
+            const reached = barrier();
+            const result = runPilotCli(args, files.testPinPath, async () => {
+              reached.release();
+              await activation.promise;
+            });
+            callers.push(result);
+            committed.push(Promise.race([reached.promise, result.then(() => assert.fail('activation barrier skipped'))]));
+          }
+          for (const caller of [...callers, ...committed]) void caller.catch(() => undefined);
+          const deadline = Date.now() + 30_000;
+          while (true) {
+            const { rows: [row] } = await sql.query(`SELECT count(*)::int AS waiting FROM pg_locks
+              WHERE locktype='advisory' AND classid=171 AND objid=1 AND objsubid=2 AND NOT granted`);
+            if (row?.waiting === callers.length) break;
+            assert.ok(Date.now() < deadline, 'all callers must contend before the first CAS');
+            await delay(25, undefined, { signal: t.signal });
+          }
+          assert.deepEqual((await sql.query('SELECT policy_digest FROM v2.deployment')).rows, [{ policy_digest: source.policyDigest }]);
+          assert.equal((await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount, 0);
+        }));
+        await Promise.all([callers[0], ...committed]);
+        assert.deepEqual([await deployment(), await realpath(active)], [target.policyDigest, sourceDir]);
+        assert.deepEqual((await inspect()).map(row => [row.receipt_id, row.from_policy_digest, row.to_policy_digest]),
+          [[expectedReceipt, source.policyDigest, target.policyDigest]]);
+        assert.deepEqual(await Promise.all([readFile(planning, 'utf8'), readFile(telegram, 'utf8')]), ['closed\n', 'closed\n']);
+        await assert.rejects(run('doctor', join(targetDir, 'doctor.json'), '--telegram-checkpoint'),
+          { code: 1, stderr: /transition_active_bundle\n$/u });
+        const alias = join(files.directory, 'staged');
+        await symlink(targetDir, alias);
+        await assert.rejects(run('doctor', join(alias, 'doctor.json'), '--telegram-checkpoint'),
+          { code: 1, stderr: /transition_active_bundle\n$/u });
+        t.diagnostic('post-commit crash: DB=' + target.policyDigest + ' active=' + source.policyDigest + ' receipt=' + expectedReceipt);
 
-      await publish({ nonce: 'other-checkpoint' });
-      await denied('transition_deployment_binding');
-      await publish({ baseline: { ...claims.baseline, receiptCount: '3' } });
-      await denied('transition_receipt');
-      assert.equal(await realpath(active), sourceDir);
-      await writeFile(proofPath, signed);
-      const raced = await Promise.all([command(...args), command(...args)]);
+        await publish({ nonce: 'other-checkpoint' });
+        await denied('transition_deployment_binding');
+        await publish({ baseline: { ...claims.baseline, receiptCount: '3' } });
+        await denied('transition_receipt');
+        assert.equal(await realpath(active), sourceDir);
+        await writeFile(proofPath, signed);
+      } finally {
+        activation.release();
+        await Promise.allSettled(callers);
+      }
+      const raced = await Promise.all(callers.slice(1));
       assert.deepEqual(raced[0], raced[1]);
       assert.deepEqual(raced.map(value => z.object({ receiptId: z.string() }).parse(value).receiptId), [expectedReceipt, expectedReceipt]);
       assert.equal((await inspect()).length, 1);
       assert.equal(await realpath(active), targetDir);
+      assert.equal(z.object({ receiptId: z.string() }).parse(await command(...args)).receiptId, expectedReceipt);
 
       for (const role of ['owner', 'worker'] as const) {
         const path = target.identities[role].proofFile;

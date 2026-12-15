@@ -27,7 +27,7 @@ export const TelegramTransitionBaselineSchema = z.strictObject({
 export const TelegramTransitionDraftSchema = z.strictObject({
   environmentId: id,
   releaseSha: DeploymentTransitionClaimsSchema.shape.releaseSha,
-  fromPolicyDigest: digest, toPolicyDigest: digest, bundleDigest: digest,
+  fromPolicyDigest: digest, toPolicyDigest: digest, bundleDigest: digest, activePath: z.string().min(1),
   baseline: TelegramTransitionBaselineSchema,
   gates: z.strictObject({ planning: z.string().min(1), telegram: z.string().min(1) }),
 });

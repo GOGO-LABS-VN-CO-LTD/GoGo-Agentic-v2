@@ -29,8 +29,9 @@ RETURNS TABLE (drained boolean, receipt_count text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT NOT EXISTS (
     SELECT 1 FROM v2.goals g LEFT JOIN v2.goal_heads h USING (scope_id,goal_id)
+    -- A caught-up terminal projection confirms completion even on heads that retain the ingress flag.
     WHERE h.workflow_phase IS NULL OR h.workflow_phase NOT IN ('completed','cancelled','abandoned')
-      OR h.workflow_terminal_pending OR h.workflow_fenced OR h.recovery_readback OR h.workflow_needs_reconciliation
+      OR h.workflow_fenced OR h.recovery_readback IS NOT NULL OR h.workflow_needs_reconciliation
       OR h.sequence IS DISTINCT FROM h.workflow_sequence
   ) AND NOT EXISTS (SELECT 1 FROM v2.leases WHERE state <> 'released')
     AND NOT EXISTS (SELECT 1 FROM v2.telegram_polls WHERE state <> 'ready')

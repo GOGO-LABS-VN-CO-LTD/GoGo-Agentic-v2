@@ -210,10 +210,10 @@ với **bundle mặc định** để cấp quyền đọc checkpoint cho `g5_doc
    ```sh
    umask 077
    node --import tsx tools/g5-pilot.ts telegram-transition-baseline \
-     "$G5_V2_DIR" "$G5_V3_DIR" "$PLANNING_GATE" "$TELEGRAM_GATE" > "$TG_DRAFT"
+     "$G5_ACTIVE" "$G5_V2_DIR" "$G5_V3_DIR" "$PLANNING_GATE" "$TELEGRAM_GATE" > "$TG_DRAFT"
    ```
 
-3. Owner đối chiếu full release SHA, 15 → 17 operation, hai policy digest,
+3. Owner đối chiếu đường dẫn tuyệt đối của symlink `G5_ACTIVE`, full release SHA, 15 → 17 operation, hai policy digest,
    bundle digest, scope, key pin, schema, journal và số policy receipt.
    Bổ sung `version: 1`, `action: "transition-telegram-policy"`, nonce riêng
    và `expiresAt` UTC vào draft. Ký off-host bằng

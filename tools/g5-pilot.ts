@@ -731,6 +731,16 @@ async function privatePilotDirectory(path: string) {
     'transition_bundle_path');
 }
 
+async function activeTelegramDirectory(active: string) {
+  return check('transition_active_bundle', async () => {
+    requireCheck(isAbsolute(active) && resolve(active) === active, 'transition_active_bundle');
+    await privatePilotDirectory(dirname(active));
+    const stat = await lstat(active);
+    requireCheck(stat.isSymbolicLink() && stat.uid === process.getuid?.(), 'transition_active_bundle');
+    return realpath(active);
+  });
+}
+
 async function readTelegramBundle(directory: string) {
   return check('transition_bundle', async () => {
     await privatePilotDirectory(directory);
@@ -768,8 +778,9 @@ async function readTelegramProof(directory: string) {
 async function runTelegramTransition(args: string[], productionUser: boolean, afterCommit?: () => Promise<void>) {
   const [command] = args;
   const measure = command === 'telegram-transition-baseline';
-  requireCheck(args.length === (measure ? 5 : 4), 'usage');
-  const [sourceDir, targetDir] = args.slice(measure ? 1 : 2, measure ? 3 : 4) as [string, string];
+  requireCheck(args.length === (measure ? 6 : 4), 'usage');
+  const active = args[1]!;
+  const [sourceDir, targetDir] = args.slice(2, 4) as [string, string];
   const [source, target, releaseSha] = await Promise.all([
     readTelegramBundle(sourceDir), readTelegramBundle(targetDir), pilotReleaseSha(productionUser),
   ]);
@@ -784,7 +795,7 @@ async function runTelegramTransition(args: string[], productionUser: boolean, af
   'transition_environment_scope');
   requireTelegramPolicyPair(previous.rolePolicy, config.rolePolicy);
   const input = {
-    environmentId: config.environmentId, releaseSha, bundleDigest: target.digest,
+    environmentId: config.environmentId, releaseSha, bundleDigest: target.digest, activePath: active,
     fromPolicyDigest: previous.policyDigest, toPolicyDigest: config.policyDigest,
   };
   const proof = measure ? undefined : await readTelegramProof(targetDir);
@@ -792,20 +803,17 @@ async function runTelegramTransition(args: string[], productionUser: boolean, af
     requireCheck(Object.entries(input).every(([name, value]) => proof.claims[name as keyof typeof input] === value),
       'transition_claims');
   }
-  const gates = proof?.claims.gates ?? { planning: args[3]!, telegram: args[4]! };
+  const gates = proof?.claims.gates ?? { planning: args[4]!, telegram: args[5]! };
   const requireClosed = closedTelegramGates(gates.planning, gates.telegram, productionUser);
   await requireClosed();
 
-  const active = args[1]!;
   async function activeDirectory() {
-    await privatePilotDirectory(dirname(active));
-    const stat = await lstat(active);
-    const target = await realpath(active);
-    requireCheck(stat.isSymbolicLink() && stat.uid === process.getuid?.() && [sourceDir, targetDir].includes(target),
+    const target = await activeTelegramDirectory(active);
+    requireCheck(target === sourceDir || (!measure && target === targetDir),
       'transition_active_bundle');
     return target;
   }
-  if (!measure) await check('transition_active_bundle', activeDirectory);
+  await activeDirectory();
 
   const login = (name: 'provision' | 'app' | 'doctor') => check(name + '_dsn', async () => {
     const path = config.database[name];
@@ -868,10 +876,12 @@ async function runTelegramTransition(args: string[], productionUser: boolean, af
 
 async function doctorTelegramCheckpoint(configPath: string, config: PilotConfig, state: Awaited<ReturnType<typeof readPilotReadiness>>,
   observer: ConnectionPool, productionUser: boolean) {
-  const directory = dirname(await realpath(configPath));
+  const active = dirname(configPath);
+  const directory = await activeTelegramDirectory(active);
   const bundle = await readTelegramBundle(directory);
   const proof = await readTelegramProof(directory);
   const { claims } = proof;
+  requireCheck(claims.activePath === active, 'transition_active_bundle');
   requireCheck(config.environmentId === claims.environmentId && config.policyDigest === claims.toPolicyDigest
     && canonicalDigest(config) === canonicalDigest(bundle.doctor) && bundle.digest === claims.bundleDigest
     && basename(configPath) === 'doctor.json', 'transition_bundle');
@@ -888,6 +898,7 @@ async function doctorTelegramCheckpoint(configPath: string, config: PilotConfig,
     };
     requireCheck(canonicalDigest(actual) === canonicalDigest(claims.baseline), 'transition_baseline_drift');
     await requireClosed();
+    requireCheck(await activeTelegramDirectory(active) === directory, 'transition_active_bundle');
     return { receipt, baseline: actual };
   });
 }
@@ -921,6 +932,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
   requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy || telegramDoctor) && configPath, 'usage');
   if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
   else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
+  if (telegramDoctor) await activeTelegramDirectory(dirname(configPath));
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
   if (process.env.G5_PILOT_WINDOW !== undefined && Object.hasOwn(dispatchLengths, command)) {
     assertPilotWindowHint(config.dispatch?.runId, process.env.G5_PILOT_WINDOW);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -17,7 +17,8 @@ void test('#350 Owner signer accepts the drained Telegram deployment checkpoint'
   const claims = {
     version: 1, action: 'transition-telegram-policy', environmentId: 'g5-macmini-pilot',
     releaseSha: 'a'.repeat(40), fromPolicyDigest: 'b'.repeat(64), toPolicyDigest: 'c'.repeat(64),
-    bundleDigest: 'd'.repeat(64), nonce: 'telegram-cutover', expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    bundleDigest: 'd'.repeat(64), activePath: join(root, 'active'), nonce: 'telegram-cutover',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
     gates: { planning: join(root, 'planning.gate'), telegram: join(root, 'telegram.gate') },
     baseline: {
       scopeId: 'organization|gogo-labs|agentic-v2|g5-sandbox', ownerKeyDigest: 'e'.repeat(64),
@@ -47,6 +48,7 @@ void test('#350 pilot CLI checks gates and the generated policy pair before open
   const input = join(root, 'decisions.json');
   const source = join(root, 'default');
   const target = join(root, 'telegram-v3');
+  const active = join(root, 'active');
   const choice = decisions(root);
   await mkdir(choice.custody.directory);
   await mkdir(join(root, 'witness'));
@@ -57,13 +59,19 @@ void test('#350 pilot CLI checks gates and the generated policy pair before open
   await writeFile(input, JSON.stringify({ ...choice, policyProfile: 'telegram-v3' }));
   const v3 = generate(input, target);
   assert.equal(v3.status, 0, v3.stderr);
+  await symlink(source, active);
+
+  const directDoctor = spawnSync(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
+    join(root, 'test-pin'), 'doctor', join(target, 'doctor.json'), '--telegram-checkpoint'], { encoding: 'utf8' });
+  assert.equal(directDoctor.status, 1);
+  assert.match(directDoctor.stderr, /transition_active_bundle\n$/u);
 
   const planning = join(root, 'planning.gate');
   const telegram = join(root, 'telegram.gate');
   await writeFile(planning, 'closed', { mode: 0o600 });
   await writeFile(telegram, 'open', { mode: 0o600 });
   const measure = () => spawnSync(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
-    join(root, 'test-pin'), 'telegram-transition-baseline', source, target, planning, telegram], { encoding: 'utf8' });
+    join(root, 'test-pin'), 'telegram-transition-baseline', active, source, target, planning, telegram], { encoding: 'utf8' });
   assert.match(measure().stderr, /transition_operating_gates\n$/u);
   await writeFile(telegram, 'closed');
   // No DSN is installed. The accepted profiles and closed gates reach this guard offline.

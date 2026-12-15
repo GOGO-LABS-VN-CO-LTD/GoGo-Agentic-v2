@@ -160,6 +160,7 @@ export async function bootstrap(admin: ConnectionPool) {
     CREATE ROLE v2_brain_ingress NOLOGIN NOSUPERUSER NOBYPASSRLS;
     GRANT v2_brain_receipt_definer,v2_brain_issuance_definer,v2_brain_inventory_definer TO v2_owner;
     GRANT v2_policy,v2_recovery,v2_registry_controller,v2_credential_provisioner,v2_registry_audit TO v2_owner;
+    CREATE ROLE g5_check_ingest LOGIN NOSUPERUSER NOBYPASSRLS;
     CREATE ROLE v2_app_fixture LOGIN NOSUPERUSER NOBYPASSRLS IN ROLE v2_app PASSWORD 'v2-app-fixture';
     CREATE ROLE v2_runtime_admin_fixture LOGIN NOSUPERUSER NOBYPASSRLS
       IN ROLE v2_app,v2_runtime_admin

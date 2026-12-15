@@ -58,6 +58,23 @@ function decide(context: Parameters<typeof decideRaw>[0], request: unknown, auth
   return decideRaw(context, request, authority, binding);
 }
 
+await test('#450 legacy policy authorizes only Owner Goal control with a live grant', () => {
+  const legacy = (authority: PolicyAuthority): PolicyAuthority => {
+    const rolePolicy = { ...authority.rolePolicy, policyId: 'g5-macmini-pilot',
+      operations: authority.rolePolicy.operations.filter(row => row.operationId !== 'usage.append') };
+    return { ...authority, legacyPreplanClose: true, rolePolicy,
+      epoch: { ...authority.epoch, rolePolicyDigest: rolePolicyDigest(rolePolicy, true) } };
+  };
+  const control = scenario('goal.control.owner', goal, { channel: 'cli' });
+  const authority = legacy(control.authority);
+  const binding = { kind: 'command', goalId: goal.resourceId, commandId: 'close-command' };
+  assert.equal(decide(control.context, control.request, authority, binding).code, 'allow');
+  assert.equal(decide(control.context, control.request, { ...authority, grants: grantAuthority([]) }, binding).code,
+    'grant_invalid_or_expired');
+  const create = scenario('goal.create', goal, { channel: 'cli' });
+  assert.equal(decide(create.context, create.request, legacy(create.authority), binding).code, 'role_not_allowed');
+});
+
 await test('U-DEC-1/2 deny unknown inputs and evaluate failures in order', () => {
   const { context, request, authority } = scenario('goal.create', goal);
   const allowed = PolicyDecisionSchema.parse(decide(context, request, authority));
@@ -390,7 +407,7 @@ await test('D-12/D-9 scope-Owner signing for root grants and identity binding ne
       operation + ' by the owner of another scope');
   }
   assert.deepEqual(OPERATION_REGISTRY.find(row => row.operationId === 'grant.issue_root')?.resourceKinds,
-    ['agent', 'task', 'tool', 'brain', 'source', 'document', 'memory', 'repository', 'approval']);
+    ['agent', 'task', 'tool', 'brain', 'source', 'document', 'memory', 'repository', 'approval', 'usage']);
 });
 
 await test('D-16/D-17 grant.revoke: the active grantor or the scope Owner, nobody else', () => {
@@ -474,7 +491,7 @@ await test('D-1..D-26 rolePolicyDigest moves with the contract and is pinned', (
   assert.notEqual(rolePolicyDigest(pinned), 'e8efd9b30ed8bfcbc60bc38a35a5192863cd444a553b4205d75cd481d5d7a098');
   assert.notEqual(rolePolicyDigest(pinned), '41dd6e55875aacbbc8b1df8f412bf4a1df501f4c1317fa421dac145613368b8f');
   assert.notEqual(rolePolicyDigest(pinned), '68e669a7e67dd62f1c8cf49a20d6b2df8da69a976bd604c940f19b0642dfb021');
-  assert.equal(rolePolicyDigest(pinned), '4fffd29b0d4cb3137e0d93ababf72d5233b4dcc18a207c4bcb1744a26a7123c5');
+  assert.equal(rolePolicyDigest(pinned), 'f048240d720b2423da00da8bba283e46318180d643d0a3ff165c0a50e2e16376');
 });
 
 await test('D-20/D-21/D-26 signing rows state the Owner role once; scope signing has no shared read', () => {
@@ -521,10 +538,12 @@ await test('D-24 a handoff answer belongs to the wait recipient, selected from t
     'stale_handoff_recipient', 'the Goal Owner is not the recipient');
 });
 
-await test('D-25 every grant the gate can issue or delegate, it can revoke', () => {
+await test('D-25 preserves revocation coverage and limits pilot usage to root issuance', () => {
   const kinds = (operation: OperationId) => OPERATION_REGISTRY.find(row => row.operationId === operation)?.resourceKinds ?? [];
   const revocable = new Set(kinds('grant.revoke'));
-  for (const kind of [...kinds('grant.issue_root'), ...kinds('grant.delegate')]) assert.ok(revocable.has(kind), 'not revocable: ' + kind);
+  assert.deepEqual(kinds('grant.issue_root').filter(kind => !revocable.has(kind)), ['usage']);
+  assert.ok(kinds('grant.delegate').every(kind => revocable.has(kind)));
+  assert.ok(!kinds('grant.delegate').includes('usage'));
   for (const resource of [{ scope: gogo, kind: 'repository', resourceId: 'repo-123' },
     { ...planAuthority().plan.path, kind: 'approval', resourceId: 'plan-1', taskId: null }] satisfies Resource[]) {
     const revoke = scenario('grant.revoke', resource);

@@ -14,7 +14,7 @@ import {
 import type {
   AuthorizedOperation, Operation, OperationId, PolicyAuthority, PolicyBinding, PolicyDecision, PolicyRequest,
 } from '../contracts/policy.ts';
-import { deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
+import { DomainDenial, deny, id, ProductSchema, ScopeSchema, SubjectSchema } from '../contracts/scope.ts';
 import type { Product, Scope } from '../contracts/scope.ts';
 import { DenialSchema, genesis, isRegistryDenial, Recovery, registryDenial, RegistryDenialInputSchema } from './journal.ts';
 import type { Denial, DenialJournal, RegistryDenial, RegistryDenialInput } from './journal.ts';
@@ -63,8 +63,10 @@ type PolicyChecks = {
   // S4 supplies the existing, operation-specific SQL proof on this same transaction.
   load?: (sql: Sql, request: PolicyRequest, snapshot: Pick<PolicyAuthority, 'now' | 'epoch'>) => Promise<OperationFacts>;
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
+  beforeCommandReceipt?: () => Promise<void>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
-  commandReplay?: { requestHash: string };
+  commandReplay?: { requestHash: string; legacyPilotBind?: boolean };
+  commandRequestHash?: string;
   brainRead?: BrainInvocation;
 };
 
@@ -192,6 +194,15 @@ export class PolicyGate {
         || (record && decision.binding.kind === 'explain')) {
       return reject(refusal(decision, 'policy_binding_required'));
     }
+    if (request.grant?.grantId.startsWith('g5-preplan-close-')) {
+      const allowed = row.operationId === 'goal.control.owner' && decision.binding.kind === 'command'
+        && checks.commandRequestHash && (await sql.query(
+          'SELECT v2.preplan_close_grant_allows($1,$2,$3,$4,$5,$6) AS allowed',
+          [request.grant.grantId, decision.binding.goalId, decision.binding.commandId,
+            checks.commandRequestHash, request.correlationId, request.expectedRevision],
+        )).rows[0]?.allowed === true;
+      if (!allowed) return reject(refusal(decision, 'preplan_close_grant_binding'));
+    }
     if (checks.recheck && await checks.recheck(sql, structuredClone(decision)) !== true) {
       return reject(refusal(decision, 'policy_sql_recheck_denied'));
     }
@@ -199,16 +210,25 @@ export class PolicyGate {
 
     if (checks.commandReplay) {
       if (decision.binding.kind !== 'command') return reject(refusal(decision, 'policy_binding_required'));
-      const linked = await sql.query(`SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked`, [
+      // Historical recovery cuts can verify the original grant with exact command replay.
+      const supportsReissue = checks.commandReplay.legacyPilotBind && (await sql.query(
+        "SELECT pg_catalog.to_regprocedure('v2.policy_legacy_create_replay(text,text,text,text,text,text,text)') IS NOT NULL AS available",
+      )).rows[0]?.available === true;
+      const replayQuery = supportsReissue
+        ? 'SELECT v2.policy_legacy_create_replay($1,$2,$3,$4,$5,$6,$7) AS linked'
+        : 'SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked';
+      const linked = await sql.query(replayQuery, [
         decision.binding.goalId, decision.binding.commandId, checks.commandReplay.requestHash, row.operationId,
         decision.requestDigest, decision.targetDigest, request.correlationId,
       ]);
       if (linked.rows[0]?.linked !== true) return reject(refusal(decision, 'policy_command_receipt_mismatch'));
       return Object.freeze(decision);
     }
+    if (decision.binding.kind === 'command') await checks.beforeCommandReceipt?.();
 
     const grant = decision.grant && { ...decision.grant, scopeId: scopeKey(request.resource.scope) };
     const checkedRequest = row.operationId === 'goal.redrive' || row.operationId === 'replan.record_owner_evidence'
+      || (row.operationId === 'usage.append' && decision.binding.kind === 'invocation')
       ? { requestBytes: canonicalize(1, policyRequestFields(request)), targetBytes: canonicalize(1, request.resource) } : undefined;
     try {
       if (checks.brainRead) {
@@ -226,6 +246,11 @@ export class PolicyGate {
       }
     } catch (error) {
       if (databaseRefusal(error)) return reject(refusal(decision, 'policy_sql_recheck_denied'));
+      if (decision.binding.kind === 'command' && error instanceof Error
+          && 'code' in error && error.code === '23505'
+          && 'constraint' in error && error.constraint === 'one_policy_allow_per_command') {
+        return rollbackWith(sql, new DomainDenial('command_id_conflict'));
+      }
       return rollbackWith(sql, new Error('policy_receipt_unavailable'), () => {
         this.signal('policy_receipt_unavailable', decision.decisionId);
         return Promise.resolve();

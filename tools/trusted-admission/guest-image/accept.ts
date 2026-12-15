@@ -8,6 +8,9 @@ import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
 
 // GOGO-82 PR 3 self-acceptance: the freshly built image runs every roster slot on develop HEAD through the
 // same runGuest + guestResult path as admission. Only the download is replaced by a link to the local file.
+export const acceptanceHostTimeout = 17 * 60_000;
+export const acceptanceQemuTimeout = 198 * 60_000;
+
 type Gate = Policy['roster'][number];
 type RunGuest = (image: GuestImage, input: GuestInput, host?: GuestHost) => { status: string; tap: string };
 
@@ -27,9 +30,8 @@ export function localImageHost(qcow2: string, base: GuestHost = systemHost): Gue
       fs.linkSync(qcow2, target);
       return Buffer.alloc(0);
     },
-    boot: directory => base.boot(directory),
-    // Self-acceptance runs on the same shared host deadline as admission.
-    now: () => base.now?.() ?? Date.now(),
+    boot: (directory, timeout) => base.boot(directory, timeout),
+    now: () => base.now?.() ?? Math.floor(performance.now()),
   };
 }
 
@@ -59,12 +61,17 @@ export function acceptImage(
   { image, input, roster, host, run = runGuest, now = () => Date.now() }:
   { image: GuestImage; input: Omit<GuestInput, 'script'>; roster: Gate[]; host: GuestHost; run?: RunGuest; now?: () => number },
 ): SlotResult[] {
+  const acceptanceHost = {
+    ...host,
+    hostBudget: { remainingMs: acceptanceHostTimeout },
+    qemuBudget: { remainingMs: acceptanceQemuTimeout },
+  };
   return roster.map(gate => {
     const started = now();
     let tap: string | undefined;
     let status: string | undefined;
     try {
-      const result = run(image, { ...input, script: gate.script }, host);
+      const result = run(image, { ...input, script: gate.script }, acceptanceHost);
       tap = result.tap;
       status = result.status;
       guestResult(input.head, gate, result.status, result.tap);
@@ -77,7 +84,7 @@ export function acceptImage(
   });
 }
 
-function packHead(repo: string, expected: string) {
+export function packHead(repo: string, expected: string) {
   const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD']).toString().trim();
   if (head !== expected) throw new Error('Checked-out HEAD is not the expected develop commit');
   const pack = execFileSync('git', ['-C', repo, 'pack-objects', '--stdout', '--revs'],
@@ -95,7 +102,7 @@ if (import.meta.main) {
     const input = packHead(resolve(repo), sha.parse(expected));
     // The URL is never fetched: localImageHost answers the download with the built file.
     const image = { url: 'https://guest-image.invalid/admission-guest.qcow2', sha256: digest.parse(imageSha256) };
-    const results = acceptImage({ image, input: { head: input.head, pack: input.pack }, roster, host: localImageHost(resolve(qcow2)) });
+    const results = acceptImage({ image, input, roster, host: localImageHost(resolve(qcow2)) });
     mkdirSync(join(resolve(out), 'tap'), { recursive: true });
     for (const result of results) if (result.tap !== undefined) writeFileSync(join(resolve(out), 'tap', `${result.slot}.tap`), result.tap);
     const summary = { head: input.head, imageSha256, passed: results.every(result => result.passed),

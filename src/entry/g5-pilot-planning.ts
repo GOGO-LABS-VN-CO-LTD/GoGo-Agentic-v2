@@ -9,15 +9,17 @@ import { provenanceManifest } from '../context/collection.ts';
 import type { Collected } from '../context/collection.ts';
 import type { SafeQuestion } from '../context/assessment.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../contracts/digests.ts';
-import type { PlanTask, PlanVersion } from '../contracts/domain.ts';
-import { GrantSchema } from '../contracts/expansion.ts';
-import { DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
-import type { GoalPath } from '../contracts/scope.ts';
+import { PlanVersionSchema } from '../contracts/domain.ts';
+import type { Approval, PlanTask, PlanVersion } from '../contracts/domain.ts';
+import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
+import { id, DomainDenial, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
+import type { GoalPath, PlanPath } from '../contracts/scope.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import type { UsageInvocation } from '../contracts/usage.ts';
 import type { ArtifactEncryption } from '../persistence/brain.ts';
-import { assertControlGrant, readGoalHead } from '../persistence/commands.ts';
-import { bindTenantSettings, scopeKey, tenantBinding } from '../persistence/postgres.ts';
+import { readRoleRoute, seedGoalRoleRoutes } from '../persistence/role-route-change.ts';
+import { assertControlGrant, lockGoal, readGoalHead } from '../persistence/commands.ts';
+import { bindTenantSettings, scopeKey, tenantBinding, withTimeout } from '../persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../persistence/postgres.ts';
 import { assembleCandidates, parsePilotDraft, revalidateCandidateEvidence } from '../planning/candidates.ts';
 import type { PlanningAuthority } from '../planning/candidates.ts';
@@ -26,13 +28,13 @@ import { critiqueEvidenceReader } from '../planning/critique-ledger.ts';
 import { runPilotPlannerActivity } from '../reasoning/activity.ts';
 import { openRouterTurn } from '../reasoning/api-turn.ts';
 import type { ApiTurn } from '../reasoning/api-turn.ts';
-import { launcherTool, MAX_PROMPT_BYTES, reasoningApiReserveMicros, ROUTES } from '../reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest, PilotBudgetWindowSchema, MAX_PROMPT_BYTES, ROUTES, modelIdentity, pinnedCritic, type RouteRegistry } from '../reasoning/routes.ts';
 import { PilotCriticStore, PilotPlannerStore } from '../reasoning/store.ts';
 import type { PlanCandidate } from '../planning/candidates.ts';
 import type { PilotBrief, PilotPlanningHost, PilotPlanningServices, PilotPlanRequest } from './g5-pilot-dispatch-config.ts';
 import { pilotCritiqueDispatch, requirePilotStart } from './g5-pilot-critique.ts';
 import type { PilotCriticOptions } from './g5-pilot-critique.ts';
-import { permitted, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
+import { assertPilotWindowHint, permitted, pilotPlanningWindow, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
 
 export { parsePilotDraft } from '../planning/candidates.ts';
 
@@ -52,9 +54,14 @@ function executable(task: PlanTask) {
     allowedActions: allowedActions.map(canonicalDigest).sort() };
 }
 
-export function requirePilotCandidate(candidate: PlanCandidate, envelope: PilotEnvelope) {
+export function requirePilotCandidate(candidate: PlanCandidate, envelope: PilotEnvelope, successor?: PlanVersion) {
   const { plan, canonicalBytes, digest } = candidate;
   requirePilot(planBytes(plan) === canonicalBytes && sha256(canonicalBytes) === digest, 'invalid_candidate_digest');
+  if (successor) {
+    requirePilot(successor.planning.parent && successor.planning.replan && planDigest(successor) === digest,
+      'pilot_successor_envelope');
+    return Object.freeze(candidate);
+  }
   const { path, revision, scopeEpoch, requestedBy, risk, approvalCapabilityId, effectiveConfigDigest, grantSnapshotDigest,
     budgetPolicyDigest } = envelope.plan;
   requirePilot(canonicalDigest({ path, revision, scopeEpoch, requestedBy, risk, approvalCapabilityId, effectiveConfigDigest,
@@ -111,7 +118,7 @@ export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly 
   requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
     && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
   const runtimeCannotWrite = (target: string) => access(target, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EACCES' || error.code === 'EPERM') return true;
+    if (error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'EROFS') return true;
     throw error;
   });
   const directory = dirname(path);
@@ -147,7 +154,11 @@ const proofClaim = 'Only the approved proof file may change.';
 const installationId = String(pilotTarget.installationId);
 const route = ROUTES.synthesis;
 const authorModel = { provider: route.provider, model: route.model, family: route.family };
-const criticModel = { provider: ROUTES.challenger.provider, model: ROUTES.challenger.model, family: ROUTES.challenger.family };
+function planCriticModel(plan: PlanVersion) {
+  const route = pinnedCritic(plan.pinnedModels);
+  requirePilot(route, 'unpinned_critique_route');
+  return modelIdentity(route);
+}
 const requirements = { acceptance: [pilotProofAcceptance], contracts: [] };
 const authRead = { purpose: 'reason', action: 'read' } as const;
 const ownerRead = { purpose: 'command', action: 'read' } as const;
@@ -186,7 +197,7 @@ export type PilotPlanningOptions = {
   artifactPool: ConnectionPool;
   encryption: ArtifactEncryption;
   keyId: string;
-  window: string;
+  window?: string;
   costCenterId: string;
   billingAccountId: string;
   skillDigest: string;
@@ -194,10 +205,11 @@ export type PilotPlanningOptions = {
   forbiddenCredentialRoots: readonly string[];
   // These adapters read operator-owned state on every authority check.
   enabled(): Promise<boolean>;
-  effectiveConfig(): Promise<unknown>;
+  effectiveConfig(window: string): Promise<unknown>;
   critic?: PilotCriticOptions;
+  routes?: RouteRegistry;
   ownerQuestions?: z.infer<typeof SafeQuestion>[];
-  executionReady?(path: GoalPath): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
+  executionReady?(plan: PlanVersion): Promise<'eligible' | 'queued' | 'confirm_run' | 'blocked'>;
 };
 
 export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlanningOptions): PilotPlanningServices {
@@ -207,10 +219,26 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
     ])));
 }
 
+export async function readPilotBudgetWindows(sql: Sql, path: PlanPath, rootWindow: string, billingAccountId: string) {
+  const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
+      b.account_id,b.cost_center_id,b.generation,b.authorized_cap_ref,p.body->>'budgetPolicyDigest' AS historical_digest,
+      p.body AS historical_plan, p.digest AS historical_plan_digest, p.canonical_bytes AS historical_plan_bytes
+      FROM v2.reasoning_windows w
+      LEFT JOIN v2.budget_window_bindings b USING (scope_id,window_id)
+      LEFT JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(w.scope_id,$3,$4)
+      WHERE w.scope_id=$1 AND w.lane='g3' AND
+        (b.goal_id=$3 OR (b.goal_id IS NULL AND (w.window_id=$2
+          OR (w.window_id='g5-pilot' AND p.plan_id IS NOT NULL AND v2.owns_legacy_pilot_window(w.scope_id,$3,$5)))))
+      ORDER BY b.generation DESC NULLS LAST`, [scopeKey(path.scope), rootWindow, path.goalId, path.planId, billingAccountId]);
+  return rows;
+}
+
 export function composePilotPlanning(host: PilotPlanningHost,
   options: Omit<PilotPlanningOptions, 'credentialFile' | 'forbiddenCredentialRoots'>,
   prepareTurn: () => Promise<ApiTurn>): PilotPlanningServices {
   const { plan: path, brief } = host;
+  const rootWindow = pilotPlanningWindow(brief.runId);
+  assertPilotWindowHint(brief.runId, options.window, process.env.G5_PILOT_WINDOW);
   const goalPath: GoalPath = { scope: path.scope, goalId: path.goalId };
   requirePilot(brief.content === brief.runId + '\n', 'pilot_brief');
   const artifact = pilotBriefEvidence(path, brief);
@@ -227,14 +255,57 @@ export function composePilotPlanning(host: PilotPlanningHost,
         sameGoal(goal, path) && canonicalDigest(item) === canonicalDigest(artifact.evidence) ? artifact.origin : undefined) },
     });
   };
-  const resolveDigests = async (context: TenantContext, sql: Sql) => {
-    const { rows } = await sql.query(`SELECT window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane
-      FROM v2.reasoning_windows WHERE scope_id=$1 AND window_id=$2 AND lane='g3'`, [scopeKey(path.scope), options.window]);
-    const window = rows[0];
-    requirePilot(window, 'pilot_planning_budget');
-    const criticTool = launcherTool(ROUTES.challenger.provider);
+  const resolveDigests = async (context: TenantContext, sql: Sql, mode: 'planning' | 'renewal' | 'dispatch' = 'planning',
+    preparedConfig?: { config: unknown }, requested = path, successor?: PlanVersion) => {
+    const rows = await readPilotBudgetWindows(sql, successor ? path : requested, rootWindow, options.billingAccountId);
+    const persisted = rows[0]?.historical_plan;
+    requirePilot(!rows[0]?.historical_digest || persisted != null, 'plan_digest_mismatch');
+    let criticRevision = 0;
+    let criticModel: ReturnType<typeof planCriticModel> = modelIdentity(ROUTES.challenger);
+    if (successor) {
+      criticModel = planCriticModel(successor);
+      requirePilot(!options.routes || options.routes.roles.challenger.allow.some(value =>
+        canonicalDigest(value) === canonicalDigest(criticModel)), 'role_route_allowlist');
+    } else if (persisted != null) {
+      const plan = PlanVersionSchema.parse(persisted);
+      requirePilot(samePlan(plan.path, requested) && planDigest(plan) === rows[0]?.historical_plan_digest
+        && planBytes(plan) === rows[0]?.historical_plan_bytes, 'plan_digest_mismatch');
+      criticModel = planCriticModel(plan);
+    } else if (options.routes) {
+      if (mode === 'dispatch') {
+        await lockGoal(sql, requested, 'metadata');
+        await seedGoalRoleRoutes(sql, requested, options.routes);
+      }
+      const { route, revision } = await readRoleRoute(sql, requested, 'challenger', options.routes);
+      requirePilot(route.provider === 'claude' && options.routes.roles.challenger.allow.some(value =>
+        canonicalDigest(value) === canonicalDigest(route)), 'role_route_allowlist');
+      criticModel = modelIdentity(route);
+      criticRevision = revision;
+    }
+    const budgetDigest = (row: unknown) => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), options.billingAccountId, options.costCenterId);
+    const historical = rows[0]?.historical_digest;
+    const matched = historical ? rows.filter(row => budgetDigest(row) === historical) : rows.slice(0, 1);
+    requirePilot(matched.length === 1, 'pilot_planning_budget');
+    const window = matched[0]!;
+    requirePilot(window.account_id == null || (window.account_id === options.billingAccountId
+      && window.cost_center_id === options.costCenterId), 'pilot_planning_budget');
+    const authorityWindowId = id.parse(window.window_id);
+    const dispatchWindow = mode === 'dispatch' ? rows[0]! : window;
+    const windowId = id.parse(dispatchWindow.window_id);
+    if (mode === 'dispatch' && (Number(dispatchWindow.generation) > 0 || windowId !== authorityWindowId)) {
+      // Issuance binds each successor to the original Owner-approved budget reference.
+      requirePilot(historical && Number(dispatchWindow.generation) > 0 && dispatchWindow.authorized_cap_ref === historical
+        && dispatchWindow.account_id === options.billingAccountId
+        && dispatchWindow.cost_center_id === options.costCenterId, 'plan_authority');
+    }
+    if (mode === 'dispatch' || (mode === 'planning' && !historical)) {
+      requirePilot([options.window, process.env.G5_PILOT_WINDOW].every(value => value === undefined || value === windowId),
+        'pilot_window_binding');
+    }
+    const plannerTool = launcherTool(route.provider, authorityWindowId);
+    const criticTool = launcherTool(criticModel.provider, authorityWindowId);
     const grantPins = ([
-      ['effect.preplan_read', 'tool', launcherTool(route.provider).manifestId, 'reason', 'read'],
+      ['effect.preplan_read', 'tool', plannerTool.manifestId, 'reason', 'read'],
       ['evidence.read', 'brain', brain, 'reason', 'read'],
       ['evidence.export', 'brain', brain, 'verify', 'export'],
       ...(options.critic ? [['effect.preplan_read', 'tool', criticTool.manifestId, 'reason', 'read']] as const : []),
@@ -248,52 +319,74 @@ export function composePilotPlanning(host: PilotPlanningHost,
         && (operation === 'evidence.read' || grant.capability.exportAllowed), 'pilot_planning_grant');
       return { operation, resource, grant };
     });
-    for (const grant of host.builderGrants) await assertControlGrant(sql, grant);
-    for (const { operation, resource, grant } of grantPins) {
-      // Review checks the pinned worker grant for liveness without using it as the Owner's caller grant.
-      await permitted('pilot_planning_grant', () => assertControlGrant(sql, grant));
-      if (sameSubject(context.principal.subject, brief.owner)) continue;
-      const binding = operation === 'evidence.export' ? tenantBinding(sql) : undefined;
-      if (operation === 'evidence.export') {
-        requirePilot(binding, 'pilot_planning_principal');
-        await bindTenantSettings(sql, context, { purpose: 'verify', action: 'export' }, binding.head, binding.deployment);
-      }
-      try {
-        const result = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
-          [scopeKey(path.scope), grant.grantId, grant.revision, grant.revokeEpoch, resource.kind, resource.resourceId, operation]);
-        const stored = GrantSchema.safeParse(result.rows[0]?.body);
-        requirePilot(result.rows.length === 1 && stored.success && canonicalDigest(stored.data) === canonicalDigest(grant),
-          'pilot_planning_grant');
-      } finally {
-        if (binding) await bindTenantSettings(sql, context, binding.request, binding.head, binding.deployment);
+    // Renewal revalidates pinned inputs for a committed decision without opening planning authority.
+    if (mode !== 'renewal') {
+      for (const grant of host.builderGrants) await assertControlGrant(sql, grant);
+      for (const { operation, resource, grant } of grantPins) {
+        // Review checks the pinned worker grant for liveness without using it as the Owner's caller grant.
+        await permitted('pilot_planning_grant', () => assertControlGrant(sql, grant));
+        if (sameSubject(context.principal.subject, brief.owner)) continue;
+        const binding = operation === 'evidence.export' ? tenantBinding(sql) : undefined;
+        if (operation === 'evidence.export') {
+          requirePilot(binding, 'pilot_planning_principal');
+          await bindTenantSettings(sql, context, { purpose: 'verify', action: 'export' }, binding.head, binding.deployment);
+        }
+        try {
+          const result = await sql.query('SELECT body FROM v2.policy_caller_grants($1,$2,$3,$4,$5,$6,$7)',
+            [scopeKey(path.scope), grant.grantId, grant.revision, grant.revokeEpoch, resource.kind, resource.resourceId, operation]);
+          const stored = GrantSchema.safeParse(result.rows[0]?.body);
+          requirePilot(result.rows.length === 1 && stored.success && canonicalDigest(stored.data) === canonicalDigest(grant),
+            'pilot_planning_grant');
+        } finally {
+          if (binding) await bindTenantSettings(sql, context, binding.request, binding.head, binding.deployment);
+        }
       }
     }
+    const readManifest = async (tool: ReturnType<typeof launcherTool>, selected: string) =>
+      (await sql.query(`SELECT t.digest,t.body FROM v2.tool_manifests t JOIN v2.tool_enablement e
+        USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled
+          AND t.body->>'budgetScopeId'=$4`,
+      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion, selected])).rows[0];
     const manifestPin = async (tool: ReturnType<typeof launcherTool>) => {
-      const registered = (await sql.query(`SELECT t.digest FROM v2.tool_manifests t JOIN v2.tool_enablement e
-        USING (scope_id,manifest_id,manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3 AND e.enabled`,
-      [scopeKey(path.scope), tool.manifestId, tool.manifestVersion])).rows[0]?.digest;
+      const registered = (await readManifest(tool, authorityWindowId))?.digest;
       requirePilot(typeof registered === 'string', 'pilot_planner_manifest');
+      if (windowId !== authorityWindowId) {
+        const successor = launcherTool(tool.destination, windowId);
+        const row = await readManifest(successor, windowId);
+        const body = ToolManifestSchema.safeParse(row?.body).data;
+        requirePilot(body && canonicalDigest(body) === row?.digest && body.manifestVersion === successor.manifestVersion
+          && body.rateScopeId === windowId && body.budgetScopeId === windowId
+          && canonicalDigest({ ...body, manifestVersion: tool.manifestVersion,
+            rateScopeId: authorityWindowId, budgetScopeId: authorityWindowId }) === registered, 'pilot_planner_manifest');
+      }
       return registered;
     };
-    const registered = await manifestPin(launcherTool(route.provider));
+    const registered = await manifestPin(plannerTool);
     const criticManifest = options.critic && await manifestPin(criticTool);
-    return {
-      effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: await options.effectiveConfig(), environmentId: host.environmentId,
+    return { windowId, authorityWindowId, criticModel, criticRevision, digests: {
+      effectiveConfigDigest: canonicalDigest({ registered, ...(criticManifest && { criticManifest }), config: preparedConfig ? preparedConfig.config : await options.effectiveConfig(authorityWindowId), environmentId: host.environmentId,
         brief, evidence: artifact.evidence, origin: artifact.origin, skillDigest: options.skillDigest, authorModel, criticModel }),
       grantSnapshotDigest: canonicalDigest([...host.builderGrants, ...grantPins.map(({ grant }) => grant)]),
-      budgetPolicyDigest: canonicalDigest({ ...window, starts_at: z.date().parse(window.starts_at).toISOString(),
-        ends_at: z.date().parse(window.ends_at).toISOString(), reserve: reasoningApiReserveMicros(route),
-        account: options.billingAccountId, costCenter: options.costCenterId }),
-    };
+      budgetPolicyDigest: budgetDigest(window),
+    } };
+  };
+  const resolveRenewalDigests: NonNullable<PilotPlanningServices['authority']['resolveRenewalDigests']> = async (context, requested) => {
+    requirePilot(samePlan(requested, path) && context.channel === 'cli' && sameSubject(context.principal.subject, brief.owner), 'pilot_plan_binding');
+    requirePilot(await options.enabled(), 'pilot_planning_disabled');
+    return host.principal(context).broker.run(context, ownerRead, async sql => {
+      const { digests } = await resolveDigests(context, sql, 'renewal');
+      return digests;
+    });
   };
   const resolvePlanDigests: PilotPlanningServices['authority']['resolvePlanDigests'] = async (context, requested) => {
-    requirePilot(samePlan(requested, path), 'pilot_plan_binding');
+    requirePilot(samePlan(requested, path) || host.successorPlan?.(requested), 'pilot_plan_binding');
     requirePilot(await options.enabled(), 'pilot_planning_disabled');
     const collector = collectorFor(context);
     const { broker } = host.principal(context);
+    const { digests } = await broker.run(context,
+      sameSubject(context.principal.subject, brief.owner) ? ownerRead : authRead, sql => resolveDigests(context, sql, 'planning', undefined, requested, host.successorPlan?.(requested)));
     return {
-      ...await broker.run(context, sameSubject(context.principal.subject, brief.owner) ? ownerRead : authRead,
-        sql => resolveDigests(context, sql)),
+      ...digests,
       review: { requirements, ownerQuestions, readEvidence: critiqueEvidenceReader(collector) },
     };
   };
@@ -323,7 +416,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     });
   }
 
-  function planningAuthority(request: PilotPlanRequest, manifest: PlanningAuthority['exported']): PlanningAuthority {
+  function planningAuthority(request: PilotPlanRequest, manifest: PlanningAuthority['exported'], criticModel: ReturnType<typeof planCriticModel>): PlanningAuthority {
     const { plan, task } = request.envelope;
     requirePilot(samePlan(plan.path, path) && samePlan(task.path, path) && task.baseRevision === brief.baseSha
       && task.repositoryId === brief.repositoryId && task.allowedPaths.length === 1 && task.allowedPaths[0] === brief.file
@@ -366,40 +459,58 @@ export function composePilotPlanning(host: PilotPlanningHost,
     signal.throwIfAborted();
     requirePilot(await options.enabled(), 'pilot_planning_disabled');
     const output = await exported(context, signal);
-    const authority = planningAuthority(request, output.manifest);
-    const envelopeDigest = canonicalDigest({ authority, envelope: request.envelope, brief: artifact.evidence });
+    const { successor } = request;
+    if (successor) {
+      const pinned = host.successorPlan?.(successor.path);
+      const { replan, ...planning } = successor.planning;
+      requirePilot(pinned && replan && planning.parent && planDigest(pinned) === planDigest({ ...successor, planning }),
+        'pilot_successor_envelope');
+    }
+    const { windowId, authorityWindowId, criticModel, criticRevision } = await broker.run(context, authRead,
+      sql => resolveDigests(context, sql, 'dispatch', undefined, path, successor), signal);
+    const authority = successor ? undefined : planningAuthority(request, output.manifest, criticModel);
+    const baseline = successor ?? authority!;
+    const target = successor?.path ?? path;
+    const envelopeDigest = canonicalDigest({ authority: baseline, envelope: request.envelope, brief: artifact.evidence });
     const manifestDigest = canonicalDigest(output.manifest);
-    const store = new PilotPlannerStore(broker, context, path, request.revision, envelopeDigest, manifestDigest, options.encryption, options.keyId);
-    const verifyDigests = async (sql: Sql) => {
-      const current = await resolveDigests(context, sql);
-      requirePilot(current.effectiveConfigDigest === authority.effectiveConfigDigest
-        && current.grantSnapshotDigest === authority.grantSnapshotDigest && current.budgetPolicyDigest === authority.budgetPolicyDigest,
+    const store = new PilotPlannerStore(broker, context, target, request.revision, envelopeDigest, manifestDigest, options.encryption, options.keyId);
+    let checkedConfig: { config: unknown } | undefined;
+    const checkExternal = async (signal: AbortSignal) => {
+      await requirePilotStart(() => withTimeout(() => options.enabled(), 5_000, 'pilot_planning_switch_timeout'), signal);
+      requirePilot(await withTimeout(() => successor ? host.successorCurrent?.(successor) ?? Promise.resolve(false)
+        : host.briefCurrent(), 10_000, 'pilot_brief_check_timeout'), 'sandbox_base_moved');
+      requirePilot(canonicalDigest((await exported(context, signal)).manifest) === manifestDigest, 'pilot_evidence_changed');
+      checkedConfig = { config: await withTimeout(() => options.effectiveConfig(authorityWindowId), 5_000, 'pilot_config_check_timeout') };
+    };
+    const recheck = async (sql: Sql, signal: AbortSignal, window = windowId) => {
+      signal.throwIfAborted();
+      requirePilot(window === windowId, 'pilot_planner_envelope_changed');
+      requirePilot(checkedConfig !== undefined, 'plan_authority');
+      const current = await resolveDigests(context, sql, 'dispatch', checkedConfig, path, successor);
+      requirePilot(current.windowId === windowId && current.criticRevision === criticRevision
+        && current.digests.effectiveConfigDigest === baseline.effectiveConfigDigest
+        && current.digests.grantSnapshotDigest === baseline.grantSnapshotDigest && current.digests.budgetPolicyDigest === baseline.budgetPolicyDigest,
       'plan_authority');
     };
-    const recheck = async (sql: Sql, signal: AbortSignal) => {
-      signal.throwIfAborted();
-      requirePilot(await options.enabled(), 'pilot_planning_disabled');
-      requirePilot(await host.briefCurrent(), 'sandbox_base_moved');
-      await verifyDigests(sql);
-      requirePilot(canonicalDigest((await exported(context, signal)).manifest) === manifestDigest, 'pilot_evidence_changed');
-    };
-    return { broker, gate, output, authority, store, envelopeDigest, manifestDigest, recheck };
+    return { broker, gate, output, authority, store, envelopeDigest, manifestDigest, recheck, checkExternal, windowId };
   }
 
   async function validateCandidate(context: TenantContext, request: PilotPlanRequest, candidate: PlanCandidate) {
-    requirePilotCandidate(candidate, request.envelope);
-    const { broker, store, recheck } = await prepare(context, request);
+    requirePilotCandidate(candidate, request.envelope, request.successor);
+    const { broker, store, recheck, checkExternal } = await prepare(context, request);
+    await checkExternal(request.signal);
     const head = await broker.run(context, authRead, async sql => {
       const head = await readGoalHead(sql, goalPath, host.environmentId);
-      requirePilot(head.revision === request.revision && head.scope_epoch === context.scopeEpoch
-        && head.plan_id === null && !head.admission_open && !head.workflow_fenced && !head.recovery_readback
+      const parent = request.successor?.planning.parent;
+      requirePilot(head.revision === request.revision && head.scope_epoch === (request.successor ? request.successor.scopeEpoch - 1 : context.scopeEpoch)
+        && head.plan_id === (parent?.planId ?? null) && !head.admission_open && !head.workflow_fenced && !head.recovery_readback
         && head.workflow_lineage && head.workflow_key && head.workflow_token && head.workflow_sequence === request.revision,
       'pilot_planning_fence');
-      requirePilot(await request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token),
-        'pilot_planning_fence');
       await recheck(sql, request.signal);
       return head;
     }, request.signal);
+    requirePilot(await request.workflowFence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!),
+      'pilot_planning_fence');
     await revalidateCandidateEvidence(context, candidate, evidence, collectorFor(context), request.signal);
     const settled = await store.settle();
     requirePilot(settled && settled.fenceDigest === canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
@@ -407,59 +518,76 @@ export function composePilotPlanning(host: PilotPlanningHost,
     return { head, author: await store.author(candidate.digest, settled, false) };
   }
 
+  async function executionReadiness(goal: GoalPath, plan: PlanVersion, approval: Approval, committed: boolean) {
+    if (!sameGoal(path, goal) || (!samePlan(path, plan.path) && !host.successorPlan?.(plan.path)) || !samePlan(plan.path, approval.path)
+        || approval.decision !== 'approve' || approval.planDigest !== planDigest(plan)
+        || approval.scopeEpoch !== plan.scopeEpoch || approval.planRevision !== plan.revision
+        || approval.taskId !== null || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
+        || approval.grantSnapshotDigest !== plan.grantSnapshotDigest || !sameSubject(approval.owner, brief.owner)) return 'blocked';
+    // Finish before the outer command's authority timeout so a missing route can be recorded as a Run requirement.
+    return withTimeout(async () => {
+      if (!await options.enabled() || (committed && !await host.approvalCurrent(approval))) return 'blocked' as const;
+      return await options.executionReady?.(plan) ?? 'blocked';
+    }, 4_000, 'pilot_execution_readiness_timeout').catch(() => 'blocked' as const);
+  }
+
   let verifyPublication: ((signal: AbortSignal) => Promise<void>) | undefined;
   const services: PilotPlanningServices = {
     ...(options.critic && { async beforePublish(request: PilotPlanRequest) {
       requirePilot(verifyPublication, 'plan_critique');
       await verifyPublication(request.signal);
-      await requirePilotStart(() => options.enabled(), request.deadline ?? Infinity, request.signal);
+      await requirePilotStart(() => options.enabled(), request.signal);
     } }),
     intake,
     authority: {
-      resolvePlanDigests,
-      async reviewExecution(goal, plan, approval) {
-        if (!sameGoal(path, goal) || !samePlan(path, plan.path) || !samePlan(path, approval.path)
-            || approval.decision !== 'approve' || approval.planDigest !== planDigest(plan)
-            || approval.scopeEpoch !== plan.scopeEpoch || approval.planRevision !== plan.revision
-            || approval.taskId !== null || approval.effectiveConfigDigest !== plan.effectiveConfigDigest
-            || approval.grantSnapshotDigest !== plan.grantSnapshotDigest || !sameSubject(approval.owner, brief.owner)
-            || !await options.enabled() || !await host.approvalCurrent(approval)) return 'blocked';
-        return options.executionReady?.(goal) ?? 'blocked';
-      },
+      resolvePlanDigests, resolveRenewalDigests,
+      reviewExecution: (goal, plan, approval) => executionReadiness(goal, plan, approval, true),
+      reviewExecutionAtDecision: (goal, plan, approval) => executionReadiness(goal, plan, approval, false),
     },
     async planCandidate(context, request) {
       return planningOperation(async () => {
-        const { broker, gate, authority, store, output, envelopeDigest, manifestDigest, recheck } = await prepare(context, request);
+        const { broker, gate, authority, store, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
+        const { successor } = request;
+        const target = successor?.path ?? path;
         await store.pinEnvelope();
         let settled = await store.settle();
         if (!settled) {
           const api = await prepareTurn();
-          const invocationId = canonicalDigest({ path, kind: 'pilot-planner' });
+          const invocationId = canonicalDigest({ path: target, kind: 'pilot-planner', ...(successor && { revision: request.revision }) });
           const invocation: UsageInvocation = {
             version: 1, invocationId, scope: path.scope, costCenterId: options.costCenterId, brainId: null, issueId: '331',
-            work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId }, agentRole: 'synthesis', phase: 'plan',
+            work: { kind: 'planning', planningWorkId: target.planId, goalId: path.goalId }, agentRole: 'synthesis', phase: 'plan',
             traceId: invocationId, correlationId: invocationId, requested: authorModel, route: 'api',
             billingAccountId: options.billingAccountId, reservedAt: new Date().toISOString(),
           };
-          const text = prompt(authority, request, output.items);
+          const text = successor
+            ? 'Evaluate the proposed successor for the material change and return the complete replacement plan as JSON. Cite only the supplied evidence.\n'
+              + canonicalize(1, { plan: successor, source: Buffer.from(output.items[0]!.bytes).toString('utf8') })
+            : prompt(authority!, request, output.items);
           requirePilot(Buffer.byteLength(text) <= MAX_PROMPT_BYTES, 'context_prompt_too_large');
-          const result = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path,
+          const { invocation: granted, result } = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path: target,
             taskId: request.envelope.task.path.taskId, revision: request.revision, envelopeDigest, manifestDigest, invocation,
-            window: options.window, signal: request.signal, recheck,
-            beforeStart: () => requirePilotStart(() => options.enabled(), request.deadline ?? Infinity, request.signal),
+            window: windowId, signal: request.signal, recheck,
+            ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
+            beforeStart: checkExternal,
             check: async head => Boolean(head.workflow_key
               && head.workflow_lineage && head.workflow_token && await request.workflowFence(head.workflow_key,
                 head.workflow_lineage, head.workflow_sequence, head.workflow_token)) },
-            api, text, signal => requirePilotStart(() => options.enabled(), request.deadline ?? Infinity, signal));
-          await store.observe(invocation, { output: result.proposal === undefined ? null : z.json().parse(result.proposal),
+            api, text, signal => requirePilotStart(() => options.enabled(), signal));
+          await store.observe(granted, { output: result.proposal === undefined ? null : z.json().parse(result.proposal),
             receipt: result.receipt, ...(result.billedUsd !== undefined && { billedUsd: result.billedUsd }) });
           settled = await store.settle();
         }
         request.signal.throwIfAborted();
         requirePilot(settled?.usage.outcome === 'succeeded', 'pilot_planner_author_unavailable');
-        const { candidate } = await assembleCandidates(context, authority, parsePilotDraft(settled.output),
-          collectorFor(context), request.signal);
-        requirePilotCandidate(candidate, request.envelope);
+        let candidate: PlanCandidate;
+        if (successor) {
+          const plan = PlanVersionSchema.parse(settled.output);
+          candidate = { plan, digest: planDigest(plan), canonicalBytes: planBytes(plan) };
+        } else {
+          ({ candidate } = await assembleCandidates(context, authority!, parsePilotDraft(settled.output), collectorFor(context), request.signal));
+        }
+        requirePilotCandidate(candidate, request.envelope, successor);
         await store.author(candidate.digest, settled, true);
         return candidate;
       });
@@ -473,32 +601,38 @@ export function composePilotPlanning(host: PilotPlanningHost,
       async authority(context, candidate, request) {
         const { head } = await validateCandidate(context, request, candidate);
         const { broker } = host.principal(context);
-        const digests = await broker.run(context, authRead, sql => resolveDigests(context, sql), request.signal);
+        const { digests, criticRevision } = await broker.run(context, authRead,
+          sql => resolveDigests(context, sql, 'planning', undefined, path, request.successor), request.signal);
         const policy = { effectiveConfigDigest: digests.effectiveConfigDigest, ownerEnabledCompact: false,
-          infrastructure: false, securitySensitive: false, skillDigest: options.skillDigest };
+          infrastructure: false, securitySensitive: false, skillDigest: options.skillDigest,
+          ...(criticRevision > 0 && { routeRevision: criticRevision }) };
         if (options.critic) {
-          const { broker, gate, output, envelopeDigest, manifestDigest, recheck } = await prepare(context, request);
-          const store = new PilotCriticStore(broker, context, path, request.revision, candidate.digest, options.encryption, options.keyId);
-          const deadline = await store.pin(envelopeDigest, manifestDigest);
+          const { broker, gate, output, envelopeDigest, manifestDigest, recheck, checkExternal, windowId } = await prepare(context, request);
+          const { successor } = request;
+          const target = successor?.path ?? path;
+          const store = new PilotCriticStore(broker, context, target, request.revision, candidate.digest, options.encryption, options.keyId,
+            host.criticReadback, planCriticModel(candidate.plan));
+          await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({
-            path, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
-            revision: request.revision, envelopeDigest, manifestDigest, window: options.window, recheck,
-            check: async current => current.revision === request.revision && current.workflow_phase === 'intake'
+            path: target, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
+            revision: request.revision, envelopeDigest, manifestDigest, window: windowId, recheck, beforeStart: checkExternal,
+            ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
+            check: async current => current.revision === request.revision && current.workflow_phase === (successor ? 'replanning' : 'intake')
               && Boolean(current.workflow_key && current.workflow_lineage && current.workflow_token
               && await request.workflowFence(current.workflow_key, current.workflow_lineage,
                 current.workflow_sequence, current.workflow_token)),
-            store, planDigest: candidate.digest, deadline: Math.min(deadline, request.deadline ?? Infinity), evidence: output.items,
+            store, planDigest: candidate.digest, evidence: output.items,
+            requests: critiqueRequests(candidate.plan, policy, requirements, evidence, manifestDigest),
             environmentId: host.environmentId, objective: 'Write one G5 proof file',
             costCenterId: options.costCenterId, billingAccountId: options.billingAccountId, options: options.critic,
           });
           services.critique!.dispatch = dispatch;
-          verifyPublication = signal => dispatch.verify(
-            critiqueRequests(candidate.plan, policy, requirements, evidence, manifestDigest), signal);
+          verifyPublication = signal => dispatch.verify(signal);
         }
 
         return {
           live: { version: 1, plan: candidate.plan, owner: brief.owner, revision: head.revision,
-            membershipEpoch: context.scopeEpoch, scopeEpoch: head.scope_epoch, ...digests },
+            membershipEpoch: context.scopeEpoch, scopeEpoch: request.successor?.scopeEpoch ?? head.scope_epoch, ...digests },
           policy,
           requirements, evidence,
           async readAuthor(reader, exact, signal) {

@@ -16,7 +16,7 @@ import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/dige
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { AgentExecutionSchema, ApprovalSchema, EventSchema, LeaseSchema } from '../../src/contracts/domain.ts';
 import { transitionExecution } from '../../src/contracts/transitions.ts';
-import { configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
+import { builderUsageResource, configureExecution, createExecutionBinding } from '../../src/execution/adapter.ts';
 import type { ExecutionDeployment } from '../../src/execution/adapter.ts';
 import { submitExecution } from '../../src/execution/index.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
@@ -33,7 +33,7 @@ import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { ConnectionBroker, migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, migrate, migrationsFrom, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { Scheduler } from '../../src/scheduler/claim.ts';
 import { authenticate, gogo, grant, grantAuthority, grantRef, hash, model, organization, owner, ownerGrant, planAuthority, productB, run as fixtureRun, start, task, worker, workspace } from '../contracts/fixtures.ts';
@@ -43,6 +43,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
@@ -87,7 +88,14 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
   ...schedulerGateVariants] as const;
 export type G5EntryVariant = typeof g5EntryVariants[number];
 
+export function assertMigrationUpgrade(before: readonly Record<string, unknown>[], upgraded: readonly Record<string, unknown>[],
+  expected: readonly string[]) {
+  assert.deepEqual(upgraded.slice(0, before.length), before);
+  assert.deepEqual(upgraded.slice(before.length).map(row => row.name), expected);
+}
+
 export function g5EntryMigrationCut(variant: G5EntryVariant) {
+  if (['publish', 'interrupted_cleanup', 'expired_publish'].includes(variant)) return '0069_scheduler_claim_successions.sql';
   if (variant === 'completion_readback_upgrade') return '0059_scheduler_claim_completion.sql';
   if (variant === 'legacy_claim_upgrade') return '0054_g5_worker_key_pin.sql';
   if (variant === 'abandoned_claim_upgrade' || Object.hasOwn(claimUpgradeDispositions, variant)) {
@@ -105,6 +113,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const leaseBeforeReplan = variant === 'lease_before_material_replan';
   const upgradeVariant = claimUpgradeVariants.find(candidate => candidate === variant);
   const stopAuthorityKey = randomBytes(32);
+  const verifierCredentials = { privateKey: generateKeyPairSync('ed25519').privateKey,
+    policyVersion: fixtureDeployment.rolePolicy.policyId };
   const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
   const readbackUpgrade = variant === 'completion_readback_upgrade';
@@ -187,11 +197,53 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: run.goalId } }, 'g5-control-grant');
   const usageGrant = grant(worker, { version: 1, capabilityId: 'g5-goal-usage', purpose: 'metering', action: 'append',
     exportAllowed: false, resource: { scope: gogo, kind: 'usage', resourceId: run.goalId } }, 'g5-usage-grant');
+  const usagePath = { scope: run.scope, goalId: run.goalId };
+  const usageBinding = { path: usagePath, billingAccountId: 'fixture-codex', costCenterId: 'fixture-builder',
+    grant: grantRef('g5-builder-usage-grant') };
+  const builderUsageGrant = grant(worker, { version: 1, capabilityId: 'g5-builder-usage', purpose: 'metering', action: 'append',
+    exportAllowed: false, resource: builderUsageResource(usagePath, usageBinding.billingAccountId, usageBinding.costCenterId) },
+  usageBinding.grant.grantId);
   const policyVersion = cliReadback ? fixtureDeployment.rolePolicy.policyId : ownerGrant.policyVersion;
   const seedWorker = authenticate('worker');
   const seedOwner = authenticate('owner');
   const scope = scopeKey(gogo);
   const history = () => withConnection(admin, sql => sql.query('SELECT ordinal,name,digest FROM public.v2_migration_history ORDER BY ordinal'));
+  // These upgrade cases need the historical publication/readback schema and the real current
+  // builder writer. Install only its independent DDL. Keep its constraints active while the
+  // normal migrator later installs the canonical objects and records their migration history.
+  const legacyPublish = g5EntryMigrationCut(variant) === '0069_scheduler_claim_successions.sql';
+  if (legacyPublish || readbackUpgrade) {
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      for (const file of ['0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql']) {
+        await sql.query(await readFile(new URL('../../migrations/' + file, import.meta.url), 'utf8'));
+      }
+      await sql.query(await readFile(new URL('../../migrations/0079_g5_verification_receipts.sql', import.meta.url), 'utf8'));
+      const verification = await readFile(new URL('../../migrations/0081_g5_publish_verification.sql', import.meta.url), 'utf8');
+      await sql.query(verification.split('CREATE OR REPLACE FUNCTION v2.write_g5_publish_effect')[0]!);
+      await sql.query(`ALTER INDEX v2.one_policy_allow_per_usage_record RENAME TO fixture_usage_record_allow;
+        ALTER TABLE v2.policy_decisions RENAME COLUMN usage_record_id TO fixture_usage_record_id;
+        ALTER TABLE v2.policy_decisions RENAME CONSTRAINT builder_usage_record_link TO fixture_usage_record_link`);
+    }));
+  }
+  const upgradeMeteredFixture = async () => {
+    const usage = () => withConnection(admin, sql => sql.query(`SELECT kind,body FROM v2.usage_ledger
+      WHERE scope_id=$1 AND invocation_id=$2 ORDER BY kind`, [scope, request.invocationId]));
+    const before = (await usage()).rows;
+    assert.deepEqual(before.map(row => row.kind), ['reservation', 'settlement']);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`DROP FUNCTION v2.g5_publish_verified(text,v2.id,v2.id,v2.id,v2.id,v2.digest,text);
+        DROP TABLE v2.g5_verification_receipts`);
+    }));
+    await migrate(admin);
+    await withConnection(admin, client => transaction(client, async sql => {
+      await sql.query('SET LOCAL ROLE v2_owner');
+      await sql.query(`DROP INDEX v2.fixture_usage_record_allow;
+        ALTER TABLE v2.policy_decisions DROP COLUMN fixture_usage_record_id`);
+    }));
+    assert.deepEqual((await usage()).rows, before);
+  };
   const savedClaims = () => withConnection(admin, sql => sql.query(
     'SELECT * FROM v2.scheduler_claims WHERE scope_id=$1 ORDER BY request_id', [scope]));
   async function verifyClaimUpgrade(dispositions: string[]) {
@@ -225,18 +277,30 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.equal(latest.at(-1)?.name, '0062_pilot_critic_turns.sql');
     await migrate(admin, undefined, 'recovery/062');
     await migrate(admin, undefined, 'recovery/063');
-    const bound = (await history()).rows;
-    assert.deepEqual(bound.slice(0, -1), latest);
-    assert.equal(bound.at(-1)?.name, '0063_pilot_telegram_binding.sql');
+    const currentHead = (await history()).rows;
+    assert.deepEqual(currentHead.slice(0, -1), latest);
+    assert.equal(currentHead.at(-1)?.name, '0063_g5_planning_window_readback.sql');
+    await migrate(admin, undefined, 'recovery/063');
+    assert.deepEqual((await history()).rows, currentHead);
+    await migrate(admin, undefined, 'recovery/064');
+    const withRequestIdentity = (await history()).rows;
+    assert.deepEqual(withRequestIdentity.slice(0, -1), currentHead);
+    assert.equal(withRequestIdentity.at(-1)?.name, '0064_request_identity.sql');
+    await migrate(admin, undefined, 'recovery/064');
+    assert.deepEqual((await history()).rows, withRequestIdentity);
     await migrate(admin);
-    assert.deepEqual((await history()).rows, bound);
+    const currentHistory = (await history()).rows;
+    assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
+    assert.equal(currentHistory.at(-1)?.name, '0091_pilot_telegram_binding.sql');
+    await migrate(admin);
+    assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));
     assert.deepEqual((await withConnection(admin, sql => sql.query('SELECT is_open FROM v2.recovery_gate'))).rows,
       [{ is_open: false }]);
   }
   if (leaseBeforeReplan) {
-    assert.deepEqual((await history()).rows.slice(-5).map(row => row.name),
-      ['0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_pilot_telegram_binding.sql']);
+    assert.deepEqual((await history()).rows.slice(-migrationsFrom('0059_scheduler_claim_completion.sql').length).map(row => row.name),
+      [...migrationsFrom('0059_scheduler_claim_completion.sql')]);
   }
   const keys = [scope, run.goalId, run.planId];
   const lineage = 'e4afe06a-cc55-4edb-9a74-908bf1eab890';
@@ -260,10 +324,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       [worker, 'service', ['command', 'dispatch', 'execution']]] as const) {
       await sql.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$3,$4,3,$5,$6)`, [scope, subject.principalId, subject.actorId, role,
-        role === 'service' && (replanBeforeLease || leaseBeforeReplan) ? [...purposes, 'planning']
-          : usageLag && role === 'service' ? [...purposes, 'metering'] : cliReadback && role === 'service' ? [...purposes, 'jobs'] : purposes,
-        usageLag && role === 'service' ? ['command', 'dispatch', 'finance']
-          : cliReadback && role === 'service' ? ['command', 'dispatch', 'jobs'] : ['command', 'dispatch']]);
+        role === 'service' ? [...purposes, 'metering', ...(replanBeforeLease || leaseBeforeReplan ? ['planning'] : []),
+          ...(cliReadback ? ['jobs'] : [])] : purposes,
+        role === 'service' ? ['command', 'dispatch', 'finance', ...(cliReadback ? ['jobs'] : [])] : ['command', 'dispatch']]);
     }
     await sql.query('UPDATE v2.recovery_gate SET is_open=true, watermark=$1, head=$2', [genesis.sequence, genesis.hash]);
     await sql.query('INSERT INTO v2.goals(scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
@@ -306,6 +369,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.ok(controlGrant.kind === 'direct');
       await storeGrant(sql, { ...controlGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     }
+    assert.equal(builderUsageGrant.kind, 'direct');
+    await storeGrant(sql, { ...builderUsageGrant, policyVersion, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
     if (usageLag) {
       assert.ok(usageGrant.kind === 'direct');
       await storeGrant(sql, { ...usageGrant, expiresAt: '2999-01-01T00:00:00Z' }, seedOwner);
@@ -370,7 +435,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
     allowedPathsDigest: workspaceSpec.allowedPathsDigest });
   if (subprocess) {
-    assert.ok(appUri);
+    assert.ok(appUri && adminUri);
     const state = join(root, 'private');
     const save = (name: string, data: string | Buffer) => {
       const path = join(state, name);
@@ -406,6 +471,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const ledgerPath = join(state, 'publish.sqlite');
     const inventoryRoot = folder(join(state, 'inventory'));
     const env = { G5_TEST_ROOT: root, G5_TEST_TREE: tree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: input,
+      G5_TEST_VERIFICATION_DB_FILE: save('fixture-verification.dsn', adminUri),
+      G5_TEST_VERIFICATION_CREDENTIALS: save('fixture-verification.json', JSON.stringify({
+        ...verifierCredentials, privateKey: verifierCredentials.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      })),
       G5_TEST_UNSAFE_DIFF: variant === 'host_preload_unsafe_diff' ? '1' : '',
       G5_TEST_PROBE_UNAVAILABLE: '',
       G5_TEST_PROBE_LOST: variant === 'host_preload_probe_lost' ? '1' : '',
@@ -415,6 +484,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_PG_CONFIG_PATH: save('pg.json', JSON.stringify({ url: appUri })),
       G5_JOURNAL_ROOT: journalRoot, G5_JOURNAL_WITNESS: journalWitness, G5_JOURNAL_KEY: save('journal.key', journalKey),
       G5_STOP_AUTHORITY_KEY: save('stop-authority.key', stopAuthorityKey),
+      G5_USAGE_BINDING_PATH: save('usage.json', JSON.stringify(usageBinding)),
       G5_WORKER_PROOF: save('worker.json', JSON.stringify({ claims, signature })),
       G5_WORKER_PUBLIC_KEY: save('worker.pub', publicKey.export({ format: 'pem', type: 'spki' })),
       G5_INVENTORY_ROOT: inventoryRoot, G5_ARTIFACT_ROOT: folder(join(state, 'artifacts')),
@@ -630,11 +700,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const { rows: claims057 } = await savedClaims();
     await migrate(admin);
     const { rows: upgraded } = await history();
-    assert.deepEqual(upgraded.slice(0, -6), history057);
-    assert.deepEqual(upgraded.slice(-6).map(row => row.name), [
-      '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql',
-      '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_pilot_telegram_binding.sql',
-    ]);
+    assertMigrationUpgrade(history057, upgraded, migrationsFrom('0058_scheduler_claim_supersession.sql'));
     assert.deepEqual((await savedClaims()).rows, claims057.map(row => ({ ...row, completion: null })));
     await migrate(admin);
     assert.deepEqual((await history()).rows, upgraded);
@@ -654,6 +720,14 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       sql.query('SELECT v2.reassign_scheduler_claim($1,$2,$3,$4,$5,$6,$7,$8,$9) AS replaced',
         [...keys, leasedPath.taskId, legacy.planDigest, legacy.scopeEpoch, legacy.approvalId, leasedRequestId, 'cannot-replace']));
     assert.deepEqual(legacyFence, [{ replaced: false }]);
+    const { scope: leaseScope, goalId, planId, taskId } = leasedPath;
+    assert.deepEqual(await scheduler.resume(context, {
+      path: { scope: leaseScope, goalId, planId, taskId }, planDigest: legacy.planDigest, scopeEpoch: legacy.scopeEpoch,
+      predecessorRequestId: leasedRequestId, checkpointDigest: canonicalDigest(legacy),
+      expectedGeneration: 0, commandId: 'resume-after-released-lease',
+    }), { status: 'reconcile_required' });
+    assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.scheduler_claim_successions WHERE scope_id=$1',
+      [scope]))).rowCount, 0);
     assert.deepEqual((await savedClaims()).rows.filter(row => row.request_id === legacy.requestId),
       original.map(row => ({ ...row, expires_at: null, disposition: 'active',
       run_id: null, attempt_id: null, session_id: null, lease_id: null, lease_epoch: null, worktree_id: null,
@@ -895,7 +969,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const executionDeployment: ExecutionDeployment = { pool: executionPool, policy: fixtureDeployment, journal, credentials, verify, subject: worker,
     request, workspace: workspaceSpec, queueId: binding.queueId, agentId: 'g5-codex', agentGrant: {
       grantId: agentGrant.grantId, revision: agentGrant.revision, revokeEpoch: agentGrant.revokeEpoch },
-    approvalGrantPolicyVersion: policyVersion,
+    approvalGrantPolicyVersion: policyVersion, usageBinding,
     prompt: cliReadback ? 'Write exactly ' + JSON.stringify(runId) + ' followed by a newline to g5-proof.txt. Do not modify other files.'
       : 'Update the approved README.md', timeoutMs: 60_000,
     inventoryRoot, artifactRoot, stopAuthorityKey: variant === 'stop_authority_mismatch' ? randomBytes(32) : stopAuthorityKey,
@@ -967,7 +1041,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
             if (variant === 'expired_before_push' || variant === 'expired_before_pull' && pushes === 1) {
               leaseExpiredAtWrite = true;
             }
-            return Promise.resolve(baseSha);
+            return seedPublishVerification(admin, request, verifierCredentials).then(() => baseSha);
           }
           if (branch && variant === 'moved_head' && ++headReadsAfterPush > 1) return Promise.resolve('e'.repeat(40));
           return Promise.resolve(branch);
@@ -1413,10 +1487,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         assert.deepEqual(after.slice(0, -1), before);
         assert.equal(after.at(-1)?.name, '0060_g5_readback_authority.sql');
         await migrate(admin, undefined, 'recovery/060');
-        await migrate(admin);
+        await upgradeMeteredFixture();
         const upgraded = (await history()).rows;
-        assert.deepEqual(upgraded.slice(0, -3), after);
-        assert.deepEqual(upgraded.slice(-3).map(row => row.name), ['0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_pilot_telegram_binding.sql']);
+        assertMigrationUpgrade(after, upgraded, migrationsFrom('0061_pilot_planner_turns.sql'));
         assert.deepEqual((await savedClaims()).rows, completed.rows);
         assert.deepEqual((await states()).rows, execution.rows);
         assert.deepEqual(execution.rows, [{ disposition: 'succeeded', state: 'succeeded' }]);
@@ -1767,6 +1840,13 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   }
   if (variant === 'moved_head') {
     await assert.rejects(first, /publish_readback_conflict/);
+    // A non-Goal write key still binds both deliveries to the Goal workflow before remote readback.
+    assert.notEqual(write.key, run.goalId);
+    const deliveries = await withConnection(admin, sql => sql.query(`SELECT d.effect_kind,
+      d.logical_run_id = 'goal-' || h.workflow_key AS goal_bound
+      FROM v2.g5_publish_effect_deliveries d JOIN v2.goal_heads h USING (scope_id,goal_id)
+      WHERE d.scope_id=$1 AND d.attempt_id=$2 ORDER BY d.effect_kind`, [scope, request.attemptId]));
+    assert.deepEqual(deliveries.rows, [{ effect_kind: 'pull', goal_bound: true }, { effect_kind: 'push', goal_bound: true }]);
     assert.deepEqual({ delivered, pushes, creates }, { delivered: 1, pushes: 1, creates: 0 });
     return;
   }
@@ -1782,6 +1862,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(await first, { status: 'blocked', reason: 'publish_recovery_required' });
   }
 
+  // Replay the committed legacy dispatch with the current schema and no logical effect marker.
+  await upgradeMeteredFixture();
   if (variant === 'expired_publish') await expire();
   const result = await submitExecution(request);
   if (variant === 'expired_publish') {

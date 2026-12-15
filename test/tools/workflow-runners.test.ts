@@ -46,11 +46,14 @@ const expected: Record<string, Record<string, unknown>> = {
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
   'guest-kvm-probe.yml': { refuse: blacksmith, probe: blacksmith },
+  'integration-one.yml': { run: blacksmith },
   'trusted-admission-controller.yml': { request: adminControl },
   'trusted-admission-e2e.yml': { 'timeout-canary': adminControl, observe: adminControl },
   'trusted-admission-executor.yml': { plan: adminControl, suite: blacksmith, collect: adminControl },
+  'trusted-admission-master-signal.yml': { signal: githubHosted },
   'trusted-admission-observe.yml': { verify: adminControl },
   'trusted-admission-publish.yml': { publish: githubHosted, 'report-sweep-failure': githubHosted },
+  'trusted-admission-watchdog.yml': { recover: githubHosted },
 };
 
 const directory = new URL('../../.github/workflows/', import.meta.url);

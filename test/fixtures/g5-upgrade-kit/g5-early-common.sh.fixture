@@ -1,0 +1,31 @@
+#!/bin/bash
+# shellcheck disable=SC2034
+# Shared by the early acceptance scripts. docs/g5-mac-mini-checklist.md:99-111.
+set +x
+set -euo pipefail
+umask 077
+trap 'printf "BLOCKED %s dòng %d (exit %d)\n" "${0##*/}" "$LINENO" "$?" >&2' ERR
+sha=41fad88c0a067eec551741dfa8ae845dcd30623e
+owner_release=/Users/maxnguyen/MyWorks/GoGo/dev-worktrees-v2-release-${sha:0:7}
+kit=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+root=/Users/gogo-runtime/g5
+repo=/Users/gogo-runtime/GoGo-Agentic-v2
+die() { echo "BLOCKED $*" >&2; exit 1; }
+release() {
+  cd "$1" || die "Thiếu release checkout"
+  local head changes
+  head=$(git -c safe.directory="$PWD" rev-parse HEAD) || die "Không đọc được HEAD"
+  changes=$(git -c safe.directory="$PWD" status --porcelain --untracked-files=normal) || die "Không đọc được trạng thái checkout"
+  [[ $head == "$sha" && -z $changes ]] || die "Kiểm tra SHA và checkout sạch"
+  [[ $(node -p 'process.versions.node') == 22.22.2 ]] || die "Cần Node 22.22.2"
+  node --import tsx -e '' || die "Thiếu dependency từ package-lock.json"
+}
+runtime_login() {
+  [[ $(id -un):$HOME == gogo-runtime:/Users/gogo-runtime ]] || die "Chạy trong login shell của gogo-runtime"
+  export PATH="$HOME/.local/node-v22.22.2-darwin-arm64/bin:/opt/homebrew/opt/libpq/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  unset NODE_OPTIONS DOCKER_HOST DOCKER_CONTEXT
+}
+runtime() {
+  runtime_login
+  release "${G5_TRUSTED_RELEASE:-$repo}"
+}

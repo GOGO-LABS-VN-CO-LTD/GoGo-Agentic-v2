@@ -1,16 +1,16 @@
 import { transitionGoal } from '../contracts/transitions.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { ApprovalSchema, EventSchema } from '../contracts/domain.ts';
+import { ApprovalSchema, EventSchema, GoalStateSchema } from '../contracts/domain.ts';
 import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, GoalPathSchema } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
-import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intakeCancelled, lockGoal, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
+import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intakeCancelled, lockGoal, requestGoalClosed, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
-import { REASONING_RECONCILIATION_REQUIRED } from './workflows/protocol.ts';
+import { REASONING_RECONCILIATION_REQUIRED, terminal } from './workflows/protocol.ts';
 import type { Anchor, BlockReason, ClaimInspection, ControlActivities, Cursor, GoalRef, HoldOutcome, Incident, NoticeReceipt, OrderedOutcome, Poll, ReasoningActivities, ReasoningAnchor, Step, Turn, WaitRef, WorkflowBlock } from './workflows/protocol.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
 
@@ -113,8 +113,11 @@ export class GoalOrder {
       const keys = [...goalKey(path), pending.sequence];
       await sql.query(`INSERT INTO v2.workflow_steps (scope_id,goal_id,sequence,lineage,token,fingerprint,phase,wait,approval_requested)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [...keys, ref.lineage, token, pending.fingerprint, phase, step.wait, step.admission]);
-      await sql.query(`UPDATE v2.goal_heads SET workflow_sequence=$3,workflow_token=$4,workflow_phase=$5,workflow_wait=$6,workflow_approval_requested=$7
-        WHERE scope_id=$1 AND goal_id=$2`, [...keys, token, phase, step.wait, step.admission]);
+      const preplanClosed = Boolean(head.preplan_close_digest) && phase === 'cancelled' && pending.control.kind === 'finish_cancel';
+      await sql.query(`UPDATE v2.goal_heads SET workflow_sequence=$3,workflow_token=$4,workflow_phase=$5,workflow_wait=$6,workflow_approval_requested=$7,
+        workflow_terminal_pending=workflow_terminal_pending AND NOT $8,workflow_needs_reconciliation=workflow_needs_reconciliation AND NOT $8,
+        workflow_wake_sequence=CASE WHEN $8 THEN GREATEST(workflow_wake_sequence,$3::v2.counter) ELSE workflow_wake_sequence END
+        WHERE scope_id=$1 AND goal_id=$2`, [...keys, token, phase, step.wait, step.admission, preplanClosed]);
       return { kind: 'ok', cursor };
     }, () => ({ kind: 'fenced' }));
   }
@@ -185,6 +188,7 @@ export class GoalOrder {
         }, () => ({ kind: 'integrity_failure' }));
       }
       if (operation === 'admit') {
+        if (error.message === 'workflow_approval_grant_expired') return { kind: 'authorization_expired' };
         if (error.message === 'review_execution_blocked') return { kind: 'awaiting_authorization' };
         if (error.message === 'evidence_denied') return { kind: 'disposition_required', reason: 'GOAL_AUTHORITY_REVOKED' };
         if (planReviewErrors.has(error.message)) return { kind: 'disposition_required', reason: 'GOAL_PLAN_REVIEW_REQUIRED' };
@@ -226,6 +230,12 @@ export class GoalOrder {
       if (head.workflow_fenced && head.workflow_block && head.workflow_block.id !== incident.id && head.workflow_resume_sequence == null
           && incident.mode !== 'cancellation' && incident.mode !== 'restore') return 'conflict';
       if (head.workflow_fenced && !head.workflow_block && incident.mode !== 'restore') return 'conflict';
+      // The Owner may have committed a command after ordered admission observed
+      // expiry. Read the locked head before installing a new authorization fence.
+      if (incident.reason === 'GOAL_AUTHORIZATION_EXPIRED' && incident.operation === 'admit'
+          && !head.workflow_fenced && !head.recovery_readback && head.sequence > head.workflow_sequence) {
+        return { kind: 'advanced', sequence: head.sequence };
+      }
       const block = recoveryBlock(incident);
       const previous = head.workflow_block;
       const adopting = incident.legacyReceipt && previous?.id === incident.id && previous.generation === undefined;
@@ -260,16 +270,33 @@ export class GoalOrder {
     return this.#run<number | null | 'conflict'>(ref, async (sql, path, head) => {
       if (head.workflow_lineage !== ref.lineage || incident.id !== head.workflow_block?.id
           || head.recovery_generation !== incident.generation || incident.mode === 'restore' || head.workflow_block.inspectRequired) return 'conflict';
-      const sequence = head.workflow_resume_sequence;
+      let sequence = head.workflow_resume_sequence;
+      // A previously deployed worker could commit abandon without its readback pointer.
+      if (sequence == null && incident.mode === 'readback' && head.recovery_readback === incident.id && head.workflow_terminal_pending) {
+        const receipt = await workflowBlockRecorded(sql, path, head.workflow_block);
+        if (receipt) {
+          const { rows } = await sql.query(`SELECT sequence FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+            AND sequence>$3 AND workflow_control->>'kind'='abandon' ORDER BY sequence LIMIT 1`,
+          [...goalKey(path), receipt.sequence]);
+          if (rows[0]) sequence = Number(rows[0].sequence);
+        }
+      }
       if (sequence == null) return null;
       const row = (await sql.query(`SELECT workflow_control FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND sequence=$3`,
         [...goalKey(path), sequence])).rows[0];
       const result = LifecycleRecordSchema.safeParse(row?.workflow_control);
-      if (!result.success || !((result.data.kind === 'resume_blocked' && result.data.blockId === incident.id)
-          || ((result.data.kind === 'resume' || result.data.kind === 'finish_cancel') && incident.mode === 'readback'))) return 'conflict';
+      if (!result.success) return 'conflict';
+      const disposition = result.data;
+      const authorizationWait = incident.reason === 'GOAL_AUTHORIZATION_EXPIRED';
+      const matchesResume = disposition.kind === 'resume_blocked' && disposition.blockId === incident.id
+        && (!authorizationWait || disposition.expectedGeneration === incident.generation);
+      const matchesReadback = incident.mode === 'readback'
+        && (disposition.kind === 'resume' || disposition.kind === 'resume_admission'
+          || disposition.kind === 'finish_cancel' || disposition.kind === 'abandon');
+      if (!(matchesResume || matchesReadback || (authorizationWait && disposition.kind === 'cancel'))) return 'conflict';
       if (head.workflow_fenced || head.recovery_readback) {
-        await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=false,recovery_readback=NULL
-          WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path)]);
+        await sql.query(`UPDATE v2.goal_heads SET workflow_fenced=false,recovery_readback=NULL,workflow_resume_sequence=$3
+          WHERE scope_id=$1 AND goal_id=$2`, [...goalKey(path), sequence]);
       }
       return sequence;
     }, () => 'conflict', 'metadata');
@@ -461,7 +488,7 @@ function recoveryBlock(incident: Incident): WorkflowBlock {
 
 // Resolves a persisted Goal, including pre-migration rows. The environment is
 // taken from the DB and checked against the calling composition root.
-export async function bindGoal(broker: ConnectionBroker, context: TenantContext, path: GoalPath, environmentId: string) {
+export async function bindGoal(broker: ConnectionBroker, context: TenantContext, path: GoalPath, environmentId: string, explicitRequest = false) {
   return broker.run(context, request, async sql => {
     const head = await lockGoal(sql, path, 'metadata');
     const row = (await sql.query('SELECT body->>\'environmentId\' AS environment FROM v2.goals WHERE scope_id=$1 AND goal_id=$2',
@@ -469,9 +496,11 @@ export async function bindGoal(broker: ConnectionBroker, context: TenantContext,
     if (row?.environment !== environmentId) return deny('workflow_environment_mismatch');
     const goal = workflowKey(environmentId, path);
     if (head.workflow_key && head.workflow_key !== goal) return deny('workflow_identity_mismatch');
+    if (explicitRequest && await requestGoalClosed(sql, path, head)) return 'closed' as const;
     if (head.intake_digest) return undefined;
-    if (intakeCancelled(head)) return 'closed' as const;
+    if (intakeCancelled(head) || (head.workflow_phase && terminal(GoalStateSchema.parse(head.workflow_phase)))) return 'closed' as const;
     if (!head.workflow_key) await sql.query('UPDATE v2.goal_heads SET workflow_key=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), goal]);
-    return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence };
+    return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence,
+      preplanLineage: head.preplan_close_digest ? head.workflow_lineage : undefined };
   });
 }

@@ -424,6 +424,41 @@ void test('G5S1-F-09 usage is reported for Codex and Claude, and pending with a 
   assert.deepEqual((await lost.lifecycle.finish(l)).usage, { status: 'pending', reason: 'lost_response' });
 });
 
+void test('G5 builder keeps only the Codex usage receipt when stop recovery crosses a worker restart', async t => {
+  const faults = { rmAckLost: true };
+  const h = harness(t, faults);
+  const config = { ...h.config, workspaceLauncher: {
+    stageG5: () => Promise.resolve({ args: [], mounts: [], cleanup: () => Promise.resolve(true) }),
+    verifyG5Container: () => Promise.resolve(true), recoverG5Credentials: () => Promise.resolve(true),
+  } };
+  const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, config);
+  const request = executionRequest();
+  const started = await lifecycle.start({ ...fixtureAdmission(request), check: () => Promise.resolve() }, {
+    ...spec, workspace: { root: h.dir, credentialRef: 'test-credential', worktreeGitLink: 'a'.repeat(64),
+      assertHeld: () => Promise.resolve(), withHeld: work => work() },
+  });
+  assert.ok(started.kind === 'running');
+  const { identity } = started.process;
+  const container = h.fake.containers.get(identity.containerId);
+  assert.ok(container);
+  container.running = false;
+  const output = [
+    '{"type":"item.completed","item":{"type":"agent_message","text":"private workload output"}}',
+    '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}',
+  ].join('\n');
+  container.done?.(ok(output));
+  const finished = await lifecycle.finish(started.process);
+  assert.equal(finished.result.outcome, 'stop_unconfirmed');
+  const restarted = new ProcessLifecycle(h.fake.client, h.slots, new ExecutionInventory(h.inventory.directory), config);
+  faults.rmAckLost = false;
+  assert.deepEqual((await restarted.reconcile()).map(result => result.outcome), ['verified_stopped']);
+  const record = h.inventory.read(identity.slotNonce);
+  assert.partialDeepStrictEqual(record, { phase: 'released', exitObserved: { usage: {
+    source: 'codex_turn_completed', eventId: request.invocationId, usage: { input_tokens: 100, output_tokens: 20 },
+  } } });
+  assert.doesNotMatch(JSON.stringify(record), /private workload output/u);
+});
+
 void test('G5S1 Q4 a lost signal result followed by an absent container is not proof', async t => {
   const h = harness(t, { signalLostAndRemoved: true });
   const process = await running(h);

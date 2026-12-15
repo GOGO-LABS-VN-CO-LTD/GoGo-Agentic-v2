@@ -115,7 +115,7 @@ export const OPERATION_REGISTRY = Object.freeze([
   // The grantor or the scope Owner may revoke; decide() applies that rule using the trusted revocation fact.
   operation('grant.revoke', 'revoke', rootKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control'],
     { grantSubject: 'none' }),
-  operation('grant.issue_root', 'issue', rootKinds, provisioning, owner, 'command',
+  operation('grant.issue_root', 'issue', [...rootKinds, 'usage'], provisioning, owner, 'command',
     ['access-control'], scopeSigned),
   operation('identity.bind', 'bind', scopeKinds, provisioning, owner, 'command', ['access-control'], scopeSigned),
   telegram('goal-status', 'read', 'read'),
@@ -144,7 +144,7 @@ export function registryInvariantViolations(registry: readonly InvariantRow[]): 
 }
 if (registryInvariantViolations(OPERATION_REGISTRY).length > 0) throw new Error('invalid_operation_registry');
 const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
-  create_goal: 'goal.create', publish_plan: 'plan.publish',
+  renew_run_authorization: 'goal.control.owner', create_goal: 'goal.create', publish_plan: 'plan.publish',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
   resolve_replan_exhaustion: 'replan.resolve_exhaustion', apply_replan: 'replan.apply',
   record_replan_evidence: 'replan.record_evidence', admit_plan: 'plan.admit', checkpoint: 'reasoning.checkpoint',
@@ -188,8 +188,12 @@ export const RolePolicySchema = z.strictObject({
 });
 export type RolePolicy = z.infer<typeof RolePolicySchema>;
 
-export function rolePolicyDigest(policy: RolePolicy): string {
-  return canonicalDigest({ policy, registry: OPERATION_REGISTRY });
+export function rolePolicyDigest(policy: RolePolicy, legacyPreplanClose = false): string {
+  // Pre-#440 deployments pinned the registry before root usage grants existed.
+  const registry = legacyPreplanClose && policy.policyId === 'g5-macmini-pilot' ? OPERATION_REGISTRY.map(row =>
+    row.operationId === 'grant.issue_root' ? { ...row, resourceKinds: row.resourceKinds.filter(kind => kind !== 'usage') } : row)
+    : OPERATION_REGISTRY;
+  return canonicalDigest({ policy, registry });
 }
 
 export const PolicyEpochSchema = z.strictObject({
@@ -233,7 +237,7 @@ const ApprovalAuthoritySchema = z.discriminatedUnion('kind', [
 
 export const PolicyAuthoritySchema = z.strictObject({
   version, now: timestamp, channel, environmentId: id, epoch: PolicyEpochSchema, membership: MembershipSchema,
-  rolePolicy: RolePolicySchema, registryRow: OperationSchema.optional(), grants: GrantAuthoritySchema,
+  rolePolicy: RolePolicySchema, legacyPreplanClose: z.literal(true).optional(), registryRow: OperationSchema.optional(), grants: GrantAuthoritySchema,
   approval: ApprovalAuthoritySchema.optional(),
   goalOwner: SubjectSchema.optional(), workflowOrder: z.strictObject({ current: z.boolean() }).optional(),
   revocation: z.strictObject({ grantor: SubjectSchema, grantorActive: z.boolean() }).optional(),
@@ -243,7 +247,7 @@ export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
 const ContextFacts = PolicyAuthoritySchema.pick({ membership: true, epoch: true, now: true }).strip();
 const RegistryFact = z.object({ registryRow: OperationSchema });
 const EndpointFacts = PolicyAuthoritySchema.pick({ channel: true, environmentId: true }).strip();
-const PolicyFact = PolicyAuthoritySchema.pick({ rolePolicy: true }).strip();
+const PolicyFact = PolicyAuthoritySchema.pick({ rolePolicy: true, legacyPreplanClose: true }).strip();
 const GrantStageAuthority = PolicyAuthoritySchema.extend({ approval: z.unknown().optional() });
 const OperationName = PolicyRequestSchema.pick({ operation: true }).strip();
 
@@ -383,7 +387,8 @@ export function decide(
     if (!parsed.success) return finish('invalid_policy_request');
     request = parsed.data;
     const policyInput = PolicyFact.safeParse(authorityInput);
-    if (!policyInput.success || rolePolicyDigest(policyInput.data.rolePolicy) !== epoch.rolePolicyDigest) {
+    if (!policyInput.success || (policyInput.data.legacyPreplanClose && operationId !== 'goal.control.owner')
+        || rolePolicyDigest(policyInput.data.rolePolicy, policyInput.data.legacyPreplanClose) !== epoch.rolePolicyDigest) {
       return finish('role_not_allowed');
     }
     const rule = policyInput.data.rolePolicy.operations.find(row => row.operationId === registered.operationId);

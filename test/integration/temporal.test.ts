@@ -1,11 +1,10 @@
 import { handoffReassignmentStateCase } from './handoff-reassignment-state.ts';
 import { temporalSchedulerClaimCase } from './temporal-scheduler-claim.ts';
-import { g5PilotDispatchCase } from './g5-pilot-dispatch.ts';
 import { workerEntryCase, workerEntryStartupCase } from './worker-entry.ts';
 import { LegacyGoalIngressFixture as GoalIngress } from '../fixtures/legacy-ingress.ts';
 import { assertPolicyDenial, fixtureBroker } from './pg-fixture.ts';
 import { productBCliCase } from './s4a-ingress.ts';
-import { productBGoalCliCase, withGoalCliDatabase } from './goal-cli.ts';
+import { productBGoalCliCase, requestIdentityCliCase, withGoalCliDatabase } from './goal-cli.ts';
 import { negativeE2eCases } from './negative-e2e.ts';
 import { genesis } from '../../src/persistence/journal.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
@@ -16,7 +15,7 @@ import { launcherEnvironment, launcherFixture } from './g2-regressions.ts';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -36,14 +35,14 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, REDRIVE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, evidence, hash, model, planAuthority, productB } from '../contracts/fixtures.ts';
+import { gogo, owner, evidence, hash, model, planAuthority, productB } from '../contracts/fixtures.ts';
 import { challenger, fixtureAuthor, fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   pathFor, question, retryScope, seedFixture,
 } from './temporal-fixture.ts';
 import { historyFromJSON, payloadToJSON } from '@temporalio/common/proto-utils';
-import { processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
+import { findCallerGrant, goalReadGrants, processedDuplicateWake, replanWorkerCase } from './temporal-replan.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import type { WorkflowNotice } from '../../src/temporal/store.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
@@ -64,6 +63,38 @@ for (const [name, build] of [
     assert.partialDeepStrictEqual(hostConfig, { NanoCpus: 1_000_000_000, Memory: 1_073_741_824 });
   });
 }
+
+// Activity commands and patch markers come from the 8956a1f workflow running in the SDK VM.
+// The final idle poll schedules a timer because that workflow lost the approval on stop.
+void test('#377 replays pre-patch approve, stop and resume from the HEAD fixture', async () => {
+  const file = new URL('./fixtures/ordered-recovery-8956a1f.json', import.meta.url);
+  const history = historyFromJSON(JSON.parse(await readFile(file, 'utf8')));
+  const events = history.events ?? [];
+  const commands = events.flatMap(event => {
+    const activity = event.activityTaskScheduledEventAttributes;
+    if (activity?.activityType?.name === 'recoveryAdmit') return ['recoveryAdmit'];
+    if (activity?.activityType?.name !== 'commit') return [];
+    const step = activity.input?.payloads?.[0];
+    assert.ok(step);
+    return [defaultPayloadConverter.fromPayload<Step>(step).pending.control.kind];
+  });
+  assert.deepEqual(commands, ['create', 'plan', 'approve', 'recoveryAdmit', 'stop', 'resume']);
+  assert.ok(events.at(-2)?.timerStartedEventAttributes);
+  const { Worker } = await import('@temporalio/worker');
+  const { workflowsPath } = await import('../../src/temporal/worker.ts');
+  await Worker.runReplayHistory({ workflowsPath }, history);
+});
+
+void test('#377 status and Owner review have distinct purpose-bound goal.read grants', () => {
+  const path = pathFor('purpose-bound-reads');
+  const grants = goalReadGrants(owner, path);
+  const resource = { scope: path.scope, kind: 'goal', resourceId: path.goalId } as const;
+  for (const purpose of ['planning', 'owner-review']) {
+    assert.equal(findCallerGrant(grants, 'goal.read', resource, purpose)?.capability.purpose, purpose);
+  }
+  assert.equal(findCallerGrant(grants, 'goal.read', resource, 'execution'), undefined);
+  assert.equal(new Set(grants.map(entry => entry.grantId)).size, 2);
+});
 
 void test('duplicate wake waits for the Workflow Task consuming the idle poll', () => {
   const result = (kind: string) => ({ payloads: [payloadToJSON(defaultPayloadConverter.toPayload({ kind }))] });
@@ -153,22 +184,6 @@ void test('Temporal 1.32.2 and PostgreSQL durable Goal lifecycle', {
   finally { await pool.end(); }
 }));
 
-void test('#245 G5 approved pilot task reaches durable dispatchability', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t));
-
-void test('#327 production dispatch preload keeps the off-host attempt bound through replay', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
-}, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
-
-void test('F-06 G5 exported manifest denies out-of-scope workload changes', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, true));
-
-void test('G5 worker proof is denied on an upgraded deployment before explicit commission', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 240_000,
-}, t => g5PilotDispatchCase(t, false, true));
-
 async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool: ConnectionPool) {
   const [{ Client }, { bundleWorkflowCode, NativeConnection, Runtime, Worker }, { listParkedGoalWorkflows, workflowDispatchCheck },
     { createGoalWorker, goalWorkerOptions, workflowsPath }] = await Promise.all([
@@ -188,6 +203,7 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   const { admin, app } = topology;
   const { ownerContext, workerContext } = await seedFixture(admin);
   await negativeE2eCases(t, topology, pool, workerContext);
+  await t.test('BR-07 records the reasoning Worker api-turn boundary', st => workerEntryCase(st, topology, pool, 'br07'));
   await t.test('ADR 0007 production reasoning worker restart and Brain audit', st => workerEntryCase(st, topology, pool));
   await t.test('#14 rejects the previous handoff recipient after production worker restart',
     st => workerEntryCase(st, topology, pool, true));
@@ -229,6 +245,11 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     withGoalCliDatabase(admin, topology.adminUri, async (db, uri) => {
       await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
       await productBGoalCliCase(db, { postgresUri: uri(app), head: genesis }, { address: endpoint.address, namespace, client });
+    }));
+  await t.test('#376 concurrent CLI deliveries start one initial Temporal execution per request', () =>
+    withGoalCliDatabase(admin, topology.adminUri, async (db, uri) => {
+      await withConnection(db, sql => sql.query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton'));
+      await requestIdentityCliCase(db, { postgresUri: uri(app), head: genesis }, { address: endpoint.address, namespace, client });
     }));
   const handle = (path: GoalPath) => client.workflow.getHandle(opaqueWorkflowId(workflowKey(environmentId, path)));
   const stateAt = (handle: WorkflowHandle, match: (state: Snapshot) => boolean, description = 'matching workflow state') => {
@@ -327,8 +348,16 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
   await t.test('#21/1.04 Temporal Activity retries one durable scheduler claim',
     st => temporalSchedulerClaimCase(st, admin, pool, client, endpoint.address));
 
-  await t.test('#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review',
-    st => replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually));
+  for (const [name, scenario] of [
+    ['#12/1.02 and #12/1.01 reject A and admit B once after fresh Owner review', 'replan-worker'],
+    ['#377 resume after stop orders the existing Owner approval exactly once', 'pending-admission'],
+    ['#377 confirmed expiry fences admission, accepts one generation and cancels durably', 'expired-authorization'],
+    ['#377 cancel committed after expiry beats the authorization hold', 'expiry-cancel-race'],
+    ['#377 a verified terminal failure abandons an open readback and closes the Workflow', 'readback-abandon'],
+    ['#377 late resume and wake keep the completed Goal terminal', 'terminal-completion'],
+  ] as const) {
+    await t.test(name, async st => { await replanWorkerCase(st, admin, pool, client, endpoint.address, stateAt, eventually, scenario); });
+  }
 
   await t.test('Kill after DB transition commit before the response re-drives exactly the recorded turn', async st => {
     const path = pathFor('commit-response');

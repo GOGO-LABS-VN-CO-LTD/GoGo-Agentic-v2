@@ -246,6 +246,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The legacy caller replay uses a pinned historical release from local Git objects.
+          fetch-depth: ${{ (matrix.script == 'test:temporal-pilot-critique:it' || matrix.script == 'test:temporal-pilot:it') && '0' || '1' }}
           persist-credentials: false
       - name: Check Docker on the runner
         run: *check_docker
@@ -273,46 +275,50 @@ jobs:
         run: |
           set -o pipefail
           npm run "$POSTGRES_SCRIPT" 2>&1 | tee integration.log
-      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+      - name: Reject a skipped or empty integration run (${{ env.CANDIDATE_SHA }})
         id: postgres-gate
         if: matrix.kind == 'postgres' && steps.receipt.outputs.reused != 'true'
         env:
+          POSTGRES_SLOT: ${{ matrix.name }}
+          POSTGRES_SCRIPT: ${{ matrix.script }}
           POSTGRES_TITLE: ${{ matrix.title }}
           POSTGRES_MINIMUM: ${{ matrix.minimum }}
+          POSTGRES_CASES: ${{ toJSON(matrix.requiredCases) }}
         run: |
-          grep -Eq '^# tests [1-9]' integration.log || { echo 'integration suite ran no tests'; exit 1; }
-          grep -Eq '^# skipped 0$' integration.log || { echo 'integration suite skipped tests'; grep -E '^# (tests|pass|fail|skipped)' integration.log; exit 1; }
-          grep -Eq '^# todo 0$' integration.log || { echo 'integration suite has TODO tests'; exit 1; }
-          grep -Eq '^# fail 0$' integration.log || { echo 'integration failures'; exit 1; }
-          # Count direct database cases inside the named suite. The container-builder unit test
-          # and any other test files do not satisfy this minimum.
-          awk -v title="$POSTGRES_TITLE" -v minimum="$POSTGRES_MINIMUM" '
-            $0 == "# Subtest: " title { suites++; in_suite=1; next }
-            in_suite && /^    ok [0-9]+ - / {
-              if ($0 ~ / # (SKIP|TODO)( |$)/) invalid=1;
-              passed++;
-            }
-            in_suite && /^    not ok [0-9]+ - / { invalid=1 }
-            in_suite && /^(ok|not ok) [0-9]+ - / {
-              if ($0 ~ /^ok [0-9]+ - / && substr($0, index($0, " - ") + 3) == title) completed++;
-              in_suite=0;
-            }
-            END {
-              printf "PostgreSQL database cases passed: %d (minimum %d)\n", passed, minimum;
-              if (suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
-            }
-          ' integration.log
-      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+          node --import tsx --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { policySchema } from './tools/trusted-admission/contract.ts';
+          import { observeSuite } from './tools/trusted-admission/gate.ts';
+          import { requireObservation } from './tools/trusted-admission/verify.ts';
+          const policy = policySchema.parse(JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
+          const gate = policy.roster.find(entry => entry.slot === process.env.POSTGRES_SLOT);
+          if (gate?.kind !== 'tap' || gate.script !== process.env.POSTGRES_SCRIPT ||
+              gate.title !== process.env.POSTGRES_TITLE || gate.minimum !== Number(process.env.POSTGRES_MINIMUM) ||
+              JSON.stringify(gate.requiredCases ?? null) !== JSON.stringify(JSON.parse(process.env.POSTGRES_CASES || 'null'))) {
+            throw new Error('PostgreSQL shard differs from trusted-admission policy');
+          }
+          const observation = observeSuite(gate, readFileSync('integration.log', 'utf8'));
+          requireObservation(observation, gate);
+          console.log(gate.slot, 'passed', observation.directPassed);
+          JS
+      - name: Temporal integration (${{ env.CANDIDATE_SHA }})
         id: temporal-gate
         timeout-minutes: 19
         if: matrix.kind == 'temporal' && steps.receipt.outputs.reused != 'true'
         env:
+          TEMPORAL_SLOT: ${{ matrix.name }}
           TEMPORAL_SCRIPT: ${{ matrix.script }}
           TEMPORAL_TITLE: ${{ matrix.title }}
           TEMPORAL_MINIMUM: ${{ matrix.minimum }}
         run: |
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
+          case "$TEMPORAL_SLOT" in
+            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique)
+              node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
+              exit
+              ;;
+          esac
           grep -Eq '^# tests [1-9]' temporal-integration.log
           grep -Eq '^# fail 0$' temporal-integration.log
           grep -Eq '^# skipped 0$' temporal-integration.log
@@ -334,7 +340,7 @@ jobs:
               if (minimum < 1 || suites != 1 || completed != 1 || invalid || passed < minimum) exit 1;
             }
           ' temporal-integration.log
-      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+      - name: Supervised read-only launcher integration (${{ env.CANDIDATE_SHA }})
         if: matrix.kind == 'launcher' && steps.receipt.outputs.reused != 'true'
         run: |
           set -o pipefail
@@ -345,7 +351,7 @@ jobs:
           grep -Eq '^ *ok [0-9]+ - G2-02 combined Temporal to \\?#43 to Docker launcher with stub credentials$' launcher-integration.log
           grep -Eq '^# skipped 0$' launcher-integration.log
           grep -Eq '^# todo 0$' launcher-integration.log
-      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
+      - name: ${{ matrix.kind == 'g5' && matrix.gate || 'G5 integration' }} (${{ env.CANDIDATE_SHA }})
         id: g5-gate
         timeout-minutes: 19
         if: matrix.kind == 'g5' && steps.receipt.outputs.reused != 'true'
@@ -380,6 +386,23 @@ jobs:
               if (minimum < 1 || required == "" || suites != 1 || completed != 1 || invalid || passed < minimum || found != 1) exit 1;
             }
           ' g5-integration.log
+
+      - name: Slot minimum covers every observed case (${{ env.CANDIDATE_SHA }})
+        if: >-
+          matrix.kind != 'launcher' && steps.receipt.outputs.reused != 'true' &&
+          (success() || (failure() && (steps.postgres-gate.outcome == 'failure' ||
+          steps.temporal-gate.outcome == 'failure' || steps.g5-gate.outcome == 'failure')))
+        env:
+          SLOT: ${{ matrix.name }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          case "$KIND" in
+            postgres) log=integration.log ;;
+            temporal) log=temporal-integration.log ;;
+            g5) log=g5-integration.log ;;
+            *) echo "::error::unknown slot kind $KIND"; exit 1 ;;
+          esac
+          node --import tsx tools/slot-report.ts "$SLOT" "$log"
 
   integration:
     name: >-
@@ -439,14 +462,48 @@ jobs:
           if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
           const expected = new Map(integrationShards.map(({ name, gate }) => [name, gate]));
           const matrix = JSON.parse(process.env.INTEGRATION_MATRIX).include;
-          // A base predating #314 requires the original PostgreSQL gate. Its two
-          // replacement jobs must both complete that same gate on the candidate.
-          const postgresSlots = ['integration-postgres-a', 'integration-postgres-b'];
-          const legacyPostgresGate = expected.get('integration-postgres');
-          if (legacyPostgresGate && !matrix.some(({ name }) => name === 'integration-postgres') &&
-              postgresSlots.every(slot => matrix.some(({ name }) => name === slot))) {
-            expected.delete('integration-postgres');
-            for (const slot of postgresSlots) expected.set(slot, legacyPostgresGate);
+          const matrixNames = new Set(matrix.map(({ name }) => name));
+          // Inherit the protected gate for each replacement, even before the base adopts the new roster.
+          const replaceShard = (previous, replacements) => {
+            const selected = replacements.filter(slot => matrixNames.has(slot));
+            const gate = expected.get(previous);
+            if (matrixNames.has(previous)) {
+              if (!gate || selected.length) throw new Error(`Unexpected legacy shard: ${previous}`);
+            } else if (gate) {
+              const missing = replacements.filter(slot => !matrixNames.has(slot));
+              if (missing.length) throw new Error(`Missing integration shards: ${missing.join(', ')}`);
+              expected.delete(previous);
+              for (const slot of replacements) expected.set(slot, gate);
+            }
+          };
+          const postgresB = 'integration-postgres-b';
+          const postgresSplit = ['integration-postgres-b-publication', 'integration-postgres-b-recovery'];
+          const postgresSlots = ['integration-postgres-a', 'integration-postgres-c',
+            ...(postgresSplit.some(slot => matrixNames.has(slot)) || postgresSplit.some(slot => expected.has(slot))
+              ? postgresSplit : [postgresB])];
+          const legacyPostgresGate = expected.has('integration-postgres');
+          if (matrixNames.has('integration-postgres')) {
+            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit].some(slot => matrixNames.has(slot))) {
+              throw new Error('Unexpected legacy PostgreSQL shard');
+            }
+          } else {
+            if (!legacyPostgresGate && !expected.has('integration-postgres-c')) {
+              // C inherits the protected gate of B, the shard it was split from.
+              const gate = expected.get(postgresB);
+              if (!gate) throw new Error('Missing protected PostgreSQL gate');
+              expected.set('integration-postgres-c', gate);
+            }
+            replaceShard('integration-postgres', postgresSlots);
+            replaceShard(postgresB, postgresSplit);
+          }
+          replaceShard('integration-temporal-pilot',
+            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);
+          // Require the new slot during rollout even if scope emits the old matrix.
+          const transitionClose = 'integration-temporal-pilot-transition-close';
+          if (!expected.has(transitionClose)) {
+            const gate = expected.get('integration-temporal-pilot-dispatch-planner');
+            if (!gate) throw new Error('Missing protected pilot dispatch and planner gate');
+            expected.set(transitionClose, gate);
           }
           for (const { name, gate } of matrix) {
             if (!expected.has(name)) {

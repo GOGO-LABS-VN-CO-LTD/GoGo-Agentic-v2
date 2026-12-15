@@ -9,6 +9,8 @@ import { integrationShards } from '../../tools/ci-shards.ts';
 import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
 import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
+import { guestResult } from '../../tools/trusted-admission/gate.ts';
+import { critiqueSlot, dispatchPlannerSlot, pilotNamesFor, pilotReportsFor, pilotSlots, pilotTap, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -54,10 +56,13 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
       inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
       executed: true, exitCode: 0, gateConclusion: 'success',
       observation: gate.kind === 'check' ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true } :
-        {
+        pilotNamesFor(gate.slot)
+          ? guestResult(binding.candidateSha, gate, `admission-v1 ${binding.candidateSha} 0\n`, pilotTap(pilotNamesFor(gate.slot)))
+          : {
           kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1, suitePassed: true,
           tests: gate.minimum + 2, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
           ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
+          ...(gate.requiredCases && { requiredCases: gate.requiredCases }),
         },
     })),
   };
@@ -209,21 +214,30 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
   assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
   for (const shard of integrationShards) {
     if (shard.kind === 'launcher') continue;
-    assert.deepEqual(gates.find(({ slot }) => slot === shard.name), {
+    const { pilotCases, ...gate } = gates.find(({ slot }) => slot === shard.name)!;
+    assert.deepEqual(pilotCases?.toSorted(), pilotNamesFor(shard.name)?.toSorted());
+    assert.deepEqual(gate, {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
+      ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
     });
   }
 });
 
-void test('TA1-F-01 rejects a full run missing either PostgreSQL slot or the Brain shard', t => {
-  for (const missing of ['integration-postgres-a', 'integration-postgres-b', 'integration-temporal-brain']) {
+void test('TA1-F-01 rejects a full run missing a PostgreSQL, Brain, lifecycle or pilot slot', t => {
+  for (const missing of ['integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-temporal-brain',
+    'integration-temporal-lifecycle', ...pilotSlots]) {
     const f = fixture();
     const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== missing).map(({ name }) => name)];
     retainEvidenceJobs(f, successfulSlots);
     assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
     t.diagnostic(`missingSlot=${missing}`);
     assert.throws(() => verifyReceipt(f.context, f.evidence), /roster size/);
+
+    const missingProof = fixture();
+    missingProof.result.proofs = missingProof.result.proofs.filter(proof => proof.slot !== missing);
+    missingProof.repackResult();
+    assert.throws(() => verifyReceipt(missingProof.context, missingProof.evidence), /proof count/);
   }
 });
 
@@ -339,14 +353,97 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const f = fixture();
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
-    'v2', 'integration-postgres-a', 'integration-postgres-b', 'integration-temporal-lifecycle', 'integration-temporal-workflow',
+    'v2', 'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 10);
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 15);
   for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
+  }
+});
+
+for (const slot of ['integration-postgres-a', dispatchPlannerSlot, transitionCloseSlot]) {
+  void test(`#426 verifyReceipt requires the exact roster minimum for ${slot}`, () => {
+    const f = fixture();
+    const gate = f.request.roster.find(entry => entry.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    const { minimum } = gate;
+    const observation = f.result.proofs.find(proof => proof.slot === slot)?.observation;
+    assert.ok(observation?.kind === 'tap');
+    assert.equal(observation.directPassed, minimum);
+    assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === slot));
+    observation.directPassed++;
+    observation.tests++;
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), new RegExp(`raise ${slot} minimum ${minimum} -> ${minimum + 1}`));
+  });
+}
+
+void test('#408/#420/#426 pilot guest results bind every direct pass to a protected name', async t => {
+  for (const slot of pilotSlots) {
+    for (const report of pilotReportsFor(slot)) {
+      await t.test(`${slot}: ${report.label}`, () => {
+        const f = fixture();
+        const gate = f.request.roster.find(entry => entry.slot === slot);
+        const proof = f.result.proofs.find(entry => entry.slot === slot);
+        assert.ok(gate?.kind === 'tap' && proof);
+        const head = f.request.binding.candidateSha;
+        const observe = () => guestResult(head, gate, `admission-v1 ${head} 0\n`, report.log);
+        if (!report.passes) {
+          assert.throws(observe, report.expectedError ?? /Temporal pilot TAP/);
+          return;
+        }
+        proof.observation = observe();
+        assert.deepEqual(proof.observation, {
+          kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+          suiteCount: 0, suitePassed: false, tests: report.tests, directPassed: report.directPassed,
+          failed: 0, skipped: 0, todo: 0,
+        });
+        f.repackResult();
+        assert.ok(verifyReceipt(f.context, f.evidence).verifiedJobs.some(job => job.slot === slot));
+      });
+    }
+  }
+});
+
+void test('#409 a PostgreSQL C receipt requires five direct passes and the exact candidate SHA', () => {
+  const slot = 'integration-postgres-c';
+  for (const [reason, mutate] of [
+    [/Suite observation.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
+      assert.ok(proof.observation.kind === 'tap');
+      assert.equal(proof.observation.directPassed, 5);
+      proof.observation.directPassed = 4;
+    }],
+    [/Execution proof binding mismatch.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
+      proof.measuredSha = sha('f');
+    }],
+  ] as const) {
+    const f = fixture();
+    const proof = f.result.proofs.find(proof => proof.slot === slot);
+    assert.ok(proof);
+    mutate(proof);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), reason);
+  }
+});
+
+void test('#405 verifyReceipt enforces slot-specific Temporal observations', () => {
+  for (const [slot, mutate] of [
+    ['integration-temporal-lifecycle', (observation: { directPassed: number }) => { observation.directPassed = 38; }],
+    [dispatchPlannerSlot, (observation: { directPassed: number }) => { observation.directPassed = 12; }],
+    [transitionCloseSlot, (observation: { directPassed: number }) => { observation.directPassed = 11; }],
+    [critiqueSlot, (observation: { directPassed: number }) => { observation.directPassed = 19; }],
+    ...pilotSlots.map(slot => [slot, (observation: { suiteCount: number }) => { observation.suiteCount = 1; }] as const),
+  ] as const) {
+    const f = fixture();
+    const observation = f.result.proofs.find(proof => proof.slot === slot)?.observation;
+    assert.ok(observation?.kind === 'tap');
+    mutate(observation);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), new RegExp(`Suite observation.*${slot}`));
   }
 });
 
@@ -391,7 +488,9 @@ void test('S2 keeps S1 receipts without a declared minimum valid and rejects a c
   delete observation.minimum;
   f.repackResult();
   assert.equal(verifyReceipt(f.context, f.evidence).verifiedJobs.length, f.context.policy.roster.length);
-  observation.minimum = 2;
+  const gate = f.context.policy.roster.find(entry => entry.slot === 'integration-temporal-brain');
+  assert.ok(gate?.kind === 'tap');
+  observation.minimum = gate.minimum + 1;
   f.repackResult();
   assert.throws(() => verifyReceipt(f.context, f.evidence), /Suite observation/);
 });
@@ -416,7 +515,7 @@ void test('#320 a bound guest failure receipt cannot substitute for a success ma
   const failure = failureReceiptSchema.parse({
     schemaVersion, executor: f.result.executor, requestArtifact: f.result.controllerArtifact, nonce: f.request.nonce,
     checkRunId: 12, measuredSha: f.request.binding.candidateSha,
-    diagnostic: { slot: 'integration-postgres-b', step: 'gate', exit: 1, ordinal: 2, name: 'unknown',
+    diagnostic: { slot: 'integration-postgres-b-publication', step: 'gate', exit: 1, ordinal: 2, name: 'unknown',
       failureType: 'testCodeFailure', pass: 0, fail: 2, skip: 0, tapBytes: 500 },
   });
   assert.doesNotThrow(() => verifyReceipt(f.context, f.evidence));

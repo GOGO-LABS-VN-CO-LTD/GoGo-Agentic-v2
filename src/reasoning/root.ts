@@ -9,6 +9,7 @@ import { PostgresBrainAudit } from '../persistence/brain-audit.ts';
 import type { RunReasoning } from '../temporal/activities.ts';
 import { createReasoningActivity } from './activity.ts';
 import { ReasoningStore } from './store.ts';
+import { loadRouteRegistry, type RouteRegistry } from './routes.ts';
 
 type ReasoningConfig = Parameters<typeof createReasoningActivity>[0];
 type StoreArgs = ConstructorParameters<typeof ReasoningStore>;
@@ -60,12 +61,12 @@ export function createProductionBrain(ports: BrainPorts, collector: ContextColle
 export function createProductionReasoning(config: Omit<ReasoningConfig, 'brain' | 'store'> & {
   brainPorts: BrainPorts; brainOptions?: Parameters<typeof createProductionBrain>[3];
   context: StoreArgs[1]; encryption: StoreArgs[3]; keyId: StoreArgs[4]; commands: StoreArgs[5]; artifactAccess: GoalArtifactAccess;
-  auditTimeoutMs?: number;
+  auditTimeoutMs?: number; routes?: RouteRegistry;
 }): Promise<RunReasoning> {
   if ('store' in config || 'collector' in config) throw new Error('reasoning_external_store');
-  const { brainPorts, brainOptions, auditTimeoutMs, context, encryption, keyId, commands, artifactAccess, ...reasoning } = config;
+  const { brainPorts, brainOptions, auditTimeoutMs, context, encryption, keyId, commands, artifactAccess, routes = loadRouteRegistry(), ...reasoning } = config;
   const collector = goalArtifactCollector(reasoning.broker, encryption.open.bind(encryption), artifactAccess);
-  const store = new ReasoningStore(reasoning.broker, context, collector, encryption, keyId, commands);
+  const store = new ReasoningStore(reasoning.broker, context, collector, encryption, keyId, commands, routes);
   const audit = new PostgresBrainAudit(reasoning.broker, context, auditTimeoutMs);
   const brain = createProductionBrain(brainPorts, collector, audit, brainOptions);
   return createReasoningActivity({ ...reasoning, store, brain });

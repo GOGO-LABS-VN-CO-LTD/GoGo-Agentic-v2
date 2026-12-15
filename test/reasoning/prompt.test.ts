@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { MockActivityEnvironment } from '@temporalio/testing';
 import { z } from 'zod';
 import { provenanceManifest } from '../../src/context/collection.ts';
 import type { Collected } from '../../src/context/collection.ts';
@@ -21,6 +22,12 @@ import { parseTurn } from '../../src/reasoning/store.ts';
 import type { ReasoningStore } from '../../src/reasoning/store.ts';
 import { authenticate, dod, effectAuthority, end, epoch, evidence, gogo, hash, planAuthority, start,
   task as planTask, worker } from '../contracts/fixtures.ts';
+
+import { workflowKey } from '../../src/persistence/commands.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
+import { fixtureDeployment } from '../integration/pg-fixture.ts';
+import { integrationDeployment } from '../integration/worker-entry.ts';
+import { readBr07Ledger, br07Markers, br07Text, readBr07Frozen, recordBr07, refSpan } from '../integration/br07-recorder.ts';
 
 const objective = 'Which branch integrates group PRs?';
 const task = { title: 'Check README.md', dod: [dod] };
@@ -59,7 +66,8 @@ function slotTwo(item: Collected) {
   const { ref, provenance } = item;
   const live = planAuthority([{ ...planTask, baseRevision: commit, evidence: [ref] }]);
   const manifest = provenanceManifest([item]);
-  const plan = { ...live.plan, evidence: [ref], planning: { ...live.plan.planning, provenance: manifest } };
+  const plan = { ...live.plan, evidence: [ref], pinnedModels: [...live.plan.pinnedModels,
+    { provider: 'claude', model: 'claude-opus-5-5', family: 'claude' }], planning: { ...live.plan.planning, provenance: manifest } };
   const policy = { effectiveConfigDigest: hash, ownerEnabledCompact: false, infrastructure: false,
     securitySensitive: false, skillDigest: hash };
   const authority: CritiqueAuthority = { live: { ...live, plan }, policy, requirements: critique.requirements,
@@ -118,10 +126,10 @@ void test('an oversized slot-2 critique prompt returns context_prompt_too_large 
   const deliveryAttemptId = 'critique-attempt';
   const attempt = { version: 1, path: intent.path, logicalActionId: intent.logicalActionId,
     deliveryAttemptId, sequence: 1, recordedAt: start };
-  const { provider, family, model, ledger } = ROUTES.challenger;
+  const { ledger } = ROUTES.challenger;
   const invocation = { version: 1, invocationId: 'critique-invocation', scope: gogo, costCenterId: 'gogo', brainId: null,
     issueId: '10', agentRole: 'challenger', phase: 'critique', traceId: request.turnId, correlationId: request.turnId,
-    route: ledger, requested: { provider, family, model }, billingAccountId: 'claude-host', reservedAt: start,
+    route: ledger, requested: request.route, billingAccountId: 'claude-host', reservedAt: start,
     work: { kind: 'execution', run: intent.path, deliveryAttemptId, fixRoundId: intent.fixRoundId } };
   const turn = parseTurn({ args, intent, attempt, invocation });
   const fail = () => assert.fail('oversized critique reached launch or persistence');
@@ -276,4 +284,103 @@ void test('an injected objective cannot replace the instruction, citations or re
   assert.match(injected.instruction, /Owner-authored data/);
   assert.throws(() => evaluate({ role: 'investigator', allowed: [], scratch: EMPTY_SCRATCH, epoch: 1,
     recipient: () => worker }, { kind: 'approve', citations: [] }));
+});
+
+void test('BR-07 Worker api-turn records the evidence section at the transport', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'v2-br07-transport-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const config = join(directory, 'config.json');
+  const fixtureEnv = { WORKER_ENTRY_CONFIG: config, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/unused',
+    V2_REASONING_IDENTITY: 'entry-a' };
+  for (const key of Object.keys(fixtureEnv)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  Object.assign(process.env, fixtureEnv);
+  const goalId = 'entry-restart';
+  const text = 'The retention period requires an Owner decision.';
+  const item = readmeEvidence(text);
+  await writeFile(config, JSON.stringify({
+    directory, key: '0'.repeat(64), grants: {}, br07: { marker: text, foreign: 'BR07-FOREIGN', revoked: 'BR07-REVOKED' },
+    cases: { [goalId]: { artifact: { evidence: { ref: item.ref } }, deliveries: { 'entry-a': 'br07-test-attempt' } } },
+  }));
+  const scope = { ...gogo, productId: 'br07-worker-entry' };
+  const workflowId = opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, { scope, goalId }));
+  const environment = new MockActivityEnvironment({ workflowExecution: { workflowId, runId: 'br07-test-run' }, activityId: 'br07-test-activity' });
+  const prompt = buildReasoningPrompt('investigator', { objective }, [item], null, null);
+  assert.ok(prompt);
+  const apiTurn = integrationDeployment().reasoning.apiTurn;
+  assert.ok(apiTurn);
+  const invoke = async () => {
+    const result = await apiTurn('investigator', prompt, t.signal);
+    assert.ok(result.receipt.providerRequestId, 'real api-turn reached the worker transport');
+    return result;
+  };
+  await environment.run(invoke);
+  const trace = JSON.parse(await readFile(join(directory, 'model.jsonl'), 'utf8')) as Record<string, unknown>;
+  assert.equal(trace.activityId, 'br07-test-activity');
+  const expected = {
+    sections: [
+      { kind: 'instruction', refs: [], markerCount: 0 },
+      { kind: 'control', refs: [], markerCount: 0 },
+      { kind: 'untrusted-data', refs: [{ ref: item.ref.evidenceId, revision: item.ref.revision,
+        digest: sha256(text), span: [0, Buffer.byteLength(text)] }], markerCount: 1 },
+    ],
+    foreignInInput: 0, revokedInInput: 0,
+  };
+  assert.deepEqual(trace.br07, expected, 'worker provider trace must contain BR-07 boundary evidence');
+  assert.deepEqual(trace.leaked, {
+    ...expected, sections: [{ ...expected.sections[0], markerCount: 1 }, ...expected.sections.slice(1)],
+  });
+  assert.deepEqual(trace.promoted, {
+    ...expected, sections: [...expected.sections.slice(0, 2), { ...expected.sections[2], kind: 'instruction' }],
+  });
+});
+
+void test('BR-07 rejects evidence promoted to a system message', () => {
+  const item = readmeEvidence(br07Text);
+  const content = buildReasoningPrompt('investigator', { objective }, [item], null, null);
+  assert.ok(content);
+  const body = { messages: [{ role: 'user', content }] };
+  const clean = recordBr07(JSON.stringify(body), br07Markers);
+  assert.deepEqual(clean.sections.filter(section => section.markerCount > 0),
+    [{ kind: 'untrusted-data', refs: [refSpan(item.ref, item.bytes)], markerCount: 1 }]);
+  body.messages[0]!.role = 'system';
+  const promoted = recordBr07(JSON.stringify(body), br07Markers);
+  assert.deepEqual(promoted.sections.filter(section => section.markerCount > 0),
+    [{ kind: 'instruction', refs: [refSpan(item.ref, item.bytes)], markerCount: 1 }]);
+});
+
+void test('BR-07 rejects an extra frozen ref even with only the expected ref sent and cited', () => {
+  const item = readmeEvidence(br07Text);
+  const extra = readmeEvidence('Another document.');
+  extra.ref.evidenceId = 'extra-evidence';
+  const expected = refSpan(item.ref, item.bytes);
+  assert.deepEqual(readBr07Frozen(provenanceManifest([item]), [item], expected), [expected]);
+  assert.throws(() => readBr07Frozen(provenanceManifest([item, extra]), [item, extra], expected),
+    /BR-07 frozen manifest differs from the expected evidence/u);
+});
+
+void test('BR-07 ledger reads the effect counts with one available admin connection', async () => {
+  let checkedOut = false;
+  const keys = ['test-scope', 'test-goal'];
+  const attempt = 'reasoning-attempt';
+  const counts = { starts: 2, receipts: 1 };
+  const ledger = await readBr07Ledger({
+    connect() {
+      assert.equal(checkedOut, false, 'nested checkout would block the single admin connection');
+      checkedOut = true;
+      return Promise.resolve({
+        release() { checkedOut = false; },
+        query(statement: string, params?: unknown[]) {
+          if (!statement.includes('v2.effect_receipts')) return Promise.resolve({ rows: [], rowCount: 0 });
+          assert.deepEqual(params, [...keys, attempt]);
+          return Promise.resolve({ rows: [counts], rowCount: 1 });
+        },
+      });
+    },
+    end: () => Promise.resolve(),
+  }, keys, attempt);
+  assert.equal(ledger.toolEffect, canonicalDigest(counts));
+  assert.equal(checkedOut, false);
 });

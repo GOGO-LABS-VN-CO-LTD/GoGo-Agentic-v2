@@ -4,7 +4,7 @@ import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, id, sameScope } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
-import { reasoningApiReserveMicros, ROUTES } from '../reasoning/routes.ts';
+import { defaultSelection, reasoningApiReserveMicros, type RouteSelection } from '../reasoning/routes.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { scopeKey } from './postgres.ts';
 import { appendUsage } from './usage.ts';
@@ -12,22 +12,22 @@ import { appendUsage } from './usage.ts';
 const command = { purpose: 'command', action: 'read' } as const;
 export const judgeReserveMicros = 250_000;
 
-export function apiReserveMicros(invocation: UsageInvocation): number | null {
+export function apiReserveMicros(invocation: UsageInvocation, bound?: RouteSelection): number | null {
   if (invocation.route !== 'api' || invocation.requested.provider !== 'openrouter') return null;
   if (invocation.phase === 'evaluate' && invocation.agentRole === 'benchmark-judge') return judgeReserveMicros;
   if ((invocation.phase === 'plan' || invocation.phase === 'execute')
       && (invocation.agentRole === 'investigator' || invocation.agentRole === 'synthesis')) {
-    const route = ROUTES[invocation.agentRole];
-    if (invocation.requested.model === route.model && invocation.requested.family === route.family) {
+    const route = bound ?? defaultSelection(invocation.agentRole);
+    if (route.provider === 'openrouter' && invocation.requested.model === route.model && invocation.requested.family === route.family) {
       return reasoningApiReserveMicros(route);
     }
   }
   return null;
 }
 
-export async function reserveG3(sql: Sql, window: string, input: UsageInvocation, micros: number): Promise<boolean> {
+export async function reserveG3(sql: Sql, window: string, input: UsageInvocation, micros: number, bound?: RouteSelection): Promise<boolean> {
   const invocation = UsageInvocationSchema.parse(input);
-  if ((invocation.route === 'api' && micros !== apiReserveMicros(invocation))
+  if ((invocation.route === 'api' && micros !== apiReserveMicros(invocation, bound))
       || (invocation.route !== 'api' && (!['codex_cli', 'claude_cli'].includes(invocation.route) || micros !== 0))) {
     return deny('invalid_g3_reservation_route');
   }

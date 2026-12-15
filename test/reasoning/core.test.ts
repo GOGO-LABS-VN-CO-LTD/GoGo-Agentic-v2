@@ -18,8 +18,8 @@ import { allowedAuthority, matchesClientHello, serveProxy } from '../../src/laun
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
 import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
-import { CLI_ROUTES, ROUTES } from '../../src/reasoning/routes.ts';
-import { Checkpoint, checkpointRef, nextScratch, parseTurn } from '../../src/reasoning/store.ts';
+import { CLI_ROUTES, defaultSelection, launcherTool, loadRouteRegistry, modelIdentity, ROUTES, type Role, type RouteBinding } from '../../src/reasoning/routes.ts';
+import { boundInvocation, Checkpoint, checkpointRef, nextScratch, parseTurn, ReasoningStore as RoutedStore } from '../../src/reasoning/store.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
@@ -185,14 +185,18 @@ void test('a refusal without usage queues the pin while an ambiguous failed exit
 });
 
 void test('Claude accepts only its pinned, single modelUsage key', () => {
-  const model = ROUTES.challenger.model;
-  for (const models of [[model], ['other'], [], [model, 'other']]) {
-    const output = JSON.stringify({ type: 'result', is_error: false, result: '{}', session_id: 'session',
-      modelUsage: Object.fromEntries(models.map(key => [key, {}])), usage: {} });
-    const { receipt } = readCli('challenger', output, 'invocation', { ...verified, model });
-    assert.equal(receipt.served?.model, models.length === 1 ? models[0] : undefined);
-    assert.equal(receipt.servedSource, models.length === 1 ? 'provider_reported' : null);
-    assert.equal(receipt.failure?.class, models.length === 1 && models[0] === model ? undefined : 'identity_unverified');
+  for (const model of [ROUTES.challenger.model, 'claude-opus-5-5'] as const) {
+    const pin = { provider: 'claude', model, family: 'claude' } as const;
+    for (const models of [[model], ['other'], [], [model, 'other']]) {
+      const output = JSON.stringify({ type: 'result', is_error: false, result: '{}', session_id: 'session',
+        modelUsage: Object.fromEntries(models.map(key => [key, {}])), usage: {} });
+      const { receipt, proposal } = readCli('challenger', output, 'invocation', { ...verified, model }, pin);
+      const exact = models.length === 1 && models[0] === model;
+      assert.equal(receipt.served?.model, models.length === 1 ? models[0] : undefined);
+      assert.equal(receipt.servedSource, models.length === 1 ? 'provider_reported' : null);
+      assert.equal(receipt.failure?.class, exact ? undefined : 'identity_unverified');
+      assert.deepEqual(proposal, exact ? {} : undefined);
+    }
   }
 });
 
@@ -355,7 +359,9 @@ void test('R49-04 model-less Codex settlement rejects provider provenance and re
 
 const cliInvocation = invocation;
 
-function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
+function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer', routing?: {
+  role: Role; invocationId: string; current: RouteBinding; prepared?: RouteBinding; savedDefault?: RouteBinding['route'];
+}) {
   const path = { scope: gogo, goalId: intent.path.goalId };
   const first = { ...evidence, revision: 2 };
   const second = { ...evidence, revision: 5 };
@@ -364,15 +370,17 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
   const question = 'Which branch of the approved repository?';
   const objective = 'Review the repository.';
   const commit = 'b'.repeat(40);
-  const args = { role: 'supervisor', snapshot: { repositoryId: 'example-repo', commit, files: [{ path: 'src/a.ts', digest: hash }] },
+  const args = { role: routing?.role ?? 'supervisor', snapshot: { repositoryId: 'example-repo', commit, files: [{ path: 'src/a.ts', digest: hash }] },
     input: scoped, evidence: [], grantEpoch: epoch, previous: resumed === 'resume' ? null : second };
-  const invocation = { ...cliInvocation, agentRole: 'supervisor', requested: {
-    provider: ROUTES.supervisor.provider, model: ROUTES.supervisor.model, family: ROUTES.supervisor.family,
-  } };
+  const route = ROUTES[args.role];
+  const invocation = { ...cliInvocation, ...(routing && { invocationId: routing.invocationId }),
+    agentRole: args.role, requested: modelIdentity(route), route: route.ledger };
   const base = planAuthority().plan;
-  const plan = { ...base, pinnedModels: [invocation.requested], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
+  const plan = { ...base, pinnedModels: routing?.savedDefault ? [modelIdentity(routing.savedDefault)]
+    : [invocation.requested, ...(routing ? [modelIdentity(routing.current.route)] : [])], tasks: base.tasks.map(task => ({ ...task, baseRevision: commit })) };
   const turn = parseTurn({ args, invocation, intent: { ...intent, expectedRevision: sequence, planDigest: planDigest(plan),
-    approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args) } },
+    approvedAction: { ...intent.approvedAction, argumentsDigest: canonicalDigest(args),
+      ...(routing && { tool: { ...intent.approvedAction.tool!, destination: launcherTool(route.provider).destination } }) } },
     attempt: { version: 1, path: intent.path, logicalActionId: intent.logicalActionId, deliveryAttemptId: 'attempt-1',
       sequence: 1, recordedAt: invocation.reservedAt } });
   const goal = { version: 1, path, environmentId: 'dev', owner, phase: 'reasoning', workflowSequence: sequence,
@@ -395,6 +403,13 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
           invocation: { ...invocation, invocationId: 'next', work: { ...invocation.work, deliveryAttemptId } } } }];
       } else if (retry.offered && parameters?.includes(invocation.invocationId) && query.includes('FROM v2.reasoning_turns')) {
         rows = [{ body: parameters.includes('retryable') ? {} : retry.body }];
+      } else if (routing && query.includes('FROM v2.goal_role_routes')) {
+        rows = routing.current.revision === 0 ? [] : [routing.current];
+      } else if (routing && query.includes('FROM v2.goal_reasoning_defaults')) {
+        rows = routing.savedDefault ? [{ route: routing.savedDefault }] : [];
+      }
+      else if (routing?.prepared && query.includes('FROM v2.reasoning_turns') && parameters?.includes('prepared')) {
+        rows = [{ body: { routeBinding: routing.prepared } }];
       } else if (query.includes('FROM v2.delivery_attempts')) {
         rows = [{ started: retry.started, invocation_id: invocation.invocationId, body: turn.attempt }];
       } else if (query.includes('FROM v2.plan_versions')) {
@@ -413,7 +428,10 @@ function continuationFixture(t: TestContext, resumed?: 'resume' | 'answer') {
     },
   }));
   const collector = new ContextCollector(broker, { read: 'knowledge', export: 'knowledge' }, unexpected, unexpected);
-  const store = new ReasoningStore(broker, authenticate('worker'), collector, encryption, 'key');
+  const registry = loadRouteRegistry();
+  if (routing) registry.roles[routing.role].allow.push(routing.current.route);
+  const store = routing ? new RoutedStore(broker, authenticate('worker'), collector, encryption, 'key',
+    { recordReasoningNotice: unexpected }, registry) : new ReasoningStore(broker, authenticate('worker'), collector, encryption, 'key');
   return { load: () => store.load(path, sequence, false), retry, encryption, visited, objective, question, store, turn, path };
 }
 
@@ -441,6 +459,50 @@ for (const start of ['missing', 'started'] as const) {
     assert.deepEqual(result, { status: 'rejected', reason: denied });
   });
 }
+
+void test('#459 default registry and deployment template preserve the pilot challenger pin', async () => {
+  const template = await readFile(new URL('../../deploy/g5/templates/reasoning-routes.json', import.meta.url), 'utf8');
+  for (const registry of [loadRouteRegistry(), loadRouteRegistry(template)]) {
+    assert.deepEqual(registry.roles.challenger.default, modelIdentity(CLI_ROUTES.challenger));
+    assert.ok(registry.roles.challenger.allow.some(route => route.model === 'claude-opus-5-5'));
+  }
+});
+
+void test('#459 graph challenger uses the stored Goal default before checking the plan pin', async t => {
+  const opus = loadRouteRegistry().roles.challenger.allow.find(route => route.model === 'claude-opus-5-5')!;
+  assert.notDeepEqual(opus, defaultSelection('challenger'));
+  const { load, turn } = continuationFixture(t, 'answer', { role: 'challenger', invocationId: 'graph-challenger',
+    current: { route: opus, revision: 0 }, savedDefault: opus });
+  assert.equal(turn.invocation.requested.model, 'claude-fable-5-2');
+  const result = await load();
+  assert.ok(result?.kind === 'ready');
+  assert.deepEqual(result.turn.routeBinding, { route: opus, revision: 0 });
+  assert.deepEqual(boundInvocation(result.turn).requested, modelIdentity(opus));
+});
+
+void test('#459 worker readback retains A and selects the new revision for B', async t => {
+  const alternatives = {
+    supervisor: modelIdentity(CLI_ROUTES.investigator),
+    investigator: defaultSelection('synthesis'),
+    synthesis: defaultSelection('investigator'),
+    challenger: { provider: 'claude', family: 'claude', model: 'claude-opus-5-5' },
+  } satisfies Record<Role, RouteBinding['route']>;
+  for (const role of Object.keys(alternatives) as Role[]) {
+    await t.test(role, async t => {
+      const before = { route: defaultSelection(role), revision: 0 };
+      const after = { route: alternatives[role], revision: 1 };
+      const original = continuationFixture(t, 'answer', { role, invocationId: 'switch-a', current: after, prepared: before });
+      const next = continuationFixture(t, 'answer', { role, invocationId: 'switch-b', current: after });
+      const a = await original.load();
+      const b = await next.load();
+      assert.ok(a?.kind === 'ready' && b?.kind === 'ready');
+      assert.deepEqual(a.turn.routeBinding, before);
+      assert.deepEqual(b.turn.routeBinding, after);
+      assert.deepEqual(boundInvocation(a.turn).requested, modelIdentity(before.route));
+      assert.deepEqual(boundInvocation(b.turn).requested, modelIdentity(after.route));
+    });
+  }
+});
 
 void test('R49-03 store loads the original Owner question across two clarification answers', async t => {
   const { load, visited, objective, question } = continuationFixture(t);

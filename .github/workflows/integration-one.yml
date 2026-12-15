@@ -1,0 +1,106 @@
+name: Integration one
+# Issue #429: run one whole integration slot on a commit, with the same TAP gate as CI, so a fix can be
+# checked against real PostgreSQL/Temporal before full CI. Owner 2026-12-10: no name filter; only commits
+# that already contain this lane (the gate is read from the commit under test).
+# Advisory only: it is not a required check, writes nothing, and holds no secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Full commit SHA to test (any branch)
+        required: true
+        type: string
+      slot:
+        description: Integration slot name from tools/ci-shards.ts (for example integration-postgres-b-publication)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: integration-one-${{ inputs.ref }}-${{ inputs.slot }}
+  cancel-in-progress: false
+jobs:
+  run:
+    name: ${{ inputs.slot }}
+    if: github.ref == 'refs/heads/develop'
+    runs-on: blacksmith-4vcpu-ubuntu-2604
+    # Same bounds as ci.yml: job 20 minutes, slot step 19 minutes.
+    timeout-minutes: 20
+    steps:
+      - name: Validate inputs
+        env:
+          REF: ${{ inputs.ref }}
+          SLOT: ${{ inputs.slot }}
+        run: |
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::ref must be a full 40-character commit SHA'; exit 1; }
+          [[ "$SLOT" =~ ^integration-[a-z0-9-]+$ ]] || { echo '::error::slot must name an integration slot'; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Require a commit that contains this lane
+        run: |
+          test -f tools/integration-one-gate.ts ||
+            { echo '::error::the commit predates the integration-one lane; use full CI for it'; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Install dependencies
+        run: |
+          npm install --global npm@10.9.7 >/dev/null
+          test "$(npm -v)" = 10.9.7
+          npm ci --no-audit --no-fund
+      - name: Resolve slot script
+        id: slot
+        env:
+          SLOT: ${{ inputs.slot }}
+          REF: ${{ inputs.ref }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REF"
+          # The slot's script comes from the trusted-admission roster, the same source the gate uses.
+          node --import tsx --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            import { integrationShards } from './tools/ci-shards.ts';
+            import { policySchema } from './tools/trusted-admission/contract.ts';
+            const policy = policySchema.parse(JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
+            const gate = policy.roster.find(entry => entry.slot === process.env.SLOT);
+            if (!integrationShards.some(entry => entry.name === process.env.SLOT) || gate?.kind !== 'tap' || !gate.script) {
+              console.error('unknown integration slot ' + process.env.SLOT); process.exit(1);
+            }
+            console.log('script=' + gate.script);
+          " >> "$GITHUB_OUTPUT"
+      - name: Check Docker on the runner
+        run: |
+          docker version --format 'client={{.Client.Version}} server={{.Server.Version}}' ||
+            { echo '::error::Docker daemon unreachable for the runner user'; exit 1; }
+      - name: Run ${{ steps.slot.outputs.script }}
+        timeout-minutes: 19
+        env:
+          SCRIPT: ${{ steps.slot.outputs.script }}
+        run: |
+          set -o pipefail
+          npm run "$SCRIPT" 2>&1 | tee integration.log
+      - name: Apply the slot gate
+        env:
+          SLOT: ${{ inputs.slot }}
+        run: node --import tsx tools/integration-one-gate.ts "$SLOT" integration.log
+      - name: Summarise TAP result
+        if: always()
+        run: |
+          test -f integration.log || exit 0
+          {
+            echo '### Integration one'
+            echo
+            echo '```'
+            grep -E '^# (tests|pass|fail|cancelled|skipped|duration_ms)' integration.log | tail -n 6 || true
+            grep -E '^\s*not ok [0-9]+ - ' integration.log | head -n 20 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload TAP log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: integration-one-${{ inputs.slot }}
+          path: integration.log
+          if-no-files-found: ignore
+          retention-days: 7

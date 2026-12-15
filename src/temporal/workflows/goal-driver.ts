@@ -208,7 +208,7 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
       const pending = state.pending;
       if (pending) {
         const kind = pending.control.kind;
-        const next = reduce(state, pending.control);
+        const next = reduce(state, pending.control, true, false);
         const result = await retryTransition('commit', () => validateCommitReply(
           control.commit({ ref, before: state.cursor, pending, phase: next.phase, wait: next.wait, admission: next.admission }), pending.sequence));
         if (result.kind === 'fenced') {

@@ -7,7 +7,7 @@ import { LifecycleRecordSchema } from '../contracts/lifecycle.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { deny, digest, EvidenceRefSchema, GoalPathSchema, id, sameGoal, sameRun, SubjectSchema, text } from '../contracts/scope.ts';
-import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
+import type { EvidenceRef, GoalPath, PlanPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema } from '../contracts/usage.ts';
 import type { UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
 import { SafeQuestion } from '../context/assessment.ts';
@@ -22,6 +22,7 @@ import { requireEnabledSkillVersions } from '../persistence/skill-versions.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { apiReserveMicros, reserveG3 } from '../persistence/benchmark.ts';
+import { PilotTurnInProgress, pilotAttemptInvocation } from '../persistence/effects.ts';
 import { appendUsage } from '../persistence/usage.ts';
 import { Outcome } from './graph.ts';
 import { Checkpoint, checkpointIsPublished, checkpointRef, contentBinding, ContentMetadata, LaunchArguments,
@@ -31,7 +32,9 @@ import { LaunchFailure } from '../contracts/cli.ts';
 import { CliReceipt, hasTerminalReceipt, settlement } from './receipt.ts';
 import { providerVerifiedModel } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
-import { ROUTES } from './routes.ts';
+import { defaultSelection, launcherTool, modelIdentity, RouteBinding, ROUTES, type CriticModel,
+  type RouteRegistry } from './routes.ts';
+import { readRoleRoute, seedGoalRoleRoutes } from '../persistence/role-route-change.ts';
 import type { ReasoningProvider } from './routes.ts';
 
 export { Checkpoint, checkpointRef, contentBinding, ContentMetadata, LaunchArguments, StoredCheckpoint } from './checkpoint.ts';
@@ -46,12 +49,26 @@ const TurnRequest = z.strictObject({
       || intent.approvedAction.tool === null || !sameRun(intent.path, attempt.path) || attempt.logicalActionId !== intent.logicalActionId
       || work.kind !== 'execution' || !sameRun(work.run, intent.path) || work.deliveryAttemptId !== attempt.deliveryAttemptId
       || Boolean(args.critiqueRequestDigest) !== (invocation.phase === 'critique') || invocation.agentRole !== args.role || invocation.route !== route.ledger
-      || requested.provider !== route.provider || requested.model !== route.model || requested.family !== route.family) {
+      || requested.provider !== route.provider || requested.family !== route.family
+      || (requested.model !== route.model && !(args.role === 'challenger'
+        && requested.model === 'claude-opus-5-5'))) {
     ctx.addIssue({ code: 'custom', message: 'invalid_reasoning_turn_binding' });
   }
 });
 export const parseTurn = (input: unknown) => TurnRequest.parse(input);
-export type TurnRequest = z.infer<typeof TurnRequest>;
+export type TurnRequest = z.infer<typeof TurnRequest> & { routeBinding?: RouteBinding };
+
+export const turnRoute = (turn: TurnRequest) => turn.routeBinding?.route ?? (turn.args.role === 'challenger'
+  ? RouteBinding.shape.route.parse(turn.invocation.requested) : defaultSelection(turn.args.role));
+
+export function boundInvocation(turn: TurnRequest): UsageInvocation {
+  return turn.routeBinding ? { ...turn.invocation, requested: modelIdentity(turn.routeBinding.route) } : turn.invocation;
+}
+
+export function baseTurn(turn: TurnRequest) {
+  const { args, intent, attempt, invocation } = turn;
+  return { args, intent, attempt, invocation };
+}
 
 const billedUsdSchema = z.number().nonnegative().optional();
 export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt, billedUsd: billedUsdSchema });
@@ -120,7 +137,7 @@ export class ReasoningStore {
 
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, collector: ContextCollector,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string,
-    private readonly commands: Pick<Commands, 'recordReasoningNotice'>) {
+    private readonly commands: Pick<Commands, 'recordReasoningNotice'>, private readonly routes?: RouteRegistry) {
     this.#collector = collector;
   }
 
@@ -173,7 +190,7 @@ export class ReasoningStore {
       const first = parseTurn(original.body);
       const candidates = (await sql.query(`SELECT body,ordinal FROM v2.reasoning_retries WHERE scope_id=$1 AND goal_id=$2
         AND sequence=$3 ORDER BY ordinal`, [...goalKey(path), sequence])).rows;
-      let turn = first;
+      let turn: TurnRequest = first;
       // The schema admits at most 19 replacements. Classify the final attempt even without one.
       for (let index = 0; index <= candidates.length; index++) {
         if (!await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) break;
@@ -202,8 +219,10 @@ export class ReasoningStore {
         return deny('stale_reasoning_request');
       }
       const plan = await this.#pinnedPlan(sql, path, head, turn);
+      const routeBinding = this.routes && await this.#routeFor(sql, path, sequence, turn, first.invocation.invocationId);
+      if (routeBinding) turn = { ...turn, routeBinding };
       const task = plan.tasks.find(item => item.path.taskId === turn.intent.path.taskId);
-      if (!plan.pinnedModels.some(model => canonicalDigest(model) === canonicalDigest(turn.invocation.requested))
+      if (!plan.pinnedModels.some(model => canonicalDigest(model) === canonicalDigest(boundInvocation(turn).requested))
           || !task || task.repositoryId !== turn.args.snapshot.repositoryId || task.baseRevision !== turn.args.snapshot.commit
           || !turn.args.snapshot.files.every(file => task.allowedPaths.some(allowed => file.path === allowed
             || (allowed.endsWith('/') && file.path.startsWith(allowed))))) return deny('reasoning_outside_approved_plan');
@@ -234,7 +253,7 @@ export class ReasoningStore {
   async authorizeStart(path: GoalPath, sequence: number, window: string, turn: TurnRequest,
     manifestDigest: string, nonce: string, { sql, head, attempt, invocation }: EffectReadout, claim?: Turn) {
     await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, head, claim);
-    if (canonicalDigest(invocation) !== canonicalDigest(turn.invocation) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
+    if (canonicalDigest(invocation) !== canonicalDigest(boundInvocation(turn)) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
       return deny('stale_reasoning_invocation');
     }
     const row = (await sql.query(`SELECT v2.lock_g2_window(w.window_id) AS expiry FROM v2.reasoning_turns t JOIN v2.reasoning_windows w
@@ -246,7 +265,7 @@ export class ReasoningStore {
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb
           UNION ALL SELECT 1 FROM v2.reasoning_retries r
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb)`,
-    [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, turn, nonce])).rows[0];
+    [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, baseTurn(turn), nonce])).rows[0];
     if (!row?.expiry) return deny('reasoning_window_unavailable');
     const plan = await this.#pinnedPlan(sql, path, head, turn);
     await requireEnabledSkillVersions(sql, plan.skillDigests);
@@ -258,20 +277,29 @@ export class ReasoningStore {
       await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, undefined, claim);
       if (await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)) return deny('reasoning_reconciliation_required');
       const key = id.parse(window);
+      const invocation = boundInvocation(turn);
+      if (this.routes) {
+        const first = (await sql.query('SELECT body FROM v2.reasoning_requests WHERE (scope_id,goal_id,sequence)=($1,$2,$3)',
+          [...goalKey(path), sequence])).rows[0];
+        const original = parseTurn(first?.body);
+        const binding = await this.#routeFor(sql, path, sequence, turn, original.invocation.invocationId);
+        if (!turn.routeBinding || canonicalDigest(binding) !== canonicalDigest(turn.routeBinding)) return deny('role_route_changed');
+        await seedGoalRoleRoutes(sql, path, this.routes);
+      }
       const lane = (await sql.query('SELECT lane FROM v2.reasoning_windows WHERE scope_id=v2.selected_scope() AND window_id=$1',
         [key])).rows[0]?.lane;
       if (lane === 'g3' || turn.invocation.phase === 'critique' || turn.invocation.route === 'api') {
         if (turn.invocation.work.kind !== 'execution' || !sameGoal(path, turn.invocation.work.run)) {
           return deny('wrong_usage_parent');
         }
-        const micros = turn.invocation.route === 'api' ? apiReserveMicros(turn.invocation) : 0;
+        const micros = turn.invocation.route === 'api' ? apiReserveMicros(invocation, turn.routeBinding?.route) : 0;
         if (micros === null) return deny('invalid_g3_reservation_route');
-        await reserveG3(sql, key, turn.invocation, micros);
+        await reserveG3(sql, key, invocation, micros, turn.routeBinding?.route);
       } else {
         const reserved = (await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [key])).rows[0]?.allowed;
         if (reserved !== true) return false;
-        await appendUsage(sql, { version: 1, kind: 'reservation', invocation: turn.invocation,
-          recordedAt: new Date().toISOString(), recordId: canonicalDigest({ invocation: turn.invocation, kind: 'reservation' }) }, path);
+        await appendUsage(sql, { version: 1, kind: 'reservation', invocation,
+          recordedAt: new Date().toISOString(), recordId: canonicalDigest({ invocation, kind: 'reservation' }) }, path);
       }
       if (turn.intent.state === 'recorded') {
         const { planId, taskId, executionRunId } = turn.intent.path;
@@ -281,7 +309,8 @@ export class ReasoningStore {
         [...goalKey(path), planId, taskId, executionRunId, turn.intent.logicalActionId, turn.invocation.invocationId, turn.intent]);
       }
       await this.#write(sql, path, sequence, 'prepared', turn.invocation.invocationId, {
-        containerNonce, window, manifestDigest, turnDigest: canonicalDigest(turn), attemptId: turn.attempt.deliveryAttemptId,
+        containerNonce, window, manifestDigest, turnDigest: canonicalDigest(turn),
+        ...(turn.routeBinding && { routeBinding: turn.routeBinding }), attemptId: turn.attempt.deliveryAttemptId,
       });
       return true;
     }).catch((error: unknown) => {
@@ -454,6 +483,14 @@ export class ReasoningStore {
     });
   }
 
+  async preparedTurn(sql: Sql, path: GoalPath, turn: TurnRequest) {
+    const prepared = await this.#read(sql, path, turn.intent.expectedRevision, 'prepared', turn.invocation.invocationId);
+    const record = z.object({ turnDigest: digest, routeBinding: RouteBinding.optional() }).parse(prepared);
+    const bound = { ...baseTurn(turn), ...(record.routeBinding && { routeBinding: record.routeBinding }) };
+    if (record.turnDigest !== canonicalDigest(bound)) return deny('reasoning_attempt_unavailable');
+    return bound;
+  }
+
   async markReconciledAbsence(sql: Sql, path: GoalPath, turn: TurnRequest, proof: EvidenceRef, missing: boolean) {
     const head = await lockGoal(sql, path);
     if (!sameGoal(path, turn.attempt.path) || !(head.workflow_fenced || head.recovery_readback
@@ -466,7 +503,7 @@ export class ReasoningStore {
         || await this.#read(sql, path, sequence, 'readback', invocation) !== undefined)) return deny('reasoning_attempt_unavailable');
     const prepared = await this.#read(sql, path, sequence, 'prepared', invocation);
     if (missing && prepared === undefined) return false;
-    if (z.object({ turnDigest: digest }).parse(prepared).turnDigest !== canonicalDigest(turn)) return deny('reasoning_attempt_unavailable');
+    await this.preparedTurn(sql, path, turn);
     await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
       VALUES ($1,$2,$3,'retryable',$4,$5) ON CONFLICT DO NOTHING`,
     [...goalKey(path), sequence, invocation, { proof: EvidenceRefSchema.parse(proof) }]);
@@ -503,6 +540,31 @@ export class ReasoningStore {
       this.#read(sql, path, sequence, 'observed', turn.invocation.invocationId));
     return metadata === undefined ? null : this.#withContent(this.context, path, sequence, 'observed',
       metadata, 'citation', AbortSignal.timeout(5_000), value => Observation.parse(value));
+  }
+
+  async #routeFor(sql: Sql, path: GoalPath, sequence: number, turn: TurnRequest, original: string): Promise<RouteBinding> {
+    const { role } = turn.args;
+    const stored = await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)
+      ?? (turn.invocation.invocationId === original ? undefined : await this.#read(sql, path, sequence, 'prepared', original));
+    if (stored) {
+      const binding = z.object({ routeBinding: RouteBinding.optional() }).parse(stored).routeBinding;
+      return binding ?? { route: turnRoute(baseTurn(turn)), revision: 0 };
+    }
+    const registry = this.routes ?? deny('reasoning_route_registry_unavailable');
+    // A critique request already carries the candidate's exact pin. Preserve its identity.
+    if (turn.args.critiqueRequestDigest) {
+      const route = RouteBinding.shape.route.parse(turn.invocation.requested);
+      if (!registry.roles[role].allow.some(allowed => canonicalDigest(allowed) === canonicalDigest(route))) {
+        return deny('role_route_allowlist');
+      }
+      return { route, revision: 0 };
+    }
+    const selected = await readRoleRoute(sql, path, role, registry);
+    if (!registry.roles[role].allow.some(route => canonicalDigest(route) === canonicalDigest(selected.route))
+        || turn.intent.approvedAction.tool?.destination !== launcherTool(selected.route.provider).destination) {
+      return deny('role_route_allowlist');
+    }
+    return selected;
   }
 
   async #pinnedPlan(sql: Sql, path: GoalPath, head: EffectReadout['head'], turn: TurnRequest) {
@@ -600,7 +662,7 @@ const PilotAuthor = z.strictObject({
 
 export class PilotPlannerStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly path: GoalPath, private readonly sequence: number, private readonly envelopeDigest: string,
+    private readonly path: PlanPath, private readonly sequence: number, private readonly envelopeDigest: string,
     private readonly manifestDigest: string, private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
@@ -612,20 +674,22 @@ export class PilotPlannerStore {
     await this.#run(async sql => {
       await sql.query(`INSERT INTO v2.pilot_planning_envelopes
         (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest)
-        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,goal_id) DO NOTHING`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,goal_id,revision) DO NOTHING`,
       [...goalKey(this.path), actorId, principalId, this.sequence, this.envelopeDigest, this.manifestDigest]);
       const row = (await sql.query(`SELECT revision,envelope_digest,manifest_digest FROM v2.pilot_planning_envelopes
-        WHERE (scope_id,goal_id)=($1,$2)`, [...goalKey(this.path)])).rows[0];
+        WHERE (scope_id,goal_id,revision)=($1,$2,$3)`, [...goalKey(this.path), this.sequence])).rows[0];
       if (!row || Number(row.revision) !== this.sequence || row.envelope_digest !== this.envelopeDigest
           || row.manifest_digest !== this.manifestDigest) return deny('pilot_planner_envelope_changed');
     });
   }
 
-  async #row(sql: Sql) {
-    const row = (await sql.query(`SELECT p.*,r.body AS invocation,l.body AS settlement
+  async #row(sql: Sql, lock = false) {
+    const row = (await sql.query(`SELECT p.*,r.body AS invocation,l.body AS settlement,
+        GREATEST(0, ceil(extract(epoch FROM (p.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
       FROM v2.pilot_planner_turns p JOIN v2.usage_reservations r USING (scope_id,invocation_id)
       LEFT JOIN v2.usage_ledger l ON (l.scope_id,l.invocation_id,l.kind)=(p.scope_id,p.invocation_id,'settlement')
-      WHERE (p.scope_id,p.goal_id)=($1,$2)`, [...goalKey(this.path)])).rows[0];
+      WHERE (p.scope_id,p.goal_id,p.revision)=($1,$2,$3) AND p.dispatch_state IS DISTINCT FROM 'absent'
+      ${lock ? 'FOR UPDATE OF p' : ''}`, [...goalKey(this.path), this.sequence])).rows[0];
     if (row && (row.envelope_digest !== this.envelopeDigest || row.manifest_digest !== this.manifestDigest
         || Number(row.revision) !== this.sequence)) return deny('pilot_planner_envelope_changed');
     return row;
@@ -642,30 +706,49 @@ export class PilotPlannerStore {
       const row = await this.#row(sql);
       if (row?.invocation_id !== id || row.observation !== null) return deny('pilot_planner_observation_conflict');
       const result = await sql.query(`UPDATE v2.pilot_planner_turns SET observation=$3
-        WHERE scope_id=$1 AND goal_id=$2 AND observation IS NULL`,
-      [...goalKey(this.path), { keyId: this.keyId, digest, ciphertext: ciphertext.toString('base64') }]);
+        WHERE scope_id=$1 AND goal_id=$2 AND observation IS NULL AND invocation_id=$4
+          AND dispatch_state IS DISTINCT FROM 'absent'`,
+      [...goalKey(this.path), { keyId: this.keyId, digest, ciphertext: ciphertext.toString('base64') }, id]);
       if (result.rowCount !== 1) return deny('pilot_planner_observation_conflict');
     });
   }
 
   async settle() {
+    const snapshot = await this.#run(sql => this.#row(sql));
+    if (!snapshot) return undefined;
+    if (snapshot.dispatch_state === 'pending' && snapshot.observation !== null) {
+      return deny('pilot_planning_reconciliation_required');
+    }
+    const stored = Envelope.safeParse(snapshot.observation).data;
+    if (!stored) {
+      if (snapshot.observation === null && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
+        const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+        if (remaining > 0) throw new PilotTurnInProgress(remaining);
+      }
+      if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) return undefined;
+      return deny('pilot_planning_reconciliation_required');
+    }
+    const invocation = UsageInvocationSchema.parse(snapshot.invocation);
+    if (invocation.invocationId !== snapshot.invocation_id || invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis'
+        || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
+        || invocation.work.planningWorkId !== this.path.planId
+        || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)) return deny('pilot_planner_turn_mismatch');
+    const bytes = await this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
+      receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest));
+    if (sha256(bytes) !== stored.digest) return deny('artifact_digest_mismatch');
+    const { receipt, output, billedUsd } = PilotObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+    if (!hasTerminalReceipt(receipt)) return deny('pilot_planning_reconciliation_required');
     return this.#run(async sql => {
-      const row = await this.#row(sql);
-      if (!row) return undefined;
-      const stored = Envelope.safeParse(row.observation).data;
-      if (!stored) return deny('pilot_planning_reconciliation_required');
-      const invocation = UsageInvocationSchema.parse(row.invocation);
-      if (invocation.invocationId !== row.invocation_id || invocation.phase !== 'plan' || invocation.agentRole !== 'synthesis'
-          || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
-          || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)) return deny('pilot_planner_turn_mismatch');
-      const bytes = await transactionIO(() => this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
-        receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest)));
-      if (sha256(bytes) !== stored.digest) return deny('artifact_digest_mismatch');
-      const { receipt, output, billedUsd } = PilotObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
-      if (!hasTerminalReceipt(receipt)) return deny('pilot_planning_reconciliation_required');
+      const row = await this.#row(sql, true);
+      if (row?.invocation_id !== invocation.invocationId || canonicalDigest(row.observation) !== canonicalDigest(stored)) {
+        return deny('pilot_planner_observation_conflict');
+      }
       const expected = settlement(invocation, receipt, output !== null && billedUsd !== undefined, billedUsd);
-      const parsed = UsageLedgerRecordSchema.safeParse(row.settlement).data;
-      if (!parsed && row.settlement !== null) return deny('pilot_planner_settlement_mismatch');
+      const saved = (await sql.query(`SELECT body FROM v2.usage_ledger
+        WHERE (scope_id,invocation_id,kind)=($1,$2,'settlement')`,
+      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body;
+      const parsed = UsageLedgerRecordSchema.safeParse(saved).data;
+      if (!parsed && saved !== undefined) return deny('pilot_planner_settlement_mismatch');
       if (parsed && (parsed.kind !== 'settlement' || parsed.outcome !== expected.outcome
           || parsed.providerRequestId !== expected.providerRequestId || canonicalDigest(parsed.invocation) !== canonicalDigest(invocation)
           || canonicalDigest(parsed.raw) !== canonicalDigest(expected.raw) || canonicalDigest(parsed.units) !== canonicalDigest(expected.units)
@@ -695,11 +778,13 @@ export class PilotPlannerStore {
       if (!row || Envelope.parse(row.observation).digest !== observationDigest
           || canonicalDigest(row.settlement) !== canonicalDigest(usage)
           || (author && canonicalDigest(row.author) !== canonicalDigest(author))) return deny('pilot_planner_author_mismatch');
-      if (author) return;
+      if (row.author && canonicalDigest(row.author) === canonicalDigest(expected)) return;
       const result = await sql.query(`UPDATE v2.pilot_planner_turns SET author=$3
-        WHERE scope_id=$1 AND goal_id=$2 AND author IS NULL AND observation->>'digest'=$4`,
-      [...goalKey(this.path), expected, observationDigest]);
-      if (result.rowCount !== 1) return deny('pilot_planner_author_mismatch');
+        WHERE scope_id=$1 AND goal_id=$2 AND author IS NULL AND observation->>'digest'=$4 AND invocation_id=$5`,
+      [...goalKey(this.path), expected, observationDigest, usage.invocation.invocationId]);
+      if (result.rowCount !== 1 && canonicalDigest((await this.#row(sql))?.author ?? null) !== canonicalDigest(expected)) {
+        return deny('pilot_planner_author_mismatch');
+      }
     });
     return { planDigest, usage };
   }
@@ -715,8 +800,10 @@ type PilotCriticObservation = z.infer<typeof PilotCriticObservation>;
 
 export class PilotCriticStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly path: GoalPath, private readonly sequence: number, private readonly planDigest: string,
-    private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
+    private readonly path: PlanPath, private readonly sequence: number, private readonly planDigest: string,
+    private readonly encryption: ArtifactEncryption, private readonly keyId: string,
+    private readonly controlReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>,
+    private readonly criticModel: CriticModel = modelIdentity(ROUTES.challenger)) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
     return this.broker.run(this.context, { purpose: 'reason', action: 'read' }, work);
@@ -728,12 +815,12 @@ export class PilotCriticStore {
       const keys = goalKey(this.path);
       await sql.query(`INSERT INTO v2.pilot_critique_runs
         (scope_id,goal_id,actor_id,principal_id,revision,envelope_digest,manifest_digest,plan_digest)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id) DO NOTHING`,
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id,revision) DO NOTHING`,
       [...keys, actorId, principalId, this.sequence, envelopeDigest, manifestDigest, this.planDigest]);
-      const row = (await sql.query(`SELECT deadline FROM v2.pilot_critique_runs WHERE
+      const row = (await sql.query(`SELECT 1 FROM v2.pilot_critique_runs WHERE
         (scope_id,goal_id,revision,envelope_digest,manifest_digest,plan_digest)=($1,$2,$3,$4,$5,$6)`,
       [...keys, this.sequence, envelopeDigest, manifestDigest, this.planDigest])).rows[0];
-      return z.date().parse(row?.deadline).getTime();
+      if (!row) return deny('pilot_planner_author_mismatch');
     });
   }
 
@@ -742,9 +829,9 @@ export class PilotCriticStore {
     return this.#run(async sql => {
       const keys = goalKey(this.path);
       await sql.query(`INSERT INTO v2.pilot_critique_outbox
-        (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,reason,event_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,goal_id,turn_id,reason) DO NOTHING`,
-      [...keys, actorId, principalId, this.planDigest, turnId, reason, eventId]);
+        (scope_id,goal_id,actor_id,principal_id,plan_digest,turn_id,reason,event_id,plan_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (scope_id,goal_id,turn_id,reason) DO NOTHING`,
+      [...keys, actorId, principalId, this.planDigest, turnId, reason, eventId, this.path.planId]);
       const saved = (await sql.query(`SELECT event_id FROM v2.pilot_critique_outbox
         WHERE (scope_id,goal_id,plan_digest,turn_id,reason)=($1,$2,$3,$4,$5)`,
       [...keys, this.planDigest, turnId, reason])).rows[0];
@@ -762,55 +849,84 @@ export class PilotCriticStore {
     const session = input?.receipt.raw.source === 'claude_result' ? input.receipt.raw.eventId : null;
     await this.#run(async sql => {
       const result = await sql.query(`UPDATE v2.pilot_critic_turns SET lease_closed=true,observation=$6,session_id=$7
-        WHERE (scope_id,goal_id,plan_digest,invocation_id,lease_id)=($1,$2,$3,$4,$5) AND NOT lease_closed`,
+        WHERE (scope_id,goal_id,plan_digest,invocation_id,lease_id)=($1,$2,$3,$4,$5) AND NOT lease_closed AND dispatch_state IS DISTINCT FROM 'absent'`,
       [...goalKey(this.path), this.planDigest, invocationId, leaseId, encrypted ?? null, session]);
       if (result.rowCount !== 1) return deny('pilot_critique_lease_conflict');
     });
   }
 
-  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string }) {
-    return this.#run(async sql => {
-      const row = (await sql.query(`SELECT c.*,r.body AS invocation,u.body AS settlement
-        FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
-        LEFT JOIN v2.usage_ledger u ON (u.scope_id,u.invocation_id,u.kind)=(c.scope_id,c.invocation_id,'settlement')
-        WHERE (c.scope_id,c.goal_id,c.slot)=($1,$2,$3) FOR UPDATE OF c`,
-      [...goalKey(this.path), binding.slot])).rows[0];
-      if (!row) return { kind: 'missing' as const };
-      if (row.plan_digest !== this.planDigest || row.turn_id !== binding.turnId || row.request_digest !== binding.requestDigest
-          || row.invocation_id !== binding.invocationId || row.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
-      if (!row.lease_closed || row.observation === null) return { kind: 'unconfirmed' as const };
-      const stored = Envelope.parse(row.observation);
-      const invocation = UsageInvocationSchema.parse(row.invocation);
-      const route = ROUTES.challenger;
-      if (invocation.invocationId !== binding.invocationId || invocation.phase !== 'critique'
-          || invocation.agentRole !== 'challenger' || invocation.route !== route.ledger
-          || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
-          || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)
-          || canonicalDigest(invocation.requested) !== canonicalDigest({ provider: route.provider, model: route.model, family: route.family })) {
+  async readback(binding: { slot: string; turnId: string; requestDigest: string; invocationId: string; fenceDigest: string },
+    attemptId?: string) {
+    const rowFor = async (sql: Sql, exactInvocation?: string, lock = false) => (await sql.query(`SELECT c.*,r.body AS invocation,
+        GREATEST(0, ceil(extract(epoch FROM (c.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
+      FROM v2.pilot_critic_turns c JOIN v2.usage_reservations r USING (scope_id,invocation_id)
+      WHERE (c.scope_id,c.goal_id,c.slot,c.plan_digest)=($1,$2,$3,$4)
+        AND (${exactInvocation ? 'c.invocation_id=$5' : "c.dispatch_state IS DISTINCT FROM 'absent'"})
+      ${lock ? 'FOR UPDATE OF c' : ''}`, [...goalKey(this.path), binding.slot, this.planDigest,
+      ...(exactInvocation ? [exactInvocation] : [])])).rows[0];
+    const snapshot = await this.#run(sql => rowFor(sql, attemptId));
+    if (!snapshot) return { kind: 'missing' as const };
+    const invocationId = pilotAttemptInvocation(binding.invocationId, Number(snapshot.attempt ?? 1));
+    if (snapshot.plan_digest !== this.planDigest || snapshot.turn_id !== binding.turnId || snapshot.request_digest !== binding.requestDigest
+        || snapshot.invocation_id !== invocationId || snapshot.fence_digest !== binding.fenceDigest) return deny('critique_readback_mismatch');
+    if (snapshot.lease_closed && snapshot.observation === null) return { kind: 'unconfirmed' as const };
+    // Only another caller waits on a live lease. The holder reads its own attempt after the activity has returned.
+    if (!attemptId && snapshot.observation === null
+        && (snapshot.dispatch_state === 'pending' || snapshot.dispatch_state === 'dispatched')) {
+      const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
+      if (remaining > 0) throw new PilotTurnInProgress(remaining);
+    }
+    if (snapshot.dispatch_state === 'pending' && snapshot.observation === null) {
+      return { kind: 'missing' as const };
+    }
+    if (!snapshot.lease_closed || snapshot.observation === null) return { kind: 'unconfirmed' as const };
+    const stored = Envelope.parse(snapshot.observation);
+    const invocation = UsageInvocationSchema.parse(snapshot.invocation);
+    const route = this.criticModel;
+    if (invocation.invocationId !== invocationId || invocation.phase !== 'critique'
+        || invocation.agentRole !== 'challenger' || invocation.route !== 'claude_cli'
+        || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
+        || invocation.work.planningWorkId !== this.path.planId
+        || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)
+        || canonicalDigest(invocation.requested) !== canonicalDigest({ provider: route.provider, model: route.model, family: route.family })) {
+      return deny('critique_readback_mismatch');
+    }
+    const bytes = await this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
+      receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest));
+    if (sha256(bytes) !== stored.digest) return deny('critique_readback_mismatch');
+    const { receipt, output, neverStarted, startFenceDenied } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+    if (receipt.raw.source === 'claude_result' ? receipt.raw.eventId !== snapshot.session_id : snapshot.session_id !== null) {
+      return deny('critique_readback_mismatch');
+    }
+    const served = providerVerifiedModel(receipt);
+    const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
+    const retire = neverStarted && !startFenceDenied && snapshot.dispatch_state !== 'absent';
+    const broker = retire ? await this.controlReadback?.() ?? deny('critique_readback_mismatch') : this.broker;
+    return broker.run(this.context, { purpose: 'reason', action: 'read' }, async sql => {
+      const row = await rowFor(sql, invocationId, true);
+      if (row?.invocation_id !== invocationId || canonicalDigest(row.observation) !== canonicalDigest(stored)) {
         return deny('critique_readback_mismatch');
       }
-      const bytes = await transactionIO(() => this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
-        receiptBinding(this.path, this.sequence, invocation.invocationId, stored.digest)));
-      if (sha256(bytes) !== stored.digest) return deny('critique_readback_mismatch');
-      const { receipt, output, neverStarted, startFenceDenied } = PilotCriticObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
-      if (receipt.raw.source === 'claude_result' ? receipt.raw.eventId !== row.session_id : row.session_id !== null) {
-        return deny('critique_readback_mismatch');
-      }
-      const served = providerVerifiedModel(receipt);
-      const exact = served?.provider === route.provider && served.model === route.model && served.family === route.family;
       const expected = settlement(invocation, receipt, exact && output !== null);
       if (neverStarted || (receipt.raw.source === 'claude_result' && expected.outcome === 'lost_response')) {
         expected.outcome = 'failed';
       }
-      if (row.settlement === null) await appendUsage(sql, expected, this.path);
-      const record = UsageLedgerRecordSchema.parse((await sql.query(`SELECT body FROM v2.usage_ledger
+      const saved = (await sql.query(`SELECT body FROM v2.usage_ledger
         WHERE (scope_id,invocation_id,kind)=($1,$2,'settlement')`,
-      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body);
+      [goalKey(this.path)[0], invocation.invocationId])).rows[0]?.body;
+      if (saved === undefined) await appendUsage(sql, expected, this.path);
+      const record = UsageLedgerRecordSchema.parse(saved ?? expected);
       if (record.kind !== 'settlement' || canonicalDigest(record) !== canonicalDigest({
         ...expected, recordedAt: record.recordedAt, cost: 'billingPeriod' in expected.cost
           ? { ...expected.cost, billingPeriod: record.recordedAt.slice(0, 7) } : expected.cost,
       })) return deny('critique_readback_mismatch');
       if (startFenceDenied) return { kind: 'invalid_input' as const, code: 'pilot_critic_start_fence' };
+      if (neverStarted && row.dispatch_state !== 'absent') {
+        const { rows: [result] } = await sql.query('SELECT v2.retire_pilot_critic($1,$2,$3,$4) AS retired',
+          [...goalKey(this.path), invocationId, Buffer.from(bytes).toString('utf8')]);
+        if (result?.retired !== true) return deny('critique_readback_mismatch');
+      }
+      if (neverStarted && !attemptId) return { kind: 'missing' as const };
       if (!exact) return { kind: 'unavailable' as const, reason: receipt.raw.source === 'claude_result'
         ? 'independent_family_unverified' as const : 'provider_unavailable' as const };
       if (record.outcome !== 'succeeded' || receipt.raw.source !== 'claude_result') {

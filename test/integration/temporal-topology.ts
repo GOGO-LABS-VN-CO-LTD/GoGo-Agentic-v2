@@ -288,8 +288,8 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
 
 type PilotTopology = Awaited<ReturnType<typeof startPilotTopology>>;
 
-export function withPilotTopology(t: TestContext, use: (topology: PilotTopology) => Promise<void>, environmentId?: string) {
-  return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown, environmentId)));
+export function withPilotTopology(t: TestContext, use: (topology: PilotTopology) => Promise<void>, environmentId?: string, rolePolicy?: PilotConfig['rolePolicy']) {
+  return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown, environmentId, rolePolicy)));
 }
 
 export async function waitForPilotFrontend(
@@ -301,7 +301,8 @@ export async function waitForPilotFrontend(
     signal.throwIfAborted();
     try {
       const health = await connection.withAbortSignal(signal, () =>
-        connection.withDeadline(Math.min(deadline, Date.now() + 4_000), () => connection.healthService.check({})));
+        connection.withDeadline(Math.min(deadline, Date.now() + 4_000), () =>
+          connection.healthService.check({ service: 'temporal.api.workflowservice.v1.WorkflowService' })));
       signal.throwIfAborted();
       // gRPC health ServingStatus.SERVING.
       if (Number(health.status) === 1) return;
@@ -317,7 +318,7 @@ export async function waitForPilotFrontend(
   throw new Error('Timed out waiting for Temporal pilot frontend to report SERVING', { cause: lastError });
 }
 
-async function startPilotTopology(t: TestContext, shutdown: Close[], environmentId?: string) {
+async function startPilotTopology(t: TestContext, shutdown: Close[], environmentId?: string, rolePolicy?: PilotConfig['rolePolicy']) {
   const network = await new Network().start();
   shutdown.push(() => network.stop());
   const pg = await buildTopologyPostgres().withNetwork(network).start();
@@ -367,7 +368,7 @@ async function startPilotTopology(t: TestContext, shutdown: Close[], environment
     schemaOutput = resumed.output;
   } finally { await tools.stop(); }
 
-  const files = await pilotFiles(t, url, environmentId);
+  const files = await pilotFiles(t, url, environmentId, rolePolicy);
   async function storeConfig(database: keyof typeof passwords) {
     const db = new URL(url);
     db.pathname = '/' + database;

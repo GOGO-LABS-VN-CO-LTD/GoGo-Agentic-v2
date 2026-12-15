@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
+import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
@@ -254,12 +255,30 @@ inGitFixture('TA-NEW-01 executionSubject binds a real controller request by cand
 });
 
 type FakeArtifacts = Record<string, { artifact: ResultManifest['controllerArtifact']; text: string }>;
-function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts) {
+function fakeApiPreload(dir: string, responses: Record<string, unknown>, artifacts: FakeArtifacts,
+  jobsSequence?: { url: string; snapshots: unknown[] }) {
   const preload = join(dir, 'fake-api.mjs');
   writeFileSync(preload, `import { GitHub } from ${JSON.stringify(import.meta.resolve('../../tools/trusted-admission/github.ts'))};
 const responses = ${JSON.stringify(responses)};
+const sequence = ${JSON.stringify(jobsSequence)};
+let reads = 0;
+if (sequence) {
+  const timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if ([1000, 2000, 4000, 8000].includes(ms)) {
+      process.stderr.write('jobs pause ' + ms + '\\n');
+      return timeout(callback, 0, ...args);
+    }
+    return timeout(callback, ms, ...args);
+  };
+}
 globalThis.fetch = async input => {
   const url = String(input);
+  if (url === sequence?.url) {
+    const snapshot = sequence.snapshots[Math.min(reads++, sequence.snapshots.length - 1)];
+    process.stderr.write('jobs read\\n');
+    return Response.json(snapshot);
+  }
   if (!(url in responses)) throw new Error('offline ' + url);
   return Response.json(responses[url]);
 };
@@ -272,24 +291,27 @@ GitHub.prototype.artifact = async (run, name) => {
   return preload;
 }
 
-function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
+type FixtureChange = string | { path: string; before: string; after: string };
+function preparedPullRequest(t: TestContext, ...changedFiles: FixtureChange[]) {
   const { repo } = gitFixture(t);
   const dir = dirname(repo);
   const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
   mkdirSync(join(repo, 'tools/trusted-admission'), { recursive: true });
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
   writeFileSync(join(repo, policyPath), readFileSync(resolve(import.meta.dirname, '../..', policyPath)));
-  for (const file of changedFiles) {
+  for (const change of changedFiles) {
+    const file = typeof change === 'string' ? change : change.path;
     mkdirSync(dirname(join(repo, file)), { recursive: true });
-    writeFileSync(join(repo, file), file.endsWith('.md') ? '# fixture\n' : '// fixture\n');
+    writeFileSync(join(repo, file), typeof change !== 'string' ? change.before : file.endsWith('.md') ? '# fixture\n' : '// fixture\n');
   }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'old develop');
   const staleBase = git('rev-parse', 'HEAD');
   // The PR branched from the old develop and was not rebased (run 45012047265).
   git('checkout', '--quiet', '-b', 'candidate');
-  for (const file of changedFiles) {
-    writeFileSync(join(repo, file), file.endsWith('.md') ? '# fixture\n\nEdited by the PR.\n' : '// fixture\n// Edited by the PR.\n');
+  for (const change of changedFiles) {
+    const file = typeof change === 'string' ? change : change.path;
+    writeFileSync(join(repo, file), typeof change !== 'string' ? change.after : file.endsWith('.md') ? '# fixture\n\nEdited by the PR.\n' : '// fixture\n// Edited by the PR.\n');
   }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'docs-only candidate');
@@ -321,9 +343,9 @@ function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
   const eventFile = join(dir, 'event.json');
   const artifacts: FakeArtifacts = {};
   function control(command: 'prepare' | 'collect' | 'observe' | 'e2e', event: unknown, runId: number,
-    extraEnv: NodeJS.ProcessEnv = {}) {
+    extraEnv: NodeJS.ProcessEnv = {}, jobsSequence?: Parameters<typeof fakeApiPreload>[3]) {
     writeFileSync(eventFile, JSON.stringify(event));
-    const preload = fakeApiPreload(dir, responses, artifacts);
+    const preload = fakeApiPreload(dir, responses, artifacts, jobsSequence);
     const file = { prepare: 'controller', collect: 'executor', observe: 'observe', e2e: 'e2e' }[command];
     const out = mkdtempSync(join(dir, command));
     const args = command === 'e2e' ? ['e2e.ts', out] : ['control.ts', command, out];
@@ -390,7 +412,7 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     responses[`${api}/actions/runs/${run.id}`] = run;
     responses[`${api}/actions/workflows/${basename(run.path)}`] = { id: run.workflow_id, path: run.path, state: 'active' };
   }
-  const jobs = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
+  const jobs: Job[] = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
     ...job(500 + i, 700 + i), name, run_id: executor.id, head_sha: revision,
     steps: name === 'Admission / v2' ? suiteSteps(blacksmithSuite) : [],
   }));
@@ -401,10 +423,34 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     slot: 'v2', checkRunId: 701, measuredSha: candidate,
     observation: { kind: 'check', script: 'check', checkPassed: true, buildPassed: true },
   }));
-  const collected = control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
-    ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+  const collect = (snapshots: { total_count: number; jobs: typeof jobs }[]) =>
+    control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
+      ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+    }, { url: `${api}/actions/runs/${executor.id}/attempts/1/jobs?per_page=100&page=1`, snapshots });
+  const suite = jobs[1]!;
+  const gate = suite.steps.find(step => step.name === 'Admission host gate')!;
+  const snapshot = (updated: typeof suite, count = jobs.length) => ({
+    total_count: count, jobs: [jobs[0]!, updated, ...jobs.slice(2), ...(count > jobs.length ? [updated] : [])],
   });
+  const pending = snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, status: 'in_progress', conclusion: null } : step) });
+  const collected = collect([pending, snapshot(suite)]);
   assert.equal(collected.status, 0, collected.stderr);
+  assert.equal(collected.stderr.trim(), 'jobs read\njobs pause 1000\njobs read');
+  for (const [invalid, reads, error] of [
+    [pending, 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.filter(step => step !== gate) }), 5, /Missing successful host gate/],
+    [snapshot({ ...suite, steps: suite.steps.map(step => step === gate ? { ...step, conclusion: 'skipped' } : step) }), 1,
+      /Missing successful host gate/],
+    [snapshot({ ...suite, name: 'Admission / another-slot' }), 1, /artifact binding mismatch/],
+    [snapshot({ ...suite, run_attempt: 2 }), 1, /foreign/],
+    [snapshot(suite, jobs.length + 1), 1, /Duplicate executor jobs/],
+  ] as const) {
+    const rejected = collect([invalid]);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.match(rejected.stderr, error);
+    assert.equal(rejected.stderr.match(/jobs read/g)?.length, reads);
+    assert.throws(() => readFileSync(rejected.manifestFile), /ENOENT/);
+  }
   const receiptText = readFileSync(collected.manifestFile, 'utf8');
   const receipt = JSON.parse(receiptText) as ResultManifest;
   assert.deepEqual(receipt.proofs.map(({ slot, gateStep }) => ({ slot, gateStep })), [{ slot: 'v2', gateStep: 6 }]);
@@ -425,9 +471,8 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
   assert.equal(denied.stderr.trim(), 'Admission error: Execution proof binding mismatch for v2');
 });
 
-void test('S4b Ready fixture uses a bound executor receipt without a legacy integration run', t => {
-  const { revision, candidate, manifest, requestText, responses, addArtifact, control } =
-    preparedPullRequest(t, ...fixtures.mixed.paths);
+function collectFixture(prepared: ReturnType<typeof preparedPullRequest>, tapBySlot: Record<string, string> = {}) {
+  const { revision, candidate, manifest, requestText, responses, addArtifact, control } = prepared;
   const controller = { ...realController, head_sha: candidate };
   const executor = { ...realExecutor, head_sha: revision, conclusion: 'success' };
   const incomplete = { ...executor, id: executor.id + 1, conclusion: 'failure' };
@@ -441,11 +486,13 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
       const ok = run === executor || index === 0;
       const checkRunId = 710 + index;
       if (ok) {
-        const observation = gate.kind === 'check'
+        const tap = tapBySlot[gate.slot] ?? (pilotNamesFor(gate.slot) ? pilotTap(pilotNamesFor(gate.slot)) : undefined);
+        const observation = tap !== undefined ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, tap)
+          : gate.kind === 'check'
           ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
           : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
-            requiredCase: gate.requiredCase };
+            requiredCase: gate.requiredCase, requiredCases: gate.requiredCases };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
           executor: { runId: run.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
           slot: gate.slot, checkRunId, measuredSha: candidate, observation,
@@ -463,6 +510,74 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
   });
   assert.equal(collected.status, 0, collected.stderr);
   addArtifact(executor, 'admission-result-1', 30, readFileSync(collected.manifestFile, 'utf8'));
+  return { controller, executor, incomplete };
+}
+
+for (const [slot, afterFirstRaise] of [
+  ['integration-postgres-b-recovery', false],
+  ['integration-postgres-b-recovery', true],
+  ['integration-temporal-pilot-critique', false],
+] as const) {
+  void test(`#426 controller, executor and publisher admit an approved extra case in ${slot}${afterFirstRaise ? ' after the first raise merged' : ''}`, async t => {
+    const active = policy.roster.find(entry => entry.slot === slot);
+    assert.ok(active?.kind === 'tap');
+    const gate = afterFirstRaise ? { ...active, minimum: active.minimum + 1 } : active;
+    const pilotNames = pilotNamesFor(slot);
+    const names = [...(pilotNames ?? gate.requiredCases ?? [])];
+    while (names.length < gate.minimum) names.push(`existing case ${names.length + 1}`);
+    names.push('new case');
+    const tap = pilotNames ? pilotTap(names) : [
+      `# Subtest: ${gate.title}`, ...names.map((name, i) => `    ok ${i + 1} - ${name}`),
+      `    1..${names.length}`, `ok 1 - ${gate.title}`, '1..1', `# tests ${names.length}`, '# fail 0', '# skipped 0', '# todo 0',
+    ].join('\n');
+    const effective = { ...gate, minimum: names.length, ...(pilotNames && { pilotCases: names }) };
+    const base = { ...policy, roster: [policy.roster[0]!, gate] };
+    const proposal = { ...base, version: base.version + 1, gateVersion: base.gateVersion + 1, roster: [
+      base.roster[0], { ...effective, title: 'candidate title', script: 'candidate', requiredCases: ['candidate requirement'] },
+      { ...gate, slot: 'integration-new', script: 'candidate' },
+    ] };
+    // The same TAP must fail when the Owner is offered a policy edit without the matching expectations.
+    const unchanged = preparedPullRequest(t, { path: policyPath, before: JSON.stringify(base),
+      after: JSON.stringify({ ...base, version: proposal.version }) });
+    assert.throws(() => collectFixture(unchanged, { [slot]: tap }),
+      pilotNames ? /add 'new case' to the protected list/ : new RegExp(`raise ${slot} minimum ${gate.minimum} -> ${names.length}`));
+    const prepared = preparedPullRequest(t, { path: policyPath, before: JSON.stringify(base), after: JSON.stringify(proposal) });
+    const { manifest, candidate, control } = prepared;
+    const { executor } = collectFixture(prepared, { [slot]: tap });
+    assert.deepEqual(manifest.roster, [base.roster[0], effective]);
+    assert.equal(manifest.binding.policyVersion, base.version);
+    const verify = () => {
+      const observed = control('observe', { action: 'completed', workflow_run: executor }, 900);
+      assert.equal(observed.status, 0, observed.stderr);
+      return JSON.parse(readFileSync(observed.manifestFile, 'utf8')) as Receipt;
+    };
+    const receipt = verify();
+    assert.deepEqual(receipt.binding, manifest.binding);
+    assert.equal(receipt.binding.rosterDigest, rosterDigest([policy.roster[0]!, effective]));
+    const { repositoryId, target, candidateSha } = receipt.binding;
+    const subject = { repositoryId, target, candidateSha };
+    const { ctx } = appCheckFixture(subject, approvalPolicySchema.parse(JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8'))), () => new Date('2026-12-10T00:00:00Z'));
+    const denied = await settleExecution(ctx, { ...subject, pullRequest: 103, request: manifest.controller }, receipt);
+    assert.equal(denied?.admit, false);
+    const owner = ctx.policy.ownerIds![0]!;
+    const input = { candidate_sha: candidate, scope: manifest.binding.scope, proposed_digest: manifest.binding.proposedDigest,
+      review_ref: 'https://github.com/example/repository/pull/103#pullrequestreview-83', ttl_hours: '6' };
+    const dispatch = { runId: 700, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner,
+      senderId: owner, actor: 'owner', triggeringActor: 'owner' };
+    await assert.rejects(approve(ctx, receipt.binding, { ...input, proposed_digest: receipt.binding.policyDigest }, owner, dispatch),
+      /Approval digest differs/);
+    await assert.rejects(approve(ctx, receipt.binding, { ...input, candidate_sha: prepared.revision }, owner, dispatch),
+      /Approval SHA differs/);
+    const admitted = await approve(ctx, receipt.binding, input, owner, dispatch, () => Promise.resolve(verify()));
+    assert.equal(admitted?.admit, true);
+  });
+}
+
+void test('S4b Ready fixture uses a bound executor receipt without a legacy integration run', t => {
+  const prepared = preparedPullRequest(t, ...fixtures.mixed.paths);
+  const { candidate, manifest, responses, control } = prepared;
+  const { controller, executor, incomplete } = collectFixture(prepared);
   const inputs = { scenario: 'aggregate-only', fixture: 'mixed', branch: 'develop', pull_request: '103',
     candidate_sha: candidate, evidence_run: '', incomplete_run: String(incomplete.id), control_run: String(executor.id) };
   const rehearse = () => control('e2e', { inputs }, 900);
@@ -765,7 +880,7 @@ function appCheckFixture(subject: Ctx['subject'], policy: Ctx['policy'], now: Ct
   return { ctx, runs, list };
 }
 
-async function appExpiryFixture(t: TestContext) {
+async function appExpiryFixture(t: TestContext, signedMargin?: number) {
   const { repo, revision } = gitFixture(t);
   const policyText = readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8');
   const approvalPolicy = approvalPolicySchema.parse(JSON.parse(policyText));
@@ -776,8 +891,9 @@ async function appExpiryFixture(t: TestContext) {
   const appId = approvalPolicy.appId;
   const pr = 82;
   const name = canonicalName(subject.target);
-  let now = new Date('2026-11-22T00:00:00.000Z');
-  const { ctx, runs, list } = appCheckFixture(subject, approvalPolicy, () => now);
+  let now = new Date(signedMargin === undefined ? '2026-11-22T00:00:00.000Z' : '2026-11-21T22:08:00.000Z');
+  const { ctx, runs, list } = appCheckFixture(subject,
+    { ...approvalPolicy, invalidateMarginMinutes: signedMargin ?? approvalPolicy.invalidateMarginMinutes }, () => now);
   const active = hash('protected policy');
   const proposed = hash('proposed policy');
   const receipt: Receipt = {
@@ -791,7 +907,7 @@ async function appExpiryFixture(t: TestContext) {
   };
   const owner = approvalPolicy.ownerIds![0]!;
   await approve(ctx, receipt.binding, { candidate_sha: sha, scope: 'full', proposed_digest: proposed,
-    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '3' }, owner,
+    review_ref: 'https://github.com/example/repository/pull/82#pullrequestreview-83', ttl_hours: '6' }, owner,
   { runId: 700, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner,
     senderId: owner, actor: 'owner', triggeringActor: 'owner' });
   await withLock(ctx, 'publish', receipt.controllerArtifact, held => publish(ctx, held, receipt));
@@ -808,6 +924,7 @@ async function appExpiryFixture(t: TestContext) {
     subject, pr, appId, checkedAt: now.toISOString(), decision: admitted, latestId: before.id,
     checks: [{ id: before.id, externalId: before.external_id, conclusion: before.conclusion }],
   };
+  ctx.policy = approvalPolicy;
   const listing = (checkName: string, filter: 'all' | 'latest', checks: CheckRun[]) => {
     const query = new URLSearchParams({ check_name: checkName, filter, app_id: String(appId), per_page: '100' });
     if (filter === 'all') query.set('page', '1');
@@ -834,6 +951,8 @@ async function appExpiryFixture(t: TestContext) {
       [`${api}/actions/runs/${priorRun.id}`]: priorRun,
       [`${api}/compare/${revision}...${revision}`]: { status: 'identical' },
     }, { [`${priorRun.id}/${priorRun.run_attempt}/admission-e2e-${priorRun.run_attempt}`]: { artifact, text } });
+    appendFileSync(preload, `\nimport { mock } from 'node:test';
+mock.timers.enable({ apis: ['Date'], now: ${now.getTime()} });\n`);
     const { manifest } = runAppEvidence(repo, revision, {
       app_ready: 'true', app_expected: mode, branch: subject.target, pull_request: String(pullRequest),
       candidate_sha: sha, ...(prior ? { prior_run: String(priorRun.id) } : {}),
@@ -842,12 +961,30 @@ async function appExpiryFixture(t: TestContext) {
       decision: Decision; checkedAt: string; latestId: number;
       checks: { id: number; conclusion: string }[];
       transition?: { before: { id: number }; after: { id: number } };
-      expiry?: { approvalId: string; invalidateBy: string; expiresAt: string; sweepDoneId: number };
+      expiry?: { approvalId: string; invalidateBy: string; effectiveInvalidateBy: string; expiresAt: string;
+        readBackAt: string; sweepDoneId: number };
     } };
   }
   return { ctx, owner, active, admitted, deadline: Date.parse(admitted.invalidateBy), before, runs, verify,
     moveClock: (ms: number) => { now = new Date(ms); } };
 }
+
+void test('#412 Astra F-03 expiry harness accepts an older signed deadline and proves UTC read-back before expiry', async t => {
+  const { ctx, active, admitted, before, verify, moveClock } = await appExpiryFixture(t, 120);
+  assert.equal(admitted.invalidateBy, '2026-11-22T02:08:00.000Z');
+  assert.equal(admitted.approval?.expiresAt, '2026-11-22T04:08:00.000Z');
+  moveClock(Date.parse('2026-11-22T00:17:00.000Z'));
+  assert.equal(await sweep(ctx, active), 'lowered');
+  moveClock(Date.parse('2026-11-22T00:17:01.000Z'));
+  const { status, result } = verify('expiry');
+  assert.equal(status, 'PASS');
+  assert.equal(result.transition?.after.id, before.id);
+  assert.equal(result.expiry?.invalidateBy, admitted.invalidateBy);
+  assert.equal(result.expiry?.effectiveInvalidateBy, '2026-11-22T00:08:00.000Z');
+  assert.equal(result.expiry?.readBackAt, '2026-11-22T00:17:01.000Z');
+  moveClock(Date.parse(admitted.approval.expiresAt));
+  assert.throws(() => verify('expiry'), /Canonical failure was read back at or after expiresAt/);
+});
 
 void test('S4 expiry proof rejects a real revoke on the same PR, SHA and canonical ID', async t => {
   const { ctx, owner, admitted, deadline, before, verify, moveClock } = await appExpiryFixture(t);
@@ -922,7 +1059,7 @@ void test('S4 rejects a post-deadline receipt when the journal records lowering 
   assert.equal(await sweep(ctx, active), 'kept');
   const { result } = verify('failure');
   assert.ok(Date.parse(result.checkedAt) >= deadline);
-  assert.throws(() => verify('expiry'), /Check was lowered before invalidateBy/);
+  assert.throws(() => verify('expiry'), /Check was lowered before effective invalidateBy/);
 });
 
 void test('S4 newest-failed harness offline requires the provider to select the newer failure over an older success', async t => {
@@ -1006,13 +1143,20 @@ void test('GOGO-82 T2 executor enables KVM in its own step before the host gate 
 });
 
 void test('#281 fail-fast is enabled for the executor suite matrix', () => {
-  const { jobs } = parse(workflowText('executor')) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
-  assert.equal(jobs.suite.strategy['fail-fast'], true);
+  const assertFailFast = (yaml: string) => {
+    const { jobs } = parse(yaml) as { jobs: { suite: { strategy: { 'fail-fast': boolean } } } };
+    assert.equal(jobs.suite.strategy['fail-fast'], true);
+  };
+  const executor = workflowText('executor');
+  assertFailFast(executor);
+  assert.throws(() => assertFailFast(executor.replace('fail-fast: true', 'fail-fast: false')), { code: 'ERR_ASSERTION' });
 });
 
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
+  assert.equal(all.length, 15);
+  assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.
   for (const missing of all) {
@@ -1055,10 +1199,14 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   const github = (manifest: RequestManifest, suites: Suite[], executor: Partial<Run>, controller: Partial<Run> = {}) => {
     const controllerRun = { ...realController, ...controller };
     const producer = { ...executorRun, ...executor };
+    const jobs = [
+      { ...suite(90, { slot: 'x', ok: suites.length > 0 }), name: 'plan', steps: [] },
+      ...suites.map((entry, index) => suite(index, entry)),
+    ].reverse().map(job => ({ ...job, run_id: producer.id }));
     const requestText = JSON.stringify(manifest);
     const controllerArtifact = { runId: controllerRun.id, attempt: 1, artifactId: 9, contentDigest: hash(requestText) };
     const records = new Map<string, string>(suites.flatMap((entry, index) => !entry.ok || entry.record === null ? [] : [[
-      `admission-job-1-${entry.slot}`, JSON.stringify({ executor: { runId: executorRun.id, attempt: 1 }, requestArtifact: controllerArtifact,
+      `admission-job-1-${entry.slot}`, JSON.stringify({ executor: { runId: producer.id, attempt: 1 }, requestArtifact: controllerArtifact,
         nonce: manifest.nonce, checkRunId: 700 + index, slot: entry.slot, measuredSha: null, observation: null, ...entry.record }),
     ] as const]));
     for (const entry of suites) {
@@ -1073,12 +1221,14 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
       json: (path: string) => {
         if (path === `actions/runs/${producer.id}`) return Promise.resolve(producer);
         if (path === `actions/runs/${controllerRun.id}`) return Promise.resolve(controllerRun);
+        if (path === `actions/runs/${producer.id}/attempts/1/jobs?per_page=100&page=1`) {
+          return Promise.resolve({ total_count: jobs.length, jobs });
+        }
         if (registered[path]) {
           return Promise.resolve({ id: registered[path], path: path.replace('actions/workflows/', '.github/workflows/'), state: 'active' });
         }
         return Promise.reject(new Error(`unexpected metadata read ${path}`));
       },
-      jobs: () => Promise.resolve([{ ...suite(90, { slot: 'x', ok: true }), name: 'plan' }, ...suites.map((entry, index) => ({ ...suite(index, entry), run_id: producer.id }))]),
       artifact: (run: Run, name: string) => {
         const text = run.id === controllerRun.id && name === 'admission-request-1' ? requestText :
           run.id === producer.id ? records.get(name) : undefined;
@@ -1117,30 +1267,48 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
     () => executionSubject(gh, revision, { ...executorRun, display_title, run_attempt: eventAttempt }),
     settle,
   );
-  const failFast = (green: boolean): Suite[] => slots.map((slot, index) => ({
-    slot, ok: index === 1 && green, ...(index >= (green ? 2 : 1) ? { cancelled: true } : {}),
+  const failFast = (sibling: 'cancelled' | 'success' | 'failure' = 'cancelled'): Suite[] => slots.map((slot, index) => ({
+    slot, ok: index === 0 && sibling === 'success',
+    ...(index >= (sibling === 'cancelled' ? 1 : 2) ? { cancelled: true } : {}),
   }));
   const approvalPolicy = approvalPolicySchema.parse(JSON.parse(readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8')));
   const subject = { repositoryId, target: 'develop', candidateSha: realController.head_sha } as const;
   const name = canonicalName(subject.target);
-  for (const [conclusion, green] of [['failure', true], ['failure', false], ['cancelled', false], ['timed_out', false]] as const) {
-    const gh = github(full, failFast(green), { display_title, conclusion });
+  const scenarios: { label: string; conclusion: string; suites: Suite[]; failedSlot?: string }[] = [
+    { label: 'all siblings cancelled', conclusion: 'failure', suites: failFast(), failedSlot: slots[0]! },
+    { label: 'one sibling succeeded', conclusion: 'failure', suites: failFast('success'), failedSlot: slots[1]! },
+    { label: 'two failures in reverse Jobs API order', conclusion: 'failure', suites: failFast('failure'), failedSlot: slots[0]! },
+    { label: 'plan failed before creating suite jobs', conclusion: 'failure', suites: [] },
+    ...['cancelled', 'timed_out'].map(conclusion => ({ label: conclusion, conclusion,
+      suites: slots.map((slot): Suite => ({ slot, ok: false, cancelled: true })) })),
+  ];
+  for (const { label, conclusion, suites, failedSlot } of scenarios) {
+    const gh = github(full, suites, { display_title, conclusion });
     const { ctx, list } = appCheckFixture(subject, approvalPolicy, () => new Date('2026-11-22T00:00:00.000Z'));
     assert.equal((await markPending(ctx, full.controller, 103))?.reason, 'admission request pending');
     await assert.rejects(verifyExecution(gh, revision, executorRun.id, 1), /Executor is not successful/);
+    const failedJob = failedSlot ? { slot: failedSlot, runId: executorRun.id, attempt: 1, jobId: 500 + slots.indexOf(failedSlot) } : undefined;
     const outcome = await completion(gh, async (bound, receipt, denial) => {
       assert.deepEqual(bound, { ...subject, pullRequest: 103, request: full.controller,
-        ...(conclusion === 'failure' ? { executor: { runId: executorRun.id, attempt: 1 } } : {}) });
+        ...(conclusion === 'failure' ? { executor: { runId: executorRun.id, attempt: 1 } } : {}),
+        ...(failedJob ? { failedJob } : {}) });
       await settleExecution(ctx, bound, receipt, denial);
     });
-    assert.equal(outcome, 'denied', `${conclusion}, green slot: ${green}`);
-    const [check] = list(subject.candidateSha, name);
-    assert.equal(check?.conclusion, 'failure');
+    assert.equal(outcome, 'denied', label);
+    const checks = list(subject.candidateSha, name);
+    assert.equal(checks.length, 1);
+    const [check] = checks;
+    assert.equal(check?.status, 'completed');
+    assert.equal(check.conclusion, 'failure');
     assert.ok(check.output.summary);
-    const { request, pullRequest, reason } = decisionSchema.parse(JSON.parse(check.output.summary));
-    assert.deepEqual([request, pullRequest, reason], [full.controller, 103, 'receipt verification failed']);
+    const { request, pullRequest, admit, reason } = decisionSchema.parse(JSON.parse(check.output.summary));
+    assert.deepEqual([request, pullRequest, admit], [full.controller, 103, false]);
+    assert.equal(reason, failedSlot
+      ? `Admission slot ${failedSlot} failed (executor run ${executorRun.id}, attempt 1, job ${500 + slots.indexOf(failedSlot)})`
+      : 'receipt verification failed', label);
+    assert.ok(reason.length <= 200);
   }
-  const slot = 'integration-postgres-b';
+  const slot = 'integration-postgres-b-publication';
   const runFailure = (manifest: RequestManifest, runId: number) => {
     const destination = mkdtempSync(join(tmpdir(), 'ta-failure-receipt-'));
     try {
@@ -1234,19 +1402,19 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   const otherRequest = { ...full, controller: { ...full.controller, runId: otherController.id },
     binding: { ...full.binding, pullRequest: 104, candidateSha: otherController.head_sha } };
   const otherTitle = `admission-executor/${otherController.id}/1`;
-  const retitled = github(otherRequest, failFast(false), { display_title: otherTitle }, otherController);
+  const retitled = github(otherRequest, [], { display_title: otherTitle }, otherController);
   assert.deepEqual(await executionSubject(retitled, revision, { ...executorRun, display_title: otherTitle }),
     { ...subject, candidateSha: otherHead, pullRequest: 104, request: otherRequest.controller,
       executor: { runId: executorRun.id, attempt: 1 } });
   assert.equal(await completion(retitled, unexpectedSettle), 'nothing', 'changed title cannot deny another PR');
   for (const gh of [
-    github(full, failFast(false), { display_title, head_branch: 'feature/x' }),
-    github(full, failFast(false), { display_title, run_attempt: 2 }),
-    github(full, failFast(false), { display_title: `admission-executor/${realController.id}/2` }),
-    github(full, failFast(false), { display_title }, { workflow_id: 1 }),
-    github(full, failFast(false), { display_title }, { head_sha: 'c'.repeat(40) }),
+    github(full, failFast(), { display_title, head_branch: 'feature/x' }),
+    github(full, failFast(), { display_title, run_attempt: 2 }),
+    github(full, failFast(), { display_title: `admission-executor/${realController.id}/2` }),
+    github(full, failFast(), { display_title }, { workflow_id: 1 }),
+    github(full, failFast(), { display_title }, { head_sha: 'c'.repeat(40) }),
   ]) assert.equal(await completion(gh, unexpectedSettle), 'nothing');
-  assert.equal(await completion(github(full, failFast(false), { display_title }), unexpectedSettle, 2), 'nothing');
+  assert.equal(await completion(github(full, failFast(), { display_title }), unexpectedSettle, 2), 'nothing');
   // A record that names another request cannot stand in for the subject.
   await assert.rejects(negative(full, allBut(slots[0]!).map(entry => ({ ...entry, record: { nonce: hash('other') } }))),
     /Executor gate artifact binding mismatch/);
@@ -1528,6 +1696,9 @@ void test('#137 completion of a skipped controller cannot start executor, observ
       const parent = completed('controller', name);
       assert.equal(plan(parent), startsPlan, name);
       assert.equal(publish(parent), marksPending, name);
+      if (prefix !== 'admission-request') {
+        assert.equal(publish(completed('controller', name, 'skipped')), marksPending, name);
+      }
       const child = completed('executor', runName(executorText, parent));
       assert.equal(child.event.workflow_run.display_title, startsPlan ? 'admission-executor/123/1' : 'Trusted admission executor skipped');
       assert.equal(observe(child), startsPlan, name);
@@ -1546,24 +1717,65 @@ void test('#137 completion of a skipped controller cannot start executor, observ
 void test('TAS4-F-04 the publisher job starts only for its own producers, a merged master PR, push, schedule and dispatch', () => {
   const starts = jobCondition(workflowText('publish'), 'publish');
   const develop = 'refs/heads/develop';
-  const completed = (path: string) => ({ ref: develop, event_name: 'workflow_run', event: { workflow_run: { path } } });
-  const closed = (merged: unknown) => ({ ref: develop, event_name: 'pull_request_target', event: { pull_request: { merged } } });
+  const completed = (path: string, display_title: string, conclusion: string) => ({
+    ref: develop, event_name: 'workflow_run', event: { action: 'completed', workflow_run: { path, display_title, conclusion } },
+  });
+  const closed = (merged: boolean) => ({
+    ref: develop, event_name: 'pull_request_target', event: { action: 'closed', pull_request: { merged, base: { ref: 'master' } } },
+  });
   const flows = '.github/workflows';
-  assert.equal(starts(completed(`${flows}/trusted-admission-controller.yml`)), true);
-  assert.equal(starts(completed(`${flows}/trusted-admission-executor.yml@refs/heads/develop`)), true);
+  const controller = `${flows}/trusted-admission-controller.yml`;
+  const executor = `${flows}/trusted-admission-executor.yml@refs/heads/develop`;
+  const title = 'admission-executor/123/1';
+  assert.equal(starts(completed(controller, `admission-request/103/${sha}`, 'success')), true);
+  for (const conclusion of ['success', 'failure', 'cancelled', 'timed_out']) {
+    assert.equal(starts(completed(executor, title, conclusion)), true, `bound executor ${conclusion}`);
+  }
+  for (const conclusion of ['success', 'skipped', 'cancelled']) {
+    assert.equal(starts(completed(executor, 'Trusted admission executor skipped', conclusion)), false, `unbound executor ${conclusion}`);
+  }
   for (const foreign of [`${flows}/ci.yml`, `${flows}/trusted-admission-observe.yml`, `${flows}/trusted-admission-e2e.yml`,
     `x/${flows}/trusted-admission-executor.yml`, '']) {
-    assert.equal(starts(completed(foreign)), false, foreign);
+    assert.equal(starts(completed(foreign, title, 'success')), false, foreign);
   }
   assert.equal(starts({ ref: develop, event_name: 'workflow_run', event: {} }), false);
   assert.equal(starts(closed(true)), true);
   assert.equal(starts(closed(false)), false);
   assert.equal(starts({ ref: develop, event_name: 'pull_request_target', event: {} }), false);
-  for (const event_name of ['push', 'schedule', 'workflow_dispatch']) {
+  for (const operation of ['approve', 'revoke', 'reconcile', 'duplicate-fixture', 'sweep']) {
+    const dispatch = { ref: develop, event_name: 'workflow_dispatch', event: { inputs: { operation } } };
+    assert.equal(starts(dispatch), true, operation);
+    assert.equal(starts({ ...dispatch, ref: 'refs/heads/master' }), false, operation);
+  }
+  for (const event_name of ['push', 'schedule']) {
     assert.equal(starts({ ref: develop, event_name, event: {} }), true, event_name);
     assert.equal(starts({ ref: 'refs/heads/master', event_name, event: {} }), false, event_name);
   }
   assert.equal(starts({ ...closed(true), ref: 'refs/heads/master' }), false);
+  assert.equal(starts(completed(executor, title, 'skipped')), false, 'bound executor skipped');
+});
+
+void test('#412 master push uses a secret-free signal and the protected publisher job', () => {
+  const signal = parse(workflowText('master-signal')) as {
+    name: string; on: unknown; permissions: unknown; jobs: Record<string, unknown>;
+  };
+  assert.deepEqual(signal.on, { push: { branches: ['master'] } });
+  assert.deepEqual(signal.permissions, {});
+  assert.deepEqual(signal.jobs, { signal: { 'runs-on': 'ubuntu-24.04', steps: [{ run: 'true' }] } });
+  const publish = workflowText('publish');
+  const triggers = parse(publish) as { on: { workflow_run: { workflows: string[]; types: string[] } } };
+  assert.ok(triggers.on.workflow_run.workflows.includes(signal.name));
+  assert.deepEqual(triggers.on.workflow_run.types, ['completed']);
+  const starts = jobCondition(publish, 'publish');
+  const workflow_run = { path: '.github/workflows/trusted-admission-master-signal.yml@refs/heads/master',
+    event: 'push', head_branch: 'master', repository: { id: 819 }, head_repository: { id: 819 } };
+  const context = { repository_id: 819, ref: 'refs/heads/develop', event_name: 'workflow_run' };
+  assert.equal(starts({ ...context, event: { action: 'completed', workflow_run } }), true);
+  for (const different of [{ event: 'workflow_dispatch' }, { head_branch: 'develop' },
+    { repository: { id: 1 } }, { head_repository: { id: 1 } }, { path: workflow_run.path + '/other' }]) {
+    assert.equal(starts({ ...context, event: { action: 'completed', workflow_run: { ...workflow_run, ...different } } }), false);
+  }
+  assert.equal(starts({ ...context, ref: 'refs/heads/master', event: { action: 'completed', workflow_run } }), false);
 });
 
 void test('Fable240 F-03 a secret-free job reports failed, skipped and cancelled scheduled publishes', t => {

@@ -2868,17 +2868,38 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
       const firstPrepare = await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare');
       const prepared = receipt.parse(firstPrepare);
-      const beforeClaim = await pilotStatus();
-      assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
-        temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
+      if (feedback) {
+        // telegram-v3 permits goal.read for owner-review only. Observe the prepared run independently.
+        await assert.rejects(pilotStatus(), { code: 'role_not_allowed' });
+        const connection = Connection.lazy({ address: temporal.frontendAddress });
+        try {
+          const workflow = await new Client({ connection, namespace }).workflow.getHandle(logicalRunId).describe();
+          assert.equal(workflow.workflowId, logicalRunId);
+          const state = await query(`SELECT b.goal_id,b.request_id,h.workflow_key,h.workflow_lineage,
+            (SELECT count(*)::int FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id)=(h.scope_id,h.goal_id)) AS claims
+            FROM v2.request_bindings b JOIN v2.goal_heads h USING (scope_id,goal_id)
+            WHERE (b.environment_id,b.scope_id,b.request_namespace,b.request_id)=($1,$2,$3,$4)`,
+          [config.environmentId, key, pilotRequestNamespace, settings.runId]);
+          assert.deepEqual(state.rows, [{ goal_id: path.goalId, request_id: settings.runId,
+            workflow_key: workflowKey(config.environmentId, goalPath), workflow_lineage: workflow.runId, claims: 0 }]);
+        } finally {
+          await connection.close();
+        }
+      } else {
+        const beforeClaim = await pilotStatus();
+        assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
+          temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
+        if (baseline) {
+          assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
+            planId: path.planId, phase: 'awaiting_approval' });
+        }
+      }
       if (production) assert.equal(prepared.planDigest, critiquedDigest);
       await files.file('prepared.json', JSON.stringify(prepared));
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
       if (baseline) {
         assert.deepEqual(prepared.taskPath, { ...path, taskId: 'g5-proof' });
-        assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
-          planId: path.planId, phase: 'awaiting_approval' });
         assert.deepEqual(requestIdentity.parse(firstPrepare), baseline);
         assert.deepEqual(requestIdentity.parse(retryPrepare), baseline);
         const bindings = await query(`SELECT goal_id,request_id,create_command_id FROM v2.request_bindings

@@ -129,25 +129,31 @@ void test('Telegram token reader fails closed for wrong mode, symlink, hardlink 
   await refuse([root]);
 });
 
-void test('Telegram fixture stages a protected release from group-writable CI artifacts', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'tg4-stage-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const compiled = join(root, 'compiled');
-  const release = join(root, 'release');
-  const preload = 'src/entry/g5-telegram-preload.js';
-  const https = 'deploy/g5/host/g5-telegram-https.ts';
-  await mkdir(dirname(join(compiled, preload)), { recursive: true });
-  await mkdir(dirname(join(root, launcher)), { recursive: true });
-  await writeFile(join(compiled, preload), 'pinned bytes');
-  await writeFile(join(root, launcher), '');
-  await writeFile(join(root, https), '');
-  await chmod(join(compiled, 'src/entry'), 0o775);
-  await chmod(join(compiled, preload), 0o664);
-  await chmod(join(root, https), 0o664);
+// Source modes follow the umask of whatever built the artifacts. Neither end may reach the release.
+for (const [name, directoryMode, fileMode] of [['group-writable', 0o775, 0o664], ['owner-only', 0o700, 0o600]] as const) {
+  void test('Telegram fixture stages a protected release from ' + name + ' CI artifacts', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'tg4-stage-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const compiled = join(root, 'compiled');
+    const release = join(root, 'release');
+    const preload = 'src/entry/g5-telegram-preload.js';
+    const https = 'deploy/g5/host/g5-telegram-https.ts';
+    await mkdir(dirname(join(compiled, preload)), { recursive: true });
+    await mkdir(dirname(join(root, launcher)), { recursive: true });
+    await writeFile(join(compiled, preload), 'pinned bytes');
+    await writeFile(join(root, launcher), '');
+    await writeFile(join(root, https), '');
+    await chmod(join(compiled, preload), fileMode);
+    await chmod(join(root, https), fileMode);
+    await chmod(join(compiled, 'src/entry'), directoryMode);
+    await chmod(join(compiled, 'src'), directoryMode);
 
-  await stageTelegramRelease(release, compiled, root);
-  for (const path of ['dist/production/src/entry', 'dist/production/' + preload, launcher, https]) {
-    assert.equal((await stat(join(release, path))).mode & 0o022, 0, path);
-  }
-  assert.deepEqual(await readFile(join(release, 'dist/production', preload)), await readFile(join(compiled, preload)));
-});
+    await stageTelegramRelease(release, compiled, root);
+    const mode = async (path: string) => (await stat(join(release, path))).mode & 0o7777;
+    for (const path of ['', 'dist', 'dist/production', 'dist/production/src', 'dist/production/src/entry', 'deploy/g5/host', launcher]) {
+      assert.equal(await mode(path), 0o755, path);
+    }
+    for (const path of ['dist/production/' + preload, https, 'package.json']) assert.equal(await mode(path), 0o644, path);
+    assert.deepEqual(await readFile(join(release, 'dist/production', preload)), await readFile(join(compiled, preload)));
+  });
+}

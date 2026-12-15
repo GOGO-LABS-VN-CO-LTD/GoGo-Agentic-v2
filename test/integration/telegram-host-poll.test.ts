@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -21,6 +21,10 @@ export async function registerTelegramHostPollCases(t: TestContext, enabled: boo
     await chmod(build, 0o755);
     await exec(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.build.json', '--outDir', build],
       { timeout: 60_000, signal: t.signal });
+    // The fixture copies these modes into its release. Record what this runner produced.
+    const mode = async (path: string) => ((await stat(join(build, path))).mode & 0o7777).toString(8);
+    t.diagnostic('tg4 compiled modes umask=' + process.umask().toString(8) + ' src/entry=' + await mode('src/entry')
+      + ' preload=' + await mode('src/entry/g5-telegram-preload.js'));
     compiled = build;
   }
 

@@ -15,7 +15,7 @@ import { workflowKey } from '../../../src/persistence/commands.ts';
 import { postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../../src/persistence/postgres.ts';
 import { ReviewTicket } from '../../../src/planning/owner-review.ts';
 import { pilotPlanPath } from '../../../tools/g5-pilot-dispatch.ts';
-import { launcher, stageTelegramRelease } from './telegram-host-release.ts';
+import { launcher, requireProtectedRelease, stageTelegramRelease } from './telegram-host-release.ts';
 import { pilotFiles } from '../g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -152,6 +152,8 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   assert.match(passwd, /^node:[^:]*:1000:1000:/m);
   await writeFile('/etc/passwd', passwd.replace(/^node:/m, 'gogo-runtime:'));
   await stageTelegramRelease(release, '/compiled', '/checkout');
+  // Kept in the TAP output so a later launcher refusal can be read against the staged modes.
+  for (const row of await requireProtectedRelease(release, '/compiled', uid)) t.diagnostic(row);
   await symlink('/checkout/node_modules', join(release, 'node_modules'));
   await mkdir(dirname(configFile), { recursive: true, mode: 0o755 });
   // The Linux fixture models the macOS /etc alias at the gogo subtree.

@@ -40,6 +40,8 @@ export interface TelegramReplaySource {
   botId: string;
   botUsername: string;
   reviewRef?: string;
+  commands?: readonly string[];
+  authorizeCatalog?(context: TenantContext, path: GoalPath): Promise<void>;
   // Trusted GoGo product for catalog replies.
   catalogProduct?: Product;
   help?: {
@@ -74,6 +76,7 @@ export class TelegramReplay {
 
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
+    if (this.source.commands && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
     const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
     const reviewPrefix = '/goal-review@' + this.source.botUsername + ' ';
     const review = text === null || (this.source.reviewRef === undefined
@@ -116,6 +119,7 @@ export class TelegramReplay {
       const product = this.source.catalogProduct;
       if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) return deny('review_topic_mismatch');
       requireContext(context, product, context.scopeEpoch);
+      await this.source.authorizeCatalog?.(context, path);
       const reply = disposition === 'PENDING' ? { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' }
         : { code: 'telegram_command_unimplemented', text: 'chưa có trong V2' };
       return { ...reply, ...(poll && { replyTo: address.data }) };

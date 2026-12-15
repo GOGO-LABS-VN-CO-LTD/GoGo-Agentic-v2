@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>vn.gogo.g5.telegram</string>
+  <key>UserName</key><string>gogo-runtime</string>
+  <key>WorkingDirectory</key><string>/opt/gogo/releases/RELEASE</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/gogo/releases/RELEASE/deploy/g5/host/g5-telegram-once.sh</string>
+    <string>service</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>G5_TELEGRAM_CONFIG</key><string>/etc/gogo/telegram/config.json</string>
+    <key>PATH</key><string>/opt/gogo/node/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>KeepAlive</key><false/>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>

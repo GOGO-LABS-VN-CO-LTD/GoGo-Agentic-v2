@@ -1,7 +1,5 @@
-import { constants } from 'node:fs';
-import { access, lstat, open, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { z } from 'zod';
 import { goalArtifactCollector } from '../context/artifacts.ts';
 import type { GoalArtifact } from '../context/artifacts.ts';
@@ -78,73 +76,17 @@ export function requirePilotCandidate(candidate: PlanCandidate, envelope: PilotE
   return Object.freeze(candidate);
 }
 
-function inside(root: string, candidate: string) {
-  const delta = relative(root, candidate);
-  return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
-}
-
 export async function readPilotOpenRouterKey(path: string, forbiddenRoots: readonly string[]) {
-  const uid = process.getuid?.();
-  requirePilot(uid !== undefined && isAbsolute(path) && resolve(path) === path && await realpath(path) === path
-    && forbiddenRoots.every(root => !inside(root, path)), 'planner_credential');
-  const directory = dirname(path);
-  for (let component = directory; component !== dirname(component); component = dirname(component)) {
-    requirePilot((await lstat(component)).isDirectory(), 'planner_credential');
-  }
-  const parent = await lstat(directory);
-  requirePilot(parent.isDirectory() && parent.uid === uid && (parent.mode & 0o7777) === 0o700, 'planner_credential');
-  const expected = await lstat(path);
-  const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const bytes = await readHostCredential(path, forbiddenRoots, 'planner_credential');
   try {
-    const actual = await fd.stat();
-    const currentParent = await lstat(directory);
-    requirePilot(expected.isFile() && actual.isFile() && actual.uid === uid && (actual.mode & 0o7777) === 0o600
-      && actual.nlink === 1 && actual.size > 0 && actual.size <= 4096 && actual.dev === expected.dev && actual.ino === expected.ino
-      && currentParent.dev === parent.dev && currentParent.ino === parent.ino && await realpath(path) === path, 'planner_credential');
-    const bytes = Buffer.alloc(actual.size + 1);
-    const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
-    requirePilot(bytesRead === actual.size, 'planner_credential');
-    const key = bytes.subarray(0, bytesRead).toString('utf8').trim();
-    bytes.fill(0);
+    const key = bytes.toString('utf8').trim();
     requirePilot(/^[A-Za-z0-9_-]+$/u.test(key), 'planner_credential');
     return key;
-  } finally {
-    await fd.close();
-  }
+  } finally { bytes.fill(0); }
 }
 
-export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[]) {
-  const uid = process.getuid?.();
-  requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
-    && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
-  const runtimeCannotWrite = (target: string) => access(target, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'EROFS') return true;
-    throw error;
-  });
-  const directory = dirname(path);
-  const parent = await lstat(directory);
-  requirePilot(parent.isDirectory() && parent.uid === 0 && (parent.mode & 0o7777) === 0o755, 'pilot_gate_custody');
-  for (let component = directory; ; component = dirname(component)) {
-    const stat = await lstat(component);
-    requirePilot(stat.isDirectory() && stat.uid === 0 && (stat.mode & 0o022) === 0
-      && await runtimeCannotWrite(component), 'pilot_gate_custody');
-    if (component === dirname(component)) break;
-  }
-  const expected = await lstat(path);
-  const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const actual = await fd.stat();
-    const currentParent = await lstat(directory);
-    requirePilot(expected.isFile() && actual.isFile() && actual.uid === 0 && (actual.mode & 0o7777) === 0o644
-      && actual.nlink === 1 && actual.size <= 16 && actual.dev === expected.dev && actual.ino === expected.ino
-      && currentParent.dev === parent.dev && currentParent.ino === parent.ino && await realpath(path) === path
-      && await runtimeCannotWrite(path), 'pilot_gate_custody');
-    const bytes = Buffer.alloc(17);
-    const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
-    const current = await lstat(path);
-    return current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size
-      && bytes.subarray(0, bytesRead).toString('utf8').trim() === 'open';
-  } finally { await fd.close(); }
+export function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[]) {
+  return hostOwnerGateOpen(path, forbiddenRoots, 'pilot_gate_custody');
 }
 
 export const pilotProofAcceptance = 'G5-proof-file';

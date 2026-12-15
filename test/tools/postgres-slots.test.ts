@@ -77,7 +77,13 @@ const recoveryCases = [
   '#384 G5 prepare without delivery recovers one successor',
   '#384 G5 lost push acknowledgement runs only the pending pull',
 ];
+const telegramHostCases = [
+  '#352 Telegram host lease and conflict stop',
+  '#352 Telegram host gate fences dispatch and reply',
+  '#352 Telegram host release pin, bot custody and log redaction',
+];
 const slotCCases = [
+  ...telegramHostCases,
   '#365 production dispatch and planning: ready',
   '#365 production dispatch and planning: queued',
   '#365 production dispatch and planning: revoked',
@@ -145,7 +151,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 20, publicationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
-    ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
+    ['c', c, 'PostgreSQL G5 ordered pilot admission', 8, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix.replace(':', '-')}`;
     const observed = trusted.roster.find(gate => gate.slot === slot);
@@ -161,10 +167,14 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     const names = cases.filter(({ depth }) => depth === 4).map(({ name }) => name);
     assert.equal(names.length, minimum);
     assert.deepEqual(names.sort(), [...expected].sort());
-    for (const name of names) observedG5Cases.add(name);
+    for (const name of names) {
+      assert.equal(observedG5Cases.has(name), false, name);
+      observedG5Cases.add(name);
+    }
   }
 
-  assert.equal(observedG5Cases.size, 35);
+  assert.equal(observedG5Cases.size, 38);
+  assert.ok(slotA.every(name => !telegramHostCases.includes(name)));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
   // The previous protected B gate observes a single named parent with all 27 direct children.
@@ -238,7 +248,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
   });
   assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>
     labels.map(label => [label, `integration-postgres-${slot}`])));
-  for (const [slot, labels] of Object.entries(authorityCases)) {
+  for (const [slot, labels] of Object.entries({ ...authorityCases, c: telegramHostCases })) {
     const cases = slot === 'b-publication' ? [...labels, ...telegramBindingCases] : labels;
     const gate = policy.roster.find(entry => entry.slot === `integration-postgres-${slot}`);
     const shard = integrationShards.find(entry => entry.name === gate?.slot);

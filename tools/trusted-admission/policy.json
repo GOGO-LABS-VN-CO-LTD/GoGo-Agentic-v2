@@ -8,11 +8,12 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 213,
+      "minimum": 214,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
         "#415/A-04 authenticated pre-start readback controls critic retirement",
         "#441/A-03 transition receipt writes require the pilot provision login",
+        "#350/A-01 Telegram checkpoint baseline requires the pilot provision login",
         "#450/A-02 pre-plan close SQL requires the pilot control login",
         "#454/A-01 caller grant receipts require the pilot provision login",
         "#454/A-02 create predecessor migration preserves historical caller receipts"
@@ -89,8 +90,9 @@
       "kind": "tap",
       "script": "test:temporal-pilot-transition-close:it",
       "title": "Temporal G5 pilot transition and close",
-      "minimum": 12,
+      "minimum": 13,
       "pilotCases": [
+        "#350 Telegram cutover preserves history and resumes one committed checkpoint",
         "#441 Owner transition preserves and completes the original pilot RUN",
         "#441 Owner transition rejects drift and serializes receipt commits",
         "#443 G5 publish denies a revoked verifier until the same tuple is signed again",

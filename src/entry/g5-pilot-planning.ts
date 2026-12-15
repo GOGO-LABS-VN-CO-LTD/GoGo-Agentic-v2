@@ -113,7 +113,7 @@ export async function readPilotOpenRouterKey(path: string, forbiddenRoots: reado
   }
 }
 
-export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[]) {
+export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[], expectedState: 'open' | 'closed' = 'open') {
   const uid = process.getuid?.();
   requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
     && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
@@ -143,7 +143,7 @@ export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly 
     const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
     const current = await lstat(path);
     return current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size
-      && bytes.subarray(0, bytesRead).toString('utf8').trim() === 'open';
+      && bytes.subarray(0, bytesRead).toString('utf8').trim() === expectedState;
   } finally { await fd.close(); }
 }
 

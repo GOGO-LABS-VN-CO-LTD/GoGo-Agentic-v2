@@ -486,6 +486,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await assert.rejects(withConnection(app, sql => sql.query('SELECT v2.freeze_deployment_transition_baseline()')), { code: '42501' });
     assert.equal(await withConnection(admin, async sql => (await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount), 0);
   });
+  await t.test('#350/A-01 Telegram checkpoint baseline requires the pilot provision login', async () => {
+    const read = (sql: Sql) => sql.query('SELECT * FROM v2.telegram_transition_checkpoint($1,$2)',
+      ['g5-macmini-pilot', 'organization|gogo-labs|agentic-v2|g5-sandbox']);
+    const freeze = (sql: Sql) => sql.query('SELECT v2.freeze_telegram_transition_baseline()');
+    await assert.rejects(withConnection(app, read), { code: '42501' });
+    await assert.rejects(withConnection(app, freeze), { code: '42501' });
+    await provision(admin, async sql => { assert.deepEqual((await read(sql)).rows, []); });
+    await assert.rejects(provision(admin, async sql => { await freeze(sql); }), { code: '42501' });
+  });
   await t.test('#450/A-02 pre-plan close SQL requires the pilot control login', async () => {
     const args = ['pilot/product', 'old-pilot-goal', 'a'.repeat(64)];
     const check = (sql: Sql) => sql.query('SELECT v2.check_preplan_goal_close($1,$2,$3,true) AS allowed', args);

@@ -17,6 +17,7 @@ const authorityCases = {
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
     '#441/A-03 transition receipt writes require the pilot provision login',
+    '#350/A-01 Telegram checkpoint baseline requires the pilot provision login',
     '#450/A-02 pre-plan close SQL requires the pilot control login',
     '#454/A-01 caller grant receipts require the pilot provision login',
     '#454/A-02 create predecessor migration preserves historical caller receipts',
@@ -233,7 +234,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     const source = readFileSync(new URL(file, root), 'utf8');
     const registrations = source.match(/import \{ register(?:Publication|Recovery)Cases \} from '(\.\/[^']+)'/u);
     const cases = registrations?.[1] ? readFileSync(new URL(registrations[1], new URL(file, root)), 'utf8') : source;
-    return [...cases.matchAll(/await t\.test\('(#(?:415|441|443|450|454)\/[^']+)'/g)]
+    return [...cases.matchAll(/await t\.test\('(#(?:350|415|441|443|450|454)\/[^']+)'/g)]
       .map(([, label]) => [label, shard.name]);
   });
   assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>

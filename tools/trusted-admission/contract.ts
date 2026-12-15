@@ -88,6 +88,7 @@ const caseLabels = {
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
     '#441/A-03 transition receipt writes require the pilot provision login',
+    '#350/A-01 Telegram checkpoint baseline requires the pilot provision login',
     '#450/A-02 pre-plan close SQL requires the pilot control login',
     '#454/A-01 caller grant receipts require the pilot provision login',
     '#454/A-02 create predecessor migration preserves historical caller receipts',
@@ -158,7 +159,7 @@ const fileLabels = {
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
-    ...transitionCloseFiles,
+    ...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts',
   ],
@@ -166,7 +167,7 @@ const fileLabels = {
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
     'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
   ],
-  [temporalPilotTransitionCloseSlot]: transitionCloseFiles,
+  [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
   [temporalPilotCritiqueSlot]: [
     'temporal-pilot-critique.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',

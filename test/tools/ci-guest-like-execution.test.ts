@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerSlot, pilotSlots, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
+  historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
+  transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -15,7 +17,7 @@ const guestSlots = ['integration-postgres-a', 'integration-postgres-b-publicatio
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
-function guestLikeFixture(t: TestContext, beforeTransitionClose = false) {
+function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
@@ -26,10 +28,13 @@ function guestLikeFixture(t: TestContext, beforeTransitionClose = false) {
     'tools/trusted-admission/guest-image/inputs.lock.json']) {
     copyFileSync(join(repository, path), join(fixture, path));
   }
-  if (beforeTransitionClose) {
+  if (beforePlannerCutover) {
     const file = join(fixture, 'tools/trusted-admission/policy.json');
     const policy = policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
-    writeFileSync(file, JSON.stringify({ ...policy, roster: policy.roster.filter(gate => gate.slot !== transitionCloseSlot) }));
+    const historicalGates = [historicalDispatchPlannerGate, historicalTransitionCloseGate];
+    writeFileSync(file, JSON.stringify({ ...policy, roster: policy.roster.map(
+      gate => historicalGates.find(historical => historical.slot === gate.slot) ?? gate,
+    ) }));
   }
   execFileSync('git', ['add', '.'], { cwd: fixture });
   const tree = execFileSync('git', ['write-tree'], { cwd: fixture, encoding: 'utf8' }).trim();
@@ -157,7 +162,7 @@ if (args[0] === 'run' && script === 'check') {
   if (command === -1) console.log('check invoked');
   else shell(args.slice(command + 1), { TMPDIR: join(bin, 'tmp') });
 }
-const gate = JSON.parse(readFileSync('tools/trusted-admission/policy.json')).roster.find(
+const gate = JSON.parse(readFileSync(join(bin, 'checkout', 'tools/trusted-admission/policy.json'))).roster.find(
   gate => gate.kind === 'tap' && gate.script === script);
 if (args[0] === 'run' && gate) {
   console.log('run argv ' + JSON.stringify(args));
@@ -176,7 +181,12 @@ if (args[0] === 'run' && gate) {
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
     'await t.test(' + JSON.stringify(gate.requiredCases?.[i] ?? (i === 0 ?
       gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i)) + ', () => {});').join('');
-  const protectedNames = ${JSON.stringify({ [dispatchPlannerSlot]: dispatchPlannerNames, [transitionCloseSlot]: transitionCloseNames, [critiqueSlot]: critiqueNames })}[gate.slot];
+  const protectedNames = ${JSON.stringify({
+    [historicalDispatchPlannerGate.script]: historicalDispatchPlannerNames,
+    'test:temporal-pilot-planner-only:it': dispatchPlannerOnlyNames,
+    'test:temporal-pilot-transition-close:it': transitionCloseNames,
+    'test:temporal-pilot-critique:it': critiqueNames,
+  })}[script];
   if (gate.slot === '${critiqueSlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
   const source = 'const {test} = require("node:test");' + (protectedNames
     ? protectedNames.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
@@ -392,14 +402,16 @@ void test('#426 a candidate with an unedited older policy uses the current prote
   assert.ok(result.stdout.includes(slot + ' PASS'));
 });
 
-void test('#458 guest-like can replay the old pilot group against a candidate with the new slot', t => {
+void test('#458 guest-like runs the protected 28-case script against the planner cutover candidate', t => {
   const { bin, fixture, run, slotArgs } = guestLikeFixture(t, true);
   const candidate = join(bin, 'staged-policy');
   execFileSync('git', ['clone', '--quiet', fixture, candidate]);
   const policyFile = 'tools/trusted-admission/policy.json';
-  copyFileSync(join(repository, policyFile), join(candidate, policyFile));
+  const policy = policySchema.parse(JSON.parse(readFileSync(join(repository, policyFile), 'utf8')));
+  const roster = policy.roster.map(gate => gate.slot === transitionCloseSlot ? historicalTransitionCloseGate : gate);
+  writeFileSync(join(candidate, policyFile), JSON.stringify({ ...policy, roster }));
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
-    'commit', '--quiet', '-am', 'Stage transition-close slot'], { cwd: candidate });
+    'commit', '--quiet', '-am', 'Propose planner cutover'], { cwd: candidate });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
   const result = run('full', '', '', dispatchPlannerSlot, candidate, head);
   assert.equal(result.status, 0, result.stderr);
@@ -482,7 +494,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual([...containers.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...containerSlots]);
     assert.deepEqual(slotArgs(containers.stdout).map(({ slot }) => slot), ['v2', ...containerSlots]);
     for (const [slot, script] of [
-      [dispatchPlannerSlot, 'test:temporal-pilot-dispatch-planner:it'],
+      [dispatchPlannerSlot, 'test:temporal-pilot-planner-only:it'],
       [transitionCloseSlot, 'test:temporal-pilot-transition-close:it'],
       [critiqueSlot, 'test:temporal-pilot-critique:it'],
     ] as const) {

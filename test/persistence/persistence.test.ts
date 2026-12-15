@@ -134,7 +134,7 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
 });
 
 void test('the pinned recovery cuts accept their histories and reject a changed migration', async () => {
-  const history = await Promise.all(migrations.filter(name => name.slice(0, 4) <= '0090').map(async (name, index) => ({ ordinal: index + 1, name,
+  const history = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
     digest: sha256(await readFile(new URL('../../migrations/' + name, import.meta.url))) })));
   let restores = 0;
   const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
@@ -156,7 +156,7 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
   const generationDigest = generation.digest;
   assert.equal(restores, 0);
-  for (const cut of ['090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+  for (const cut of ['092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
     const restoresBefore: number = restores;
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`, 'u');
     if (cut >= '080') {

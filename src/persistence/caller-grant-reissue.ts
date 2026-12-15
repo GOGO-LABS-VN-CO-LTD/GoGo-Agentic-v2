@@ -2,9 +2,9 @@ import { verify } from 'node:crypto';
 import { z } from 'zod';
 import {
   callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, callerGrantSuccessorId,
-  LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt, NewCallerGrantReissueClaimsSchema,
+  isCurrentCallerGrantReissueReceipt, matchesCallerGrant, matchesPriorCallerReceipt, NewCallerGrantReissueClaimsSchema,
   NewCallerGrantReissueReceiptSchema,
-  type CallerGrant, type CallerGrantOperation, type CallerGrantReissueClaims,
+  type CallerGrant, type CallerGrantOperation, type CallerGrantReissueClaims, type CallerGrantReissueReceipt,
   type SignedCallerGrantReissue,
 } from '../contracts/caller-grant-reissue.ts';
 import { canonicalDigest, planBytes, sha256 } from '../contracts/digests.ts';
@@ -162,30 +162,33 @@ export async function reissueCallerGrants(pool: ConnectionPool, baseline: Caller
     const readFrom = (operation: CallerGrantOperation, source = claims) =>
       readPredecessor(sql, source, operation, policyVersion, fromPolicyDigest, committedAt);
     const legacyOperations = ['goal.control.owner', 'goal.read'] as const;
-    let prior: z.infer<typeof LegacyCallerGrantReissueReceiptSchema> | undefined;
+    let prior: CallerGrantReissueReceipt | undefined;
     if (current.priorReceiptDigest) {
+      const create = current.predecessors['goal.create'];
       const { rows: [row] } = await sql.query(`SELECT body,proof_digest FROM v2.caller_grant_reissue_receipts
         WHERE (environment_id,scope_id,goal_id,transition_receipt_id)=($1,$2,$3,$4)
-          AND predecessor_create IS NULL
+          AND (predecessor_create IS NULL OR body->'successors'->'goal.create'->>'grantId'=$7)
           AND body->'successors'->'goal.control.owner'->>'grantId'=$5
           AND body->'successors'->'goal.read'->>'grantId'=$6`,
-      [environmentId, scope, goalId, transitionReceiptId, predecessors['goal.control.owner'].grantId, predecessors['goal.read'].grantId]);
-      prior = LegacyCallerGrantReissueReceiptSchema.safeParse(row?.body).data;
+      [environmentId, scope, goalId, transitionReceiptId, predecessors['goal.control.owner'].grantId, predecessors['goal.read'].grantId,
+        create.grantId]);
+      prior = CallerGrantReissueReceiptSchema.safeParse(row?.body).data;
       requireReissue(prior && row?.proof_digest === prior.proofDigest && matchesPriorCallerReceipt(prior, current, fromPolicyDigest),
         'caller_reissue_prior_receipt');
-      const create = current.predecessors['goal.create'];
-      const { rows: [original] } = await sql.query('SELECT v2.caller_grant_reissue_original_create($1,$2,$3,$4,$5) AS matches',
-        [scope, goalId, create.grantId, create.revision, create.revokeEpoch]);
-      requireReissue(original?.matches === true, 'caller_reissue_predecessor');
-      for (const operation of legacyOperations) await readFrom(operation, prior.claims);
+      if (!isCurrentCallerGrantReissueReceipt(prior)) {
+        const { rows: [original] } = await sql.query('SELECT v2.caller_grant_reissue_original_create($1,$2,$3,$4,$5) AS matches',
+          [scope, goalId, create.grantId, create.revision, create.revokeEpoch]);
+        requireReissue(original?.matches === true, 'caller_reissue_predecessor');
+        for (const operation of legacyOperations) await readFrom(operation, prior.claims);
+      }
     }
-    const readCaller = (operation: (typeof legacyOperations)[number]) => prior
-      ? readPredecessor(sql, claims, operation, policyVersion, policyDigest, new Date(prior.committedAt), prior.grants[operation])
+    const readCaller = (operation: CallerGrantOperation, expected: CallerGrant | undefined) => prior && expected
+      ? readPredecessor(sql, claims, operation, policyVersion, policyDigest, new Date(prior.committedAt), expected)
       : readFrom(operation);
     const predecessorGrants = {
-      'goal.create': await readFrom('goal.create'),
-      'goal.control.owner': await readCaller('goal.control.owner'),
-      'goal.read': await readCaller('goal.read'),
+      'goal.create': await readCaller('goal.create', prior && isCurrentCallerGrantReissueReceipt(prior) ? prior.grants['goal.create'] : undefined),
+      'goal.control.owner': await readCaller('goal.control.owner', prior?.grants['goal.control.owner']),
+      'goal.read': await readCaller('goal.read', prior?.grants['goal.read']),
     };
     const issuedAt = await databaseTime(sql);
     requireReissue(Date.parse(claims.issuedAt) >= committedAt.getTime() && Date.parse(claims.issuedAt) <= Date.parse(issuedAt)

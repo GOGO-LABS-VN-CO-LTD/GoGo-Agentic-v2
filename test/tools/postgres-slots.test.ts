@@ -46,7 +46,12 @@ const slotACases = [
   '#288 G5 publication via worker entry and Owner CLI: push',
   '#288 G5 publication via worker entry and Owner CLI: revoke-during-pull',
 ];
+const telegramBindingCases = [
+  '#351 G5 CLI Telegram binding and concurrent run conflict',
+  '#351 G5 CLI Telegram binding and concurrent topic conflict',
+];
 const publicationCases = [
+  ...telegramBindingCases,
   ...authorityCases['b-publication'],
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
@@ -112,7 +117,7 @@ void test('#420 CI matrix publishes both PostgreSQL B slots with their protected
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['publication', 18], ['recovery', 10]] as const;
+  const expected = [['publication', 20], ['recovery', 10]] as const;
   const slots = expected.map(([suffix]) => `integration-postgres-b-${suffix}`);
   assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
   for (const [suffix, minimum] of expected) {
@@ -139,7 +144,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b:publication', publication, 'PostgreSQL G5 publication', 18, publicationCases],
+    ['b:publication', publication, 'PostgreSQL G5 publication', 20, publicationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
@@ -160,10 +165,10 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     for (const name of names) observedG5Cases.add(name);
   }
 
-  assert.equal(observedG5Cases.size, 33);
+  assert.equal(observedG5Cases.size, 35);
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
-  // The previous protected B gate observes a single named parent with all 25 direct children.
+  // The previous protected B gate observes a single named parent with all 27 direct children.
   const legacyCases = listCases(legacyB);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
@@ -234,7 +239,8 @@ void test('Trusted admission requires every authority case in exactly one Postgr
   });
   assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>
     labels.map(label => [label, `integration-postgres-${slot}`])));
-  for (const [slot, cases] of Object.entries(authorityCases)) {
+  for (const [slot, labels] of Object.entries(authorityCases)) {
+    const cases = slot === 'b-publication' ? [...labels, ...telegramBindingCases] : labels;
     const gate = policy.roster.find(entry => entry.slot === `integration-postgres-${slot}`);
     const shard = integrationShards.find(entry => entry.name === gate?.slot);
     assert.ok(gate?.kind === 'tap' && shard?.kind === 'postgres');

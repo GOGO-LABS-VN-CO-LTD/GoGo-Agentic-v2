@@ -58,7 +58,12 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:c',
     title: 'PostgreSQL G5 ordered pilot admission',
-    minimum: 5,
+    minimum: 8,
+    requiredCases: [
+      '#354 feedback records both note types',
+      '#354 feedback replay and rollback are atomic',
+      '#354 feedback rejects stale and unbound reviews',
+    ],
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',
   },

@@ -122,6 +122,9 @@ const caseLabels = {
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
+    '#354 feedback records both note types',
+    '#354 feedback replay and rollback are atomic',
+    '#354 feedback rejects stale and unbound reviews',
   ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',

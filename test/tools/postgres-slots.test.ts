@@ -33,6 +33,11 @@ const authorityCases = {
     '#415/A-02 Owner quarantine resolution requires trusted proof',
     '#415/A-05 abandon decision belongs to its Owner command',
   ],
+  c: [
+    '#354 feedback records both note types',
+    '#354 feedback replay and rollback are atomic',
+    '#354 feedback rejects stale and unbound reviews',
+  ],
 } as const;
 
 const slotACases = [
@@ -84,6 +89,7 @@ const slotCCases = [
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
   '#372 G5 pilot launcher manifests bind each run to its G3 window',
+  ...authorityCases.c,
 ];
 const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
 
@@ -146,7 +152,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 20, publicationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
-    ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
+    ['c', c, 'PostgreSQL G5 ordered pilot admission', 8, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix.replace(':', '-')}`;
     const observed = trusted.roster.find(gate => gate.slot === slot);
@@ -165,7 +171,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     for (const name of names) observedG5Cases.add(name);
   }
 
-  assert.equal(observedG5Cases.size, 35);
+  assert.equal(observedG5Cases.size, 38);
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
   // The previous protected B gate observes a single named parent with all 27 direct children.
@@ -234,7 +240,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     const source = readFileSync(new URL(file, root), 'utf8');
     const registrations = source.match(/import \{ register(?:Publication|Recovery)Cases \} from '(\.\/[^']+)'/u);
     const cases = registrations?.[1] ? readFileSync(new URL(registrations[1], new URL(file, root)), 'utf8') : source;
-    return [...cases.matchAll(/await t\.test\('(#(?:350|415|441|443|450|454)\/[^']+)'/g)]
+    return [...cases.matchAll(/await t\.test\('(#(?:(?:350|415|441|443|450|454)\/|354 feedback )[^']+)'/g)]
       .map(([, label]) => [label, shard.name]);
   });
   assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>

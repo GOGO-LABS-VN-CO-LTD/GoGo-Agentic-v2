@@ -14,6 +14,7 @@ import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
+import { pilotRolePolicy } from '../../src/contracts/g5-pilot-policy.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
@@ -73,6 +74,7 @@ import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
+import type { FeedbackCase } from './telegram-review-feedback.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
 
@@ -1186,14 +1188,17 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
-  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
+  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected',
+  telegram?: { race: 'run' | 'topic' } | { feedback: FeedbackCase }) {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
+  const telegramRace = telegram && 'race' in telegram ? telegram.race : undefined;
+  const feedback = telegram && 'feedback' in telegram ? telegram.feedback : undefined;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs' || transitionMode === 'caller-legacy-resume';
   const historicalTransition = transitionMode === 'terminal' || callerReissue;
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
-  let policy: PilotConfig['rolePolicy'] | undefined;
+  let policy = feedback ? pilotRolePolicy('telegram-v3') : undefined;
   let targetPolicy: PilotConfig['rolePolicy'] | undefined;
   if (scopedGrants) {
     const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
@@ -2890,7 +2895,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
-      if (telegramRace) {
+      if (telegram) {
         const route = { botId: '1001', chatId: '-2001', topicId: '301', ownerUserId: '4001' };
         const configFor = (name: string, dispatch: typeof settings, telegram: typeof route, ownerOverride = owner) =>
           files.file(name + '.json', JSON.stringify({ ...config, dispatch: { ...dispatch, telegram },
@@ -2914,10 +2919,24 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const primary = await configFor('telegram-primary', settings, route);
         const otherSettings = { ...settings, runId: 'second-dispatch-rehearsal' };
         const otherPath = pilotPlanPath(config, otherSettings.runId);
+        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
+        if (feedback) {
+          const { telegramReviewFeedbackCase } = await import('./telegram-review-feedback.ts');
+          const bound = await call(primary, 'bind-telegram', preparedArgs, primaryCustody);
+          await telegramReviewFeedbackCase(t, feedback, {
+            config, appDsn, admin, journal, route, target: goalPath, planDigest: card.planDigest, reviewRef: card.reviewId, bound,
+            async supersede() {
+              await cli('prepare');
+              const next = z.object({ reviewId: z.uuid() }).parse(await cli('review', path.goalId));
+              assert.notEqual(next.reviewId, card.reviewId);
+              return next.reviewId;
+            },
+          });
+          return;
+        }
         const secondRoute = telegramRace === 'run' ? { ...route, botId: '1002', topicId: '302', ownerUserId: '4002' } : route;
         const secondSettings = telegramRace === 'run' ? settings : otherSettings;
         const second = await configFor('telegram-second', secondSettings, secondRoute);
-        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
         const secondCustody = await telegramCustody('telegram-second', secondSettings, secondRoute);
         const broker = new PrincipalBroker(app, journal, config, (credential: {
           channel: 'gogo_telegram' | 'worker'; externalId: string;
@@ -5064,5 +5083,10 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
 
 export function g5PilotTelegramBindingCase(t: TestContext, conflict: 'run' | 'topic') {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false,
-    undefined, undefined, undefined, undefined, undefined, conflict);
+    undefined, undefined, undefined, undefined, undefined, { race: conflict });
+}
+
+export function g5PilotTelegramFeedbackCase(t: TestContext, feedback: FeedbackCase) {
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false,
+    undefined, undefined, undefined, undefined, undefined, { feedback });
 }

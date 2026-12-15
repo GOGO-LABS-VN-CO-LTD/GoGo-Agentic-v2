@@ -1,3 +1,4 @@
+import { withEntryStage } from './entry-diagnostic.ts';
 import { LeaseSchema, AgentExecutionSchema } from '../../contracts/domain.ts';
 import type { AgentExecution, Lease } from '../../contracts/domain.ts';
 import { StopResultSchema } from '../../contracts/execution.ts';
@@ -122,14 +123,16 @@ export class WorkspaceLeaseCoordinator implements WorkspaceMutationFence {
       if (Date.parse(lease.expiresAt) <= Date.parse(acquiredAt)) throw new Error('lease_deadline_elapsed');
       lease = LeaseSchema.parse({ ...lease, acquiredAt });
       // execution_bindings is provisioner-owned and SELECT-only for v2_app. Advisory locks serialize the logical ref.
-      const bound = await sql.query(`SELECT body FROM v2.execution_bindings
-        WHERE scope_id=$1 AND worktree_id=$2 AND lease_id=$3`, [scope, binding.worktreeId, binding.leaseId]);
-      if (bound.rowCount !== 1) throw new Error('workspace_not_provisioned');
-      const provisioned = ExecutionIsolationSchema.parse(bound.rows[0]?.body);
-      const expected = { version: 1 as const, scope: binding.path.scope, queueId: binding.queueId,
-        credentialId: binding.credentialRef, repositoryId: binding.repositoryId,
-        worktreeId: binding.worktreeId, leaseId: binding.leaseId };
-      if (canonicalDigest(provisioned) !== canonicalDigest(expected)) throw new Error('workspace_binding_mismatch');
+      await withEntryStage('lease.binding', async () => {
+        const bound = await sql.query(`SELECT body FROM v2.execution_bindings
+          WHERE scope_id=$1 AND worktree_id=$2 AND lease_id=$3`, [scope, binding.worktreeId, binding.leaseId]);
+        if (bound.rowCount !== 1) throw new Error('workspace_not_provisioned');
+        const provisioned = ExecutionIsolationSchema.parse(bound.rows[0]?.body);
+        const expected = { version: 1 as const, scope: binding.path.scope, queueId: binding.queueId,
+          credentialId: binding.credentialRef, repositoryId: binding.repositoryId,
+          worktreeId: binding.worktreeId, leaseId: binding.leaseId };
+        if (canonicalDigest(provisioned) !== canonicalDigest(expected)) throw new Error('workspace_binding_mismatch');
+      });
       const active = await sql.query(`SELECT body, launch_intent, launch_started, expires_at <= clock_timestamp() AS expired FROM v2.leases
         WHERE scope_id=$1 AND worktree_id=$2 AND state <> 'released' FOR UPDATE`, [scope, binding.worktreeId]);
       const unstarted = launchIntent === undefined ? undefined : await this.#recoverableUnstarted(sql, binding, launchIntent);

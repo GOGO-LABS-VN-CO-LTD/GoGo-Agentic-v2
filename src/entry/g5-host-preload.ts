@@ -1,3 +1,4 @@
+import './execution-sqlite.ts';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';

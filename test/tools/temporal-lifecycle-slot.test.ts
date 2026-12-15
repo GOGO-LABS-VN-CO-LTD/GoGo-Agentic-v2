@@ -21,6 +21,7 @@ const telegramTransitionFile = 'test/integration/temporal-pilot-telegram-policy-
 const pilotFiles = [
   'test/integration/temporal-pilot-dispatch.test.ts',
   'test/integration/temporal-pilot-dispatch-policy.test.ts',
+  'test/integration/temporal-pilot-dispatch-recovery.test.ts',
   'test/integration/temporal-pilot-planner.test.ts',
   'test/integration/temporal-pilot-deployment-transition.test.ts',
   ...reissueFiles,
@@ -38,6 +39,44 @@ const pilotFiles = [
   'test/integration/temporal-pilot-role-routes.test.ts',
 ];
 const testFiles = (script: string) => script.split(' ').filter(arg => arg.endsWith('.test.ts'));
+
+void test('#354 dispatch-planner files fit the guest deadline at observed TA durations', () => {
+  // Rounded up from executor 49599799679, using 49591075055 for its two unfinished cases.
+  const durations = new Map([
+    ['#245 G5 approved pilot task reaches durable dispatchability', 118],
+    ['#327 production dispatch preload keeps the off-host attempt bound through replay', 112],
+    ['#382 Temporal replacement worker recovers claim and custody receipts', 199],
+    ['#384 G5 terminal policy projects abandon and cancellation through the Goal worker', 154],
+    ['#383 G5 material revision preserves the logical run and requires fresh approval', 177],
+    ['#383 G5 unrelated base movement preserves the approved revision', 157],
+    ['#383 G5 forged base refresh cannot move the publish base', 84],
+    ['F-06 G5 exported manifest denies out-of-scope workload changes', 78],
+    ['G5 worker proof is denied on an upgraded deployment before explicit commission', 65],
+    ['#331 G5 prepare binds a loopback planner settlement before critique', 59],
+    ['#331 G5 Owner approval rejects a revoked planner grant snapshot', 48],
+    ['#331 G5 restart retains an ambiguous planner reservation without a second call', 29],
+    ['#331 G5 rejects a different served model before candidate custody', 24],
+    ['#331 G5 credential and switch refusals happen before provider start', 35],
+    ['#331 G5 restart settles a retained authenticated planner response once', 48],
+    ['#374 G5 prepare grants a fresh turn to an old Goal', 41],
+  ]);
+  const command = manifest.scripts['test:temporal-pilot-planner-only:it'];
+  const deadlineMs = Number(/--test-timeout=(\d+)/u.exec(command)?.[1]);
+  for (const file of testFiles(command)) {
+    const tap = execFileSync(process.execPath, ['--import', 'tsx', '--test', '--test-reporter=tap', file], {
+      cwd: new URL('../../', import.meta.url), encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined, V2_TEMPORAL_IT: '0' },
+    });
+    let seconds = 0;
+    for (const [, name] of tap.matchAll(/^# Subtest: (.+)$/gmu)) {
+      const label = name!.replaceAll('\\#', '#');
+      seconds += durations.get(label) ?? assert.fail(label);
+      durations.delete(label);
+    }
+    assert.ok(seconds * 1000 < deadlineMs, file + ' needs ' + seconds + ' seconds');
+  }
+  assert.equal(durations.size, 0);
+});
 
 void test('#459 route-change cases run exactly once across all CI and TA integration slots', () => {
   const file = 'test/integration/temporal-pilot-role-routes.test.ts';
@@ -67,8 +106,8 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   const transitionClose = manifest.scripts['test:temporal-pilot-transition-close:it'];
   const critique = manifest.scripts['test:temporal-pilot-critique:it'];
   assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, -2).filter(file => !reissueFiles.includes(file) && file !== telegramTransitionFile));
-  assert.deepEqual(testFiles(plannerOnly), pilotFiles.slice(0, 3));
-  assert.deepEqual(testFiles(transitionClose), [pilotFiles[3], ...pilotFiles.slice(7, -2)]);
+  assert.deepEqual(testFiles(plannerOnly), pilotFiles.slice(0, 4));
+  assert.deepEqual(testFiles(transitionClose), [pilotFiles[4], ...pilotFiles.slice(8, -2)]);
   assert.deepEqual(testFiles(critique), [...pilotFiles.slice(-2), ...reissueFiles]);
   for (const script of [lifecycle, pilot, dispatchPlanner, plannerOnly, transitionClose, critique]) {
     assert.match(script, /^V2_TEMPORAL_IT=1 /u);

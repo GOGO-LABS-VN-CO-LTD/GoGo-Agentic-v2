@@ -328,12 +328,16 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
 
 void test('#454 reports duration_ms for each protected pilot case when the slot fails', t => {
   const dir = scratch(t);
-  const name = '#441 Owner transition preserves and completes the original pilot RUN';
+  const head = 'b'.repeat(40);
+  const gate = gateFixtureInput(head, dispatchPlannerSlot).request.roster.find(gate => gate.slot === dispatchPlannerSlot);
+  assert.ok(gate?.kind === 'tap');
+  const name = gate.pilotCases?.find(name => name !== plannerCase);
+  assert.ok(name);
   const record = (status: string, ordinal: number, label: string, ms: string) =>
     [status + ' ' + ordinal + ' - ' + label, '  ---', '  duration_ms: ' + ms, '  ...'].join('\n');
   const tap = [record('not ok', 1, name, '71001.25'), record('ok', 2, plannerCase, '12000'),
     record('ok', 3, 'PrivateCaseLabel', '42'), '1..3', '# pass 2', '# fail 1', '# skipped 0', ''].join('\n');
-  const result = runGateFixture(dir, join(dir, 'record'), 'b'.repeat(40), { tap },
+  const result = runGateFixture(dir, join(dir, 'record'), head, { tap },
     '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: fixture.tap })',
     dispatchPlannerSlot);
   assert.equal(result.status, 1);

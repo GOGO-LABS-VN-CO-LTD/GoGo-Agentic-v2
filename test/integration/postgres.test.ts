@@ -4804,7 +4804,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await inspect(host, sql => sql.query(`CREATE DATABASE ${name}`));
     const pools: ConnectionPool[] = [];
     function catalogPool(user?: 'app' | 'recovery' | 'brain_inventory_verifier') {
-      const connection = pool(name, user, 1, undefined, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
+      // telegramOnce holds one session for the poll advisory lock while its broker checks out a second.
+      const connection = pool(name, user, user === 'app' ? 2 : 1, undefined, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
       pools.push(connection);
       return connection;
     }

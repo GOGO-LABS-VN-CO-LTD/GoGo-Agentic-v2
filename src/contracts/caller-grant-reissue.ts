@@ -67,25 +67,32 @@ export const CallerGrantReissueReceiptSchema = z.union([NewCallerGrantReissueRec
 
 export type CallerGrantReissueReceipt = z.infer<typeof CallerGrantReissueReceiptSchema>;
 
+export function isCurrentCallerGrantReissueReceipt(
+  receipt: CallerGrantReissueReceipt,
+): receipt is z.infer<typeof NewCallerGrantReissueReceiptSchema> {
+  return 'goal.create' in receipt.grants;
+}
+
 export function matchesPriorCallerReceipt(
-  prior: z.infer<typeof LegacyCallerGrantReissueReceiptSchema>, next: z.infer<typeof NewCallerGrantReissueClaimsSchema>,
+  prior: CallerGrantReissueReceipt, next: z.infer<typeof NewCallerGrantReissueClaimsSchema>,
   fromPolicyDigest: string,
 ) {
   const { claims, grants, successors } = prior;
+  const matches = (operation: CallerGrantOperation, grant: CallerGrant, ref: z.infer<typeof GrantRefSchema>) =>
+    matchesCallerGrant(grant, claims, operation) && grant.issuedAt === prior.committedAt
+    && grant.expiresAt === claims.expiresAt && grant.grantId === callerGrantSuccessorId(prior.proofDigest, operation)
+    && grant.revision === 1 && grant.revokeEpoch === 0
+    && canonicalDigest(callerGrantRef(grant)) === canonicalDigest(ref)
+    && canonicalDigest(ref) === canonicalDigest(next.predecessors[operation]);
   return canonicalDigest(prior) === next.priorReceiptDigest && canonicalDigest(claims) === prior.proofDigest
     && prior.fromPolicyDigest === fromPolicyDigest && claims.environmentId === next.environmentId
     && claims.policyDigest === next.policyDigest && claims.transitionReceiptId === next.transitionReceiptId
     && sameSubject(claims.owner, next.owner) && claims.ownerEpoch === next.ownerEpoch && samePlan(claims.path, next.path)
     && claims.runId === next.runId && claims.logicalRunId === next.logicalRunId && claims.workflowLineage === next.workflowLineage
     && claims.expectedGeneration === next.expectedGeneration && claims.planDigest === next.planDigest && claims.approvalId === next.approvalId
-    && (['goal.control.owner', 'goal.read'] as const).every(operation => {
-      const grant = grants[operation];
-      return matchesCallerGrant(grant, claims, operation) && grant.issuedAt === prior.committedAt
-        && grant.expiresAt === claims.expiresAt && grant.grantId === callerGrantSuccessorId(prior.proofDigest, operation)
-        && grant.revision === 1 && grant.revokeEpoch === 0
-        && canonicalDigest(callerGrantRef(grant)) === canonicalDigest(successors[operation])
-        && canonicalDigest(successors[operation]) === canonicalDigest(next.predecessors[operation]);
-    });
+    && matches('goal.control.owner', grants['goal.control.owner'], successors['goal.control.owner'])
+    && matches('goal.read', grants['goal.read'], successors['goal.read'])
+    && (!isCurrentCallerGrantReissueReceipt(prior) || matches('goal.create', prior.grants['goal.create'], prior.successors['goal.create']));
 }
 
 export function matchesCallerGrant(grant: CallerGrant, claims: CallerGrantReissueClaims, operation: CallerGrantOperation) {

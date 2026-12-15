@@ -154,6 +154,12 @@ for (const [name, directoryMode, fileMode] of [['group-writable', 0o775, 0o664],
       assert.equal(await mode(path), 0o755, path);
     }
     for (const path of ['dist/production/' + preload, https, 'package.json']) assert.equal(await mode(path), 0o644, path);
+    // Every staged entry takes the release root's owner. A foreign source owner needs root and is covered in the PG slot.
+    const owner = await stat(release);
+    for (const path of ['dist/production/src/entry', 'dist/production/' + preload, launcher, https]) {
+      const staged = await stat(join(release, path));
+      assert.deepEqual([staged.uid, staged.gid], [owner.uid, owner.gid], path);
+    }
     assert.deepEqual(await readFile(join(release, 'dist/production', preload)), await readFile(join(compiled, preload)));
   });
 }

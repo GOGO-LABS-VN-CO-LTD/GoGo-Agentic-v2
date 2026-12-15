@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, copyFile, cp, lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
+import { chmod, chown, copyFile, cp, lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -9,15 +9,14 @@ export const launcher = 'deploy/g5/host/g5-telegram-once.sh';
 const https = 'deploy/g5/host/g5-telegram-https.ts';
 const preload = 'dist/production/src/entry/g5-telegram-preload.js';
 
-// cp gives each copy its source mode. An installed release is 0755/0644 whatever built it.
-async function seal(path: string) {
+// A root copy keeps the source owner (libuv copyfile) and cp keeps the source mode.
+// An installed release belongs to its installer, 0755/0644, whatever built the artifacts.
+async function seal(path: string, uid: number, gid: number) {
   const stat = await lstat(path);
-  if (stat.isDirectory()) {
-    await chmod(path, 0o755);
-    for (const name of await readdir(path)) await seal(join(path, name));
-  } else if (stat.isFile()) {
-    await chmod(path, 0o644);
-  }
+  if (!stat.isDirectory() && !stat.isFile()) return;
+  if (stat.uid !== uid || stat.gid !== gid) await chown(path, uid, gid);
+  await chmod(path, stat.isDirectory() ? 0o755 : 0o644);
+  if (stat.isDirectory()) for (const name of await readdir(path)) await seal(join(path, name), uid, gid);
 }
 
 export async function stageTelegramRelease(release: string, compiled: string, checkout: string) {
@@ -28,7 +27,8 @@ export async function stageTelegramRelease(release: string, compiled: string, ch
   await copyFile(join(checkout, https), join(release, https));
   await writeFile(join(release, 'package.json'), '{"type":"module"}');
   // Seal the staged copy before linking checkout dependencies.
-  await seal(release);
+  const { uid, gid } = await lstat(release);
+  await seal(release, uid, gid);
   await chmod(join(release, launcher), 0o755);
 }
 

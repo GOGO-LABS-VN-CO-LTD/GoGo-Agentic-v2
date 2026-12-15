@@ -44,6 +44,11 @@ CREATE POLICY telegram_catalog_receipt_read ON v2.effect_receipts FOR SELECT TO 
       (effect_receipts.scope_id,effect_receipts.goal_id,effect_receipts.plan_id,effect_receipts.task_id,
         effect_receipts.run_id,effect_receipts.action_id,effect_receipts.attempt_id)
       AND a.body->>'kind' = 'g5_publish')
+  -- Ownership is checked on the Goal itself: an attempt can also be visible through scoped_read.
+  AND EXISTS (SELECT 1 FROM v2.goals g
+    WHERE (g.scope_id,g.goal_id) = (effect_receipts.scope_id,effect_receipts.goal_id)
+      AND g.owner_actor = v2.setting('actor') AND g.owner_id = v2.setting('principal')
+      AND g.body->>'environmentId' = v2.setting('environment'))
 );
 -- A lost acknowledgement leaves the confirmed receipt only in the adopted ledger.
 CREATE POLICY telegram_catalog_adopted_read ON v2.g5_publish_adopted_receipts FOR SELECT TO v2_app USING (
@@ -55,4 +60,9 @@ CREATE POLICY telegram_catalog_adopted_read ON v2.g5_publish_adopted_receipts FO
         g5_publish_adopted_receipts.task_id,g5_publish_adopted_receipts.run_id,g5_publish_adopted_receipts.action_id,
         g5_publish_adopted_receipts.attempt_id)
       AND a.body->>'kind' = 'g5_publish')
+  -- Ownership is checked on the Goal itself: an attempt can also be visible through scoped_read.
+  AND EXISTS (SELECT 1 FROM v2.goals g
+    WHERE (g.scope_id,g.goal_id) = (g5_publish_adopted_receipts.scope_id,g5_publish_adopted_receipts.goal_id)
+      AND g.owner_actor = v2.setting('actor') AND g.owner_id = v2.setting('principal')
+      AND g.body->>'environmentId' = v2.setting('environment'))
 );

@@ -506,5 +506,41 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     assert.equal(stamped?.effect_receipts, 1);
     assert.equal(await statusLine(414, otherTopic), otherStatus('PR: chưa có'));
     assert.deepEqual(await read(), stamped);
+
+    await test.test('F-06 catalog evidence policies bind to the Goal Owner, not to a visible attempt', async () => {
+      // Direct SELECTs as v2_app in the Telegram owner-review read context, without the Goal filter /status adds.
+      const visible = () => principals.transactions.run(verifiedOwner, { purpose: 'owner-review', action: 'read' }, async sql => {
+        const goals = async (table: string) => (await sql.query(`SELECT goal_id FROM v2.${table} ORDER BY goal_id`)).rows
+          .map(row => String(row.goal_id));
+        return { attempts: await goals('delivery_attempts'), receipts: await goals('effect_receipts'),
+          adopted: await goals('g5_publish_adopted_receipts') };
+      });
+      const own = [otherTarget.goalId];
+      assert.deepEqual(await visible(), { attempts: own, receipts: own, adopted: own });
+      // A second Owner in the same scope takes the Goal that holds every publication row.
+      const stranger = { actorId: 'telegram-catalog-stranger', principalId: 'telegram-catalog-stranger' };
+      await provision(admin, async sql => {
+        await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+          VALUES ($1,$2,$2,'owner',1,ARRAY['owner-review']::v2.id[],ARRAY['goal_read'])`, [scopeKey(gogo), stranger.actorId]);
+      });
+      await withConnection(admin, async sql => {
+        const moved = await sql.query(`UPDATE v2.goals SET owner_id=$3, owner_actor=$4, body=jsonb_set(body,'{owner}',$5::jsonb)
+          WHERE (scope_id,goal_id)=($1,$2)`,
+        [scopeKey(gogo), otherTarget.goalId, stranger.principalId, stranger.actorId, JSON.stringify(stranger)]);
+        assert.equal(moved.rowCount, 1);
+      });
+      assert.deepEqual(await visible(), { attempts: [], receipts: [], adopted: [] });
+      // The pilot Owner membership holds goal_read and command; command reads every attempt of the scope through scoped_read.
+      await provision(admin, async sql => {
+        const widened = await sql.query(`UPDATE v2.memberships SET privileges = ARRAY['goal_read', 'command']
+          WHERE scope_id = $1 AND principal_id = $2`, [scopeKey(gogo), owner.principalId]);
+        assert.equal(widened.rowCount, 1);
+      });
+      const widened = await visible();
+      assert.deepEqual(widened.attempts, own, 'fixture: command must expose the other Owner attempt through scoped_read');
+      // Not a catalog grant: scoped_read (0003_control.sql:361) gives command every effect receipt of the scope.
+      assert.deepEqual(widened.receipts, widened.attempts);
+      assert.deepEqual(widened.adopted, [], 'adopted receipt of another Owner Goal is readable');
+    });
   });
 }

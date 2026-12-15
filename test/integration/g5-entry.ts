@@ -29,7 +29,7 @@ import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
-import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
+import { g5WorkerSpkiDigest, requireG5WorkerKeyPin } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -126,8 +126,10 @@ export async function g5EntryDiagnosticCase(t: TestContext) {
   const template = postgresPool(templateUri.href, 1);
   const password = randomBytes(24).toString('hex');
   try {
+    // Migration 0054 grants the worker pin columns only to an existing pilot login.
+    await withConnection(template, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN PASSWORD '${password}'`));
     await bootstrap(template);
-    await withConnection(template, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN IN ROLE v2_app PASSWORD '${password}'`));
+    await withConnection(template, sql => sql.query('GRANT v2_app TO g5_exec_app'));
   } finally { await template.end(); }
   const faults = Object.keys(entryFaults) as EntryFault[];
   for (const [index, fault] of faults.entries()) {
@@ -621,6 +623,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         assert.deepEqual([result.status, result.launches, result.pushes, result.pulls], [1, 0, 0, 0]);
       };
       if (entryFault === 'inventory') {
+        await t.test('diagnostic worker login can read the provisioned key pin', () =>
+          withConnection(app, sql => requireG5WorkerKeyPin(sql, fixtureDeployment.environmentId, publicKey)));
         await t.test('publication reconciliation retains its PostgreSQL failure boundary', async () => {
           await withConnection(admin, sql => sql.query('REVOKE SELECT ON v2.g5_publish_pull_successors FROM v2_app'));
           try { expectFailure({ code: 'G5_UNCLASSIFIED', at: 'publish.reconcile' }, 'g5_publish_pull_successors'); }

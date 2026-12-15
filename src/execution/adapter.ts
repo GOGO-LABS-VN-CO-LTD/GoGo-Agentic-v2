@@ -17,6 +17,7 @@ import { g5CodexArgs } from '../reasoning/routes.ts';
 import { isDispatchableGoalHead, taskReady } from '../scheduler/claim.ts';
 import { g5EffectiveBase } from '../persistence/replan.ts';
 import type { ExecutionOutcome } from './index.ts';
+import { withEntryStage, withEntryStageSync } from './internal/entry-diagnostic.ts';
 import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
 import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
@@ -185,8 +186,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
       const task = plan.tasks.find(item => item.path.taskId === path.taskId);
       if (!task) return fail();
       const base = await g5EffectiveBase(sql, task);
-      if (base !== bound.baseOid || mode === 'lease'
-          && inspectRepository(registry.authorizeFor(path.scope, bound).worktreeRoot, bound.canonicalRef).baseOid !== base) {
+      if (base !== bound.baseOid || mode === 'lease' && withEntryStageSync('lease.worktree', () =>
+        inspectRepository(registry.authorizeFor(path.scope, bound).worktreeRoot, bound.canonicalRef).baseOid !== base)) {
         throw new PolicyProofDenied('g5_unverified_base_refresh');
       }
       const approvedWrite = { ...write, baseSha: task.baseRevision };
@@ -265,7 +266,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
     policy: { async authorize(request, effect) {
       if (canonicalDigest(request) !== expectedDigest) return { admitted: false, reason: 'approval_required' };
       try {
-        const context = await principals.resolve(credentials, path.scope);
+        const context = await withEntryStage('authorize.resolve', () => principals.resolve(credentials, path.scope));
         if (context.channel !== 'worker' || context.principal.role !== 'service' || context.sessionId !== expected.sessionId
             || !sameSubject(context.principal.subject, subject)) return { admitted: false, reason: 'approval_required' };
         const prior = recordedAttempt();
@@ -363,9 +364,9 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         }
       };
       await settleBeforePublish(prior);
-      const existing = await publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
+      const existing = await withEntryStage('publish.reconcile', () => publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
         ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
-        : publish, 'reconcile');
+        : publish, 'reconcile'));
       if (existing) return existing;
       if (await isCancelled(context)) {
         if (prior?.stop?.outcome === 'stop_unconfirmed') {
@@ -388,9 +389,11 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           expiresAt: new Date(now + timeoutMs).toISOString() } }, async sql => {
         await assertNotCancelled(sql);
         await currentApprovalIn(sql, context, 'lease');
-        registry.bindingFor(path.scope, bound);
-        gitLink = worktreeGitLink(root);
-        assertCleanWorktree(root, write.baseSha);
+        withEntryStageSync('lease.worktree', () => {
+          registry.bindingFor(path.scope, bound);
+          gitLink = worktreeGitLink(root);
+          assertCleanWorktree(root, write.baseSha);
+        });
       }, expected.attemptId).catch((error: unknown) => {
         if (error instanceof AttemptCancelled) return { kind: 'cancelled' } as const;
         throw error;
@@ -401,7 +404,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
 
       let receipt: StopResult;
       let completed = false;
-      const started = await lifecycle.start(admission, { tenant: canonicalDigest(path.scope), argv, workspace: { root,
+      const started = await withEntryStage('launch.start', () => lifecycle.start(admission, { tenant: canonicalDigest(path.scope), argv, workspace: { root,
         credentialRef: bound.credentialRef, worktreeGitLink: gitLink,
         beginLaunch: async () => {
           if (await isCancelled(context)) throw new AttemptCancelled();
@@ -427,7 +430,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           const goal = await sql.query('SELECT 1 FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2 FOR SHARE',
             [scope, path.goalId]);
           if (goal.rowCount !== 1) throw new Error('goal_unavailable');
-        } }) } });
+        } }) } }));
       if (started.kind === 'busy') return { status: 'blocked', reason: 'provider_busy' };
       if (started.kind === 'ended') {
         receipt = started.result;
@@ -453,7 +456,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
       await settleBeforePublish(recordedAttempt());
-      const published = await publisher.publish({ ...publish, stopped: { root, receipt, gitLink, publishReady: completed } }, 'reconcile');
+      const stopped = { root, receipt, gitLink, publishReady: completed };
+      const published = await withEntryStage('publish.reconcile', () => publisher.publish({ ...publish, stopped }, 'reconcile'));
       if (!published) throw new Error('publish_missing');
       return published;
     },
@@ -472,3 +476,4 @@ export async function matchesExecutionDaemon(binary: string, socket: string, dae
 export { sandboxGitHubReadback } from './internal/github-publish.ts';
 
 export { builderUsageResource, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
+export { executionEntryDiagnostic, type EntryFallback } from './internal/entry-diagnostic.ts';

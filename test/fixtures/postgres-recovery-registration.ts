@@ -9,3 +9,7 @@ mock.module(new URL('../integration/g5-pilot-dispatch.ts', import.meta.url), {
     g5BudgetContinuityCase: registrationOnly,
   },
 });
+
+mock.module(new URL('../integration/g5-entry.ts', import.meta.url), {
+  namedExports: { g5EntryDiagnosticCase: registrationOnly },
+});

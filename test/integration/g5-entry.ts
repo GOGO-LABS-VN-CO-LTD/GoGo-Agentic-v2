@@ -29,7 +29,7 @@ import { DockerLauncher } from '../../src/launcher/docker.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
-import { g5WorkerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
+import { g5WorkerSpkiDigest, requireG5WorkerKeyPin } from '../../src/persistence/g5-owner-key.ts';
 import { requireReplanReconciliation } from '../../src/persistence/replan.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate, PolicyProofDenied, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -44,7 +44,7 @@ import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
 import { LegacyCommandsFixture } from '../fixtures/legacy-ingress.ts';
 import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
 import { seedPublishVerification } from './fixtures/g5-publish-verification.ts';
-import { applyHistoricalMigrations, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { applyHistoricalMigrations, bootstrap, fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, startPostgres, storeGrant } from './pg-fixture.ts';
 import { assertVerifyBlocksScheduler, blockedSessions, recordCompletedTask, verifyWithLag } from './scheduler-claim.ts';
 import { attemptIds, readReceipt, reconcileAttempt } from '../../tools/g5-pilot-attempt.ts';
 import { fields } from './temporal-fixture.ts';
@@ -86,7 +86,17 @@ export const g5EntryVariants = ['host_preload', 'host_preload_unsafe_diff', 'hos
   'provider_busy', 'moved_head', 'interrupted_cleanup', 'revoked_at_claim', 'expired_publish', 'interrupted_claim',
   'bad_mount', 'bad_identity', 'expired_before_push', 'expired_before_pull', 'interrupted_claim_successor', 'prepared_only',
   ...schedulerGateVariants] as const;
-export type G5EntryVariant = typeof g5EntryVariants[number];
+const entryFaults = {
+  inventory: { code: 'G5_UNCLASSIFIED', at: 'inventory.write' },
+  busy: { code: 'G5_SLOT_BUSY', at: 'slots.claim' },
+  cantopen: { code: 'G5_SLOT_CANTOPEN', at: 'slots.claim' },
+  snapshot: { code: 'G5_SLOT_BUSY', at: 'slots.claim' },
+  lookalike: { code: 'G5_UNCLASSIFIED', at: 'slots.claim' },
+  unstarted: { code: 'G5_SLOT_BUSY', at: 'slots.recordUnstarted' },
+  launch: { code: 'G5_UNCLASSIFIED', at: 'launch.start' },
+} as const;
+type EntryFault = keyof typeof entryFaults;
+export type G5EntryVariant = typeof g5EntryVariants[number] | 'host_preload_diagnostics';
 
 export function assertMigrationUpgrade(before: readonly Record<string, unknown>[], upgraded: readonly Record<string, unknown>[],
   expected: readonly string[]) {
@@ -103,9 +113,52 @@ export function g5EntryMigrationCut(variant: G5EntryVariant) {
   }
 }
 
+export async function g5EntryDiagnosticCase(t: TestContext) {
+  const pg = await startPostgres();
+  const templateUri = new URL(pg.getConnectionUri());
+  const controlUri = new URL(templateUri);
+  controlUri.pathname = '/postgres';
+  const databases = postgresPool(controlUri.href, 1);
+  t.after(async () => {
+    try { await databases.end(); }
+    finally { await pg.stop(); }
+  });
+  const template = postgresPool(templateUri.href, 1);
+  const password = randomBytes(24).toString('hex');
+  try {
+    // Migration 0054 grants the worker pin columns only to an existing pilot login.
+    await withConnection(template, sql => sql.query(`CREATE ROLE g5_exec_app LOGIN PASSWORD '${password}'`));
+    await bootstrap(template);
+    await withConnection(template, sql => sql.query('GRANT v2_app TO g5_exec_app'));
+  } finally { await template.end(); }
+  const faults = Object.keys(entryFaults) as EntryFault[];
+  for (const [index, fault] of faults.entries()) {
+    await t.test(fault, async child => {
+      // Each start owns a real lease. Clone the migrated fixture before changing any state.
+      const database = `g5_entry_fault_${index}`;
+      await withConnection(databases, sql => sql.query(`CREATE DATABASE ${database} TEMPLATE test`));
+      const adminUri = new URL(templateUri);
+      adminUri.pathname = '/' + database;
+      const appUri = new URL(adminUri);
+      appUri.username = 'g5_exec_app';
+      appUri.password = password;
+      const admin = postgresPool(adminUri.href, 1);
+      const app = postgresPool(appUri.href, 2);
+      try {
+        await g5EntryCase(child, admin, app, { entryFault: fault }, appUri.href, adminUri.href);
+      } finally {
+        await Promise.all([admin.end(), app.end()]);
+        await withConnection(databases, sql => sql.query(`DROP DATABASE ${database}`));
+      }
+    });
+  }
+}
+
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
-  variant: G5EntryVariant = 'publish', appUri?: string, adminUri?: string, controlConnection?: string | ConnectionPool,
-  restore?: { recovery: ConnectionPool; verifier: ConnectionPool }, doctorUri?: string) {
+  scenario: G5EntryVariant | { entryFault: EntryFault } = 'publish', appUri?: string, adminUri?: string,
+  controlConnection?: string | ConnectionPool, restore?: { recovery: ConnectionPool; verifier: ConnectionPool }, doctorUri?: string) {
+  const variant = typeof scenario === 'string' ? scenario : 'host_preload_diagnostics';
+  const entryFault = typeof scenario === 'object' ? scenario.entryFault : undefined;
   const subprocess = variant.startsWith('host_preload');
   const interruptedClaim = variant === 'interrupted_claim' || variant === 'interrupted_claim_successor';
   const concurrentSubmissions = variant === 'concurrent_claim_submissions';
@@ -501,8 +554,8 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       G5_GITHUB_REPOSITORY_ID: '1476144936', G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
     };
     const preload = './src/entry/g5-host-preload.ts';
-    const invoke = (overrides: Record<string, string> = {}, requestPath = input) => {
-      const argv = ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+    const invoke = (overrides: Record<string, string> = {}, requestPath = input, diagnostic?: { code: string; at: string }, canary?: string) => {
+      const argv = ['--disable-warning=ExperimentalWarning', '--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
         ...(existsSync(preload) ? ['--import', preload] : []), 'src/entry/execution.ts', requestPath];
       const childEnv = { PATH: process.env.PATH, NODE_OPTIONS: process.env.NODE_OPTIONS, ...env, ...overrides };
       const secret = /PRIVATE KEY|fixture-installation-token|codex-auth/u;
@@ -510,6 +563,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       const child = spawnSync(process.execPath, argv, { encoding: 'utf8', timeout: 25_000, env: childEnv });
       assert.ifError(child.error);
       assert.doesNotMatch(child.stdout + child.stderr, secret);
+      if (diagnostic) {
+        assert.equal(child.stdout, '{"status":"blocked","reason":"execution_entry_failed"}\n');
+        assert.equal(child.stderr, JSON.stringify(diagnostic) + '\n');
+      }
+      if (canary) assert.equal((child.stdout + child.stderr).includes(canary), false);
       const recorded = readFileSync(effects, 'utf8');
       assert.doesNotMatch(recorded, secret);
       const journalData = readFileSync(join(journalRoot, 'denials.jsonl'), 'utf8') + readFileSync(journalWitness, 'utf8');
@@ -560,6 +618,51 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     }
     // Scheduler claims reference the approval row, so claim only after the denial matrix restores it.
     await schedule();
+    if (entryFault) {
+      const expectFailure = (diagnostic: { code: string; at: string }, canary: string, overrides: Record<string, string> = {}) => {
+        const result = invoke(overrides, input, diagnostic, canary);
+        assert.deepEqual([result.status, result.launches, result.pushes, result.pulls], [1, 0, 0, 0]);
+      };
+      if (entryFault === 'inventory') {
+        await t.test('diagnostic worker login can read the provisioned key pin', () =>
+          withConnection(app, sql => requireG5WorkerKeyPin(sql, fixtureDeployment.environmentId, publicKey)));
+        await t.test('publication reconciliation retains its PostgreSQL failure boundary', async () => {
+          await withConnection(admin, sql => sql.query('REVOKE SELECT ON v2.g5_publish_pull_successors FROM v2_app'));
+          try { expectFailure({ code: 'G5_UNCLASSIFIED', at: 'publish.reconcile' }, 'g5_publish_pull_successors'); }
+          finally { await withConnection(admin, sql => sql.query('GRANT SELECT ON v2.g5_publish_pull_successors TO v2_app')); }
+        });
+        await t.test('claim reads the provisioned binding through its own boundary', async () => {
+          await withConnection(admin, sql => sql.query('REVOKE SELECT ON v2.execution_bindings FROM v2_app'));
+          try { expectFailure({ code: 'G5_UNCLASSIFIED', at: 'lease.binding' }, 'execution_bindings'); }
+          finally { await withConnection(admin, sql => sql.query('GRANT SELECT ON v2.execution_bindings TO v2_app')); }
+        });
+        await t.test('Git failure in beforeClaim preserves the worktree stage', async () => {
+          const link = join(tree, '.git');
+          const valid = readFileSync(link);
+          const canary = 'private-gitdir-canary';
+          writeFileSync(link, 'gitdir: ' + join(root, canary) + '\n');
+          try { expectFailure({ code: 'G5_UNCLASSIFIED', at: 'lease.worktree' }, canary); }
+          finally { writeFileSync(link, valid); }
+          assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.leases'))).rowCount, 0);
+          assert.equal((await withConnection(admin, sql => sql.query('SELECT 1 FROM v2.executions'))).rowCount, 0);
+        });
+      } else if (entryFault === 'unstarted') {
+        const held = new ProviderSlots(env.G5_SLOT_PATH);
+        try { assert.ok(held.claim('codex', canonicalDigest(productB), 'maintenance', randomUUID())); }
+        finally { held.close(); }
+      }
+      const canary = 'private-execution-entry-canary';
+      expectFailure(entryFaults[entryFault], canary, { G5_TEST_ENTRY_FAULT: entryFault, G5_TEST_ENTRY_CANARY: canary });
+      if (entryFault === 'inventory') {
+        const db = new DatabaseSync(env.G5_SLOT_PATH, { readOnly: true });
+        try {
+          assert.equal(db.prepare('SELECT 1 FROM slots').get(), undefined);
+          assert.equal(db.prepare('SELECT 1 FROM execution_attempts').get(), undefined);
+        } finally { db.close(); }
+        assert.deepEqual(readdirSync(inventoryRoot), []);
+      }
+      return;
+    }
     if (variant === 'host_preload' && existsSync(preload)) {
       const staleApproval = { ...approval, scopeEpoch: request.scopeEpoch - 1 };
       const update = (body: unknown) => withConnection(admin, sql => sql.query(

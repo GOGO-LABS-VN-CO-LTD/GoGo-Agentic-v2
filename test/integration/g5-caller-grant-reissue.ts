@@ -12,6 +12,8 @@ import {
   callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, type CallerGrantReissueClaims,
 } from '../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
+import { EventSchema } from '../../src/contracts/domain.ts';
+import { SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { digest, id, revision } from '../../src/contracts/scope.ts';
 import { PilotCustodyPlanSchema } from '../../src/entry/g5-pilot-custody.ts';
 import { goalKey } from '../../src/persistence/commands.ts';
@@ -353,15 +355,53 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   const drafts = await Promise.all(kinds.map(exportRenewal));
   const renewals = await Promise.all(kinds.map(async (kind, index) => kind === 'approval' && approvalRenewal
     ? approvalRenewal : signer('renew', kind, drafts[index])));
-  await fixture.withProjection(target, async () => {
-    for (const proof of renewals) {
-      const renewed = z.object({ event: z.object({ sequence: revision }) }).parse(await cli('renew', goalId, proof));
-      const signal = AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]);
-      const projected = () => query(`SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)
-        AND sequence=workflow_sequence AND workflow_sequence >= $3`, [scope, goalId, renewed.event.sequence]);
-      while (!(await projected()).rowCount) await delay(50, undefined, { signal });
+  if (fixture.mode === 'caller-resume') {
+    const renewalReceipt = z.object({ event: EventSchema });
+    const projection = async () => z.object({ sequence: z.coerce.number(), workflow_sequence: z.coerce.number(),
+      admission_open: z.boolean() }).parse((await query(`SELECT h.sequence,h.workflow_sequence,h.admission_open
+        FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
+        WHERE (h.scope_id,h.goal_id)=($1,$2) AND g.body->>'environmentId'=$3`,
+    [scope, goalId, target.environmentId])).rows[0]);
+    const observed = [];
+    for (const [index, proof] of renewals.entries()) {
+      const renewed = renewalReceipt.parse(await cli('renew', goalId, proof));
+      const projected = await projection();
+      t.diagnostic(JSON.stringify({ renewal: kinds[index], receiptSequence: renewed.event.sequence, ...projected }));
+      assert.equal(projected.sequence, projected.workflow_sequence);
+      assert.ok(projected.workflow_sequence >= renewed.event.sequence);
+      observed.push({ renewed, projected });
     }
-  });
+    const [first, second, last] = observed;
+    assert.ok(first && second && last);
+    assert.ok(first.renewed.event.sequence < second.renewed.event.sequence
+      && second.renewed.event.sequence < last.renewed.event.sequence);
+    assert.equal(last.projected.admission_open, true);
+
+    const firstProof = renewals[0];
+    assert.ok(firstProof);
+    const { commandId, successorGrantRef } = SignedRunRenewalSchema.parse(JSON.parse(await readFile(firstProof, 'utf8'))).claims;
+    const durable = async () => (await query(`SELECT i.body AS event, r.successor,
+      (SELECT count(*)::int FROM v2.run_renewals WHERE (scope_id,goal_id,environment_id)=($1,$2,$3)) AS renewals,
+      (SELECT count(*)::int FROM v2.grants WHERE (scope_id,grant_id)=($1,$5)) AS successors
+      FROM v2.inbox i JOIN v2.run_renewals r USING (scope_id,goal_id,command_id)
+      WHERE (r.scope_id,r.goal_id,r.environment_id,r.command_id)=($1,$2,$3,$4)`,
+    [scope, goalId, target.environmentId, commandId, successorGrantRef.grantId])).rows;
+    const committedRenewal = await durable();
+    assert.deepEqual(committedRenewal, [{ event: first.renewed.event, successor: successorGrantRef.grantId, renewals: 3, successors: 1 }]);
+    assert.deepEqual(renewalReceipt.parse(await cli('renew', goalId, firstProof)), first.renewed);
+    assert.deepEqual(await projection(), last.projected);
+    assert.deepEqual(await durable(), committedRenewal);
+  } else {
+    await fixture.withProjection(target, async () => {
+      for (const proof of renewals) {
+        const renewed = z.object({ event: z.object({ sequence: revision }) }).parse(await cli('renew', goalId, proof));
+        const signal = AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]);
+        const projected = () => query(`SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)
+          AND sequence=workflow_sequence AND workflow_sequence >= $3`, [scope, goalId, renewed.event.sequence]);
+        while (!(await projected()).rowCount) await delay(50, undefined, { signal });
+      }
+    });
+  }
   const checkpoint = z.object({ digest, manifest: z.object({ logicalRunId: id, claimRequestId: id, approvalId: id, planDigest: digest }),
     projection: z.object({ expectedGeneration: revision, resumeFrom: z.literal('claim_successor') }) });
   const ready = checkpoint.parse(await cli('resume-checkpoint', goalId));

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot } from './temporal-pilot.ts';
+import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
+  temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -133,6 +134,19 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
 }
 
+const transitionCloseFiles = [
+  'temporal-pilot-deployment-transition.test.ts',
+  'temporal-pilot-verifier-revoke.test.ts',
+  'temporal-pilot-verifier-expiry.test.ts',
+  'temporal-pilot-preplan-close-proof.test.ts',
+  'temporal-pilot-preplan-close-race.test.ts',
+  'temporal-pilot-preplan-close-retry-cancel.test.ts',
+  'temporal-pilot-preplan-close-retry-finish.test.ts',
+  'temporal-pilot-preplan-close-transition.test.ts',
+  'temporal-pilot-preplan-close-work.test.ts',
+  'temporal-pilot-preplan-close-readiness.test.ts',
+];
+
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
@@ -141,31 +155,16 @@ const fileLabels = {
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
-    'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
+    ...transitionCloseFiles,
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
-    'temporal-pilot-caller-reissue-legacy.test.ts',
-    'temporal-pilot-verifier-revoke.test.ts', 'temporal-pilot-verifier-expiry.test.ts',
-    'temporal-pilot-preplan-close-proof.test.ts',
-    'temporal-pilot-preplan-close-race.test.ts',
-    'temporal-pilot-preplan-close-retry-cancel.test.ts',
-    'temporal-pilot-preplan-close-retry-finish.test.ts',
-    'temporal-pilot-preplan-close-transition.test.ts',
-    'temporal-pilot-preplan-close-work.test.ts',
-    'temporal-pilot-preplan-close-readiness.test.ts',
-    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-deployment-transition.test.ts',
-    'temporal-pilot-verifier-revoke.test.ts', 'temporal-pilot-verifier-expiry.test.ts',
-    'temporal-pilot-preplan-close-proof.test.ts',
-    'temporal-pilot-preplan-close-race.test.ts',
-    'temporal-pilot-preplan-close-retry-cancel.test.ts',
-    'temporal-pilot-preplan-close-retry-finish.test.ts',
-    'temporal-pilot-preplan-close-transition.test.ts',
-    'temporal-pilot-preplan-close-work.test.ts',
-    'temporal-pilot-preplan-close-readiness.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
+    'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
   ],
+  [temporalPilotTransitionCloseSlot]: transitionCloseFiles,
   [temporalPilotCritiqueSlot]: [
     'temporal-pilot-critique.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',

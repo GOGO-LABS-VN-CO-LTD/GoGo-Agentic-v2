@@ -7,10 +7,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import type { AgentExecution, Lease } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
+import { AttemptCancelled } from '../../src/execution/internal/attempt-cancellation.ts';
+import { executionEntryDiagnostic } from '../../src/execution/internal/entry-diagnostic.ts';
 import { g5GuestProbe } from '../../src/execution/internal/host-processes.ts';
 import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
 import { boundedLimits, ProcessLifecycle, redactOutput } from '../../src/execution/internal/process-lifecycle.ts';
@@ -497,18 +500,96 @@ void test('G5S1-F-11 interrupted intent persistence rolls back claim and consume
   const write = h.inventory.write.bind(h.inventory);
   h.inventory.write = input => {
     write(input); // fsynced before the SQLite commit
-    throw new Error('interrupted write');
+    throw new Error('private-inventory-canary');
   };
-  await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), /interrupted write/);
+  await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), (error: unknown) => {
+    assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_UNCLASSIFIED', at: 'inventory.write' });
+    return true;
+  });
   const slots = new ProviderSlots(join(h.dir, 'slots.sqlite'));
   t.after(() => slots.close());
   assert.equal(slots.read('codex'), null);
+  const db = new DatabaseSync(join(h.dir, 'slots.sqlite'), { readOnly: true });
+  try { assert.equal(db.prepare('SELECT 1 FROM execution_attempts').get(), undefined); }
+  finally { db.close(); }
   const inventory = new ExecutionInventory(h.inventory.directory);
   const restarted = new ProcessLifecycle(h.fake.client, slots, inventory, h.config);
   assert.deepEqual((await restarted.reconcile()).map(r => r.outcome), ['never_started']);
   const result = await restarted.start(fixtureAdmission(executionRequest()), spec);
   assert.ok(result.kind === 'running');
   assert.equal((await restarted.stop(result.process)).outcome, 'verified_stopped');
+});
+
+void test('#473 lifecycle classifies SQLite errors at the slot call site', async t => {
+  const h = harness(t);
+  const sqlite = join(h.dir, 'sqlite-faults.sqlite');
+  const reader = new DatabaseSync(sqlite);
+  const writer = new DatabaseSync(sqlite);
+  t.after(() => { reader.close(); writer.close(); });
+  reader.exec('PRAGMA journal_mode=WAL; CREATE TABLE snapshot (value INTEGER); BEGIN; SELECT * FROM snapshot');
+  writer.exec('INSERT INTO snapshot VALUES (1)');
+
+  const sqliteError = (work: () => unknown, errcode: number): unknown => {
+    let caught: unknown;
+    assert.throws(work, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(Reflect.get(error, 'errcode'), errcode);
+      caught = error;
+      return true;
+    });
+    return caught;
+  };
+  const snapshot = sqliteError(() => reader.exec('INSERT INTO snapshot VALUES (2)'), 517);
+  const cannotOpen = sqliteError(() => new DatabaseSync(join(h.dir, 'missing', 'private-sqlite-canary')), 14);
+  const locker = new DatabaseSync(join(h.dir, 'slots.sqlite'));
+  try {
+    locker.exec('BEGIN IMMEDIATE');
+    await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), (error: unknown) => {
+      assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_SLOT_BUSY', at: 'slots.claim' });
+      return true;
+    });
+  } finally { locker.close(); }
+
+  for (const [error, code] of [
+    [snapshot, 'G5_SLOT_BUSY'],
+    [cannotOpen, 'G5_SLOT_CANTOPEN'],
+    [Object.assign(new Error('private-slot-canary'), { code: 'G5_SLOT_CANTOPEN', at: 'inventory.write', errcode: 14 }), 'G5_UNCLASSIFIED'],
+  ] as const) {
+    const claim = t.mock.method(h.slots, 'claim', () => { throw error; });
+    try {
+      await assert.rejects(h.lifecycle.start(fixtureAdmission(executionRequest()), spec), (failure: unknown) => {
+        assert.deepEqual(executionEntryDiagnostic(failure, 'execution.submit'), { code, at: 'slots.claim' });
+        return true;
+      });
+    } finally { claim.mock.restore(); }
+  }
+  assert.deepEqual(h.fake.calls, []);
+});
+
+void test('#473 lifecycle distinguishes failure recording an unstarted workspace attempt', async t => {
+  const h = harness(t);
+  assert.ok(h.slots.claim('codex', productBTenant, 'maintenance', randomUUID()));
+  const unexpected = () => assert.fail('unexpected launch');
+  const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config,
+    workspaceLauncher: { stageG5: unexpected, verifyG5Container: unexpected, recoverG5Credentials: unexpected } });
+  const request = executionRequest();
+  const admission = { ...fixtureAdmission(request), check: unexpected };
+  const workspace = { root: h.dir, credentialRef: 'fixture', worktreeGitLink: 'fixture',
+    assertHeld: unexpected, withHeld: unexpected };
+  const claim = h.slots.claim.bind(h.slots);
+  const lock = new DatabaseSync(join(h.dir, 'slots.sqlite'));
+  t.mock.method(h.slots, 'claim', (...args: Parameters<ProviderSlots['claim']>) => {
+    const turn = claim(...args);
+    lock.exec('BEGIN IMMEDIATE');
+    return turn;
+  });
+  try {
+    await assert.rejects(lifecycle.start(admission, { ...spec, workspace }), (error: unknown) => {
+      assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_SLOT_BUSY', at: 'slots.recordUnstarted' });
+      return true;
+    });
+  } finally { lock.close(); }
+  assert.deepEqual(h.fake.calls, []);
 });
 
 void test('G5S1-F-11 committed claim before create is recoverable and consumed on restart', async t => {
@@ -574,6 +655,31 @@ void test('F-03 one failed cancellation read leaves the attempt running until a 
   assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
   assert.equal(stopped.result.outcome, 'verified_stopped');
   assert.equal(reads, 2);
+});
+
+void test('#473 cancellation at the completion fence still stops without publishing', async t => {
+  const h = harness(t);
+  const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config, workspaceLauncher: {
+    stageG5: () => Promise.resolve({ args: [], mounts: [], cleanup: () => Promise.resolve(true) }),
+    verifyG5Container: () => Promise.resolve(true), recoverG5Credentials: () => Promise.resolve(true),
+  } });
+  const ready = () => Promise.resolve();
+  const started = await lifecycle.start({ ...fixtureAdmission(executionRequest()), check: ready }, {
+    ...spec, workspace: { root: h.dir, credentialRef: 'test-credential', worktreeGitLink: 'a'.repeat(64),
+      assertHeld: ready, withHeld: work => work() },
+  });
+  assert.ok(started.kind === 'running');
+  const { process } = started;
+  const container = h.fake.containers.get(process.identity.containerId);
+  assert.ok(container);
+  container.running = false;
+  container.done?.(ok(''));
+  const stopped = await lifecycle.supervise(process, undefined, () => Promise.resolve(false), () => {
+    throw new AttemptCancelled();
+  });
+  assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
+  assert.equal(stopped.result.outcome, 'verified_stopped');
+  assert.equal(h.inventory.read(process.identity.slotNonce)?.publishReady, undefined);
 });
 
 void test('F-03 cancellation polling fails closed after three consecutive read errors', async t => {

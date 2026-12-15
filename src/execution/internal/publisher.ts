@@ -3,7 +3,7 @@ import type { attemptCancellation } from './attempt-cancellation.ts';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest } from '../../contracts/scope.ts';
 import { canonicalDigest } from '../../contracts/digests.ts';
@@ -114,6 +114,7 @@ export class SandboxPublisher {
   constructor(private readonly ledgerPath: string, private readonly connect: PublishConnection) {}
 
   #ledger<T>(work: (db: DatabaseSync) => T): T {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     const db = new DatabaseSync(this.ledgerPath);
     try {
       db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;

@@ -1,3 +1,4 @@
+import { withEntryStageSync, withSlotStage } from './entry-diagnostic.ts';
 import { redactGithubTokens } from '../../contracts/github.ts';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -256,13 +257,15 @@ export class ProcessLifecycle {
       scopeId: scopeKey(request.path.scope), attemptId: request.attemptId,
       writeIntent: (issue: number) => {
         this.inventory.assertLegacyAttemptAvailable(request.path, request.attemptId);
-        record = this.inventory.write({ ...record, issue });
+        record = withEntryStageSync('inventory.write', () => this.inventory.write({ ...record, issue }));
       },
     };
-    const turn = this.slots.claim(request.provider, spec.tenant, request.invocationId, nonce, attempt);
+    const turn = withSlotStage('slots.claim', () =>
+      this.slots.claim(request.provider, spec.tenant, request.invocationId, nonce, attempt));
     if (!turn) {
       if (!workspace) return { kind: 'busy' };
-      this.slots.recordUnstarted(this.#turn(record), attempt);
+      const unstarted = this.#turn(record);
+      withSlotStage('slots.recordUnstarted', () => this.slots.recordUnstarted(unstarted, attempt));
       return { kind: 'ended', result: await this.#neverStarted(record, null) };
     }
     if (workspace?.beginLaunch && !await workspace.beginLaunch().then(() => true, () => false)) {

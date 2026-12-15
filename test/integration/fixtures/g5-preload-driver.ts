@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ExecutionRequestSchema } from '../../../src/contracts/execution.ts';
@@ -109,6 +110,69 @@ fs.promises.access = async (path, mode) => {
   if (!node || mode !== fs.constants.W_OK) return access(path, mode);
   if (!node.writable) throw Object.assign(new Error('fixture access denied'), { code: node.accessError ?? 'EACCES' });
 };
+const entryFault = process.env.G5_TEST_ENTRY_FAULT;
+const entryCanary = process.env.G5_TEST_ENTRY_CANARY ?? '';
+if (entryFault === 'inventory') {
+  const openSync = fs.openSync;
+  fs.openSync = (path, flags, mode) => {
+    if (flags === 'wx' && dirname(String(path)) === process.env.G5_INVENTORY_ROOT) {
+      throw Object.assign(new Error(entryCanary), { code: 'EACCES' });
+    }
+    return openSync(path, flags, mode);
+  };
+}
+if (entryFault && entryFault !== 'inventory' && entryFault !== 'launch') {
+  const { mock } = await import('node:test');
+  const { ProviderSlots } = await import('../../../src/launcher/slots.ts');
+  type Slots = InstanceType<typeof ProviderSlots>;
+  const slotFile = process.env.G5_SLOT_PATH!;
+  const duringLock = <T>(work: () => T): T => {
+    const lock = new DatabaseSync(slotFile);
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      return work();
+    } finally { lock.close(); }
+  };
+  const withCanary = <T>(work: () => T): T => {
+    try { return work(); }
+    catch (error) {
+      assert.ok(error instanceof Error);
+      error.message += ': ' + entryCanary;
+      throw error;
+    }
+  };
+  if (entryFault === 'unstarted') {
+    const record = mock.method(ProviderSlots.prototype, 'recordUnstarted', function (this: Slots,
+      ...args: Parameters<Slots['recordUnstarted']>) {
+      record.mock.restore();
+      return withCanary(() => duringLock(() => this.recordUnstarted(...args)));
+    });
+  } else {
+    const claim = mock.method(ProviderSlots.prototype, 'claim', function (this: Slots,
+      ...args: Parameters<Slots['claim']>) {
+      claim.mock.restore();
+      return withCanary(() => {
+        if (entryFault === 'busy') return duringLock(() => this.claim(...args));
+        if (entryFault === 'lookalike') {
+          throw Object.assign(new Error('slot dependency failed'), { errcode: 14, code: 'G5_SLOT_CANTOPEN', at: 'inventory.write' });
+        }
+        if (entryFault === 'cantopen') {
+          const failed = new DatabaseSync(join(root, entryCanary, 'unavailable.sqlite'));
+          failed.close();
+          return assert.fail('SQLite opened a database under a missing directory');
+        }
+        const reader = new DatabaseSync(join(root, entryCanary + '.sqlite'));
+        const writer = new DatabaseSync(join(root, entryCanary + '.sqlite'));
+        try {
+          reader.exec('PRAGMA journal_mode=WAL; CREATE TABLE snapshots (value INTEGER); BEGIN; SELECT * FROM snapshots');
+          writer.exec('INSERT INTO snapshots VALUES (1)');
+          reader.exec('INSERT INTO snapshots VALUES (2)');
+          return assert.fail('SQLite updated a stale snapshot');
+        } finally { reader.close(); writer.close(); }
+      });
+    });
+  }
+}
 const originalOpen = fs.promises.open;
 fs.promises.open = async (path, ...args) => {
   const flags = args[0];
@@ -273,6 +337,10 @@ childProcess.spawn = ((binary: string, args: string[], options: childProcess.Spa
   assert.ok(!JSON.stringify({ args, env: options.env }).includes(fixtureBasic));
   const child = createChild();
   setImmediate(() => {
+    if (entryFault === 'launch' && args[0] === 'create' && args.includes('--init')) {
+      child.emit('error', Object.assign(new Error(entryCanary), { code: 'ENOENT' }));
+      return;
+    }
     const launchBarrier = process.env.G5_TEST_USAGE_LAUNCH_BARRIER;
     if (!launchBarrier || args[0] !== 'create' || !args.includes('--init')) return dockerCall(args, child);
     fs.writeFileSync(launchBarrier + '.entered', '');

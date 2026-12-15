@@ -44,10 +44,11 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:recovery',
     title: 'PostgreSQL G5 recovery',
-    minimum: 10,
+    minimum: 11,
     requiredCases: [
       '#415/A-02 Owner quarantine resolution requires trusted proof',
       '#415/A-05 abandon decision belongs to its Owner command',
+      '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     ],
     gate: 'Reject a skipped or empty integration run',
     runner: 'blacksmith',

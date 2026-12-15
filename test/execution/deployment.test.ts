@@ -14,6 +14,19 @@ import { bootId, image, limits } from './fake-daemon.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from '../integration/fixtures/g5-token.ts';
 import { executionRequest } from './fixtures.ts';
 
+void test('#473 missing request emits one safe execution entry diagnostic', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'g5-entry-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const canary = 'private-request-canary';
+  const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx',
+    'src/entry/execution.ts', join(directory, canary)], { encoding: 'utf8', timeout: 10_000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1);
+  assert.equal(child.stdout, '{"status":"blocked","reason":"execution_entry_failed"}\n');
+  assert.equal(child.stderr, '{"code":"G5_UNCLASSIFIED","at":"request.read"}\n');
+  assert.equal((child.stdout + child.stderr).includes(canary), false);
+});
+
 void test('G5 production entry composes only a fully configured trusted preload', async t => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'g5-production-')));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -48,6 +61,8 @@ void test('G5 production entry composes only a fully configured trusted preload'
   };
   // A different request reaches the live policy but must fail before any authority or runtime calls.
   const config = pathToFileURL(join(process.cwd(), 'src/entry/execution-config.ts')).href;
+  const policy = pathToFileURL(join(process.cwd(), 'src/persistence/policy.ts')).href;
+  const executionPolicy = pathToFileURL(join(process.cwd(), 'src/execution/policy.ts')).href;
   const adapter = pathToFileURL(join(process.cwd(), 'src/execution/adapter.ts')).href;
   writeFileSync(preload, `
 const config = await import(${JSON.stringify(config)})
@@ -57,7 +72,18 @@ const { g5GuestProbe } = await import(${JSON.stringify(adapter)})
 const probe = g5GuestProbe(${JSON.stringify(join(directory, 'fixture-colima'))}, spec.runtime.daemonId, spec.runtime.bootId, ${JSON.stringify(directory)})
 const deployment = { ...spec, runtime: { ...spec.runtime, processProbe: probe },
   pool: { connect: unexpected }, verify: unexpected, journal: { head: unexpected } }
+if (process.env.G5_TEST_VERIFY) deployment.verify = () => {
+  throw failures[process.env.G5_TEST_VERIFY]
+}
+const { PolicyDenied } = await import(${JSON.stringify(policy)})
+const { WorkflowProjectionLag } = await import(${JSON.stringify(executionPolicy)})
+const failures = {
+  upstream: Object.assign(new Error('private-verify-canary'), { errcode: 14, code: 'G5_SLOT_BUSY', at: 'slots.claim' }),
+  denied: new PolicyDenied('fixture'),
+  lag: new WorkflowProjectionLag(),
+}
 if (process.env.G5_TEST_MISSING) delete deployment[process.env.G5_TEST_MISSING]
+if (process.env.G5_TEST_SLOT) deployment.slotPath = process.env.G5_TEST_SLOT
 if (process.env.G5_TEST_LEDGER) deployment.ledgerPath = process.env.G5_TEST_LEDGER
 if (process.env.G5_TEST_INVENTORY) deployment.inventoryRoot = process.env.G5_TEST_INVENTORY
 if (process.env.G5_TEST_CREDENTIAL_REF) {
@@ -77,9 +103,9 @@ config.configureExecutionDeployment(deployment)
     G5_GITHUB_APP_ID: '5992876', G5_GITHUB_INSTALLATION_ID: '187497840', G5_GITHUB_REPOSITORY_ID: '1476144936',
     G5_DOCKER_SOCKET: 'unix:///Users/gogo-exec/.colima/g5/docker.sock',
     G5_GITHUB_TOKEN_PATH: tokenPath, G5_GITHUB_RECEIPT_PUBLIC_KEY: pinPath };
-  const invoke = (environment: NodeJS.ProcessEnv, entryPreload?: string, postgresConnections = 0, installationChecks = 0) => {
+  const invoke = (environment: NodeJS.ProcessEnv, entryPreload?: string, postgresConnections = 0, installationChecks = 0, stderr = '') => {
     rmSync(env.G5_TEST_EFFECTS, { force: true });
-    const child = spawnSync(process.execPath, ['--import', 'tsx',
+    const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx',
       ...(entryPreload ? ['--import', './test/integration/fixtures/g5-preload-driver.ts', '--import', entryPreload] : []),
       'src/entry/execution.ts', request], { env: environment, encoding: 'utf8', timeout: 10_000 });
     assert.ifError(child.error);
@@ -90,6 +116,9 @@ config.configureExecutionDeployment(deployment)
       }
     };
     absent(child.stdout + child.stderr);
+    assert.doesNotMatch(child.stdout + child.stderr, /private-(?:verify|sqlite)-canary/u);
+    assert.equal(child.stderr, stderr);
+    if (stderr) assert.equal(child.stdout, '{"status":"blocked","reason":"execution_entry_failed"}\n');
     if (entryPreload) {
       const recorded = readFileSync(env.G5_TEST_EFFECTS, 'utf8');
       absent(recorded);
@@ -107,6 +136,25 @@ config.configureExecutionDeployment(deployment)
   const approval = { status: 'denied', reason: 'approval_required' };
   const invokeDeployment = (overrides: NodeJS.ProcessEnv = {}, checks = 0) => invoke({ ...env, ...overrides }, preload, 0, checks);
   assert.deepEqual(invoke(env), unavailable);
+  await t.test('#473 submitExecution labels failed principal resolution through the production CLI', () => {
+    writeFileSync(request, JSON.stringify(expected));
+    try {
+      assert.deepEqual(invoke({ ...env, G5_TEST_VERIFY: 'upstream' }, preload, 0, 1,
+        '{"code":"G5_UNCLASSIFIED","at":"authorize.resolve"}\n'), { status: 'blocked', reason: 'execution_entry_failed' });
+      assert.deepEqual(invokeDeployment({ G5_TEST_VERIFY: 'denied' }, 1), approval);
+      assert.deepEqual(invokeDeployment({ G5_TEST_VERIFY: 'lag' }, 1), { status: 'blocked', reason: 'workflow_projection_lag' });
+    } finally { writeFileSync(request, JSON.stringify(executionRequest())); }
+  });
+  await t.test('#473 malformed input remains an ordinary rejection with empty stderr', () => {
+    writeFileSync(request, '{');
+    try { assert.deepEqual(invoke(env), { status: 'rejected', reason: 'invalid_request' }); }
+    finally { writeFileSync(request, JSON.stringify(executionRequest())); }
+  });
+  await t.test('#473 SQLite constructor failure stays policy_unavailable with empty stderr', () => {
+    const corrupt = join(directory, 'corrupt-slots.sqlite');
+    writeFileSync(corrupt, 'private-sqlite-canary'.repeat(32), { mode: 0o600 });
+    assert.deepEqual(invokeDeployment({ G5_TEST_SLOT: corrupt }, 1), unavailable);
+  });
   await t.test('off-host token reaches the approval guard', () => {
     assert.deepEqual(invokeDeployment({}, 1), approval);
   });

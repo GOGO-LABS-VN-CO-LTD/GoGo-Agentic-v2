@@ -15,7 +15,7 @@ import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
 import { pilotRolePolicy } from '../../src/contracts/g5-pilot-policy.ts';
-import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { acceptanceEvidence } from '../../src/context/assessment.ts';
@@ -1199,6 +1199,11 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   const historicalTransition = transitionMode === 'terminal' || callerReissue;
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
   let policy = feedback ? pilotRolePolicy('telegram-v3') : undefined;
+  if (feedback === 'atomic') {
+    const operation = operationRegistry.get('telegram.command.goal-review');
+    assert.ok(policy && operation);
+    policy.operations = RolePolicySchema.parse({ ...policy, operations: [...policy.operations, operation] }).operations;
+  }
   let targetPolicy: PilotConfig['rolePolicy'] | undefined;
   if (scopedGrants) {
     const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
@@ -2924,7 +2929,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const { telegramReviewFeedbackCase } = await import('./telegram-review-feedback.ts');
           const bound = await call(primary, 'bind-telegram', preparedArgs, primaryCustody);
           await telegramReviewFeedbackCase(t, feedback, {
-            config, appDsn, admin, journal, route, target: goalPath, planDigest: card.planDigest, reviewRef: card.reviewId, bound,
+            config, openApp: () => postgresPool(appDsn, 2, { connectionTimeoutMillis: 4_000 }),
+            admin, journal, route, target: goalPath, planDigest: card.planDigest, reviewRef: card.reviewId, bound,
             async supersede() {
               await cli('prepare');
               const next = z.object({ reviewId: z.uuid() }).parse(await cli('review', path.goalId));

@@ -16,6 +16,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { openReplanEscalation, pendingTriggers } from '../persistence/replan.ts';
+import { lockTelegramBinding } from '../persistence/telegram-binding.ts';
 import { recordTelegramUpdate, telegramReviewCommandId, TelegramTicketDenied } from '../persistence/telegram-poll.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
@@ -152,6 +153,10 @@ export class OwnerReview {
         const receipt = saved ?? { code: 'feedback_recorded' as const, receiptId: commandId, decisionId: decision.decisionId };
         if (!saved) {
           const ticket = await this.#currentFeedbackTicket(sql, context, path, head, note.reviewRef);
+          await lockTelegramBinding(sql, binding, telegram, path);
+          await sql.query(`SELECT set_config('v2.telegram_feedback_binding', $1, true),
+            set_config('v2.telegram_chat', $2, true), set_config('v2.telegram_topic', $3, true)`,
+          [binding.bindingId, telegram.chatId, telegram.topicId]);
           const { actorId, principalId } = context.principal.subject;
           await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
             VALUES ($1,$2,$3,$3,$4,$5,$6,$7)`, [...keys, commandId, actorId, principalId, requestHash, receipt]);
@@ -281,6 +286,7 @@ export class OwnerReview {
       const row = (await sql.query('SELECT body FROM v2.inbox WHERE scope_id=$1 AND command_id=$2',
         [goalKey(path)[0], commandId])).rows[0];
       if (!row) return null;
+      if (feedbackReceipt.safeParse(row.body).success) return deny('telegram_replay_binding_mismatch');
       const event = EventSchema.parse(row.body);
       if (event.correlationId !== correlationId) return deny('telegram_replay_binding_mismatch');
       if (poll) await recordTelegramUpdate(sql, context, poll, event);

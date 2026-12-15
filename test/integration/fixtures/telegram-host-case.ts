@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY, RolePolicySchema } from '../../../src/contracts/policy.ts';
 import { workflowKey } from '../../../src/persistence/commands.ts';
-import { postgresPool, scopeKey, transaction, withConnection } from '../../../src/persistence/postgres.ts';
+import { postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../../src/persistence/postgres.ts';
 import { ReviewTicket } from '../../../src/planning/owner-review.ts';
 import { pilotPlanPath } from '../../../tools/g5-pilot-dispatch.ts';
 import { pilotFiles } from '../g5-pilot.ts';
@@ -122,12 +122,19 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
       VALUES ($1,$2,1,$3,$3,$4,'owner-review')`, [...keys, reviewCommand, event]);
     await sql.query('INSERT INTO v2.owner_reviews (scope_id,goal_id,review_id,sequence,body) VALUES ($1,$2,$3,1,$4)',
       [...keys, reviewId, ticket]);
+    // The deferred allow-link trigger reads the inbox as the scope-limited v2_policy role.
+    await sql.query(`SELECT set_config('v2.root_kind',$1,true), set_config('v2.root_id',$2,true),
+      set_config('v2.workspace',$3,true), set_config('v2.product',$4,true)`, scopeParts(path.scope));
     await sql.query(`INSERT INTO v2.policy_decisions
       (scope_id,goal_id,command_id,actor_id,principal_id,environment_id,policy_digest,decision_id,request_digest,target_digest,
       role,session_id,channel,operation,outcome,code,deny_watermark,correlation_id,binding_kind)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8,'owner','owner-session','cli','owner_review.open','allow','allowed',0,$3,'command')`,
     [...keys, reviewCommand, owner.actorId, owner.principalId, config.environmentId, config.policyDigest, digest]);
   }));
+  assert.deepEqual((await query(`SELECT d.command_id FROM v2.policy_decisions d
+    JOIN v2.inbox i USING (scope_id,goal_id,command_id,actor_id,principal_id)
+    WHERE d.decision_id=$1 AND d.operation='owner_review.open' AND d.binding_kind='command' AND d.outcome='allow'`,
+  [digest])).rows, [{ command_id: reviewCommand }]);
   const proposal = { path, environmentId: config.environmentId, policyDigest: config.policyDigest, memberships: [], grants: {},
     telegram: { ...telegram, createdAt: dispatch.createdAt, grantExpiresAt: dispatch.grantExpiresAt } };
   const checksum = canonicalDigest(proposal);

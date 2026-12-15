@@ -12,7 +12,7 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>G5_TELEGRAM_CONFIG</key><string>/etc/gogo/telegram/config.json</string>
+    <key>G5_TELEGRAM_CONFIG</key><string>/private/etc/gogo/telegram/config.json</string>
     <key>PATH</key><string>/opt/gogo/node/bin:/usr/bin:/bin</string>
   </dict>
   <key>KeepAlive</key><false/>

@@ -1021,8 +1021,10 @@ Root sở hữu release, Node binary và các thư mục cha. Chỉ root đượ
 đường dẫn đó. Giữ release bất biến khi service chạy. Plist mẫu chạy dưới
 `gogo-runtime` và chỉ khởi động khi Owner chủ động bật.
 
-Đặt cấu hình JSON root-owned, mode `0644`, trong thư mục riêng với mode
-`0755` dưới `/etc/gogo/telegram`. Dùng các trường sau.
+Đặt cấu hình JSON root-owned, mode `0644`, tại đường dẫn vật lý
+`/private/etc/gogo/telegram/config.json`. Tạo thư mục cha với mode `0755`.
+Launcher yêu cầu đường dẫn vật lý vì `/etc` trên macOS là symlink.
+Dùng các trường sau.
 
 | Trường | Nguồn |
 |---|---|

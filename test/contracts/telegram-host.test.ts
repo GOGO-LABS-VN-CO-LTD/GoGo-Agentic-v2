@@ -1,13 +1,84 @@
 import assert from 'node:assert/strict';
-import { chmod, link, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
+import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
+import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { telegramHostTransport } from '../../src/telegram/host-transport.ts';
 import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
 
 const bot = { botId: '1001', username: 'AgentManagerBot', tokenRef: '/gogo-agentic/telegram/bots/agent-manager/token' };
 const token = '1001:PrivateOfflineToken';
+
+void test('Telegram plist config passes the launcher realpath guard on a macOS-style filesystem', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg4-plist-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const physicalConfig = join(root, 'private/etc/gogo/telegram/config.json');
+  await mkdir(dirname(physicalConfig), { recursive: true });
+  await writeFile(physicalConfig, '{}');
+  await symlink('private/etc', join(root, 'etc'));
+
+  const plist = await readFile(new URL('../../deploy/g5/host/vn.gogo.g5.telegram.plist.example', import.meta.url), 'utf8');
+  const configPath = plist.match(/<key>G5_TELEGRAM_CONFIG<\/key>\s*<string>([^<]+)<\/string>/u)?.[1];
+  assert.ok(configPath && configPath.startsWith('/'));
+  const configured = join(root, configPath);
+  assert.equal(await realpath(configured), configured);
+});
+
+void test('Telegram preload reuses a journal signed with a 64-byte key', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'tg4-journal-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const journal = { directory: root, witness: join(root, 'witness.json'), keyFile: join(root, 'journal.key') };
+  const key = Buffer.from(Array.from({ length: 64 }, (_, index) => index));
+  const existing = new FileDenialJournal(journal.directory, journal.witness, key);
+  await existing.initialize();
+  const appDsnFile = join(root, 'app.dsn');
+  await writeFile(appDsnFile, 'postgres://g5_exec_app:fixture@127.0.0.1/test', { mode: 0o600 });
+  const tokenFile = root + bot.tokenRef;
+  await mkdir(dirname(tokenFile), { recursive: true, mode: 0o700 });
+  await writeFile(tokenFile, token, { mode: 0o600 });
+  const ref = { grantId: 'fixture-grant', revision: 1, revokeEpoch: 1 };
+  const config = {
+    preloadSha256: 'a'.repeat(64), environmentId: 'fixture', runId: 'run', senderSessionId: 'sender',
+    scope: { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' },
+    rolePolicy: { version: 1, policyId: 'fixture', operations: OPERATION_REGISTRY
+      .filter(row => ['goal.read', 'telegram.command.goal-status', 'telegram.command.goal-question'].includes(row.operationId))
+      .map(row => ({ ...row, channels: ['gogo_telegram'], roles: ['owner'], resourceKinds: ['goal'], purposes: ['owner-review'] })) },
+    bot, route: { chatId: '-2001', topicId: '301', userId: '4001' }, reviewRef: randomUUID(),
+    grants: { read: ref, question: ref }, gateFile: join(root, 'gate'), credentialRoot: root,
+    forbiddenRoots: [join(root, 'share')], appDsnFile, journal,
+  };
+  const preloadUrl = new URL('../../src/entry/g5-telegram-preload.ts', import.meta.url);
+  const hostFiles = new URL('./g5-host-files.ts', preloadUrl);
+  // Replace the host-only gate and PostgreSQL login, keeping credential and journal I/O real.
+  const stubs = new Map([
+    ['./g5-host-files.ts', `export { readHostCredential } from ${JSON.stringify(hostFiles.href)};
+      export const hostOwnerGateOpen = async () => true;`],
+    ['./g5-app-login.ts', 'export const requireG5AppLogin = async () => {};'],
+  ]);
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const source = context.parentURL === preloadUrl.href ? stubs.get(specifier) : undefined;
+      return source === undefined ? nextResolve(specifier, context)
+        : { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
+    },
+  });
+  const { preloadG5TelegramOnce } = await import('../../src/entry/g5-telegram-preload.ts').finally(() => hooks.deregister());
+  const preload = () => preloadG5TelegramOnce(config, join(root, 'release'), () => assert.fail('preload contacted HTTPS'));
+  await writeFile(journal.keyFile, key.subarray(0, 31), { mode: 0o600 });
+  await assert.rejects(preload(), { message: 'telegram_host_custody' });
+  await writeFile(journal.keyFile, key, { mode: 0o600 });
+  await preload();
+  const configured = takeTelegramOnceConfig();
+  t.after(() => configured.pool.end());
+  assert.ok(configured.journal instanceof FileDenialJournal);
+  assert.deepEqual(await configured.journal.read(), await existing.read());
+});
+
 void test('Telegram host reads the V1 token ref and verifies getMe identity before polling', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tg4-token-')));
   t.after(() => rm(root, { recursive: true, force: true }));

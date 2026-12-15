@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { chmod, chown, copyFile, cp, link, mkdir, readFile, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -20,8 +20,9 @@ import { pilotFiles } from '../g5-pilot.ts';
 const exec = promisify(execFile);
 const [scenario, adminDsn] = process.argv.slice(2);
 const release = '/opt/tg4-release';
-const configFile = '/opt/tg4-host/config.json';
-const gateFile = '/opt/tg4-host/gate';
+const configFile = '/private/etc/gogo/telegram/config.json';
+const configAlias = '/etc/gogo/telegram/config.json';
+const gateFile = join(dirname(configFile), 'gate');
 const credentialRoot = '/opt/tg4-private';
 const tokenRef = '/gogo-agentic/telegram/bots/agent-manager/token';
 const tokenFile = credentialRoot + tokenRef;
@@ -82,6 +83,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
     persistence: { version: '1.19', passwordFile }, visibility: { version: '1.14', passwordFile },
   };
   // Commission renders Temporal config but uses only PostgreSQL in this slice.
+  if (scenario === 'custody') await writeFile(files.config.custody.keyFile, randomBytes(64));
   await files.run('commission', temporal);
   const { config } = files;
   const telegram = { botId, chatId: route.chatId, topicId: route.topicId, ownerUserId: route.userId };
@@ -151,7 +153,9 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   await chmod(join(release, launcher), 0o755);
   await writeFile(join(release, 'package.json'), '{"type":"module"}');
   await symlink('/checkout/node_modules', join(release, 'node_modules'));
-  await mkdir('/opt/tg4-host');
+  await mkdir(dirname(configFile), { recursive: true, mode: 0o755 });
+  // The Linux fixture models the macOS /etc alias at the gogo subtree.
+  await symlink('/private/etc/gogo', '/etc/gogo');
   await mkdir('/opt/tg4-test-bin');
   await writeFile('/opt/tg4-test-bin/node',
     '#!/bin/sh\nexec /usr/local/bin/node --import /checkout/test/integration/fixtures/telegram-host-https.ts "$@"\n', { mode: 0o755 });
@@ -218,10 +222,10 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   await writeFile('/opt/tg4-boundary-port', String(port));
   const markers = [token, privateUpdate, 'PrivateReplyMarker', 'PrivateHttpsMarker', 'PrivateConfigMarker',
     replyText, appDsn.password, appDsn.href, 'api.telegram.org/bot', 'Content-Length'];
-  function launch(mode = 'once') {
+  function launch(mode = 'once', configPath = configFile) {
     const child = spawn('./' + launcher, [mode], { cwd: release, uid, gid: uid, signal: t.signal,
       stdio: ['ignore', 'pipe', 'pipe'], env: {
-        PATH: '/opt/tg4-test-bin:/usr/bin:/bin', G5_TELEGRAM_CONFIG: configFile,
+        PATH: '/opt/tg4-test-bin:/usr/bin:/bin', G5_TELEGRAM_CONFIG: configPath,
         NODE_OPTIONS: '--import=/PrivateConfigMarker',
       } });
     let stdout = '';
@@ -345,6 +349,8 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   } else {
     assert.equal(scenario, 'custody');
     await gate('open');
+    await blocked(launch('once', configAlias), 'telegram_host_config');
+    assert.equal(requests.length, 0);
     await writeFile(configFile, '{"PrivateConfigMarker":', { mode: 0o644 });
     await blocked(launch(), 'telegram_host_failed');
     await configure({ preloadSha256: '0'.repeat(64), marker: 'PrivateConfigMarker' });

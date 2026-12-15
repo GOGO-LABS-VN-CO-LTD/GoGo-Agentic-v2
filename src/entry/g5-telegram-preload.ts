@@ -60,7 +60,7 @@ export async function preloadG5TelegramOnce(input: unknown, release: string, htt
   }
   if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
   const key = await read(host.journal.keyFile);
-  if (key.length !== 32) {
+  if (key.byteLength < 32) {
     key.fill(0);
     throw new Error('telegram_host_custody');
   }

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, planDigest, sha256 } from '../contracts/digests.ts';
 import { ReplanCompletionSchema } from '../contracts/replan.ts';
@@ -17,8 +17,8 @@ import type { Sql } from '../persistence/postgres.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
+import { inside, PilotCustodyPlanSchema, privateBytes, readPilotCustodyPlan } from './g5-pilot-custody.ts';
 import { relayPilotCritiqueNotices } from './g5-pilot-critique.ts';
-import { PilotCustodyPlanSchema } from './g5-pilot-custody.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
 import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
 import { configurePilotDispatch, permitted, pilotPlanningServices, pilotTarget, requirePilot } from './g5-pilot-dispatch-config.ts';
@@ -41,17 +41,6 @@ export const g5ReadTokenBundle = z.strictObject({
   }),
 });
 
-async function custodyGrants(host: PilotCustodyHost) {
-  const file = process.env.G5_APPROVED_CUSTODY_PLAN;
-  requirePilot(file && isAbsolute(file) && await realpath(file) === file && inside(host.tenantRoot, file)
-    && !inside(host.worktreeRoot, file), 'grant_lookup');
-  const { planDigest: checksum, ...proposal } = PilotCustodyPlanSchema.parse(JSON.parse((await privateBytes(file)).toString('utf8')));
-  requirePilot(checksum === process.env.G5_APPROVED_CUSTODY_DIGEST && checksum === canonicalDigest(proposal)
-    && proposal.environmentId === host.environmentId && proposal.policyDigest === host.policyDigest
-    && samePlan(proposal.path, host.plan), 'grant_lookup');
-  return proposal;
-}
-
 function grantLookup(grants: z.infer<typeof PilotCustodyPlanSchema>['grants']): IngressPolicy['grant'] {
   return (context, { operation, resource }) => {
     const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
@@ -65,21 +54,6 @@ function grantLookup(grants: z.infer<typeof PilotCustodyPlanSchema>['grants']): 
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
     }) : undefined);
   };
-}
-
-async function privateBytes(path: string, requireSingleLink = true) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await file.stat();
-    requirePilot(stat.isFile() && stat.uid === process.getuid?.() && (!requireSingleLink || stat.nlink === 1)
-      && [0o400, 0o600].includes(stat.mode & 0o7777) && stat.size <= 256 * 1024, 'dispatch_file_custody');
-    return file.readFile();
-  } finally { await file.close(); }
-}
-
-function inside(root: string, path: string) {
-  const delta = relative(root, path);
-  return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
 }
 
 async function acknowledgeNotice(inbox: string, name: string, contents: Buffer) {
@@ -140,7 +114,7 @@ export async function readPilotCompletion(sql: Sql, observation: {
 
 async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   await requireSandboxHost(host);
-  const { grants, replans = [], baseReviewer } = await permitted('grant_lookup', () => custodyGrants(host));
+  const { grants, replans = [], baseReviewer } = await permitted('grant_lookup', () => readPilotCustodyPlan(host, 'grant_lookup'));
   const grant = grantLookup(grants);
   const approvedCandidate = (path: z.infer<typeof PlanPathSchema>) => replans.find(item => item.candidate && samePlan(item.candidate.path, path));
   const approvalGrant = (path: z.infer<typeof PlanPathSchema>) => samePlan(path, host.plan) ? grants.approvalGrant
@@ -307,6 +281,6 @@ configurePilotDispatch({
   preplanNotice: (host, event) => deliverNotice(host, event.path, event.eventId, event),
   async cancelGrant(host) {
     await requireSandboxHost(host);
-    return grantLookup((await permitted('grant_lookup', () => custodyGrants(host))).grants);
+    return grantLookup((await permitted('grant_lookup', () => readPilotCustodyPlan(host, 'grant_lookup'))).grants);
   },
 });

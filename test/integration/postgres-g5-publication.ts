@@ -10,7 +10,7 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     });
   }
 
-  const { g5PilotAdmissionCase, g5PilotDispatchCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
+  const { g5PilotAdmissionCase, g5PilotDispatchCase, g5PilotTelegramBindingCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
   for (const boundary of slotBPublicationCases) {
     await t.test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
       skip: !optedIn, timeout: 240_000,
@@ -24,6 +24,10 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'expired', 'A-03'));
   await t.test('#415/A-06 publication evidence requires the independent reader',
     { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-push-successor', 'A-06'));
+  for (const conflict of ['run', 'topic'] as const) {
+    await t.test('#351 G5 CLI Telegram binding and concurrent ' + conflict + ' conflict',
+      { skip: !optedIn, timeout: 240_000 }, t => g5PilotTelegramBindingCase(t, conflict));
+  }
   if (!includeVerifierAuthority) return;
   await t.test('#443/A1 provisioning login cannot write verifier receipts',
     { skip: !optedIn, timeout: 120_000 }, async child => {

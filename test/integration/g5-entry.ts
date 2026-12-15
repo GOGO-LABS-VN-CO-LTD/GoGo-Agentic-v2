@@ -291,6 +291,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await migrate(admin);
     const currentHistory = (await history()).rows;
     assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
+    assert.equal(currentHistory.at(-1)?.name, '0091_pilot_telegram_binding.sql');
     await migrate(admin);
     assert.deepEqual((await history()).rows, currentHistory);
     assert.deepEqual((await savedClaims()).rows, claims.map(row => ({ ...row, completion: null })));

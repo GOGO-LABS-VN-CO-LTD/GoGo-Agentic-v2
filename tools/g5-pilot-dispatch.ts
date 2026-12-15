@@ -43,6 +43,7 @@ import { goalEdges } from '../src/temporal/workflows/goal-edges.ts';
 import { WORKFLOW_TYPE } from '../src/temporal/workflows/protocol.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
+import { pilotTelegramRoute } from '../src/entry/g5-pilot-custody.ts';
 import { pilotBriefEvidence, pilotProofAcceptance, readPilotBudgetWindows, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
@@ -61,6 +62,7 @@ export const pilotDispatchSchema = z.strictObject({
   runId: id, createdAt: timestamp, grantExpiresAt: timestamp, namespace: id, agentId: id,
   approvalCapabilityId: id, repository: z.string().min(1), tenantRoot: z.string().min(1), worktreeRoot: z.string().min(1),
   credentialRef: id, baseSha: z.string().regex(/^[0-9a-f]{40}$/u), attempt: pilotAttemptSchema.optional(),
+  telegram: pilotTelegramRoute.optional(),
 }).refine(({ createdAt, grantExpiresAt }) => {
   const lifetime = Date.parse(grantExpiresAt) - Date.parse(createdAt);
   return lifetime > 0 && lifetime <= maxBuilderGrantLifetimeMs;

@@ -100,6 +100,8 @@ const caseLabels = {
     '#443/A1 provisioning login cannot write verifier receipts',
     '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
     '#443/A1 verifier ingest serializes with production revoke',
+    '#351 G5 CLI Telegram binding and concurrent run conflict',
+    '#351 G5 CLI Telegram binding and concurrent topic conflict',
     ...legacyPostgresBCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',

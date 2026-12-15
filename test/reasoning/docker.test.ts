@@ -122,6 +122,7 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   let volumeName = '';
   let helperInput = '';
   let volumeOptions = 'nosuid,nodev,noexec,size=1048576';
+  let selectedModel = 'gpt-6.2-sol';
   let scratchOptions = 'rw,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700,size=256m';
   let tempOptions = 'rw,nosuid,nodev,noexec,size=16m';
   let volumeInspectFault: 'timeout' | 'malformed' | undefined;
@@ -253,7 +254,8 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
           ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts', 'credential-hold']
           : helper ? ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/agent/container-entry.ts',
             'credential-write', 'provider-auth']
-          : ['codex', ...cliArgs(mode === 'wrong_model' ? 'supervisor' : 'investigator')],
+          : ['codex', ...(mode === 'wrong_model' ? cliArgs('supervisor')
+            : cliArgs('investigator', { provider: 'codex', model: selectedModel }))],
           User: helper ? helperUser : egress ? undefined : '10001:10001', Env: [],
           Labels: egress ? { 'gogo.v2.egress': 'codex' } : mode === 'wrong' && !holder && !helper ? {}
             : { ...labels, ...(authLabel && { 'gogo.v2.pre-turn-auth': 'v1' }) } },
@@ -300,7 +302,9 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   assert.equal(calls.some(args => args[0] === 'create' && !args.includes('credential-write')), false);
 
   const owner = launcher();
-  const started = await owner.prepare(turn, 'investigator', join(root, 'tree'), 'sample');
+  selectedModel = 'gpt-6.2-astra';
+  const started = await owner.prepare(turn, 'investigator', join(root, 'tree'), 'sample', undefined,
+    { provider: 'codex', model: 'gpt-6.2-astra', family: 'gpt' });
   const pending = started.start(token, new AbortController().signal);
   const result = await pending;
   const run = calls.findLast(args => args[0] === 'create' && !args.includes('--entrypoint')) ?? assert.fail('missing start');
@@ -310,10 +314,12 @@ void test('fake Docker enforces synchronous spawn boundary, narrow mounts and ve
   assert.ok(run.includes('gogo.v2.attempt=attempt-1'));
   assert.ok(run.includes(`type=volume,src=v2-login-${nonce},dst=/run/turn-login,readonly,volume-nocopy`));
   assert.equal(run.some(arg => arg.includes('docker.sock') || arg.includes('/.aws') || arg.includes('/.claude')), false);
-  assert.equal(result.model, 'gpt-6.2-sol');
+  assert.equal(result.model, 'gpt-6.2-astra');
+  assert.equal(run[run.indexOf('--model') + 1], 'gpt-6.2-astra');
   assert.ok(run.some(arg => arg.startsWith('/scratch:') && arg.includes('noexec') && arg.endsWith('size=256m')));
   assert.ok(run.includes('--memory=512m'), 'D-08 agent memory cap');
   assert.equal(await started.cleanup(), true);
+  selectedModel = 'gpt-6.2-sol';
   assert.ok(calls.some(args => args[1] === 'rm' && args[3] === containerId));
   const helper = calls.find(args => args.includes('credential-write')) ?? assert.fail('credential helper missing');
   assert.ok(helper.includes('--read-only'));

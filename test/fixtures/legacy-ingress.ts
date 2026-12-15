@@ -71,7 +71,7 @@ export class LegacyContextCollectorFixture extends ContextCollector {
 }
 
 export class LegacyReasoningStoreFixture extends ReasoningStore {
-  constructor(...args: OmitLast<ConstructorParameters<typeof ReasoningStore>>) {
+  constructor(...args: OmitLast<OmitLast<Required<ConstructorParameters<typeof ReasoningStore>>>>) {
     super(...args, new LegacyCommandsFixture(args[0]));
   }
 }

@@ -11,6 +11,7 @@ if (isMainThread) {
     const { configurePilotPlanning, PilotBlocked } = await import('../../src/entry/g5-pilot-dispatch-config.ts');
     const { composePilotPlanning, readPilotOpenRouterKey } = await import('../../src/entry/g5-pilot-planning.ts');
     const { openRouterEndpoint, openRouterTurn } = await import('../../src/reasoning/api-turn.ts');
+    const { loadRouteRegistry } = await import('../../src/reasoning/routes.ts');
     const { ArtifactEncryption } = await import('../../src/persistence/brain.ts');
     const { postgresPool, scopeKey, transaction, withConnection } = await import('../../src/persistence/postgres.ts');
     const { canonicalDigest } = await import('../../src/contracts/digests.ts');
@@ -69,6 +70,9 @@ if (isMainThread) {
         notify: (event: import('../../src/entry/g5-pilot-critique.ts').PilotCriticNotice) => host.custody!.notify(event),
         async prepare(_context: import('../../src/contracts/identity.ts').TenantContext,
           request: import('../../src/planning/critique.ts').CritiqueRequest, _prompt: string, signal: AbortSignal) {
+          if (process.env.G5_TEST_PILOT_CRITIC_ROUTE_REVISION) {
+            assert.equal(request.routeRevision, Number(process.env.G5_TEST_PILOT_CRITIC_ROUTE_REVISION));
+          }
           if (crash === 'first-critic' && request.slot === 'architecture') process.kill(process.pid, 'SIGKILL');
           if (mode === 'busy' || mode === 'relay') throw new PilotCriticUnavailable('provider_busy');
           if (request.slot === 'architecture' && mode === 'grant') {
@@ -134,11 +138,11 @@ if (isMainThread) {
               }] : [];
               const result = { reviews: [{ discipline: request.slot, verdict: objections.length ? 'objected' : 'clear',
                 citations, objections }] };
-              const model = mode === 'wrong-model' ? 'other-claude-model' : 'claude-fable-5-2';
+              const model = mode === 'wrong-model' ? 'other-claude-model' : request.route.model;
               const output = JSON.stringify({ type: 'result', result: JSON.stringify(result),
                 is_error: false, session_id: 'pilot-' + request.turnId, modelUsage: { [model]: {} },
                 usage: { input_tokens: 100, output_tokens: 54 } });
-              return { code: 0, model: 'claude-fable-5-2', output, stderr: '' };
+              return { code: 0, model: request.route.model, output, stderr: '' };
             },
             cleanup: () => Promise.resolve(mode !== 'cleanup-pending'),
             didStart: () => started,
@@ -146,6 +150,7 @@ if (isMainThread) {
         },
       } : undefined;
       const planning = composePilotPlanning(host, {
+        ...(process.env.V2_REASONING_ROUTE_REGISTRY && { routes: loadRouteRegistry() }),
         artifactPool: provision, encryption: new ArtifactEncryption(keyId =>
           Promise.resolve(keyId === 'pilot-artifact-key' ? Buffer.alloc(32, 71) : undefined)),
         keyId: 'pilot-artifact-key', ...(reservationWindow && { window: reservationWindow }), costCenterId: 'pilot', billingAccountId: 'pilot',

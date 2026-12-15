@@ -4,7 +4,7 @@ import { id } from '../contracts/scope.ts';
 import { openRouterFamily } from '../planning/benchmark-corpus.ts';
 import { openRouterRequestBody } from './openrouter-request.ts';
 import { lost } from './receipt.ts';
-import { MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, OPENROUTER_MAX_COMPLETION_TOKENS, reasoningApiReserveMicros, ROUTES } from './routes.ts';
+import { MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, OPENROUTER_MAX_COMPLETION_TOKENS, reasoningApiReserveMicros, defaultSelection, type RouteSelection } from './routes.ts';
 
 export const openRouterEndpoint = 'https://openrouter.ai/api/v1/chat/completions';
 const counter = z.int().nonnegative().optional();
@@ -34,7 +34,7 @@ export function providerReceipt(result: Reply, served: CliReceipt['served']): Cl
 }
 
 type ApiRole = 'investigator' | 'synthesis';
-export type ApiTurn = (role: ApiRole, prompt: string, signal: AbortSignal) => Promise<{
+export type ApiTurn = (role: ApiRole, prompt: string, signal: AbortSignal, bound?: Extract<RouteSelection, { provider: 'openrouter' }>) => Promise<{
   receipt: CliReceipt; proposal: unknown; billedUsd?: number | undefined; overReserve?: boolean;
 }>;
 
@@ -47,10 +47,11 @@ function apiFailure(stage: FailureStage, httpStatus: number | null, exitCode: 0 
 
 export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiTurn {
   if (!key.trim()) throw new Error('openrouter_key_required');
-  return async (role, prompt, signal) => {
+  return async (role, prompt, signal, bound) => {
     if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('context_prompt_too_large');
     signal.throwIfAborted();
-    const route = ROUTES[role];
+    const route = bound ?? defaultSelection(role);
+    if (route.provider !== 'openrouter') throw new Error('invalid_reasoning_api_route');
     let httpStatus: number | null = null;
     const failed = (stage: FailureStage) => ({
       receipt: { ...lost, failure: apiFailure(stage, httpStatus) }, proposal: undefined,
@@ -61,7 +62,7 @@ export function openRouterTurn(key: string, fetcher: typeof fetch = fetch): ApiT
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify(openRouterRequestBody(route, {
-          maxTokens: OPENROUTER_MAX_COMPLETION_TOKENS, maxPrice: route.maxPrice, provider: 'openai', includeUsage: true,
+          maxTokens: OPENROUTER_MAX_COMPLETION_TOKENS, maxPrice: route.maxPrice, provider: route.upstream, includeUsage: true,
           messages: [{ role: 'user', content: prompt }],
         })),
       });

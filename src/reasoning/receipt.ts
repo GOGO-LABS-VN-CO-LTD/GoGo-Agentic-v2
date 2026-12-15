@@ -6,7 +6,7 @@ import { id } from '../contracts/scope.ts';
 import { UsageLedgerRecordSchema, normalizeCliUsage } from '../contracts/usage.ts';
 import type { RawUsage, UsageInvocation, UsageSettlement, UsageUnit } from '../contracts/usage.ts';
 import { PRE_TURN_AUTH_EXIT } from '../launcher/pins.ts';
-import { CLI_ROUTES } from './routes.ts';
+import { CLI_ROUTES, modelIdentity } from './routes.ts';
 import type { Role } from './routes.ts';
 
 const json = (line: string): unknown => JSON.parse(line);
@@ -30,7 +30,9 @@ const claudeResult = z.object({ type: z.literal('result'), result: z.string().op
 });
 export const lost: CliReceipt = { servedSource: null, raw: { source: 'unavailable', reason: 'lost_response' }, served: null, providerRequestId: null };
 
-function codex(role: Role, output: string, invocation: string, launch?: VerifiedLaunch) {
+type CliModel = { provider: 'claude' | 'codex'; model: string; family: string };
+
+function codex(route: CliModel, output: string, invocation: string, launch?: VerifiedLaunch) {
   const events = output.trim().split('\n').map(line => {
     try { return json(line); }
     catch { return null; }
@@ -40,7 +42,6 @@ function codex(role: Role, output: string, invocation: string, launch?: Verified
     return result.success ? [result.data] : [];
   });
   const turn = turns.length === 1 ? turns[0] : undefined;
-  const route = CLI_ROUTES[role];
   if (!turn) {
     const failed = codexFailure.safeParse(events.at(-1));
     return { receipt: lost, reply: undefined, error: failed.data?.error.message };
@@ -74,10 +75,10 @@ function claude(output: string) {
   };
 }
 
-export function readCli(role: Role, output: string, invocation: string, launch?: VerifiedLaunch): { receipt: CliReceipt; proposal: unknown; advisoryProposal?: unknown } {
-  const route = CLI_ROUTES[role];
+export function readCli(role: Role, output: string, invocation: string, launch?: VerifiedLaunch,
+  route: CliModel = CLI_ROUTES[role]): { receipt: CliReceipt; proposal: unknown; advisoryProposal?: unknown } {
   let response;
-  try { response = route.provider === 'codex' ? codex(role, output, invocation, launch) : claude(output); }
+  try { response = route.provider === 'codex' ? codex(route, output, invocation, launch) : claude(output); }
   catch { response = { receipt: lost, reply: undefined }; }
   const receipt = { ...response.receipt };
   const code = launch?.code ?? null;
@@ -92,7 +93,8 @@ export function readCli(role: Role, output: string, invocation: string, launch?:
       receipt.raw = { source: 'unavailable', reason: 'not_reported' };
     }
   } else if ((receipt.servedSource === 'attested_requested' && role === 'synthesis')
-      || (launch && launch.model !== route.model) || receipt.served?.model !== route.model) {
+      || ['model rerouted', 'model unavailable'].includes(projectCliDiagnostic(stderr) ?? '')
+      || (launch && launch.model !== route.model) || (!receipt.served || canonicalDigest(receipt.served) !== canonicalDigest(modelIdentity(route)))) {
     receipt.failure = launchFailure(code, stderr, 'identity_unverified');
   }
   if (code === 0 && response.error === undefined && response.reply !== undefined) receipt.completedTurn = true;

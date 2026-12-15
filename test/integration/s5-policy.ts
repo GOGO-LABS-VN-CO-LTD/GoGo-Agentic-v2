@@ -181,7 +181,7 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
   'brain_turn_snapshots', 'budget_window_bindings', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'g5_verification_receipts', 'goal_evidence_origins', 'leases',
+  'g3_reservations', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'g5_verification_receipts', 'goal_evidence_origins', 'goal_reasoning_defaults', 'goal_role_routes', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -197,7 +197,7 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
   'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
-  'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected', 'workflow_steps.phase': 'planning' };
+  'goal_role_routes.role': 'challenger', 'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected', 'workflow_steps.phase': 'planning' };
 const NULLS = new Set(['delivery_attempts.started_at', 'usage_ledger.goal_id', 'usage_ledger.plan_id', 'usage_ledger.task_id',
   'usage_ledger.adjusts_id', 'usage_ledger.provider_request_id', 'usage_reservations.plan_id', 'usage_reservations.task_id',
   'usage_reservations.run_id', 'reasoning_notices.event_id', 'replan_decisions.previous_approval_id']);
@@ -238,6 +238,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (name === 'command_id' || (name === 'event_id' && type !== 'v2.digest')) row[name] = `${goalId.replace(/-goal$/, '')}-create${suffix}`;
     else if (['actor_id', 'principal_id', 'owner_id', 'owner_actor'].includes(name)) row[name] = owner;
     else if (table === 'g5_verification_receipts' && !column.notnull) continue; // Seed pre-migration history only.
+    // An Owner seeds an unsealed snapshot; the worker probe must be able to seal it.
+    else if (key === 'goal_reasoning_defaults.critic_sealed') row[name] = false;
     else if (column.hasdefault && !keyColumns.has(name)) continue;
     else if (name === 'verified') row[name] = true;
     else if (name === 'seal_digest') row[name] = `s5-seal-${sha256(scopeKey(scope)).slice(0, 8)}${suffix}`;
@@ -562,9 +564,10 @@ async function probeCell(sql: Sql, table: Table, op: Op, own: Target, foreign: T
       return { code: codes.join(' ') };
     }
     const column = table.updatable ?? table.first;
+    const value = table.name === 'goal_reasoning_defaults' ? 'true' : column;
     const returning = table.scoped ? 'scope_id' : 'NULL AS scope_id';
     const result = op === 'update'
-      ? await sql.query(`UPDATE ${target} SET ${column} = ${column} RETURNING ${returning}`)
+      ? await sql.query(`UPDATE ${target} SET ${column} = ${value} RETURNING ${returning}`)
       : await sql.query(`DELETE FROM ${target} RETURNING ${returning}`);
     const changed = result.rows as { scope_id: unknown }[];
     return { code: 'ok', own: changed.filter(row => row.scope_id === scopeKey(own.scope)).length,
@@ -603,7 +606,8 @@ function expected(cell: Cell, op: Op, name: Name, table: Table, own: Target, own
     return { code: 'own:privilege foreign:privilege' + extra };
   }
   if (cell.kind === 'insert') {
-    const allowed = holds(cell.privileges) && (!cell.goalOwner || GOAL_OWNERS.includes(name));
+    const allowed = (holds(cell.privileges) && (!cell.goalOwner || GOAL_OWNERS.includes(name)))
+      || (cell.ownerCommand && seat.privileges.includes('command') && GOAL_OWNERS.includes(name));
     const seeded = SEEDED_SCOPES.includes(scopeKey(seat.scope));
     const mine = !allowed ? 'rls' : seeded ? (payload(table, own).keyBound ? 'duplicate' : 'ok') : 'admitted';
     const extra = (actorInsertTables.includes(table.name) || table.name === 'approvals') ? ' actor:rls principal:rls' : '';

@@ -33,9 +33,9 @@ import { requireCritiqueTurn } from './critique-dispatch.ts';
 import { hasTerminalReceipt, lost, readCli, settlement } from './receipt.ts';
 import { buildCritiquePrompt, buildReasoningPrompt, precedingForPrompt } from './prompt.ts';
 import type { OwnerTask } from './prompt.ts';
-import { launcherTool, LAUNCH_MS, MAX_PROMPT_BYTES, ROUTES } from './routes.ts';
+import { launcherTool, LAUNCH_MS, MAX_PROMPT_BYTES } from './routes.ts';
 import type { ReasoningProvider, Role } from './routes.ts';
-import { LaunchArguments, nextScratch } from './store.ts';
+import { baseTurn, boundInvocation, LaunchArguments, nextScratch, turnRoute } from './store.ts';
 import type { Observation, ReasoningStore, TurnRequest } from './store.ts';
 
 const Notice = z.enum(['provider_busy','v1_reserved','budget_exhausted','provider_unavailable','provider_quarantined',
@@ -82,7 +82,7 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
     if (context !== store.context) return deny('wrong_reasoning_context');
     const args = LaunchArguments.parse(input);
     if (args.grantEpoch !== state.scopeEpoch) return deny('stale_reasoning_grant_epoch');
-    const { provider } = ROUTES[args.role];
+    const { provider } = turnRoute(turn);
     const expected = launcherTool(provider);
     const { capability, tool } = intent.approvedAction;
     const registered = readout.manifest;
@@ -145,7 +145,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     if (!loaded) return false;
     if (loaded.kind === 'reconciliation_required') return loaded.kind;
     const { turn } = loaded;
-    const provider = ROUTES[turn.args.role].provider;
+    const provider = turnRoute(turn).provider;
     if (slots.enqueue(provider, canonicalDigest(path.scope), commandId)) return true;
     await store.notice(path, expectedRevision, turn.attempt.deliveryAttemptId, provider, 'provider_busy');
     return false;
@@ -153,8 +153,9 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   const perform = async (input: Parameters<RunReasoning>[0], turn: TurnRequest, ownerTask: OwnerTask, prePlan: boolean,
     critique?: CritiqueRequest, defer?: (notice: Notice) => void) => {
     const { path, expectedRevision: sequence, signal, turn: claim } = input;
-    const { args, attempt, invocation, intent } = turn;
-    const route = ROUTES[args.role];
+    const { args, attempt, intent } = turn;
+    const invocation = boundInvocation(turn);
+    const route = turnRoute(turn);
     const prior = args.previous && await store.readCheckpoint(path, args.previous, signal);
     // A plan critique starts from its verified request. A graph Challenger
     // continues the preceding reasoning checkpoint.
@@ -270,7 +271,8 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       if (prompt === null || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return await persist(wait('context_prompt_too_large'), null);
       if (!apiTurn) {
         snapshot = await makeSnapshot(config.root, args.snapshot, evidence, signal);
-        try { prepared = await launcher.prepare(slot, args.role, snapshot.tree, prompt, signal); }
+        try { prepared = await launcher.prepare(slot, args.role, snapshot.tree, prompt, signal,
+          route.provider === 'openrouter' ? undefined : route); }
         catch (error) {
           signal.throwIfAborted();
           failure = error instanceof LauncherError ? error.failure : launchFailure(null);
@@ -310,12 +312,13 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
           const invoke = async () => {
             if (launch) {
               const response = await launch.start({ ...fence, checkLease }, execution);
-              return { ...readCli(args.role, response.output, invocation.invocationId, response), code: response.code, stderr: response.stderr };
+              return { ...readCli(args.role, response.output, invocation.invocationId, response,
+                route.provider === 'openrouter' ? undefined : route), code: response.code, stderr: response.stderr };
             }
-            if (!apiTurn || (args.role !== 'investigator' && args.role !== 'synthesis')) return deny('invalid_reasoning_api_route');
+            if (route.provider !== 'openrouter' || !apiTurn || (args.role !== 'investigator' && args.role !== 'synthesis')) return deny('invalid_reasoning_api_route');
             execution.throwIfAborted();
             apiStarted = true;
-            apiResult = await apiTurn(args.role, prompt, execution);
+            apiResult = await apiTurn(args.role, prompt, execution, route);
             return { ...apiResult, advisoryProposal: undefined, code: null, stderr: '' };
           };
           const parsed = await invoke().catch((error: unknown) => {
@@ -423,6 +426,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
       }
       return await persist(observation.outcome, observation.receipt);
     } catch (error) {
+      if (!reserved && error instanceof Error && error.message === 'role_route_changed') return 'queued';
       if (!claim && !reserved && !await store.hasPreparation(path, sequence, turn)) return 'rejected';
       throw error;
     } finally {
@@ -467,7 +471,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     if (!runtime || !selected) return deny('critique_request_unavailable');
     const dispatch: CritiqueDispatch = {
       async run(_context, request) {
-        requireCritiqueTurn(request, turn);
+        requireCritiqueTurn(request, baseTurn(turn));
         const existing = await store.confirmedCritique(path, turn, signal);
         if (existing) return existing;
         let reason: Notice | undefined;
@@ -578,7 +582,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
         // A lost reply from the dispatch fence is ambiguous, even if cleanup succeeds.
         await checkLease(signal, true);
       } }, signal);
-    const parsed = readCli('challenger', response.output, lease.attemptId, response);
+    const parsed = readCli('challenger', response.output, lease.attemptId, response, binding.route);
     const output = CritiqueReply.safeParse(parsed.proposal);
     const observation = hasTerminalReceipt(parsed.receipt) || parsed.receipt.raw.source === 'claude_result'
       ? { receipt: parsed.receipt, output: output.success && response.code === 0 ? output.data : null } : undefined;

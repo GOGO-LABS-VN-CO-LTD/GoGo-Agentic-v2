@@ -1,3 +1,4 @@
+import { RouteBinding } from '../reasoning/routes.ts';
 import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { z } from 'zod';
 import { apiReserveMicros } from './benchmark.ts';
@@ -412,7 +413,11 @@ export class Effects {
     const g3Judge = invocation.agentRole === 'benchmark-judge' || intent.approvedAction.capability.purpose === 'benchmark-judge';
     let apiWindowExpiry: Date | null = null;
     if (g3Judge || invocation.route === 'api') {
-      const reserve = apiReserveMicros(invocation);
+      const prepared = g3Judge ? undefined : (await sql.query(`SELECT body->'routeBinding' AS route_binding FROM v2.reasoning_turns
+        WHERE (scope_id,goal_id,sequence,stage,invocation_id)=($1,$2,$3,'prepared',$4)`,
+      [...keys.slice(0, 2), intent.expectedRevision, invocation.invocationId])).rows[0];
+      const route = prepared && RouteBinding.optional().parse(prepared.route_binding ?? undefined)?.route;
+      const reserve = apiReserveMicros(invocation, route);
       if (reserve === null || g3Judge !== (invocation.phase === 'evaluate')
           || intent.approvedAction.tool?.destination !== 'openrouter' || !intent.approvedAction.capability.exportAllowed) {
         return deny('invalid_g3_reservation_route');
@@ -507,7 +512,8 @@ type PilotStart = {
   parent?: PlanVersion['planning']['parent'];
   parentScopeEpoch?: number;
 };
-type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string };
+type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string;
+  route?: import('../reasoning/routes.ts').CriticModel };
 
 export class PilotTurnInProgress extends DomainDenial {
   constructor(readonly retryAfterMs: number) {
@@ -540,7 +546,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const phase = critic ? 'critique' : 'plan';
   const role = critic ? 'challenger' : 'synthesis';
   const tool = launcherTool(route.provider, input.window);
-  const requested = { provider: route.provider, model: route.model, family: route.family };
+  const requested = critic?.route ?? { provider: route.provider, model: route.model, family: route.family };
   if (seed.phase !== phase || seed.agentRole !== role || seed.work.kind !== 'planning'
       || seed.work.goalId !== path.goalId || seed.work.planningWorkId !== path.planId
       || canonicalDigest(seed.requested) !== canonicalDigest(requested)

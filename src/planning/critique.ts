@@ -16,15 +16,15 @@ import type { ContextCollector } from '../context/collection.ts';
 import { ContextRequirements } from '../context/assessment.ts';
 import { CliReceipt, providerVerifiedModel } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
-import { ROUTES } from '../reasoning/routes.ts';
+import { modelIdentity, pinnedCritic } from '../reasoning/routes.ts';
+import type { CriticModel } from '../reasoning/routes.ts';
 import type { PlanCandidate } from './candidates.ts';
 import { coverage, critiqueState, Discipline, slotsFor, Verdict } from './critique-ledger.ts';
 import type { CritiqueLedger, CritiqueEntry, DeferReason, Profile, Slot } from './critique-ledger.ts';
 
-const challenger = { provider: ROUTES.challenger.provider, model: ROUTES.challenger.model, family: ROUTES.challenger.family };
 const Policy = z.strictObject({
   effectiveConfigDigest: digest, ownerEnabledCompact: z.boolean(), infrastructure: z.boolean(), securitySensitive: z.boolean(),
-  skillDigest: digest,
+  skillDigest: digest, routeRevision: z.int().positive().optional(),
 });
 export const CritiqueReason = z.enum(['missing_acceptance', 'unvalidated_assumption', 'incorrect_contract', 'missing_dependency', 'unsound_scope',
   'insufficient_test_evidence', 'unsafe_rollback', 'excess_authority', 'unsafe_disclosure', 'unsupported_claim']);
@@ -70,7 +70,7 @@ function reviewProfile(plan: PlanAuthority['plan'], policy: z.infer<typeof Polic
 export type CritiqueRequest = {
   turnId: string; planDigest: string; plan: PlanCandidate['plan']; profile: z.infer<typeof Profile>; slot: z.infer<typeof Slot>;
   review: { discipline: z.infer<typeof Discipline>; focus: string[] }[];
-  route: typeof challenger; skillDigest: string; freshSession: true; readOnly: true;
+  route: CriticModel; routeRevision?: number; skillDigest: string; freshSession: true; readOnly: true;
   requirements: z.infer<typeof ContextRequirements>; evidence: readonly ScopedEvidence[]; manifestDigest: string;
 };
 type DispatchResult = { kind: 'confirmed'; receipt: unknown; output: unknown }
@@ -94,6 +94,9 @@ type Verify = (context: TenantContext, planDigest: string, finding: Finding, sig
 
 export function critiqueRequests(plan: PlanCandidate['plan'], policy: CritiqueAuthority['policy'],
   requirements: CritiqueAuthority['requirements'], evidence: readonly ScopedEvidence[], manifestDigest: string) {
+  const pin = pinnedCritic(plan.pinnedModels);
+  if (!pin) return deny('unpinned_critique_route');
+  const challenger = modelIdentity(pin);
   const exactDigest = planDigest(plan);
   const profile = reviewProfile(plan, policy);
   const inputs = [...evidence].sort((a, b) => a.ref.evidenceId < b.ref.evidenceId ? -1 : 1);
@@ -103,7 +106,8 @@ export function critiqueRequests(plan: PlanCandidate['plan'], policy: CritiqueAu
         ...(profile === 'dependencies' ? ['uncertain contracts and dependencies'] : []),
         ...(profile === 'specialist' ? ['failure containment', 'cross-boundary impact', 'specialist verification evidence'] : []),
       ] }));
-      const binding = { planDigest: exactDigest, profile, slot, route: challenger, skillDigest: policy.skillDigest, requirements, manifestDigest };
+      const binding = { planDigest: exactDigest, profile, slot, route: challenger, skillDigest: policy.skillDigest, requirements, manifestDigest,
+        ...(policy.routeRevision && { routeRevision: policy.routeRevision }) };
       return { ...binding, turnId: canonicalDigest(binding), plan, review, evidence: inputs, freshSession: true, readOnly: true };
   });
 }
@@ -125,9 +129,12 @@ export class PlanCritic {
     if (exactDigest !== candidate.digest || planBytes(plan) !== candidate.canonicalBytes || planDigest(candidate.plan) !== exactDigest) {
       return deny('invalid_candidate_digest');
     }
+    const pin = pinnedCritic(plan.pinnedModels);
+    if (!pin) return deny('unpinned_critique_route');
+    const challenger = modelIdentity(pin);
     const policy = Policy.parse(authority.policy);
     if (policy.effectiveConfigDigest !== live.effectiveConfigDigest || !plan.skillDigests.includes(policy.skillDigest)
-        || !plan.pinnedModels.some(pin => canonicalDigest(pin) === canonicalDigest(challenger))) return deny('unpinned_critique_route');
+       ) return deny('unpinned_critique_route');
     const authorReadback = z.strictObject({ planDigest: digest, usage: UsageLedgerRecordSchema })
       .safeParse(await authority.readAuthor(context, candidate, signal)).data;
     const authorUsage = authorReadback?.usage;

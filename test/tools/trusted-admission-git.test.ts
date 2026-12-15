@@ -527,9 +527,9 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower source minimum', stagedHead), stagedHead),
     /minimum must be at least 28/);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
-    gate.kind === 'tap' && gate.slot === critiqueSlot ? { ...gate, minimum: 22 } : gate) }));
+    gate.kind === 'tap' && gate.slot === critiqueSlot ? { ...gate, minimum: 24 } : gate) }));
   assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower critique minimum', stagedHead), stagedHead),
-    /integration-temporal-pilot-critique minimum must be at least 23/);
+    /integration-temporal-pilot-critique minimum must be at least 25/);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: staged.map(gate =>
     gate.slot === source.slot
       ? { ...gate, minimum: 29, pilotCases: [...dispatchPlannerNames, 'G5 pilot resumes an approved dispatch after restart'] }

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock } from 'node:test';
@@ -6,6 +7,7 @@ import { EvidenceRefSchema } from '../../../src/contracts/scope.ts';
 import { PilotBlocked } from '../../../src/entry/g5-pilot-dispatch-config.ts';
 import { DockerLauncher } from '../../../src/launcher/docker.ts';
 import type { PreparedLaunch } from '../../../src/launcher/docker.ts';
+import { cliArgs, type CriticModel } from '../../../src/reasoning/routes.ts';
 import { openRouterEndpoint } from '../../../src/reasoning/api-turn.ts';
 import { pilotExecutionProbeIO, pilotPlanningHostIO } from '../../fixtures/g5-planning-host.ts';
 
@@ -48,7 +50,7 @@ mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     choices: [{ message: { content: JSON.stringify(draft) } }] });
 });
 mock.method(DockerLauncher.prototype, 'reconcile', () => Promise.resolve([]));
-mock.method(DockerLauncher.prototype, 'prepare', (turn: { request: string }, _role: string, _tree: string, prompt: string) => {
+mock.method(DockerLauncher.prototype, 'prepare', (turn: { request: string }, _role: string, _tree: string, prompt: string, _signal: AbortSignal, selected?: CriticModel) => {
   const { review, evidence } = z.object({ review: z.array(z.object({ discipline: z.string() })),
     evidence: z.array(z.object({ ref: EvidenceRefSchema })) }).parse(JSON.parse(prompt));
   const result = { reviews: review.map(({ discipline }) =>
@@ -59,7 +61,10 @@ mock.method(DockerLauncher.prototype, 'prepare', (turn: { request: string }, _ro
       await fence.checkLease(signal);
       if (modelTrace) await appendFile(modelTrace, 'critic\n');
       started = true;
-      const model = 'claude-fable-5-2';
+      assert.ok(selected);
+      const args = cliArgs('challenger', selected);
+      const model = args[args.indexOf('--model') + 1];
+      assert.equal(model, selected.model);
       return { code: 0, model, stderr: '', output: JSON.stringify({ type: 'result', result: JSON.stringify(result),
         is_error: false, session_id: 'pilot-' + turn.request, modelUsage: { [model]: {} },
         usage: { input_tokens: 100, output_tokens: 54 } }) };

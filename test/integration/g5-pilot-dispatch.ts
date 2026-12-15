@@ -55,7 +55,7 @@ import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
 import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
 import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
-import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, ROUTES } from '../../src/reasoning/routes.ts';
+import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, loadRouteRegistry, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import type { PilotIdentity } from '../../tools/g5-pilot-dispatch.ts';
 import { effectAuthority, evidence, hash, model, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
@@ -1183,7 +1183,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
-  verifierLoss?: 'revoke' | 'expiry') {
+  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected') {
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -1676,7 +1676,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           // RUN 1 shape: one metered plan, one approval and one claim that expires before any lease.
           const runKeys = keys.slice(0, 2);
           // The production create stages the brief that the metered planner reads. The alias is removed below.
-          const firstPrepare = await cli('prepare');
+          const registry = loadRouteRegistry();
+          const legacy = registry.roles.challenger.allow.find(value => value.model === 'claude-fable-5-2');
+          assert.ok(legacy);
+          registry.roles.challenger.default = legacy;
+          const firstPrepare = await invoke([], { V2_REASONING_ROUTE_REGISTRY: JSON.stringify(registry) }, 'prepare');
+          const activeRegistry = loadRouteRegistry();
+          const alternate = activeRegistry.roles.challenger.allow.find(route => route.model === 'claude-opus-5-5');
+          assert.ok(alternate);
+          activeRegistry.roles.challenger.default = alternate;
+          env.V2_REASONING_ROUTE_REGISTRY = JSON.stringify(activeRegistry);
           const prepared = receipt.parse(firstPrepare);
           const { logicalRunId } = requestIdentity.parse(firstPrepare);
           const card = z.object({ reviewId: z.uuid(), planDigest: digest }).parse(await cli('review', path.goalId));
@@ -1691,6 +1700,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           assert.equal(plans.length, 1);
           const plan = PlanVersionSchema.parse(plans[0]?.body);
           assert.equal(planDigest(plan), prepared.planDigest);
+          assert.ok(plan.pinnedModels.some(pin => pin.provider === 'claude' && pin.model === 'claude-fable-5-2'));
+          if (callerReissue) {
+            const { routeChangeSigningBytes, RouteChangeClaims } = await import('../../src/persistence/g5-owner-key.ts');
+            const claims = RouteChangeClaims.parse({
+              version: 1, environmentId: config.environmentId, scope: path.scope, goalId: path.goalId, runId,
+              role: 'challenger', planDigest: prepared.planDigest, registryDigest: canonicalDigest(activeRegistry),
+              expectedRevision: 0, before: legacy, after: activeRegistry.roles.challenger.default,
+              nonce: 'run-one-needs-successor', expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            });
+            const proof = await files.file('run-one-route-change.json', JSON.stringify({ claims,
+              signature: sign(null, routeChangeSigningBytes(claims), files.ownerKey.privateKey).toString('base64url') }));
+            await assert.rejects(cli('route-change', proof), /BLOCKED role_route_requires_successor/u);
+            assert.equal((await query('SELECT 1 FROM v2.goal_role_routes WHERE (scope_id,goal_id)=($1,$2)', runKeys)).rowCount, 0);
+          }
           const predecessor = 'transition-predecessor';
           assert.partialDeepStrictEqual(await cli('await-claim', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), predecessor),
             { admitted: true });
@@ -2251,7 +2274,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const address = server.address();
         assert.ok(address && typeof address !== 'string');
         const keyFile = await files.file('openrouter.key', canary);
-        const settings = { G5_TEST_PLANNER_ROUTE: 'http://127.0.0.1:' + address.port + '/api/v1/chat/completions',
+        const routeFixture = routeSwitch ? await import('./g5-pilot-role-routes.ts') : undefined;
+        const settings = { ...(routeFixture && { V2_REASONING_ROUTE_REGISTRY: JSON.stringify(routeFixture.fixtureRouteRegistry()) }),
+          ...(routeSwitch === 'approved' && { G5_TEST_PILOT_CRITIC_ROUTE_REVISION: '1' }),
+          G5_TEST_PLANNER_ROUTE: 'http://127.0.0.1:' + address.port + '/api/v1/chat/completions',
           G5_TEST_PLANNER_KEY_FILE: keyFile, G5_TEST_PLANNER_CONFIG: configPath,
           ...(critic && { G5_TEST_PILOT_CRITIC: critic[0], G5_TEST_PILOT_CRITIC_DSN: await dsn(config.database.bootstrap!),
             G5_TEST_PILOT_CRITIC_TRACE: join(tenantRoot, 'critic-starts.jsonl') }) };
@@ -2266,6 +2292,21 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           return lines.slice(0, lines.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => z.object({ retryAfterMs: z.number(), now: z.number(),
             monotonic: z.number() }).parse(JSON.parse(line)));
         };
+        if (routeFixture && routeSwitch) {
+          assert.match(String(await prepare({ G5_TEST_PLANNER_CLOSED: '1' })), /BLOCKED pilot_planning_disabled/u);
+          assert.equal((await counts())?.goals, 1);
+          assert.equal(requests.length, 0);
+          await routeFixture.exerciseRoleChanges({
+            mode: routeSwitch, path, runId, environmentId: config.environmentId, ownerKey: files.ownerKey.privateKey,
+            file: files.file, cli: filename => invoke([], settings, 'route-change', filename),
+            query: (statement, args = []) => query(statement, args),
+          });
+          assert.equal(requests.length, 0);
+          if (routeSwitch === 'rejected') {
+            assert.equal((await query('SELECT 1 FROM v2.usage_reservations WHERE scope_id=$1', [key])).rowCount, 0);
+            return;
+          }
+        }
         if (planner === 'preflight') {
           const badKey = join(dirname(keyFile), 'openrouter-link');
           await symlink(keyFile, badKey);
@@ -2610,6 +2651,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(new Set(turns.map(item => item.invocation_id)).size, 4);
             assert.equal(new Set(turns.map(item => item.session_id)).size, 4);
             for (const item of turns) z.strictObject({ keyId: id, digest, ciphertext: z.base64() }).parse(item.observation);
+            if (planner === 'critic-pass') {
+              const model = routeSwitch ? 'claude-opus-5-5' : 'claude-fable-5-2';
+              const plan = PlanVersionSchema.parse((await query('SELECT body FROM v2.plan_versions WHERE scope_id=$1', [key])).rows[0]?.body);
+              assert.ok(plan.pinnedModels.some(pin => pin.provider === 'claude' && pin.model === model && pin.family === 'claude'));
+              const { rows } = await query(`SELECT kind, body->'invocation'->'requested'->>'model' AS requested,
+                body->'served'->>'model' AS served FROM v2.usage_ledger
+                WHERE scope_id=$1 AND body->'invocation'->>'phase'='critique' ORDER BY kind`, [key]);
+              assert.deepEqual(rows, [
+                ...Array.from({ length: 4 }, () => ({ kind: 'reservation', requested: model, served: null })),
+                ...Array.from({ length: 4 }, () => ({ kind: 'settlement', requested: model, served: model })),
+              ]);
+            }
           } else if (mode === 'kill') {
             const identity = async () => (await query(`SELECT b.goal_id,b.request_id,i.body AS create_receipt,h.workflow_lineage
               FROM v2.request_bindings b JOIN v2.goal_heads h USING (scope_id,goal_id)
@@ -4600,17 +4653,24 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
         max_calls: approved.maxCalls, openrouter_cap_micros: approved.openRouterCapMicros, lane: 'g3',
       }, accountId, costCenterId);
       const seedDecision = (budgetLimitRef: string) => withConnection(admin, client => transaction(client, async sql => {
-        await sql.query('INSERT INTO v2.plan_versions VALUES ($1,$2,$3,2,$4,$5)',
-          [key, goalId, planId, hash, { path: branchA, revision: 2, budgetPolicyDigest: budgetLimitRef }]);
+        const sample = planAuthority().plan;
+        const tasks = sample.tasks.map(task => ({ ...task, path: { ...branchA, taskId: task.path.taskId } }));
+        const plan = PlanVersionSchema.parse({ ...sample, path: branchA, requestedBy: subject, revision: 2, tasks,
+          budgetPolicyDigest: budgetLimitRef, planning: planningMetadata({ requestedBy: subject, tasks, evidence: sample.evidence }),
+          pinnedModels: [model, { provider: 'claude', family: 'claude', model: 'claude-fable-5-2' }] });
+        const approvedPlanDigest = planDigest(plan);
+        await sql.query('INSERT INTO v2.plan_versions VALUES ($1,$2,$3,2,$4,$5,$6)',
+          [key, goalId, planId, approvedPlanDigest, plan, planBytes(plan)]);
         await sql.query('UPDATE v2.goal_heads SET plan_id=$3 WHERE (scope_id,goal_id)=($1,$2)', [key, goalId, planId]);
         await sql.query('INSERT INTO v2.inbox VALUES ($1,$2,$3,$3,$4,$5,$6,$7)',
           [key, goalId, decision, subject.actorId, subject.principalId, hash, {}]);
         await sql.query('INSERT INTO v2.outbox(scope_id,goal_id,sequence,command_id,event_id,body) VALUES ($1,$2,2,$3,$3,$4)',
           [key, goalId, decision, { path: branchA, eventId: decision, commandId: decision, sequence: 2 }]);
-        await sql.query(`INSERT INTO v2.approvals VALUES ($1,$2,$3,NULL,$4,$4,$4,$5,2,$6)`, [key, goalId, planId, decision, hash,
-          { path: branchA, approvalId: decision, commandId: decision, planDigest: hash, decision: 'approve' }]);
+        await sql.query(`INSERT INTO v2.approvals VALUES ($1,$2,$3,NULL,$4,$4,$4,$5,2,$6)`, [key, goalId, planId, decision, approvedPlanDigest,
+          { path: branchA, approvalId: decision, commandId: decision, planDigest: approvedPlanDigest, decision: 'approve' }]);
         await sql.query(`INSERT INTO v2.audit(scope_id,goal_id,sequence,command_id,actor_id,principal_id,purpose,correlation_id,event_kind,reference_digest)
-          VALUES ($1,$2,2,$3,$4,$5,'owner-review',$3,'approval',$6)`, [key, goalId, decision, subject.actorId, subject.principalId, hash]);
+          VALUES ($1,$2,2,$3,$4,$5,'owner-review',$3,'approval',$6)`, [key, goalId, decision, subject.actorId, subject.principalId, approvedPlanDigest]);
+        return approvedPlanDigest;
       }));
       const now = await dbTime();
       if (testCase === 'C21') {
@@ -4714,13 +4774,13 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
       const unknown = invocation(branchA, 'unknown-api');
       assert.equal(await booked(root, unknown), true);
       const budgetLimitRef = approvedDigest(root, approved);
-      await seedDecision(budgetLimitRef);
+      const approvedPlanDigest = await seedDecision(budgetLimitRef);
       const renewal = 'committed-renewal-fixture';
       await withConnection(admin, client => transaction(client, async sql => {
         await sql.query('INSERT INTO v2.inbox VALUES ($1,$2,$3,$3,$4,$5,$6,$7)',
           [key, goalId, renewal, subject.actorId, subject.principalId, hash, {}]);
         const claims = RenewRunAuthorizationSchema.parse({
-          version: 1, environmentId, scopeId: key, logicalRunId, requestRevision: 1, planDigest: hash, approvalId: decision,
+          version: 1, environmentId, scopeId: key, logicalRunId, requestRevision: 1, planDigest: approvedPlanDigest, approvalId: decision,
           predecessorGrantRef: { grantId: 'predecessor', revision: 1, revokeEpoch: 0 },
           successorGrantRef: { grantId: 'successor', revision: 1, revokeEpoch: 0 },
           grantee: subject, capabilityDigest: hash, allowedActionsDigest: hash, resourceDigest: hash, policyVersion: 'fixture',
@@ -4738,7 +4798,7 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
         }
         await sql.query(`INSERT INTO v2.run_renewals VALUES
           ($1,$2,$3,$4,$5,$6,$7,'predecessor',1,0,'successor',1,0,$4,$8)`,
-        [environmentId, key, goalId, hash, decision, renewal, claims.nonce, proof]);
+        [environmentId, key, goalId, approvedPlanDigest, decision, renewal, claims.nonce, proof]);
       }));
       const grants = (resource: 'tool' | 'brain' | 'agent', resourceId: string, purpose: string, action: string) => {
         const fixtureGrant = grant(subject, {

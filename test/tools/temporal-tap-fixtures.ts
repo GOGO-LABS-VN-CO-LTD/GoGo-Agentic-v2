@@ -63,6 +63,8 @@ export const critiqueNames = [
   '#454 expired Owner callers renew three roots and admit the original RUN successor',
   '#454 Owner caller proof rejects drift and concurrent retries share one receipt',
   '#454 legacy TO caller custody binds and admits the original RUN successor',
+  '#459 signed Owner route changes are scoped, replayable and used by G5 prepare',
+  '#459 G5 Owner route change rejects invalid proofs and serializes competing revisions',
 ] as const;
 
 const legacyPilotNames = [...dispatchPlannerNames, ...critiqueNames];

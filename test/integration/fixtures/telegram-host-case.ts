@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, chown, copyFile, cp, link, mkdir, readFile, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, link, mkdir, readFile, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -15,6 +15,7 @@ import { workflowKey } from '../../../src/persistence/commands.ts';
 import { postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../../src/persistence/postgres.ts';
 import { ReviewTicket } from '../../../src/planning/owner-review.ts';
 import { pilotPlanPath } from '../../../tools/g5-pilot-dispatch.ts';
+import { launcher, stageTelegramRelease } from './telegram-host-release.ts';
 import { pilotFiles } from '../g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -32,7 +33,6 @@ const replyText = 'chưa có trong V2';
 const botId = '1001';
 const route = { chatId: '-2001', topicId: '301', userId: '4001' };
 const uid = 1000;
-const launcher = 'deploy/g5/host/g5-telegram-once.sh';
 const reviewId = randomUUID();
 
 const policy = RolePolicySchema.parse({ version: 1, policyId: 'g5-macmini-pilot', operations: OPERATION_REGISTRY.flatMap<unknown>(row => {
@@ -151,14 +151,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   const passwd = await readFile('/etc/passwd', 'utf8');
   assert.match(passwd, /^node:[^:]*:1000:1000:/m);
   await writeFile('/etc/passwd', passwd.replace(/^node:/m, 'gogo-runtime:'));
-  await mkdir(join(release, 'deploy/g5/host'), { recursive: true });
-  await mkdir(join(release, 'dist'), { recursive: true });
-  await cp('/compiled', join(release, 'dist/production'), { recursive: true });
-  await copyFile('/checkout/' + launcher, join(release, launcher));
-  const https = 'deploy/g5/host/g5-telegram-https.ts';
-  await copyFile('/checkout/' + https, join(release, https));
-  await chmod(join(release, launcher), 0o755);
-  await writeFile(join(release, 'package.json'), '{"type":"module"}');
+  await stageTelegramRelease(release, '/compiled', '/checkout');
   await symlink('/checkout/node_modules', join(release, 'node_modules'));
   await mkdir(dirname(configFile), { recursive: true, mode: 0o755 });
   // The Linux fixture models the macOS /etc alias at the gogo subtree.

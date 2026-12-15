@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,6 +10,7 @@ import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { telegramHostTransport } from '../../src/telegram/host-transport.ts';
 import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
+import { launcher, stageTelegramRelease } from '../integration/fixtures/telegram-host-release.ts';
 
 const bot = { botId: '1001', username: 'AgentManagerBot', tokenRef: '/gogo-agentic/telegram/bots/agent-manager/token' };
 const token = '1001:PrivateOfflineToken';
@@ -126,4 +127,27 @@ void test('Telegram token reader fails closed for wrong mode, symlink, hardlink 
   await refuse();
   await unlink(target);
   await refuse([root]);
+});
+
+void test('Telegram fixture stages a protected release from group-writable CI artifacts', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tg4-stage-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const compiled = join(root, 'compiled');
+  const release = join(root, 'release');
+  const preload = 'src/entry/g5-telegram-preload.js';
+  const https = 'deploy/g5/host/g5-telegram-https.ts';
+  await mkdir(dirname(join(compiled, preload)), { recursive: true });
+  await mkdir(dirname(join(root, launcher)), { recursive: true });
+  await writeFile(join(compiled, preload), 'pinned bytes');
+  await writeFile(join(root, launcher), '');
+  await writeFile(join(root, https), '');
+  await chmod(join(compiled, 'src/entry'), 0o775);
+  await chmod(join(compiled, preload), 0o664);
+  await chmod(join(root, https), 0o664);
+
+  await stageTelegramRelease(release, compiled, root);
+  for (const path of ['dist/production/src/entry', 'dist/production/' + preload, launcher, https]) {
+    assert.equal((await stat(join(release, path))).mode & 0o022, 0, path);
+  }
+  assert.deepEqual(await readFile(join(release, 'dist/production', preload)), await readFile(join(compiled, preload)));
 });

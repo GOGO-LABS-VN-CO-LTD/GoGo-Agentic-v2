@@ -37,7 +37,11 @@ export const transitionCloseNames = [
   '#450 pre-plan cancel times out when the worker never polls',
 ] as const;
 
-export const dispatchPlannerNames = [...dispatchPlannerOnlyNames, ...transitionCloseNames] as const;
+export const historicalDispatchPlannerNames = [...dispatchPlannerOnlyNames, ...transitionCloseNames] as const;
+export const historicalDispatchPlannerGate = {
+  slot: dispatchPlannerSlot, kind: 'tap', script: 'test:temporal-pilot-dispatch-planner:it',
+  title: 'Temporal G5 pilot dispatch and planner', minimum: 28, pilotCases: [...historicalDispatchPlannerNames],
+} as const;
 
 export const critiqueNames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-closed',
@@ -67,9 +71,9 @@ export const critiqueNames = [
   '#459 G5 Owner route change rejects invalid proofs and serializes competing revisions',
 ] as const;
 
-const legacyPilotNames = [...dispatchPlannerNames, ...critiqueNames];
+const legacyPilotNames = [...historicalDispatchPlannerNames, ...critiqueNames];
 const pilotNamesBySlot = {
-  [dispatchPlannerSlot]: dispatchPlannerNames,
+  [dispatchPlannerSlot]: dispatchPlannerOnlyNames,
   [transitionCloseSlot]: transitionCloseNames,
   [critiqueSlot]: critiqueNames,
 };
@@ -92,7 +96,7 @@ type PilotReport = { label: string; log: string } & (
 
 export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] {
   const names = pilotNamesBySlot[slot];
-  const other = slot === critiqueSlot ? dispatchPlannerNames[0] : critiqueNames[0];
+  const other = slot === critiqueSlot ? dispatchPlannerOnlyNames[0] : critiqueNames[0];
   const extra = 'G5 pilot resumes an approved dispatch after a worker restart';
   const base = pilotTap(names);
   const expanded = pilotTap([...names, extra]);

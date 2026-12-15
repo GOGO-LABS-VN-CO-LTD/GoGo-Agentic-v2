@@ -306,4 +306,58 @@ void test('#454 kit rollover produces TO custody that the production preload acc
         callerGrantRef(nextGrants[operation]));
     }
   });
+
+  await t.test('#467 current TO custody rolls forward through the production shell', async () => {
+    const nextIssuedAt = new Date().toISOString();
+    const nextExpiresAt = new Date(Date.parse(nextIssuedAt) + 8 * 60_000).toISOString();
+    const next = { ...claims, nonce: 'roll-forward', priorReceiptDigest: canonicalDigest(receipt),
+      issuedAt: nextIssuedAt, expiresAt: nextExpiresAt,
+      predecessors: receipt.successors };
+    const nextDraft = await privateFile(join(tenantRoot, 'chain-draft.json'), JSON.stringify(next));
+    const nextSigned = join(tenantRoot, 'chain-signed.json');
+    signer(nextDraft, nextSigned);
+    const signedClaims = SignedCallerGrantReissueSchema.parse(JSON.parse(await readFile(nextSigned, 'utf8'))).claims;
+    assert.deepEqual(signedClaims, next);
+    const nextProofDigest = canonicalDigest(signedClaims);
+    const nextGrants = {
+      'goal.create': { ...successor(grants['goal.create'], 'goal.create', nextProofDigest), issuedAt: nextIssuedAt, expiresAt: nextExpiresAt },
+      'goal.control.owner': { ...successor(grants['goal.control.owner'], 'goal.control.owner', nextProofDigest),
+        issuedAt: nextIssuedAt, expiresAt: nextExpiresAt },
+      'goal.read': { ...successor(grants['goal.read'], 'goal.read', nextProofDigest), issuedAt: nextIssuedAt, expiresAt: nextExpiresAt },
+    };
+    const nextReceipt = await privateFile(join(tenantRoot, 'chain-receipt.json'), JSON.stringify({
+      ...receipt, claims: signedClaims, proofDigest: nextProofDigest, committedAt: nextIssuedAt, grants: nextGrants, successors: refs(nextGrants),
+    }));
+    const current = await privateFile(join(tenantRoot, 'current-custody.json'), await readFile(planPath));
+    const currentBytes = await readFile(current);
+    const rollover = (verb: string, pin: string, source: string, ...args: string[]) =>
+      execFileSync('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', verb, configPath, source, pin, nextReceipt, ...args],
+        { encoding: 'utf8', stdio: 'pipe' });
+    const output = rollover('propose', planDigest, current, receiptPath);
+    const { planDigest: nextDigest, ...nextPlan } = PilotCustodyPlanSchema.parse(JSON.parse(output));
+    assert.deepEqual(nextPlan, { ...proposed, grants: nextGrants });
+    const nextPath = join(tenantRoot, 'plan-to-' + nextDigest + '.json');
+    const reviewed = await privateFile(join(tenantRoot, 'chain-proposal.json'), output);
+    const approval = execFileSync('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', 'review', reviewed],
+      { encoding: 'utf8', stdio: 'pipe', input: nextDigest + '\n' }).trim();
+    assert.equal(approval, nextDigest);
+    const mismatched = { ...proposed, grants: { ...grants,
+      'goal.create': { ...grants['goal.create'], capability: { ...grants['goal.create'].capability, capabilityId: 'different-create' } },
+    } };
+    const mismatchPin = canonicalDigest(mismatched);
+    const mismatchPath = await privateFile(join(tenantRoot, 'mismatched-custody.json'),
+      JSON.stringify({ ...mismatched, planDigest: mismatchPin }));
+    for (const verb of ['propose', 'install']) {
+      const approvedDigest = verb === 'install' ? [approval] : [];
+      assert.throws(() => rollover(verb, planDigest, current, ...approvedDigest), refusal('custody_prior_receipt'));
+      assert.throws(() => rollover(verb, planDigest, current, ...approvedDigest, nextReceipt), refusal('custody_prior_receipt'));
+      assert.throws(() => rollover(verb, mismatchPin, mismatchPath, ...approvedDigest, receiptPath), refusal('custody_prior_receipt'));
+      await assert.rejects(stat(nextPath), { code: 'ENOENT' });
+      assert.deepEqual(await readFile(current), currentBytes);
+    }
+    assert.equal(rollover('install', planDigest, current, approval, receiptPath),
+      `export G5_APPROVED_CUSTODY_PLAN='${nextPath}'\nexport G5_APPROVED_CUSTODY_DIGEST='${approval}'\n`);
+    assert.deepEqual(JSON.parse(await readFile(nextPath, 'utf8')), { ...nextPlan, planDigest: approval });
+    assert.deepEqual(await readFile(current), currentBytes);
+  });
 });

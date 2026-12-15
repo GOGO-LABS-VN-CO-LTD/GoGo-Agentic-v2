@@ -3,8 +3,8 @@ import { link, lstat, mkdtemp, open, readdir, realpath, rm, rmdir, unlink } from
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
-  callerGrantRef, callerGrantSuccessorId, LegacyCallerGrantReissueReceiptSchema, matchesCallerGrant, matchesPriorCallerReceipt,
-  NewCallerGrantReissueReceiptSchema,
+  callerGrantRef, CallerGrantReissueReceiptSchema, callerGrantSuccessorId, isCurrentCallerGrantReissueReceipt,
+  matchesCallerGrant, matchesPriorCallerReceipt, NewCallerGrantReissueReceiptSchema, type CallerGrant, type CallerGrantOperation,
 } from '../../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest } from '../../../src/contracts/digests.ts';
 import { rolePolicyDigest } from '../../../src/contracts/policy.ts';
@@ -126,12 +126,16 @@ async function main(args: string[]) {
   if (claims.priorReceiptDigest) {
     requireCustody(priorFile && from.policyDigest === config.policyDigest && receipt.fromPolicyDigest !== from.policyDigest,
       'custody_prior_receipt');
-    const prior = LegacyCallerGrantReissueReceiptSchema.parse(await privateJson(priorFile));
-    requireCustody(matchesPriorCallerReceipt(prior, claims, receipt.fromPolicyDigest)
-      && (['goal.control.owner', 'goal.read'] as const).every(operation => {
-        const installed = from.grants[operation];
-        return installed && canonicalDigest(installed) === canonicalDigest(prior.grants[operation]);
-      }), 'custody_prior_receipt');
+    const prior = CallerGrantReissueReceiptSchema.safeParse(await privateJson(priorFile)).data;
+    const matchesInstalled = (operation: CallerGrantOperation, grant: CallerGrant) => {
+      const installed = from.grants[operation];
+      return installed && canonicalDigest(installed) === canonicalDigest(grant);
+    };
+    requireCustody(prior && matchesPriorCallerReceipt(prior, claims, receipt.fromPolicyDigest)
+      && matchesInstalled('goal.control.owner', prior.grants['goal.control.owner'])
+      && matchesInstalled('goal.read', prior.grants['goal.read'])
+      && (!isCurrentCallerGrantReissueReceipt(prior) || matchesInstalled('goal.create', prior.grants['goal.create'])),
+    'custody_prior_receipt');
   } else {
     requireCustody(!priorFile && from.policyDigest !== config.policyDigest && receipt.fromPolicyDigest === from.policyDigest,
       'custody_receipt_binding');

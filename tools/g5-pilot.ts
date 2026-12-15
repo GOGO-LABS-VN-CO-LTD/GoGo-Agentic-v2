@@ -2,22 +2,25 @@ import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, createPublicKey, pbkdf2Sync, randomBytes, verify } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readFile, realpath } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, realpath, rename, rm, symlink } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import type { UserInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { SignedDeploymentTransitionSchema } from '../src/contracts/deployment-transition.ts';
+import { SignedDeploymentTransitionSchema, SignedTelegramTransitionSchema } from '../src/contracts/deployment-transition.ts';
 import { canonicalDigest, canonicalize, sha256 } from '../src/contracts/digests.ts';
+import { pilotEnvironmentId } from '../src/contracts/g5-pilot-policy.ts';
 import { ToolManifestSchema } from '../src/contracts/expansion.ts';
 import { rolePolicyDigest, RolePolicySchema } from '../src/contracts/policy.ts';
 import { digest, DomainDenial, id, ProductSchema, revision, sameScope, sameSubject, SubjectSchema } from '../src/contracts/scope.ts';
 import { assertPilotWindowHint, pilotPlanningWindow } from '../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotOwnerGateOpen } from '../src/entry/g5-pilot-planning.ts';
 import { requireG5AppLogin } from '../src/entry/g5-app-login.ts';
 import { sandboxGitHubReadback } from '../src/execution/internal/github-publish.ts';
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
-import { DeploymentTransitionDenied, transitionDeployment } from '../src/persistence/deployment-transition.ts';
+import { DeploymentTransitionDenied, readTelegramBaseline, readTelegramTransitionReceipt, requireTelegramPolicyPair,
+  transitionDeployment, transitionMigrationDigest, transitionTelegramPolicy } from '../src/persistence/deployment-transition.ts';
 import { pilotRequestNamespace, workflowKey } from '../src/persistence/commands.ts';
 import { opaqueWorkflowId } from '../src/temporal/wire.ts';
 import { loadBrainFirstInventory, verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
@@ -696,7 +699,211 @@ export function pilotDispatchPools(open: (dsn: string, max: number) => Connectio
   };
 }
 
-export async function runPilotCli(args: string[], testInventoryPinPath?: string) {
+function pilotReleaseSha(productionUser: boolean) {
+  return check('transition_release', () => {
+    const cwd = fileURLToPath(new URL('..', import.meta.url));
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
+      GIT_OPTIONAL_LOCKS: '0' };
+    // TA mounts the measured checkout read-only under supervisor ownership.
+    const fixtureOptions = !productionUser
+      ? ['-c', 'safe.directory=' + resolve(cwd)] : [];
+    const git = (...parameters: string[]) => execFileSync('/usr/bin/git', [...fixtureOptions, ...parameters], {
+      cwd, env, encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    requireCheck(!productionUser || git('status', '--porcelain', '--untracked-files=no') === '', 'transition_release');
+    return Promise.resolve(git('rev-parse', '--verify', 'HEAD'));
+  });
+}
+
+async function transitionJournalHead(config: PilotConfig) {
+  const journal = await journalFor(config);
+  requireCheck(await custodyPresent(config), 'signed_witness');
+  return journal.head();
+}
+
+const telegramBundleNames = ['commission.json', 'doctor.json', 'pilot.json',
+  'owner-claims.json', 'worker-claims.json', 'inventory.bin'] as const;
+
+async function privatePilotDirectory(path: string) {
+  requireCheck(isAbsolute(path) && await realpath(path) === path, 'transition_bundle_path');
+  const stat = await lstat(path);
+  requireCheck(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0,
+    'transition_bundle_path');
+}
+
+async function activeTelegramDirectory(active: string) {
+  return check('transition_active_bundle', async () => {
+    requireCheck(isAbsolute(active) && resolve(active) === active, 'transition_active_bundle');
+    await privatePilotDirectory(dirname(active));
+    const stat = await lstat(active);
+    requireCheck(stat.isSymbolicLink() && stat.uid === process.getuid?.(), 'transition_active_bundle');
+    return realpath(active);
+  });
+}
+
+async function readTelegramBundle(directory: string) {
+  return check('transition_bundle', async () => {
+    await privatePilotDirectory(directory);
+    const files = await Promise.all(telegramBundleNames.map(async name => readPilotSecret(join(directory, name))));
+    const [commission, doctor, pilot] = files.slice(0, 3)
+      .map(file => configSchema.parse(JSON.parse(file.toString()))) as [PilotConfig, PilotConfig, PilotConfig];
+    const authority = ({ environmentId, policyDigest, scope, identities, custody }: PilotConfig) =>
+      canonicalDigest({ environmentId, policyDigest, scope, identities, custody });
+    requireCheck([commission, doctor, pilot].every(config => authority(config) === authority(pilot)
+      && config.policyDigest === rolePolicyDigest(config.rolePolicy)
+      && config.database.app === pilot.database.app && config.database.doctor === pilot.database.doctor
+      && config.dispatch?.attempt?.workerProofPublicKey === pilot.dispatch?.attempt?.workerProofPublicKey),
+    'transition_bundle_config');
+    return { pilot, doctor, digest: canonicalDigest(files.map(sha256)) };
+  });
+}
+
+function closedTelegramGates(planning: string, telegram: string, productionUser: boolean) {
+  return () => check('transition_operating_gates', async () => {
+    requireCheck(planning !== telegram && [planning, telegram].every(path => isAbsolute(path) && resolve(path) === path),
+      'transition_operating_gates');
+    for (const path of [planning, telegram]) {
+      const closed = productionUser ? await pilotOwnerGateOpen(path, [], 'closed')
+        : (await readPilotSecret(path)).toString().trim() === 'closed';
+      requireCheck(closed, 'transition_operating_gates');
+    }
+  });
+}
+
+async function readTelegramProof(directory: string) {
+  return check('transition_proof', async () => SignedTelegramTransitionSchema.parse(JSON.parse(
+    (await readPilotSecret(join(directory, 'transition-proof.json'))).toString())));
+}
+
+async function runTelegramTransition(args: string[], productionUser: boolean, afterCommit?: () => Promise<void>) {
+  const [command] = args;
+  const measure = command === 'telegram-transition-baseline';
+  requireCheck(args.length === (measure ? 6 : 4), 'usage');
+  const active = args[1]!;
+  const [sourceDir, targetDir] = args.slice(2, 4) as [string, string];
+  const [source, target, releaseSha] = await Promise.all([
+    readTelegramBundle(sourceDir), readTelegramBundle(targetDir), pilotReleaseSha(productionUser),
+  ]);
+  const previous = source.pilot;
+  const config = target.pilot;
+  await check('custody', () => requirePilotCustody(config.custody));
+  const binding = ({ subject, epoch, externalId }: PilotConfig['identities']['owner']) => ({ subject, epoch, externalId });
+  requireCheck(config.environmentId === pilotEnvironmentId && previous.environmentId === config.environmentId
+    && sameScope(previous.scope, config.scope) && canonicalDigest(previous.custody) === canonicalDigest(config.custody)
+    && (['owner', 'worker'] as const).every(role =>
+      canonicalDigest(binding(previous.identities[role])) === canonicalDigest(binding(config.identities[role]))),
+  'transition_environment_scope');
+  requireTelegramPolicyPair(previous.rolePolicy, config.rolePolicy);
+  const input = {
+    environmentId: config.environmentId, releaseSha, bundleDigest: target.digest, activePath: active,
+    fromPolicyDigest: previous.policyDigest, toPolicyDigest: config.policyDigest,
+  };
+  const proof = measure ? undefined : await readTelegramProof(targetDir);
+  if (proof) {
+    requireCheck(Object.entries(input).every(([name, value]) => proof.claims[name as keyof typeof input] === value),
+      'transition_claims');
+  }
+  const gates = proof?.claims.gates ?? { planning: args[4]!, telegram: args[5]! };
+  const requireClosed = closedTelegramGates(gates.planning, gates.telegram, productionUser);
+  await requireClosed();
+
+  async function activeDirectory() {
+    const target = await activeTelegramDirectory(active);
+    requireCheck(target === sourceDir || (!measure && target === targetDir),
+      'transition_active_bundle');
+    return target;
+  }
+  await activeDirectory();
+
+  const login = (name: 'provision' | 'app' | 'doctor') => check(name + '_dsn', async () => {
+    const path = config.database[name];
+    const oldPath = previous.database[name];
+    requireCheck(path && oldPath, name + '_dsn');
+    const [targetDsn, sourceDsn] = await Promise.all([readPilotSecret(path), readPilotSecret(oldPath)]);
+    requireCheck(targetDsn.equals(sourceDsn), 'database_target');
+    return parsePilotDsn(targetDsn.toString(), loginNames[name]);
+  });
+  const [provision, app, doctor] = await Promise.all([login('provision'), login('app'), login('doctor')]);
+  requireCheck([provision, doctor].every(url => url.host === app.host && url.pathname === app.pathname), 'database_target');
+  const [workerKey, sourceWorkerKey] = await Promise.all([workerIssuer(config), workerIssuer(previous)]);
+  requireCheck(g5WorkerSpkiDigest(workerKey) === g5WorkerSpkiDigest(sourceWorkerKey), 'worker_key_pin');
+  const custody = { environmentId: config.environmentId, scopeId: scopeKey(config.scope), workerKey,
+    identities: config.identities, journalHead: () => transitionJournalHead(config), requireClosed };
+  const connect = (url: URL) => postgresPool(url.href, 1, { connectionTimeoutMillis: 4_000 });
+  const provisionPool = connect(provision);
+  const appPool = connect(app);
+  const observer = connect(doctor);
+  try {
+    await check('app_login', () => requireG5AppLogin(appPool));
+    if (!proof) {
+      // Require the installed bundle's identities and scoped reader to be usable before measuring.
+      await readPilotReadiness(source.doctor, appPool, observer);
+      return { ...input, gates, baseline: await readTelegramBaseline(provisionPool, custody, previous.policyDigest) };
+    }
+
+    async function checkStagedCredentials() {
+      requireCheck((await readTelegramBundle(targetDir)).digest === input.bundleDigest
+        && canonicalDigest(await readTelegramProof(targetDir)) === canonicalDigest(proof), 'transition_bundle_changed');
+      const key = await check('owner_key_pin', () => withConnection(observer, sql => readG5OwnerKey(sql, config.environmentId)));
+      await check('owner_credential', async () => {
+        const owner = await verifiedIdentity(config, 'owner');
+        requireCheck(g5OwnerSpkiDigest(owner.key) === g5OwnerSpkiDigest(key), 'owner_credential');
+      });
+      await check('worker_credential', async () => {
+        const credential = await verifiedIdentity(config, 'worker');
+        const previousCredential = parseG5WorkerPublicKey(await readPilotSecret(previous.identities.worker.publicKeyFile));
+        requireCheck(g5WorkerSpkiDigest(credential.key) === g5WorkerSpkiDigest(previousCredential), 'worker_credential');
+      });
+    }
+    await checkStagedCredentials();
+    await transitionTelegramPolicy(provisionPool, custody, proof, { beforeCommit: async () => {
+      requireCheck(await activeDirectory() === sourceDir, 'transition_active_bundle');
+    } });
+    await afterCommit?.();
+    return await transitionTelegramPolicy(provisionPool, custody, proof, { activate: async () => {
+      await checkStagedCredentials();
+      if (await activeDirectory() === targetDir) return;
+      const staging = await mkdtemp(join(dirname(active), '.telegram-active-'));
+      try {
+        const next = join(staging, 'next');
+        await symlink(targetDir, next);
+        await requireClosed();
+        await rename(next, active);
+      } finally { await rm(staging, { recursive: true, force: true }); }
+    } });
+  } finally { await Promise.all([provisionPool.end(), appPool.end(), observer.end()]); }
+}
+
+async function doctorTelegramCheckpoint(configPath: string, config: PilotConfig, state: Awaited<ReturnType<typeof readPilotReadiness>>,
+  observer: ConnectionPool, productionUser: boolean) {
+  const active = dirname(configPath);
+  const directory = await activeTelegramDirectory(active);
+  const bundle = await readTelegramBundle(directory);
+  const proof = await readTelegramProof(directory);
+  const { claims } = proof;
+  requireCheck(claims.activePath === active, 'transition_active_bundle');
+  requireCheck(config.environmentId === claims.environmentId && config.policyDigest === claims.toPolicyDigest
+    && canonicalDigest(config) === canonicalDigest(bundle.doctor) && bundle.digest === claims.bundleDigest
+    && basename(configPath) === 'doctor.json', 'transition_bundle');
+  const requireClosed = closedTelegramGates(claims.gates.planning, claims.gates.telegram, productionUser);
+  await requireClosed();
+  return withConnection(observer, async sql => {
+    const receipt = await readTelegramTransitionReceipt(sql, proof);
+    const owner = await readG5OwnerKey(sql, config.environmentId);
+    const worker = await workerIssuer(config);
+    await requireG5WorkerKeyPin(sql, config.environmentId, worker);
+    const actual = {
+      scopeId: scopeKey(config.scope), ownerKeyDigest: g5OwnerSpkiDigest(owner), workerKeyDigest: g5WorkerSpkiDigest(worker),
+      migrationDigest: await transitionMigrationDigest(sql), receiptCount: state.receiptCount, journal: state.head,
+    };
+    requireCheck(canonicalDigest(actual) === canonicalDigest(claims.baseline), 'transition_baseline_drift');
+    await requireClosed();
+    requireCheck(await activeTelegramDirectory(active) === directory, 'transition_active_bundle');
+    return { receipt, baseline: actual };
+  });
+}
+
+export async function runPilotCli(args: string[], testInventoryPinPath?: string, afterTelegramCommit?: () => Promise<void>) {
   const loopbackReadback = args[0] === '--test-loopback-readback';
   if (loopbackReadback) args = args.slice(1);
   const [command, configPath] = args;
@@ -708,12 +915,24 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   const lengths: Readonly<Record<string, number>> = {
     commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, 'route-change': 3, ...dispatchLengths,
   };
-  const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
-  requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy) && configPath, 'usage');
   const account = userInfo();
   const productionUser = account.username === 'gogo-runtime';
+  if (!loopbackReadback && (command === 'transition-telegram-policy' || command === 'telegram-transition-baseline')) {
+    requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
+    return check('transition_failed', async () => {
+      try { return await runTelegramTransition(args, productionUser, testInventoryPinPath ? afterTelegramCommit : undefined); }
+      catch (error) {
+        if (error instanceof DeploymentTransitionDenied) throw new PilotFailure(error.message);
+        throw error;
+      }
+    });
+  }
+  const telegramDoctor = command === 'doctor' && args.length === 3 && args[2] === '--telegram-checkpoint';
+  const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
+  requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy || telegramDoctor) && configPath, 'usage');
   if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
   else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
+  if (telegramDoctor) await activeTelegramDirectory(dirname(configPath));
   const config = await check('config', async () => configSchema.parse(JSON.parse((await readPilotSecret(configPath)).toString())));
   if (process.env.G5_PILOT_WINDOW !== undefined && Object.hasOwn(dispatchLengths, command)) {
     assertPilotWindowHint(config.dispatch?.runId, process.env.G5_PILOT_WINDOW);
@@ -750,34 +969,17 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
         RolePolicySchema.parse(JSON.parse((await readPilotSecret(args[2]!)).toString())));
       const proof = await check('transition_proof', async () =>
         SignedDeploymentTransitionSchema.parse(JSON.parse((await readPilotSecret(args[3]!)).toString())));
-      const releaseSha = await check('transition_release', () => {
-        const cwd = fileURLToPath(new URL('..', import.meta.url));
-        const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
-          GIT_OPTIONAL_LOCKS: '0' };
-        // TA mounts the measured checkout read-only under supervisor ownership.
-        const fixtureOptions = !productionUser && testInventoryPinPath !== undefined
-          ? ['-c', 'safe.directory=' + resolve(cwd)] : [];
-        const git = (...parameters: string[]) => execFileSync('/usr/bin/git', [...fixtureOptions, ...parameters], {
-          cwd, env, encoding: 'utf8', timeout: 3_000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-        }).trim();
-        requireCheck(!productionUser || git('status', '--porcelain', '--untracked-files=no') === '', 'transition_release');
-        return Promise.resolve(git('rev-parse', '--verify', 'HEAD'));
-      });
+      const releaseSha = await pilotReleaseSha(productionUser);
       requireCheck(proof.claims.releaseSha === releaseSha, 'transition_release');
       const runId = config.dispatch?.runId;
       requireCheck(runId, 'transition_run');
       const workerKey = await check('worker_key_pin', () => workerIssuer(config));
       await check('app_login', () => requireG5AppLogin(pool(appUrl.href)));
-      const journalHead = async () => {
-        const journal = await journalFor(config);
-        requireCheck(await custodyPresent(config), 'signed_witness');
-        return journal.head();
-      };
       try {
         return await transitionDeployment(pool(provisionUrl.href), {
           environmentId: config.environmentId, path: pilotPlanPath(config, runId), runId,
           releaseSha, sourcePolicy, targetPolicy: config.rolePolicy, identities: config.identities,
-          workerKey, journalHead,
+          workerKey, journalHead: () => transitionJournalHead(config),
         }, proof);
       } catch (error) {
         throw new PilotFailure(error instanceof DeploymentTransitionDenied ? error.message : 'transition_failed');
@@ -792,9 +994,17 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
     }
     const app = pool(appUrl.href, command === 'prepare' ? 3 : command === 'doctor' || command === 'commission' ? 1 : 2);
     if (command === 'doctor') {
-      const readiness = await readPilotReadiness(config, app, pool(doctorUrl.href));
+      const observer = pool(doctorUrl.href);
+      const readiness = await readPilotReadiness(config, app, observer);
+      const checkpoint = telegramDoctor ? await check('transition_checkpoint', async () => {
+        try { return await doctorTelegramCheckpoint(configPath, config, readiness, observer, productionUser); }
+        catch (error) {
+          if (error instanceof DeploymentTransitionDenied) throw new PilotFailure(error.message);
+          throw error;
+        }
+      }) : undefined;
       const temporal = await readTemporal(config.temporal, pool, readPilotSecret, check);
-      return { ...readiness, temporal };
+      return { ...readiness, temporal, ...(checkpoint && { checkpoint }) };
     }
     if (command !== 'commission') {
       const observer = pool(doctorUrl.href);
@@ -907,7 +1117,8 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
           GRANT SELECT (singleton, is_open, watermark, head, pending, restore_required, brain_inventory_proof_id,
             registry_incarnation) ON v2.recovery_gate TO g5_doctor;
           GRANT SELECT (singleton, environment_id, spki_digest, spki) ON v2.g5_owner_key_pin TO g5_doctor;
-          GRANT SELECT (singleton, environment_id, spki_digest) ON v2.g5_worker_key_pin TO g5_doctor, g5_exec_app
+          GRANT SELECT (singleton, environment_id, spki_digest) ON v2.g5_worker_key_pin TO g5_doctor, g5_exec_app;
+          GRANT SELECT ON v2.deployment, v2.deployment_transition_receipts TO g5_doctor
         `)));
         await check('app_login', () => requireG5AppLogin(app));
         await check('recovery_commission', async () => {
@@ -924,9 +1135,9 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string)
   } finally { await Promise.all(pools.map(connection => connection.end())); }
 }
 
-export async function pilotMain(args: string[], testInventoryPinPath?: string) {
+export async function pilotMain(args: string[], testInventoryPinPath?: string, afterTelegramCommit?: () => Promise<void>) {
   try {
-    const result = await runPilotCli(args, testInventoryPinPath);
+    const result = await runPilotCli(args, testInventoryPinPath, afterTelegramCommit);
     process.stdout.write(JSON.stringify(result) + '\n');
     if ('status' in result && result.status === 'denied') process.exitCode = 1;
   }

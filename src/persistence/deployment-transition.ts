@@ -1,14 +1,16 @@
 import { verify, type KeyObject } from 'node:crypto';
 import { z } from 'zod';
-import { deploymentTransitionBytes, type SignedDeploymentTransition } from '../contracts/deployment-transition.ts';
+import { deploymentTransitionBytes, TelegramTransitionBaselineSchema,
+  type SignedDeploymentTransition, type SignedTelegramTransition } from '../contracts/deployment-transition.ts';
 import { canonicalDigest, planBytes, sha256 } from '../contracts/digests.ts';
+import { pilotRolePolicy } from '../contracts/g5-pilot-policy.ts';
 import { EventSchema, GoalSchema, PlanVersionSchema } from '../contracts/domain.ts';
 import { OPERATION_REGISTRY, OperationSchema, rolePolicyDigest, type RolePolicy } from '../contracts/policy.ts';
 import { sameGoal, samePlan, sameSubject, type GoalPath, type Subject } from '../contracts/scope.ts';
 import { opaqueWorkflowId } from '../temporal/wire.ts';
 import { latestPlanDecision, pilotRequestNamespace, runRenewalRoots, workflowKey } from './commands.ts';
-import { readG5OwnerKey, requireG5WorkerKeyPin } from './g5-owner-key.ts';
-import { type ConnectionPool, type Sql, scopeKey, transaction, withConnection } from './postgres.ts';
+import { g5OwnerSpkiDigest, g5WorkerSpkiDigest, readG5OwnerKey, requireG5WorkerKeyPin } from './g5-owner-key.ts';
+import { type ConnectionPool, type Sql, checkDefaultMigrationHistory, scopeKey, transaction, withConnection } from './postgres.ts';
 
 export class DeploymentTransitionDenied extends Error {}
 
@@ -63,6 +65,18 @@ type TransitionBaseline = {
   journalHead: () => Promise<{ sequence: number; hash: string }>;
 };
 
+async function checkTransitionIdentities(sql: Sql, scope: string, identities: TransitionBaseline['identities']) {
+  for (const [name, channel, role] of [['owner', 'cli', 'owner'], ['worker', 'worker', 'service']] as const) {
+    const { subject, epoch, externalId } = identities[name];
+    const identity = await sql.query(`SELECT 1 FROM v2.memberships m JOIN v2.identity_bindings i
+      USING (scope_id,principal_id,actor_id,epoch)
+      WHERE (m.scope_id,m.principal_id,m.actor_id,m.epoch,m.role,i.channel,i.external_digest)=($1,$2,$3,$4,$5,$6,$7)
+        AND m.active AND i.active AND i.named_by IS NULL`,
+    [scope, subject.principalId, subject.actorId, epoch, role, channel, sha256(externalId)]);
+    requireTransition(identity.rows.length === 1, 'transition_identity_binding');
+  }
+}
+
 async function checkGoalBaseline(sql: Sql, baseline: TransitionBaseline, { claims }: SignedDeploymentTransition) {
   await sql.query('SELECT v2.freeze_deployment_transition_baseline()');
   const { rows } = await sql.query(`SELECT g.scope_id,g.goal_id,g.body,h.plan_id,h.workflow_phase,h.workflow_key,
@@ -86,15 +100,9 @@ async function checkGoalBaseline(sql: Sql, baseline: TransitionBaseline, { claim
     && !row.workflow_terminal_pending && !row.workflow_needs_reconciliation && !row.intake_digest,
     'transition_goal_baseline');
 
-  for (const [name, channel, role] of [['owner', 'cli', 'owner'], ['worker', 'worker', 'service']] as const) {
-    const { subject, epoch, externalId } = baseline.identities[name];
-    const identity = await sql.query(`SELECT 1 FROM v2.memberships m JOIN v2.identity_bindings i
-      USING (scope_id,principal_id,actor_id,epoch)
-      WHERE (m.scope_id,m.principal_id,m.actor_id,m.epoch,m.role,i.channel,i.external_digest)=($1,$2,$3,$4,$5,$6,$7)
-        AND m.active AND i.active AND i.named_by IS NULL`,
-    [scope, subject.principalId, subject.actorId, epoch, role, channel, sha256(externalId)]);
-    requireTransition(epoch === Number(row.scope_epoch) && identity.rows.length === 1, 'transition_identity_binding');
-  }
+  requireTransition(Object.values(baseline.identities).every(identity => identity.epoch === Number(row.scope_epoch)),
+    'transition_identity_binding');
+  await checkTransitionIdentities(sql, scope, baseline.identities);
 
   const keys = [scope, path.goalId];
   const { rows: bindings } = await sql.query(`SELECT environment_id,request_namespace,request_id,create_command_id
@@ -148,6 +156,37 @@ async function checkGoalBaseline(sql: Sql, baseline: TransitionBaseline, { claim
   }
 }
 
+type TransitionCustody = Pick<TransitionBaseline, 'environmentId' | 'workerKey' | 'journalHead'>;
+
+async function lockTransition(sql: Sql, custody: TransitionCustody) {
+  await sql.query('SET LOCAL ROLE v2_provision');
+  const { rows: [gate] } = await sql.query('SELECT * FROM v2.lock_deployment_transition_gate()');
+  const head = await custody.journalHead();
+  requireTransition(gate?.is_open && !gate.pending && !gate.restore_required && gate.proof
+    && Number(gate.watermark) === head.sequence && gate.head === head.hash, 'transition_recovery_gate');
+  const key = await readG5OwnerKey(sql, custody.environmentId);
+  await requireG5WorkerKeyPin(sql, custody.environmentId, custody.workerKey);
+  return { key, head };
+}
+
+async function commitTransition(sql: Sql, claims: SignedDeploymentTransition['claims'] | SignedTelegramTransition['claims'],
+  receiptId: string) {
+  const digests = [claims.fromPolicyDigest, claims.toPolicyDigest];
+  const updated = await sql.query(`UPDATE v2.deployment SET policy_digest=$3
+    WHERE singleton AND environment_id=$1 AND policy_digest=$2`, [claims.environmentId, ...digests]);
+  requireTransition(updated.rowCount === 1, 'transition_deployment_binding');
+  const committed = await sql.query(`INSERT INTO v2.deployment_transition_receipts
+    (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,$2,$3,$4,$5)
+    RETURNING ${receiptColumns}`, [claims.environmentId, claims.nonce, receiptId, ...digests]);
+  return receiptSchema.parse(committed.rows[0]);
+}
+
+async function transitionReceipt(sql: Sql, claims: SignedDeploymentTransition['claims'] | SignedTelegramTransition['claims']) {
+  const { rows: [row] } = await sql.query(`SELECT ${receiptColumns} FROM v2.deployment_transition_receipts
+    WHERE (environment_id,nonce)=($1,$2)`, [claims.environmentId, claims.nonce]);
+  return row === undefined ? undefined : receiptSchema.parse(row);
+}
+
 export async function transitionDeployment(pool: ConnectionPool, baseline: TransitionBaseline, proof: SignedDeploymentTransition) {
   const { claims, signature } = proof;
   const bytes = deploymentTransitionBytes(claims);
@@ -160,34 +199,115 @@ export async function transitionDeployment(pool: ConnectionPool, baseline: Trans
   requireDeploymentPolicyDelta(baseline.sourcePolicy, baseline.targetPolicy);
 
   return withConnection(pool, client => transaction(client, async sql => {
-    await sql.query('SET LOCAL ROLE v2_provision');
-    const { rows: [gate] } = await sql.query('SELECT * FROM v2.lock_deployment_transition_gate()');
-    const head = await baseline.journalHead();
-    requireTransition(gate?.is_open && !gate.pending && !gate.restore_required && gate.proof
-      && Number(gate.watermark) === head.sequence && gate.head === head.hash, 'transition_recovery_gate');
-    const key = await readG5OwnerKey(sql, claims.environmentId);
-    await requireG5WorkerKeyPin(sql, claims.environmentId, baseline.workerKey);
+    const { key } = await lockTransition(sql, baseline);
     requireTransition(verify(null, bytes, key, Buffer.from(signature, 'base64url')), 'transition_owner_signature');
 
-    const nonceKey = [claims.environmentId, claims.nonce];
-    const saved = await sql.query(`SELECT ${receiptColumns} FROM v2.deployment_transition_receipts
-      WHERE (environment_id,nonce)=($1,$2)`, nonceKey);
-    if (saved.rows.length) {
-      requireTransition(saved.rows[0]?.receiptId === receiptId, 'transition_nonce_conflict');
-      return receiptSchema.parse(saved.rows[0]);
+    const saved = await transitionReceipt(sql, claims);
+    if (saved) {
+      requireTransition(saved.receiptId === receiptId, 'transition_nonce_conflict');
+      return saved;
     }
     requireTransition(Date.parse(claims.expiresAt) > Date.now(), 'transition_expired');
     const { rows: [deployment] } = await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton');
     requireTransition(deployment?.environment_id === claims.environmentId
       && deployment.policy_digest === claims.fromPolicyDigest, 'transition_deployment_binding');
     await checkGoalBaseline(sql, baseline, proof);
-    const digests = [claims.fromPolicyDigest, claims.toPolicyDigest];
-    const updated = await sql.query(`UPDATE v2.deployment SET policy_digest=$3
-      WHERE singleton AND environment_id=$1 AND policy_digest=$2`, [claims.environmentId, ...digests]);
-    requireTransition(updated.rowCount === 1, 'transition_deployment_binding');
-    const committed = await sql.query(`INSERT INTO v2.deployment_transition_receipts
-      (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,$2,$3,$4,$5)
-      RETURNING ${receiptColumns}`, [...nonceKey, receiptId, ...digests]);
-    return receiptSchema.parse(committed.rows[0]);
+    return commitTransition(sql, claims, receiptId);
   }));
+}
+
+export function requireTelegramPolicyPair(source: RolePolicy, target: RolePolicy) {
+  requireTransition(rolePolicyDigest(source) === rolePolicyDigest(pilotRolePolicy())
+    && rolePolicyDigest(target) === rolePolicyDigest(pilotRolePolicy('telegram-v3')), 'transition_policy_delta');
+}
+
+type TelegramCustody = TransitionCustody & {
+  scopeId: string; identities: TransitionBaseline['identities']; requireClosed: () => Promise<void>;
+};
+
+export async function transitionMigrationDigest(sql: Sql) {
+  await checkDefaultMigrationHistory(sql, true);
+  return canonicalDigest((await sql.query('SELECT ordinal, name, digest FROM public.v2_migration_history ORDER BY ordinal')).rows);
+}
+
+async function telegramBaseline(sql: Sql, custody: TelegramCustody, { key, head }: Awaited<ReturnType<typeof lockTransition>>) {
+  await sql.query('SELECT v2.freeze_telegram_transition_baseline()');
+  await checkTransitionIdentities(sql, custody.scopeId, custody.identities);
+  const { rows: [row] } = await sql.query('SELECT * FROM v2.telegram_transition_checkpoint($1,$2)',
+    [custody.environmentId, custody.scopeId]);
+  requireTransition(row?.drained === true, 'transition_lanes_active');
+  return TelegramTransitionBaselineSchema.parse({
+    scopeId: custody.scopeId, ownerKeyDigest: g5OwnerSpkiDigest(key), workerKeyDigest: g5WorkerSpkiDigest(custody.workerKey),
+    migrationDigest: await transitionMigrationDigest(sql), receiptCount: row.receipt_count, journal: head,
+  });
+}
+
+async function withTelegramCheckpoint<T>(pool: ConnectionPool, custody: TelegramCustody,
+  work: (sql: Sql, locked: Awaited<ReturnType<typeof lockTransition>>) => Promise<T>) {
+  return withConnection(pool, client => transaction(client, async sql => {
+    await sql.query('SELECT pg_advisory_xact_lock(171, 1)');
+    const locked = await lockTransition(sql, custody);
+    await custody.requireClosed();
+    return work(sql, locked);
+  }));
+}
+
+async function requireTelegramDeployment(sql: Sql, environmentId: string, policyDigest: string) {
+  const { rows: [deployment] } = await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton');
+  requireTransition(deployment?.environment_id === environmentId
+    && deployment.policy_digest === policyDigest, 'transition_deployment_binding');
+}
+
+export function readTelegramBaseline(pool: ConnectionPool, custody: TelegramCustody, policyDigest: string) {
+  return withTelegramCheckpoint(pool, custody, async (sql, locked) => {
+    await requireTelegramDeployment(sql, custody.environmentId, policyDigest);
+    return telegramBaseline(sql, custody, locked);
+  });
+}
+
+async function requireTelegramReceipt(sql: Sql, proof: SignedTelegramTransition) {
+  const { claims } = proof;
+  const saved = await transitionReceipt(sql, claims);
+  requireTransition(saved?.receiptId === sha256(deploymentTransitionBytes(claims))
+    && saved.fromPolicyDigest === claims.fromPolicyDigest
+    && saved.toPolicyDigest === claims.toPolicyDigest, 'transition_receipt');
+  await requireTelegramDeployment(sql, claims.environmentId, claims.toPolicyDigest);
+  return saved;
+}
+
+export function verifyTelegramTransitionSignature(proof: SignedTelegramTransition, key: KeyObject) {
+  requireTransition(verify(null, deploymentTransitionBytes(proof.claims), key,
+    Buffer.from(proof.signature, 'base64url')), 'transition_owner_signature');
+}
+
+export async function readTelegramTransitionReceipt(sql: Sql, proof: SignedTelegramTransition) {
+  verifyTelegramTransitionSignature(proof, await readG5OwnerKey(sql, proof.claims.environmentId));
+  return requireTelegramReceipt(sql, proof);
+}
+
+export function transitionTelegramPolicy(pool: ConnectionPool, custody: TelegramCustody, proof: SignedTelegramTransition,
+  effects: { beforeCommit: () => Promise<void> } | { activate: () => Promise<void> }) {
+  const activate = 'activate' in effects ? effects.activate : undefined;
+  const { claims } = proof;
+  requireTransition(claims.environmentId === custody.environmentId && claims.baseline.scopeId === custody.scopeId,
+    'transition_environment_scope');
+  return withTelegramCheckpoint(pool, custody, async (sql, locked) => {
+    verifyTelegramTransitionSignature(proof, locked.key);
+    const existing = await transitionReceipt(sql, claims);
+    const saved = existing || activate ? await requireTelegramReceipt(sql, proof) : undefined;
+    if (!saved) {
+      requireTransition(Date.parse(claims.expiresAt) > Date.now(), 'transition_expired');
+      await requireTelegramDeployment(sql, claims.environmentId, claims.fromPolicyDigest);
+    }
+    const baseline = await telegramBaseline(sql, custody, locked);
+    requireTransition(canonicalDigest(baseline) === canonicalDigest(claims.baseline), 'transition_baseline_drift');
+    await custody.requireClosed();
+    if (saved) {
+      await activate?.();
+      return saved;
+    }
+    if ('beforeCommit' in effects) await effects.beforeCommit();
+    await custody.requireClosed();
+    return commitTransition(sql, claims, sha256(deploymentTransitionBytes(claims)));
+  });
 }

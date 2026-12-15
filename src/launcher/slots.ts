@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest, id } from '../contracts/scope.ts';
 import type { ReasoningProvider as Provider } from '../reasoning/routes.ts';
@@ -14,6 +14,7 @@ export class ProviderSlots {
   readonly #db: DatabaseSync;
 
   constructor(file: string) {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     this.#db = new DatabaseSync(file);
     this.#db.exec(`
       PRAGMA busy_timeout=3000;

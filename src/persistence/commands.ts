@@ -181,6 +181,12 @@ export type CommandAuthority = {
   resolveHandoffReassignment?: ResolveHandoffReassignment;
   reconcileAdmission?(context: TenantContext, path: GoalPath, live: PlanAuthority): Promise<boolean>;
   verifyLifecycleCompletion?(context: TenantContext, path: GoalPath): Promise<boolean>;
+  resolvePreplanCloseGrant?: (context: TenantContext, command: Extract<Command, { kind: 'goal_control' }>,
+    transaction: { sql: Sql; original: PolicyRequest['grant']; replay: boolean }) => Promise<{
+    grant: NonNullable<PolicyRequest['grant']>; cancelGuardDone?: true;
+  } | undefined>;
+  authorizePreplanCancel?(context: TenantContext, path: GoalPath,
+    control: Extract<OwnerControl, { kind: 'cancel' }>, transaction: { sql: Sql; commandId: string }): Promise<boolean>;
   reconcileLifecycle?(context: TenantContext, path: GoalPath, control: Extract<OwnerControl, {
     kind: 'resume' | 'resume_blocked' | 'finish_cancel' | 'complete' | 'abandon'
   }>, transaction: { sql: Sql; commandId: string }): Promise<boolean>;
@@ -213,6 +219,7 @@ export const HeadSchema = z.object({
   workflow_sequence: z.coerce.number().pipe(revision).default(0), workflow_token: digest.nullish(),
   workflow_fenced: z.boolean().default(false),
   intake_digest: digest.nullish(),
+  preplan_close_digest: digest.nullish(),
   workflow_block: WorkflowBlockSchema.nullish(),
   recovery_generation: z.coerce.number().pipe(revision).default(0),
   recovery_readback: z.uuid().nullish(),
@@ -238,6 +245,7 @@ async function withArtifactPurpose(sql: Sql, purpose: string, work: () => Promis
 }
 
 type PreparedCommand = {
+  preplanCancelGuardDone?: true;
   responseTicket?: () => Promise<ReviewTicket>;
   decision?: { live: PlanAuthority; decision: DecisionAuthority };
   replan?: { plan: PlanVersion; evidence: ReplanEvidence } | undefined;
@@ -269,11 +277,11 @@ export async function lockGoal(sql: Sql, path: GoalPath, read: 'projection' | 'm
   return await findGoalHead(sql, path, read) ?? deny('goal_unavailable');
 }
 
-export async function readGoalHead(sql: Sql, path: GoalPath, environmentId: string) {
+export async function readGoalHead(sql: Sql, path: GoalPath, environmentId: string, read: 'projection' | 'metadata' = 'metadata') {
   const { rows } = await sql.query(`SELECT h.* FROM v2.goal_heads h JOIN v2.goals g USING (scope_id,goal_id)
     WHERE (h.scope_id,h.goal_id)=($1,$2) AND g.body->>'environmentId'=$3`, [...goalKey(path), environmentId]);
   if (rows.length !== 1) return deny('goal_unavailable');
-  const head = HeadSchema.parse({ ...rows[0], workflow_wait: null });
+  const head = HeadSchema.parse(read === 'metadata' ? { ...rows[0], workflow_wait: null } : rows[0]);
   if (head.workflow_key && head.workflow_key !== workflowKey(environmentId, path)) return deny('workflow_identity_mismatch');
   return head;
 }
@@ -339,6 +347,7 @@ export async function assertControlGrant(sql: Sql, grant: Grant | undefined,
 
 export async function controlGrantCurrent(sql: Sql, grant: Grant, approvalTarget?: { path: PlanPath; taskId: string | null }) {
   const { capability, grantee, grantId, revokeEpoch, revision, policyVersion } = grant;
+  if (grantId.startsWith('g5-preplan-close-')) return false;
   const result = await sql.query('SELECT v2.control_grant($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS allowed', [
     scopeKey(capability.resource.scope), grantId, revision, revokeEpoch, grantee.actorId, grantee.principalId,
     capability.resource.kind, capability.resource.resourceId, capability.action, capability.purpose,
@@ -362,11 +371,14 @@ async function renewalDecision(sql: Sql, context: TenantContext, path: GoalPath,
       || approval.planDigest !== planDigest(plan) || approval.planRevision !== plan.revision
       || approval.grantSnapshotDigest !== plan.grantSnapshotDigest
       || approval.effectiveConfigDigest !== plan.effectiveConfigDigest) return deny('renewal_binding');
-  const roots = [{ kind: 'approval', ref: approval.authorization }, ...plan.tasks.flatMap(task => task.allowedActions
+  return { plan, owner, approval, roots: runRenewalRoots(plan, approval) };
+}
+
+export function runRenewalRoots(plan: PlanVersion, approval: Approval) {
+  return [{ kind: 'approval', ref: approval.authorization }, ...plan.tasks.flatMap(task => task.allowedActions
     .filter(({ capability: c }) => c.purpose === 'execution'
       && ((c.resource.kind === 'agent' && c.action === 'use') || (c.resource.kind === 'repository' && c.action === 'dispatch')))
     .map(({ capability, grant }) => ({ kind: capability.resource.kind, ref: grant })))];
-  return { plan, owner, approval, roots };
 }
 
 async function renewalRequestRevision(sql: Sql, environmentId: string, path: GoalPath) {
@@ -482,10 +494,15 @@ export async function runConfirmation(sql: Sql, approval: Approval) {
 }
 
 export class Commands {
+  constructor(broker: ConnectionBroker, policy: IngressPolicy, intake: undefined,
+    authority: CommandAuthority & Required<Pick<CommandAuthority, 'authorizePreplanCancel' | 'reconcileLifecycle'>>);
+  constructor(broker: ConnectionBroker, policy: IngressPolicy, intake: GoalArtifactIntake, authority?: CommandAuthority,
+    verifiedAnswerBroker?: ConnectionBroker);
   constructor(private readonly broker: ConnectionBroker, private readonly policy: IngressPolicy,
-    private readonly intake: GoalArtifactIntake, private readonly authority?: CommandAuthority,
+    private readonly intake: GoalArtifactIntake | undefined, private readonly authority?: CommandAuthority,
     private readonly verifiedAnswerBroker?: ConnectionBroker) {
-    if (typeof intake?.resolve !== 'function' || typeof intake.pool?.connect !== 'function' || typeof intake.encryption?.seal !== 'function') {
+    if (!(intake === undefined && authority?.authorizePreplanCancel)
+        && (typeof intake?.resolve !== 'function' || typeof intake.pool?.connect !== 'function' || typeof intake.encryption?.seal !== 'function')) {
       throw new Error('goal_artifact_intake_required');
     }
   }
@@ -781,7 +798,7 @@ export class Commands {
       const saved = bound ?? savedCreate.parse((await sql.query(`SELECT goal_id, request_hash, body FROM v2.inbox
         WHERE (scope_id,goal_id)=($1,$2) AND body->>'sequence'='1'`, [...goalKey(path)])).rows[0]);
       if (!sameGoal(saved.body.path, path)) return deny('goal_unavailable');
-      await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning');
+      await this.#authorizeRequestReceipt(sql, context, goal, saved, 'planning', true);
       if (!bound) await saveInitialRequest(sql, key, saved.body, businessDigest(goal.objective));
       const head = await lockGoal(sql, saved.body.path, 'metadata');
       const intake = head.intake_digest && !await requestGoalClosed(sql, saved.body.path, head)
@@ -830,12 +847,13 @@ export class Commands {
     });
   }
 
-  async #authorizeRequestReceipt(sql: Sql, context: TenantContext, goal: Goal, saved: z.infer<typeof savedCreate>, purpose: string) {
+  async #authorizeRequestReceipt(sql: Sql, context: TenantContext, goal: Goal, saved: z.infer<typeof savedCreate>, purpose: string,
+    legacyPilotBind = false) {
     const { body: event, request_hash: requestHash } = saved;
     await this.#authorizeCommand(sql, context, {
       kind: 'create_goal', path: event.path, goal, expectedRevision: 0, commandId: event.commandId,
       eventId: event.eventId, correlationId: event.correlationId,
-    }, purpose, undefined, undefined, false, event, requestHash);
+    }, purpose, undefined, undefined, false, event, requestHash, undefined, undefined, legacyPilotBind);
   }
 
   async executeTelegramReview(context: TenantContext, input: unknown, update: TelegramPollUpdate, environmentId?: string) {
@@ -880,7 +898,8 @@ export class Commands {
   }
 
   async #resolveIntake(context: TenantContext, goal: Goal): Promise<ResolvedGoalIntake> {
-    const artifacts = await transactionIO(() => this.intake.resolve(context, goal));
+    const intake = this.intake ?? deny('goal_artifact_intake_required');
+    const artifacts = await transactionIO(() => intake.resolve(context, goal));
     // The reference authenticates bytes at seal time. Pin every binding and its lineage across retries.
     const manifest = canonicalDigest(artifacts.map(artifact => canonicalDigest('bytes' in artifact
       ? { evidence: artifact.evidence, origin: artifact.origin, keyId: artifact.keyId,
@@ -891,7 +910,7 @@ export class Commands {
 
   async #finishIntake(context: TenantContext, target: GoalPath, { artifacts, manifest }: ResolvedGoalIntake) {
     if (!artifacts.length) return;
-    const intake = this.intake;
+    const intake = this.intake ?? deny('goal_artifact_intake_required');
     for (const artifact of artifacts) {
       if ('bytes' in artifact) {
         await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
@@ -914,13 +933,17 @@ export class Commands {
   #runCommand(context: TenantContext, command: IngressCommand, proof?: OrderedProof, environmentId?: string, stageIntake?: StageIntake, telegramUpdate?: TelegramPollUpdate) {
     const operation = commandOperation(command);
     const purpose = operationRegistry.get(operation ?? '')?.purposes[0] ?? 'access-control';
-    return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }) },
+    const preplanCloseIssuance = command.kind === 'goal_control' && command.control.kind === 'cancel'
+      && Boolean(this.authority?.resolvePreplanCloseGrant);
+    return this.#commandBroker(context, command).run(context, { purpose, action: 'read', ...(proof && { order: proof }),
+      ...(preplanCloseIssuance && { preplanCloseIssuance: true }) },
       sql => this.#execute(sql, context, command, proof, false, purpose, environmentId, stageIntake, telegramUpdate));
   }
 
   async #authorizeCommand(sql: Sql, context: TenantContext, command: IngressCommand, purpose: string,
     head: z.infer<typeof HeadSchema> | undefined, proof: OrderedProof | undefined, finishingReasoning: boolean,
-    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate, checkCommandId?: () => Promise<void>) {
+    replay: Event | undefined, requestHash: string, telegramUpdate?: TelegramPollUpdate, checkCommandId?: () => Promise<void>,
+    legacyPilotBind = false) {
     const { path, expectedRevision, correlationId } = command;
     const prepared: PreparedCommand = {};
     const answer = command.kind === 'goal_control' && command.control.kind === 'answer' ? command.control : undefined;
@@ -973,9 +996,18 @@ export class Commands {
     }
     const request = await ingressRequest(this.policy, context, operation, resource, purpose,
       { expectedRevision, correlationId, ...(approval && { approval }) });
+    if (head && command.kind === 'goal_control' && this.authority?.resolvePreplanCloseGrant) {
+      const resolved = await transactionIO(() => this.authority!.resolvePreplanCloseGrant!(context, command,
+        { sql, original: request.grant, replay: Boolean(replay) }));
+      if (resolved) {
+        request.grant = resolved.grant;
+        if (resolved.cancelGuardDone) prepared.preplanCancelGuardDone = true;
+      }
+    }
     let staleTicket: DomainDenial | undefined;
     await this.policy.gate.authorizeIn(sql, context, request, { kind: 'command', goalId: path.goalId, commandId: command.commandId }, {
-      ...(replay && { commandReplay: { requestHash } }),
+      ...(request.grant?.grantId.startsWith('g5-preplan-close-') && { commandRequestHash: requestHash }),
+      ...(replay && { commandReplay: { requestHash, legacyPilotBind } }),
       ...(checkCommandId && { beforeCommandReceipt: checkCommandId }),
       recheck: async (_, decision) => {
         if (command.kind === 'answer_plan_question') return false;
@@ -1218,6 +1250,11 @@ export class Commands {
       head = await lockGoal(sql, command.path);
     }
     if (!head) return deny('goal_unavailable');
+    if (head.preplan_close_digest && command.kind !== 'workflow_block'
+        && !(command.kind === 'goal_control' && command.control.kind === 'finish_cancel'
+          && this.authority?.authorizePreplanCancel && command.correlationId === head.preplan_close_digest)) {
+      return deny('goal_terminal');
+    }
     const cancellingIntake = Boolean(head.intake_digest) && command.kind === 'goal_control' && command.control.kind === 'cancel';
     if (head.intake_digest && !cancellingIntake) return deny('incomplete_goal_intake');
     if (context.channel === 'gogo_telegram' && command.kind === 'goal_control' && command.control.kind === 'answer') return deny('owner_review_required');
@@ -1699,6 +1736,10 @@ export class Commands {
             || (control.kind === 'reasoned' ? !finishingReasoning : !currentOrder(head, proof)))) {
           return deny('workflow_order_required');
         }
+        if (control.kind === 'cancel' && this.authority?.authorizePreplanCancel && !prepared?.preplanCancelGuardDone
+            && !await transactionIO(() => this.authority!.authorizePreplanCancel!(context, command.path, control,
+              { sql, commandId: command.commandId }))) return deny('preplan_cancel_unavailable');
+        if (control.kind === 'start_reasoning' && await requestGoalClosed(sql, command.path, head)) return deny('goal_terminal');
         if ((control.kind === 'start_reasoning' || control.kind === 'start_approved_reasoning')
             && await replanEscalated(sql, command.path)) return deny('replan_budget_exhausted');
         if (control.kind === 'resume_blocked') {

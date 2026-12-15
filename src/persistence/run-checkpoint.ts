@@ -78,6 +78,13 @@ function invalid(): never {
   return deny('run_checkpoint_source_mismatch');
 }
 
+function checkpointRow(source: Source, raw: unknown) {
+  const row = sourceRow.parse(raw);
+  // An unclosed Goal retains its pre-0084 V1 checkpoint digest.
+  if (source === 'goal_heads' && row.preplan_close_digest === null) delete row.preplan_close_digest;
+  return row;
+}
+
 function parseReceipt(input: unknown): Receipt {
   const version = z.object({ manifest: z.object({ schemaVersion: z.number() }) }).safeParse(input).data;
   if (version && version.manifest.schemaVersion !== 1) return deny('run_checkpoint_version_unsupported');
@@ -144,7 +151,7 @@ async function readSources(sql: Sql, path: GoalPath, environmentId: string, alia
   const buckets = new Map<Source, z.infer<typeof sourceRow>[]>();
   for (const raw of [{ source: 'goals', row: owners[0]?.row }, ...rows]) {
     const source = reference.shape.source.parse(raw.source);
-    const row = sourceRow.parse(raw.row);
+    const row = checkpointRow(source, raw.row);
     if (source === 'pilot_planner_turns' || source === 'pilot_critic_turns') {
       // Keep the V1 reference and digest of legacy turns stable across the additive migration.
       if (row.attempt == null) {
@@ -466,13 +473,15 @@ export async function checkClaimCheckpoint(sql: Sql, path: TaskPath, checkpointD
     UNION ALL SELECT 'request_revisions',to_jsonb(t) FROM v2.request_revisions t JOIN binding b
       USING (scope_id,environment_id,request_namespace,request_id)`,
   [...keys, path.planId, predecessor.approvalId, predecessor.requestId, environmentId, pilotRequestNamespace]);
+  // A replanned Goal pins every plan version. The claim resumes on its own plan, whose digest is pinned above.
   const relevant = manifest.refs.filter(ref => resumeSources.some(source => source === ref.source)
+    && (ref.source !== 'plan_versions' || ref.key[0] === path.planId)
     && (ref.source !== 'approvals' || ref.key[0] === predecessor.approvalId)
     && (ref.source !== 'scheduler_claims' || ref.key[0] === predecessor.requestId));
   if (rows.length !== relevant.length || Math.max(1, rows.filter(row => row.source === 'request_revisions').length) !== manifest.requestRevision) return null;
   const verified = rows.map(raw => {
     const source = reference.shape.source.parse(raw.source);
-    const value = sourceRow.parse(raw.row);
+    const value = checkpointRow(source, raw.row);
     const key = sources[source].map(column => String(keyPart.parse(value[column])));
     return canonicalDigest({ scope: path.scope, version: 1, source, key, digest: canonicalDigest(value),
       provenance: canonicalDigest({ environmentId, goalPath, source, key }) });

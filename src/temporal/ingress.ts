@@ -20,6 +20,7 @@ import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
 import { ensureEnvelope, opaqueWorkflowId, project, workflowQueues } from './wire.ts';
 import { allowsWorkflowDispatch, REDRIVE_SIGNAL, STATE_QUERY, WAKE_SIGNAL, WORKFLOW_TYPE } from './workflows/protocol.ts';
+import type { Snapshot } from './workflows/protocol.ts';
 import { snapshotSchema } from './workflows/schema.ts';
 
 const visibilityRunSchema = z.object({ workflowId: z.string().min(1), runId: z.uuid() });
@@ -208,18 +209,27 @@ export class GoalIngress {
     const bound = await bindGoal(this.broker, context, path, this.environmentId, explicitRequest);
     if (bound === 'closed') return bound;
     if (!bound) return 'pending';
-    const { goal, sequence, notified } = bound;
+    const { goal, sequence, notified, preplanLineage } = bound;
     if (notified >= sequence) return 'sent';
-    const queue = workflowQueues(this.environmentId, path.scope);
-    const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning });
     let status: 'sent' | 'closed' = 'sent';
     try {
-      await this.client.connection.withDeadline(Date.now() + 3_000, () => this.client.workflow.signalWithStart(WORKFLOW_TYPE, {
-        taskQueue: queue.control, workflowId: opaqueWorkflowId(goal), workflowIdReusePolicy: 'REJECT_DUPLICATE',
-        args: [start], signal: WAKE_SIGNAL, signalArgs: [sequence],
-      }));
+      if (preplanLineage) {
+        // The close command has a durable lineage. A relay may only signal that execution.
+        const execution = await describePreplanExecution(this.client, this.environmentId, path, preplanLineage);
+        if (execution.status.name === 'RUNNING') {
+          await this.client.connection.withDeadline(Date.now() + 3_000, () =>
+            this.client.workflow.getHandle(execution.workflowId, execution.runId).signal(WAKE_SIGNAL, sequence));
+        } else status = 'closed';
+      } else {
+        const queue = workflowQueues(this.environmentId, path.scope);
+        const start = ensureEnvelope({ goal, reasoningQueue: queue.reasoning });
+        await this.client.connection.withDeadline(Date.now() + 3_000, () => this.client.workflow.signalWithStart(WORKFLOW_TYPE, {
+          taskQueue: queue.control, workflowId: opaqueWorkflowId(goal), workflowIdReusePolicy: 'REJECT_DUPLICATE',
+          args: [start], signal: WAKE_SIGNAL, signalArgs: [sequence],
+        }));
+      }
     } catch (error) {
-      if (!(error instanceof WorkflowExecutionAlreadyStartedError)) return 'pending';
+      if (preplanLineage || !(error instanceof WorkflowExecutionAlreadyStartedError)) return 'pending';
       status = 'closed';
     }
     await this.broker.run(context, access, sql => sql.query(`UPDATE v2.goal_heads
@@ -241,23 +251,51 @@ export async function scopedGoalCli<Credential>(ingress: Pick<GoalIngress, 'oper
   return ingress.operatorCli(context, argv.slice(2), writeLine);
 }
 
+// Check the latest execution, even when closed, before trusting a run in this chain.
+export async function describePreplanExecution(client: Client, environmentId: string, path: GoalPath, lineage: string) {
+  const workflowId = opaqueWorkflowId(workflowKey(environmentId, path));
+  return client.connection.withDeadline(Date.now() + 2_000, async () => {
+    const run = await client.workflow.getHandle(workflowId).describe();
+    const firstRunId = run.runId === lineage ? run.runId : run.raw.workflowExecutionInfo?.firstRunId ||
+      (await client.connection.workflowService.getWorkflowExecutionHistory({
+        namespace: client.options.namespace, execution: { workflowId, runId: run.runId }, maximumPageSize: 1,
+      })).history?.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
+    if (firstRunId !== lineage || run.type !== WORKFLOW_TYPE || run.taskQueue !== workflowQueues(environmentId, path.scope).control
+        || (run.status.name !== 'RUNNING' && run.status.name !== 'COMPLETED')) return deny('preplan_close_lineage');
+    return run;
+  });
+}
+
+export function preplanWorkflowHasNoRecovery(state: Snapshot, generation: number) {
+  const recovery = state.recovery;
+  return !state.reasoningRetry && !state.blockRecorded && state.blockRetryAt == null && !state.blockWriteFailure
+    && (recovery ? recovery.kind === 'Active' && recovery.generation === generation && !recovery.parkGeneration
+      && !recovery.cancelIntent && !recovery.incident && !recovery.priorIncident && !recovery.readback
+      && !recovery.through && !recovery.afterNotice && !recovery.turn && !recovery.cleanup
+      && !recovery.reasonOperation && !recovery.reasonBudget && !recovery.inspection && !recovery.afterRecording
+      : generation === 0);
+}
+
 // Fresh-goal planning uses the committed create cursor as its Temporal fence.
 export function pilotPlanningFence(client: Client, created: Event, environmentId: string) {
   const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection,
     queryRejectCondition: 'NOT_OPEN' });
   const pending = project(created, { kind: 'create' });
   const key = workflowKey(environmentId, created.path);
-  return async (goal: string, lineage: string, sequence: number, token: string) => {
+  return async (goal: string, lineage: string, sequence: number, token: string,
+    preplan?: { runId: string; generation: number; readState?: (query: () => Promise<unknown>) => Promise<unknown> }) => {
     if (goal !== key || sequence !== pending.sequence || sequence !== 1
         || token !== canonicalDigest({ ref: { goal, lineage }, before: { sequence: 0, token: null },
           pending, phase: 'intake', wait: null, admission: false })) return false;
-    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
-      workflows.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY)).catch(() => null);
+    const query = () => workflows.getHandle(opaqueWorkflowId(goal), preplan?.runId ?? lineage).query<unknown>(STATE_QUERY);
+    const result = preplan?.readState ? await preplan.readState(query)
+      : await client.connection.withDeadline(Date.now() + 2_000, query).catch(() => null);
     const state = snapshotSchema.safeParse(result).data;
     return state?.goal === goal && state.lineage === lineage && state.phase === 'intake'
       && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
       && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
       && !state.wait && !state.reasoning && !state.approvedReasoning && !state.reasoningTrigger
+      && (!preplan || preplanWorkflowHasNoRecovery(state, preplan.generation))
       && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
         && !state.recovery.readback && !state.recovery.through && !state.recovery.afterNotice
         && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation));

@@ -32,7 +32,9 @@ import { LaunchFailure } from '../contracts/cli.ts';
 import { CliReceipt, hasTerminalReceipt, settlement } from './receipt.ts';
 import { providerVerifiedModel } from '../contracts/cli.ts';
 import { UsageLedgerRecordSchema } from '../contracts/usage.ts';
-import { ROUTES } from './routes.ts';
+import { defaultSelection, launcherTool, modelIdentity, RouteBinding, ROUTES, type CriticModel,
+  type RouteRegistry } from './routes.ts';
+import { readRoleRoute, seedGoalRoleRoutes } from '../persistence/role-route-change.ts';
 import type { ReasoningProvider } from './routes.ts';
 
 export { Checkpoint, checkpointRef, contentBinding, ContentMetadata, LaunchArguments, StoredCheckpoint } from './checkpoint.ts';
@@ -47,12 +49,26 @@ const TurnRequest = z.strictObject({
       || intent.approvedAction.tool === null || !sameRun(intent.path, attempt.path) || attempt.logicalActionId !== intent.logicalActionId
       || work.kind !== 'execution' || !sameRun(work.run, intent.path) || work.deliveryAttemptId !== attempt.deliveryAttemptId
       || Boolean(args.critiqueRequestDigest) !== (invocation.phase === 'critique') || invocation.agentRole !== args.role || invocation.route !== route.ledger
-      || requested.provider !== route.provider || requested.model !== route.model || requested.family !== route.family) {
+      || requested.provider !== route.provider || requested.family !== route.family
+      || (requested.model !== route.model && !(args.role === 'challenger'
+        && requested.model === 'claude-opus-5-5'))) {
     ctx.addIssue({ code: 'custom', message: 'invalid_reasoning_turn_binding' });
   }
 });
 export const parseTurn = (input: unknown) => TurnRequest.parse(input);
-export type TurnRequest = z.infer<typeof TurnRequest>;
+export type TurnRequest = z.infer<typeof TurnRequest> & { routeBinding?: RouteBinding };
+
+export const turnRoute = (turn: TurnRequest) => turn.routeBinding?.route ?? (turn.args.role === 'challenger'
+  ? RouteBinding.shape.route.parse(turn.invocation.requested) : defaultSelection(turn.args.role));
+
+export function boundInvocation(turn: TurnRequest): UsageInvocation {
+  return turn.routeBinding ? { ...turn.invocation, requested: modelIdentity(turn.routeBinding.route) } : turn.invocation;
+}
+
+export function baseTurn(turn: TurnRequest) {
+  const { args, intent, attempt, invocation } = turn;
+  return { args, intent, attempt, invocation };
+}
 
 const billedUsdSchema = z.number().nonnegative().optional();
 export const Observation = z.strictObject({ outcome: Outcome, receipt: CliReceipt, billedUsd: billedUsdSchema });
@@ -121,7 +137,7 @@ export class ReasoningStore {
 
   constructor(private readonly db: ConnectionBroker, readonly context: TenantContext, collector: ContextCollector,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string,
-    private readonly commands: Pick<Commands, 'recordReasoningNotice'>) {
+    private readonly commands: Pick<Commands, 'recordReasoningNotice'>, private readonly routes?: RouteRegistry) {
     this.#collector = collector;
   }
 
@@ -174,7 +190,7 @@ export class ReasoningStore {
       const first = parseTurn(original.body);
       const candidates = (await sql.query(`SELECT body,ordinal FROM v2.reasoning_retries WHERE scope_id=$1 AND goal_id=$2
         AND sequence=$3 ORDER BY ordinal`, [...goalKey(path), sequence])).rows;
-      let turn = first;
+      let turn: TurnRequest = first;
       // The schema admits at most 19 replacements. Classify the final attempt even without one.
       for (let index = 0; index <= candidates.length; index++) {
         if (!await this.#read(sql, path, sequence, 'retryable', turn.invocation.invocationId)) break;
@@ -203,8 +219,10 @@ export class ReasoningStore {
         return deny('stale_reasoning_request');
       }
       const plan = await this.#pinnedPlan(sql, path, head, turn);
+      const routeBinding = this.routes && await this.#routeFor(sql, path, sequence, turn, first.invocation.invocationId);
+      if (routeBinding) turn = { ...turn, routeBinding };
       const task = plan.tasks.find(item => item.path.taskId === turn.intent.path.taskId);
-      if (!plan.pinnedModels.some(model => canonicalDigest(model) === canonicalDigest(turn.invocation.requested))
+      if (!plan.pinnedModels.some(model => canonicalDigest(model) === canonicalDigest(boundInvocation(turn).requested))
           || !task || task.repositoryId !== turn.args.snapshot.repositoryId || task.baseRevision !== turn.args.snapshot.commit
           || !turn.args.snapshot.files.every(file => task.allowedPaths.some(allowed => file.path === allowed
             || (allowed.endsWith('/') && file.path.startsWith(allowed))))) return deny('reasoning_outside_approved_plan');
@@ -235,7 +253,7 @@ export class ReasoningStore {
   async authorizeStart(path: GoalPath, sequence: number, window: string, turn: TurnRequest,
     manifestDigest: string, nonce: string, { sql, head, attempt, invocation }: EffectReadout, claim?: Turn) {
     await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, head, claim);
-    if (canonicalDigest(invocation) !== canonicalDigest(turn.invocation) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
+    if (canonicalDigest(invocation) !== canonicalDigest(boundInvocation(turn)) || canonicalDigest(attempt) !== canonicalDigest(turn.attempt)) {
       return deny('stale_reasoning_invocation');
     }
     const row = (await sql.query(`SELECT v2.lock_g2_window(w.window_id) AS expiry FROM v2.reasoning_turns t JOIN v2.reasoning_windows w
@@ -247,7 +265,7 @@ export class ReasoningStore {
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb
           UNION ALL SELECT 1 FROM v2.reasoning_retries r
           WHERE (r.scope_id,r.goal_id,r.sequence)=(t.scope_id,t.goal_id,t.sequence) AND r.body=$8::jsonb)`,
-    [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, turn, nonce])).rows[0];
+    [...goalKey(path), sequence, invocation.invocationId, window, canonicalDigest(turn), manifestDigest, baseTurn(turn), nonce])).rows[0];
     if (!row?.expiry) return deny('reasoning_window_unavailable');
     const plan = await this.#pinnedPlan(sql, path, head, turn);
     await requireEnabledSkillVersions(sql, plan.skillDigests);
@@ -259,20 +277,29 @@ export class ReasoningStore {
       await this.#requireCurrent(sql, path, sequence, turn.args.grantEpoch, true, undefined, claim);
       if (await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)) return deny('reasoning_reconciliation_required');
       const key = id.parse(window);
+      const invocation = boundInvocation(turn);
+      if (this.routes) {
+        const first = (await sql.query('SELECT body FROM v2.reasoning_requests WHERE (scope_id,goal_id,sequence)=($1,$2,$3)',
+          [...goalKey(path), sequence])).rows[0];
+        const original = parseTurn(first?.body);
+        const binding = await this.#routeFor(sql, path, sequence, turn, original.invocation.invocationId);
+        if (!turn.routeBinding || canonicalDigest(binding) !== canonicalDigest(turn.routeBinding)) return deny('role_route_changed');
+        await seedGoalRoleRoutes(sql, path, this.routes);
+      }
       const lane = (await sql.query('SELECT lane FROM v2.reasoning_windows WHERE scope_id=v2.selected_scope() AND window_id=$1',
         [key])).rows[0]?.lane;
       if (lane === 'g3' || turn.invocation.phase === 'critique' || turn.invocation.route === 'api') {
         if (turn.invocation.work.kind !== 'execution' || !sameGoal(path, turn.invocation.work.run)) {
           return deny('wrong_usage_parent');
         }
-        const micros = turn.invocation.route === 'api' ? apiReserveMicros(turn.invocation) : 0;
+        const micros = turn.invocation.route === 'api' ? apiReserveMicros(invocation, turn.routeBinding?.route) : 0;
         if (micros === null) return deny('invalid_g3_reservation_route');
-        await reserveG3(sql, key, turn.invocation, micros);
+        await reserveG3(sql, key, invocation, micros, turn.routeBinding?.route);
       } else {
         const reserved = (await sql.query('SELECT v2.reserve_g2_cli($1) AS allowed', [key])).rows[0]?.allowed;
         if (reserved !== true) return false;
-        await appendUsage(sql, { version: 1, kind: 'reservation', invocation: turn.invocation,
-          recordedAt: new Date().toISOString(), recordId: canonicalDigest({ invocation: turn.invocation, kind: 'reservation' }) }, path);
+        await appendUsage(sql, { version: 1, kind: 'reservation', invocation,
+          recordedAt: new Date().toISOString(), recordId: canonicalDigest({ invocation, kind: 'reservation' }) }, path);
       }
       if (turn.intent.state === 'recorded') {
         const { planId, taskId, executionRunId } = turn.intent.path;
@@ -282,7 +309,8 @@ export class ReasoningStore {
         [...goalKey(path), planId, taskId, executionRunId, turn.intent.logicalActionId, turn.invocation.invocationId, turn.intent]);
       }
       await this.#write(sql, path, sequence, 'prepared', turn.invocation.invocationId, {
-        containerNonce, window, manifestDigest, turnDigest: canonicalDigest(turn), attemptId: turn.attempt.deliveryAttemptId,
+        containerNonce, window, manifestDigest, turnDigest: canonicalDigest(turn),
+        ...(turn.routeBinding && { routeBinding: turn.routeBinding }), attemptId: turn.attempt.deliveryAttemptId,
       });
       return true;
     }).catch((error: unknown) => {
@@ -455,6 +483,14 @@ export class ReasoningStore {
     });
   }
 
+  async preparedTurn(sql: Sql, path: GoalPath, turn: TurnRequest) {
+    const prepared = await this.#read(sql, path, turn.intent.expectedRevision, 'prepared', turn.invocation.invocationId);
+    const record = z.object({ turnDigest: digest, routeBinding: RouteBinding.optional() }).parse(prepared);
+    const bound = { ...baseTurn(turn), ...(record.routeBinding && { routeBinding: record.routeBinding }) };
+    if (record.turnDigest !== canonicalDigest(bound)) return deny('reasoning_attempt_unavailable');
+    return bound;
+  }
+
   async markReconciledAbsence(sql: Sql, path: GoalPath, turn: TurnRequest, proof: EvidenceRef, missing: boolean) {
     const head = await lockGoal(sql, path);
     if (!sameGoal(path, turn.attempt.path) || !(head.workflow_fenced || head.recovery_readback
@@ -467,7 +503,7 @@ export class ReasoningStore {
         || await this.#read(sql, path, sequence, 'readback', invocation) !== undefined)) return deny('reasoning_attempt_unavailable');
     const prepared = await this.#read(sql, path, sequence, 'prepared', invocation);
     if (missing && prepared === undefined) return false;
-    if (z.object({ turnDigest: digest }).parse(prepared).turnDigest !== canonicalDigest(turn)) return deny('reasoning_attempt_unavailable');
+    await this.preparedTurn(sql, path, turn);
     await sql.query(`INSERT INTO v2.reasoning_turns (scope_id,goal_id,sequence,stage,invocation_id,body)
       VALUES ($1,$2,$3,'retryable',$4,$5) ON CONFLICT DO NOTHING`,
     [...goalKey(path), sequence, invocation, { proof: EvidenceRefSchema.parse(proof) }]);
@@ -504,6 +540,31 @@ export class ReasoningStore {
       this.#read(sql, path, sequence, 'observed', turn.invocation.invocationId));
     return metadata === undefined ? null : this.#withContent(this.context, path, sequence, 'observed',
       metadata, 'citation', AbortSignal.timeout(5_000), value => Observation.parse(value));
+  }
+
+  async #routeFor(sql: Sql, path: GoalPath, sequence: number, turn: TurnRequest, original: string): Promise<RouteBinding> {
+    const { role } = turn.args;
+    const stored = await this.#read(sql, path, sequence, 'prepared', turn.invocation.invocationId)
+      ?? (turn.invocation.invocationId === original ? undefined : await this.#read(sql, path, sequence, 'prepared', original));
+    if (stored) {
+      const binding = z.object({ routeBinding: RouteBinding.optional() }).parse(stored).routeBinding;
+      return binding ?? { route: turnRoute(baseTurn(turn)), revision: 0 };
+    }
+    const registry = this.routes ?? deny('reasoning_route_registry_unavailable');
+    // A critique request already carries the candidate's exact pin. Preserve its identity.
+    if (turn.args.critiqueRequestDigest) {
+      const route = RouteBinding.shape.route.parse(turn.invocation.requested);
+      if (!registry.roles[role].allow.some(allowed => canonicalDigest(allowed) === canonicalDigest(route))) {
+        return deny('role_route_allowlist');
+      }
+      return { route, revision: 0 };
+    }
+    const selected = await readRoleRoute(sql, path, role, registry);
+    if (!registry.roles[role].allow.some(route => canonicalDigest(route) === canonicalDigest(selected.route))
+        || turn.intent.approvedAction.tool?.destination !== launcherTool(selected.route.provider).destination) {
+      return deny('role_route_allowlist');
+    }
+    return selected;
   }
 
   async #pinnedPlan(sql: Sql, path: GoalPath, head: EffectReadout['head'], turn: TurnRequest) {
@@ -741,7 +802,8 @@ export class PilotCriticStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
     private readonly path: PlanPath, private readonly sequence: number, private readonly planDigest: string,
     private readonly encryption: ArtifactEncryption, private readonly keyId: string,
-    private readonly controlReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>) {}
+    private readonly controlReadback?: () => Promise<Pick<ConnectionBroker, 'run'>>,
+    private readonly criticModel: CriticModel = modelIdentity(ROUTES.challenger)) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
     return this.broker.run(this.context, { purpose: 'reason', action: 'read' }, work);
@@ -820,9 +882,9 @@ export class PilotCriticStore {
     if (!snapshot.lease_closed || snapshot.observation === null) return { kind: 'unconfirmed' as const };
     const stored = Envelope.parse(snapshot.observation);
     const invocation = UsageInvocationSchema.parse(snapshot.invocation);
-    const route = ROUTES.challenger;
+    const route = this.criticModel;
     if (invocation.invocationId !== invocationId || invocation.phase !== 'critique'
-        || invocation.agentRole !== 'challenger' || invocation.route !== route.ledger
+        || invocation.agentRole !== 'challenger' || invocation.route !== 'claude_cli'
         || invocation.work.kind !== 'planning' || invocation.work.goalId !== this.path.goalId
         || invocation.work.planningWorkId !== this.path.planId
         || canonicalDigest(invocation.scope) !== canonicalDigest(this.path.scope)

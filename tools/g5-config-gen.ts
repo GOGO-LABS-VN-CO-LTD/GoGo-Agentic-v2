@@ -4,8 +4,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import commissionTemplate from '../deploy/g5/templates/commission.json' with { type: 'json' };
 import doctorTemplate from '../deploy/g5/templates/doctor.json' with { type: 'json' };
-import { OPERATION_REGISTRY, rolePolicyDigest } from '../src/contracts/policy.ts';
-import type { Operation, OperationId, RolePolicy } from '../src/contracts/policy.ts';
+import { rolePolicyDigest } from '../src/contracts/policy.ts';
+import { pilotEnvironmentId as environmentId, pilotRolePolicy } from '../src/contracts/g5-pilot-policy.ts';
 import { id, revision } from '../src/contracts/scope.ts';
 import { encodeBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { configSchema } from './g5-pilot.ts';
@@ -15,8 +15,10 @@ const absolutePath = z.string().refine(path => isAbsolute(path) && !path.include
 const identity = z.strictObject({ epoch: revision, sessionId: id, proofFile: absolutePath, publicKeyFile: absolutePath });
 const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile: absolutePath });
 const decisionsSchema = z.strictObject({
+  policyProfile: z.literal('telegram-v3').optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
-  database: z.record(configSchema.shape.database.keyof(), absolutePath),
+  database: configSchema.shape.database.required()
+    .and(z.record(z.string(), absolutePath)),
   githubReadbackTokenFile: absolutePath.optional(),
   custody: z.strictObject({ directory: absolutePath, witness: absolutePath, keyFile: absolutePath }),
   inventory: z.strictObject({ signature: absolutePath }),
@@ -29,52 +31,14 @@ const decisionsSchema = z.strictObject({
   }),
 });
 
-const environmentId = 'g5-macmini-pilot';
 const scope = {
   version: 1, kind: 'organization', organizationId: 'gogo-labs', workspaceId: 'agentic-v2', productId: 'g5-sandbox',
 } as const;
-type Restriction = Pick<Operation, 'channels' | 'roles' | 'resourceKinds' | 'purposes'> & Pick<Partial<Operation>, 'sharedRead'>;
-
-function owner(resourceKinds: Restriction['resourceKinds'], purpose: string): Restriction {
-  return { channels: ['cli'], roles: ['owner'], resourceKinds, purposes: [purpose] };
-}
-
-function worker(resourceKinds: Restriction['resourceKinds'], purpose: string): Restriction {
-  return { channels: ['worker'], roles: ['service'], resourceKinds, purposes: [purpose] };
-}
-
-function planningEvidence(purpose: string): Restriction {
-  return { channels: ['cli', 'worker'], roles: ['owner', 'service'], resourceKinds: ['brain'], purposes: [purpose], sharedRead: false };
-}
-
-const allowlist: Partial<Record<OperationId, Restriction>> = {
-  'goal.create': owner(['goal'], 'planning'),
-  'goal.read': owner(['goal'], 'owner-review'),
-  'goal.control.owner': owner(['goal'], 'execution'),
-  'plan.publish': worker(['plan'], 'planning'),
-  'plan.admit': worker(['approval'], 'execution'),
-  'owner_review.open': owner(['approval'], 'owner-review'),
-  'owner_review.respond': owner(['approval'], 'owner-review'),
-  'effect.dispatch': worker(['repository'], 'execution'),
-  'effect.preplan_read': worker(['tool'], 'reason'),
-  'evidence.read': planningEvidence('reason'),
-  'evidence.export': planningEvidence('verify'),
-  'agent.use': worker(['agent'], 'execution'),
-  'grant.issue_root': owner(['agent', 'repository'], 'access-control'),
-  'grant.revoke': owner(['agent', 'repository'], 'access-control'),
-};
-
 function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) {
-  const rolePolicy: RolePolicy = {
-    version: 1, policyId: 'g5-macmini-pilot',
-    operations: OPERATION_REGISTRY.flatMap(row => {
-      const restriction = allowlist[row.operationId];
-      return restriction ? [{ ...row, ...restriction }] : [];
-    }),
-  };
+  const rolePolicy = pilotRolePolicy(input.policyProfile);
   const policyDigest = rolePolicyDigest(rolePolicy);
   const { database, custody, dispatch } = input;
-  const { app, doctor, control, recovery, provision } = database;
+  const { app, doctor, control, recovery, provision, verification } = database;
   const inventory = { ...input.inventory, artifact: join(destination, 'inventory.bin') };
 
   function bind(role: 'owner' | 'worker', channel: 'cli' | 'worker') {
@@ -109,7 +73,7 @@ function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) 
     ...doctorTemplate, ...common, database: { app, doctor }, temporal: temporal(doctorTemplate.temporal, 'probePasswordFile'),
   });
   const pilot = configSchema.parse({
-    ...commission, database: { app, doctor, control, recovery, provision }, githubReadbackTokenFile: input.githubReadbackTokenFile,
+    ...commission, database: { app, doctor, control, recovery, provision, verification }, githubReadbackTokenFile: input.githubReadbackTokenFile,
   });
   const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
   return {

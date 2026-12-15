@@ -8,7 +8,7 @@ import type { TestContext } from 'node:test';
 import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueSlot, dispatchPlannerSlot } from './temporal-tap-fixtures.ts';
+import { critiqueSlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
 const inheritedPath = process.env.PATH ?? '/usr/bin:/bin';
@@ -326,6 +326,47 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   }
 });
 
+void test('#454 reports duration_ms for each protected pilot case when the slot fails', t => {
+  const dir = scratch(t);
+  const head = 'b'.repeat(40);
+  const gate = gateFixtureInput(head, dispatchPlannerSlot).request.roster.find(gate => gate.slot === dispatchPlannerSlot);
+  assert.ok(gate?.kind === 'tap');
+  const name = gate.pilotCases?.find(name => name !== plannerCase);
+  assert.ok(name);
+  const record = (status: string, ordinal: number, label: string, ms: string) =>
+    [status + ' ' + ordinal + ' - ' + label, '  ---', '  duration_ms: ' + ms, '  ...'].join('\n');
+  const tap = [record('not ok', 1, name, '71001.25'), record('ok', 2, plannerCase, '12000'),
+    record('ok', 3, 'PrivateCaseLabel', '42'), '1..3', '# pass 2', '# fail 1', '# skipped 0', ''].join('\n');
+  const result = runGateFixture(dir, join(dir, 'record'), head, { tap },
+    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: fixture.tap })',
+    dispatchPlannerSlot);
+  assert.equal(result.status, 1);
+  assert.deepEqual(result.stdout.trim().split('\n'), [
+    'not ok ' + name + ' duration_ms=71001.25', 'ok ' + plannerCase + ' duration_ms=12000',
+  ]);
+  assert.doesNotMatch(result.stdout + result.stderr, /PrivateCaseLabel/u);
+});
+
+void test('#458 the transition-close failure receipt identifies readiness and measures only its own cases', t => {
+  const readiness = '#450 pre-plan cancel times out when the worker never polls';
+  const file = 'temporal-pilot-preplan-close-readiness.test.ts';
+  const tap = [
+    `not ok 1 - \\${readiness}`, '  ---', '  duration_ms: 9758',
+    `  location: '/guest/checkout/test/integration/${file}:5:8'`, '  failureType: testCodeFailure', '  ...',
+    `ok 2 - \\${plannerCase}`, '  ---', '  duration_ms: 1000', '  ...',
+  ].join('\n');
+  const dir = scratch(t);
+  const destination = join(dir, 'record');
+  const result = runGateFixture(dir, destination, 'b'.repeat(40), { tap },
+    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\n`, tap: fixture.tap })',
+    transitionCloseSlot);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout.trim(), `not ok ${readiness} duration_ms=9758`);
+  const { diagnostic } = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
+  assert.deepEqual([diagnostic.slot, diagnostic.file, diagnostic.name], [transitionCloseSlot, file, readiness]);
+  assert.ok(!result.stderr.includes(plannerCase));
+});
+
 void test('#405 reports the first failed pilot case within the pilot slot', t => {
   const tap = [
     'TAP version 13',
@@ -353,9 +394,9 @@ void test('#405 reports the first failed pilot case within the pilot slot', t =>
 });
 
 void test('#405 pilot diagnostics are bound to the pilot slot', t => {
-  const name = '#382 Temporal replacement worker recovers claim and custody receipts';
-  const file = 'temporal-pilot-dispatch.test.ts';
-  const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:12:6'\n  ...\n`;
+  const name = '#383 G5 material revision preserves the logical run and requires fresh approval';
+  const file = 'temporal-pilot-dispatch-policy.test.ts';
+  const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:4:6'\n  ...\n`;
   const pilot = slotFailure(t, tap, dispatchPlannerSlot).diagnostic;
   assert.deepEqual([pilot.file, pilot.name], [file, name]);
   const critique = slotFailure(t, tap, critiqueSlot).diagnostic;

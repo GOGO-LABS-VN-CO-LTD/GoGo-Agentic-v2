@@ -113,7 +113,7 @@ import { applyHistoricalMigrations, assertPolicyDenial, resolveFixtureIdentity, 
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-review.ts';
 import copiedState from '../fixtures/g1-5/copied-state.manifest.json' with { type: 'json' };
-import v1Journal from '../fixtures/g1-5/v1-journal.json' with { type: 'json' };
+import archivedV1Journal from '../fixtures/g1-5/v1-journal.json' with { type: 'json' };
 
 function latch() {
   let open!: () => void;
@@ -468,6 +468,113 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const { g5PilotDispatchCase } = await import('./g5-pilot-dispatch.ts');
     await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-final-evidence', undefined, false, 'A-04');
     await g5PilotDispatchCase(t, false, false, undefined, undefined, true, 'critic-prestart-retry');
+  });
+  await t.test('#441/A-03 transition receipt writes require the pilot provision login', async () => {
+    await withGoalCliDatabase(host, databaseUri('postgres'), async db => {
+      await applyHistoricalMigrations(db, '0082_g5_pilot_root_grants.sql');
+      const deployment = () => withConnection(db, sql => sql.query('SELECT * FROM v2.deployment'));
+      const before = (await deployment()).rows;
+      await migrate(db);
+      assert.deepEqual((await deployment()).rows, before);
+      assert.equal(await withConnection(db, async sql => (await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount), 0);
+    }, true);
+    const attempt = (sql: Sql) => sql.query(`INSERT INTO v2.deployment_transition_receipts
+      (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,$2,$3,$4,$5)`,
+    ['dev-fixture', 'unauthorized', 'a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)]);
+    await assert.rejects(withConnection(app, attempt), { code: '42501' });
+    await assert.rejects(provision(admin, async sql => { await attempt(sql); }), { code: '42501' });
+    await assert.rejects(withConnection(app, sql => sql.query('SELECT v2.freeze_deployment_transition_baseline()')), { code: '42501' });
+    assert.equal(await withConnection(admin, async sql => (await sql.query('SELECT 1 FROM v2.deployment_transition_receipts')).rowCount), 0);
+  });
+  await t.test('#350/A-01 Telegram checkpoint baseline requires the pilot provision login', async () => {
+    const read = (sql: Sql) => sql.query('SELECT * FROM v2.telegram_transition_checkpoint($1,$2)',
+      ['g5-macmini-pilot', 'organization|gogo-labs|agentic-v2|g5-sandbox']);
+    const freeze = (sql: Sql) => sql.query('SELECT v2.freeze_telegram_transition_baseline()');
+    await assert.rejects(withConnection(app, read), { code: '42501' });
+    await assert.rejects(withConnection(app, freeze), { code: '42501' });
+    await provision(admin, async sql => { assert.deepEqual((await read(sql)).rows, []); });
+    await assert.rejects(provision(admin, async sql => { await freeze(sql); }), { code: '42501' });
+  });
+  await t.test('#450/A-02 pre-plan close SQL requires the pilot control login', async () => {
+    const args = ['pilot/product', 'old-pilot-goal', 'a'.repeat(64)];
+    const check = (sql: Sql) => sql.query('SELECT v2.check_preplan_goal_close($1,$2,$3,true) AS allowed', args);
+    assert.deepEqual((await withConnection(app, check)).rows, [{ allowed: false }]);
+    await assert.rejects(provision(admin, async sql => { await check(sql); }), { code: '42501' });
+    await assert.rejects(withConnection(app, sql => sql.query('UPDATE v2.goal_heads SET preplan_close_digest=$1', [args[2]])),
+      { code: '42501' });
+    const issue = (sql: Sql) => sql.query('SELECT v2.resolve_preplan_close_grant($1,$2,$3,$4,$5,$6,true,NULL) AS grant',
+      [args[0], args[1], {}, {}, args[2], 'policy']);
+    assert.deepEqual((await withConnection(app, issue)).rows, [{ grant: null }]);
+    await assert.rejects(provision(admin, async sql => { await issue(sql); }), { code: '42501' });
+    const { rows } = await withConnection(admin, sql => sql.query(`SELECT
+      to_regprocedure('v2.resolve_preplan_close_grant(text,text,jsonb,jsonb,v2.digest,text,boolean)') IS NULL AS old_entry_removed,
+      has_function_privilege('v2_app','v2.preplan_close_attestation(jsonb,v2.digest)','EXECUTE') AS app_attests,
+      has_function_privilege('v2_provision','v2.preplan_close_attestation(jsonb,v2.digest)','EXECUTE') AS provision_attests,
+      has_table_privilege('v2_app','v2.preplan_close_attestation_key','SELECT') AS app_reads_key,
+      has_table_privilege('v2_provision','v2.preplan_close_attestation_key','SELECT') AS provision_reads_key`));
+    assert.deepEqual(rows, [{ old_entry_removed: true, app_attests: false, provision_attests: true,
+      app_reads_key: false, provision_reads_key: false }]);
+  });
+  await t.test('#454/A-01 caller grant receipts require the pilot provision login', async () => {
+    const insert = (sql: Sql) => sql.query(`INSERT INTO v2.caller_grant_reissue_receipts
+      (environment_id,nonce,scope_id,goal_id,transition_receipt_id,proof_digest,predecessor_control,predecessor_read,body)
+      VALUES ('dev-fixture','unauthorized','organization|pilot|work|product','goal',$1,$2,'control','read','{}')`,
+    ['a'.repeat(64), 'b'.repeat(64)]);
+    await assert.rejects(withConnection(app, insert), { code: '42501' });
+    await assert.rejects(provision(admin, async sql => { await insert(sql); }), { code: '42501' });
+    await assert.rejects(withConnection(runtimeAdmin, insert), { code: '42501' });
+    assert.equal(await withConnection(admin, async sql =>
+      (await sql.query('SELECT 1 FROM v2.caller_grant_reissue_receipts')).rowCount), 0);
+  });
+  await t.test('#454/A-02 create predecessor migration preserves historical caller receipts', async () => {
+    await withGoalCliDatabase(host, databaseUri('postgres'), async db => {
+      await applyHistoricalMigrations(db, '0087_caller_grant_reissue.sql');
+      const query = (statement: string, args: unknown[] = []) => withConnection(db, sql => sql.query(statement, args));
+      const scope = scopeKey(goal.path.scope);
+      const transition = 'a'.repeat(64);
+      await query(`INSERT INTO v2.scopes (root_kind,root_id,workspace,product)
+        VALUES ($1,$2,'',''),($1,$2,$3,''),($1,$2,$3,$4)`, scopeParts(goal.path.scope));
+      await query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$3,'owner',1,ARRAY['planning']::v2.id[],ARRAY['command'])`,
+      [scope, goal.owner.principalId, goal.owner.actorId]);
+      await query('INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
+        [scope, goal.path.goalId, goal.owner.principalId, goal.owner.actorId, goal]);
+      await query(`INSERT INTO v2.deployment_transition_receipts
+        (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES ($1,'transition',$2,$3,$4)`,
+      [goal.environmentId, transition, 'b'.repeat(64), 'c'.repeat(64)]);
+      await query(`INSERT INTO v2.grant_epochs SELECT $1,grant_id,1,0,'policy'
+        FROM unnest($2::text[]) AS grant_id`, [scope, ['old-control', 'old-read', 'control', 'read', 'create', 'next-control', 'next-read']]);
+      const refs = (create?: string) => ({
+        'goal.control.owner': { grantId: 'old-control', revision: 1, revokeEpoch: 0 },
+        'goal.read': { grantId: 'old-read', revision: 1, revokeEpoch: 0 },
+        ...(create && { 'goal.create': { grantId: create, revision: 1, revokeEpoch: 0 } }),
+      });
+      const legacy = { claims: { predecessors: refs() }, grants: refs(), successors: refs() };
+      await query(`INSERT INTO v2.caller_grant_reissue_receipts
+        (environment_id,scope_id,goal_id,transition_receipt_id,nonce,proof_digest,predecessor_control,predecessor_read,body)
+        VALUES ($1,$2,$3,$4,'legacy',$5,'old-control','old-read',$6)`,
+      [goal.environmentId, scope, goal.path.goalId, transition, 'd'.repeat(64), legacy]);
+      const read = () => query('SELECT nonce,body,predecessor_create FROM v2.caller_grant_reissue_receipts ORDER BY nonce');
+      await migrate(db);
+      assert.deepEqual((await read()).rows, [{ nonce: 'legacy', body: legacy, predecessor_create: null }]);
+      const insert = (nonce: string, create: string | null, bodyCreate = create, later = false) => {
+        const control = later ? 'next-control' : 'control';
+        const read = later ? 'next-read' : 'read';
+        const bindings = { ...refs(bodyCreate ?? undefined), 'goal.control.owner': { grantId: control }, 'goal.read': { grantId: read } };
+        return query(`INSERT INTO v2.caller_grant_reissue_receipts
+          (environment_id,scope_id,goal_id,transition_receipt_id,nonce,proof_digest,predecessor_control,predecessor_read,predecessor_create,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [goal.environmentId, scope, goal.path.goalId, transition, nonce, canonicalDigest(nonce), control, read, create,
+          { claims: { predecessors: bindings }, grants: bindings, successors: bindings }]);
+      };
+      await assert.rejects(insert('unmatched', 'create', null), { code: '23514' });
+      await assert.rejects(insert('null-mixed', null, 'create'), { code: '23514' });
+      await assert.rejects(insert('missing-epoch', 'missing'), { code: '23503' });
+      await insert('current', 'create');
+      await assert.rejects(insert('spent-create', 'create', 'create', true), { code: '23505' });
+      await migrate(db);
+      assert.deepEqual((await read()).rows.map(row => [row.nonce, row.predecessor_create]), [['current', 'create'], ['legacy', null]]);
+    }, true);
   });
   await t.test('#376 explicit request identity and legacy migration through Goal CLI', { timeout: 180_000 }, () =>
     withGoalCliDatabase(host, databaseUri('postgres'), async (db, uri) => {
@@ -5338,6 +5445,17 @@ void test('PostgreSQL + pgvector persistence and restore', {
     currentRepositoryRevision = moved.to;
     assert.equal(await dispatcher.dispatch(contexts.worker, refreshed.intent, refreshed.attempt, args,
       () => Promise.resolve(remoteSuccess)), 'confirmed');
+
+    // A G5 lease uses only refreshes marked by the pilot control session.
+    const sandbox = await seedDispatch('v2-012-g5-effect', original, 8);
+    assert.equal((await withConnection(admin, sql => sql.query(`UPDATE v2.leases SET launch_intent=$6, launch_started=true
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`,
+    [...sandbox.runKey, sandbox.attempt.deliveryAttemptId]))).rowCount, 1);
+    await assertPolicyDenial(admin, dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => assert.fail('unmarked refresh reached a G5 effect')), 'g5_unverified_base_refresh');
+    currentRepositoryRevision = task.baseRevision;
+    assert.equal(await dispatcher.dispatch(contexts.worker, sandbox.intent, sandbox.attempt, args,
+      () => Promise.resolve(remoteSuccess)), 'confirmed');
   });
 
   await t.test('V2-012 in-flight effect stays fenced across replacement, quarantine and late acknowledgement', async () => {
@@ -5739,7 +5857,15 @@ void test('PostgreSQL + pgvector persistence and restore', {
     const manifestDigest = '144c79d9f52d6cd86c4f5ca178650b15f56fadf7d0ef0e14e9eccf8c2f992b69';
     assert.equal(sha256(manifestBytes), manifestDigest);
     const journalDigest = '4e87c6391e6f06113096a6c4f143cdc4db4284e93e5d6f4c160648dccd86cd8a';
-    const journalManifestPin = '57895e240aa04e07e1db7fe45f37b1bb932b214e5ce6216552eea166eec8c67f';
+    const archivedManifestPin = '57895e240aa04e07e1db7fe45f37b1bb932b214e5ce6216552eea166eec8c67f';
+    const { journal: archivedJournal, ...archivedManifest } = archivedV1Journal;
+    assert.equal(canonicalDigest(archivedManifest), archivedManifestPin);
+    assert.equal(archivedManifest.mapping.target.policyDigest, copiedState.rolePolicyDigest);
+    // The archive keeps the original policy; a fresh import decision pins the current fixture deployment.
+    const manifest = { ...archivedManifest, mapping: { ...archivedManifest.mapping,
+      target: { ...archivedManifest.mapping.target, policyDigest: fixturePolicyDigest } } };
+    const journalManifestPin = canonicalDigest(manifest);
+    const v1Journal = { ...manifest, journal: archivedJournal };
     const journalBytes = await readFile(new URL('../fixtures/g1-5/v1-journal.json', import.meta.url));
     assert.equal(sha256(journalBytes), journalDigest);
     assert.equal(v1Journal.copiedStateManifestDigest, manifestDigest);
@@ -6129,6 +6255,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
       });
 
       await freshCandidate(async () => {
+        assert.equal(await callImport(variant, archivedV1Journal), 'history_only');
+        assert.partialDeepStrictEqual(await readImport(variant, contexts.gogo),
+          [{ receipt: { target: archivedManifest.mapping.target } }]);
+      });
+
+      await freshCandidate(async () => {
         assert.equal(await callImport(variant, v1Journal), 'eligible');
         const maintenance = pool(variant);
         try {
@@ -6205,8 +6337,8 @@ void test('PostgreSQL + pgvector persistence and restore', {
           const goalBodyBytes = canonicalize(1, row?.goal_body);
           assert.equal(sha256(goalRowBytes), v1Journal.expected.targetGoalRowDigest);
           assert.equal(sha256(goalBodyBytes), v1Journal.expected.targetGoalDigest);
-          await sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$2,$3)',
-            [journalManifestPin, goalRowBytes, goalBodyBytes]);
+          await sql.query('INSERT INTO v2.v1_import_manifest_pins VALUES ($1,$3,$4),($2,$3,$4)',
+            [archivedManifestPin, journalManifestPin, goalRowBytes, goalBodyBytes]);
         });
         const before = await withConnection(db, snapshot);
         for (const entry of before) {
@@ -6286,9 +6418,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
         assert.equal(emitted.length, 0);
 
         const { rows } = await withConnection(db, sql => sql.query('SELECT environment_id, policy_digest FROM v2.deployment'));
-        assert.deepEqual(rows, [{ environment_id: copiedState.environmentId, policy_digest: copiedState.rolePolicyDigest }]);
+        assert.deepEqual(rows, [{ environment_id: copiedState.environmentId, policy_digest: fixturePolicyDigest }]);
         assert.equal(binding.environmentId, copiedState.environmentId);
-        assert.equal(binding.policyDigest, copiedState.rolePolicyDigest);
+        assert.equal(binding.policyDigest, fixturePolicyDigest);
         suite.diagnostic(`deployment environment=${binding.environmentId} policy=${binding.policyDigest} denied export count=0`);
         for (const { name, expected, content } of payloads) {
           assert.equal(scopeKey(caller[name].principal.scope), expected.scopeKey);

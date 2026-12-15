@@ -47,6 +47,12 @@ và nằm ngoài worktree root. Owner nhận notice qua kênh vận hành đọc
 Adapter ACK khi file của đúng event ID đã được ghi đầy đủ và sync. Giữ file
 để đối chiếu nếu Temporal gửi lại cùng event.
 
+Khi dùng `bind-telegram`, Owner duyệt trường `telegram` trong custody plan
+trước khi pin digest. Trường này chứa `botId`, `chatId`, `topicId`, `ownerUserId`,
+`createdAt` và `grantExpiresAt`. CLI đối chiếu bốn ID với `dispatch.telegram`
+và hai mốc thời gian với `dispatch` trước khi mở provision DSN.
+Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duyệt.
+
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
 Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được
@@ -738,7 +744,43 @@ prepare chỉ ghi binding cho Goal và plan đã có. Kiểm receipt trả về 
 ./deploy/g5/host/g5-pilot.sh prepare "$CONFIG" --bind-legacy
 ```
 
-Xuất một bộ claims cho mỗi grant đã hết hạn cần gia hạn. Dùng kind
+Nếu `prepare --bind-legacy` trả `BLOCKED bind_legacy_goal_create` do cả
+ba caller grant hết hạn, lưu decision ID rồi chạy `reissue-caller-grants`
+trước khi bind. Owner ký proof với ba ref đúng Goal và epoch:
+`goal.create/planning`, `goal.control.owner/execution`, `goal.read/owner-review`.
+Dùng nonce mới và TTL tối đa 15 phút. Lần đầu, lấy cả ba ref từ plan FROM.
+Nếu RUN đã cài custody TO từ receipt hai grant, lấy `goal.create` gốc cùng
+hai successor `control/read` trong receipt cũ. Điền `priorReceiptDigest` bằng
+SHA-256 của canonical JSON toàn bộ receipt cũ. Cả ba predecessor phải đã hết
+hạn tự nhiên. Proof hai grant cũ vẫn dùng được để đọc lại receipt đã commit.
+
+Owner ký draft bằng `g5-owner-sign.ts reissue-caller-grants`. Trên runtime
+host, ghi receipt mới vào file riêng tư, rồi dùng plan nguồn đã pin để
+tạo proposal. Khi nối tiếp receipt hai grant, `SOURCE_PLAN` là file TO đang
+dùng, `SOURCE_DIGEST` là digest đã pin của file đó và `PRIOR_RECEIPT` là
+file receipt hai grant. Lần đầu bỏ đối số `PRIOR_RECEIPT`.
+
+```sh
+umask 077
+./deploy/g5/host/g5-pilot.sh reissue-caller-grants "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF" > "$RECEIPT"
+./deploy/g5/host/g5-custody-to.sh propose "$CONFIG" "$SOURCE_PLAN" "$SOURCE_DIGEST" "$RECEIPT" \
+  ${PRIOR_RECEIPT:+"$PRIOR_RECEIPT"} > "$PROPOSAL"
+```
+
+Owner chạy `g5-custody-to.sh review "$PROPOSAL"`, kiểm đủ ba grant body rồi nhập
+toàn bộ digest 64 ký tự hex. Trên runtime host, cài proposal đã duyệt:
+
+```sh
+./deploy/g5/host/g5-custody-to.sh install "$CONFIG" "$SOURCE_PLAN" "$SOURCE_DIGEST" "$RECEIPT" \
+  "$APPROVED_PROPOSAL_DIGEST" ${PRIOR_RECEIPT:+"$PRIOR_RECEIPT"}
+```
+
+File mới `plan-to-<proposalDigest>.json` có mode `0600`. Giữ file nguồn.
+Nạp hai export `G5_APPROVED_CUSTODY_PLAN` và `G5_APPROVED_CUSTODY_DIGEST`
+từ kết quả cài đặt vào môi trường cho process CLI mới. Chạy lại
+`prepare --bind-legacy` trên cùng RUN và đối chiếu create receipt.
+
+Xuất đủ ba bộ claims trước khi chạy `renew` lần đầu nếu cả ba root đã hết hạn. Dùng kind
 `approval`, `agent` hoặc `repository`, cùng successor ID, command ID và nonce
 riêng cho từng proof. Chọn TTL đủ cho handoff và các thao tác còn lại, tối đa
 86.400 giây tính từ giờ PostgreSQL lúc xuất.
@@ -769,10 +811,12 @@ host và nộp trước khi hết TTL.
 ./deploy/g5/host/g5-pilot.sh renew "$CONFIG" "$GOAL_ID" "$SIGNED_PROOF"
 ```
 
-Lưu receipt theo từng command ID. Khi retry cùng proof, dùng lại nguyên file
-để nhận đúng receipt đã ghi. Đợi projection xử lý event renewal, rồi tiếp tục
-`await-claim`, `export` và `reconcile` theo request ID và plan digest đã duyệt.
-Nếu còn grant đã hết hạn, hoàn tất renewal tương ứng trước khi chạy tiếp.
+Lưu receipt theo từng command ID. Khi `renew` thành công, projection đã xử lý
+event và có thể chạy ngay `renew` cho grant kế tiếp. Nếu nhận
+`BLOCKED renewal_projection_pending`, chạy lại `renew` với đúng file proof đã
+ký để nhận receipt đã ghi sau khi projection bắt kịp. Khi đã gia hạn mọi grant
+hết hạn, tiếp tục `await-claim`, `export` và `reconcile` theo request ID và plan
+digest đã duyệt.
 
 Renewal gắn với recovery generation lúc ký. Nếu sau renewal Goal gặp một
 recovery incident (worker hoặc host dừng, fence, readback), generation tăng,
@@ -817,6 +861,14 @@ chỉ dùng được cho đúng plan đã duyệt và hết hạn theo TTL đã 
    Nếu upgrade hoặc recovery lỗi, giữ dispatch dừng và khôi phục trên checkout
    0060 sau khi xác định nguyên nhân. Snapshot 0059 phải qua 0060 trước khi
    cho phép dispatch để áp dụng cùng kiểm tra dependency.
+
+### Đóng Goal trước planning khi grant gốc đã hết hạn
+
+Kit `close-preplan` xuất claims chứa `fromPolicyDigest` và `expiresAt` để Owner
+ký trên máy giữ private key. Khi cần cấp grant thay thế, CLI kiểm chữ ký bằng
+Owner key đã pin rồi dùng DSN `database.provision` để lấy attestation.
+Transaction dùng `g5_control` kiểm attestation trước khi ghi grant và `cancel`.
+Grant được cấp tối đa 5 phút và hết hạn chậm nhất tại `expiresAt` của proof.
 
 ## 6. Reconcile lease
 

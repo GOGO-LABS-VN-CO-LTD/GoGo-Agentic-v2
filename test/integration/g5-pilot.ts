@@ -14,17 +14,30 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { migrateReasoningContent } from '../../src/reasoning/migrate.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { signedInventory } from './brain-inventory-fixture.ts';
-import { fixtureDeployment, fixturePolicyDigest, provision } from './pg-fixture.ts';
+import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { fixtureDeployment, provision } from './pg-fixture.ts';
 
 const exec = promisify(execFile);
 const scope = { version: 1, kind: 'organization', organizationId: 'pilot', workspaceId: 'work', productId: 'product' } as const;
 const logins = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control', app: 'g5_exec_app',
-  recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', doctor: 'g5_doctor',
+  recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
 } as const;
 
-export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId) {
-  const deployment = { ...fixtureDeployment, environmentId, policyDigest: fixturePolicyDigest };
+export function pilotArtifactSigner(directory: string, privateKey: string, publicKey: string, signal: AbortSignal, cwd?: string) {
+  return async (command: 'grant' | 'verification' | 'transition-deployment' | 'renew' | 'reissue-caller-grants', name: string, claims: unknown) => {
+    const attempt = await mkdtemp(join(directory, name + '-'));
+    const input = join(attempt, 'claims.json');
+    const output = join(attempt, 'proof.json');
+    await writeFile(input, JSON.stringify(claims), { mode: 0o600 });
+    await exec(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', command, privateKey, publicKey, input, output], { signal, cwd });
+    return output;
+  };
+}
+
+export async function pilotFiles(t: TestContext, adminUrl: string, environmentId = fixtureDeployment.environmentId,
+  rolePolicy = fixtureDeployment.rolePolicy) {
+  const deployment = { rolePolicy, environmentId, policyDigest: rolePolicyDigest(rolePolicy) };
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'g5-pilot-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const inventory = await signedInventory([], environmentId);
@@ -37,8 +50,11 @@ export async function pilotFiles(t: TestContext, adminUrl: string, environmentId
   const binding = async (role: 'owner' | 'worker', name: string = role, prefix = name,
     pair = generateKeyPairSync('ed25519')) => {
     const channel = role === 'owner' ? 'cli' : 'worker';
-    const subject = { actorId: name + '-actor', principalId: name + '-principal' };
-    const externalId = name + '-external';
+    const pilotId = 'g5-' + role;
+    const generatedPolicy = rolePolicy.policyId === 'g5-macmini-pilot';
+    const subject = generatedPolicy ? { actorId: pilotId, principalId: pilotId }
+      : { actorId: name + '-actor', principalId: name + '-principal' };
+    const externalId = generatedPolicy ? pilotId : name + '-external';
     const claims = { channel, externalId, sessionId: role + '-session', subject, scope,
       environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
       expiresAt: new Date(Date.now() + 15 * 60_000).toISOString() };
@@ -61,6 +77,7 @@ export async function pilotFiles(t: TestContext, adminUrl: string, environmentId
     database[use] = await file(use + '.dsn', url.href);
   }
   const ownerKey = generateKeyPairSync('ed25519');
+  const workerKey = generateKeyPairSync('ed25519');
   const workerIssuer = generateKeyPairSync('ed25519').publicKey;
   const attemptIssuer = await file('worker-issuer.pub', workerIssuer.export({ type: 'spki', format: 'pem' }));
   const createdAt = Date.now();
@@ -72,10 +89,10 @@ export async function pilotFiles(t: TestContext, adminUrl: string, environmentId
       inventoryRoot: join(directory, 'inventory'), ledgerPath: join(directory, 'publish.sqlite'),
       hostId: 'pilot-host', bootId: '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e', daemonId: 'daemon-1' } };
   const config = {
-    ...deployment, scope, identities: { owner: await binding('owner', 'owner', 'owner', ownerKey), worker: await binding('worker') },
+    ...deployment, scope, identities: { owner: await binding('owner', 'owner', 'owner', ownerKey), worker: await binding('worker', 'worker', 'worker', workerKey) },
     database, custody, inventory: { artifact, signature }, dispatch,
   };
-  return { directory, config, file, binding, testPinPath, ownerKey, workerIssuer, async run(this: void,
+  return { directory, config, file, binding, testPinPath, ownerKey, workerKey, workerIssuer, async run(this: void,
     command: 'commission' | 'doctor', temporal: PilotConfig['temporal'],
     overrides: Partial<Pick<PilotConfig, 'identities' | 'inventory' | 'dispatch'>> = {}, pinPath = testPinPath) {
     const inputs = command === 'doctor' ? {
@@ -389,21 +406,24 @@ export async function pgPilotRegressionCases(t: TestContext, admin: ConnectionPo
   const { config, run } = files;
   const inspect = (statement: string, args?: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
 
-  await t.test('F-01 failed commission preserves revoked app and control CONNECT', async () => {
+  await t.test('F-01 failed commission preserves revoked app, control and check ingest CONNECT', async () => {
     const acl = async () => (await inspect(`SELECT
       has_database_privilege('g5_exec_app', current_database(), 'CONNECT') AS app,
-      has_database_privilege('g5_control', current_database(), 'CONNECT') AS control`)).rows;
+      has_database_privilege('g5_control', current_database(), 'CONNECT') AS control,
+      has_database_privilege('g5_check_ingest', current_database(), 'CONNECT') AS verification`)).rows;
     const { rows } = await inspect("SELECT quote_ident(current_database()) AS name");
     const database = String(rows[0]?.name);
-    await inspect(`REVOKE CONNECT ON DATABASE ${database} FROM g5_exec_app, g5_control`);
+    const logins = 'g5_exec_app, g5_control, g5_check_ingest';
+    const revoked = [{ app: false, control: false, verification: false }];
+    await inspect(`REVOKE CONNECT ON DATABASE ${database} FROM ${logins}`);
     try {
-      assert.deepEqual(await acl(), [{ app: false, control: false }]);
+      assert.deepEqual(await acl(), revoked);
       await assert.rejects(run('commission', {
         ...temporal, persistence: { ...temporal.persistence, passwordFile: join(files.directory, 'missing.password') },
       }), /database_logins|temporal_config/u);
-      assert.deepEqual(await acl(), [{ app: false, control: false }]);
+      assert.deepEqual(await acl(), revoked);
     } finally {
-      await inspect(`GRANT CONNECT ON DATABASE ${database} TO g5_exec_app, g5_control`);
+      await inspect(`GRANT CONNECT ON DATABASE ${database} TO ${logins}`);
     }
   });
 

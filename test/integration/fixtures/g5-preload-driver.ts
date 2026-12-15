@@ -8,6 +8,9 @@ import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { ExecutionRequestSchema } from '../../../src/contracts/execution.ts';
+import { postgresPool } from '../../../src/persistence/postgres.ts';
+import { fixtureVerificationCredentials, seedPublishVerification } from './g5-publish-verification.ts';
 import { runGuestScan } from './g5-guest.ts';
 import { fixtureBasic, fixtureRepo as repo, fixtureToken as token } from './g5-token.ts';
 const bootId = '0d4f7a9e-1111-4c2b-9a3e-5f6a7b8c9d0e';
@@ -333,6 +336,19 @@ childProcess.execFile = ((binary: string, args: string[], options: childProcess.
 }) as typeof childProcess.execFile;
 syncBuiltinESMExports();
 
+// Other publication cases exercise the remote effect boundary with the verifier already satisfied.
+async function seedVerificationFixture() {
+  const file = process.env.G5_TEST_VERIFICATION_DB_FILE;
+  if (!file) return;
+  const request = ExecutionRequestSchema.parse(JSON.parse(fs.readFileSync(process.env.G5_TEST_REQUEST!, 'utf8')));
+  const pool = postgresPool(fs.readFileSync(file, 'utf8').trim(), 1);
+  try {
+    await seedPublishVerification(pool, request, await fixtureVerificationCredentials(process.env.G5_TEST_VERIFICATION_CREDENTIALS!));
+  } finally {
+    await pool.end();
+  }
+}
+
 globalThis.fetch = (input, init) => {
   assert.ok(typeof input === 'string');
   const url = new URL(input);
@@ -364,7 +380,8 @@ globalThis.fetch = (input, init) => {
     }
     const snapshot = remoteState();
     const stage = ref === remote.baseRef ? snapshot.ref ? 'before-pull' : 'before-push' : snapshot.ref ? 'read-after-push' : 'read';
-    return publishBarrier(stage).then(() => {
+    return publishBarrier(stage).then(async () => {
+      if (ref === remote.baseRef) await seedVerificationFixture();
       const current = remoteState();
       const sha = ref === remote.baseRef ? remote.baseSha
         : ref === current.ref && !(hidden && fs.existsSync(hidden)) ? current.sha : undefined;

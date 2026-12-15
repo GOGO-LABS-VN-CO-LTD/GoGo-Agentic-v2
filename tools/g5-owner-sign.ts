@@ -4,6 +4,9 @@ import { link, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/prom
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
+import { NewCallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../src/contracts/caller-grant-reissue.ts';
+import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes, TelegramTransitionClaimsSchema } from '../src/contracts/deployment-transition.ts';
+import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
@@ -11,7 +14,9 @@ import { digest, id, ProductSchema, SubjectSchema } from '../src/contracts/scope
 import { readBrainInventoryPin } from '../src/persistence/brain-inventory-pin.ts';
 import { verifyBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { verificationClaims } from '../src/persistence/g5-verification.ts';
-import { g5OwnerApprovalClaims, g5OwnerRunClaims } from '../src/persistence/g5-owner-key.ts';
+import { g5OwnerApprovalClaims, g5OwnerRunClaims, RouteChangeClaims, routeChangeSigningBytes } from '../src/persistence/g5-owner-key.ts';
+
+import { pilotGrantBytes, pilotGrantClaims, pilotGrantExpiry } from './g5-pilot-grant.ts';
 
 const proofClaims = z.strictObject({
   channel: z.enum(['cli', 'worker']), externalId: z.string().min(1).max(512),
@@ -84,8 +89,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'reissue-caller-grants', 'route-change'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|reissue-caller-grants|route-change> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -117,9 +122,54 @@ async function main(args: string[]) {
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
     return;
   }
-  if (command === 'verification') {
-    const claims = verificationClaims.parse(JSON.parse(input.toString('utf8')));
-    const bytes = Buffer.from(canonicalDigest(claims), 'ascii');
+  if (command === 'close-preplan-goal') {
+    const claims = PreplanGoalCloseClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
+    const bytes = preplanGoalCloseBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'route-change') {
+    const claims = RouteChangeClaims.parse(JSON.parse(input.toString('utf8')));
+    const ttl = Date.parse(claims.expiresAt) - Date.now();
+    if (ttl <= 0 || ttl > 5 * 60_000 || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
+    const bytes = routeChangeSigningBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'reissue-caller-grants') {
+    const claims = NewCallerGrantReissueClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    if (Date.parse(claims.issuedAt) > Date.now() || Date.parse(claims.expiresAt) <= Date.now()
+        || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
+    const bytes = callerGrantReissueBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'transition-deployment') {
+    const claims = z.union([DeploymentTransitionClaimsSchema, TelegramTransitionClaimsSchema]).parse(JSON.parse(input.toString('utf8')));
+    if (Date.parse(claims.expiresAt) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519') {
+      throw new Error('signing_claims_or_key');
+    }
+    const bytes = deploymentTransitionBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'verification' || command === 'grant') {
+    const draft: unknown = JSON.parse(input.toString('utf8'));
+    const claims = command === 'grant' ? pilotGrantClaims.parse(draft) : verificationClaims.parse(draft);
+    if (claims.action === 'issue-grant' && (Date.parse(claims.issuedAt) > Date.now()
+        || Date.parse(pilotGrantExpiry(claims)) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519')) {
+      throw new Error('signing_claims_or_key');
+    }
+    const bytes = claims.action === 'issue-grant' ? pilotGrantBytes(claims) : Buffer.from(canonicalDigest(claims), 'ascii');
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

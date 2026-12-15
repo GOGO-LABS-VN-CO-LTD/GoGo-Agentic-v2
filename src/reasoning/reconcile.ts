@@ -1,6 +1,7 @@
 import { deny, EvidenceRefSchema, sameGoal } from '../contracts/scope.ts';
 import type { EvidenceRef, GoalPath } from '../contracts/scope.ts';
 import type { Effects } from '../persistence/effects.ts';
+import { boundInvocation } from './store.ts';
 import type { ReasoningStore, TurnRequest } from './store.ts';
 import { hasTerminalReceipt, settlement } from './receipt.ts';
 
@@ -16,12 +17,12 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
   const start = await store.attemptStart(turn);
   const started = start === 'started';
   let observed: Awaited<ReturnType<ReasoningStore['readRecoveryReceipt']>> = null;
-  const record = () => settlement(turn.invocation, observed?.receipt ?? (!started ? {
+  const record = (prepared: TurnRequest) => settlement(boundInvocation(prepared), observed?.receipt ?? (!started ? {
     raw: { source: 'unavailable', reason: 'unavailable' }, servedSource: null, served: null, providerRequestId: null,
   } : undefined), observed?.succeeded ?? false, observed?.billedUsd);
   if (start === 'missing') {
     await effects.checkReconcile(store.context, turn.attempt.path, async sql => {
-      if (await store.markReconciledAbsence(sql, path, turn, proof, true)) await store.settleAfterReadback(sql, path, record());
+      if (await store.markReconciledAbsence(sql, path, turn, proof, true)) await store.settleAfterReadback(sql, path, record(await store.preparedTurn(sql, path, turn)));
     });
     return 'absent';
   }
@@ -33,7 +34,7 @@ export async function reconcileReasoning(effects: Effects, store: ReasoningStore
     }
     return started ? { kind: 'ambiguous' } : { kind: 'proven_absence', receipt: proof };
   }, async (sql, observation) => {
-    await store.settleAfterReadback(sql, path, record());
+    await store.settleAfterReadback(sql, path, record(await store.preparedTurn(sql, path, turn)));
     if (observation.kind === 'proven_absence') await store.markReconciledAbsence(sql, path, turn, proof, false);
   });
 }

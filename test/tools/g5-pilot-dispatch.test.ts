@@ -1,3 +1,8 @@
+import { decisions, generate } from './g5-config-fixture.ts';
+import { configSchema } from '../../tools/g5-pilot.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { GrantSchema, type Grant } from '../../src/contracts/expansion.ts';
+import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
 import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
 import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
@@ -7,14 +12,14 @@ import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
-import { TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
+import { Connection, TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
 import { UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
@@ -22,6 +27,7 @@ import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '.
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
+import { pilotBudgetDigest } from '../../src/reasoning/routes.ts';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
@@ -30,13 +36,13 @@ import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
-import { PolicyAdmin } from '../../src/persistence/policy.ts';
-import { ConnectionBroker, transaction } from '../../src/persistence/postgres.ts';
+import { PolicyAdmin, PolicyDenied } from '../../src/persistence/policy.ts';
+import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
-import { pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
+import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
@@ -205,6 +211,52 @@ void test('#379 exports the exact unsigned bytes for Owner renewal of the commit
   assert.equal(pilot.claimCount(), 0);
 });
 
+void test('#441 renew keeps Temporal connected through the committed event wake', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('agent'));
+  const close = t.mock.method(Connection.prototype, 'close');
+  const event = { commandId: claims.commandId, sequence: 2, path: { scope: path.scope, goalId: path.goalId } };
+  t.mock.method(Commands.prototype, 'renewRunAuthorization', () => Promise.resolve(event));
+  const wake = t.mock.method(GoalIngress.prototype, 'wake', async (_context: unknown, target: unknown) => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(target, event.path);
+    if (close.mock.callCount()) throw new Error('Temporal connection already closed');
+    return 'sent';
+  });
+  assert.deepEqual(await pilot.renewAgainstLedger(claims), { event, delivery: 'sent' });
+  assert.equal(wake.mock.callCount(), 1);
+  assert.equal(close.mock.callCount(), 1);
+});
+
+void test('#463 renew waits for projection and can replay a command committed before timeout', async t => {
+  const pilot = fixture(t, 'ordered');
+  const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('agent'));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+  let workerCanProject = false;
+  const poller = t.mock.method(Worker, 'create', () => Promise.resolve({
+    async runUntil<T>(work: () => Promise<T>) {
+      const result = work();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (workerCanProject) pilot.projectRenewals();
+      else t.mock.timers.setTime(Date.now() + 35_000);
+      return result;
+    },
+  }));
+  const renew = pilot.signedLedgerRenewal(claims);
+  await assert.rejects(renew().then(result => {
+    assert.fail(`renew returned ${JSON.stringify({ result, head: pilot.renewalHead() })}`);
+  }), blocked('renewal_projection_pending'));
+  assert.deepEqual(pilot.renewalHead(), { sequence: 4, workflowSequence: 3 });
+
+  workerCanProject = true;
+  const replay = await renew();
+  assert.partialDeepStrictEqual(replay, { event: { commandId: claims.commandId, sequence: 4 }, delivery: 'sent' });
+  assert.deepEqual(pilot.renewalHead(), { sequence: 4, workflowSequence: 4 });
+  assert.deepEqual(await renew(), replay);
+  assert.equal(poller.mock.callCount(), 2);
+});
+
 void test('#379 rejects a signed renewal at an admission fence before writing a grant edge', async t => {
   const pilot = fixture(t, 'ordered');
   const { claims } = z.object({ claims: RenewRunAuthorizationSchema }).parse(await pilot.draftRenewal('approval'));
@@ -358,7 +410,18 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   t.mock.method(PrincipalBroker.prototype, 'resolve', () => Promise.resolve(workerContext));
   const ledger = new Map<string, UsageLedgerRecord>();
   const usagePath = { scope: request.path.scope, goalId: request.path.goalId };
-  const billingAccountId = 'fixture-codex';
+  const billingAccountId = 'pilot';
+  let entryPolicy = config;
+  if (mode === 'valid') {
+    const input = join(workerRoot, 'decisions.json');
+    const destination = join(workerRoot, 'generated');
+    writeFileSync(input, JSON.stringify(decisions(workerRoot)));
+    const result = generate(input, destination);
+    assert.equal(result.status, 0, result.stderr);
+    const generated = configSchema.parse(JSON.parse(readFileSync(join(destination, 'pilot.json'), 'utf8')));
+    const rolePolicy = { ...generated.rolePolicy, policyId: config.rolePolicy.policyId };
+    entryPolicy = { ...config, rolePolicy, policyDigest: rolePolicyDigest(rolePolicy) };
+  }
   const costCenterId = 'fixture-builder';
   const usageGrant = { ...agent, grantId: 'fixture-builder-usage',
     capability: { ...agent.capability, action: 'append', purpose: 'metering',
@@ -377,7 +440,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     if (statement === 'COMMIT') { committedMetering.push(metering); return rows(); }
     if (statement.includes('v2.policy_facts()')) return Promise.resolve({ rowCount: 1, rows: [{
       role: 'service', active: true, epoch, purposes: ['metering'], privileges: ['finance'],
-      environment_id: config.environmentId, policy_digest: config.policyDigest, now: new Date(Date.parse(start) + 60_000),
+      environment_id: entryPolicy.environmentId, policy_digest: entryPolicy.policyDigest, now: new Date(Date.parse(start) + 60_000),
     }] });
     if (statement.includes('v2.policy_caller_grants') && parameters?.[6] === 'usage.append') {
       return parameters[1] === usageGrant.grantId && !(revokeAtStop && ledger.has('reservation')) ? rows({ body: usageGrant }) : rows();
@@ -408,7 +471,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   t.mock.method(ConnectionBroker.prototype, 'run',
     (_context: unknown, operation: { purpose: string }, work: (connection: Sql) => Promise<unknown>) =>
       operation.purpose === 'metering' ? transaction({ ...sql, release() {} }, work) : work(sql));
-  const { submitExecution } = createExecutionBinding({ pool: pilot.pool, journal: pilot.journal, policy: config,
+  const { submitExecution } = createExecutionBinding({ pool: pilot.pool, journal: pilot.journal, policy: entryPolicy,
     credentials: { externalId: worker.actorId, sessionId: request.sessionId }, verify: () => assert.fail('fixture principal is provided by the broker'), subject: worker,
     request, workspace: manifest.workspace, agentId: manifest.agentId, agentGrant: manifest.agentGrant,
     queueId: manifest.queueId, approvalGrantPolicyVersion: manifest.approvalGrantPolicyVersion,
@@ -493,6 +556,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     return;
   }
   const outcome = await submitExecution(request);
+  t.diagnostic(JSON.stringify({ outcome, ledger: [...ledger.keys()], pushes }));
   assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
   assert.deepEqual(outcome, blocked);
   assert.equal(naturalCompletion, false);
@@ -525,7 +589,9 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
     '-c', 'user.email=fixture@example.invalid', ...args], { encoding: 'utf8' }).trim();
   const next = git('commit-tree', baseSha + '^{tree}', '-p', baseSha, '-m', 'Advance verified fixture main');
   git('update-ref', write.baseRef, next, baseSha);
-  t.after(() => { git('update-ref', write.baseRef, baseSha, next); });
+  t.after(() => { if (git('rev-parse', write.baseRef) === next) git('update-ref', write.baseRef, baseSha, next); });
+  pilot.verifyBase(next, false);
+  await assert.rejects(pilot.attemptFor('neutral-export', 'export'), blocked('g5_unverified_base_refresh'));
   pilot.verifyBase(next);
   await pilot.claim('neutral-export');
   const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.attemptFor('neutral-export', 'export'));
@@ -533,6 +599,8 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
   assert.equal(manifest.request.planDigest, planDigest(plan));
   assert.equal(manifest.request.write?.baseSha, next);
   assert.equal(manifest.workspace.baseOid, next);
+  git('update-ref', write.baseRef, baseSha, next);
+  await assert.rejects(pilot.attemptFor('neutral-export', 'export'), blocked('g5_unverified_base_refresh'));
 });
 
 function successorPlans() {
@@ -577,23 +645,37 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
   await assert.rejects(pilot.resumeSuccessor(successor, requestId, checkpoint), blocked('pilot_queue_binding'));
 });
 
+function mockClosedGoalWorkflow(t: TestContext) {
+  const workflowId = opaqueWorkflowId(workflowKey(config.environmentId, { scope: path.scope, goalId: path.goalId }));
+  const describe = t.mock.fn(() => Promise.resolve({ status: { name: 'COMPLETED' } }));
+  t.mock.method(WorkflowClient.prototype, 'getHandle', (id: string) => {
+    assert.equal(id, workflowId);
+    return { describe };
+  });
+  return describe;
+}
+
 void test('#383 a terminal command binds the successor plan epoch while the membership epoch stays', async t => {
   const pilot = fixture(t, 'ordered');
   const { successor, pinned } = successorPlans();
   pilot.setSuccessor(successor, pinned, 'terminal-successor-b');
   pilot.finishGoal('abandoned');
+  const describe = mockClosedGoalWorkflow(t);
   assert.equal(successor.scopeEpoch, epoch + 1);
   // The membership epoch is still the predecessor's. Only the successor plan epoch names this plan.
   await assert.rejects(pilot.abandonPlan(successor, String(epoch)), blocked('pilot_queue_binding'));
   assert.deepEqual(await pilot.abandonPlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
   assert.deepEqual(await pilot.finalizePlan(successor, String(successor.scopeEpoch)), { status: 'abandoned', sequence: 4 });
+  assert.equal(describe.mock.callCount(), 2);
 });
 
 void test('#383 a terminal command for an original plan still requires the membership epoch', async t => {
   const pilot = fixture(t, 'ordered');
   pilot.finishGoal('abandoned');
+  const describe = mockClosedGoalWorkflow(t);
   await assert.rejects(pilot.abandonPlan(plan, String(epoch + 1)), blocked('pilot_queue_binding'));
   assert.deepEqual(await pilot.abandonPlan(plan, String(epoch)), { status: 'abandoned', sequence: 4 });
+  assert.equal(describe.mock.callCount(), 1);
 });
 
 void test('receipt and reconcile still check stored evidence after main advances', async t => {
@@ -610,7 +692,7 @@ void test('receipt and reconcile still check stored evidence after main advances
     await assert.rejects(pilot.attempt(verb), blocked('inventory_stop_receipt'));
   }
   for (const verb of ['export', 'attest']) {
-    await assert.rejects(pilot.attempt(verb), blocked('sandbox_base_moved'));
+    await assert.rejects(pilot.attempt(verb), blocked('g5_unverified_base_refresh'));
   }
 });
 
@@ -1007,7 +1089,10 @@ void test('F-01 blocks admission when repository dispatch is revoked between cla
 
 void test('#420 concurrent abandon replays the projected sequence when the worker reads terminal evidence', async t => {
   const pilot = fixture(t, 'ordered');
+  // The concurrent caller has already closed the workflow that projected the abandon.
+  const describe = mockClosedGoalWorkflow(t);
   assert.deepEqual(await pilot.abandonDuringProofRead(), { status: 'abandoned', sequence: 4 });
+  assert.equal(describe.mock.callCount(), 1);
 });
 
 void test('#422 finalize replays a completed projection with an outstanding Temporal completion', async t => {
@@ -1115,6 +1200,94 @@ for (const status of ['TERMINATED', 'FAILED', 'TIMED_OUT', 'CANCELLED'] as const
   });
 }
 
+for (const [verb, phase] of [['finalize', 'cancelled'], ['abandon', 'abandoned']] as const) {
+  const label = '#422 ' + verb + ' of a projected ' + phase + ' Goal ';
+  const runId = '11111111-1111-4111-8111-111111111111';
+  const terminal = { status: phase, sequence: 4 };
+  const setup = (t: TestContext, describe: () => Promise<unknown>, result: () => Promise<unknown>) => {
+    const pilot = fixture(t, 'ordered');
+    pilot.useControlFixture();
+    pilot.finishGoal(phase, runId);
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe, result }));
+    t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+    let polling = false;
+    const start = t.mock.method(Worker, 'create', () => Promise.resolve({
+      async runUntil<T>(work: () => Promise<T>) {
+        polling = true;
+        try { return await work(); }
+        finally { polling = false; }
+      },
+    }));
+    return { run: () => verb === 'finalize' ? pilot.finalizePlan(plan, String(epoch)) : pilot.abandon(),
+      start, polling: () => polling };
+  };
+
+  void test(label + 'keeps a poller until the open run closes', async t => {
+    let closed = false;
+    let startWaiting!: () => void;
+    let complete!: () => void;
+    const waiting = new Promise<void>(resolve => { startWaiting = resolve; });
+    const completion = new Promise<void>(resolve => { complete = resolve; });
+    const pilot = setup(t, () => Promise.resolve({ runId, status: { name: closed ? 'COMPLETED' : 'RUNNING' } }), () => {
+      assert.ok(pilot.polling(), 'the original workflow needs a poller after SQL projection');
+      startWaiting();
+      return completion;
+    });
+    const pending = pilot.run();
+    try {
+      assert.equal(await Promise.race([waiting, pending]), undefined, verb + ' returned while the Temporal workflow was still RUNNING');
+    } finally {
+      closed = true;
+      complete();
+    }
+    assert.deepEqual(await pending, terminal);
+    assert.equal(pilot.start.mock.callCount(), 1);
+  });
+
+  void test(label + 'blocks as pending when the open run cannot get a poller connection', async t => {
+    const pilot = fixture(t, 'ordered');
+    pilot.useControlFixture();
+    pilot.finishGoal(phase, runId);
+    const describe = t.mock.fn(() => Promise.resolve({ runId, status: { name: 'RUNNING' } }));
+    const result = t.mock.fn(() => Promise.reject(new Error('unexpected wait')));
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe, result }));
+    const failure = new Error('poller connection unavailable');
+    const connect = t.mock.method(NativeConnection, 'connect', () => Promise.reject(failure));
+    const run = () => verb === 'finalize' ? pilot.finalizePlan(plan, String(epoch)) : pilot.abandon();
+    await assert.rejects(run(), { name: 'Error', message: 'terminal_workflow_pending', cause: failure });
+    assert.equal(describe.mock.callCount(), 1);
+    assert.equal(connect.mock.callCount(), 1);
+    assert.equal(result.mock.callCount(), 0);
+  });
+
+  void test(label + 'returns the projection once the run is closed or retained away', async t => {
+    let gone = false;
+    const describe = t.mock.fn(() => gone ? Promise.reject(new WorkflowNotFoundError('expired', 'goal', undefined))
+      : Promise.resolve({ runId, status: { name: 'COMPLETED' } }));
+    const pilot = setup(t, describe, () => Promise.reject(new Error('unexpected wait')));
+    assert.deepEqual(await pilot.run(), terminal);
+    assert.equal(describe.mock.callCount(), 1, 'confirm COMPLETED before returning the projection');
+    gone = true;
+    assert.deepEqual(await pilot.run(), terminal);
+    assert.equal(describe.mock.callCount(), 2, 'check for retained history before returning the projection');
+    assert.equal(pilot.start.mock.callCount(), 0);
+  });
+
+  void test(label + 'blocks on an abnormal close, an unreachable frontend and another open lineage', async t => {
+    let reply: () => Promise<unknown> = () => Promise.reject(new Error('frontend unavailable'));
+    const pilot = setup(t, () => reply(), () => Promise.reject(new Error('unexpected wait')));
+    await assert.rejects(pilot.run(), blocked('terminal_workflow_pending'));
+    const other = '22222222-2222-4222-8222-222222222222';
+    reply = () => Promise.resolve({ runId: other, status: { name: 'RUNNING' }, raw: { workflowExecutionInfo: { firstRunId: other } } });
+    await assert.rejects(pilot.run(), blocked('terminal_workflow_pending'));
+    for (const status of ['TERMINATED', 'FAILED', 'TIMED_OUT', 'CANCELLED']) {
+      reply = () => Promise.resolve({ runId, status: { name: status } });
+      await assert.rejects(pilot.run(), blocked('terminal_workflow_abnormal'), status);
+    }
+    assert.equal(pilot.start.mock.callCount(), 0);
+  });
+}
+
 for (const phase of ['completed', 'cancelled', 'abandoned'] as const) {
   void test('#384 await-claim refuses a ' + phase + ' Goal without waiting for admission', async t => {
     const pilot = fixture(t, 'ordered');
@@ -1214,6 +1387,84 @@ void test('Fable F-01 consumes a signed review only once', async t => {
   await pilot.approve(decision, signature);
   await assert.rejects(pilot.approve(decision, signature), { message: 'owner_review_unavailable_or_consumed' });
   assert.equal(pilot.responses(), 1);
+});
+
+void test('#439 Owner-signed task grant unlocks record-verification and receipt replay', async t => {
+  const keys = generateKeyPairSync('ed25519');
+  const pilot = fixture(t, 'ordered', rolePolicy, keys.publicKey);
+  const output = join(root, 'pol439-verification');
+  mkdirSync(output, { mode: 0o700 });
+  const privateKey = join(output, 'owner.key');
+  const publicKey = join(output, 'owner.pub');
+  writeFileSync(privateKey, keys.privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  writeFileSync(publicKey, keys.publicKey.export({ format: 'pem', type: 'spki' }));
+  const grantee = ownerContext.principal.subject;
+  const task = plan.tasks[0]!;
+  const grantClaims = { version: 1, action: 'issue-grant', kind: 'verification', environmentId: config.environmentId,
+    policyDigest: config.policyDigest, path: { scope: path.scope, goalId: path.goalId }, grantee,
+    planId: path.planId, taskId: task.path.taskId, grantId: 'pol439-verify', issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  let stored: Grant | undefined;
+  const receipts: unknown[] = [];
+  const query = pilot.sql.query.bind(pilot.sql);
+  t.mock.method(pilot.sql, 'query', (statement: string, args?: unknown[]) => {
+    if (['BEGIN', 'COMMIT', 'ROLLBACK', 'SET LOCAL ROLE v2_app'].includes(statement) || statement.includes('set_config(')) {
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }
+    if (statement.includes('v2.resolve_principal')) {
+      const principal = workerContext.principal;
+      return Promise.resolve({ rows: [{ scope_id: scopeKey(path.scope), role: principal.role,
+        actor_id: principal.subject.actorId, principal_id: principal.subject.principalId, epoch: workerContext.scopeEpoch }], rowCount: 1 });
+    }
+    if (statement.includes('v2.policy_facts')) return Promise.resolve({
+      rows: [{ environment_id: config.environmentId, policy_digest: config.policyDigest }], rowCount: 1,
+    });
+    if (statement.includes('v2.lock_open_gate')) return Promise.resolve({ rows: [{ ready: true }], rowCount: 1 });
+    if (statement.includes('v2.control_grant') && args?.[1] === grantClaims.grantId) {
+      return Promise.resolve({ rows: [{ allowed: Boolean(stored) }], rowCount: 1 });
+    }
+    if (statement.includes('v2.record_g5_verification')) {
+      if (receipts.length) return Promise.resolve({ rows: [], rowCount: 0 });
+      receipts.push(args?.[0]);
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    }
+    return query(statement, args);
+  });
+  const issue = t.mock.method(PolicyAdmin.prototype, 'issueRootGrant', (context: TenantContext, grant: Grant, correlationId: string) => {
+    assert.deepEqual(context, ownerContext);
+    assert.equal(correlationId, grantClaims.grantId);
+    stored = grant;
+    return Promise.resolve();
+  });
+  async function record(grant: Grant) {
+    const checkPath = { ...task.path, executionRunId: 'pol439-builder' };
+    const exactRevision = baseSha;
+    const verificationCheckId = task.dod[0]!.verificationCheckId;
+    const claims = { action: 'record-verification', environmentId: config.environmentId,
+      check: { path: checkPath, exactRevision, verificationCheckId, result: 'pass', verifiedBy: grantee, grant,
+        evidence: { evidenceId: 'pol439-check', revision: 1, digest: canonicalDigest(checkPath) } } };
+    const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), keys.privateKey).toString('base64url');
+    const file = join(output, 'verification.json');
+    writeFileSync(file, JSON.stringify({ claims, signature }));
+    return pilot.grantCommand('record-verification', file);
+  }
+  const taskGrant = GrantSchema.parse({ ...agent, grantId: grantClaims.grantId, grantee, delegationAllowed: false,
+    issuedAt: grantClaims.issuedAt, expiresAt: grantClaims.expiresAt,
+    capability: { ...agent.capability, capabilityId: 'g5-pilot-' + canonicalDigest(grantClaims), action: 'verify', purpose: 'verify',
+      resource: { kind: 'task', resourceId: task.path.taskId, scope: path.scope } } });
+  await assert.rejects(record(taskGrant), /grant_unavailable/u);
+  assert.equal(receipts.length, 0);
+  const claims = join(output, 'claims.json');
+  const proof = join(output, 'proof.json');
+  writeFileSync(claims, JSON.stringify(grantClaims));
+  execFileSync(process.execPath, ['--import', 'tsx', 'tools/g5-owner-sign.ts', 'grant', privateKey, publicKey, claims, proof]);
+  const grant = z.object({ grant: GrantSchema }).parse(await pilot.grantCommand('issue-grant', proof)).grant;
+  assert.equal(issue.mock.callCount(), 1);
+  assert.partialDeepStrictEqual(grant, { grantId: taskGrant.grantId, grantee, delegationAllowed: false,
+    expiresAt: grantClaims.expiresAt, capability: { action: 'verify', purpose: 'verify', resource: taskGrant.capability.resource } });
+  const first = await record(grant);
+  assert.deepEqual(await record(grant), first);
+  assert.equal(receipts.length, 1);
 });
 
 void test('Fable F-02 accepts up to 24 hours and rejects inverted, zero and longer grant lifetimes', () => {
@@ -1323,6 +1574,18 @@ void test('#379 prepare --bind-legacy returns the existing identity without a ne
   assert.equal(pilot.claimCount(), 0);
 });
 
+void test('#454 prepare --bind-legacy identifies a refused goal.create grant', async t => {
+  const pilot = fixture(t, 'ordered');
+  const decisionId = 'a'.repeat(64);
+  const denial = new PolicyDenied(decisionId, 'grant_invalid_or_expired');
+  const bind = t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.reject(denial));
+  await assert.rejects(pilot.bindLegacy(), {
+    message: 'bind_legacy_goal_create grant_invalid_or_expired decision=' + decisionId,
+    cause: denial,
+  });
+  assert.equal(bind.mock.callCount(), 1);
+});
+
 void test('Fable F-03 review output strips callback data', async t => {
   const pilot = fixture(t, 'review');
   t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
@@ -1370,4 +1633,34 @@ void test('F-04 pilot CLI retrieves a Run card for the committed approval and re
   assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
   assert.equal(open.mock.callCount(), 1);
   assert.equal(pilot.claimCount(), 0);
+});
+
+void test('#439 builder grant follows the plan budget for unbound and bound windows', async () => {
+  const window = { window_id: 'w-grant-budget', starts_at: new Date('2026-12-11T00:00:00Z'),
+    ends_at: new Date('2026-12-11T01:00:00Z'), max_calls: 1, openrouter_cap_micros: 0, lane: 'g3' as const };
+  const costCenterId = 'builder-cost-center';
+  const historical_digest = pilotBudgetDigest(window, 'pilot', costCenterId);
+  const root = { ...window, historical_digest, account_id: null, cost_center_id: null, generation: null };
+  let rows: Record<string, unknown>[] = [root];
+  const sql: Sql = { query(statement) {
+    const result = statement.includes('v2.reasoning_windows') ? rows : rows.filter(
+      row => 'account_id' in row && row.account_id !== null);
+    return Promise.resolve({ rows: result, rowCount: result.length });
+  } };
+  const issue = (center = costCenterId) => assertPilotBuilderBudget(sql, path, window.window_id, center);
+  await issue();
+  await assert.rejects(issue('unapproved-center'), /pilot_grant_cost_center/u);
+  const bound = { ...root, account_id: 'pilot', cost_center_id: costCenterId, generation: 0,
+    authorized_cap_ref: historical_digest };
+  rows = [bound];
+  await issue();
+  rows = [{ ...bound, account_id: 'unapproved-account' }];
+  await assert.rejects(issue(), /pilot_grant_cost_center/u);
+  rows = [{ ...bound, historical_digest: canonicalDigest('different-budget') }];
+  await assert.rejects(issue(), /pilot_grant_cost_center/u);
+  const successor = { ...bound, window_id: 'successor', generation: 1 };
+  rows = [successor, root];
+  await issue();
+  rows = [{ ...successor, authorized_cap_ref: canonicalDigest('different-budget') }, root];
+  await assert.rejects(issue(), /pilot_grant_cost_center/u);
 });

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot } from './temporal-pilot.ts';
+import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
+  temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -22,6 +23,7 @@ const checkGate = z.strictObject({
 const tapGate = z.strictObject({
   slot: slot.refine(value => value !== 'v2'), kind: z.literal('tap'), script,
   title: label, minimum: id, requiredCase: label.optional(), requiredCases: z.array(label).min(1).optional(),
+  pilotCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate pilot case').optional(),
 });
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 export const policySchema = z.strictObject({
@@ -85,12 +87,22 @@ const caseLabels = {
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
+    '#441/A-03 transition receipt writes require the pilot provision login',
+    '#350/A-01 Telegram checkpoint baseline requires the pilot provision login',
+    '#450/A-02 pre-plan close SQL requires the pilot control login',
+    '#454/A-01 caller grant receipts require the pilot provision login',
+    '#454/A-02 create predecessor migration preserves historical caller receipts',
   ],
   // Stored schema-v1 canonical decisions still carry this slot.
   'integration-postgres-b': legacyPostgresBCases,
   'integration-postgres-b-publication': [
     '#415/A-03 publication requires a bound publisher',
     '#415/A-06 publication evidence requires the independent reader',
+    '#443/A1 provisioning login cannot write verifier receipts',
+    '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
+    '#443/A1 verifier ingest serializes with production revoke',
+    '#351 G5 CLI Telegram binding and concurrent run conflict',
+    '#351 G5 CLI Telegram binding and concurrent topic conflict',
     ...legacyPostgresBCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
@@ -125,6 +137,19 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
 }
 
+const transitionCloseFiles = [
+  'temporal-pilot-deployment-transition.test.ts',
+  'temporal-pilot-verifier-revoke.test.ts',
+  'temporal-pilot-verifier-expiry.test.ts',
+  'temporal-pilot-preplan-close-proof.test.ts',
+  'temporal-pilot-preplan-close-race.test.ts',
+  'temporal-pilot-preplan-close-retry-cancel.test.ts',
+  'temporal-pilot-preplan-close-retry-finish.test.ts',
+  'temporal-pilot-preplan-close-transition.test.ts',
+  'temporal-pilot-preplan-close-work.test.ts',
+  'temporal-pilot-preplan-close-readiness.test.ts',
+];
+
 const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
@@ -133,10 +158,21 @@ const fileLabels = {
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
+    ...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts',
   ],
-  [temporalPilotDispatchPlannerSlot]: ['temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts'],
-  [temporalPilotCritiqueSlot]: ['temporal-pilot-critique.test.ts'],
+  [temporalPilotDispatchPlannerSlot]: [
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
+    'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
+  ],
+  [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
+  [temporalPilotCritiqueSlot]: [
+    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts',
+  ],
   'integration-temporal-workflow': ['workflow.test.ts'],
   'integration-temporal-brain': ['brain.test.ts'],
   'integration-temporal-br20': ['br20-stock.test.ts'],
@@ -254,7 +290,7 @@ export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDiges
 }
 
 /**
- * A candidate that proposes a policy change still runs the protected roster. Only the S3
+ * A candidate that proposes a policy change runs protected commands with monotonic proposed TAP expectations. Only the S3
  * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
  */
 export function policyUnchanged(evaluation: Evaluation): boolean {

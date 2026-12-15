@@ -291,24 +291,27 @@ GitHub.prototype.artifact = async (run, name) => {
   return preload;
 }
 
-function preparedPullRequest(t: TestContext, ...changedFiles: string[]) {
+type FixtureChange = string | { path: string; before: string; after: string };
+function preparedPullRequest(t: TestContext, ...changedFiles: FixtureChange[]) {
   const { repo } = gitFixture(t);
   const dir = dirname(repo);
   const env = { ...process.env, GIT_AUTHOR_DATE: '2026-11-22T00:00:00Z', GIT_COMMITTER_DATE: '2026-11-22T00:00:00Z' };
   mkdirSync(join(repo, 'tools/trusted-admission'), { recursive: true });
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
   writeFileSync(join(repo, policyPath), readFileSync(resolve(import.meta.dirname, '../..', policyPath)));
-  for (const file of changedFiles) {
+  for (const change of changedFiles) {
+    const file = typeof change === 'string' ? change : change.path;
     mkdirSync(dirname(join(repo, file)), { recursive: true });
-    writeFileSync(join(repo, file), file.endsWith('.md') ? '# fixture\n' : '// fixture\n');
+    writeFileSync(join(repo, file), typeof change !== 'string' ? change.before : file.endsWith('.md') ? '# fixture\n' : '// fixture\n');
   }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'old develop');
   const staleBase = git('rev-parse', 'HEAD');
   // The PR branched from the old develop and was not rebased (run 45012047265).
   git('checkout', '--quiet', '-b', 'candidate');
-  for (const file of changedFiles) {
-    writeFileSync(join(repo, file), file.endsWith('.md') ? '# fixture\n\nEdited by the PR.\n' : '// fixture\n// Edited by the PR.\n');
+  for (const change of changedFiles) {
+    const file = typeof change === 'string' ? change : change.path;
+    writeFileSync(join(repo, file), typeof change !== 'string' ? change.after : file.endsWith('.md') ? '# fixture\n\nEdited by the PR.\n' : '// fixture\n// Edited by the PR.\n');
   }
   git('add', '--all');
   git('commit', '--quiet', '-m', 'docs-only candidate');
@@ -468,9 +471,8 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
   assert.equal(denied.stderr.trim(), 'Admission error: Execution proof binding mismatch for v2');
 });
 
-void test('S4b Ready fixture uses a bound executor receipt without a legacy integration run', t => {
-  const { revision, candidate, manifest, requestText, responses, addArtifact, control } =
-    preparedPullRequest(t, ...fixtures.mixed.paths);
+function collectFixture(prepared: ReturnType<typeof preparedPullRequest>, tapBySlot: Record<string, string> = {}) {
+  const { revision, candidate, manifest, requestText, responses, addArtifact, control } = prepared;
   const controller = { ...realController, head_sha: candidate };
   const executor = { ...realExecutor, head_sha: revision, conclusion: 'success' };
   const incomplete = { ...executor, id: executor.id + 1, conclusion: 'failure' };
@@ -484,11 +486,11 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
       const ok = run === executor || index === 0;
       const checkRunId = 710 + index;
       if (ok) {
-        const observation = gate.kind === 'check'
+        const tap = tapBySlot[gate.slot] ?? (pilotNamesFor(gate.slot) ? pilotTap(pilotNamesFor(gate.slot)) : undefined);
+        const observation = tap !== undefined ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, tap)
+          : gate.kind === 'check'
           ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
-          : pilotNamesFor(gate.slot)
-            ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, pilotTap(pilotNamesFor(gate.slot)))
-            : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
+          : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
             suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
             requiredCase: gate.requiredCase, requiredCases: gate.requiredCases };
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
@@ -508,6 +510,74 @@ void test('S4b Ready fixture uses a bound executor receipt without a legacy inte
   });
   assert.equal(collected.status, 0, collected.stderr);
   addArtifact(executor, 'admission-result-1', 30, readFileSync(collected.manifestFile, 'utf8'));
+  return { controller, executor, incomplete };
+}
+
+for (const [slot, afterFirstRaise] of [
+  ['integration-postgres-b-recovery', false],
+  ['integration-postgres-b-recovery', true],
+  ['integration-temporal-pilot-critique', false],
+] as const) {
+  void test(`#426 controller, executor and publisher admit an approved extra case in ${slot}${afterFirstRaise ? ' after the first raise merged' : ''}`, async t => {
+    const active = policy.roster.find(entry => entry.slot === slot);
+    assert.ok(active?.kind === 'tap');
+    const gate = afterFirstRaise ? { ...active, minimum: active.minimum + 1 } : active;
+    const pilotNames = pilotNamesFor(slot);
+    const names = [...(pilotNames ?? gate.requiredCases ?? [])];
+    while (names.length < gate.minimum) names.push(`existing case ${names.length + 1}`);
+    names.push('new case');
+    const tap = pilotNames ? pilotTap(names) : [
+      `# Subtest: ${gate.title}`, ...names.map((name, i) => `    ok ${i + 1} - ${name}`),
+      `    1..${names.length}`, `ok 1 - ${gate.title}`, '1..1', `# tests ${names.length}`, '# fail 0', '# skipped 0', '# todo 0',
+    ].join('\n');
+    const effective = { ...gate, minimum: names.length, ...(pilotNames && { pilotCases: names }) };
+    const base = { ...policy, roster: [policy.roster[0]!, gate] };
+    const proposal = { ...base, version: base.version + 1, gateVersion: base.gateVersion + 1, roster: [
+      base.roster[0], { ...effective, title: 'candidate title', script: 'candidate', requiredCases: ['candidate requirement'] },
+      { ...gate, slot: 'integration-new', script: 'candidate' },
+    ] };
+    // The same TAP must fail when the Owner is offered a policy edit without the matching expectations.
+    const unchanged = preparedPullRequest(t, { path: policyPath, before: JSON.stringify(base),
+      after: JSON.stringify({ ...base, version: proposal.version }) });
+    assert.throws(() => collectFixture(unchanged, { [slot]: tap }),
+      pilotNames ? /add 'new case' to the protected list/ : new RegExp(`raise ${slot} minimum ${gate.minimum} -> ${names.length}`));
+    const prepared = preparedPullRequest(t, { path: policyPath, before: JSON.stringify(base), after: JSON.stringify(proposal) });
+    const { manifest, candidate, control } = prepared;
+    const { executor } = collectFixture(prepared, { [slot]: tap });
+    assert.deepEqual(manifest.roster, [base.roster[0], effective]);
+    assert.equal(manifest.binding.policyVersion, base.version);
+    const verify = () => {
+      const observed = control('observe', { action: 'completed', workflow_run: executor }, 900);
+      assert.equal(observed.status, 0, observed.stderr);
+      return JSON.parse(readFileSync(observed.manifestFile, 'utf8')) as Receipt;
+    };
+    const receipt = verify();
+    assert.deepEqual(receipt.binding, manifest.binding);
+    assert.equal(receipt.binding.rosterDigest, rosterDigest([policy.roster[0]!, effective]));
+    const { repositoryId, target, candidateSha } = receipt.binding;
+    const subject = { repositoryId, target, candidateSha };
+    const { ctx } = appCheckFixture(subject, approvalPolicySchema.parse(JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '../..', approvalPolicyPath), 'utf8'))), () => new Date('2026-12-10T00:00:00Z'));
+    const denied = await settleExecution(ctx, { ...subject, pullRequest: 103, request: manifest.controller }, receipt);
+    assert.equal(denied?.admit, false);
+    const owner = ctx.policy.ownerIds![0]!;
+    const input = { candidate_sha: candidate, scope: manifest.binding.scope, proposed_digest: manifest.binding.proposedDigest,
+      review_ref: 'https://github.com/example/repository/pull/103#pullrequestreview-83', ttl_hours: '6' };
+    const dispatch = { runId: 700, runAttempt: 1, eventName: 'workflow_dispatch', actorId: owner,
+      senderId: owner, actor: 'owner', triggeringActor: 'owner' };
+    await assert.rejects(approve(ctx, receipt.binding, { ...input, proposed_digest: receipt.binding.policyDigest }, owner, dispatch),
+      /Approval digest differs/);
+    await assert.rejects(approve(ctx, receipt.binding, { ...input, candidate_sha: prepared.revision }, owner, dispatch),
+      /Approval SHA differs/);
+    const admitted = await approve(ctx, receipt.binding, input, owner, dispatch, () => Promise.resolve(verify()));
+    assert.equal(admitted?.admit, true);
+  });
+}
+
+void test('S4b Ready fixture uses a bound executor receipt without a legacy integration run', t => {
+  const prepared = preparedPullRequest(t, ...fixtures.mixed.paths);
+  const { candidate, manifest, responses, control } = prepared;
+  const { controller, executor, incomplete } = collectFixture(prepared);
   const inputs = { scenario: 'aggregate-only', fixture: 'mixed', branch: 'develop', pull_request: '103',
     candidate_sha: candidate, evidence_run: '', incomplete_run: String(incomplete.id), control_run: String(executor.id) };
   const rehearse = () => control('e2e', { inputs }, 900);
@@ -1085,7 +1155,7 @@ void test('#281 fail-fast is enabled for the executor suite matrix', () => {
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
-  assert.equal(all.length, 14);
+  assert.equal(all.length, 15);
   assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.

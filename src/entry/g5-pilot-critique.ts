@@ -14,7 +14,7 @@ import type { CritiqueDispatch, CritiqueRequest } from '../planning/critique.ts'
 import { requirePilotCritiqueRequest } from '../reasoning/critique-dispatch.ts';
 import { runPilotCriticActivity } from '../reasoning/activity.ts';
 import { buildCritiquePrompt } from '../reasoning/prompt.ts';
-import { CLI_ROUTES, MAX_PROMPT_BYTES } from '../reasoning/routes.ts';
+import { MAX_PROMPT_BYTES } from '../reasoning/routes.ts';
 import { PilotCriticStore } from '../reasoning/store.ts';
 import { PilotBlocked, requirePilot } from './g5-pilot-dispatch-config.ts';
 
@@ -74,19 +74,19 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
 }): CritiqueDispatch & { verify(signal: AbortSignal): Promise<void> } {
   const { path, store, options, context } = input;
   const goal = { scope: path.scope, goalId: path.goalId };
-  const route = CLI_ROUTES.challenger;
   const beforeStart = (signal: AbortSignal) => requirePilotStart(() => options.enabled(), signal);
   const bind = async (request: CritiqueRequest, signal: AbortSignal) => {
     requirePilotCritiqueRequest(request, path, input.planDigest, input.manifestDigest);
     const { slot, turnId, planDigest } = request;
     const requestDigest = canonicalDigest(request);
+    requirePilot(input.requests.some(scheduled => canonicalDigest(scheduled) === requestDigest), 'pilot_critique_schedule');
     const invocationId = canonicalDigest({ path, turnId, phase: 'critique' });
     const head = await input.broker.run(context, { purpose: 'reason', action: 'read' },
       sql => readGoalHead(sql, goal, input.environmentId), signal);
     requirePilot(await input.check(head), 'pilot_planning_fence');
     const fenceDigest = canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
       sequence: head.workflow_sequence, token: head.workflow_token });
-    return { slot, turnId, planDigest, requestDigest, invocationId, fenceDigest };
+    return { slot, turnId, planDigest, requestDigest, invocationId, fenceDigest, route: request.route };
   };
   const ledger = new PostgresCritiqueLedger(input.broker);
   const verifySettled = async (requests: readonly CritiqueRequest[], state: ReturnType<typeof critiqueState>, signal: AbortSignal) => {
@@ -140,8 +140,8 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
         version: 1, invocationId, scope: path.scope, costCenterId: input.costCenterId, brainId: null, issueId: '332',
         work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId },
         agentRole: 'challenger', phase: 'critique', traceId: invocationId, correlationId: invocationId,
-        requested: { provider: route.provider, model: route.model, family: route.family },
-        route: route.ledger, billingAccountId: input.billingAccountId, reservedAt: new Date().toISOString(),
+        requested: request.route,
+        route: 'claude_cli', billingAccountId: input.billingAccountId, reservedAt: new Date().toISOString(),
       };
       let launch: PreparedLaunch;
       try { launch = await options.prepare(context, request, prompt, signal); }

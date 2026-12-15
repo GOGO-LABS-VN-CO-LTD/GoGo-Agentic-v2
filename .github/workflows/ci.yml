@@ -246,6 +246,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The legacy caller replay uses a pinned historical release from local Git objects.
+          fetch-depth: ${{ (matrix.script == 'test:temporal-pilot-critique:it' || matrix.script == 'test:temporal-pilot:it') && '0' || '1' }}
           persist-credentials: false
       - name: Check Docker on the runner
         run: *check_docker
@@ -312,7 +314,7 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
-            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-critique)
+            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit
               ;;
@@ -384,6 +386,23 @@ jobs:
               if (minimum < 1 || required == "" || suites != 1 || completed != 1 || invalid || passed < minimum || found != 1) exit 1;
             }
           ' g5-integration.log
+
+      - name: Slot minimum covers every observed case (${{ env.CANDIDATE_SHA }})
+        if: >-
+          matrix.kind != 'launcher' && steps.receipt.outputs.reused != 'true' &&
+          (success() || (failure() && (steps.postgres-gate.outcome == 'failure' ||
+          steps.temporal-gate.outcome == 'failure' || steps.g5-gate.outcome == 'failure')))
+        env:
+          SLOT: ${{ matrix.name }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          case "$KIND" in
+            postgres) log=integration.log ;;
+            temporal) log=temporal-integration.log ;;
+            g5) log=g5-integration.log ;;
+            *) echo "::error::unknown slot kind $KIND"; exit 1 ;;
+          esac
+          node --import tsx tools/slot-report.ts "$SLOT" "$log"
 
   integration:
     name: >-
@@ -479,6 +498,13 @@ jobs:
           }
           replaceShard('integration-temporal-pilot',
             ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);
+          // Require the new slot during rollout even if scope emits the old matrix.
+          const transitionClose = 'integration-temporal-pilot-transition-close';
+          if (!expected.has(transitionClose)) {
+            const gate = expected.get('integration-temporal-pilot-dispatch-planner');
+            if (!gate) throw new Error('Missing protected pilot dispatch and planner gate');
+            expected.set(transitionClose, gate);
+          }
           for (const { name, gate } of matrix) {
             if (!expected.has(name)) {
               if (typeof gate !== 'string' || !gate.trim()) throw new Error(`Missing gate for shard: ${name}`);

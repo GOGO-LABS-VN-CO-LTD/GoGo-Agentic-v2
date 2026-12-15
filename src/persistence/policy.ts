@@ -65,7 +65,8 @@ type PolicyChecks = {
   recheck?: (sql: Sql, decision: Readonly<PolicyDecision>) => Promise<boolean>;
   beforeCommandReceipt?: () => Promise<void>;
   // A retry must reauthorize, but an exact committed inbox replay cannot acquire a second linked receipt.
-  commandReplay?: { requestHash: string };
+  commandReplay?: { requestHash: string; legacyPilotBind?: boolean };
+  commandRequestHash?: string;
   brainRead?: BrainInvocation;
 };
 
@@ -193,6 +194,15 @@ export class PolicyGate {
         || (record && decision.binding.kind === 'explain')) {
       return reject(refusal(decision, 'policy_binding_required'));
     }
+    if (request.grant?.grantId.startsWith('g5-preplan-close-')) {
+      const allowed = row.operationId === 'goal.control.owner' && decision.binding.kind === 'command'
+        && checks.commandRequestHash && (await sql.query(
+          'SELECT v2.preplan_close_grant_allows($1,$2,$3,$4,$5,$6) AS allowed',
+          [request.grant.grantId, decision.binding.goalId, decision.binding.commandId,
+            checks.commandRequestHash, request.correlationId, request.expectedRevision],
+        )).rows[0]?.allowed === true;
+      if (!allowed) return reject(refusal(decision, 'preplan_close_grant_binding'));
+    }
     if (checks.recheck && await checks.recheck(sql, structuredClone(decision)) !== true) {
       return reject(refusal(decision, 'policy_sql_recheck_denied'));
     }
@@ -200,7 +210,14 @@ export class PolicyGate {
 
     if (checks.commandReplay) {
       if (decision.binding.kind !== 'command') return reject(refusal(decision, 'policy_binding_required'));
-      const linked = await sql.query(`SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked`, [
+      // Historical recovery cuts can verify the original grant with exact command replay.
+      const supportsReissue = checks.commandReplay.legacyPilotBind && (await sql.query(
+        "SELECT pg_catalog.to_regprocedure('v2.policy_legacy_create_replay(text,text,text,text,text,text,text)') IS NOT NULL AS available",
+      )).rows[0]?.available === true;
+      const replayQuery = supportsReissue
+        ? 'SELECT v2.policy_legacy_create_replay($1,$2,$3,$4,$5,$6,$7) AS linked'
+        : 'SELECT v2.policy_command_replay($1,$2,$3,$4,$5,$6,$7) AS linked';
+      const linked = await sql.query(replayQuery, [
         decision.binding.goalId, decision.binding.commandId, checks.commandReplay.requestHash, row.operationId,
         decision.requestDigest, decision.targetDigest, request.correlationId,
       ]);

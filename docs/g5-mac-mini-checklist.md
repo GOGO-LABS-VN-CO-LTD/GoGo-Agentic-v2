@@ -76,7 +76,7 @@ toàn bộ giá trị trong dấu `<...>` bằng quyết định đã xác minh,
   "database": {
     "bootstrap": "<bootstrap-dsn-path>", "migrator": "<migrator-dsn-path>", "provision": "<provision-dsn-path>",
     "control": "<control-dsn-path>", "app": "<app-dsn-path>", "recovery": "<recovery-dsn-path>",
-    "verifier": "<verifier-dsn-path>", "doctor": "<doctor-dsn-path>"
+    "verifier": "<verifier-dsn-path>", "verification": "<verification-dsn-path>", "doctor": "<doctor-dsn-path>"
   },
   "githubReadbackTokenFile": "<control-github-readback-token-path>",
   "custody": { "directory": "<journal-dir>", "witness": "<witness-path>", "keyFile": "<hmac-key-path>" },
@@ -140,19 +140,100 @@ Hai row evidence chỉ cho phép cùng Product scope (`sharedRead: false`).
 | `evidence.export` | `g5-worker` · `worker/service` | `brain` / `g5-pilot-planning` | `verify` | `evidence.export` |
 | `evidence.export` | `g5-owner` · `cli/owner` | `brain` / `g5-pilot-planning` | `verify` | `ownerEvidenceExport` |
 
-1. Giữ gate gọi model đóng. Owner duyệt bảng 14 operation và digest mới
-   `49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f`
+1. Giữ gate gọi model đóng. Owner duyệt 15 operation và chuyển từ digest
+   `49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f` sang
+   `6ec0090ac661eb837389c0a51e35af9d2fc436019ce4e7f81f00d760ab91dac8`
    trước khi commission.
 2. Sinh bundle mới từ release đã duyệt. Đối chiếu digest trong
    `commission.json`, `doctor.json`, `pilot.json` và cả hai file claims.
 3. Owner ký lại owner proof trên máy riêng, custodian ký lại worker proof.
    Đối chiếu custody plan đã duyệt với digest mới. Dừng nếu proof hoặc
    custody plan còn ghim digest cũ.
-4. Recommission theo [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini).
-   Deployment đã ghim digest cũ sẽ trả `deployment_binding`. Giữ gate đóng
-   và dừng chờ phương án chuyển deployment được Owner duyệt.
-5. Chỉ chạy pilot `prepare` sau khi `doctor` báo **READY** cho đúng deployment
-   với digest mới. Dừng nếu digest lệch hoặc `doctor` chưa **READY**.
+4. Trên clone đã restore, áp migration `0083_deployment_transition.sql` qua
+   migrator bằng login `g5_migrate`. Giữ gate gọi model đóng. Chuẩn bị JSON
+   RolePolicy nguồn và [claims theo schema](../src/contracts/deployment-transition.ts)
+   khớp baseline đã đo gồm environment, full release SHA, hai digest,
+   delta #439, RUN/Goal/Workflow và lineage, recovery generation, plan digest,
+   approval ID, nonce và expiry. Owner ký proof trên máy riêng.
+
+   ```sh
+   node --import tsx tools/g5-owner-sign.ts transition-deployment "$OWNER_KEY_FILE" owner.pub transition-claims.json transition-proof.json
+   ./deploy/g5/host/g5-pilot.sh transition-deployment "$G5_PILOT_CONFIG" from-role-policy.json transition-proof.json
+   ```
+
+   Chạy lệnh thứ hai dưới `gogo-runtime` từ checkout của release Owner đã ký.
+   `G5_PILOT_CONFIG` dùng bundle `TO`. Ba file đầu vào trên host dùng mode
+   `0600`. Lưu receipt từ stdout và đối chiếu environment, hai digest, nonce.
+   Nếu mất ACK, gửi lại cùng proof để đọc lại receipt.
+5. Sau khi nhận receipt, recommission theo
+   [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini)
+   bằng proof và custody plan đã ghim `TO`. Chỉ chạy `prepare --bind-legacy`
+   khi `doctor` báo **READY** trên đúng deployment và digest `TO`.
+   Cutover live #385 cần proof Owner riêng cho baseline thực đo.
+
+Pilot #439 cần hai proof Owner ký trên máy riêng sau khi Goal và authority tương ứng
+đã có. Claims dùng `version: 1`, `action: "issue-grant"`, `environmentId`,
+`policyDigest`, `path: { scope, goalId }`, `grantId`, `grantee` và `issuedAt`.
+
+- `kind: "builder-usage"` dùng subject `g5-worker` và `costCenterId` trong budget
+  binding của Goal. Grant có hạn 24 giờ từ `issuedAt`. Trích object `usageBinding`
+  từ output để cấp cho `gogo-exec` qua `G5_USAGE_BINDING_PATH`.
+- `kind: "verification"` dùng subject `g5-owner` cùng `planId`, `taskId` và
+  `expiresAt` Owner duyệt. Dùng object `grant` trong check khi ký verification
+  receipt cho đúng execution run và SHA đã chuẩn bị.
+
+```sh
+node --import tsx tools/g5-owner-sign.ts grant "$OWNER_KEY_FILE" owner.pub grant-claims.json grant-proof.json
+./deploy/g5/host/g5-pilot.sh issue-grant "$G5_PILOT_CONFIG" "$GOAL_ID" grant-proof.json
+```
+
+Lệnh host chạy dưới `gogo-runtime`. #385 cần dời REL, sinh lại artifacts, ký lại
+proof gắn digest và chạy transition, giữ receipt rồi recommission trước khi diễn tập S-04b-2.
+
+### TG-2 · Đổi policy Telegram sau khi drain lượt 1
+
+Giữ planning gate và Telegram gate thực tế trên host ở trạng thái `closed`.
+Dừng lane đang chạy, xác nhận backup đã thử restore và dùng cùng checkout
+release đã duyệt cho cả hai bundle. Áp schema mới và chạy lại `commission`
+với **bundle mặc định** để cấp quyền đọc checkpoint cho `g5_doctor`. Chạy
+`doctor` trên bundle mặc định và lưu receipt lịch sử qua scoped reader.
+
+1. Sinh bundle v3 bằng `g5-config-gen` với `policyProfile: "telegram-v3"`.
+   Dùng thư mục v3 riêng và đường dẫn riêng cho hai identity proof. Giữ
+   environment, scope, subject, epoch, database, custody và key hiện tại.
+   Ký hai identity proof v3 bằng key đã dùng ở v2. Giữ nguyên cả bundle v2.
+2. Trỏ symlink thư mục `G5_ACTIVE` tới bundle v2. Dùng đường dẫn qua symlink
+   cho `pilot.json` và `doctor.json`. Các process đã drain phải nạp lại config
+   từ symlink khi khởi động. Đo baseline dưới lock bằng hai gate file root-owned
+   chứa `closed`. Lưu draft với mode 0600.
+
+   ```sh
+   umask 077
+   node --import tsx tools/g5-pilot.ts telegram-transition-baseline \
+     "$G5_ACTIVE" "$G5_V2_DIR" "$G5_V3_DIR" "$PLANNING_GATE" "$TELEGRAM_GATE" > "$TG_DRAFT"
+   ```
+
+3. Owner đối chiếu đường dẫn tuyệt đối của symlink `G5_ACTIVE`, full release SHA, 15 → 17 operation, hai policy digest,
+   bundle digest, scope, key pin, schema, journal và số policy receipt.
+   Bổ sung `version: 1`, `action: "transition-telegram-policy"`, nonce riêng
+   và `expiresAt` UTC vào draft. Ký off-host bằng
+   `g5-owner-sign transition-deployment` và bàn giao proof vào
+   `$G5_V3_DIR/transition-proof.json` với mode 0600.
+4. Giữ cả hai gate đóng trong suốt commit, activation và doctor.
+
+   ```sh
+   node --import tsx tools/g5-pilot.ts transition-telegram-policy \
+     "$G5_ACTIVE" "$G5_V2_DIR" "$G5_V3_DIR"
+   node --import tsx tools/g5-pilot.ts doctor "$G5_ACTIVE/doctor.json" --telegram-checkpoint
+   ```
+
+   CAS và receipt commit cùng transaction. Nếu process dừng khi DB đã ở v3
+   và symlink còn ở v2, chạy lại đúng lệnh với cùng hai bundle và proof.
+   Retry xác minh receipt, deployment hiện tại và baseline trước khi đổi
+   symlink nguyên tử. Giữ gate đóng nếu giao dịch hoặc doctor báo lỗi. Lưu
+   receipt ID, hai digest và readback scoped của receipt v2 trước khi xét mở
+   lượt 2. Chạy checkpoint doctor trước khi có hoạt động mới vì baseline
+   đối chiếu đúng số receipt và journal tại thời điểm chuyển.
 
 ### Ký và bàn giao artifact
 
@@ -276,6 +357,7 @@ lại với cùng biến và secret. Host kit chỉ mở lại datastore đang �
 | `app` / `runtime-app.dsn` | `g5_exec_app`, app qua tenant RLS và đọc digest worker pin |
 | `recovery` / `runtime-recovery.dsn` | `g5_recovery`, recovery gate |
 | `verifier` / `runtime-verifier.dsn` | `g5_inventory_verifier`, verify inventory |
+| `verification` / `runtime-verification.dsn` | `g5_check_ingest`, ghi signed verification cho pilot dispatch |
 | `doctor` / `runtime-doctor.dsn` | `g5_doctor`, đọc gate và pin theo §7 |
 
 Chuẩn bị mật khẩu cho các login G5 trước bootstrap. Commission tạo role và

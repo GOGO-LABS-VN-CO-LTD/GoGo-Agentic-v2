@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { launchFailure } from '../contracts/cli.ts';
 import type { LaunchFailure } from '../contracts/cli.ts';
-import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES } from '../reasoning/routes.ts';
+import { cliArgs, LAUNCH_MS, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, CLI_ROUTES, type RouteSelection } from '../reasoning/routes.ts';
 import type { Role } from '../reasoning/routes.ts';
 import type { EffectFenceToken } from '../persistence/effects.ts';
 import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_MAX_MS, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY,
@@ -819,8 +819,8 @@ export class DockerLauncher {
     }
   }
 
-  prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal): Promise<PreparedLaunch> {
-    return this.#prepare(turn, role, treeInput, prompt, signal);
+  prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal, selected?: Extract<RouteSelection, { provider: 'codex' | 'claude' }>): Promise<PreparedLaunch> {
+    return this.#prepare(turn, role, treeInput, prompt, signal, undefined, selected);
   }
 
   stageG5(turn: Turn, tree: string, credentialRef: string, token: EffectFenceToken,
@@ -834,13 +834,16 @@ export class DockerLauncher {
     return containerMismatches(observed, expected).length === 0;
   }
 
-  #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal): Promise<PreparedLaunch>;
+  #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal,
+    g5?: undefined, selected?: Extract<RouteSelection, { provider: 'codex' | 'claude' }>): Promise<PreparedLaunch>;
   #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal: AbortSignal,
     g5: { credentialRef: string; token: EffectFenceToken; checkLease: (signal: AbortSignal) => Promise<void> }): Promise<G5CredentialStage>;
   async #prepare(turn: Turn, role: Role, treeInput: string, prompt: string, signal?: AbortSignal,
-    g5?: { credentialRef: string; token: EffectFenceToken; checkLease: (signal: AbortSignal) => Promise<void> }): Promise<PreparedLaunch | G5CredentialStage> {
+    g5?: { credentialRef: string; token: EffectFenceToken; checkLease: (signal: AbortSignal) => Promise<void> }, selected?: Extract<RouteSelection, { provider: 'codex' | 'claude' }>): Promise<PreparedLaunch | G5CredentialStage> {
     signal?.throwIfAborted();
-    const { provider } = CLI_ROUTES[role];
+    if (selected && selected.provider !== CLI_ROUTES[role].provider) throw new Error('invalid_agent_input');
+    const route = selected ?? CLI_ROUTES[role];
+    const { provider } = route;
     if (turn.provider !== provider || Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) throw new Error('invalid_agent_input');
     const name = `v2-node-${z.uuid().parse(turn.nonce)}`;
     const sidecar = `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`;
@@ -892,7 +895,7 @@ export class DockerLauncher {
     const { image, entrypoint: agentEntrypoint } = verified;
     const scratch = `rw,nosuid,nodev,noexec,uid=${AGENT_UID},gid=${AGENT_UID},mode=0700,size=256m`;
     const temp = 'rw,nosuid,nodev,noexec,size=16m';
-    const command = [provider, ...cliArgs(role)];
+    const command = [provider, ...cliArgs(role, route)];
     const argv = ['create', '--interactive', '--name', name, '--label', `gogo.v2.turn=${turn.nonce}`,
       ...controls, '--memory=512m', '--network=none', '--user', `${AGENT_UID}:${AGENT_UID}`, `--workdir=${workdir}`,
       '--tmpfs', `/scratch:${scratch}`, '--tmpfs', `/tmp:${temp}`,
@@ -1093,7 +1096,7 @@ export class DockerLauncher {
       });
       // The attach client has exited. Cleanup still has to remove and verify the container.
       if (canary && ready && signal.aborted && result.interrupted && !result.timedOut && result.output === CUSTODY_CANARY_READY) {
-        return { code: 0, output: '', stderr: '', model: CLI_ROUTES[role].model, canaryAttachStopped: true };
+        return { code: 0, output: '', stderr: '', model: route.model, canaryAttachStopped: true };
       }
       if (result.interrupted || result.code === null || [125, 126, 127].includes(result.code)) {
         uncertain = true;
@@ -1113,7 +1116,7 @@ export class DockerLauncher {
       }
       if (!clean) throw failed('agent_watchdog_or_removal', result);
       update({ phase: 'agent_removed', verifiedRemoval: { ...delivery!.verifiedRemoval, agent: true } });
-      return { code: result.code, output: result.output, model: CLI_ROUTES[role].model, stderr: result.stderr ?? '',
+      return { code: result.code, output: result.output, model: route.model, stderr: result.stderr ?? '',
         ...(observed.Config.Labels?.[PRE_TURN_AUTH_LABEL] === 'v1' && result.code === PRE_TURN_AUTH_EXIT
           && result.output === '' && { preTurnRefusal: 'auth' as const }) };
     };

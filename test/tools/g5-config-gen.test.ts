@@ -1,3 +1,4 @@
+import { decisions, generate, generatorArgs, pilotReplanFixturePolicy } from './g5-config-fixture.ts';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises';
@@ -8,8 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { decide, OPERATION_REGISTRY, OperationSchema, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
-import type { PolicyAuthority, PolicyRequest } from '../../src/contracts/policy.ts';
+import type { OperationId, PolicyAuthority, PolicyDecision, PolicyRequest } from '../../src/contracts/policy.ts';
 import { decodeBrainInventory, encodeBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
+import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
+import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
+import type { Connection } from '../../src/persistence/postgres.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import { checkStaticConfigPair } from '../../tools/g5-preflight.ts';
 import commissionTemplate from '../../deploy/g5/templates/commission.json' with { type: 'json' };
@@ -26,57 +30,15 @@ const operations = [
   ['plan.admit', ['worker'], ['service'], 'execution', ['approval']],
   ['owner_review.open', ['cli'], ['owner'], 'owner-review', ['approval']],
   ['owner_review.respond', ['cli'], ['owner'], 'owner-review', ['approval']],
+  ['usage.append', ['worker'], ['service'], 'metering', ['usage']],
   ['effect.dispatch', ['worker'], ['service'], 'execution', ['repository']],
   ['effect.preplan_read', ['worker'], ['service'], 'reason', ['tool']],
   ['evidence.read', ['cli', 'worker'], ['owner', 'service'], 'reason', ['brain']],
   ['evidence.export', ['cli', 'worker'], ['owner', 'service'], 'verify', ['brain']],
   ['agent.use', ['worker'], ['service'], 'execution', ['agent']],
   ['grant.revoke', ['cli'], ['owner'], 'access-control', ['agent', 'repository']],
-  ['grant.issue_root', ['cli'], ['owner'], 'access-control', ['agent', 'repository']],
+  ['grant.issue_root', ['cli'], ['owner'], 'access-control', ['agent', 'repository', 'task', 'usage']],
 ] as const;
-
-function decisions(root: string) {
-  const path = (name: string) => join(root, name);
-  const { dispatch } = commissionTemplate;
-  return {
-    identities: {
-      owner: { epoch: 2, sessionId: 'owner-session', proofFile: path('owner-proof.json'), publicKeyFile: path('owner.pub') },
-      worker: { epoch: 3, sessionId: 'worker-session', proofFile: path('worker-proof.json'), publicKeyFile: path('worker.pub') },
-    },
-    database: {
-      bootstrap: path('bootstrap.dsn'), migrator: path('migrator.dsn'), provision: path('provision.dsn'),
-      control: path('control.dsn'), app: path('app.dsn'), recovery: path('recovery.dsn'), verifier: path('verifier.dsn'),
-      doctor: path('doctor.dsn'),
-    },
-    githubReadbackTokenFile: path('github-readback.token'),
-    custody: { directory: path('journal'), witness: path('witness/head.json'), keyFile: path('journal.hmac') },
-    inventory: { signature: path('inventory.sig') },
-    temporal: {
-      configFile: path('temporal/production.yaml'),
-      persistence: { passwordFile: path('persistence.password'), probePasswordFile: path('persistence-probe.password') },
-      visibility: { passwordFile: path('visibility.password'), probePasswordFile: path('visibility-probe.password') },
-    },
-    dispatch: {
-      ...dispatch, runId: 'g5-sandbox-pilot', createdAt: '2026-12-04T00:00:00Z', grantExpiresAt: '2026-12-05T00:00:00Z',
-      repository: path('GoGo-Agentic-v2-sandbox'), tenantRoot: root, worktreeRoot: path('work/worktrees'),
-      baseSha: '850747dabcd0123456789abcd0123456789abcde',
-      attempt: { ...dispatch.attempt, workerProofPublicKey: path('attempt-issuer.pub'), inventoryRoot: path('receipt/inventory'),
-        ledgerPath: path('receipt/publish.sqlite'), hostId: 'macmini-pilot', bootId: 'b13b1653-9d96-4e98-a4a2-126ab0cd3e12',
-        daemonId: 'pilot-daemon:1' },
-    },
-  };
-}
-
-const generatorArgs = (input: string, destination: string) =>
-  ['--import', 'tsx', 'tools/g5-config-gen.ts', input, destination];
-
-const generate = (input: string, destination: string) => {
-  const result = spawnSync(process.execPath, generatorArgs(input, destination), {
-    cwd: repo, encoding: 'utf8',
-  });
-  assert.ifError(result.error);
-  return result;
-};
 
 void test('generator writes the pilot allowlist and scope through its CLI', async t => {
   const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-'));
@@ -111,7 +73,7 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
     purposes: [purpose], resourceKinds, sharedRead: false,
   }));
   const policyDigest = rolePolicyDigest(commission.rolePolicy);
-  assert.equal(policyDigest, '49c179eb384fb62b942f4ebad7199bc5c1c3215814827abd925316eee4c9240f');
+  assert.equal(policyDigest, '6ec0090ac661eb837389c0a51e35af9d2fc436019ce4e7f81f00d760ab91dac8');
   for (const config of [commission, doctor, pilot]) {
     assert.deepEqual(config.scope, scope);
     assert.equal(config.environmentId, environmentId);
@@ -136,10 +98,10 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
     }
   }
   t.diagnostic(`commission.json, doctor.json, pilot.json, owner-claims.json, worker-claims.json policyDigest=${policyDigest}`);
-  const { app, doctor: doctorDsn, control, recovery, provision } = chosen.database;
+  const { app, doctor: doctorDsn, control, recovery, provision, verification } = chosen.database;
   assert.deepEqual(commission.database, chosen.database);
   assert.deepEqual(doctor.database, { app, doctor: doctorDsn });
-  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery, provision });
+  assert.deepEqual(pilot.database, { app, doctor: doctorDsn, control, recovery, provision, verification });
   for (const [store, version] of [['persistence', '1.19'], ['visibility', '1.14']] as const) {
     assert.deepEqual(commission.temporal[store], { version, passwordFile: chosen.temporal[store].passwordFile });
     assert.deepEqual(doctor.temporal[store], { version, probePasswordFile: chosen.temporal[store].probePasswordFile });
@@ -169,7 +131,147 @@ void test('generator writes the pilot allowlist and scope through its CLI', asyn
   }
 });
 
-void test('the generated pilot policy authorizes Owner revocation of both builder grants', async t => {
+void test('the explicit Telegram policy profile changes only Goal status and question authorization', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-telegram-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const chosen = decisions(root);
+  const input = join(root, 'decisions.json');
+  const readArtifact = async (directory: string, name: string): Promise<unknown> =>
+    JSON.parse(await readFile(join(directory, name), 'utf8'));
+  async function generateProfile(name: string, profile?: string) {
+    await writeFile(input, JSON.stringify(profile === undefined ? chosen : { ...chosen, policyProfile: profile }));
+    const destination = join(root, name);
+    const result = generate(input, destination);
+    t.diagnostic(`node ${generatorArgs(input, destination).join(' ')} => exit=${result.status}${result.stderr ? ` ${result.stderr.trim()}` : ''}`);
+    return { destination, result };
+  }
+
+  const purpose = 'owner-review';
+  const goalId = 'g5-pilot-goal';
+  const status = 'telegram.command.goal-status';
+  const question = 'telegram.command.goal-question';
+  async function authorize(pilot: ReturnType<typeof configSchema.parse>, operation: OperationId, expected: string,
+    { channel = 'gogo_telegram', role = 'owner', hasGrant = true }: {
+      channel?: 'gogo_telegram' | 'cli'; role?: 'owner' | 'employee'; hasGrant?: boolean;
+    } = {}) {
+    const { environmentId, policyDigest, rolePolicy, scope } = pilot;
+    const { subject: goalOwner, epoch: scopeEpoch } = pilot.identities.owner;
+    const subject = role === 'owner' ? goalOwner : { principalId: 'g5-employee', actorId: 'g5-employee' };
+    const context = createTrustedAdapter(() => ({
+      ...session(subject, scope, role), channel, scopeEpoch,
+      ...(channel === 'gogo_telegram' && { telegram: { botId: '100', chatId: '-200', topicId: '300', userId: '400' } }),
+    }), scope)(null);
+    const row = OperationSchema.parse(OPERATION_REGISTRY.find(row => row.operationId === operation));
+    const resource = { kind: 'goal', scope, resourceId: goalId } as const;
+    const now = chosen.dispatch.createdAt;
+    const permission = {
+      ...grant(subject, { version: 1, capabilityId: operation, resource, action: row.action, purpose, exportAllowed: false },
+        'goal-caller-grant', scope),
+      grantor: goalOwner, issuedAt: now, expiresAt: chosen.dispatch.grantExpiresAt, policyVersion: rolePolicy.policyId,
+    };
+    const request: PolicyRequest = {
+      version: 1, operation, resource, purpose, grant: grantRef(permission.grantId), correlationId: operation,
+    };
+    const head = { sequence: 0, hash };
+    const authority: PolicyAuthority = {
+      version: 1, now, channel, environmentId, rolePolicy, registryRow: row, goalOwner,
+      epoch: { version: 1, scopeEpoch, denyWatermark: head.sequence, denyHead: head.hash, environmentId, rolePolicyDigest: policyDigest },
+      membership: { principal: context.principal, active: true, scopeEpoch, purposes: [purpose], privileges: [row.privilege] },
+      grants: { version: 1, now, policyVersion: rolePolicy.policyId, denyWatermark: head.sequence,
+        replayedDenyWatermark: head.sequence, grants: [], revokedGrantIds: [] },
+    };
+    const unused = () => assert.fail('unexpected checkout');
+    let denial: PolicyDecision | undefined;
+    const gate = new PolicyGate({
+      environmentId, policyDigest, join: () => Promise.resolve(head), head: () => Promise.resolve(head),
+      bind: () => Promise.resolve(), authority: () => Promise.resolve(authority),
+      recordDenial: (_context, _head, decision) => { denial = decision; return Promise.resolve(); },
+      transactions: new ConnectionBroker({ connect: unused, end: unused }, { head: () => Promise.resolve(head) }),
+    });
+    const client: Connection = {
+      query: (statement, parameters) => {
+        if (statement.startsWith('SELECT body FROM v2.policy_caller_grants')) {
+          assert.deepEqual(parameters, [scopeKey(scope), permission.grantId, permission.revision, permission.revokeEpoch,
+            'goal', goalId, operation]);
+          return Promise.resolve({ rows: hasGrant ? [{ body: permission }] : [], rowCount: hasGrant ? 1 : 0 });
+        }
+        assert.ok(['BEGIN', 'COMMIT', 'ROLLBACK'].includes(statement) || statement.startsWith('SELECT v2.record_policy_allow'));
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      },
+      release() {},
+    };
+
+    let worked = false;
+    const run = transaction(client, async sql => {
+      const decision = await gate.authorizeIn(sql, context, request, { kind: 'read' });
+      await gate.withAuthorizedIn(sql, operation, decision, () => { worked = true; return Promise.resolve(); });
+      return decision;
+    });
+    let result: Readonly<PolicyDecision>;
+    if (expected === 'allow') {
+      result = await run;
+    } else {
+      await assert.rejects(run, (error: unknown) => error instanceof PolicyDenied && error.code === expected);
+      assert.ok(denial);
+      result = denial;
+    }
+    t.diagnostic(`PolicyGate.authorizeIn ${policyDigest} ${channel}/${role} ${operation} grant=${hasGrant}` +
+      ` => ${result.outcome}/${result.code}, work=${worked}`);
+    const allowed = expected === 'allow';
+    assert.deepEqual([result.outcome, result.code, worked], [allowed ? 'allow' : 'deny', expected, allowed]);
+  }
+
+  const defaultProfile = await generateProfile('v2');
+  assert.equal(defaultProfile.result.status, 0, defaultProfile.result.stderr);
+  const v2 = configSchema.parse(await readArtifact(defaultProfile.destination, 'pilot.json'));
+  for (const operation of [status, 'goal.read', question] as const) await authorize(v2, operation, 'role_not_allowed');
+  await authorize(v2, 'goal.read', 'allow', { channel: 'cli' });
+
+  const unknown = await generateProfile('unknown', 'telegram-v4');
+  assert.equal(unknown.result.status, 1);
+  assert.match(unknown.result.stderr, /policyProfile/);
+  await assert.rejects(lstat(unknown.destination), { code: 'ENOENT' });
+
+  const telegramProfile = await generateProfile('v3', 'telegram-v3');
+  assert.equal(telegramProfile.result.status, 0, telegramProfile.result.stderr);
+  const v3 = configSchema.parse(await readArtifact(telegramProfile.destination, 'pilot.json'));
+  const telegramRows = new Map(v3.rolePolicy.operations.map(row => [row.operationId, row]));
+  const common = { version: 1, roles: ['owner'], resourceKinds: ['goal'], purposes: [purpose],
+    grantSubject: 'caller', order: 'none', sharedRead: false };
+  for (const [operationId, channels, action, privilege, approvalClass] of [
+    ['goal.read', ['cli', 'gogo_telegram'], 'read', 'goal_read', 'read_only'],
+    [status, ['gogo_telegram'], 'read', 'goal_read', 'read_only'],
+    [question, ['gogo_telegram'], 'question', 'command', 'none'],
+  ] as const) {
+    assert.deepEqual(telegramRows.get(operationId), { ...common, operationId, channels, action, privilege, approvalClass });
+  }
+  assert.equal(v3.rolePolicy.operations.length, v2.rolePolicy.operations.length + 2);
+  assert.deepEqual(v3.rolePolicy.operations.map(row => row.operationId),
+    OPERATION_REGISTRY.map(row => row.operationId).filter(operation => telegramRows.has(operation)));
+  assert.deepEqual(v3.rolePolicy.operations.filter(row => !['goal.read', status, question].includes(row.operationId)),
+    v2.rolePolicy.operations.filter(row => row.operationId !== 'goal.read'));
+  const policyDigest = rolePolicyDigest(v3.rolePolicy);
+  assert.equal(v3.rolePolicy.version, v2.rolePolicy.version);
+  assert.equal(v3.rolePolicy.policyId, v2.rolePolicy.policyId);
+  assert.notEqual(policyDigest, v2.policyDigest);
+  for (const name of ['commission.json', 'doctor.json', 'pilot.json']) {
+    const config = configSchema.parse(await readArtifact(telegramProfile.destination, name));
+    assert.deepEqual(config.rolePolicy, v3.rolePolicy, name);
+    assert.equal(config.policyDigest, policyDigest, name);
+  }
+  for (const name of ['owner-claims.json', 'worker-claims.json']) {
+    assert.partialDeepStrictEqual(await readArtifact(telegramProfile.destination, name), { policyDigest });
+  }
+  t.diagnostic(`commission.json, doctor.json, pilot.json, owner-claims.json, worker-claims.json policyDigest=${policyDigest}`);
+  for (const operation of [status, 'goal.read', question] as const) await authorize(v3, operation, 'allow');
+  await authorize(v3, 'goal.read', 'allow', { channel: 'cli' });
+  for (const operation of ['telegram.command.goal-approve', 'telegram.command.goal-run',
+    'telegram.command.goal-request-changes'] as const) await authorize(v3, operation, 'role_not_allowed');
+  await authorize(v3, status, 'role_not_allowed', { role: 'employee' });
+  await authorize(v3, status, 'grant_invalid_or_expired', { hasGrant: false });
+});
+
+void test('Owner can revoke builder grants and the verifier grant in the revoke fixture', async t => {
   const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-revoke-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const input = join(root, 'decisions.json');
@@ -195,13 +297,15 @@ void test('the generated pilot policy authorizes Owner revocation of both builde
     revocation: { grantor: subject, grantorActive: true },
   };
 
-  for (const [kind, resourceId] of [['agent', chosen.dispatch.agentId], ['repository', hash]] as const) {
+  for (const [kind, resourceId] of [['agent', chosen.dispatch.agentId], ['repository', hash], ['task', 'g5-proof']] as const) {
     await t.test(kind, () => {
+      const rolePolicy = kind === 'task' ? pilotReplanFixturePolicy(pilot.rolePolicy, true) : pilot.rolePolicy;
       const commandId = `revoke-${kind}`;
       const decision = decide(context, {
         version: 1, operation: 'grant.revoke', resource: { kind, scope: pilot.scope, resourceId },
         purpose: 'access-control', correlationId: commandId,
-      }, authority, { kind: 'policy_mutation', commandId });
+      }, { ...authority, rolePolicy, epoch: { ...authority.epoch, rolePolicyDigest: rolePolicyDigest(rolePolicy) } },
+      { kind: 'policy_mutation', commandId });
       assert.equal(decision.outcome, 'allow', decision.code);
     });
   }
@@ -368,12 +472,13 @@ void test('invalid operator decisions fail before creating the output directory'
   const input = join(root, 'decisions.json');
   const destination = join(root, 'generated');
   const chosen = decisions(root);
-  for (const [dispatch, field] of [
-    [{ ...chosen.dispatch, baseSha: undefined }, 'dispatch.baseSha'],
-    [{ ...chosen.dispatch, grantExpiresAt: chosen.dispatch.createdAt }, 'dispatch.grantExpiresAt'],
-    [{ ...chosen.dispatch, grantExpiresAt: '2026-12-05T00:00:01Z' }, 'dispatch.grantExpiresAt'],
+  for (const [overrides, field] of [
+    [{ dispatch: { ...chosen.dispatch, baseSha: undefined } }, 'dispatch.baseSha'],
+    [{ dispatch: { ...chosen.dispatch, grantExpiresAt: chosen.dispatch.createdAt } }, 'dispatch.grantExpiresAt'],
+    [{ dispatch: { ...chosen.dispatch, grantExpiresAt: '2026-12-05T00:00:01Z' } }, 'dispatch.grantExpiresAt'],
+    [{ database: { ...chosen.database, verification: undefined } }, 'database.verification'],
   ] as const) {
-    await writeFile(input, JSON.stringify({ ...chosen, dispatch }));
+    await writeFile(input, JSON.stringify({ ...chosen, ...overrides }));
     const result = generate(input, destination);
     assert.equal(result.status, 1);
     assert.ok(result.stderr.includes(field), result.stderr);
@@ -538,4 +643,25 @@ void test('the checklist retires the bootstrap DSN and preserves the generated p
   assert.equal(result.status, 0, result.stderr);
   await assert.rejects(lstat(chosen.database.bootstrap), { code: 'ENOENT' });
   assert.deepEqual(await readFile(pilot), before);
+});
+
+void test('#439 pilot replan fixture requires both generated grant operations', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  await writeFile(input, JSON.stringify(decisions(root)));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, result.stderr);
+  const { rolePolicy } = configSchema.parse(JSON.parse(await readFile(join(destination, 'pilot.json'), 'utf8')));
+  const fixture = pilotReplanFixturePolicy(rolePolicy);
+  const generated = new Set(rolePolicy.operations.map(row => row.operationId));
+  assert.deepEqual(fixture.operations.filter(row => !generated.has(row.operationId))
+    .map(row => row.operationId).sort(), ['replan.apply', 'replan.record_evidence']);
+  for (const operation of ['usage.append', 'grant.issue_root'] as const) {
+    assert.deepEqual(fixture.operations.find(row => row.operationId === operation),
+      rolePolicy.operations.find(row => row.operationId === operation));
+    assert.throws(() => pilotReplanFixturePolicy({ ...rolePolicy,
+      operations: rolePolicy.operations.filter(row => row.operationId !== operation) }), new RegExp(operation, 'u'));
+  }
 });

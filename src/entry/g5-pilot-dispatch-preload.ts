@@ -2,14 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
 import { constants } from 'node:fs';
 import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, planDigest, sha256 } from '../contracts/digests.ts';
-import { PlanVersionSchema, ReplanDecisionSchema } from '../contracts/domain.ts';
-import { ReplanCompletionSchema, ReplanEvidenceSchema } from '../contracts/replan.ts';
-import { GrantRefSchema, GrantSchema } from '../contracts/expansion.ts';
+import { ReplanCompletionSchema } from '../contracts/replan.ts';
+import { GrantRefSchema } from '../contracts/expansion.ts';
 import { githubToken } from '../contracts/github.ts';
-import { digest, EvidenceRefSchema, id, PlanPathSchema, sameGoal, samePlan, sameSubject, SubjectSchema, revision } from '../contracts/scope.ts';
+import { digest, EvidenceRefSchema, PlanPathSchema, sameGoal, samePlan, sameSubject } from '../contracts/scope.ts';
 import { sandboxGitHubReadback } from '../execution/adapter.ts';
 import { readG5OwnerKey } from '../persistence/g5-owner-key.ts';
 import { CompletionReadback, requireReplanReconciliation } from '../persistence/replan.ts';
@@ -18,6 +17,7 @@ import type { Sql } from '../persistence/postgres.ts';
 import { scopeKey, transaction, withConnection } from '../persistence/postgres.ts';
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
+import { inside, PilotCustodyPlanSchema, privateBytes, readPilotCustodyPlan } from './g5-pilot-custody.ts';
 import { relayPilotCritiqueNotices } from './g5-pilot-critique.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
 import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
@@ -41,35 +41,7 @@ export const g5ReadTokenBundle = z.strictObject({
   }),
 });
 
-const custodyPlan = z.strictObject({
-  environmentId: id, policyDigest: digest, path: PlanPathSchema, planDigest: digest,
-  memberships: z.array(z.strictObject({
-    name: z.enum(['owner', 'worker']), role: z.enum(['owner', 'service']), subject: SubjectSchema,
-    epoch: revision, purposes: z.array(id), privileges: z.array(id),
-  })),
-  grants: z.record(z.string(), GrantSchema.refine(grant => grant.kind === 'direct')),
-  baseReviewer: z.strictObject({ subject: SubjectSchema, publicKey: z.string().max(512) }).optional(),
-  replans: z.array(z.strictObject({
-    decision: ReplanDecisionSchema,
-    evidence: ReplanEvidenceSchema.array().min(1),
-    candidate: PlanVersionSchema.optional(),
-    completions: z.array(z.strictObject({ proof: ReplanCompletionSchema, receipt: EvidenceRefSchema, readback: CompletionReadback })).max(128).optional(),
-    baseReviewSignature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u).optional(),
-  })).max(8).optional(),
-});
-
-async function custodyGrants(host: PilotCustodyHost) {
-  const file = process.env.G5_APPROVED_CUSTODY_PLAN;
-  requirePilot(file && isAbsolute(file) && await realpath(file) === file && inside(host.tenantRoot, file)
-    && !inside(host.worktreeRoot, file), 'grant_lookup');
-  const { planDigest: checksum, ...proposal } = custodyPlan.parse(JSON.parse((await privateBytes(file)).toString('utf8')));
-  requirePilot(checksum === process.env.G5_APPROVED_CUSTODY_DIGEST && checksum === canonicalDigest(proposal)
-    && proposal.environmentId === host.environmentId && proposal.policyDigest === host.policyDigest
-    && samePlan(proposal.path, host.plan), 'grant_lookup');
-  return proposal;
-}
-
-function grantLookup(grants: z.infer<typeof custodyPlan>['grants']): IngressPolicy['grant'] {
+function grantLookup(grants: z.infer<typeof PilotCustodyPlanSchema>['grants']): IngressPolicy['grant'] {
   return (context, { operation, resource }) => {
     const reviewGrant = operation === 'evidence.read' ? grants.ownerEvidenceRead
       : operation === 'evidence.export' ? grants.ownerEvidenceExport : undefined;
@@ -82,21 +54,6 @@ function grantLookup(grants: z.infer<typeof custodyPlan>['grants']): IngressPoli
       grantId: grant.grantId, revision: grant.revision, revokeEpoch: grant.revokeEpoch,
     }) : undefined);
   };
-}
-
-async function privateBytes(path: string, requireSingleLink = true) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await file.stat();
-    requirePilot(stat.isFile() && stat.uid === process.getuid?.() && (!requireSingleLink || stat.nlink === 1)
-      && [0o400, 0o600].includes(stat.mode & 0o7777) && stat.size <= 256 * 1024, 'dispatch_file_custody');
-    return file.readFile();
-  } finally { await file.close(); }
-}
-
-function inside(root: string, path: string) {
-  const delta = relative(root, path);
-  return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
 }
 
 async function acknowledgeNotice(inbox: string, name: string, contents: Buffer) {
@@ -146,7 +103,7 @@ export async function readPilotCompletion(sql: Sql, observation: {
   const receipt = EvidenceRefSchema.safeParse(row?.exit_receipt).data;
   if (!receipt || canonicalDigest(observation.receipt) !== canonicalDigest(receipt)) return null;
   const { rows } = await sql.query(`SELECT body FROM v2.g5_verification_receipts
-    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5)`, keys);
+    WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5) AND signed_claims IS NOT NULL`, keys);
   const persisted = new Map(rows.map(({ body }) => [canonicalDigest(body), body]));
   const readback = CompletionReadback.safeParse({
     revision: observation.proof.exactRevision,
@@ -157,7 +114,7 @@ export async function readPilotCompletion(sql: Sql, observation: {
 
 async function dispatch(host: PilotDispatchHost): Promise<PilotDispatchPorts> {
   await requireSandboxHost(host);
-  const { grants, replans = [], baseReviewer } = await permitted('grant_lookup', () => custodyGrants(host));
+  const { grants, replans = [], baseReviewer } = await permitted('grant_lookup', () => readPilotCustodyPlan(host, 'grant_lookup'));
   const grant = grantLookup(grants);
   const approvedCandidate = (path: z.infer<typeof PlanPathSchema>) => replans.find(item => item.candidate && samePlan(item.candidate.path, path));
   const approvalGrant = (path: z.infer<typeof PlanPathSchema>) => samePlan(path, host.plan) ? grants.approvalGrant
@@ -321,8 +278,9 @@ configurePilotDispatch({
     requirePilot(host.environmentId === g5PilotEnvironment, 'pilot_environment');
     return relayPilotCritiqueNotices(broker, context, host.plan, event => deliverNotice(host, event.path, event.eventId, event));
   },
+  preplanNotice: (host, event) => deliverNotice(host, event.path, event.eventId, event),
   async cancelGrant(host) {
     await requireSandboxHost(host);
-    return grantLookup((await permitted('grant_lookup', () => custodyGrants(host))).grants);
+    return grantLookup((await permitted('grant_lookup', () => readPilotCustodyPlan(host, 'grant_lookup'))).grants);
   },
 });

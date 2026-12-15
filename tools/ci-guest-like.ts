@@ -4,12 +4,14 @@ import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { hash, policySchema, sha } from './trusted-admission/contract.ts';
+import { hash, policyPath, policySchema, sha } from './trusted-admission/contract.ts';
 import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
   requireGuestImage, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
+import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
-import { temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot } from './trusted-admission/temporal-pilot.ts';
+import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueSlot,
+  temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
 import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
 
 const checkout = '/checkout';
@@ -186,17 +188,18 @@ function run(tool: string, args: string[]) {
   execFileSync(tool, args, { stdio: 'inherit' });
 }
 
+const gitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+
 function git(cwd: string, args: string[]) {
-  return execFileSync('git', args, {
-    cwd, encoding: 'utf8', env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
-  }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: gitEnv }).trim();
 }
 
-function stageCheckout(candidate: string, source: string, head: string) {
+function stageCheckout(candidate: string, source: string, head: string, includeCallerReissueBase: boolean) {
   mkdirSync(source, { mode: 0o755 });
   git(source, ['init', '--quiet', '--template=']);
   // Fetch objects locally without carrying the runner checkout's config, hooks or credentials.
-  git(source, ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate, head]);
+  git(source, ['-c', 'protocol.file.allow=always', 'fetch', '--quiet', '--no-tags', '--depth=1', candidate,
+    head, ...(includeCallerReissueBase ? [callerReissueBaseSha] : [])]);
   git(source, ['checkout', '--quiet', '--detach', head]);
   const files = git(source, ['ls-files', '--stage', '-z']).split('\0');
   if (files.some(file => file && !/^100(?:644|755) /.test(file)) ||
@@ -355,7 +358,21 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   const candidate = resolve(candidatePath);
   if (git(candidate, ['rev-parse', 'HEAD']) !== sha.parse(head)) throw new Error('Candidate checkout SHA mismatch');
   const admission = join(trusted, 'tools/trusted-admission');
-  const { roster: fullRoster } = policySchema.parse(readJson(admission, 'policy.json'));
+  const protectedHead = git(trusted, ['rev-parse', 'HEAD']);
+  const activePolicy = policySchema.parse(readJson(trusted, policyPath));
+  // A branch behind the protected tip may still carry an older, unedited policy.
+  const mergeBase = sha.parse(git(candidate, ['merge-base', '--all', protectedHead, head]));
+  const policyEntry = (revision: string) => git(candidate, ['ls-tree', revision, '--', policyPath]);
+  const proposal = policyEntry(head);
+  let fullRoster = activePolicy.roster;
+  if (proposal !== policyEntry(mergeBase)) {
+    if (!proposal.startsWith('100644 blob ')) throw new Error('Admission policy must be a regular Git blob');
+    const blob = execFileSync('git', ['cat-file', 'blob', `${head}:${policyPath}`], {
+      cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024,
+    });
+    const proposedPolicy = parsePolicyBlob(blob);
+    fullRoster = effectivePolicy(activePolicy, proposedPolicy).roster;
+  }
   const lock = inputsSchema.parse(readJson(admission, 'guest-image/inputs.lock.json'));
   const nodeImage = lock.images.find(image => image.source === 'src/launcher/pins.ts NODE_BASE');
   if (!nodeImage?.ref.startsWith(`node:${lock.node.version.slice(1)}-alpine@sha256:`)) {
@@ -364,10 +381,10 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   const image = process.env.GUEST_LIKE_RUNTIME_IMAGE
     ? imageRef.parse(process.env.GUEST_LIKE_RUNTIME_IMAGE)
     : `node@${nodeImage.amd64}`;
-  console.log(`candidate=${head} protected=${git(trusted, ['rev-parse', 'HEAD'])} image=${image}`);
+  console.log(`candidate=${head} protected=${protectedHead} image=${image}`);
 
   const group = process.env.GUEST_LIKE_GROUP;
-  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotCritiqueSlot]);
+  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueSlot]);
   const groupedGate = fullRoster.find(gate => gate.slot === group && (vmSlots.has(group) || isolatedGroups.has(group)));
   if (group && group !== 'containers' && !groupedGate) throw new Error('Unknown guest-like group');
   const vmGate = groupedGate && vmSlots.has(groupedGate.slot) ? groupedGate : undefined;
@@ -381,7 +398,13 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   const daemonName = `guest-like-${randomUUID()}`;
   let daemonAttempted = false;
   try {
-    stageCheckout(candidate, config.source, head);
+    const includeCallerReissueBase = roster.some(gate => needsCallerReissueBase(gate.script))
+      && Boolean(git(candidate, ['ls-tree', head, '--', 'test/integration/temporal-pilot-caller-reissue-legacy.test.ts']));
+    if (includeCallerReissueBase) {
+      try { git(candidate, ['cat-file', '-e', callerReissueBaseSha + '^{commit}']); }
+      catch (cause) { throw new Error('Missing pinned caller reissue base ' + callerReissueBaseSha, { cause }); }
+    }
+    stageCheckout(candidate, config.source, head, includeCallerReissueBase);
     // Only the approved lock from the staged, symlink-free tree enters online cache preparation.
     const packageLock = join(config.source, 'package-lock.json');
     if (!lock.npmLocks.includes(hash(readFileSync(packageLock)))) {
@@ -391,7 +414,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       const passed = runGuestSlot(vmGate, () => {
         if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
         return { image: requireGuestImage(readJson(admission, 'guest-image.json')), host: systemHost };
-      }, candidate, head, nodeImage.ref);
+      }, config.source, head, nodeImage.ref);
       if (!passed) process.exitCode = 1;
       return;
     }
@@ -428,7 +451,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     const getGuest = () => guest ??= prepareVmGuest(admission, work);
     for (const gate of roster) {
       if (vmSlots.has(gate.slot)) {
-        if (!runGuestSlot(gate, getGuest, candidate, head, nodeImage.ref)) unsuccessful = true;
+        if (!runGuestSlot(gate, getGuest, config.source, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }
       if (gate.kind === 'tap' && !daemonAttempted) {

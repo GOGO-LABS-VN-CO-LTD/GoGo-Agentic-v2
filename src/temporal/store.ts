@@ -113,8 +113,12 @@ export class GoalOrder {
       const keys = [...goalKey(path), pending.sequence];
       await sql.query(`INSERT INTO v2.workflow_steps (scope_id,goal_id,sequence,lineage,token,fingerprint,phase,wait,approval_requested)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [...keys, ref.lineage, token, pending.fingerprint, phase, step.wait, step.admission]);
-      await sql.query(`UPDATE v2.goal_heads SET workflow_sequence=$3,workflow_token=$4,workflow_phase=$5,workflow_wait=$6,workflow_approval_requested=$7
-        WHERE scope_id=$1 AND goal_id=$2`, [...keys, token, phase, step.wait, step.admission]);
+      const preplanClosed = Boolean(head.preplan_close_digest) && phase === 'cancelled' && pending.control.kind === 'finish_cancel';
+      const terminalConfirmed = phase === 'completed' && pending.sequence === head.sequence;
+      await sql.query(`UPDATE v2.goal_heads SET workflow_sequence=$3,workflow_token=$4,workflow_phase=$5,workflow_wait=$6,workflow_approval_requested=$7,
+        workflow_terminal_pending=workflow_terminal_pending AND NOT ($8 OR $9),workflow_needs_reconciliation=workflow_needs_reconciliation AND NOT $8,
+        workflow_wake_sequence=CASE WHEN $8 THEN GREATEST(workflow_wake_sequence,$3::v2.counter) ELSE workflow_wake_sequence END
+        WHERE scope_id=$1 AND goal_id=$2`, [...keys, token, phase, step.wait, step.admission, preplanClosed, terminalConfirmed]);
       return { kind: 'ok', cursor };
     }, () => ({ kind: 'fenced' }));
   }
@@ -497,6 +501,7 @@ export async function bindGoal(broker: ConnectionBroker, context: TenantContext,
     if (head.intake_digest) return undefined;
     if (intakeCancelled(head) || (head.workflow_phase && terminal(GoalStateSchema.parse(head.workflow_phase)))) return 'closed' as const;
     if (!head.workflow_key) await sql.query('UPDATE v2.goal_heads SET workflow_key=$3 WHERE scope_id=$1 AND goal_id=$2', [...goalKey(path), goal]);
-    return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence };
+    return { goal, sequence: head.sequence, notified: head.workflow_wake_sequence,
+      preplanLineage: head.preplan_close_digest ? head.workflow_lineage : undefined };
   });
 }

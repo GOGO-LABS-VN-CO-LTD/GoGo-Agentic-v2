@@ -12,11 +12,13 @@ import { G5AttemptReviewSchema, G5WorkerProofSchema, g5PilotEnvironment, verifyG
 import { executionRequest } from '../execution/fixtures.ts';
 import { readBrainInventoryPin } from '../../src/persistence/brain-inventory-pin.ts';
 import { encodeBrainInventory, verifyBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
-import { verifyG5OwnerApproval, verifyG5RunRenewalSignature } from '../../src/persistence/g5-owner-key.ts';
+import { SignedRouteChange, verifyG5RouteChangeSignature, verifyG5OwnerApproval, verifyG5RunRenewalSignature } from '../../src/persistence/g5-owner-key.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { verifiedIdentity } from '../../tools/g5-pilot.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { inventoryHex, inventoryVector } from '../brain/inventory-vector.ts';
+import { pilotArtifactSigner } from '../integration/g5-pilot.ts';
+import { evidence, grant, owner, run as runPath } from '../contracts/fixtures.ts';
 
 const now = Date.parse('2026-12-03T09:00:00Z');
 const expiry = (ttl: number) => new Date(now + ttl).toISOString();
@@ -88,6 +90,22 @@ void test('proof CLI artifacts authenticate Owner and worker via the pilot verif
       await denied(f.path('invalid-proof'), identity.pem, 'proof', identity.key, identity.pub, input);
     }
   }
+});
+
+void test('#439 pilot fixture can sign the same verification before and after grant issuance', async t => {
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const signArtifact = pilotArtifactSigner(f.path('.'), signer.key, signer.pub, t.signal);
+  const verifier = grant(owner, { version: 1, capabilityId: 'verify-task', action: 'verify', purpose: 'verify',
+    resource: { kind: 'task', scope: runPath.scope, resourceId: runPath.taskId }, exportAllowed: false }, 'verifier');
+  const claims = { action: 'record-verification', environmentId: deployment.environmentId, check: {
+    path: runPath, verificationCheckId: 'check', exactRevision: target.planDigest, result: 'pass', evidence, verifiedBy: owner, grant: verifier,
+  } };
+  const name = 'verification-' + canonicalDigest(claims.check);
+  const before = await signArtifact('verification', name, claims);
+  const after = await signArtifact('verification', name, claims);
+  assert.notEqual(before, after);
+  assert.deepEqual(await readFile(before), await readFile(after));
 });
 
 void test('inventory CLI signs canonical bytes including zero rows, checked against the deployment pin', async t => {
@@ -279,4 +297,24 @@ void test('attempt signer requires independent evidence and confirmation before 
   const proof = G5WorkerProofSchema.parse(JSON.parse(await readFile(output, 'utf8')));
   assert.deepEqual(proof.claims, claims);
   assert.ok(verifyG5WorkerSignature(proof, issuer.publicKey));
+});
+
+
+void test('#459 Owner signer binds role, revision and exact route price', async t => {
+  const f = await fixture(t);
+  const key = await f.keys('route-owner');
+  const before = { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt', upstream: 'openai',
+    maxPrice: { prompt: 5, completion: 30, request: 0, image: 0 } };
+  const claims = { version: 1, environmentId: deployment.environmentId, scope, goalId: target.goalId, runId: 'run',
+    role: 'investigator', expectedRevision: 1, planDigest: target.planDigest, registryDigest: deployment.policyDigest,
+    before, after: { ...before, model: 'openai/gpt-6.2-astra', maxPrice: { ...before.maxPrice, request: 0.05 } },
+    nonce: 'route-proof', expiresAt: expiry(60_000) };
+  const input = await f.file('route-claims.json', JSON.stringify(claims));
+  const output = f.path('route-proof.json');
+  success('route-change', key.key, key.pub, input, output);
+  const proof = SignedRouteChange.parse(JSON.parse(await readFile(output, 'utf8')));
+  assert.deepEqual(proof.claims, claims);
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+  assert.equal(verifyG5RouteChangeSignature(key.publicKey, proof), true);
+  assert.equal(verifyG5RouteChangeSignature(key.publicKey, { ...proof, claims: { ...proof.claims, expectedRevision: 2 } }), false);
 });

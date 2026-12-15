@@ -8,10 +8,15 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 48,
+      "minimum": 214,
       "requiredCases": [
         "#415/A-01 dispatched pilot turns keep their slot",
-        "#415/A-04 authenticated pre-start readback controls critic retirement"
+        "#415/A-04 authenticated pre-start readback controls critic retirement",
+        "#441/A-03 transition receipt writes require the pilot provision login",
+        "#350/A-01 Telegram checkpoint baseline requires the pilot provision login",
+        "#450/A-02 pre-plan close SQL requires the pilot control login",
+        "#454/A-01 caller grant receipts require the pilot provision login",
+        "#454/A-02 create predecessor migration preserves historical caller receipts"
       ]
     },
     {
@@ -19,10 +24,15 @@
       "kind": "tap",
       "script": "test:it:b:publication",
       "title": "PostgreSQL G5 publication",
-      "minimum": 15,
+      "minimum": 20,
       "requiredCases": [
         "#415/A-03 publication requires a bound publisher",
-        "#415/A-06 publication evidence requires the independent reader"
+        "#415/A-06 publication evidence requires the independent reader",
+        "#443/A1 provisioning login cannot write verifier receipts",
+        "#443/A1 signed verifier proof binds the receipt and conflicts preserve the original",
+        "#443/A1 verifier ingest serializes with production revoke",
+        "#351 G5 CLI Telegram binding and concurrent run conflict",
+        "#351 G5 CLI Telegram binding and concurrent topic conflict"
       ]
     },
     {
@@ -53,16 +63,83 @@
     {
       "slot": "integration-temporal-pilot-dispatch-planner",
       "kind": "tap",
-      "script": "test:temporal-pilot-dispatch-planner:it",
+      "script": "test:temporal-pilot-planner-only:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 16
+      "minimum": 16,
+      "pilotCases": [
+        "#245 G5 approved pilot task reaches durable dispatchability",
+        "#327 production dispatch preload keeps the off-host attempt bound through replay",
+        "#382 Temporal replacement worker recovers claim and custody receipts",
+        "#384 G5 terminal policy projects abandon and cancellation through the Goal worker",
+        "#383 G5 material revision preserves the logical run and requires fresh approval",
+        "#383 G5 unrelated base movement preserves the approved revision",
+        "#383 G5 forged base refresh cannot move the publish base",
+        "F-06 G5 exported manifest denies out-of-scope workload changes",
+        "G5 worker proof is denied on an upgraded deployment before explicit commission",
+        "#331 G5 prepare binds a loopback planner settlement before critique",
+        "#331 G5 Owner approval rejects a revoked planner grant snapshot",
+        "#331 G5 restart retains an ambiguous planner reservation without a second call",
+        "#331 G5 rejects a different served model before candidate custody",
+        "#331 G5 credential and switch refusals happen before provider start",
+        "#331 G5 restart settles a retained authenticated planner response once",
+        "#374 G5 prepare grants a fresh turn to an old Goal"
+      ]
+    },
+    {
+      "slot": "integration-temporal-pilot-transition-close",
+      "kind": "tap",
+      "script": "test:temporal-pilot-transition-close:it",
+      "title": "Temporal G5 pilot transition and close",
+      "minimum": 13,
+      "pilotCases": [
+        "#350 Telegram cutover preserves history and resumes one committed checkpoint",
+        "#441 Owner transition preserves and completes the original pilot RUN",
+        "#441 Owner transition rejects drift and serializes receipt commits",
+        "#443 G5 publish denies a revoked verifier until the same tuple is signed again",
+        "#443 G5 publish denies an expired verifier until the same tuple is signed again",
+        "#450 pre-plan close rejects invalid Owner proof and Temporal lineage",
+        "#450 start_reasoning and pre-plan cancel serialize under the Goal lock",
+        "#450 retry resumes a committed cancel before projection",
+        "#450 retry waits for Temporal completion after finish_cancel commits",
+        "#450 closes the old Goal before transitioning the approved RUN",
+        "#450 pre-plan close refuses durable work and recovery at both steps",
+        "#450 pre-plan cancel waits for a slow worker with an expired grant",
+        "#450 pre-plan cancel times out when the worker never polls"
+      ]
     },
     {
       "slot": "integration-temporal-pilot-critique",
       "kind": "tap",
       "script": "test:temporal-pilot-critique:it",
       "title": "Temporal G5 pilot critique",
-      "minimum": 20
+      "minimum": 25,
+      "pilotCases": [
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-closed",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-pass",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-wrong-model",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-lost",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-busy",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-grant",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-evidence",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-kill",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-objection",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-publish",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-deadline",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-final-grant",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-final-evidence",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-cleanup-pending",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-relay",
+        "#381 G5 prepare resumes after pending, author and critic process deaths",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-long-run",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-concurrent",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-prestart-retry",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired",
+        "#454 expired Owner callers renew three roots and admit the original RUN successor",
+        "#454 Owner caller proof rejects drift and concurrent retries share one receipt",
+        "#454 legacy TO caller custody binds and admits the original RUN successor",
+        "#459 signed Owner route changes are scoped, replayable and used by G5 prepare",
+        "#459 G5 Owner route change rejects invalid proofs and serializes competing revisions"
+      ]
     },
     {
       "slot": "integration-temporal-workflow",
@@ -76,7 +153,7 @@
       "kind": "tap",
       "script": "test:temporal-brain:it",
       "title": "F-04 Brain reauthorization through Temporal on the pinned server",
-      "minimum": 1
+      "minimum": 2
     },
     {
       "slot": "integration-temporal-br20",
@@ -98,7 +175,7 @@
       "kind": "tap",
       "script": "test:g5-stop:it",
       "title": "G5 supervised stop",
-      "minimum": 5,
+      "minimum": 12,
       "requiredCase": "VerifiedStopUnder20ContendedRuns"
     },
     {
@@ -106,7 +183,7 @@
       "kind": "tap",
       "script": "test:g5-workspace:it",
       "title": "G5 workspace ownership",
-      "minimum": 5,
+      "minimum": 10,
       "requiredCase": "FixRoundResumesSameSessionAndTree"
     }
   ]

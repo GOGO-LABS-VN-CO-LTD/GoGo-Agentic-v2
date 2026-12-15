@@ -115,7 +115,7 @@ export const OPERATION_REGISTRY = Object.freeze([
   // The grantor or the scope Owner may revoke; decide() applies that rule using the trusted revocation fact.
   operation('grant.revoke', 'revoke', rootKinds, ['cli', 'api', 'worker'], allRoles, 'command', ['access-control'],
     { grantSubject: 'none' }),
-  operation('grant.issue_root', 'issue', rootKinds, provisioning, owner, 'command',
+  operation('grant.issue_root', 'issue', [...rootKinds, 'usage'], provisioning, owner, 'command',
     ['access-control'], scopeSigned),
   operation('identity.bind', 'bind', scopeKinds, provisioning, owner, 'command', ['access-control'], scopeSigned),
   telegram('goal-status', 'read', 'read'),
@@ -188,8 +188,12 @@ export const RolePolicySchema = z.strictObject({
 });
 export type RolePolicy = z.infer<typeof RolePolicySchema>;
 
-export function rolePolicyDigest(policy: RolePolicy): string {
-  return canonicalDigest({ policy, registry: OPERATION_REGISTRY });
+export function rolePolicyDigest(policy: RolePolicy, legacyPreplanClose = false): string {
+  // Pre-#440 deployments pinned the registry before root usage grants existed.
+  const registry = legacyPreplanClose && policy.policyId === 'g5-macmini-pilot' ? OPERATION_REGISTRY.map(row =>
+    row.operationId === 'grant.issue_root' ? { ...row, resourceKinds: row.resourceKinds.filter(kind => kind !== 'usage') } : row)
+    : OPERATION_REGISTRY;
+  return canonicalDigest({ policy, registry });
 }
 
 export const PolicyEpochSchema = z.strictObject({
@@ -233,7 +237,7 @@ const ApprovalAuthoritySchema = z.discriminatedUnion('kind', [
 
 export const PolicyAuthoritySchema = z.strictObject({
   version, now: timestamp, channel, environmentId: id, epoch: PolicyEpochSchema, membership: MembershipSchema,
-  rolePolicy: RolePolicySchema, registryRow: OperationSchema.optional(), grants: GrantAuthoritySchema,
+  rolePolicy: RolePolicySchema, legacyPreplanClose: z.literal(true).optional(), registryRow: OperationSchema.optional(), grants: GrantAuthoritySchema,
   approval: ApprovalAuthoritySchema.optional(),
   goalOwner: SubjectSchema.optional(), workflowOrder: z.strictObject({ current: z.boolean() }).optional(),
   revocation: z.strictObject({ grantor: SubjectSchema, grantorActive: z.boolean() }).optional(),
@@ -243,7 +247,7 @@ export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
 const ContextFacts = PolicyAuthoritySchema.pick({ membership: true, epoch: true, now: true }).strip();
 const RegistryFact = z.object({ registryRow: OperationSchema });
 const EndpointFacts = PolicyAuthoritySchema.pick({ channel: true, environmentId: true }).strip();
-const PolicyFact = PolicyAuthoritySchema.pick({ rolePolicy: true }).strip();
+const PolicyFact = PolicyAuthoritySchema.pick({ rolePolicy: true, legacyPreplanClose: true }).strip();
 const GrantStageAuthority = PolicyAuthoritySchema.extend({ approval: z.unknown().optional() });
 const OperationName = PolicyRequestSchema.pick({ operation: true }).strip();
 
@@ -383,7 +387,8 @@ export function decide(
     if (!parsed.success) return finish('invalid_policy_request');
     request = parsed.data;
     const policyInput = PolicyFact.safeParse(authorityInput);
-    if (!policyInput.success || rolePolicyDigest(policyInput.data.rolePolicy) !== epoch.rolePolicyDigest) {
+    if (!policyInput.success || (policyInput.data.legacyPreplanClose && operationId !== 'goal.control.owner')
+        || rolePolicyDigest(policyInput.data.rolePolicy, policyInput.data.legacyPreplanClose) !== epoch.rolePolicyDigest) {
       return finish('role_not_allowed');
     }
     const rule = policyInput.data.rolePolicy.operations.find(row => row.operationId === registered.operationId);

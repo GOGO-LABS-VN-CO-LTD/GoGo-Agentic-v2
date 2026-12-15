@@ -38,6 +38,7 @@ jobs:
           - integration-launcher
           - integration-g5-stop
           - integration-temporal-pilot-dispatch-planner
+          - integration-temporal-pilot-transition-close
           - integration-temporal-pilot-critique
     timeout-minutes: 110
     env:
@@ -86,6 +87,9 @@ jobs:
         with:
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
+          # Compare policy edits with the merge base of the selected protected revision.
+          # Older replay harnesses pack their input checkout directly and require depth one.
+          fetch-depth: ${{ hashFiles('protected/tools/trusted-admission/effective-policy.ts') != '' && '0' || '1' }}
           persist-credentials: false
       - name: Select guest-like group from protected roster
         id: group
@@ -103,6 +107,10 @@ jobs:
                 integration-postgres-b-publication) group=integration-postgres-b ;;
                 integration-postgres-b-recovery|integration-temporal-pilot-*) exit 0 ;;
               esac
+            fi
+            if [[ "$group" == integration-temporal-pilot-transition-close ]] &&
+               ! grep -Fq '"integration-temporal-pilot-transition-close"' protected/tools/trusted-admission/policy.json; then
+              exit 0
             fi
             case "$group" in
               containers|integration-temporal-pilot-*) kvm=false ;;

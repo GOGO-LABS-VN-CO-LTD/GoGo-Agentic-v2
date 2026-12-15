@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest } from '../../contracts/scope.ts';
 import { canonicalDigest } from '../../contracts/digests.ts';
-import { publishDeliveryKey, sandboxPublishArguments, StopResultSchema } from '../../contracts/execution.ts';
+import { hasLocalPublishConflict, publishDeliveryKey, sandboxPublishArguments, StopResultSchema } from '../../contracts/execution.ts';
 import type { ExecutionRequest, ExecutionWrite, StopResult } from '../../contracts/execution.ts';
 import { dispatchResponse } from '../../persistence/effects.ts';
 import { g5PublishVerified } from '../../persistence/g5-verification.ts';
@@ -41,13 +41,7 @@ export const PreparedPublishSchema = z.strictObject({ intent: z.string(), sha: z
 export const DiscardedPublishSchema = z.strictObject({ intent: z.string(), status: z.literal('discarded') });
 const preparation = z.union([PreparedPublishSchema, DiscardedPublishSchema]);
 
-export { publishDeliveryKey } from '../../contracts/execution.ts';
-
-export function hasLocalPublishConflict(db: DatabaseSync, actionId: string): boolean {
-  // Older ledgers only have g5_publish. The control reader opens them read-only.
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='g5_publish_conflicts'").get()
-    && !!db.prepare('SELECT 1 FROM g5_publish_conflicts WHERE action_id=?').get(actionId);
-}
+export { hasLocalPublishConflict, publishDeliveryKey } from '../../contracts/execution.ts';
 
 export { publishQuarantined } from './publish-quarantine.ts';
 

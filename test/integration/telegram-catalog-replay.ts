@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
-import { planBytes, planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { publishDeliveryKey, stopEvidence } from '../../src/contracts/execution.ts';
 import type { StopResult } from '../../src/contracts/execution.ts';
@@ -439,25 +439,72 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     assert.equal(await statusLine(405, Number(receivingBot.topicId)),
       `Goal: ${target.goalId}\nGiai đoạn: intake\nPlan: catalog-independent-plan · revision 1\nExecution: running\nPR: chưa có`);
     // Develop keys successor publication rows by action and attempt instead of action alone.
-    const ledger = new DatabaseSync(ledgerPath);
-    try {
-      const action = ledger.prepare('SELECT key FROM g5_publish').get()?.key;
-      assert.ok(typeof action === 'string');
+    const inLedger = <T>(work: (db: DatabaseSync) => T) => {
+      const ledger = new DatabaseSync(ledgerPath);
+      try { return work(ledger); } finally { ledger.close(); }
+    };
+    const action = inLedger(ledger => {
+      const key = ledger.prepare('SELECT key FROM g5_publish').get()?.key;
+      assert.ok(typeof key === 'string');
       assert.equal(ledger.prepare('UPDATE g5_publish SET key=? WHERE key=?')
-        .run(publishDeliveryKey(action, attemptId), action).changes, 1);
-    } finally {
-      ledger.close();
-    }
-    assert.equal(await statusLine(406, otherTopic),
-      `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\n${prLine}`);
+        .run(publishDeliveryKey(key, attemptId), key).changes, 1);
+      return key;
+    });
+    const otherStatus = (pr: string) =>
+      `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\n${pr}`;
+    const unverified = 'PR: publication chưa xác minh';
+    assert.equal(await statusLine(406, otherTopic), otherStatus(prLine));
+    // The marker SandboxPublisher writes when a replay finds the remote ref on another SHA.
+    const conflicted = async (updateId: number) => {
+      inLedger(ledger => {
+        ledger.exec('CREATE TABLE IF NOT EXISTS g5_publish_conflicts (action_id TEXT PRIMARY KEY, evidence_digest TEXT NOT NULL)');
+        ledger.prepare('INSERT INTO g5_publish_conflicts VALUES (?, ?) ON CONFLICT DO NOTHING')
+          .run(action, canonicalDigest({ sha: branchHead, actual: 'f'.repeat(40) }));
+      });
+      try {
+        assert.equal(await statusLine(updateId, otherTopic), otherStatus(unverified));
+      } finally {
+        inLedger(ledger => ledger.exec('DROP TABLE g5_publish_conflicts'));
+      }
+    };
+    await test.test('F-04 a publish readback conflict voids the confirmed receipt', async () => {
+      await conflicted(407);
+      assert.equal(await statusLine(408, otherTopic), otherStatus(prLine));
+    });
+    await test.test('F-05 a lost acknowledgement reads the adopted receipt of the same delivery', async () => {
+      const stored = inLedger(ledger => {
+        const row = ledger.prepare('SELECT receipt FROM g5_publish').get()?.receipt;
+        assert.ok(typeof row === 'string');
+        assert.equal(ledger.prepare('UPDATE g5_publish SET receipt=NULL, pull_dispatched=1').run().changes, 1);
+        return row;
+      });
+      assert.equal(await statusLine(409, otherTopic), otherStatus(unverified));
+      // The rows the independent reader's adoption stores for this delivery.
+      await runSql(async sql => {
+        const delivery = [scopeKey(gogo), otherTarget.goalId, action, attemptId];
+        const where = "FROM v2.delivery_attempts WHERE (scope_id,goal_id,action_id,attempt_id)=($1,$2,$3,$4) AND body->>'kind'='g5_publish'";
+        await sql.query(`INSERT INTO v2.g5_publish_dispatches (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)
+          SELECT scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id ${where} ON CONFLICT DO NOTHING`, delivery);
+        const adopted = await sql.query(`INSERT INTO v2.g5_publish_adopted_receipts
+          (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest,receipt)
+          SELECT scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,$5,$6::jsonb ${where}`,
+        [...delivery, canonicalDigest(receipt), stored]);
+        assert.equal(adopted.rowCount, 1);
+      });
+      assert.equal(await statusLine(410, otherTopic), otherStatus(prLine));
+      await conflicted(411);
+      assert.equal(await statusLine(412, Number(receivingBot.topicId)),
+        `Goal: ${target.goalId}\nGiai đoạn: intake\nPlan: catalog-independent-plan · revision 1\nExecution: running\nPR: chưa có`);
+      inLedger(ledger => assert.equal(ledger.prepare('UPDATE g5_publish SET receipt=?').run(stored).changes, 1));
+      assert.equal(await statusLine(413, otherTopic), otherStatus(prLine));
+    });
     await runSql(async sql => {
       const successor = await addRun(sql, otherPlan, 'catalog-successor-run', 2);
       await addLease(sql, { ...binding, path: successor, leaseId: 'catalog-lease-2', leaseEpoch: 2 }, 'catalog-attempt-2', 'held');
     });
     const stamped = await read();
     assert.equal(stamped?.effect_receipts, 1);
-    assert.equal(await statusLine(407, otherTopic),
-      `Goal: ${otherTarget.goalId}\nGiai đoạn: intake\nPlan: other-plan · revision 1\nExecution: running\nPR: chưa có`);
+    assert.equal(await statusLine(414, otherTopic), otherStatus('PR: chưa có'));
     assert.deepEqual(await read(), stamped);
   });
 }

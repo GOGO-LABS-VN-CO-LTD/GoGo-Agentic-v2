@@ -8,7 +8,7 @@ import { PolicyDenied } from '../persistence/policy.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
-import type { OwnerReview } from './review-ingress.ts';
+import type { OwnerReview, ReadLedgerPublication } from './review-ingress.ts';
 import { canRoleHandle, renderTelegramHelp, renderTelegramTeam, telegramCommandCatalog, TelegramRoleCatalogSchema } from './telegram-help.ts';
 import type { TelegramHelpProfile, TelegramRoleCatalog } from './telegram-help.ts';
 
@@ -46,7 +46,7 @@ export interface TelegramReplaySource {
   catalog?: {
     environmentId: string;
     roster: TelegramRoleCatalog;
-    readPublication?: (actionId: string, attemptId: string, intent: string) => unknown;
+    readPublication?: ReadLedgerPublication;
   };
   help?: {
     profile: TelegramHelpProfile;

@@ -11,6 +11,7 @@ import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, Prod
 import type { GoalPath, PlanPath } from '../contracts/scope.ts';
 import { deliverNext, findGoalHead, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalHead, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
+import { readAdoptedPublishReceipt } from '../persistence/g5-verification.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import { tenantBinding, transactionIO } from '../persistence/postgres.ts';
@@ -80,10 +81,14 @@ const publishedPull = z.strictObject({ status: z.literal('published'), number: z
   sha: z.string().regex(/^[a-f0-9]{40}$/u) }).refine(pull => pull.url.endsWith('/' + pull.number));
 const publicationAttempt = z.object({ action_id: digest, attempt_id: id, intent: digest });
 
+// The host publish ledger's answer for one delivery. A conflict voids every receipt of the action.
+// dispatchedSha is the prepared head of a dispatched delivery whose receipt the ledger never stored.
+export type LedgerPublication = { conflict: true } | { conflict: false; receipt?: unknown; dispatchedSha?: string };
+export type ReadLedgerPublication = (actionId: string, attemptId: string, intent: string) => LedgerPublication | undefined;
 type TelegramCatalogRead = {
   environmentId: string;
   binding: TelegramBinding | undefined;
-  readPublication?: (actionId: string, attemptId: string, intent: string) => unknown;
+  readPublication?: ReadLedgerPublication;
 };
 
 export class OwnerReview {
@@ -146,7 +151,7 @@ export class OwnerReview {
         SELECT e.* FROM live e WHERE NOT EXISTS (SELECT 1 FROM live newer
           WHERE (newer.task_id,newer.worktree_id)=(e.task_id,e.worktree_id) AND newer.epoch>e.epoch)
       )
-      SELECT e.state,e.launch_started,
+      SELECT e.task_id,e.run_id,e.state,e.launch_started,
         count(*) OVER (PARTITION BY e.task_id) AS candidates,
         a.action_id,a.attempt_id,a.body->>'intent' AS intent,a.body->>'sha' AS sha,r.status,r.evidence_digest
       FROM current_runs e LEFT JOIN v2.delivery_attempts a ON
@@ -165,7 +170,13 @@ export class OwnerReview {
       if (!row.action_id || row.status === 'absent') continue;
       const attempt = publicationAttempt.safeParse(row).data;
       if (attempt && row.launch_started && Number(row.candidates) === 1 && row.status === 'confirmed') {
-        const receipt = publishedPull.safeParse(readPublication?.(attempt.action_id, attempt.attempt_id, attempt.intent));
+        const local = readPublication?.(attempt.action_id, attempt.attempt_id, attempt.intent);
+        // Same order as the Owner CLI: a local conflict voids the receipt; the adopted receipt only fills a missing one.
+        const stored = !local || local.conflict ? undefined
+          : local.receipt !== undefined || local.dispatchedSha !== row.sha ? local.receipt
+            : await readAdoptedPublishReceipt(sql, [...goalKey(path), path.planId, row.task_id, row.run_id],
+              attempt.action_id, attempt.attempt_id, row.evidence_digest);
+        const receipt = publishedPull.safeParse(stored);
         if (receipt.success && receipt.data.sha === row.sha && canonicalDigest(receipt.data) === row.evidence_digest) {
           pulls.add(`PR: #${receipt.data.number} ${receipt.data.url} · head ${receipt.data.sha}`);
           continue;

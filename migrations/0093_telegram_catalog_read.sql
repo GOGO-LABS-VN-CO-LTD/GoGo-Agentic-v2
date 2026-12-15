@@ -45,3 +45,14 @@ CREATE POLICY telegram_catalog_receipt_read ON v2.effect_receipts FOR SELECT TO 
         effect_receipts.run_id,effect_receipts.action_id,effect_receipts.attempt_id)
       AND a.body->>'kind' = 'g5_publish')
 );
+-- A lost acknowledgement leaves the confirmed receipt only in the adopted ledger.
+CREATE POLICY telegram_catalog_adopted_read ON v2.g5_publish_adopted_receipts FOR SELECT TO v2_app USING (
+  v2.owned(scope_id, 'goal_read') AND v2.setting('role') = 'owner'
+  AND v2.setting('channel') = 'gogo_telegram' AND v2.setting('purpose') = 'owner-review' AND v2.setting('action') = 'read'
+  AND EXISTS (SELECT 1 FROM v2.delivery_attempts a
+    WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.run_id,a.action_id,a.attempt_id) =
+      (g5_publish_adopted_receipts.scope_id,g5_publish_adopted_receipts.goal_id,g5_publish_adopted_receipts.plan_id,
+        g5_publish_adopted_receipts.task_id,g5_publish_adopted_receipts.run_id,g5_publish_adopted_receipts.action_id,
+        g5_publish_adopted_receipts.attempt_id)
+      AND a.body->>'kind' = 'g5_publish')
+);

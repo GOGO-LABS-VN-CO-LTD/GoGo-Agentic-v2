@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   callerGrantOperations, callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema,
-  SignedCallerGrantReissueSchema, type CallerGrant,
+  matchesPriorCallerReceipt, NewCallerGrantReissueClaimsSchema, SignedCallerGrantReissueSchema, type CallerGrant,
 } from '../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY, RolePolicySchema, rolePolicyDigest } from '../../src/contracts/policy.ts';
@@ -313,6 +313,14 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     const next = { ...claims, nonce: 'roll-forward', priorReceiptDigest: canonicalDigest(receipt),
       issuedAt: nextIssuedAt, expiresAt: nextExpiresAt,
       predecessors: receipt.successors };
+    const prior = CallerGrantReissueReceiptSchema.parse(receipt);
+    const currentClaims = NewCallerGrantReissueClaimsSchema.parse(next);
+    assert.equal(matchesPriorCallerReceipt(prior, currentClaims, fromPolicyDigest), true);
+    const mixedClaims = { ...currentClaims, predecessors: { ...currentClaims.predecessors,
+      'goal.create': callerGrantRef({ ...grants['goal.create'], grantId: 'fixture-unspent-create' }),
+    } };
+    assert.equal(matchesPriorCallerReceipt(prior, mixedClaims, fromPolicyDigest), false,
+      'current prior receipt must bind the create predecessor alongside control and read');
     const nextDraft = await privateFile(join(tenantRoot, 'chain-draft.json'), JSON.stringify(next));
     const nextSigned = join(tenantRoot, 'chain-signed.json');
     signer(nextDraft, nextSigned);

@@ -18,7 +18,7 @@ import { SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { digest, id, revision } from '../../src/contracts/scope.ts';
 import { PilotCustodyPlanSchema } from '../../src/entry/g5-pilot-custody.ts';
 import { goalKey } from '../../src/persistence/commands.ts';
-import { withConnection } from '../../src/persistence/postgres.ts';
+import { transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import type { TransitionFixture } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner } from './g5-pilot.ts';
@@ -411,6 +411,30 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
           const mixed = await signer('reissue-caller-grants', 'current-mixed', { ...draft,
             predecessors: { ...draft.predecessors, 'goal.create': r1.successors['goal.create'] } });
           await deny(mixed, 'caller_reissue_predecessor_spent');
+
+          // A separate expired create grant must reach the prior-receipt check.
+          const unspent = { ...source.grants['goal.create'], grantId: 'fixture-unspent-create' };
+          await withConnection(admin, client => transaction(client, async sql => {
+            assert.equal((await sql.query(`INSERT INTO v2.grant_epochs (scope_id,grant_id,revision,revoke_epoch,policy_version)
+              SELECT scope_id,$3,revision,revoke_epoch,policy_version FROM v2.grant_epochs WHERE (scope_id,grant_id)=($1,$2)`,
+            [scope, create.grantId, unspent.grantId])).rowCount, 1);
+            assert.equal((await sql.query(`INSERT INTO v2.grants (scope_id,grant_id,revision,revoke_epoch,policy_version,
+              grantor_scope,grantor_actor,grantor_principal,grantee_scope,grantee_actor,grantee_principal,
+              capability_id,resource_kind,resource_id,action,purpose,export_allowed,delegation_allowed,
+              issued_at,expires_at,body,issued_policy_digest)
+              SELECT scope_id,$3,revision,revoke_epoch,policy_version,grantor_scope,grantor_actor,grantor_principal,
+                grantee_scope,grantee_actor,grantee_principal,capability_id,resource_kind,resource_id,action,purpose,
+                export_allowed,delegation_allowed,issued_at,expires_at,$4,issued_policy_digest
+              FROM v2.grants WHERE (scope_id,grant_id)=($1,$2) AND expires_at<=clock_timestamp()`,
+            [scope, create.grantId, unspent.grantId, unspent])).rowCount, 1);
+          }));
+          const mixedUnspent = await signer('reissue-caller-grants', 'current-mixed-unspent', { ...draft,
+            predecessors: { ...draft.predecessors, 'goal.create': callerGrantRef(unspent) } });
+          await deny(mixedUnspent, 'caller_reissue_prior_receipt');
+          await withConnection(admin, client => transaction(client, async sql => {
+            await sql.query('DELETE FROM v2.grants WHERE (scope_id,grant_id)=($1,$2)', [scope, unspent.grantId]);
+            await sql.query('DELETE FROM v2.grant_epochs WHERE (scope_id,grant_id)=($1,$2)', [scope, unspent.grantId]);
+          }));
         }
       }
 

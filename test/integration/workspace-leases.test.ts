@@ -164,7 +164,7 @@ async function untilExpired(pool: ConnectionPool, leaseId: string): Promise<void
 }
 
 // Same pinned pgvector container, quota and role bootstrap as the integration-postgres shard.
-async function database(): Promise<{ pool: ConnectionPool; stop(): Promise<void> }> {
+async function database(): Promise<{ pool: ConnectionPool; uri: string; stop(): Promise<void> }> {
   const container = await startPostgres();
   const pool = postgresPool(container.getConnectionUri(), 4);
   const stop = async () => {
@@ -172,7 +172,7 @@ async function database(): Promise<{ pool: ConnectionPool; stop(): Promise<void>
   };
   try {
     await bootstrap(pool);
-    return { pool, stop };
+    return { pool, uri: container.getConnectionUri(), stop };
   } catch (error) {
     await stop().catch(() => undefined);
     throw error;
@@ -491,6 +491,11 @@ void test('G5 workspace ownership', { skip: optedIn ? false : 'Set V2_G5_WORKSPA
         { status: 'denied', reason: 'policy_unavailable' });
       assert.deepEqual({ bindings: await count(db!.pool, 'execution_bindings'), leases: await count(db!.pool, 'leases'),
         executions: await count(db!.pool, 'executions') }, before);
+    });
+    const { pool, uri } = db;
+    await t.test('G4 #272 Telegram catalog poll and publication replay', { timeout: 60_000 }, async suite => {
+      const catalog = await import('./telegram-catalog-replay.ts');
+      await catalog.withCatalogDatabase(pool, uri, temporary, catalogDb => catalog.telegramCatalogPollCases(suite, catalogDb, repository));
     });
   } finally {
     if (db) await db.stop();

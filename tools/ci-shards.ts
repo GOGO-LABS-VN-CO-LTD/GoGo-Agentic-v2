@@ -154,7 +154,7 @@ export const integrationShards = [
     gate: 'G5 workspace gate',
     script: 'test:g5-workspace:it',
     title: 'G5 workspace ownership',
-    minimum: 10,
+    minimum: 11,
     requiredCase: 'FixRoundResumesSameSessionAndTree',
     runner: 'blacksmith',
   },

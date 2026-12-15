@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -21,14 +21,16 @@ import type { WorkspaceBinding } from '../../src/execution/internal/worktrees.ts
 import { Commands } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
+import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { migrate, postgresPool, scopeKey, scopeParts, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority, Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { TelegramReplay } from '../../src/planning/telegram-replay.ts';
 import { gogo, isolation, model, organization, personal, planAuthority, planningMetadata, productB, task } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { address, v1ReviewCommand, v1ReviewRef } from '../fixtures/telegram-review.ts';
-import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { restoreEmptyFixture } from './brain-inventory-fixture.ts';
+import { fixtureDeployment, provision, resolveFixtureIdentity, seedDeployment, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { seedTelegramBinding, seedTelegramPollOperator } from './telegram-long-poll.ts';
 
 const receivingBot = { ...address, botId: '1002' };
@@ -89,7 +91,43 @@ const pending = {
 
 type CatalogDatabase = { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority };
 
-export async function telegramCatalogReplayCases(t: TestContext, { admin, app, journal }: CatalogDatabase) {
+export async function withCatalogDatabase(host: ConnectionPool, adminUri: string, temporary: string,
+  run: (db: CatalogDatabase) => Promise<void>) {
+  const directory = await mkdtemp(join(temporary, 'telegram-catalog-'));
+  const journal = new FileDenialJournal(join(directory, 'journal'), join(directory, 'witness', 'head.json'), randomBytes(32));
+  await mkdir(join(directory, 'journal'), { mode: 0o700 });
+  await mkdir(join(directory, 'witness'), { mode: 0o700 });
+  await journal.initialize();
+  const database = 'v2_telegram_catalog';
+  const pools: ConnectionPool[] = [];
+  function pool(role?: 'app' | 'recovery' | 'brain_inventory_verifier') {
+    const url = new URL(adminUri);
+    url.pathname = '/' + database;
+    if (role) {
+      url.username = 'v2_' + role + '_fixture';
+      url.password = 'v2-' + role + '-fixture';
+    }
+    // The poll advisory lock and its broker require independent app sessions.
+    const connection = postgresPool(url.href, role === 'app' ? 2 : 1, { connectionTimeoutMillis: 5_000, allowExitOnIdle: true });
+    pools.push(connection);
+    return connection;
+  }
+  await withConnection(host, sql => sql.query(`CREATE DATABASE ${database}`));
+  try {
+    const admin = pool();
+    await withConnection(admin, sql => sql.query(`GRANT CREATE ON DATABASE ${database} TO v2_owner;
+      GRANT CREATE ON SCHEMA public TO v2_owner; CREATE EXTENSION vector WITH SCHEMA public`));
+    await migrate(admin);
+    await seedDeployment(admin);
+    await restoreEmptyFixture(pool('recovery'), pool('brain_inventory_verifier'), journal);
+    await run({ admin, app: pool('app'), journal });
+  } finally {
+    await Promise.all(pools.map(connection => connection.end()));
+    await withConnection(host, sql => sql.query(`DROP DATABASE ${database}`));
+  }
+}
+
+async function seedCatalog({ admin }: CatalogDatabase) {
   await provision(admin, async sql => {
     for (const scope of [organization, { ...organization, workspaceId: gogo.workspaceId },
       { ...organization, workspaceId: productB.workspaceId }, gogo, productB, personal]) {
@@ -145,10 +183,31 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
   };
   const otherPlan = await addPlan(otherTarget, 'other-plan');
   const otherRun = await withConnection(admin, sql => addRun(sql, otherPlan, 'catalog-run', 1));
-  const brokerFor = (product: Product) => new PrincipalBroker(app, journal, fixtureDeployment,
-    (telegram: TelegramAddress) => Promise.resolve({ channel: 'gogo_telegram', externalId: telegram.userId, sessionId, telegram }), product);
-  const principals = brokerFor(gogo);
-  const otherProduct = brokerFor(productB);
+  const read = () => withConnection(admin, async sql => {
+    const { rows: [state] } = await sql.query(`SELECT
+      (SELECT count(*)::int FROM v2.inbox) AS domain_events,
+      (SELECT count(*)::int FROM v2.outbox) AS command_outbox,
+      (SELECT count(*)::int FROM v2.checkpoints) AS checkpoints,
+      (SELECT count(*)::int FROM v2.run_checkpoints) AS run_checkpoints,
+      (SELECT count(*)::int FROM v2.effect_receipts) AS effect_receipts,
+      (SELECT count(*)::int FROM v2.action_intents) AS action_intents,
+      (SELECT count(*)::int FROM v2.delivery_attempts) AS delivery_attempts`);
+    return state;
+  });
+  const before = await read();
+  assert.deepEqual(before, { domain_events: 0, command_outbox: 0, checkpoints: 0, run_checkpoints: 0, effect_receipts: 0,
+    action_intents: 0, delivery_attempts: 0 });
+
+  return { addPlan, addRun, otherPlan, otherRun, before, read };
+}
+
+const brokerFor = ({ app, journal }: CatalogDatabase, product: Product) => new PrincipalBroker(app, journal, fixtureDeployment,
+  (telegram: TelegramAddress) => Promise.resolve({ channel: 'gogo_telegram', externalId: telegram.userId, sessionId, telegram }), product);
+
+export async function telegramCatalogReplayCases(t: TestContext, db: CatalogDatabase) {
+  const { read, before } = await seedCatalog(db);
+  const principals = brokerFor(db, gogo);
+  const otherProduct = brokerFor(db, productB);
   const policy = { gate: new PolicyGate(principals), grant: (_context: unknown, request: { resource: { resourceId: string } }) =>
     Promise.resolve({ grantId: request.resource.resourceId, revision: 1, revokeEpoch: 0 }) };
   const commands = new Commands(principals.transactions, policy, emptyGoalIntake);
@@ -168,21 +227,6 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
   };
   const replay = new TelegramReplay(reviews, source);
   const pendingReply = { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' };
-  const read = () => withConnection(admin, async sql => {
-    const { rows: [state] } = await sql.query(`SELECT
-      (SELECT count(*)::int FROM v2.inbox) AS domain_events,
-      (SELECT count(*)::int FROM v2.outbox) AS command_outbox,
-      (SELECT count(*)::int FROM v2.checkpoints) AS checkpoints,
-      (SELECT count(*)::int FROM v2.run_checkpoints) AS run_checkpoints,
-      (SELECT count(*)::int FROM v2.effect_receipts) AS effect_receipts,
-      (SELECT count(*)::int FROM v2.action_intents) AS action_intents,
-      (SELECT count(*)::int FROM v2.delivery_attempts) AS delivery_attempts`);
-    return state;
-  });
-  const before = await read();
-  assert.deepEqual(before, { domain_events: 0, command_outbox: 0, checkpoints: 0, run_checkpoints: 0, effect_receipts: 0,
-    action_intents: 0, delivery_attempts: 0 });
-
   await t.test('/run@DevBot returns the exact PENDING reply for the bound Owner', async () => {
     assert.deepEqual(await replay.dispatch(envelope('/run@DevBot')), pendingReply);
     assert.deepEqual(await read(), before);
@@ -292,7 +336,12 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
       await assert.rejects(replay.dispatch(envelope(text)), /unsupported_telegram_replay_command/);
     }
   });
+}
 
+export async function telegramCatalogPollCases(t: TestContext, db: CatalogDatabase, repository: string) {
+  const { admin, app, journal } = db;
+  const { addPlan, addRun, otherPlan, otherRun, before, read } = await seedCatalog(db);
+  const principals = brokerFor(db, gogo);
   const verifiedOwner = await resolveFixtureIdentity(app, ownerSession(gogo), journal);
   await provision(admin, async sql => {
     await seedTelegramPollOperator(sql, verifiedOwner);
@@ -350,7 +399,7 @@ export async function telegramCatalogReplayCases(t: TestContext, { admin, app, j
     const tenantRoot = join(directory, 'tenant');
     const git = (cwd: string, ...args: string[]) =>
       execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-    git(directory, 'clone', '--shared', '--no-checkout', '--quiet', fileURLToPath(new URL('../../', import.meta.url)), repo);
+    git(directory, 'clone', '--shared', '--no-checkout', '--quiet', repository, repo);
     git(repo, 'update-ref', 'refs/heads/catalog-base', 'HEAD');
     await mkdir(tenantRoot);
     const file = 'README.md';

@@ -267,3 +267,29 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     }
   }
 });
+
+void test('#272 catalog poll cases run only in the workspace slot, with the replay suite retained in A', () => {
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
+  for (const [slot, registrations, minimum] of [
+    ['integration-postgres-a', ['telegramCatalogReplayCases'], 214],
+    ['integration-g5-workspace', ['telegramCatalogPollCases'], 11],
+  ] as const) {
+    const shard = integrationShards.find(({ name }) => name === slot);
+    const gate = policy.roster.find(row => row.slot === slot);
+    assert.ok(shard && 'script' in shard && gate?.kind === 'tap');
+    const entry = scripts[shard.script]?.split(' ').at(-1);
+    assert.ok(entry);
+    const source = readFileSync(new URL(entry, root), 'utf8');
+    assert.deepEqual([...source.matchAll(/\b(telegramCatalog(?:Poll|Replay)Cases)\b/gu)].map(match => match[1]), registrations);
+    assert.deepEqual([gate.script, gate.minimum, shard.minimum], [shard.script, minimum, minimum]);
+  }
+  const source = readFileSync(new URL('test/integration/telegram-catalog-replay.ts', root), 'utf8');
+  const [replay, poll] = source.split('export async function telegramCatalogPollCases(');
+  assert.ok(replay && poll);
+  assert.doesNotMatch(replay, /await t\.test\('telegramOnce/u);
+  assert.deepEqual([...poll.matchAll(/await t\.test\('([^']+)'/gu)].map(match => match[1]), [
+    'telegramOnce advances the full catalog batch for an Owner with only goal.read and goal_read',
+    'telegramOnce shows a confirmed publisher receipt only in the current Goal attempt',
+  ]);
+  assert.deepEqual([...poll.matchAll(/await test\.test\('(F-\d+)/gu)].map(match => match[1]), ['F-04', 'F-05', 'F-06']);
+});

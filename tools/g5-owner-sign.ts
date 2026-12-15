@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { z } from 'zod';
 import { NewCallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../src/contracts/caller-grant-reissue.ts';
-import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes } from '../src/contracts/deployment-transition.ts';
+import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes, TelegramTransitionClaimsSchema } from '../src/contracts/deployment-transition.ts';
 import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
@@ -152,7 +152,7 @@ async function main(args: string[]) {
     return;
   }
   if (command === 'transition-deployment') {
-    const claims = DeploymentTransitionClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    const claims = z.union([DeploymentTransitionClaimsSchema, TelegramTransitionClaimsSchema]).parse(JSON.parse(input.toString('utf8')));
     if (Date.parse(claims.expiresAt) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519') {
       throw new Error('signing_claims_or_key');
     }

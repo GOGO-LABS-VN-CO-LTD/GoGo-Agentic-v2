@@ -37,7 +37,9 @@ export async function readHostCredential(path: string, forbiddenRoots: readonly 
   }
 }
 
-export async function hostOwnerGateOpen(path: string, forbiddenRoots: readonly string[], code: string) {
+export async function hostOwnerGateOpen(
+  path: string, forbiddenRoots: readonly string[], code: string, expectedState: 'open' | 'closed' = 'open',
+) {
   const uid = process.getuid?.();
   requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
     && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), code);
@@ -67,6 +69,6 @@ export async function hostOwnerGateOpen(path: string, forbiddenRoots: readonly s
     const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
     const current = await lstat(path);
     return current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size
-      && bytes.subarray(0, bytesRead).toString('utf8').trim() === 'open';
+      && bytes.subarray(0, bytesRead).toString('utf8').trim() === expectedState;
   } finally { await fd.close(); }
 }

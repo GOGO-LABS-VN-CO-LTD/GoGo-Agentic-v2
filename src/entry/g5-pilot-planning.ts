@@ -85,8 +85,8 @@ export async function readPilotOpenRouterKey(path: string, forbiddenRoots: reado
   } finally { bytes.fill(0); }
 }
 
-export function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[]) {
-  return hostOwnerGateOpen(path, forbiddenRoots, 'pilot_gate_custody');
+export function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[], expectedState: 'open' | 'closed' = 'open') {
+  return hostOwnerGateOpen(path, forbiddenRoots, 'pilot_gate_custody', expectedState);
 }
 
 export const pilotProofAcceptance = 'G5-proof-file';

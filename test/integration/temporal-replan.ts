@@ -559,6 +559,9 @@ export async function replanWorkerCase(t: TestContext, admin: ConnectionPool, ap
         const completed = await ingress.submit(ownerContext, { ...fields(path, 'complete', verified.event.sequence),
           kind: 'goal_control', control: { kind: 'complete', evidence: input.ref } });
         await run.result();
+        const terminalHead = await withConnection(admin, sql => sql.query(`SELECT workflow_terminal_pending,
+          workflow_phase, workflow_sequence = sequence AS caught_up FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys));
+        assert.deepEqual(terminalHead.rows, [{ workflow_terminal_pending: false, workflow_phase: 'completed', caught_up: true }]);
         await assert.rejects(ingress.submit(ownerContext, { ...fields(path, 'late-resume', completed.event.sequence),
           kind: 'goal_control', control: { kind: 'resume', evidence: input.ref } }), /goal_terminal/);
         assert.equal(await ingress.wake(ownerContext, path), 'closed');

@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
-  historicalDispatchPlannerNames, pilotSlots, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+  historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
+  transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -30,8 +31,9 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
   if (beforePlannerCutover) {
     const file = join(fixture, 'tools/trusted-admission/policy.json');
     const policy = policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+    const historicalGates = [historicalDispatchPlannerGate, historicalTransitionCloseGate];
     writeFileSync(file, JSON.stringify({ ...policy, roster: policy.roster.map(
-      gate => gate.slot === dispatchPlannerSlot ? historicalDispatchPlannerGate : gate,
+      gate => historicalGates.find(historical => historical.slot === gate.slot) ?? gate,
     ) }));
   }
   execFileSync('git', ['add', '.'], { cwd: fixture });
@@ -405,7 +407,9 @@ void test('#458 guest-like runs the protected 28-case script against the planner
   const candidate = join(bin, 'staged-policy');
   execFileSync('git', ['clone', '--quiet', fixture, candidate]);
   const policyFile = 'tools/trusted-admission/policy.json';
-  copyFileSync(join(repository, policyFile), join(candidate, policyFile));
+  const policy = policySchema.parse(JSON.parse(readFileSync(join(repository, policyFile), 'utf8')));
+  const roster = policy.roster.map(gate => gate.slot === transitionCloseSlot ? historicalTransitionCloseGate : gate);
+  writeFileSync(join(candidate, policyFile), JSON.stringify({ ...policy, roster }));
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-am', 'Propose planner cutover'], { cwd: candidate });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();

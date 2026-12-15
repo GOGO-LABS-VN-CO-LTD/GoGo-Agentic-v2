@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,7 +9,8 @@ import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
-  callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, type CallerGrantReissueClaims,
+  callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, NewCallerGrantReissueReceiptSchema,
+  type CallerGrantReissueClaims,
 } from '../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import { EventSchema } from '../../src/contracts/domain.ts';
@@ -17,13 +18,14 @@ import { SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { digest, id, revision } from '../../src/contracts/scope.ts';
 import { PilotCustodyPlanSchema } from '../../src/entry/g5-pilot-custody.ts';
 import { goalKey } from '../../src/persistence/commands.ts';
-import { withConnection } from '../../src/persistence/postgres.ts';
+import { transaction, withConnection } from '../../src/persistence/postgres.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import type { TransitionFixture } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner } from './g5-pilot.ts';
 import { callerReissueBaseSha } from '../../tools/trusted-admission/temporal-pilot.ts';
 
 const exec = promisify(execFile);
+type CurrentReceipt = z.infer<typeof NewCallerGrantReissueReceiptSchema>;
 
 type ReissueFixture = TransitionFixture & {
   mode: 'caller-resume' | 'caller-proofs' | 'caller-legacy-resume';
@@ -72,6 +74,8 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   const { target, admin, file, configCli, plan, approvalId, logicalRunId, ownerKey, predecessor, predecessors, fromCustody } = fixture;
   const legacy = fixture.mode === 'caller-legacy-resume';
   const failBefore = legacy && process.env.G5_TEST_CALLER_REISSUE_FAIL_BEFORE === '1';
+  // Apply only this test file to 70ca5f5 and set this flag to capture the expired R1 denial.
+  const chainFailBefore = legacy && process.env.G5_TEST_CALLER_REISSUE_CHAIN_FAIL_BEFORE === '1';
   const baseRelease = legacy
     ? await checkoutCallerReissueBase(t, process.cwd(), process.env.G5_TEST_CALLER_REISSUE_BASE_RELEASE) : undefined;
   const [scope, goalId] = goalKey(plan.path);
@@ -155,9 +159,11 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   }));
   const submit = (input: string) => cli('reissue-caller-grants', goalId, input);
   const configFile = await file('custody-to-config.json', JSON.stringify(target));
+  const runKit = (receiptFile: string, source: typeof custody, verb: string, args: readonly string[], cwd?: string) =>
+    exec('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', verb, configFile, source.custodyPath, source.checksum,
+      receiptFile, ...args], { signal: t.signal, cwd });
   const install = async (receiptFile: string, priorFile?: string, cwd?: string) => {
-    const kit = (verb: string, ...args: string[]) => exec('/bin/sh', ['deploy/g5/host/g5-custody-to.sh',
-      verb, configFile, custody.custodyPath, custody.checksum, receiptFile, ...args], { signal: t.signal, cwd });
+    const kit = (verb: string, ...args: string[]) => runKit(receiptFile, custody, verb, args, cwd);
     const prior = priorFile ? [priorFile] : [];
     const proposed = (await kit('propose', ...prior)).stdout;
     const proposal = PilotCustodyPlanSchema.parse(JSON.parse(proposed));
@@ -180,9 +186,9 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   const { 'goal.create': originalCreate, ...legacyPredecessors } = predecessors;
   const legacyClaims = { ...baseClaims, predecessors: legacyPredecessors, nonce: 'reissue-454-legacy',
     expiresAt: new Date(head.now.getTime() + 30_000).toISOString() };
-  const refreshClaims = async () => {
+  const proofWindow = async (ttlMs: number) => {
     const now = z.date().parse((await query('SELECT clock_timestamp() AS now')).rows[0]?.now);
-    claims = { ...claims, issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 14 * 60_000).toISOString() };
+    return { issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + ttlMs).toISOString() };
   };
   if (legacy) {
     const unbound = async () => assert.deepEqual((await query(`SELECT
@@ -244,7 +250,7 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
     assert.deepEqual(await submit(legacyProof), priorReceipt);
     assert.deepEqual((await readLegacyGrants()).rows, legacyRows);
     assert.deepEqual(await counts(), empty);
-    await refreshClaims();
+    claims = { ...claims, ...await proofWindow(14 * 60_000) };
     const valid = await signer('reissue-caller-grants', 'revoke-check', claims);
     // Fixture only: project one denial at a time in the restored DB without
     // editing the original grant, the old receipt or the shared journal.
@@ -265,6 +271,7 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
       predecessors: { ...claims.predecessors, 'goal.read': { ...claims.predecessors['goal.read'], grantId: 'pilot-status' } } });
     await assert.rejects(submit(outside), /BLOCKED caller_reissue_prior_receipt/u);
     assert.deepEqual(await counts(), empty);
+    claims = { ...claims, ...await proofWindow(30_000) };
   }
 
   const proof = await signer('reissue-caller-grants', 'reissue', claims);
@@ -330,16 +337,13 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
   }
 
   if (priorReceipt) {
-    const secondCutover = await signer('reissue-caller-grants', 'three-as-source', { ...claims, nonce: 'cutover-again',
-      priorReceiptDigest: canonicalDigest(receipt), predecessors: receipt.successors });
-    await assert.rejects(submit(secondCutover), /BLOCKED caller_reissue_prior_receipt/u);
-    assert.deepEqual(await counts(), committed);
     const repeat = await signer('reissue-caller-grants', 'spent-legacy', { ...claims, nonce: 'spent-legacy' });
     await assert.rejects(submit(repeat), /BLOCKED caller_reissue_predecessor_spent/u);
     assert.deepEqual(await counts(), committed);
   }
   const receiptFile = await file('caller-reissue-receipt.json', JSON.stringify(receipt));
-  await install(receiptFile, priorFile);
+  custody = await install(receiptFile, priorFile);
+  let activeReceipt = receipt;
   if (legacy) {
     const beforeBind = baseline.create[0]?.body;
     assert.ok(beforeBind);
@@ -351,6 +355,192 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
       [scope, settings.runId])).rowCount, 1);
     assert.ok('goal.create' in receipt.successors);
     await assert.rejects(fixture.replayCreate(receipt.successors['goal.create']), { code: 'policy_command_receipt_mismatch' });
+
+    const r1 = NewCallerGrantReissueReceiptSchema.parse(receipt);
+    const expiryStatus = async (source: CurrentReceipt) => {
+      const { rows: [row] } = await query(`SELECT count(*)::int AS total,
+        count(*) FILTER (WHERE expires_at<=clock_timestamp())::int AS expired
+        FROM v2.grants WHERE scope_id=$1 AND grant_id=ANY($2::text[])`,
+      [scope, Object.values(source.successors).map(ref => ref.grantId)]);
+      assert.equal(row?.total, 3);
+      return row.expired;
+    };
+    const chainState = async () => ({
+      grants: (await query('SELECT * FROM v2.grants WHERE scope_id=$1 ORDER BY grant_id', [scope])).rows,
+      epochs: (await query('SELECT * FROM v2.grant_epochs WHERE scope_id=$1 ORDER BY grant_id', [scope])).rows,
+      receipts: (await query('SELECT * FROM v2.caller_grant_reissue_receipts WHERE scope_id=$1 ORDER BY nonce', [scope])).rows,
+      custody: await readFile(custody.custodyPath),
+    });
+    const deny = async (input: string, reason: string) => {
+      const before = await chainState();
+      await assert.rejects(submit(input), new RegExp('BLOCKED ' + reason + '\\b', 'u'));
+      assert.deepEqual(await chainState(), before);
+    };
+    const nextClaims = async (source: CurrentReceipt, nonce: string, ttlMs: number) => ({
+      ...claims, nonce, ...await proofWindow(ttlMs), priorReceiptDigest: canonicalDigest(source), predecessors: source.successors,
+    });
+    const rollover = async (source: CurrentReceipt, sourceFile: string, nonce: string) => {
+      const firstLink = nonce === 'reissue-467-r2';
+      if (firstLink && !chainFailBefore) {
+        const liveClaims = await nextClaims(source, 'reissue-467-live', 60_000);
+        const live = await signer('reissue-caller-grants', 'current-live', liveClaims);
+        assert.equal(await expiryStatus(source), 0, 'all three prior grants must still be live');
+        await deny(live, 'caller_reissue_predecessor');
+      }
+      while (await expiryStatus(source) !== 3) await delay(50, undefined, { signal: t.signal });
+      const draft = await nextClaims(source, nonce, 14 * 60_000);
+      if (!chainFailBefore) {
+        const create = draft.predecessors['goal.create'];
+        for (const [label, update] of [
+          ['digest', { priorReceiptDigest: source.proofDigest }],
+          ['revision', { predecessors: { ...draft.predecessors, 'goal.create': { ...create, revision: create.revision + 1 } } }],
+          ['epoch', { predecessors: { ...draft.predecessors, 'goal.create': { ...create, revokeEpoch: create.revokeEpoch + 1 } } }],
+        ] as const) {
+          await deny(await signer('reissue-caller-grants', 'current-' + label, { ...draft, ...update }),
+            'caller_reissue_prior_receipt');
+        }
+        if (firstLink) {
+          const revoked = await signer('reissue-caller-grants', 'current-revoked', draft);
+          const sequence = (await query(`INSERT INTO v2.denials (sequence,command_id,scope_id,kind,target_id,entry_hash)
+            SELECT coalesce(max(sequence),0)+1,$1,$2,'revoke_grant',$3,$4 FROM v2.denials RETURNING sequence`,
+          ['fixture-revoke-' + create.grantId, scope, create.grantId, canonicalDigest(create.grantId)])).rows[0]?.sequence;
+          assert.ok(sequence);
+          try { await deny(revoked, 'caller_reissue_predecessor'); }
+          finally { await query('DELETE FROM v2.denials WHERE sequence=$1', [sequence]); }
+        } else {
+          const mixed = await signer('reissue-caller-grants', 'current-mixed', { ...draft,
+            predecessors: { ...draft.predecessors, 'goal.create': r1.successors['goal.create'] } });
+          await deny(mixed, 'caller_reissue_predecessor_spent');
+
+          // A separate expired create grant must reach the prior-receipt check.
+          const unspent = { ...source.grants['goal.create'], grantId: 'fixture-unspent-create' };
+          await withConnection(admin, client => transaction(client, async sql => {
+            assert.equal((await sql.query(`INSERT INTO v2.grant_epochs (scope_id,grant_id,revision,revoke_epoch,policy_version)
+              SELECT scope_id,$3,revision,revoke_epoch,policy_version FROM v2.grant_epochs WHERE (scope_id,grant_id)=($1,$2)`,
+            [scope, create.grantId, unspent.grantId])).rowCount, 1);
+            assert.equal((await sql.query(`INSERT INTO v2.grants (scope_id,grant_id,revision,revoke_epoch,policy_version,
+              grantor_scope,grantor_actor,grantor_principal,grantee_scope,grantee_actor,grantee_principal,
+              capability_id,resource_kind,resource_id,action,purpose,export_allowed,delegation_allowed,
+              issued_at,expires_at,body,issued_policy_digest)
+              SELECT scope_id,$3,revision,revoke_epoch,policy_version,grantor_scope,grantor_actor,grantor_principal,
+                grantee_scope,grantee_actor,grantee_principal,capability_id,resource_kind,resource_id,action,purpose,
+                export_allowed,delegation_allowed,issued_at,expires_at,$4,issued_policy_digest
+              FROM v2.grants WHERE (scope_id,grant_id)=($1,$2) AND expires_at<=clock_timestamp()`,
+            [scope, create.grantId, unspent.grantId, unspent])).rowCount, 1);
+          }));
+          const mixedUnspent = await signer('reissue-caller-grants', 'current-mixed-unspent', { ...draft,
+            predecessors: { ...draft.predecessors, 'goal.create': callerGrantRef(unspent) } });
+          await deny(mixedUnspent, 'caller_reissue_prior_receipt');
+          await withConnection(admin, client => transaction(client, async sql => {
+            await sql.query('DELETE FROM v2.grants WHERE (scope_id,grant_id)=($1,$2)', [scope, unspent.grantId]);
+            await sql.query('DELETE FROM v2.grant_epochs WHERE (scope_id,grant_id)=($1,$2)', [scope, unspent.grantId]);
+          }));
+        }
+      }
+
+      const payload = { ...draft, ...await proofWindow(firstLink ? 30_000 : 14 * 60_000) };
+      const input = await signer('reissue-caller-grants', nonce, payload);
+      const before = await chainState();
+      beforeCounts = await readCounts();
+      let winner = input;
+      let saved: unknown;
+      if (firstLink) {
+        try { saved = await submit(input); }
+        catch (error) {
+          if (chainFailBefore) {
+            const stderr = z.object({ stdout: z.literal(''), stderr: z.string() }).parse(error).stderr.trim();
+            assert.equal(stderr, 'BLOCKED caller_reissue_prior_receipt');
+            assert.deepEqual(await chainState(), before);
+            t.diagnostic(JSON.stringify({ base: '70ca5f5', stderr, before: beforeCounts, after: await readCounts(),
+              priorReceiptDigest: payload.priorReceiptDigest }));
+          }
+          throw error;
+        }
+        assert.equal(chainFailBefore, false, 'base unexpectedly accepted expired R1');
+      } else {
+        const rival = await signer('reissue-caller-grants', 'current-rival', { ...payload, nonce: nonce + '-rival' });
+        const attempts = await Promise.allSettled([submit(input), submit(rival)]);
+        const accepted = attempts.flatMap((attempt, index) => attempt.status === 'fulfilled' ? [{ index, value: attempt.value }] : []);
+        assert.equal(accepted.length, 1);
+        saved = accepted[0]?.value;
+        winner = accepted[0]?.index === 0 ? input : rival;
+        const rejected = attempts[accepted[0]?.index === 0 ? 1 : 0];
+        assert.ok(rejected?.status === 'rejected');
+        assert.match(String(rejected.reason), /BLOCKED caller_reissue_predecessor_spent/u);
+      }
+      const next = NewCallerGrantReissueReceiptSchema.parse(saved);
+      assert.deepEqual(await counts(), committed);
+      assert.equal(next.claims.priorReceiptDigest, canonicalDigest(source));
+      assert.deepEqual(next.claims.predecessors, source.successors);
+      assert.equal(next.proofDigest, canonicalDigest(next.claims));
+      const after = await chainState();
+      assert.ok(after.receipts.some(row => row.nonce === next.claims.nonce
+        && row.proof_digest === next.proofDigest && canonicalDigest(row.body) === canonicalDigest(next)));
+      for (const grant of Object.values(next.grants)) {
+        assert.ok(after.grants.some(row => row.grant_id === grant.grantId && row.issued_policy_digest === target.policyDigest
+          && canonicalDigest(row.body) === canonicalDigest(grant)));
+        assert.ok(after.epochs.some(row => row.grant_id === grant.grantId && Number(row.revision) === grant.revision
+          && Number(row.revoke_epoch) === grant.revokeEpoch && row.policy_version === grant.policyVersion));
+      }
+      for (const kind of ['grants', 'epochs', 'receipts'] as const) {
+        assert.deepEqual(after[kind].filter(row => before[kind].some(old =>
+          kind === 'receipts' ? old.nonce === row.nonce : old.grant_id === row.grant_id)), before[kind]);
+      }
+      assert.deepEqual(after.custody, before.custody);
+      assert.deepEqual(await submit(winner), next);
+      assert.deepEqual(await chainState(), after);
+      const conflict = await signer('reissue-caller-grants', 'current-conflict', { ...next.claims,
+        expiresAt: new Date(Date.parse(next.claims.expiresAt) - 1000).toISOString() });
+      await deny(conflict, 'caller_reissue_nonce_conflict');
+
+      const nextFile = await file(nonce + '.json', JSON.stringify(next));
+      const sourceBytes = await readFile(sourceFile);
+      if (firstLink) {
+        assert.ok(priorFile);
+        const { planDigest: pin, ...installedSource } = PilotCustodyPlanSchema.parse(JSON.parse(after.custody.toString('utf8')));
+        assert.equal(pin, custody.checksum);
+        const create = source.grants['goal.create'];
+        const mismatched = { ...installedSource, grants: { ...installedSource.grants,
+          'goal.create': { ...create, capability: { ...create.capability, capabilityId: 'different-create' } },
+        } };
+        const mismatchPin = canonicalDigest(mismatched);
+        const mismatchPath = await file('current-custody-mismatch.json', JSON.stringify({ ...mismatched, planDigest: mismatchPin }));
+        const mismatchBytes = await readFile(mismatchPath);
+        const proposedDigest = canonicalDigest({ ...installedSource, grants: { ...installedSource.grants, ...next.grants } });
+        const destination = join(dirname(custody.custodyPath), 'plan-to-' + proposedDigest + '.json');
+        for (const verb of ['propose', 'install']) {
+          const approval = verb === 'install' ? [proposedDigest] : [];
+          for (const [installed, args] of [
+            [custody, approval], [custody, [...approval, priorFile]],
+            [{ custodyPath: mismatchPath, checksum: mismatchPin }, [...approval, sourceFile]],
+          ] as const) {
+            await assert.rejects(runKit(nextFile, installed, verb, args), /BLOCKED custody_prior_receipt/u);
+            await assert.rejects(stat(destination), { code: 'ENOENT' });
+            assert.deepEqual(await chainState(), after);
+            assert.deepEqual(await readFile(mismatchPath), mismatchBytes);
+            assert.deepEqual(await readFile(sourceFile), sourceBytes);
+          }
+        }
+      }
+      const sourceCustody = custody;
+      custody = await install(nextFile, sourceFile);
+      const installed = PilotCustodyPlanSchema.parse(JSON.parse(await readFile(custody.custodyPath, 'utf8')));
+      assert.equal(installed.planDigest, custody.checksum);
+      for (const operation of ['goal.create', 'goal.control.owner', 'goal.read'] as const) {
+        const body = installed.grants[operation];
+        assert.deepEqual(body, next.grants[operation]);
+        assert.ok(body?.kind === 'direct');
+        assert.deepEqual(callerGrantRef(body), next.successors[operation]);
+      }
+      assert.deepEqual(await readFile(sourceCustody.custodyPath), after.custody);
+      assert.deepEqual(await readFile(sourceFile), sourceBytes);
+      t.diagnostic(JSON.stringify({ nonce: next.claims.nonce, receiptDigest: canonicalDigest(next),
+        priorReceiptDigest: next.claims.priorReceiptDigest, ...committed }));
+      return { receipt: next, file: nextFile };
+    };
+    const r2 = await rollover(r1, receiptFile, 'reissue-467-r2');
+    const r3 = await rollover(r2.receipt, r2.file, 'reissue-467-r3');
+    activeReceipt = r3.receipt;
   }
   const drafts = await Promise.all(kinds.map(exportRenewal));
   const renewals = await Promise.all(kinds.map(async (kind, index) => kind === 'approval' && approvalRenewal
@@ -415,7 +605,7 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
     expectedGeneration: head.generation, claim: { approvalId, planDigest: claims.planDigest, scopeEpoch: plan.scopeEpoch,
       requestId: resumed.requestId, path: { scope: plan.path.scope, goalId, planId: plan.path.planId } } });
   assert.deepEqual(await snapshot(), baseline);
-  t.diagnostic(JSON.stringify({ proofDigest: receipt.proofDigest, successors: receipt.successors,
+  t.diagnostic(JSON.stringify({ proofDigest: activeReceipt.proofDigest, successors: activeReceipt.successors,
     grantSnapshotDigest: plan.grantSnapshotDigest, approvalId, status: resumed.status, admitted: resumed.admitted,
     logicalRunId, predecessorRequestId: predecessor, successorRequestId: resumed.requestId,
     rootsPreserved: fixture.rootIds, plannerCallsDelta: 0, criticCallsDelta: 0 }));

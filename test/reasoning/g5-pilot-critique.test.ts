@@ -111,7 +111,10 @@ for (const { code, state } of [
 
     try {
       if (code === 'EIO') await assert.rejects(pilotOwnerGateOpen(gate, []), error => error === rootError);
-      else assert.equal(await pilotOwnerGateOpen(gate, []), state === 'open');
+      else {
+        assert.equal(await pilotOwnerGateOpen(gate, []), state === 'open');
+        assert.equal(await pilotOwnerGateOpen(gate, [], 'closed'), state === 'closed');
+      }
     } finally {
       assert.ok(probe.mock.calls.some(call => call.arguments[0] === '/' && call.arguments[1] === constants.W_OK),
         'expected access(\'/\', W_OK)');

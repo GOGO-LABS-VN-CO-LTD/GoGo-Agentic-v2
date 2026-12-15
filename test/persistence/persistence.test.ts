@@ -134,7 +134,7 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
 });
 
 void test('the pinned recovery cuts accept their histories and reject a changed migration', async () => {
-  const history = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
+  const history = await Promise.all(migrations.filter(name => name.slice(0, 4) <= '0090').map(async (name, index) => ({ ordinal: index + 1, name,
     digest: sha256(await readFile(new URL('../../migrations/' + name, import.meta.url))) })));
   let restores = 0;
   const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({

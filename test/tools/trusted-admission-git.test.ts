@@ -12,7 +12,7 @@ import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admissi
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
 import { critiqueNames, critiqueSlot, dispatchPlannerNames, dispatchPlannerOnlyNames, dispatchPlannerSlot,
-  pilotTap, pilotSlots, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+  pilotTap, pilotSlots, telegramTransitionName, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -470,9 +470,10 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   const { dir, write, snapshot } = newRepo(t);
   const source = protectedPolicy.roster.find(gate => gate.slot === dispatchPlannerSlot);
   assert.ok(source?.kind === 'tap');
+  const splitCases = transitionCloseNames.filter(name => name !== telegramTransitionName);
   const destination = {
     slot: transitionCloseSlot, kind: 'tap', script: 'test:temporal-pilot-transition-close:it',
-    title: 'Temporal G5 pilot transition and close', minimum: 12, pilotCases: [...transitionCloseNames],
+    title: 'Temporal G5 pilot transition and close', minimum: 12, pilotCases: splitCases,
   } as const;
   const original = protectedPolicy.roster.filter(gate => gate.slot !== transitionCloseSlot);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: original }));
@@ -504,14 +505,14 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.deepEqual(merged.policy.roster, split);
   for (const gate of merged.policy.roster) {
     if (gate.slot === source.slot) requireObservation(observeSuite(gate, pilotTap(dispatchPlannerOnlyNames)), gate);
-    if (gate.slot === destination.slot) requireObservation(observeSuite(gate, pilotTap(transitionCloseNames)), gate);
+    if (gate.slot === destination.slot) requireObservation(observeSuite(gate, pilotTap(splitCases)), gate);
   }
 
   const missing = dispatchPlannerOnlyNames.slice(1);
   for (const [reason, pilotCases] of [
     ['Missing original case', missing],
     ['Replacement case', [...missing, 'G5 pilot dispatches a replacement RUN']],
-    ['Overlap with transition and close', [...missing, transitionCloseNames[0]]],
+    ['Overlap with transition and close', [...missing, splitCases[0]!]],
   ] as const) {
     write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
       gate.slot === source.slot ? { ...gate, pilotCases } : gate) }));

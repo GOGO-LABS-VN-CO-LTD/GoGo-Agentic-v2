@@ -22,7 +22,7 @@ export const dispatchPlannerOnlyNames = [
   '#374 G5 prepare grants a fresh turn to an old Goal',
 ] as const;
 
-export const transitionCloseNames = [
+const legacyTransitionCloseNames = [
   '#441 Owner transition preserves and completes the original pilot RUN',
   '#441 Owner transition rejects drift and serializes receipt commits',
   '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
@@ -37,7 +37,9 @@ export const transitionCloseNames = [
   '#450 pre-plan cancel times out when the worker never polls',
 ] as const;
 
-export const dispatchPlannerNames = [...dispatchPlannerOnlyNames, ...transitionCloseNames] as const;
+export const telegramTransitionName = '#350 Telegram cutover preserves history and resumes one committed checkpoint';
+export const transitionCloseNames = [telegramTransitionName, ...legacyTransitionCloseNames] as const;
+export const dispatchPlannerNames = [...dispatchPlannerOnlyNames, ...legacyTransitionCloseNames] as const;
 
 export const critiqueNames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-closed',
@@ -67,7 +69,7 @@ export const critiqueNames = [
   '#459 G5 Owner route change rejects invalid proofs and serializes competing revisions',
 ] as const;
 
-const legacyPilotNames = [...dispatchPlannerNames, ...critiqueNames];
+const legacyPilotNames = [...dispatchPlannerNames, telegramTransitionName, ...critiqueNames];
 const pilotNamesBySlot = {
   [dispatchPlannerSlot]: dispatchPlannerNames,
   [transitionCloseSlot]: transitionCloseNames,

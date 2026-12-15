@@ -190,6 +190,51 @@ node --import tsx tools/g5-owner-sign.ts grant "$OWNER_KEY_FILE" owner.pub grant
 Lệnh host chạy dưới `gogo-runtime`. #385 cần dời REL, sinh lại artifacts, ký lại
 proof gắn digest và chạy transition, giữ receipt rồi recommission trước khi diễn tập S-04b-2.
 
+### TG-2 · Đổi policy Telegram sau khi drain lượt 1
+
+Giữ planning gate và Telegram gate thực tế trên host ở trạng thái `closed`.
+Dừng lane đang chạy, xác nhận backup đã thử restore và dùng cùng checkout
+release đã duyệt cho cả hai bundle. Áp schema mới và chạy lại `commission`
+với **bundle mặc định** để cấp quyền đọc checkpoint cho `g5_doctor`. Chạy
+`doctor` trên bundle mặc định và lưu receipt lịch sử qua scoped reader.
+
+1. Sinh bundle v3 bằng `g5-config-gen` với `policyProfile: "telegram-v3"`.
+   Dùng thư mục v3 riêng và đường dẫn riêng cho hai identity proof. Giữ
+   environment, scope, subject, epoch, database, custody và key hiện tại.
+   Ký hai identity proof v3 bằng key đã dùng ở v2. Giữ nguyên cả bundle v2.
+2. Trỏ symlink thư mục `G5_ACTIVE` tới bundle v2. Dùng đường dẫn qua symlink
+   cho `pilot.json` và `doctor.json`. Các process đã drain phải nạp lại config
+   từ symlink khi khởi động. Đo baseline dưới lock bằng hai gate file root-owned
+   chứa `closed`. Lưu draft với mode 0600.
+
+   ```sh
+   umask 077
+   node --import tsx tools/g5-pilot.ts telegram-transition-baseline \
+     "$G5_V2_DIR" "$G5_V3_DIR" "$PLANNING_GATE" "$TELEGRAM_GATE" > "$TG_DRAFT"
+   ```
+
+3. Owner đối chiếu full release SHA, 15 → 17 operation, hai policy digest,
+   bundle digest, scope, key pin, schema, journal và số policy receipt.
+   Bổ sung `version: 1`, `action: "transition-telegram-policy"`, nonce riêng
+   và `expiresAt` UTC vào draft. Ký off-host bằng
+   `g5-owner-sign transition-deployment` và bàn giao proof vào
+   `$G5_V3_DIR/transition-proof.json` với mode 0600.
+4. Giữ cả hai gate đóng trong suốt commit, activation và doctor.
+
+   ```sh
+   node --import tsx tools/g5-pilot.ts transition-telegram-policy \
+     "$G5_ACTIVE" "$G5_V2_DIR" "$G5_V3_DIR"
+   node --import tsx tools/g5-pilot.ts doctor "$G5_ACTIVE/doctor.json" --telegram-checkpoint
+   ```
+
+   CAS và receipt commit cùng transaction. Nếu process dừng khi DB đã ở v3
+   và symlink còn ở v2, chạy lại đúng lệnh với cùng hai bundle và proof.
+   Retry xác minh receipt, deployment hiện tại và baseline trước khi đổi
+   symlink nguyên tử. Giữ gate đóng nếu giao dịch hoặc doctor báo lỗi. Lưu
+   receipt ID, hai digest và readback scoped của receipt v2 trước khi xét mở
+   lượt 2. Chạy checkpoint doctor trước khi có hoạt động mới vì baseline
+   đối chiếu đúng số receipt và journal tại thời điểm chuyển.
+
 ### Ký và bàn giao artifact
 
 Đối chiếu policy trong config với từng quyền ở [runbook §7](g5-host-runbook.md#7-commission-g5-runtime-trên-mac-mini)

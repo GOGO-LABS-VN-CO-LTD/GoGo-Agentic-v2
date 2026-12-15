@@ -4,8 +4,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import commissionTemplate from '../deploy/g5/templates/commission.json' with { type: 'json' };
 import doctorTemplate from '../deploy/g5/templates/doctor.json' with { type: 'json' };
-import { OPERATION_REGISTRY, rolePolicyDigest } from '../src/contracts/policy.ts';
-import type { Operation, OperationId, RolePolicy } from '../src/contracts/policy.ts';
+import { rolePolicyDigest } from '../src/contracts/policy.ts';
+import { pilotEnvironmentId as environmentId, pilotRolePolicy } from '../src/contracts/g5-pilot-policy.ts';
 import { id, revision } from '../src/contracts/scope.ts';
 import { encodeBrainInventory } from '../src/persistence/brain-inventory-verifier.ts';
 import { configSchema } from './g5-pilot.ts';
@@ -31,59 +31,11 @@ const decisionsSchema = z.strictObject({
   }),
 });
 
-const environmentId = 'g5-macmini-pilot';
 const scope = {
   version: 1, kind: 'organization', organizationId: 'gogo-labs', workspaceId: 'agentic-v2', productId: 'g5-sandbox',
 } as const;
-type Restriction = Pick<Operation, 'channels' | 'roles' | 'resourceKinds' | 'purposes'> & Pick<Partial<Operation>, 'sharedRead'>;
-
-function owner(resourceKinds: Restriction['resourceKinds'], purpose: string): Restriction {
-  return { channels: ['cli'], roles: ['owner'], resourceKinds, purposes: [purpose] };
-}
-
-function worker(resourceKinds: Restriction['resourceKinds'], purpose: string): Restriction {
-  return { channels: ['worker'], roles: ['service'], resourceKinds, purposes: [purpose] };
-}
-
-function planningEvidence(purpose: string): Restriction {
-  return { channels: ['cli', 'worker'], roles: ['owner', 'service'], resourceKinds: ['brain'], purposes: [purpose], sharedRead: false };
-}
-
-const allowlist: Partial<Record<OperationId, Restriction>> = {
-  'goal.create': owner(['goal'], 'planning'),
-  'goal.read': owner(['goal'], 'owner-review'),
-  'goal.control.owner': owner(['goal'], 'execution'),
-  'plan.publish': worker(['plan'], 'planning'),
-  'plan.admit': worker(['approval'], 'execution'),
-  'owner_review.open': owner(['approval'], 'owner-review'),
-  'owner_review.respond': owner(['approval'], 'owner-review'),
-  'effect.dispatch': worker(['repository'], 'execution'),
-  'effect.preplan_read': worker(['tool'], 'reason'),
-  'evidence.read': planningEvidence('reason'),
-  'evidence.export': planningEvidence('verify'),
-  'agent.use': worker(['agent'], 'execution'),
-  'usage.append': worker(['usage'], 'metering'),
-  'grant.issue_root': owner(['agent', 'repository', 'task', 'usage'], 'access-control'),
-  'grant.revoke': owner(['agent', 'repository'], 'access-control'),
-};
-
-const telegramGoal: Restriction = { ...owner(['goal'], 'owner-review'), channels: ['gogo_telegram'] };
-const telegramV3Allowlist: typeof allowlist = {
-  ...allowlist,
-  'goal.read': { ...telegramGoal, channels: ['cli', 'gogo_telegram'] },
-  'telegram.command.goal-status': telegramGoal,
-  'telegram.command.goal-question': telegramGoal,
-};
-
 function artifacts(input: z.infer<typeof decisionsSchema>, destination: string) {
-  const profile = input.policyProfile === 'telegram-v3' ? telegramV3Allowlist : allowlist;
-  const rolePolicy: RolePolicy = {
-    version: 1, policyId: 'g5-macmini-pilot',
-    operations: OPERATION_REGISTRY.flatMap(row => {
-      const restriction = profile[row.operationId];
-      return restriction ? [{ ...row, ...restriction }] : [];
-    }),
-  };
+  const rolePolicy = pilotRolePolicy(input.policyProfile);
   const policyDigest = rolePolicyDigest(rolePolicy);
   const { database, custody, dispatch } = input;
   const { app, doctor, control, recovery, provision, verification } = database;

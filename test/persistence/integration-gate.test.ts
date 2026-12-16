@@ -98,7 +98,8 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 
 void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
-    'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
     'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
@@ -136,6 +137,27 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
       const direct = Array.from({ length: count }, (_, i) => `    ok ${i + 1} - ${required[i] ?? 'database case ' + (i + 1)}${caseSuffix}\n`);
       return `# Subtest: ${title}\n${direct.join('')}    1..${count}\n${outcome}\n`;
     };
+    let fullSuite = fixture(minimum) + summary;
+    const regressions = [];
+    if (name === 'integration-postgres-a' || name === 'integration-postgres-a-entry') {
+      const suffix = name === 'integration-postgres-a' ? 'a' : 'a-entry';
+      const baseline = await readFile(new URL(`tools/postgres-a-baseline/${suffix}.tap`, root), 'utf8');
+      const rows = baseline.trimEnd().split('\n').filter(line => !line.includes('#391 RootlessKit'));
+      const suite = rows.pop();
+      const parentStart = rows.findLastIndex(line => line.startsWith('ok ')) + 1;
+      rows.splice(parentStart, 0, `# Subtest: ${title}`);
+      fullSuite = [...rows, `    1..${minimum}`, suite, summary].join('\n');
+      if (suffix === 'a') {
+        regressions.push(
+          { label: 'duplicate replaces a direct case at the same minimum',
+            log: fullSuite.replace('F-01 committed verify blocks claim and admission while the projection lags',
+              '\\#21/1.01 approval gates claim and replacement invalidates admission'), passes: false },
+          { label: 'duplicate replaces a nested case under the same parent',
+            log: fullSuite.replace('F-02 PG same-scope extra destination Goal without intake appears in receipt',
+              'F-01 PG missing current plan preserves history and admission stays closed'), passes: false },
+        );
+      }
+    }
     const cases = [
       { label: 'helper only', log: helper + summary, passes: false },
       { label: 'one missing database case', log: fixture(minimum - 1) + summary, passes: false },
@@ -143,7 +165,8 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
       { label: 'skipped database cases', log: fixture(minimum, undefined, ' # SKIP') + summary, passes: false },
       { label: 'TODO database cases', log: fixture(minimum, undefined, ' # TODO') + summary, passes: false },
       { label: 'failed suite', log: fixture(minimum, `not ok 2 - ${title}`) + summary, passes: false },
-      { label: 'full suite', log: fixture(minimum) + summary, passes: true },
+      { label: 'full suite', log: fullSuite, passes: true },
+      ...regressions,
       ...required.map(label => ({ label: 'omitted ' + label, log: fixture(minimum).replace(label, 'extra unrelated case') + summary, passes: false })),
     ];
     for (const { label, log, passes } of cases) {
@@ -413,6 +436,22 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   ];
   const useRegistry = (registry: typeof protectedShards) => fullGate.replace(
     "import { integrationShards } from './tools/ci-shards.ts';", `const integrationShards = ${JSON.stringify(registry)};`);
+  await t.test('#480 requires both PostgreSQL companions with the previous and current protected registries', () => {
+    const companions = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
+    const beforeSplit = useRegistry(integrationShards.filter(({ name }) => !companions.includes(name)));
+    for (const gate of [beforeSplit, fullGate]) {
+      pass(run(gate, [firstRun]));
+      for (const slot of companions) {
+        const matrix = { include: integrationShards.filter(({ name }) => name !== slot) };
+        fail(run(gate, [firstRun.filter(job => job.name !== slot)], { matrix }),
+          new RegExp(`Missing integration shards: ${slot}`));
+        const wrongGate = { name: slot, gate: 'Different gate' };
+        fail(run(gate, [firstRun.map(job => job.name === slot ? shardJob(wrongGate) : job)], {
+          matrix: { include: integrationShards.map(shard => shard.name === slot ? wrongGate : shard) },
+        }), new RegExp(`Missing successful gate for ${slot}`));
+      }
+    }
+  });
   await t.test('#458 checks the new pilot job against the protected gate on the transition PR', () => {
     const previous = integrationShards.filter(shard => shard.name !== transitionCloseSlot);
     const base = useRegistry(previous);

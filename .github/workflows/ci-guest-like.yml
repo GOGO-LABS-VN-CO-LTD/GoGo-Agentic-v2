@@ -14,6 +14,10 @@ on:
       image_pins_sha256:
         required: true
         type: string
+      postgres_split_timing:
+        description: Measure only the four split PostgreSQL slots. Use the same protected develop SHA for both inputs.
+        type: boolean
+        default: false
   workflow_call:
     inputs: *guest_inputs
 permissions:
@@ -29,22 +33,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group:
-          - containers
-          - integration-postgres-a
-          - integration-postgres-b-publication
-          - integration-postgres-b-recovery
-          - integration-postgres-c
-          - integration-launcher
-          - integration-g5-stop
-          - integration-temporal-pilot-dispatch-planner
-          - integration-temporal-pilot-transition-close
-          - integration-temporal-pilot-critique
+        group: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.postgres_split_timing &&
+          '["integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile"]' ||
+          '["containers","integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile","integration-postgres-b-recovery","integration-postgres-c","integration-launcher","integration-g5-stop","integration-temporal-pilot-dispatch-planner","integration-temporal-pilot-transition-close","integration-temporal-pilot-critique"]') }}
     timeout-minutes: 110
     env:
       GUEST_LIKE_GROUP: ${{ matrix.group }}
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
       TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}
+      POSTGRES_SPLIT_TIMING: ${{ github.event_name == 'workflow_dispatch' && inputs.postgres_split_timing }}
       # Both repository variables must be approved digest references. The daemon image supplies
       # rootless DinD at UID 1000, and the runtime supplies the locked Node/npm plus Git, Bash and OpenSSL.
       GUEST_LIKE_DAEMON_IMAGE: ${{ vars.CI_GUEST_LIKE_DAEMON_IMAGE }}
@@ -73,6 +71,10 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
+          if [[ "$POSTGRES_SPLIT_TIMING" == true ]]; then
+            test "$EVENT" = workflow_dispatch
+            test "$CANDIDATE_SHA" = "$TRUSTED_SHA"
+          fi
           if [[ "$EVENT" == workflow_dispatch ]]; then
             git -C protected rev-list --first-parent HEAD | grep -Fx "$TRUSTED_SHA" > /dev/null
           fi
@@ -96,6 +98,12 @@ jobs:
         run: |
           group=$GUEST_LIKE_GROUP
           kvm=true
+          if [[ "$POSTGRES_SPLIT_TIMING" == true ]]; then
+            test -f protected/tools/postgres-split-timing.ts
+            grep -Fq "\"$group\"" protected/tools/trusted-admission/policy.json
+            printf 'run=true\ngroup=%s\nkvm=true\n' "$group" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ ! -f protected/tools/ci-guest-like-vm.ts ]]; then
             # Older protected harnesses run the entire roster in one invocation.
             [[ "$group" == containers ]] || exit 0
@@ -108,6 +116,12 @@ jobs:
                 integration-postgres-b-recovery|integration-temporal-pilot-*) exit 0 ;;
               esac
             fi
+            case "$group" in
+              integration-postgres-a-entry|integration-postgres-b-publication-reconcile)
+                # An older protected roster still owns the unsplit gate.
+                grep -Fq "\"$group\"" protected/tools/trusted-admission/policy.json || exit 0
+                ;;
+            esac
             if [[ "$group" == integration-temporal-pilot-transition-close ]] &&
                ! grep -Fq '"integration-temporal-pilot-transition-close"' protected/tools/trusted-admission/policy.json; then
               exit 0
@@ -150,6 +164,14 @@ jobs:
           GUEST_LIKE_GROUP: ${{ steps.group.outputs.group }}
           GUEST_LIKE_KVM_READY: ${{ steps.g5-kvm.outputs.ready }}
         run: |
+          if [[ "$POSTGRES_SPLIT_TIMING" == true ]]; then
+            set -o pipefail
+            log=$(mktemp)
+            trap 'rm -f "$log"' EXIT
+            node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA" 2>&1 | tee "$log"
+            node protected/tools/postgres-split-timing.ts "$GUEST_LIKE_GROUP" "$log"
+            exit
+          fi
           node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA" || {
             if [[ "${GUEST_LIKE_GROUP:-}" == integration-* && "$GUEST_LIKE_GROUP" != integration-temporal-pilot-* ]]; then
               id || true

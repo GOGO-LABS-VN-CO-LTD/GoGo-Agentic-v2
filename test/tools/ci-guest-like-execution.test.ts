@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
   historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
   transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { v2UnitShard, v2UnitShards, verificationShard } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
@@ -58,8 +59,7 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false, splitV2 
   executable(join(bin, 'npm'), [
     'case "$4" in',
     'check|check:verify) printf "check invoked\\n" ;;',
-    ...v2UnitShards.map(shard => `${shard.script}) printf '%s\\n' 'TAP version 13' '# tests ${shard.minimum + shard.skipped}' ` +
-      `'# pass ${shard.minimum}' '# fail 0' '# cancelled 0' '# skipped ${shard.skipped}' '# todo 0' ;;`),
+    ...v2UnitShards.map(shard => `${shard.script}) cat <<'UNIT_TAP'\n${unitTap(shard, 0)}UNIT_TAP\n;;`),
     '*) exit 1 ;;',
     'esac',
   ].join('\n'));

@@ -10,6 +10,7 @@ import { gateCommand, policySchema } from '../../tools/trusted-admission/contrac
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { acceptImage, localImageHost, packHead } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
@@ -293,8 +294,7 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
       if (gate.kind === 'check') return { status: `admission-v1 ${head} 0\n`, tap: '' };
       const unit = v2UnitShard(gate.slot);
       if (unit) {
-        const tap = `# tests ${gate.minimum + unit.skipped}\n# pass ${gate.minimum}\n# fail 0\n# cancelled 0\n# skipped ${unit.skipped}\n# todo 0\n`;
-        return { status: `admission-v1 ${head} 0\n`, tap };
+        return { status: `admission-v1 ${head} 0\n`, tap: unitTap(unit) };
       }
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
       const pilotNames = pilotNamesFor(gate.slot);

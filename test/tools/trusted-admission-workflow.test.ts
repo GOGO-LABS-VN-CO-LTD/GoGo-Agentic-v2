@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { v2UnitShard } from '../../tools/ci-shards.ts';
 import { gateCommand, hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
@@ -409,10 +410,7 @@ function fixtureObservation(head: string, gate: RequestManifest['roster'][number
   const unit = v2UnitShard(gate.slot);
   const status = `admission-v1 ${head} 0\n`;
   if (gate.kind === 'check') return guestResult(head, gate, status, '', { command: gateCommand(gate, roster) });
-  if (unit) {
-    const unitTap = `# tests ${gate.minimum + unit.skipped}\n# pass ${gate.minimum}\n# fail 0\n# cancelled 0\n# skipped ${unit.skipped}\n# todo 0\n`;
-    return guestResult(head, gate, status, tap ?? unitTap);
-  }
+  if (unit) return guestResult(head, gate, status, tap ?? unitTap(unit));
   const pilot = pilotNamesFor(gate.slot);
   const report = tap ?? (pilot ? pilotTap(pilot) : undefined);
   if (report !== undefined) return guestResult(head, gate, status, report);

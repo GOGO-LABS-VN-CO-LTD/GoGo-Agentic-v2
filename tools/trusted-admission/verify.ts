@@ -28,7 +28,8 @@ function artifactContent(payload: Evidence['request'], expected: AttemptId): unk
   return JSON.parse(payload.text);
 }
 
-export function requireObservation(observation: Proof['observation'], gate: Gate, command = gate.script): void {
+export function requireObservation(observation: Proof['observation'], gate: Gate, command = gate.script,
+  environment: 'guest' | 'host' = 'guest'): void {
   if (gate.kind !== observation.kind || command !== observation.script) {
     throw new Error(`Observation differs from policy for ${gate.slot}`);
   }
@@ -37,6 +38,9 @@ export function requireObservation(observation: Proof['observation'], gate: Gate
   } else if (gate.kind === 'tap') {
     const unit = v2UnitShard(gate.slot);
     const conditionalPassed = observation.conditionalPassed ?? 0;
+    if (unit && environment === 'guest' && conditionalPassed !== unit.conditionalCases.length) {
+      throw new Error(`V2 unit observation is missing required guest passes for ${gate.slot}`);
+    }
     const counted = observation.directPassed - conditionalPassed;
     if (counted > gate.minimum) {
       throw new Error(`Suite observation: raise ${gate.slot} minimum ${gate.minimum} -> ${counted}`);

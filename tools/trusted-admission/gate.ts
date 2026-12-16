@@ -137,6 +137,60 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   };
 }
 
+function observeUnitTap(lines: string[], conditionalCases: readonly string[]) {
+  const counts = { pass: 0, fail: 0, skipped: 0, todo: 0, suites: 0 };
+  const scopes = [{ records: 0, planned: false }];
+  const conditional = new Map<string, boolean>();
+  const invalid = 'V2 unit TAP case records do not match their plan';
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    const plan = /^((?: {4})*)1\.\.(\d+)$/.exec(line);
+    const record = /^((?: {4})*)(ok|not ok) ([1-9]\d*) - (.+)$/.exec(line);
+    if (!plan && !record) {
+      if (/^\s*(?:Bail out!|(?:ok|not ok)(?:\s|$)|1\.\.)/i.test(line)) throw new Error(invalid);
+      continue;
+    }
+    const indent = (plan ?? record)?.[1] ?? '';
+    const depth = indent.length / 4;
+    if (depth === scopes.length && !scopes.at(-1)?.planned) scopes.push({ records: 0, planned: false });
+    const scope = scopes[depth];
+    if (!scope || scope.planned) throw new Error(invalid);
+    // Node closes a nested plan immediately before emitting its parent result.
+    if (depth < scopes.length - 1) {
+      if (!record || depth !== scopes.length - 2 || !scopes.at(-1)?.planned) throw new Error(invalid);
+      scopes.pop();
+    }
+    if (plan) {
+      if (Number(plan[2]) !== scope.records) throw new Error(invalid);
+      scope.planned = true;
+      continue;
+    }
+    if (!record || Number(record[3]) !== ++scope.records) throw new Error(invalid);
+    const label = record[4] ?? '';
+    const directive = /[ \t]+#[ \t]*(SKIP|TODO)(?:[ \t]|$)/i.exec(label);
+    const outcome = directive?.[1]?.toUpperCase() === 'TODO' ? 'todo'
+      : directive ? 'skipped' : record[2] === 'ok' ? 'pass' : 'fail';
+    const name = label.slice(0, directive?.index ?? label.length).replaceAll('\\#', '#');
+    const diagnosticIndent = indent + '  ';
+    let suite = false;
+    if (lines[index + 1] === diagnosticIndent + '---') {
+      const yamlEnd = diagnosticIndent + '...';
+      while (++index < lines.length && lines[index] !== yamlEnd) {
+        if (lines[index] === diagnosticIndent + "type: 'suite'") suite = true;
+      }
+      if (index === lines.length) throw new Error(invalid);
+    }
+    if (suite && outcome === 'fail') throw new Error('V2 unit TAP has a failed suite');
+    // Suite results occupy plan positions but do not contribute to Node's test totals.
+    counts[suite ? 'suites' : outcome]++;
+    if (depth === 0 && conditionalCases.includes(name)) {
+      conditional.set(name, !conditional.has(name) && !suite && outcome === 'pass');
+    }
+  }
+  if (scopes.length !== 1 || !scopes[0]?.planned) throw new Error(invalid);
+  return { ...counts, conditionalPassed: [...conditional.values()].filter(Boolean).length };
+}
+
 export function observeSuite(gate: Gate, tap: string, command = gate.script): Observation {
   if (gate.kind === 'check') return { kind: 'check', script: command, checkPassed: true, buildPassed: true };
   const pilotCases = pilotCasesForGate(gate);
@@ -159,14 +213,14 @@ export function observeSuite(gate: Gate, tap: string, command = gate.script): Ob
     const failed = summary('fail');
     const skipped = summary('skipped');
     const todo = summary('todo');
-    if (summary('cancelled') !== 0 || tests !== passed + failed + skipped + todo) {
+    const records = observeUnitTap(lines, unit.conditionalCases);
+    if (summary('cancelled') !== 0 || tests !== passed + failed + skipped + todo ||
+        passed !== records.pass || failed !== records.fail || skipped !== records.skipped ||
+        todo !== records.todo || summary('suites') !== records.suites) {
       throw new Error('V2 unit TAP has cancellations or an inconsistent summary');
     }
-    const conditionalPassed = unit.conditionalCases.filter(name =>
-      lines.filter(line => /^ok \d+ - /.test(line) && line.replace(/^ok \d+ - /, '') === name).length === 1,
-    ).length;
     return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
-      suiteCount: 0, suitePassed: false, tests, directPassed: passed, failed, skipped, todo, conditionalPassed };
+      suiteCount: 0, suitePassed: false, tests, directPassed: passed, failed, skipped, todo, conditionalPassed: records.conditionalPassed };
   }
   const unescape = (entry: string) => entry.replaceAll('\\#', '#');
   let suiteCount = 0;

@@ -9,6 +9,7 @@ import { registryProblems, slotReport } from '../../tools/slot-report.ts';
 import { policySchema, type Policy } from '../../tools/trusted-admission/contract.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { pilotCasesBySlot, temporalPilotCritiqueSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync(new URL('../../tools/trusted-admission/policy.json', import.meta.url), 'utf8')));
 type Gate = Extract<Policy['roster'][number], { kind: 'tap' }>;
@@ -89,7 +90,7 @@ void test('#426 the measured count equals what the admission gate observes', () 
   for (const gate of policy.roster) {
     if (gate.kind !== 'tap') continue;
     const unit = v2UnitShard(gate.slot);
-    const tap = unit ? `TAP version 13\n# tests ${gate.minimum + unit.skipped}\n# pass ${gate.minimum}\n# fail 0\n# cancelled 0\n# skipped ${unit.skipped}\n# todo 0\n`
+    const tap = unit ? unitTap(unit, 0)
       : gate.slot.startsWith('integration-temporal-pilot')
       ? (() => {
         const cases = [...pilotCasesBySlot[gate.slot as keyof typeof pilotCasesBySlot]];
@@ -101,6 +102,28 @@ void test('#426 the measured count equals what the admission gate observes', () 
     const observed = observeSuite(gate, tap);
     assert.ok(observed.kind === 'tap');
     assert.equal(slotReport(gate, tap).observed, observed.directPassed, gate.slot);
+  }
+});
+
+void test('#489 F-01 rejects a unit TAP summary with no case records', () => {
+  const gate = tapGate('integration-v2-unit-a');
+  const unit = v2UnitShard(gate.slot)!;
+  const flat = unitTap(unit);
+  const nested = flat.replace('ok 1 - case 1\n', [
+    '# Subtest: suite', '    ok 1 - case 1', '    1..1', 'ok 1 - suite',
+    '  ---', "  type: 'suite'", '  ...', '',
+  ].join('\n')).replace('# suites 0', '# suites 1');
+  assert.deepEqual(slotReport(gate, nested).problems, []);
+  for (const tap of [
+    flat.replace(/^(?:ok |1\.\.).*\n/gm, ''),
+    flat.replace(/^1\.\..*\n/m, ''),
+    nested.replace('    1..1', '    1..2'),
+    flat.replace('ok 2 - case 2', 'ok 1 - case 2'),
+    flat.replace('ok 1 - case 1', 'ok 1 - case 1 # SKIP'),
+    flat.replace('ok 1 - case 1', 'not ok 1 - case 1'),
+  ]) {
+    assert.throws(() => observeSuite(gate, tap), /V2 unit TAP/);
+    assert.ok(slotReport(gate, tap).problems.length > 0);
   }
 });
 

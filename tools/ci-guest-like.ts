@@ -479,7 +479,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       try {
         const command = gateCommand(gate, fullRoster);
         const tap = docker(gate.slot, guestSlotArgs(config, command, slotDaemon));
-        requireObservation(observeSuite(gate, tap, command), gate, command);
+        requireObservation(observeSuite(gate, tap, command), gate, command, 'host');
         console.log(`${gate.slot} PASS`);
       } catch (error) {
         const verdict = error instanceof V2PreflightError ? 'BLOCKED' : 'FAIL';

@@ -51,7 +51,7 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
       if (report.observed > gate.minimum) {
         report.edits.push(`tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${gate.slot} minimum ${gate.minimum} -> ${report.observed}`);
       } else {
-        requireObservation(observation, gate);
+        requireObservation(observation, gate, gate.script, 'host');
       }
     } catch (error) {
       report.problems.push(error instanceof Error ? error.message : String(error));

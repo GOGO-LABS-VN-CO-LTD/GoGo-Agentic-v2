@@ -9,8 +9,9 @@ import { integrationShards, v2UnitShard, v2UnitShards, v2Shards } from '../../to
 import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
 import { failureReceiptSchema, gateCommand, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
-import { guestResult } from '../../tools/trusted-admission/gate.ts';
+import { guestResult, observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { critiqueSlot, dispatchPlannerSlot, pilotNamesFor, pilotReportsFor, pilotSlots, pilotTap, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -51,22 +52,27 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
   const executorAttempt = { runId: executor.runId, attempt: executor.attempt };
   const result: ResultManifest = {
     schemaVersion, controllerArtifact: requestPayload.artifact, nonce: request.nonce, executor: executorAttempt,
-    proofs: roster.map((gate, index) => ({
-      ...executorAttempt, slot: gate.slot, jobId: 1000 + index, gateStep: 4, gateVersion: policy.gateVersion,
-      inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
-      executed: true, exitCode: 0, gateConclusion: 'success',
-      observation: gate.kind === 'check' ? { kind: 'check', script: gateCommand(gate, roster), checkPassed: true, buildPassed: true } :
-        pilotNamesFor(gate.slot)
-          ? guestResult(binding.candidateSha, gate, `admission-v1 ${binding.candidateSha} 0\n`, pilotTap(pilotNamesFor(gate.slot)))
-          : {
-          kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
-          suiteCount: v2UnitShard(gate.slot) ? 0 : 1, suitePassed: !v2UnitShard(gate.slot),
-          tests: gate.minimum + (v2UnitShard(gate.slot)?.skipped ?? 2), directPassed: gate.minimum,
-          failed: 0, skipped: v2UnitShard(gate.slot)?.skipped ?? 0, todo: 0,
-          ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
-          ...(gate.requiredCases && { requiredCases: gate.requiredCases }),
-        },
-    })),
+    proofs: roster.map((gate, index) => {
+      const unit = v2UnitShard(gate.slot);
+      const pilot = pilotNamesFor(gate.slot);
+      const tap = unit ? unitTap(unit) : pilot ? pilotTap(pilot) : undefined;
+      return {
+        ...executorAttempt, slot: gate.slot, jobId: 1000 + index, gateStep: 4, gateVersion: policy.gateVersion,
+        inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
+        executed: true, exitCode: 0, gateConclusion: 'success',
+        observation: gate.kind === 'check' ? { kind: 'check', script: gateCommand(gate, roster), checkPassed: true, buildPassed: true } :
+          tap !== undefined
+            ? guestResult(binding.candidateSha, gate, `admission-v1 ${binding.candidateSha} 0\n`, tap)
+            : {
+              kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+              suiteCount: 1, suitePassed: true,
+              tests: gate.minimum + 2, directPassed: gate.minimum,
+              failed: 0, skipped: 0, todo: 0,
+              ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
+              ...(gate.requiredCases && { requiredCases: gate.requiredCases }),
+            },
+      };
+    }),
   };
   const successfulRun = { repositoryId: binding.repositoryId, status: 'completed', conclusion: 'success' };
   const jobs = result.proofs.map(proof => ({
@@ -329,6 +335,13 @@ void test('M2 requires the assigned job and step, actual execution, correct suit
     f => { f.result.proofs[1]!.executed = false; },
     f => { f.result.proofs[1]!.exitCode = 1; },
     f => { f.result.proofs[1]!.gateConclusion = 'skipped'; },
+    f => {
+      const unit = v2UnitShards[1];
+      const gate = f.request.roster.find(gate => gate.slot === unit.name);
+      const proof = f.result.proofs.find(proof => proof.slot === unit.name);
+      assert.ok(gate && proof);
+      proof.observation = observeSuite(gate, unitTap(unit, 0));
+    },
     f => {
       const observation = f.result.proofs[1]?.observation;
       assert.ok(observation?.kind === 'tap');

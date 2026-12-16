@@ -15,7 +15,7 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1565
+      "minimum": 1567
     },
     {
       "slot": "integration-postgres-a-entry",

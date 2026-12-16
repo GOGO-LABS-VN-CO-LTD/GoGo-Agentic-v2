@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
 import { integrationShards, v2Shards } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
-import { critiqueSlot, dispatchPlannerSlot, pilotReportsFor, transitionCloseSlot } from '../tools/temporal-tap-fixtures.ts';
+import { critiqueASlot, critiqueBSlot, dispatchPlannerSlot, pilotReportsFor, transitionCloseSlot } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
@@ -100,7 +100,7 @@ void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
     'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
     'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
+    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
@@ -209,7 +209,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
+    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueASlot, critiqueBSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
   // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
   // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
   const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');
@@ -226,7 +226,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +
       Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case\n`).join('') +
       `${outcome}\n# tests ${count + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
-    const cases = (name === dispatchPlannerSlot || name === critiqueSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
+    const cases = (name === dispatchPlannerSlot || name === critiqueASlot || name === critiqueBSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
       { label: 'full suite', log: report(minimum), passes: true },
       { label: 'helper and nested cases do not replace a direct case', log: report(minimum - 1), passes: false },
       { label: 'wrong suite', log: report(minimum).replaceAll(title, 'Other suite'), passes: false },
@@ -430,12 +430,29 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   const dispatchPlanner = integrationShards.find(({ name }) => name === dispatchPlannerSlot);
   assert.ok(publication && dispatchPlanner);
   const protectedShards = [
-    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && name !== dispatchPlannerSlot && name !== critiqueSlot),
+    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && name !== dispatchPlannerSlot && name !== critiqueASlot && name !== critiqueBSlot),
     { name: 'integration-postgres-b', gate: publication.gate },
     { name: 'integration-temporal-pilot', gate: dispatchPlanner.gate },
   ];
   const useRegistry = (registry: typeof protectedShards) => fullGate.replace(
     "import { integrationShards } from './tools/ci-shards.ts';", `const integrationShards = ${JSON.stringify(registry)};`);
+  await t.test('#489 both critique jobs inherit the protected gate during rollout', () => {
+    const legacy = { name: 'integration-temporal-pilot-critique', gate: dispatchPlanner.gate };
+    const previous = [...integrationShards.filter(({ name }) => name !== critiqueASlot && name !== critiqueBSlot), legacy];
+    const gate = useRegistry(previous);
+    pass(run(gate, [firstRun]));
+    for (const slot of [critiqueASlot, critiqueBSlot]) {
+      const include = integrationShards.filter(({ name }) => name !== slot);
+      fail(run(gate, [firstRun.filter(job => job.name !== slot)], { matrix: { include } }),
+        new RegExp(`Missing integration shards: ${slot}`));
+      const forged = { name: slot, gate: 'Different gate' };
+      fail(run(gate, [firstRun.map(job => job.name === slot ? shardJob(forged) : job)], {
+        matrix: { include: integrationShards.map(shard => shard.name === slot ? forged : shard) },
+      }), new RegExp(`Missing successful gate for ${slot}`));
+    }
+    fail(run(gate, [[scope, ...previous.map(shardJob)]], { matrix: { include: previous } }),
+      /Unexpected legacy shard: integration-temporal-pilot-critique/);
+  });
   await t.test('#480 requires both PostgreSQL companions with the previous and current protected registries', () => {
     const companions = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
     const beforeSplit = useRegistry(integrationShards.filter(({ name }) => !companions.includes(name)));
@@ -471,7 +488,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   await t.test('#420 both replacements inherit the exact gate from each old protected slot', () => {
     const protectedGate = useRegistry(protectedShards);
     pass(run(protectedGate, [firstRun]));
-    for (const slot of [publication.name, 'integration-postgres-b-recovery', dispatchPlannerSlot, critiqueSlot]) {
+    for (const slot of [publication.name, 'integration-postgres-b-recovery', dispatchPlannerSlot, critiqueASlot, critiqueBSlot]) {
       const missingShard = integrationShards.filter(({ name }) => name !== slot);
       fail(run(protectedGate, [firstRun.filter(job => job.name !== slot)], { matrix: { include: missingShard } }),
         new RegExp(`Missing integration shards: ${slot}`));

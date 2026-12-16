@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
+import { critiqueANames, critiqueASlot, critiqueBNames, critiqueBSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
   historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
   transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
@@ -197,9 +197,10 @@ if (args[0] === 'run' && gate) {
     [historicalDispatchPlannerGate.script]: historicalDispatchPlannerNames,
     'test:temporal-pilot-planner-only:it': dispatchPlannerOnlyNames,
     'test:temporal-pilot-transition-close:it': transitionCloseNames,
-    'test:temporal-pilot-critique:it': critiqueNames,
+    'test:temporal-pilot-critique-a:it': critiqueANames,
+    'test:temporal-pilot-critique-b:it': critiqueBNames,
   })}[script];
-  if (gate.slot === '${critiqueSlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
+  if (gate.slot === '${critiqueASlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
   const source = 'const {test} = require("node:test");' + (protectedNames
     ? protectedNames.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
     : 'test(' + JSON.stringify(gate.title) + ', async t => {' + cases + '});');
@@ -363,7 +364,7 @@ void test('#454 Guest-like blocks the legacy caller case when its pinned base is
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-m', 'Include the legacy caller case'], { cwd: candidate });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
-  const result = run('full', '', '', critiqueSlot, candidate, head);
+  const result = run('full', '', '', critiqueBSlot, candidate, head);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /BLOCKED: preparation failed.*046e8b4b23d93e7529cef0b09687e3b91e30aa96/u);
 });
@@ -376,16 +377,16 @@ void test('#426 Guest-like grades recovery and pilot TAP against the candidate i
   const policy = policySchema.parse(JSON.parse(readFileSync(policyFile, 'utf8')));
   const recoverySlot = 'integration-postgres-b-recovery';
   for (const gate of policy.roster) {
-    if (gate.kind !== 'tap' || (gate.slot !== recoverySlot && gate.slot !== critiqueSlot)) continue;
+    if (gate.kind !== 'tap' || (gate.slot !== recoverySlot && gate.slot !== critiqueASlot)) continue;
     gate.minimum++;
     gate.script = 'untrusted-command';
-    if (gate.slot === critiqueSlot) gate.pilotCases?.push('new critique case');
+    if (gate.slot === critiqueASlot) gate.pilotCases?.push('new critique case');
   }
   writeFileSync(policyFile, JSON.stringify(policy));
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-am', 'Raise TAP expectations'], { cwd: candidate });
   const proposal = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
-  for (const slot of [recoverySlot, critiqueSlot]) await t.test(slot, () => {
+  for (const slot of [recoverySlot, critiqueASlot]) await t.test(slot, () => {
     const increased = run('extra-case', '', 'true', slot, candidate, proposal);
     assert.equal(increased.status, 0, increased.stderr);
     assert.ok(increased.stdout.includes(slot + ' PASS'));
@@ -463,13 +464,13 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full seventeen-slot TA roster with eight pinned offline VM callers', () => {
+  await t.test('guest-like runs the full eighteen-slot TA roster with eight pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 17);
+    assert.equal(roster.length, 18);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
@@ -490,7 +491,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 17\/17 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 18\/18 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -510,7 +511,8 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     for (const [slot, script] of [
       [dispatchPlannerSlot, 'test:temporal-pilot-planner-only:it'],
       [transitionCloseSlot, 'test:temporal-pilot-transition-close:it'],
-      [critiqueSlot, 'test:temporal-pilot-critique:it'],
+      [critiqueASlot, 'test:temporal-pilot-critique-a:it'],
+      [critiqueBSlot, 'test:temporal-pilot-critique-b:it'],
     ] as const) {
       const result = run('full', '', '', slot);
       assert.equal(result.status, 0, result.stderr);
@@ -743,5 +745,5 @@ void test('#489 guest-like preflights and runs split V2 slots without the integr
     assert.ok(result.stdout.includes(`[${slot}] swc transform PASS\n`), slot);
     assert.ok(result.stdout.includes(`\n${slot} PASS\n`), slot);
   }
-  assert.match(result.stdout, /^guest-like 19\/19 slots PASS$/m);
+  assert.match(result.stdout, /^guest-like 20\/20 slots PASS$/m);
 });

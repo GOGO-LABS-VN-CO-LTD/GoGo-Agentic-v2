@@ -11,7 +11,7 @@ import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
-import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueSlot,
+import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
 import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
 
@@ -385,7 +385,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   console.log(`candidate=${head} protected=${protectedHead} image=${image}`);
 
   const group = process.env.GUEST_LIKE_GROUP;
-  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueSlot]);
+  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueSlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot]);
   const groupedGate = fullRoster.find(gate => gate.slot === group && (vmSlots.has(group) || isolatedGroups.has(group)));
   if (group && group !== 'containers' && !groupedGate) throw new Error('Unknown guest-like group');
   const vmGate = groupedGate && vmSlots.has(groupedGate.slot) ? groupedGate : undefined;

@@ -11,7 +11,7 @@ import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
-import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, historicalDispatchPlannerGate,
+import { critiqueANames, critiqueASlot, dispatchPlannerOnlyNames, historicalDispatchPlannerGate,
   historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotTap, pilotSlots, transitionCloseNames } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -250,7 +250,7 @@ void test('policy digest covers mode, action pins and roster data from the prote
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 19);
+  assert.equal(active.policy.roster.length, 20);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -360,7 +360,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 19);
+  assert.equal(inspected.policy.roster.length, 20);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -472,15 +472,15 @@ for (const removing of [false, true]) {
   void test(`#426 inspect ${removing ? 'rejects replacing a protected pilot name' : 'accepts an additional pilot name'}`, t => {
     const { dir, write, snapshot } = newRepo(t);
     const base = snapshot('Protected pilot names');
-    const pilotCases = [...(removing ? critiqueNames.slice(1) : critiqueNames), 'new pilot case'];
+    const pilotCases = [...(removing ? critiqueANames.slice(1) : critiqueANames), 'new pilot case'];
     write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(entry =>
-      entry.slot === critiqueSlot ? { ...entry, minimum: pilotCases.length, pilotCases } : entry) }));
+      entry.slot === critiqueASlot ? { ...entry, minimum: pilotCases.length, pilotCases } : entry) }));
     const candidate = snapshot('Proposed pilot list', base);
     const evaluate = () => inspect(dir, 'develop', base, candidate, base);
     if (removing) {
       assert.throws(evaluate, /protected pilot case/);
     } else {
-      const gate = evaluate().policy.roster.find(entry => entry.slot === critiqueSlot)!;
+      const gate = evaluate().policy.roster.find(entry => entry.slot === critiqueASlot)!;
       requireObservation(observeSuite(gate, pilotTap(pilotCases)), gate);
     }
   });
@@ -572,9 +572,9 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower source minimum', stagedHead), stagedHead),
     /minimum must be at least 28/);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
-    gate.kind === 'tap' && gate.slot === critiqueSlot ? { ...gate, minimum: 24 } : gate) }));
+    gate.kind === 'tap' && gate.slot === critiqueASlot ? { ...gate, minimum: 11 } : gate) }));
   assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower critique minimum', stagedHead), stagedHead),
-    /integration-temporal-pilot-critique minimum must be at least 25/);
+    /integration-temporal-pilot-critique-a minimum must be at least 12/);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: staged.map(gate =>
     gate.slot === source.slot
       ? { ...gate, minimum: 29, pilotCases: [...historicalDispatchPlannerNames, 'G5 pilot resumes an approved dispatch after restart'] }
@@ -594,7 +594,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   const shadow = inspect(dir, 'develop', previous, base, previous);
   const oldRequest = executorRequest({ ...shadow.evaluation, repositoryId: 1, pullRequest: 489 }, shadow.policy,
     { runId: 19, attempt: 1 }, 'a'.repeat(64));
-  assert.equal(oldRequest.roster.length, 17);
+  assert.equal(oldRequest.roster.length, 18);
   assert.ok(oldRequest.roster.every(gate => !unitSlots.includes(gate.slot)));
   assert.equal(gateCommand(oldRequest.roster[0]!, oldRequest.roster), 'check');
 

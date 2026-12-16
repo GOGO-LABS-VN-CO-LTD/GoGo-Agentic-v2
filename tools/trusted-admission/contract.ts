@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { v2UnitShard, verificationShard } from '../ci-shards.ts';
-import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
+import { pilotCasesBySlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
   temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
@@ -173,6 +173,12 @@ const fileLabels = {
     'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
   ],
   [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
+  [temporalPilotCritiqueASlot]: ['temporal-pilot-critique.test.ts'],
+  [temporalPilotCritiqueBSlot]: [
+    'temporal-pilot-critique-recovery.test.ts', 'temporal-pilot-role-routes.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts',
+  ],
   [temporalPilotCritiqueSlot]: [
     'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',

@@ -8,7 +8,7 @@ import { integrationShards, v2UnitShard } from '../../tools/ci-shards.ts';
 import { registryProblems, slotReport } from '../../tools/slot-report.ts';
 import { policySchema, type Policy } from '../../tools/trusted-admission/contract.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
-import { pilotCasesBySlot, temporalPilotCritiqueSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotCasesBySlot, temporalPilotCritiqueASlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync(new URL('../../tools/trusted-admission/policy.json', import.meta.url), 'utf8')));
@@ -75,8 +75,8 @@ void test('#426 required case lists are counted exactly once in both new Postgre
 });
 
 void test('#426 a pilot slot reports unprotected top-level cases as protected-list edits', () => {
-  const gate = tapGate(temporalPilotCritiqueSlot);
-  const cases = [...pilotCasesBySlot[temporalPilotCritiqueSlot], 'new pilot case'];
+  const gate = tapGate(temporalPilotCritiqueASlot);
+  const cases = [...pilotCasesBySlot[temporalPilotCritiqueASlot], 'new pilot case'];
   const tap = ['TAP version 13', ...cases.map((name, index) => `ok ${index + 1} - ${escape(name)}`), `1..${cases.length}`].join('\n');
   const report = slotReport(gate, tap);
   assert.deepEqual(report.missingRequired, []);
@@ -103,6 +103,19 @@ void test('#426 the measured count equals what the admission gate observes', () 
     assert.ok(observed.kind === 'tap');
     assert.equal(slotReport(gate, tap).observed, observed.directPassed, gate.slot);
   }
+});
+
+void test('#489 the unit A roster covers the two cases added by #488', () => {
+  const gate = tapGate('integration-v2-unit-a');
+  const unit = v2UnitShard(gate.slot)!;
+  assert.ok(unit.minimum >= 1005);
+  const tap = unitTap(unit);
+  const stale = slotReport({ ...gate, minimum: 1003 }, tap);
+  assert.deepEqual(stale.edits, [
+    `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${gate.slot} minimum 1003 -> ${unit.minimum}`,
+  ]);
+  const current = slotReport(gate, tap);
+  assert.deepEqual([...current.problems, ...current.edits], []);
 });
 
 void test('#489 F-01 rejects a unit TAP summary with no case records', () => {
@@ -132,8 +145,8 @@ void test('#489 F-01 rejects a unit TAP summary with no case records', () => {
 });
 
 void test('#426 skipped pilot cases and a renamed singular required case are problems', () => {
-  const pilot = tapGate(temporalPilotCritiqueSlot);
-  const cases = [...pilotCasesBySlot[temporalPilotCritiqueSlot]];
+  const pilot = tapGate(temporalPilotCritiqueASlot);
+  const cases = [...pilotCasesBySlot[temporalPilotCritiqueASlot]];
   const skipped = ['TAP version 13', ...cases.map((name, index) => `ok ${index + 1} - ${escape(name)} # SKIP V2_TEMPORAL_IT not set`), `1..${cases.length}`].join('\n');
   const report = slotReport(pilot, skipped);
   assert.equal(report.failed, cases.length);

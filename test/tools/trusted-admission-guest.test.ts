@@ -10,7 +10,7 @@ import { slotReport } from '../../tools/slot-report.ts';
 import { failureReceiptSchema, guestFailureSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueSlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { critiqueASlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
@@ -603,11 +603,11 @@ void test('#405 pilot diagnostics are bound to the pilot slot', t => {
   const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:4:6'\n  ...\n`;
   const pilot = slotFailure(t, tap, dispatchPlannerSlot).diagnostic;
   assert.deepEqual([pilot.file, pilot.name], [file, name]);
-  const critique = slotFailure(t, tap, critiqueSlot).diagnostic;
+  const critique = slotFailure(t, tap, critiqueASlot).diagnostic;
   assert.deepEqual([critique.file, critique.name], ['unknown', 'unknown']);
   const critiqueFile = 'temporal-pilot-critique.test.ts';
   const critiqueTap = tap.replace(file, critiqueFile).replace(name, criticCase);
-  const critiqueOwn = slotFailure(t, critiqueTap, critiqueSlot).diagnostic;
+  const critiqueOwn = slotFailure(t, critiqueTap, critiqueASlot).diagnostic;
   assert.deepEqual([critiqueOwn.file, critiqueOwn.name], [critiqueFile, criticCase]);
   const dispatch = slotFailure(t, critiqueTap, dispatchPlannerSlot).diagnostic;
   assert.deepEqual([dispatch.file, dispatch.name], ['unknown', 'unknown']);

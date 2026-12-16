@@ -346,7 +346,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The legacy caller replay uses a pinned historical release from local Git objects.
-          fetch-depth: ${{ (matrix.script == 'test:temporal-pilot-critique:it' || matrix.script == 'test:temporal-pilot:it') && '0' || '1' }}
+          fetch-depth: ${{ (matrix.script == 'test:temporal-pilot-critique-b:it' || matrix.script == 'test:temporal-pilot-critique:it' || matrix.script == 'test:temporal-pilot:it') && '0' || '1' }}
           persist-credentials: false
       - name: Check Docker on the runner
         run: *check_docker
@@ -416,7 +416,7 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
-            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique)
+            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique|integration-temporal-pilot-critique-a|integration-temporal-pilot-critique-b)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit
               ;;
@@ -612,7 +612,12 @@ jobs:
             }
           }
           replaceShard('integration-temporal-pilot',
-            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);
+            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
+          if (matrixNames.has('integration-temporal-pilot-critique')) {
+            throw new Error('Unexpected legacy shard: integration-temporal-pilot-critique');
+          }
+          replaceShard('integration-temporal-pilot-critique',
+            ['integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
           // Require the new slot during rollout even if scope emits the old matrix.
           const transitionClose = 'integration-temporal-pilot-transition-close';
           if (!expected.has(transitionClose)) {

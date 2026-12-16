@@ -149,7 +149,16 @@ export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly 
 
 export const pilotProofAcceptance = 'G5-proof-file';
 
+export function pilotProofArgv(file: string, runId: string): string[] {
+  return ['sh', '-c', 'printf "%s\\n" "$2" | cmp -s - "$1"', 'g5-proof', file, runId];
+}
+
+export function pilotProofAssertion(content: string): string {
+  return 'Only the approved proof file may change. It must contain exactly the UTF-8 bytes of ' + JSON.stringify(content) + '.';
+}
+
 const brain = 'g5-pilot-planning';
+// This claim is part of the historical canonical evidence bytes.
 const proofClaim = 'Only the approved proof file may change.';
 const installationId = String(pilotTarget.installationId);
 const route = ROUTES.synthesis;
@@ -447,7 +456,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     const repo = authority.repositories[0]!;
     const refs = items.map(item => item.ref);
     const draft = parsePilotDraft({ alternatives: [], candidate: {
-      interpretation: 'Deliver the scoped pilot proof', estimate: { minutes: 5, costMicrodollars: 0 },
+      interpretation: pilotProofAssertion(brief.content), estimate: { minutes: 5, costMicrodollars: 0 },
       risk: 'low', riskNotes: [], ownerQuestions: [], evidence: refs,
       claims: [{ kind: 'verified_fact', statement: proofClaim, quote: proofClaim, citation: refs[0] }],
       tasks: [{ taskId: request.envelope.task.path.taskId, title: request.envelope.task.title, repositoryId: repo.repositoryId,

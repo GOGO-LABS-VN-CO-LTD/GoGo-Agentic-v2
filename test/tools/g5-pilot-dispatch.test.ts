@@ -28,9 +28,10 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { pilotBudgetDigest } from '../../src/reasoning/routes.ts';
-import { canonicalDigest, planBytes, planDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotProofArgv } from '../../src/entry/g5-pilot-planning.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
 import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
@@ -46,12 +47,14 @@ import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocke
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('#381 concurrent prepare reads the immutable candidate as soon as publication becomes visible', async t => {
   const candidate = { plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) };
   const goalId = plan.path.goalId;
+  t.after(() => rmSync(join(root, 'g5-attempts', 'plan-' + canonicalDigest(goalId)), { recursive: true, force: true }));
   const validate = (value: import('../../src/planning/candidates.ts').PlanCandidate) => Promise.resolve(value);
   const replay = () => preparedPilotCandidate(dispatch, goalId, () => assert.fail('candidate already visible'), validate);
   // Interleave the reader immediately after publication, before the writer can clean up.
@@ -603,11 +606,13 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
   await assert.rejects(pilot.attemptFor('neutral-export', 'export'), blocked('g5_unverified_base_refresh'));
 });
 
-function successorPlans() {
+const successorFile = 'g5-proof-b.txt';
+
+function successorPlans(argv = pilotProofArgv(successorFile, dispatch.runId)) {
   const nextPath = { ...path, planId: 'resume-b-plan' };
-  const file = 'g5-proof-b.txt';
+  const file = successorFile;
   const nextTask = { ...plan.tasks[0]!, path: { ...nextPath, taskId: 'proof-b' }, allowedPaths: [file],
-    commands: plan.tasks[0]!.commands.map(command => ({ ...command, argv: ['test', '-s', file] })) };
+    commands: plan.tasks[0]!.commands.map(command => ({ ...command, argv })) };
   const nextWrite = { ...write, file, key: canonicalDigest({ goal: { scope: path.scope, goalId: path.goalId },
     taskId: nextTask.path.taskId, file }) };
   nextTask.allowedActions = nextTask.allowedActions.map(action => ({ ...action, argumentsDigest: action.capability.action === 'dispatch'
@@ -628,7 +633,6 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
   const pilot = fixture(t, 'ordered');
   const { successor, pinned, nextTask } = successorPlans();
   const requestId = 'resume-successor-b';
-  pilot.setSuccessor(successor, pinned, requestId);
   seedEmptyPublishLedger(attempt.ledgerPath);
   t.after(() => rmSync(attempt.ledgerPath, { force: true }));
   const ledger = new DatabaseSync(attempt.ledgerPath);
@@ -636,6 +640,17 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
     ledger.prepare('INSERT INTO g5_publish (key,prepared) VALUES (?,?)')
       .run(canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key }), '{}');
   } finally { ledger.close(); }
+  for (const argv of [
+    ['test', '-s', successorFile],
+    pilotProofArgv(successorFile, 'other-run'),
+    pilotProofArgv(write.file, dispatch.runId),
+  ]) {
+    const invalid = successorPlans(argv);
+    pilot.setSuccessor(invalid.successor, invalid.pinned, requestId);
+    const result = pilot.resumeSuccessor(invalid.successor, requestId, pilot.persistResumeCheckpoint());
+    await assert.rejects(result, blocked('pilot_successor_envelope'), JSON.stringify(argv));
+  }
+  pilot.setSuccessor(successor, pinned, requestId);
   const checkpoint = pilot.persistResumeCheckpoint();
   const resumed = await pilot.resumeSuccessor(successor, requestId, checkpoint);
   assert.partialDeepStrictEqual(resumed, { status: 'resumed', admitted: true, predecessorRequestId: requestId,
@@ -1326,6 +1341,29 @@ void test('F-02 prepare blocks missing plan.admit with zero Goals', async t => {
 void test('#334 prepare blocks a planning service that omits the pinned proof acceptance', async t => {
   const pilot = fixture(t, 'missing-acceptance');
   await assert.rejects(pilot.prepare(), blocked('pilot_brief_acceptance'));
+});
+
+void test('#487 prepare publishes a command that verifies the exact proof bytes', async t => {
+  const pilot = fixture(t, 'prepare');
+  const result = await pilot.prepare();
+  const { planDigest: publishedDigest } = z.object({ planDigest: z.string() }).parse(result);
+  const bytes = pilot.publishedPlan();
+  assert.equal(sha256(bytes), publishedDigest);
+  const published = PlanVersionSchema.parse(JSON.parse(bytes));
+  const task = published.tasks[0]!;
+  await verifyPilotProofBytes(t, task.commands[0]!.argv, write.file, dispatch.runId, publishedDigest);
+  assert.deepEqual(await pilot.prepare(), result);
+  assert.deepEqual(pilot.publishedPlan(), bytes);
+});
+
+void test('#487 F-01 prepare replay rejects a published root plan with the legacy verifier', async t => {
+  const pilot = fixture(t, 'prepare');
+  const task = plan.tasks[0]!;
+  const legacyPlan = { ...plan, tasks: [{ ...task, commands: [{ commandId: 'verify-file', argv: ['test', '-s', write.file] }],
+    dod: [{ ...task.dod[0]!, assertion: 'Only the approved proof file may change.' }] }] };
+  pilot.seedPublishedPlan(legacyPlan);
+  await assert.rejects(pilot.prepare(), blocked('pilot_plan_binding'));
+  assert.equal(sha256(pilot.publishedPlan()), planDigest(legacyPlan));
 });
 
 void test('F-03 prepare refuses a shorter configured expiry for the same run', async t => {

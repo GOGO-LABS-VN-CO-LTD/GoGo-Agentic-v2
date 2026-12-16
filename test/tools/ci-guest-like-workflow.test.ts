@@ -49,7 +49,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   } });
   assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
-  assert.equal(job['runs-on'], 'blacksmith-4vcpu-ubuntu-2604');
+  assert.equal(job['runs-on'], "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}");
   const condition = job.if.trim().slice(3, -2)
     .replace('.labels.*.name', '.labels.map(label => label.name)');
   const runs = (github: object, inputs: object = {}) => runInNewContext(condition, {

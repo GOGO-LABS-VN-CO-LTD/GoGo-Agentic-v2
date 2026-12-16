@@ -18,6 +18,11 @@ const reissueFiles = [
   'test/integration/temporal-pilot-caller-reissue-legacy.test.ts',
 ];
 const telegramTransitionFile = 'test/integration/temporal-pilot-telegram-policy-transition.test.ts';
+const critiqueFiles = [
+  'test/integration/temporal-pilot-critique.test.ts',
+  'test/integration/temporal-pilot-critique-recovery.test.ts',
+  'test/integration/temporal-pilot-role-routes.test.ts',
+];
 const pilotFiles = [
   'test/integration/temporal-pilot-dispatch.test.ts',
   'test/integration/temporal-pilot-dispatch-policy.test.ts',
@@ -35,12 +40,25 @@ const pilotFiles = [
   'test/integration/temporal-pilot-preplan-close-work.test.ts',
   'test/integration/temporal-pilot-preplan-close-readiness.test.ts',
   telegramTransitionFile,
-  'test/integration/temporal-pilot-critique.test.ts',
-  'test/integration/temporal-pilot-role-routes.test.ts',
+  ...critiqueFiles,
 ];
 const testFiles = (script: string) => script.split(' ').filter(arg => arg.endsWith('.test.ts'));
 
-void test('#354 dispatch-planner files fit the guest deadline at observed TA durations', () => {
+void test('#478 critique cases stay split across two files in the protected slot', () => {
+  const command = manifest.scripts['test:temporal-pilot-critique:it'];
+  assert.deepEqual(testFiles(command), [...critiqueFiles, ...reissueFiles]);
+  const cases = critiqueNames.filter(name => name.startsWith('#332 ') || name.startsWith('#381 '));
+  const groups = [cases.slice(0, 12), cases.slice(12)];
+  for (const [index, file] of critiqueFiles.slice(0, 2).entries()) {
+    const tap = execFileSync(process.execPath, ['--import', 'tsx', '--test', '--test-reporter=tap', file], {
+      encoding: 'utf8', env: { ...process.env, V2_TEMPORAL_IT: '0', NODE_TEST_CONTEXT: undefined },
+    });
+    const names = [...tap.matchAll(/^# Subtest: (.+)$/gmu)].map(([, name = '']) => name.replaceAll('\\#', '#'));
+    assert.deepEqual(names, groups[index], file);
+  }
+});
+
+void test('#478 dispatch-planner files fit the guest deadline at observed TA durations', () => {
   // Rounded up from executor 49599799679, using 49591075055 for its two unfinished cases.
   const durations = new Map([
     ['#245 G5 approved pilot task reaches durable dispatchability', 118],
@@ -105,10 +123,10 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   const plannerOnly = manifest.scripts['test:temporal-pilot-planner-only:it'];
   const transitionClose = manifest.scripts['test:temporal-pilot-transition-close:it'];
   const critique = manifest.scripts['test:temporal-pilot-critique:it'];
-  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, -2).filter(file => !reissueFiles.includes(file) && file !== telegramTransitionFile));
+  assert.deepEqual(testFiles(dispatchPlanner), pilotFiles.slice(0, -critiqueFiles.length).filter(file => !reissueFiles.includes(file) && file !== telegramTransitionFile));
   assert.deepEqual(testFiles(plannerOnly), pilotFiles.slice(0, 4));
-  assert.deepEqual(testFiles(transitionClose), [pilotFiles[4], ...pilotFiles.slice(8, -2)]);
-  assert.deepEqual(testFiles(critique), [...pilotFiles.slice(-2), ...reissueFiles]);
+  assert.deepEqual(testFiles(transitionClose), [pilotFiles[4], ...pilotFiles.slice(8, -critiqueFiles.length)]);
+  assert.deepEqual(testFiles(critique), [...critiqueFiles, ...reissueFiles]);
   for (const script of [lifecycle, pilot, dispatchPlanner, plannerOnly, transitionClose, critique]) {
     assert.match(script, /^V2_TEMPORAL_IT=1 /u);
     const fileConcurrency = script === dispatchPlanner || script === plannerOnly ? 2 : 1;

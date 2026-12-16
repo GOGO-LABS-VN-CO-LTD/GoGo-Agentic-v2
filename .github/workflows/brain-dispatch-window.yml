@@ -19,7 +19,7 @@ concurrency:
 jobs:
   compile:
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -55,7 +55,7 @@ jobs:
           bash -n tools/brain-dispatch/guest-measure.sh
   refuse:
     if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/develop'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 2
     steps:
       - name: Refuse non-develop ref
@@ -66,7 +66,7 @@ jobs:
           exit 1
   measure:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     # Setup <= 4 min, image download <= 5 min, boot 1 (apt + kernel) <= 30 min, boot 2 (measure) <= 20 min.
     timeout-minutes: 60
     steps:

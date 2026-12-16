@@ -32,14 +32,24 @@ void test('CI builds its integration matrix from the shard registry', async t =>
 
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const output = join(directory, 'github-output');
   const script = join(import.meta.dirname, '../../tools/ci-shards.ts');
-  const result = spawnSync(process.execPath, [script], {
-    encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output },
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(output, 'utf8'), `integration_matrix=${JSON.stringify({ include: integrationShards })}\n`);
+  for (const [runner, expected] of [['', 'ubuntu-24.04'], ['blacksmith-4vcpu-ubuntu-2604', 'blacksmith-4vcpu-ubuntu-2604']] as const) {
+    const output = join(directory, expected);
+    const result = spawnSync(process.execPath, [script], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, INTEGRATION_RUNNER: runner },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const emitted = await readFile(output, 'utf8');
+    assert.match(emitted, /^integration_matrix=.+\n$/);
+    const matrix = JSON.parse(emitted.slice('integration_matrix='.length)) as { include: Array<{ name: string; runner: string }> };
+    for (const shard of matrix.include) assert.equal(shard.runner, expected, shard.name);
+    assert.deepEqual(matrix.include, integrationShards.map(shard => ({ ...shard, runner: expected })));
+  }
+
+  const { jobs } = parse(workflow) as { jobs: Record<string, { 'runs-on': string }> };
+  const matrixStep = jobSteps(workflow, 'scope').find(step => step.id === 'matrix');
+  assert.equal(matrixStep?.env?.INTEGRATION_RUNNER, jobs['integration-suite-linux']?.['runs-on']);
 });
 
 type WorkflowStep = { name?: string; id?: string; uses?: string; if?: string; env?: Record<string, string>; run?: string; 'continue-on-error'?: boolean };
@@ -86,14 +96,13 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
   assert.equal(mutant.output, valid.output);
 });
 
-void test('#132 every integration shard runs on Blacksmith', () => {
+void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
     'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
     'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
-  for (const shard of integrationShards) assert.equal(shard.runner, 'blacksmith', shard.name);
 });
 
 void test('#426 a failed counted gate still schedules the slot report', async () => {
@@ -156,7 +165,9 @@ void test('CI requires direct Temporal cases in each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
   assert.ok(matrix);
-  assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
+  const { jobs } = parse(workflow) as { jobs: Record<string, { 'runs-on': string }> };
+  assert.equal(jobs['integration-suite-linux']?.['runs-on'],
+    "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}");
   const heading = '      - name: Temporal integration (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');

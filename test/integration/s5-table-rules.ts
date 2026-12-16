@@ -50,6 +50,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   caller_grant_reissue_receipts: rule(none), preplan_close_attestation_key: rule(none), preplan_close_issuances: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
+  g3_window_close_receipts: rule(none),
   // Publication evidence is read-only to v2_app. The matrix binds command purpose.
   ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]))])),
   g5_publish_adoption_proofs: rule(rows(['dispatch'])),

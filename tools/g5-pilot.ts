@@ -412,6 +412,9 @@ export async function provisionPilotPlanningWindow(db: ConnectionPool | Sql,
   const provision = async (sql: Sql) => {
     requireTransaction(sql);
     await sql.query('SET LOCAL ROLE v2_provision');
+    // Tool enablement takes the policy gate exclusively. Acquire it before
+    // budget locks so provision and close use the same lock order.
+    await sql.query('SELECT * FROM v2.lock_deployment_transition_gate()');
     const deployment = (await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton')).rows[0];
     requireCheck(deployment?.environment_id === config.environmentId && deployment.policy_digest === config.policyDigest,
       'deployment_binding');
@@ -913,7 +916,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
     return preflightPilotExecution(process.env);
   }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, 'route-change': 3, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, 'close-window': 4, 'route-change': 3, ...dispatchLengths,
   };
   const account = userInfo();
   const productionUser = account.username === 'gogo-runtime';
@@ -1055,6 +1058,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
             throw error;
           }
         });
+      }
+      if (command === 'close-window') {
+        const { closePilotWindow } = await import('./g5-pilot-window-close.ts');
+        const proof = await check('window_close_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
+        return await closePilotWindow(config, host, args[2]!, proof);
       }
       if (command === 'close-preplan-goal') {
         const { closePreplanGoal } = await import('./g5-pilot-preplan-close.ts');

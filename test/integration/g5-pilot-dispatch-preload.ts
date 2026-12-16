@@ -172,7 +172,7 @@ if (isMainThread) {
           return openRouterTurn('fixture', () => Promise.resolve(Response.json({
             id: 'window-planner-' + host.brief.runId, model: 'openai/gpt-6.2-astra',
             usage: { prompt_tokens: 123, completion_tokens: 45, cost: 0.001 },
-            choices: [{ message: { content: JSON.stringify(draft) } }],
+            choices: [{ message: { content: JSON.stringify(process.env.G5_TEST_WINDOW_FAILED_DRAFT === '1' ? {} : draft) } }],
           })))(role, prompt, signal);
         };
         if (!loopback) return () => Promise.reject(new PilotBlocked('fixture_planner_reserved'));

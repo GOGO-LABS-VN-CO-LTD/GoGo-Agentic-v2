@@ -68,8 +68,14 @@ const publicationCases = [
   '#384 G5 lost PR acknowledgement reconciles the original attempt',
 ];
 const diagnosticCase = '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries';
+const closeWindowCases = [
+  '#483/A-01 Owner closes the failed G3 window and reuses its scope',
+  '#483/A-02 live execution work or unsettled G3 usage blocks close',
+  '#483/A-03 signed retries and G3 reservations serialize with close',
+];
 const recoveryCases = [
   diagnosticCase,
+  ...closeWindowCases,
   ...authorityCases['b-recovery'],
   '#379 all three expired grants renew through SQL completion',
   '#379 Temporal authorization fence rejects renewal without writes',
@@ -119,7 +125,7 @@ void test('#420 CI matrix publishes both PostgreSQL B slots with their protected
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['publication', 20], ['recovery', 11]] as const;
+  const expected = [['publication', 20], ['recovery', 14]] as const;
   const slots = expected.map(([suffix]) => `integration-postgres-b-${suffix}`);
   assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
   for (const [suffix, minimum] of expected) {
@@ -147,7 +153,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
 
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 20, publicationCases],
-    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 11, recoveryCases],
+    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 14, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix.replace(':', '-')}`;
@@ -167,8 +173,9 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     for (const name of names) observedG5Cases.add(name);
   }
 
-  assert.equal(observedG5Cases.size, 36);
+  assert.equal(observedG5Cases.size, 39);
   assert.ok(!slotA.includes(diagnosticCase));
+  for (const name of closeWindowCases) assert.ok(!slotA.includes(name));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
   // The previous protected B gate observes a single named parent with all 27 direct children.
@@ -176,7 +183,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...publicationCases.filter(name => !name.startsWith('#443/')), ...recoveryCases.filter(name => name !== diagnosticCase)].sort());
+    [...publicationCases.filter(name => !name.startsWith('#443/')), ...recoveryCases.filter(name => name !== diagnosticCase && !closeWindowCases.includes(name))].sort());
   const files = [publication, recovery, c].map(script => script.split(' ').at(-1));
   assert.equal(scripts['test:it'], `${a} ${files.join(' ')}`);
   const unitFiles = scripts.test?.split(' ') ?? [];
@@ -244,7 +251,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     labels.map(label => [label, `integration-postgres-${slot}`])));
   for (const [slot, labels] of Object.entries(authorityCases)) {
     const cases = slot === 'b-publication' ? [...labels, ...telegramBindingCases]
-      : slot === 'b-recovery' ? [...labels, diagnosticCase] : labels;
+      : slot === 'b-recovery' ? [...labels, diagnosticCase, ...closeWindowCases] : labels;
     const gate = policy.roster.find(entry => entry.slot === `integration-postgres-${slot}`);
     const shard = integrationShards.find(entry => entry.name === gate?.slot);
     assert.ok(gate?.kind === 'tap' && shard?.kind === 'postgres');

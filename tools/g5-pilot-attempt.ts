@@ -24,6 +24,7 @@ import { goalResource, ingressRequest } from '../src/persistence/ingress-policy.
 import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
+import { readAdoptedPublishReceipt } from '../src/persistence/g5-verification.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
@@ -650,11 +651,9 @@ export async function readPublishEvidence(settings: { attempt?: ReceiptSettings 
     }), 'delivery_receipt_binding');
 
   if (!published && delivery.status === 'confirmed') {
-    const { rows: [adopted] } = await sql.query(`SELECT receipt FROM v2.g5_publish_adopted_receipts
-      WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest)=($1,$2,$3,$4,$5,$6,$7,$8)`,
-    [...runKey, key, attemptId, delivery.evidence_digest]);
-    if (adopted) {
-      published = PublishReceiptSchema.parse(adopted.receipt);
+    const adopted = await readAdoptedPublishReceipt(sql, runKey, key, attemptId, delivery.evidence_digest);
+    if (adopted !== undefined) {
+      published = PublishReceiptSchema.parse(adopted);
       requirePilot(published.sha === prepared.sha && canonicalDigest(published) === delivery.evidence_digest, 'delivery_receipt_binding');
     }
   }

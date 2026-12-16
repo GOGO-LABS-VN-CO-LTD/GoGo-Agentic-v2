@@ -4,12 +4,13 @@ import { requireContext, TelegramAddressSchema } from '../contracts/identity.ts'
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
+import { PolicyDenied } from '../persistence/policy.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
-import type { OwnerReview } from './review-ingress.ts';
-import { renderTelegramHelp, telegramCommandCatalog } from './telegram-help.ts';
-import type { TelegramHelpProfile } from './telegram-help.ts';
+import type { OwnerReview, ReadLedgerPublication } from './review-ingress.ts';
+import { canRoleHandle, renderTelegramHelp, renderTelegramTeam, telegramCommandCatalog, TelegramRoleCatalogSchema } from './telegram-help.ts';
+import type { TelegramHelpProfile, TelegramRoleCatalog } from './telegram-help.ts';
 
 const sender = z.object({ id: z.int().positive(), is_bot: z.boolean() });
 const topic = z.object({
@@ -42,6 +43,11 @@ export interface TelegramReplaySource {
   reviewRef?: string;
   // Trusted GoGo product for catalog replies.
   catalogProduct?: Product;
+  catalog?: {
+    environmentId: string;
+    roster: TelegramRoleCatalog;
+    readPublication?: ReadLedgerPublication;
+  };
   help?: {
     profile: TelegramHelpProfile;
     // Present when Goals are enabled. Only this bot displays Goal/Dashboard commands.
@@ -59,7 +65,12 @@ function addressedCommand(text: string, botUsername: string) {
 }
 
 export class TelegramReplay {
-  constructor(private readonly reviews: OwnerReview, private readonly source: TelegramReplaySource) {}
+  readonly #catalog: TelegramReplaySource['catalog'];
+
+  constructor(private readonly reviews: OwnerReview, private readonly source: TelegramReplaySource) {
+    const roster = TelegramRoleCatalogSchema.safeParse(source.catalog?.roster).data;
+    this.#catalog = source.catalog && roster ? { ...source.catalog, roster } : undefined;
+  }
 
   async dispatch(envelope: unknown, poll?: TelegramPollUpdate) {
     const origin = botOrigin.safeParse(envelope).data;
@@ -74,13 +85,14 @@ export class TelegramReplay {
 
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
+    const readCommand = command === 'status' || command === 'team' ? command : undefined;
     const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
     const reviewPrefix = '/goal-review@' + this.source.botUsername + ' ';
     const review = text === null || (this.source.reviewRef === undefined
       ? text.startsWith(reviewPrefix) : text === reviewPrefix + this.source.reviewRef);
     const disposition = telegramCommandCatalog.find(([name]) => name === command)?.[5];
     if (!review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
-        || command === 'commands' || command === 'goal-review')) {
+        || command === 'commands' || command === 'goal-review' || (readCommand && addressed?.args))) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');
     }
@@ -114,8 +126,28 @@ export class TelegramReplay {
     }
     if (!review) {
       const product = this.source.catalogProduct;
-      if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) return deny('review_topic_mismatch');
+      if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) {
+        if (poll && readCommand) return { ignored: 'rejected' } as const;
+        return deny('review_topic_mismatch');
+      }
       requireContext(context, product, context.scopeEpoch);
+      if (readCommand) {
+        const catalog = this.#catalog;
+        const role = catalog?.roster.roles.find(entry => entry.bot?.botId === address.data.botId);
+        if (!catalog || !sameScope(product, catalog.roster.product) || !role?.bot
+            || role.bot.username.toLowerCase() !== this.source.botUsername.toLowerCase() || !canRoleHandle(role, readCommand)) {
+          if (poll) return { ignored: 'rejected' } as const;
+          return deny('telegram_role_binding_unavailable');
+        }
+        const team = readCommand === 'team' ? renderTelegramTeam(catalog.roster) : undefined;
+        try {
+          const reply = await this.reviews.telegramCatalog(context, path, { ...catalog, binding: binding.binding }, team);
+          return { code: `telegram_command_${readCommand}`, text: reply, ...(poll && { replyTo: address.data }) };
+        } catch (error) {
+          if (poll && error instanceof PolicyDenied && error.code === 'policy_sql_recheck_denied') return { ignored: 'rejected' } as const;
+          throw error;
+        }
+      }
       const reply = disposition === 'PENDING' ? { code: 'telegram_command_pending', text: 'chưa hỗ trợ trong V2' }
         : { code: 'telegram_command_unimplemented', text: 'chưa có trong V2' };
       return { ...reply, ...(poll && { replyTo: address.data }) };

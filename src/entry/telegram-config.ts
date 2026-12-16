@@ -1,16 +1,15 @@
 import { z } from 'zod';
-import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress } from '../contracts/identity.ts';
 import type { Product } from '../contracts/scope.ts';
 import type { AuthenticatedIdentity } from '../persistence/principal-broker.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
+import { telegramPublicBot } from '../planning/telegram-help.ts';
+import type { TelegramRoleCatalog } from '../planning/telegram-help.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 
-export const ManagedTelegramBotSchema = z.strictObject({
-  botId: TelegramAddressSchema.shape.botId,
-  username: z.string().regex(/^[A-Za-z0-9_]{1,32}$/),
+export const ManagedTelegramBotSchema = telegramPublicBot.extend({
   tokenRef: z.string().regex(/^\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/).max(1011),
 });
 export type ManagedTelegramBot = Readonly<z.infer<typeof ManagedTelegramBotSchema>>;
@@ -22,6 +21,9 @@ export type TelegramOnceConfig = {
   journal: DenialAuthority;
   deployment: DeploymentPolicy & { telegramProduct: Product };
   bot: ManagedTelegramBot;
+  roleCatalog?: TelegramRoleCatalog;
+  // Path to the existing publication ledger for this deployment. Opened read-only.
+  publicationLedgerPath?: string;
   senderSessionId: string;
   pollOperator: Pick<AuthenticatedIdentity, 'externalId' | 'sessionId'>;
   resetOwner?: TelegramAddress;

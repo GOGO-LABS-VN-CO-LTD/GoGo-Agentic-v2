@@ -40,3 +40,13 @@ export async function g5PublishVerified(sql: Sql, path: RunPath, planDigest: str
     [scopeKey(path.scope), path.goalId, path.planId, path.taskId, path.executionRunId, planDigest, head]);
   return rows[0]?.verified === true;
 }
+
+// The independent reader's receipt for a confirmed delivery whose host ledger lost the acknowledgement.
+// Callers still bind the returned receipt to the prepared SHA and the confirmed evidence digest.
+export async function readAdoptedPublishReceipt(sql: Sql, runKey: readonly unknown[], actionId: string, attemptId: string,
+  evidenceDigest: unknown): Promise<unknown> {
+  const { rows: [adopted] } = await sql.query(`SELECT receipt FROM v2.g5_publish_adopted_receipts
+      WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,receipt_digest)=($1,$2,$3,$4,$5,$6,$7,$8)`,
+  [...runKey, actionId, attemptId, evidenceDigest]);
+  return adopted?.receipt;
+}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { hash } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
@@ -37,7 +37,7 @@ void test('GOGO-82 T1 the image download has its own limit above the default hos
 });
 
 // Fake host tools on PATH drive the real execFileSync/spawnSync paths without network, ISO tools or a VM.
-function fakeTools(t: TestContext, { content, info }: { content: string; info: object }) {
+function fakeTools(t: TestContext, { content, info, curlFailure = [] }: { content: string; info: object; curlFailure?: string[] }) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-guest-run-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'bin');
@@ -53,7 +53,7 @@ function fakeTools(t: TestContext, { content, info }: { content: string; info: o
     `for (const file of fs.readdirSync(seed)) fs.copyFileSync(path.join(seed, file), path.join(${JSON.stringify(seen)}, 'seed-' + file));`,
     "fs.writeFileSync(args[args.indexOf('-o') + 1], 'iso');",
   ]);
-  tool('curl', [`fs.writeFileSync(args[args.indexOf('--output') + 1], ${JSON.stringify(content)});`]);
+  tool('curl', [`fs.writeFileSync(args[args.indexOf('--output') + 1], ${JSON.stringify(content)});`, ...curlFailure]);
   tool('sha256sum', [
     "const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(args[0])).digest('hex');",
     "console.log(digest + '  ' + args[0]);",
@@ -72,6 +72,30 @@ function fakeTools(t: TestContext, { content, info }: { content: string; info: o
 
 const qcow2 = { format: 'qcow2', 'virtual-size': 25769803776 };
 
+void test('GOGO-470 curl failures log validated metrics and preserve the subprocess error', async t => {
+  for (const [exit, outcome, metrics, expected] of [
+    [28, 'timeout', '200 300.001234 32768\n', 'httpStatus=200 timeSeconds=300.001234 bytesReceived=32768'],
+    [22, 'nonzero-exit', '503 0.013579 0\n', 'httpStatus=503 timeSeconds=0.013579 bytesReceived=0'],
+    [56, 'nonzero-exit', '200 1.2 fake-token\n', 'httpStatus=unknown timeSeconds=unknown bytesReceived=unknown'],
+  ] as const) {
+    await t.test(`curl exit ${exit}`, t => {
+      const report = mock.method(console, 'error', () => {});
+      t.after(() => report.mock.restore());
+      const tools = fakeTools(t, { content: 'partial', info: qcow2, curlFailure: [
+        "if (!args.includes('--write-out')) process.exit(" + exit + ');',
+        `process.stdout.write(${JSON.stringify(metrics)});`,
+        'console.error("private curl stderr");',
+        `process.exit(${exit});`,
+      ] });
+      assert.throws(() => runGuest(image('unused'), input), { status: exit });
+      assert.equal(report.mock.callCount(), 1);
+      assert.equal(report.mock.calls[0]?.arguments[0], `Admission image download: outcome=${outcome} curlExit=${exit} ${expected}`);
+      assert.equal(tools.inspected(), false);
+      assert.equal(tools.booted(), false);
+    });
+  }
+});
+
 void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the seed attached', t => {
   const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });
   assert.deepEqual(runGuest(image('standalone image'), input), { status: `admission-v1 ${head} 0\n`, tap: 'TAP fixture\n' });
@@ -81,6 +105,8 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
   assert.equal(readFileSync(tools.seen('seed-candidate.pack'), 'utf8'), 'candidate pack bytes');
   assert.equal(readFileSync(tools.seen('seed-guest.sh'), 'utf8'),
     readFileSync(new URL('../../tools/trusted-admission/guest.sh', import.meta.url), 'utf8'));
+  assert.equal(readFileSync(tools.seen('seed-guest-stderr.ts'), 'utf8'),
+    readFileSync(new URL('../../tools/trusted-admission/guest-stderr.ts', import.meta.url), 'utf8'));
 });
 
 void test('GOGO-82 T5 runGuest refuses an image whose sha256 differs from the pin before inspecting or booting it', t => {

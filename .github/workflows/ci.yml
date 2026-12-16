@@ -292,6 +292,7 @@ jobs:
           import { policySchema } from './tools/trusted-admission/contract.ts';
           import { observeSuite } from './tools/trusted-admission/gate.ts';
           import { requireObservation } from './tools/trusted-admission/verify.ts';
+          import { requirePostgresACases } from './tools/postgres-a-baseline.ts';
           const policy = policySchema.parse(JSON.parse(readFileSync('tools/trusted-admission/policy.json', 'utf8')));
           const gate = policy.roster.find(entry => entry.slot === process.env.POSTGRES_SLOT);
           if (gate?.kind !== 'tap' || gate.script !== process.env.POSTGRES_SCRIPT ||
@@ -299,8 +300,10 @@ jobs:
               JSON.stringify(gate.requiredCases ?? null) !== JSON.stringify(JSON.parse(process.env.POSTGRES_CASES || 'null'))) {
             throw new Error('PostgreSQL shard differs from trusted-admission policy');
           }
-          const observation = observeSuite(gate, readFileSync('integration.log', 'utf8'));
+          const tap = readFileSync('integration.log', 'utf8');
+          const observation = observeSuite(gate, tap);
           requireObservation(observation, gate);
+          requirePostgresACases(gate.slot, tap);
           console.log(gate.slot, 'passed', observation.directPassed);
           JS
       - name: Temporal integration (${{ env.CANDIDATE_SHA }})
@@ -478,6 +481,10 @@ jobs:
               for (const slot of replacements) expected.set(slot, gate);
             }
           };
+          const postgresCompanions = [
+            ['integration-postgres-a', 'integration-postgres-a-entry'],
+            ['integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile'],
+          ];
           const postgresB = 'integration-postgres-b';
           const postgresSplit = ['integration-postgres-b-publication', 'integration-postgres-b-recovery'];
           const postgresSlots = ['integration-postgres-a', 'integration-postgres-c',
@@ -485,7 +492,8 @@ jobs:
               ? postgresSplit : [postgresB])];
           const legacyPostgresGate = expected.has('integration-postgres');
           if (matrixNames.has('integration-postgres')) {
-            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit].some(slot => matrixNames.has(slot))) {
+            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit,
+              ...postgresCompanions.map(([, companion]) => companion)].some(slot => matrixNames.has(slot))) {
               throw new Error('Unexpected legacy PostgreSQL shard');
             }
           } else {
@@ -497,6 +505,14 @@ jobs:
             }
             replaceShard('integration-postgres', postgresSlots);
             replaceShard(postgresB, postgresSplit);
+            // Require each new companion while the protected checkout still has the old roster.
+            for (const [previous, companion] of postgresCompanions) {
+              const gate = expected.get(previous);
+              if (!gate) throw new Error(`Missing protected PostgreSQL gate: ${previous}`);
+              const missing = [previous, companion].filter(slot => !matrixNames.has(slot));
+              if (missing.length) throw new Error(`Missing integration shards: ${missing.join(', ')}`);
+              expected.set(companion, gate);
+            }
           }
           replaceShard('integration-temporal-pilot',
             ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);

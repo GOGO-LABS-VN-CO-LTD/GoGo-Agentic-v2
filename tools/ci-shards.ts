@@ -4,11 +4,11 @@ const temporalGate = 'Temporal integration';
 
 export const integrationShards = [
   {
-    name: 'integration-postgres-a',
+    name: 'integration-postgres-a-entry',
     kind: 'postgres',
-    script: 'test:it:a',
-    title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 214,
+    script: 'test:it:a:entry',
+    title: 'PostgreSQL + pgvector admission entry',
+    minimum: 12,
     requiredCases: [
       '#415/A-01 dispatched pilot turns keep their slot',
       '#415/A-04 authenticated pre-start readback controls critic retirement',
@@ -21,17 +21,35 @@ export const integrationShards = [
     gate: 'Reject a skipped or empty integration run',
   },
   {
+    name: 'integration-postgres-a',
+    kind: 'postgres',
+    script: 'test:it:a',
+    title: 'PostgreSQL + pgvector persistence and restore',
+    minimum: 202,
+    gate: 'Reject a skipped or empty integration run',
+  },
+  {
     name: 'integration-postgres-b-publication',
     kind: 'postgres',
     script: 'test:it:b:publication',
     title: 'PostgreSQL G5 publication',
-    minimum: 20,
+    minimum: 11,
     requiredCases: [
       '#415/A-03 publication requires a bound publisher',
       '#415/A-06 publication evidence requires the independent reader',
       '#443/A1 provisioning login cannot write verifier receipts',
       '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
       '#443/A1 verifier ingest serializes with production revoke',
+    ],
+    gate: 'Reject a skipped or empty integration run',
+  },
+  {
+    name: 'integration-postgres-b-publication-reconcile',
+    kind: 'postgres',
+    script: 'test:it:b:publication:reconcile',
+    title: 'PostgreSQL G5 publication reconciliation',
+    minimum: 9,
+    requiredCases: [
       '#351 G5 CLI Telegram binding and concurrent run conflict',
       '#351 G5 CLI Telegram binding and concurrent topic conflict',
     ],

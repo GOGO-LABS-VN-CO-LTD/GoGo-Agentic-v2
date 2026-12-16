@@ -13,7 +13,7 @@ const { scripts } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8
 };
 
 const authorityCases = {
-  a: [
+  'a-entry': [
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
     '#441/A-03 transition receipt writes require the pilot provision login',
@@ -39,7 +39,7 @@ const slotACases = [
   '#244 PG17 blank runtime commission and read-only doctor',
   '#270 Goal executable requires host binding and explicit scope',
   '#270 Goal release protects the compiled binding and reports private diagnostics',
-  'PostgreSQL + pgvector persistence and restore',
+  'PostgreSQL + pgvector admission entry',
   'PostgreSQL container builder receives 1 vCPU and 1 GiB',
   '#288 G5 publication via worker entry and Owner CLI: cancel-during-pull',
   '#288 G5 publication via worker entry and Owner CLI: pull',
@@ -51,7 +51,6 @@ const telegramBindingCases = [
   '#351 G5 CLI Telegram binding and concurrent topic conflict',
 ];
 const publicationCases = [
-  ...telegramBindingCases,
   ...authorityCases['b-publication'],
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
@@ -59,6 +58,9 @@ const publicationCases = [
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-push',
   '#288 G5 publication via worker entry and Owner CLI: two-workers',
+];
+const reconciliationCases = [
+  ...telegramBindingCases,
   '#289 G5 attempt cancellation via Owner CLI and worker entry: before_launch',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: probe_lost',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: publish_dispatched',
@@ -111,7 +113,7 @@ function listCases(script: string, admissionGuest = false) {
   return readCases(script.replace(/^V2_PG_IT=1 /, 'V2_PG_IT=0 '), admissionGuest);
 }
 
-void test('#420 CI matrix publishes both PostgreSQL B slots with their protected scripts', () => {
+void test('#480 CI matrix publishes the four PostgreSQL admission shards', () => {
   const output = execFileSync(process.execPath, ['tools/ci-shards.ts'], {
     cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: '' },
   });
@@ -119,38 +121,46 @@ void test('#420 CI matrix publishes both PostgreSQL B slots with their protected
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['publication', 20], ['recovery', 11]] as const;
-  const slots = expected.map(([suffix]) => `integration-postgres-b-${suffix}`);
-  assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
+  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 11], ['c', 5]] as const;
+  assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
+    expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
-    const slot = `integration-postgres-b-${suffix}`;
-    const rows = include.filter(({ name }) => name === slot);
-    assert.equal(rows.length, 1, slot);
+    const slot = `integration-postgres-${suffix}`;
     const gate = roster.find(row => row.slot === slot);
     assert.ok(gate?.kind === 'tap');
-    assert.deepEqual(rows.map(row => [row.script, row.title, row.minimum]), [[gate.script, gate.title, minimum]]);
+    assert.deepEqual(include.filter(row => row.name === slot).map(row => [row.script, row.title, row.minimum]),
+      [[gate.script, gate.title, minimum]]);
     assert.equal(gate.minimum, minimum);
     assert.ok(scripts[gate.script], gate.script);
   }
-  assert.equal(include.filter(({ name }) => name === 'integration-postgres-c').length, 1);
+});
+
+void test('#480 existing PostgreSQL package callers register only their assigned cases', () => {
+  const a = listCases(scripts['test:it:a']!);
+  const publication = listCases(scripts['test:it:b:publication']!);
+  assert.deepEqual(a.filter(({ depth }) => depth === 0).map(({ name }) => name),
+    ['PostgreSQL + pgvector persistence and restore']);
+  assert.deepEqual(publication.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(), [...publicationCases].sort());
 });
 
 void test('#409 package entries register each PostgreSQL case once in its assigned slot', () => {
   const a = scripts['test:it:a'] ?? assert.fail('missing PostgreSQL slot A script');
+  const aEntry = scripts['test:it:a:entry'] ?? assert.fail('missing PostgreSQL slot A entry script');
+  const reconcile = scripts['test:it:b:publication:reconcile'] ?? assert.fail('missing PostgreSQL publication reconciliation script');
   const publication = scripts['test:it:b:publication'] ?? assert.fail('missing PostgreSQL publication script');
   const recovery = scripts['test:it:b:recovery'] ?? assert.fail('missing PostgreSQL recovery script');
   const legacyB = scripts['test:it:b'] ?? assert.fail('missing protected PostgreSQL B script');
   const c = scripts['test:it:c'] ?? assert.fail('missing PostgreSQL slot C script');
-  const slotA = listCases(a).filter(({ depth }) => depth === 0).map(({ name }) => name);
+  const slotA = listCases(aEntry).filter(({ depth }) => depth === 0).map(({ name }) => name);
   const trusted = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b:publication', publication, 'PostgreSQL G5 publication', 20, publicationCases],
+    ['b:publication', publication, 'PostgreSQL G5 publication', 11, publicationCases],
+    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 9, reconciliationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 11, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
-    const slot = `integration-postgres-${suffix.replace(':', '-')}`;
+    const slot = `integration-postgres-${suffix.replaceAll(':', '-')}`;
     const observed = trusted.roster.find(gate => gate.slot === slot);
     const shard = integrationShards.find(({ name }) => name === slot);
     assert.ok(observed?.kind === 'tap' && shard?.kind === 'postgres');
@@ -164,10 +174,8 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     const names = cases.filter(({ depth }) => depth === 4).map(({ name }) => name);
     assert.equal(names.length, minimum);
     assert.deepEqual(names.sort(), [...expected].sort());
-    for (const name of names) observedG5Cases.add(name);
   }
 
-  assert.equal(observedG5Cases.size, 36);
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
@@ -176,9 +184,10 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...publicationCases.filter(name => !name.startsWith('#443/')), ...recoveryCases.filter(name => name !== diagnosticCase)].sort());
-  const files = [publication, recovery, c].map(script => script.split(' ').at(-1));
-  assert.equal(scripts['test:it'], `${a} ${files.join(' ')}`);
+    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/')), ...recoveryCases.filter(name => name !== diagnosticCase)].sort());
+  const files = [aEntry, a, publication, reconcile, recovery, c].map(script => script.split(' ').at(-1));
+  const args = a.split(' ').slice(0, -1);
+  assert.equal(scripts['test:it'], [...args, ...files].join(' '));
   const unitFiles = scripts.test?.split(' ') ?? [];
   for (const file of files) assert.equal(unitFiles.filter(entry => entry === file).length, 1);
   assert.ok(!unitFiles.includes('test/integration/postgres-g5.test.ts'));
@@ -202,49 +211,42 @@ void test('#420 F-02 PostgreSQL B recovery registers both #384 lease subtests un
   ]);
 });
 
-void test('PostgreSQL A registers #391 exactly once in the Linux admission guest', () => {
-  const a = scripts['test:it:a'] ?? assert.fail('missing PostgreSQL slot A script');
-  const cases = listCases(a, true).filter(({ depth, name }) => depth === 0 && name === rootlessPublishPort);
-  assert.equal(cases.length, process.platform === 'linux' ? 1 : 0);
+void test('PostgreSQL A entry registers #391 exactly once in the Linux admission guest', () => {
+  const script = scripts['test:it:a:entry'] ?? assert.fail('missing PostgreSQL slot A entry script');
+  const cases = listCases(script, true).filter(({ depth }) => depth === 0).map(({ name }) => name);
+  assert.deepEqual(cases.sort(), [...slotACases, ...(process.platform === 'linux' ? [rootlessPublishPort] : [])].sort());
 });
 
-void test('Checkpoint cases run once in PostgreSQL A with matching trusted-admission observation', () => {
-  // The containing suite is skipped when listing cases without Docker.
-  const labels = [
+void test('PostgreSQL A entry owns the twelve original direct cases through #383', () => {
+  const names = [
+    'D2b-2 ingress mTLS Unix socket and IPv4 OpenAPI',
+    ...authorityCases['a-entry'],
+    '#376 explicit request identity and legacy migration through Goal CLI',
     '#378 verifiable pilot run checkpoints through Goal CLI',
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
     '#383 pilot checkpoint reads both reasoning generations',
   ];
-  const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
     const entry = scripts[shard.script]?.split(' ').at(-1);
     assert.ok(entry);
     const source = readFileSync(new URL(entry, root), 'utf8');
-    const cases = [...source.matchAll(/await t\.test\('([^']+)'/g)].map(([, name]) => name);
-    const gate = policy.roster.find(candidate => candidate.slot === shard.name);
-    assert.ok(gate?.kind === 'tap');
-    assert.deepEqual([gate.script, gate.title, gate.minimum], [shard.script, shard.title, shard.minimum]);
-    return cases.filter(name => labels.some(label => label === name)).map(name => [name, shard.name]);
+    const cases = [...source.matchAll(/^  await t\.test\('([^']+)'/gm)].map(([, name]) => name);
+    return cases.filter(name => names.includes(name ?? '')).map(name => [name, shard.name]);
   });
-  assert.deepEqual(registrations, labels.map(label => [label, 'integration-postgres-a']));
+  assert.deepEqual(registrations, names.map(name => [name, 'integration-postgres-a-entry']));
 });
 
 void test('Trusted admission requires every authority case in exactly one PostgreSQL slot', () => {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
-    const file = scripts[shard.script]?.split(' ').at(-1);
-    assert.ok(file);
-    const source = readFileSync(new URL(file, root), 'utf8');
-    const registrations = source.match(/import \{ register(?:Publication|Recovery)Cases \} from '(\.\/[^']+)'/u);
-    const cases = registrations?.[1] ? readFileSync(new URL(registrations[1], new URL(file, root)), 'utf8') : source;
-    return [...cases.matchAll(/await t\.test\('(#(?:350|415|441|443|450|454)\/[^']+)'/g)]
-      .map(([, label]) => [label, shard.name]);
-  });
-  assert.deepEqual(registrations, Object.entries(authorityCases).flatMap(([slot, labels]) =>
-    labels.map(label => [label, `integration-postgres-${slot}`])));
-  for (const [slot, labels] of Object.entries(authorityCases)) {
-    const cases = slot === 'b-publication' ? [...labels, ...telegramBindingCases]
-      : slot === 'b-recovery' ? [...labels, diagnosticCase] : labels;
+  const requiredBySlot = {
+    'a-entry': authorityCases['a-entry'],
+    'b-publication': authorityCases['b-publication'],
+    'b-publication-reconcile': telegramBindingCases,
+    'b-recovery': [...authorityCases['b-recovery'], diagnosticCase],
+  };
+  assert.deepEqual(policy.roster.filter(gate => gate.kind === 'tap' && gate.slot.startsWith('integration-postgres-') && gate.requiredCases)
+    .map(gate => gate.slot), Object.keys(requiredBySlot).map(slot => `integration-postgres-${slot}`));
+  for (const [slot, cases] of Object.entries(requiredBySlot)) {
     const gate = policy.roster.find(entry => entry.slot === `integration-postgres-${slot}`);
     const shard = integrationShards.find(entry => entry.name === gate?.slot);
     assert.ok(gate?.kind === 'tap' && shard?.kind === 'postgres');
@@ -263,6 +265,10 @@ void test('Trusted admission requires every authority case in exactly one Postgr
       assert.equal(protectedCaseLabel(gate.slot, label), label);
       const changed = (replacement: string) => names.map(name => name === label ? replacement : name);
       assert.throws(() => requireObservation(observeSuite(gate, tap(changed('extra passing case'))), gate), /Suite observation/u);
+      const duplicate = [...names.slice(0, -1), label];
+      if (names.at(-1) !== label) {
+        assert.throws(() => requireObservation(observeSuite(gate, tap(duplicate)), gate), /Suite observation/u);
+      }
       assert.throws(() => observeSuite(gate, tap(changed(label + ' # SKIP'), 1)), /skipped/u);
     }
   }

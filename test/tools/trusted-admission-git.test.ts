@@ -245,12 +245,12 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write(policyPath, policyBytes);
   const proposed = snapshot('Proposed Temporal pilot slots', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 12);
+  assert.equal(shadow.policy.roster.length, 14);
   assert.equal(shadow.policy.roster.some(gate => pilotSlots.some(slot => slot === gate.slot)), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 15);
+  assert.equal(active.policy.roster.length, 17);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -360,7 +360,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 15);
+  assert.equal(inspected.policy.roster.length, 17);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -425,6 +425,39 @@ void test('#426 recovery requires a matching raise on each successive proposal',
     verify(proposed, unchanged);
     base = proposed;
   }
+});
+
+void test('#480 inspect selects the protected PostgreSQL split and denies a candidate minimum decrease', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const expected = [
+    ['integration-postgres-a-entry', 'test:it:a:entry', 12],
+    ['integration-postgres-a', 'test:it:a', 202],
+    ['integration-postgres-b-publication', 'test:it:b:publication', 11],
+    ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile', 9],
+  ] as const;
+  const base = snapshot('Protected PostgreSQL split');
+  const select = (target: string, candidate: string) => {
+    const { policy, evaluation } = inspect(dir, 'develop', target, candidate, target);
+    assert.equal(evaluation.rosterDigest, rosterDigest(policy.roster));
+    return policy.roster.flatMap(gate => gate.kind === 'tap' && expected.some(([slot]) => gate.slot === slot)
+      ? [[gate.slot, gate.script, gate.minimum]] : []);
+  };
+  write('src/runtime.ts', 'export const changed = true;\n');
+  const candidate = snapshot('Candidate after the split', base);
+  assert.deepEqual(select(base, candidate), expected);
+  for (const [slot] of expected) {
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate =>
+      gate.kind === 'tap' && gate.slot === slot ? { ...gate, minimum: gate.minimum - 1 } : gate) }));
+    assert.throws(() => select(base, snapshot('Lower minimum', candidate)), new RegExp(`Proposed ${slot} minimum`));
+  }
+  const old = protectedPolicy.roster.filter(gate => ![expected[0][0], expected[3][0]].some(slot => slot === gate.slot))
+    .map(gate => gate.kind === 'tap' && gate.slot === expected[1][0] ? { ...gate, minimum: 214 }
+      : gate.kind === 'tap' && gate.slot === expected[2][0] ? { ...gate, minimum: 20 } : gate);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: old }));
+  const oldBase = snapshot('Protected unsplit roster');
+  write(policyPath, policyBytes);
+  const splitProposal = snapshot('Propose PostgreSQL split', oldBase);
+  assert.throws(() => select(oldBase, splitProposal), /Proposed integration-postgres-a minimum must be at least 214/);
 });
 
 void test('#426 inspect rejects a lower recovery minimum before approval', t => {

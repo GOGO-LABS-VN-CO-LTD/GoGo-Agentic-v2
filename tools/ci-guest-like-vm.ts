@@ -4,7 +4,8 @@ import { captureGuestTapBuffer, guestResult, parseGuestFailure, runGuest } from 
 import type { GuestHost, GuestImage } from './trusted-admission/gate.ts';
 
 export const vmSlots = new Set<string>([
-  'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery',
+  'integration-postgres-a-entry', 'integration-postgres-a',
+  'integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery',
   'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
 ]);
 

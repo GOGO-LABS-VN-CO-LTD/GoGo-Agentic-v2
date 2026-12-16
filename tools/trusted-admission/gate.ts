@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { requirePostgresACases } from '../postgres-a-baseline.ts';
 import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
@@ -429,6 +430,12 @@ function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGue
     return { measuredSha: head, diagnostic };
   }
   const observation = guestResult(head, gate, status, text);
+  try {
+    requirePostgresACases(gate.slot, text, true);
+  } catch {
+    // Baseline diagnostics can include untrusted TAP labels.
+    throw new Error('PostgreSQL A TAP case multiset differs from the guest baseline');
+  }
   reportPilotDurations(gate, text);
   return { measuredSha: head, observation };
 }

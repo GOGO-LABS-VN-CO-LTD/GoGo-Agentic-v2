@@ -229,6 +229,41 @@ function runGateFixture(dir: string, destination: string, head: string, fixture:
   });
 }
 
+for (const [suffix, missing, duplicate] of [
+  ['a', 'F-02 PG same-scope extra destination Goal without intake appears in receipt',
+    'F-01 PG missing current plan preserves history and admission stays closed'],
+  ['a-entry', 'first attest', 'replay'],
+] as const) {
+  void test(`#480 protected guest requires the PostgreSQL ${suffix} case multiset`, t => {
+    const dir = scratch(t);
+    const head = 'a'.repeat(40);
+    const slot = `integration-postgres-${suffix}`;
+    const gate = gateFixtureInput(head, slot).request.roster.find(entry => entry.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    const baseline = new URL(`../../tools/postgres-a-baseline/${suffix}.tap`, import.meta.url);
+    const rows = readFileSync(baseline, 'utf8').trimEnd().split('\n');
+    const suiteEnd = rows.length - 1;
+    const children = rows.slice(0, suiteEnd);
+    const suiteStart = children.findLastIndex(line => line.startsWith('ok ')) + 1;
+    const directCases = children.slice(suiteStart).filter(line => line.startsWith('    ok ')).length;
+    const tap = [
+      ...children.slice(0, suiteStart), `# Subtest: ${gate.title}`, ...children.slice(suiteStart),
+      `    1..${directCases}`, rows[suiteEnd], `# tests ${rows.length}`, '# fail 0', '# skipped 0', '# todo 0',
+    ].join('\n');
+    for (const [name, log, valid] of [['baseline', tap, true], ['duplicate', tap.replace(missing, duplicate), false]] as const) {
+      const destination = join(dir, name);
+      const result = runGateFixture(dir, destination, head, { head, status: `admission-v1 ${head} 0\n`, tap: log }, 'fixture', slot);
+      assert.ifError(result.error);
+      assert.equal(result.status, valid ? 0 : 1, result.stderr);
+      assert.equal(existsSync(join(destination, 'manifest.json')), valid);
+      if (!valid) {
+        assert.match(result.stderr, /TAP case multiset differs/u);
+        assert.ok(!result.stderr.includes(missing) && !result.stderr.includes(duplicate));
+      }
+    }
+  });
+}
+
 void test('GOGO-82 a failing gate command appends a failure line and never the success receipt', t => {
   const fixture = guestFixture(t);
   installCommand(fixture.dir, 'npm', [

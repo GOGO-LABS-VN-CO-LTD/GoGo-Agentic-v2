@@ -167,7 +167,8 @@ function observeUnitTap(lines: string[], conditionalCases: readonly string[]) {
     }
     if (!record || Number(record[3]) !== ++scope.records) throw new Error(invalid);
     const label = record[4] ?? '';
-    const directive = /[ \t]+#[ \t]*(SKIP|TODO)(?:[ \t]|$)/i.exec(label);
+    // Only try the first character of each whitespace run.
+    const directive = /(?<![ \t])[ \t]+#[ \t]*(SKIP|TODO)(?:[ \t]|$)/i.exec(label);
     const outcome = directive?.[1]?.toUpperCase() === 'TODO' ? 'todo'
       : directive ? 'skipped' : record[2] === 'ok' ? 'pass' : 'fail';
     const name = label.slice(0, directive?.index ?? label.length).replaceAll('\\#', '#');

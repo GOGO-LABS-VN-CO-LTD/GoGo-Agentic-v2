@@ -109,6 +109,10 @@ void test('#489 F-01 rejects a unit TAP summary with no case records', () => {
   const gate = tapGate('integration-v2-unit-a');
   const unit = v2UnitShard(gate.slot)!;
   const flat = unitTap(unit);
+  const padded = flat.replace('ok 1 - case 1\n', `ok 1 - case${' '.repeat(65536)}1\n`);
+  const started = performance.now();
+  assert.deepEqual(observeSuite(gate, padded), observeSuite(gate, flat));
+  assert.ok(performance.now() - started < 1000, 'long TAP label must parse within one second');
   const nested = flat.replace('ok 1 - case 1\n', [
     '# Subtest: suite', '    ok 1 - case 1', '    1..1', 'ok 1 - suite',
     '  ---', "  type: 'suite'", '  ...', '',

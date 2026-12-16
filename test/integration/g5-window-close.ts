@@ -14,7 +14,8 @@ import { workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
-import { pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
+import { pilotBudgetDigest, PilotBudgetWindowSchema } from '../../src/reasoning/routes.ts';
+import { assertPilotBuilderBudget, pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
 import { identityResolver, readPilotSecret } from '../../tools/g5-pilot.ts';
 import { effectAuthority, evidence, hash, planAuthority, planningMetadata } from '../contracts/fixtures.ts';
 import { pilotArtifactSigner } from './g5-pilot.ts';
@@ -132,7 +133,8 @@ export function g5WindowCloseCase(t: TestContext, testCase: 'A-02' | 'A-03') {
         const taskPath = { ...path, taskId: 'task' };
         const template = planAuthority().plan;
         const tasks = [{ ...template.tasks[0]!, path: taskPath }];
-        const plan = PlanVersionSchema.parse({ ...template, path, tasks,
+        const rootWindow = PilotBudgetWindowSchema.parse((await run.snapshot()).window[0]);
+        const plan = PlanVersionSchema.parse({ ...template, path, tasks, budgetPolicyDigest: pilotBudgetDigest(rootWindow, 'pilot', 'pilot'),
           planning: planningMetadata({ requestedBy: template.requestedBy, tasks, evidence: template.evidence }) });
         const sample = effectAuthority({ ...planAuthority(), plan }, null);
         const attempt = 'blocked-execution';
@@ -190,6 +192,8 @@ export function g5WindowCloseCase(t: TestContext, testCase: 'A-02' | 'A-03') {
         const after = await run.snapshot();
         assert.equal(after.receipts.length, 1);
         assert.deepEqual(after.window, [{ ...settled.window[0], ends_at: new Date(closed.closedAt) }]);
+        await transactions.run(context, { purpose: 'command', action: 'read' },
+          sql => assertPilotBuilderBudget(sql, path, run.windowId, 'pilot'));
         assert.deepEqual(after.usage, settled.usage);
         assert.deepEqual(after.reservations, settled.reservations);
         return;

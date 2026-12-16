@@ -1650,6 +1650,9 @@ void test('#439 builder grant follows the plan budget for unbound and bound wind
   const issue = (center = costCenterId) => assertPilotBuilderBudget(sql, path, window.window_id, center);
   await issue();
   await assert.rejects(issue('unapproved-center'), /pilot_grant_cost_center/u);
+  rows = [{ ...root, ends_at: new Date('2026-12-11T00:05:00Z'), original_ends_at: window.ends_at }];
+  await issue();
+  await assert.rejects(issue('unapproved-center'), /pilot_grant_cost_center/u);
   const bound = { ...root, account_id: 'pilot', cost_center_id: costCenterId, generation: 0,
     authorized_cap_ref: historical_digest };
   rows = [bound];

@@ -44,9 +44,8 @@ import { WORKFLOW_TYPE } from '../src/temporal/workflows/protocol.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { pilotTelegramRoute } from '../src/entry/g5-pilot-custody.ts';
-import { pilotBriefEvidence, pilotProofAcceptance, readPilotBudgetWindows, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
+import { pilotBriefEvidence, pilotPlanBudgetDigest, pilotProofAcceptance, readPilotBudgetWindows, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
-import { pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
 import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 
@@ -74,7 +73,7 @@ export async function assertPilotBuilderBudget(sql: Sql, path: PlanPath, rootWin
   const rows = await readPilotBudgetWindows(sql, path, rootWindow, billingAccountId);
   const [latest] = rows;
   const approved = latest?.historical_digest;
-  const matches = rows.filter(row => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), billingAccountId, costCenterId) === approved);
+  const matches = rows.filter(row => pilotPlanBudgetDigest(row, billingAccountId, costCenterId) === approved);
   const [original] = matches;
   requirePilot(approved && original && matches.length === 1, 'pilot_grant_cost_center');
   requirePilot(original.account_id == null || (original.account_id === billingAccountId

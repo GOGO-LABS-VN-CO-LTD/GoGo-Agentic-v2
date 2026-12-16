@@ -32,14 +32,24 @@ void test('CI builds its integration matrix from the shard registry', async t =>
 
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const output = join(directory, 'github-output');
   const script = join(import.meta.dirname, '../../tools/ci-shards.ts');
-  const result = spawnSync(process.execPath, [script], {
-    encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output },
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(output, 'utf8'), `integration_matrix=${JSON.stringify({ include: integrationShards })}\n`);
+  for (const [runner, expected] of [['', 'ubuntu-24.04'], ['blacksmith-4vcpu-ubuntu-2604', 'blacksmith-4vcpu-ubuntu-2604']] as const) {
+    const output = join(directory, expected);
+    const result = spawnSync(process.execPath, [script], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, INTEGRATION_RUNNER: runner },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const emitted = await readFile(output, 'utf8');
+    assert.match(emitted, /^integration_matrix=.+\n$/);
+    const matrix = JSON.parse(emitted.slice('integration_matrix='.length)) as { include: Array<{ name: string; runner: string }> };
+    for (const shard of matrix.include) assert.equal(shard.runner, expected, shard.name);
+    assert.deepEqual(matrix.include, integrationShards.map(shard => ({ ...shard, runner: expected })));
+  }
+
+  const { jobs } = parse(workflow) as { jobs: Record<string, { 'runs-on': string }> };
+  const matrixStep = jobSteps(workflow, 'scope').find(step => step.id === 'matrix');
+  assert.equal(matrixStep?.env?.INTEGRATION_RUNNER, jobs['integration-suite-linux']?.['runs-on']);
 });
 
 type WorkflowStep = { name?: string; id?: string; uses?: string; if?: string; env?: Record<string, string>; run?: string; 'continue-on-error'?: boolean };

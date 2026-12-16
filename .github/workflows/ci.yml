@@ -78,7 +78,7 @@ jobs:
       contains(fromJSON(toJSON(github.event.pull_request.labels.*.name)), 'ci:integration'))) &&
       (github.base_ref == 'develop' || (github.event.action != 'ready_for_review' && github.event.action != 'converted_to_draft')))) &&
       (needs.admitted-tree.result != 'success' || needs.admitted-tree.outputs.skip != 'true') }}
-    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
+    runs-on: &integration_runner ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -117,6 +117,8 @@ jobs:
       - name: Load integration shards
         id: matrix
         if: steps.classify.outputs.integration != 'false'
+        env:
+          INTEGRATION_RUNNER: *integration_runner
         run: node tools/ci-shards.ts
 
   # On pull_request the PR supplies this workflow YAML, including receipt wiring.
@@ -235,7 +237,7 @@ jobs:
     needs: [scope, receipts]
     if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration_matrix != '' }}
     # A failed scope or missing matrix skips the shards and fails the aggregate.
-    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
+    runs-on: *integration_runner
     timeout-minutes: 20
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

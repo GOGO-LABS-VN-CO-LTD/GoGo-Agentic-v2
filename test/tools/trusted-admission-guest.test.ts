@@ -5,7 +5,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { failureReceiptSchema, guestFailureSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
 import { critiqueSlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
@@ -294,6 +294,30 @@ function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
 }
 
+void test('#480 canonical decisions retain pre-split PostgreSQL failure labels', () => {
+  for (const [slot, file, name, currentSlot, currentFile] of [
+    ['integration-postgres-a', 'postgres.test.ts', '#415/A-01 dispatched pilot turns keep their slot',
+      'integration-postgres-a-entry', 'postgres-a-entry.test.ts'],
+    [pgSlot, 'postgres-g5-publication.ts', '#351 G5 CLI Telegram binding and concurrent run conflict',
+      'integration-postgres-b-publication-reconcile', 'postgres-g5-publication.ts'],
+  ]) {
+    const failure = {
+      executor: { runId: 12, attempt: 1 }, checkRunId: 34,
+      diagnostic: { slot, file, name, step: 'gate', exit: 1, ordinal: 1,
+        failureType: 'testCodeFailure', pass: 0, fail: 1, skip: 0, tapBytes: 100 },
+    };
+    assert.deepEqual(guestFailureSchema.parse(failure), failure);
+    const receipt = {
+      ...failure, schemaVersion, requestArtifact: { runId: 10, attempt: 1, artifactId: 56, contentDigest: 'a'.repeat(64) },
+      nonce: 'b'.repeat(64), measuredSha: 'c'.repeat(40),
+    };
+    assert.equal(failureReceiptSchema.safeParse(receipt).success, false);
+    assert.equal(failureReceiptSchema.safeParse({
+      ...receipt, diagnostic: { ...receipt.diagnostic, slot: currentSlot, file: currentFile },
+    }).success, true);
+  }
+});
+
 void test('#409 failure receipts expose PostgreSQL case and file labels only in their assigned slot', t => {
   const admissionSlot = 'integration-postgres-c';
   const admissionTitle = 'PostgreSQL G5 ordered pilot admission';
@@ -304,7 +328,16 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const recoveryTitle = 'PostgreSQL G5 recovery';
   const recoveryFile = 'postgres-g5-recovery.ts';
   const recoveryCase = '#384 G5 lost push acknowledgement runs only the pending pull';
+  const entryFile = 'postgres-a-entry.test.ts';
+  const entryCase = '#415/A-01 dispatched pilot turns keep their slot';
+  const reconcileFile = 'postgres-g5-publication.ts';
+  const reconcileCase = '#351 G5 CLI Telegram binding and concurrent run conflict';
   for (const [slot, title, file, name, expectedFile, expectedName] of [
+    ['integration-postgres-a-entry', 'PostgreSQL + pgvector admission entry', entryFile, entryCase, entryFile, entryCase],
+    ['integration-postgres-a', 'PostgreSQL + pgvector persistence and restore', entryFile, entryCase, 'unknown', 'unknown'],
+    ['integration-postgres-b-publication-reconcile', 'PostgreSQL G5 publication reconciliation',
+      reconcileFile, reconcileCase, reconcileFile, reconcileCase],
+    [pgSlot, pgTitle, reconcileFile, reconcileCase, reconcileFile, 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
     [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],

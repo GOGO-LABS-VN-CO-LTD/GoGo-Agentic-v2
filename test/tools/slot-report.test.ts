@@ -63,12 +63,14 @@ void test('#426 a lost or failing case is a problem, not a lower minimum', () =>
   assert.ok(slotReport(gate, 'TAP version 13\n').problems.some(problem => /not found/u.test(problem)));
 });
 
-void test('#426 required case lists are counted exactly once', () => {
-  const gate = policy.roster.find((entry): entry is Gate => entry.kind === 'tap' && (entry.requiredCases?.length ?? 0) > 0);
-  assert.ok(gate, 'roster has a slot with requiredCases');
-  const names = casesFor(gate, gate.minimum);
-  const duplicated = slotReport(gate, suiteTap(gate, [...names, gate.requiredCases![0]!]));
-  assert.ok(duplicated.problems.some(problem => problem.includes(`required case missing or duplicated: ${gate.requiredCases![0]}`)));
+void test('#426 required case lists are counted exactly once in both new PostgreSQL slots', () => {
+  for (const slot of ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile']) {
+    const gate = tapGate(slot);
+    const names = casesFor(gate, gate.minimum);
+    const duplicated = slotReport(gate, suiteTap(gate, [...names.slice(0, -1), names[0]!]));
+    assert.equal(duplicated.observed, gate.minimum);
+    assert.ok(duplicated.problems.includes(`required case missing or duplicated: ${names[0]}`), slot);
+  }
 });
 
 void test('#426 a pilot slot reports unprotected top-level cases as protected-list edits', () => {

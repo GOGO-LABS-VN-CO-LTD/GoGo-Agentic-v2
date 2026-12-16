@@ -98,7 +98,8 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 
 void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
-    'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
     'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
@@ -413,6 +414,22 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   ];
   const useRegistry = (registry: typeof protectedShards) => fullGate.replace(
     "import { integrationShards } from './tools/ci-shards.ts';", `const integrationShards = ${JSON.stringify(registry)};`);
+  await t.test('#480 requires both PostgreSQL companions with the previous and current protected registries', () => {
+    const companions = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
+    const beforeSplit = useRegistry(integrationShards.filter(({ name }) => !companions.includes(name)));
+    for (const gate of [beforeSplit, fullGate]) {
+      pass(run(gate, [firstRun]));
+      for (const slot of companions) {
+        const matrix = { include: integrationShards.filter(({ name }) => name !== slot) };
+        fail(run(gate, [firstRun.filter(job => job.name !== slot)], { matrix }),
+          new RegExp(`Missing integration shards: ${slot}`));
+        const wrongGate = { name: slot, gate: 'Different gate' };
+        fail(run(gate, [firstRun.map(job => job.name === slot ? shardJob(wrongGate) : job)], {
+          matrix: { include: integrationShards.map(shard => shard.name === slot ? wrongGate : shard) },
+        }), new RegExp(`Missing successful gate for ${slot}`));
+      }
+    }
+  });
   await t.test('#458 checks the new pilot job against the protected gate on the transition PR', () => {
     const previous = integrationShards.filter(shard => shard.name !== transitionCloseSlot);
     const base = useRegistry(previous);

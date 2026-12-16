@@ -31,8 +31,10 @@ jobs:
       matrix:
         group:
           - containers
+          - integration-postgres-a-entry
           - integration-postgres-a
           - integration-postgres-b-publication
+          - integration-postgres-b-publication-reconcile
           - integration-postgres-b-recovery
           - integration-postgres-c
           - integration-launcher
@@ -108,6 +110,12 @@ jobs:
                 integration-postgres-b-recovery|integration-temporal-pilot-*) exit 0 ;;
               esac
             fi
+            case "$group" in
+              integration-postgres-a-entry|integration-postgres-b-publication-reconcile)
+                # An older protected roster still owns the unsplit gate.
+                grep -Fq "\"$group\"" protected/tools/trusted-admission/policy.json || exit 0
+                ;;
+            esac
             if [[ "$group" == integration-temporal-pilot-transition-close ]] &&
                ! grep -Fq '"integration-temporal-pilot-transition-close"' protected/tools/trusted-admission/policy.json; then
               exit 0

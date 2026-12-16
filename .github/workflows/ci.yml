@@ -478,6 +478,10 @@ jobs:
               for (const slot of replacements) expected.set(slot, gate);
             }
           };
+          const postgresCompanions = [
+            ['integration-postgres-a', 'integration-postgres-a-entry'],
+            ['integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile'],
+          ];
           const postgresB = 'integration-postgres-b';
           const postgresSplit = ['integration-postgres-b-publication', 'integration-postgres-b-recovery'];
           const postgresSlots = ['integration-postgres-a', 'integration-postgres-c',
@@ -485,7 +489,8 @@ jobs:
               ? postgresSplit : [postgresB])];
           const legacyPostgresGate = expected.has('integration-postgres');
           if (matrixNames.has('integration-postgres')) {
-            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit].some(slot => matrixNames.has(slot))) {
+            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit,
+              ...postgresCompanions.map(([, companion]) => companion)].some(slot => matrixNames.has(slot))) {
               throw new Error('Unexpected legacy PostgreSQL shard');
             }
           } else {
@@ -497,6 +502,14 @@ jobs:
             }
             replaceShard('integration-postgres', postgresSlots);
             replaceShard(postgresB, postgresSplit);
+            // Require each new companion while the protected checkout still has the old roster.
+            for (const [previous, companion] of postgresCompanions) {
+              const gate = expected.get(previous);
+              if (!gate) throw new Error(`Missing protected PostgreSQL gate: ${previous}`);
+              const missing = [previous, companion].filter(slot => !matrixNames.has(slot));
+              if (missing.length) throw new Error(`Missing integration shards: ${missing.join(', ')}`);
+              expected.set(companion, gate);
+            }
           }
           replaceShard('integration-temporal-pilot',
             ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);

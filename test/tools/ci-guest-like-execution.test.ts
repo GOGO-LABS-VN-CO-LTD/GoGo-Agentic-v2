@@ -13,7 +13,9 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
-const guestSlots = ['integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'];
+const guestSlots = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+  'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
+  'integration-launcher', 'integration-g5-stop'];
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
@@ -268,7 +270,7 @@ if (g5) {
 }
 assert.equal(existsSync('seed/telegram-process-trace'), script === 'test:it:a');
 const postgresA = gate.slot === 'integration-postgres-a';
-if (postgresA && scenario === 'disk-changed') {
+if (gate.slot === 'integration-postgres-a-entry' && scenario === 'disk-changed') {
   chmodSync('guest.qcow2', 0o600);
   writeFileSync('guest.qcow2', 'changed between boots');
   chmodSync('guest.qcow2', 0o400);
@@ -425,8 +427,8 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
     const shared = run('runner-reuse', '', 'true');
     assert.equal(shared.status, 1);
-    assert.match(shared.stdout, /^integration-postgres-a PASS$/m);
-    assert.match(shared.stderr, /integration-postgres-b-publication.*stderr=second QEMU exited during startup/);
+    assert.match(shared.stdout, /^integration-postgres-a-entry PASS$/m);
+    assert.match(shared.stderr, /integration-postgres-a.*stderr=second QEMU exited during startup/);
     const independent = run('runner-reuse', '', 'true', 'integration-postgres-b-publication');
     assert.equal(independent.status, 0, independent.stderr);
     assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-postgres-b-publication']);
@@ -451,20 +453,22 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full fifteen-slot TA roster with six pinned offline VM callers', () => {
+  await t.test('guest-like runs the full seventeen-slot TA roster with eight pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 15);
+    assert.equal(roster.length, 17);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
     assert.deepEqual([...result.stdout.matchAll(/^\[(integration-\S+)\] # script (\S+)$/gm)]
       .map(([, slot, script]) => [slot, script]), [
+      ['integration-postgres-a-entry', 'test:it:a:entry'],
       ['integration-postgres-a', 'test:it:a'],
       ['integration-postgres-b-publication', 'test:it:b:publication'],
+      ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile'],
       ['integration-postgres-b-recovery', 'test:it:b:recovery'],
       ['integration-postgres-c', 'test:it:c'],
       ['integration-launcher', 'test:launcher:it'],
@@ -476,7 +480,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 15\/15 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 17\/17 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -558,11 +562,12 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   await t.test('changing the shared qcow2 after one boot blocks the remaining boots', () => {
     const result = run('disk-changed', '', 'true');
     assert.equal(result.status, 1, result.stderr);
-    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres-a', ...guestSlots.slice(1).map(() => 'sha256')]);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres-a-entry',
+      ...guestSlots.slice(1).map(() => 'sha256')]);
     assert.deepEqual([...result.stderr.matchAll(/^(\S+) BLOCKED: Admission guest image digest mismatch$/gm)]
       .map(([, slot]) => slot), guestSlots.slice(1));
     assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
-      ['v2', 'integration-postgres-a', ...daemonSlots]);
+      ['v2', 'integration-postgres-a-entry', ...daemonSlots]);
     assert.deepEqual(readdirSync(temp), []);
   });
   for (const [scenario, slot, diagnostic] of [

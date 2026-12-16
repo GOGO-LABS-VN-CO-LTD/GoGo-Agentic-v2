@@ -159,10 +159,21 @@ const maxBuffer = 64 * 1024 * 1024;
 const gitEnv = {
   ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0',
 };
+export const proofHistoryLimit = 128;
+
+function proofHistory(git: ReadGit, before: string, tip: string): string[][] | null {
+  if (before === tip) return [];
+  git(['merge-base', '--is-ancestor', before, tip]);
+  const commits = git(['rev-list', '--parents', `--max-count=${proofHistoryLimit + 1}`, `${before}..${tip}`])
+    .toString().trimEnd().split('\n').map(line => line.split(' ').map(value => sha.parse(value)));
+  // A shallow boundary above the common ancestor has no visible parents.
+  return commits.length > proofHistoryLimit || commits.some(([, parent]) => !parent) ? null : commits;
+}
 
 /** The caller resolves the protected target tip and trusted control revision before inspecting Git objects. */
 export function inspect(
   directory: string, targetName: unknown, base: unknown, candidate: unknown, control: unknown,
+  boundedPushHistory = false,
 ): { evaluation: Evaluation; policy: Policy; changedPaths: string[]; policyPaths: string[] } {
   if (!isAbsolute(directory)) throw new Error('Expected an absolute path to the trusted Git repository');
   const baseSha = sha.parse(base);
@@ -173,7 +184,8 @@ export function inspect(
   const git = (args: string[], input?: string) =>
     execFileSync('git', args, { cwd: directory, env: gitEnv, maxBuffer, input, stdio: ['pipe', 'pipe', 'pipe'] });
 
-  if (git(['rev-parse', '--is-shallow-repository']).toString() !== 'false\n') {
+  const shallow = git(['rev-parse', '--is-shallow-repository']).toString() !== 'false\n';
+  if (shallow && !boundedPushHistory) {
     throw new Error('A shallow Git repository cannot prove a unique merge base');
   }
   for (const commit of new Set([baseSha, candidateSha, policySha])) {
@@ -182,6 +194,9 @@ export function inspect(
   const mergeBases = git(['merge-base', '--all', baseSha, candidateSha]).toString().trimEnd().split('\n');
   if (mergeBases.length !== 1) throw new Error('Expected a unique merge base');
   const mergeBaseSha = sha.parse(mergeBases[0]);
+  if (shallow && (!proofHistory(git, mergeBaseSha, baseSha) || !proofHistory(git, mergeBaseSha, candidateSha))) {
+    throw new Error('Proof history exceeds the limit or is incomplete');
+  }
   const trees = new Map<string, Tree>();
   for (const commit of new Set([mergeBaseSha, baseSha, candidateSha, policySha])) {
     trees.set(commit, parseTree(git(['ls-tree', '-r', '-z', '--full-tree', commit])));
@@ -242,8 +257,12 @@ const proofDocuments = new Set([
 ]);
 
 /** Prove every commit since the signed base left the PR paths and evaluation inputs unchanged. */
-export function unchangedProofInputs(directory: string, original: Evaluation, base: string, develop: string): boolean {
-  const { evaluation, changedPaths } = inspect(directory, original.target, original.baseSha, original.candidateSha, original.policySha);
+export function unchangedProofInputs(
+  directory: string, original: Evaluation, base: string, develop: string, fromMergeBase = false,
+): boolean {
+  const { evaluation, changedPaths } = inspect(
+    directory, original.target, original.baseSha, original.candidateSha, original.policySha, fromMergeBase,
+  );
   if (Object.entries(evaluation).some(([key, value]) => original[key as keyof Evaluation] !== value)) return false;
 
   const git = (args: string[], input?: string) =>
@@ -259,17 +278,14 @@ export function unchangedProofInputs(directory: string, original: Evaluation, ba
     return entries;
   };
   const checkedEdges = new Set<string>();
-  for (const [before, tip] of [[original.baseSha, base], [original.policySha, develop]] as const) {
-    if (before === tip) continue;
-    git(['merge-base', '--is-ancestor', before, tip]);
-    // Bound work in the single writer. A history beyond this budget cannot prove a keep.
-    const limit = 128;
-    const commits = git(['rev-list', '--parents', `--max-count=${limit + 1}`, `${before}..${tip}`]).toString().trimEnd().split('\n');
-    if (commits.length > limit) return false;
-    for (const line of commits) {
+  const ranges = [[original.baseSha, base], [original.policySha, develop]] as const;
+  if (fromMergeBase && !proofHistory(git, original.mergeBaseSha, original.candidateSha)) return false;
+  for (const [before, tip] of fromMergeBase ? [...ranges, [original.mergeBaseSha, base] as const] : ranges) {
+    const commits = proofHistory(git, before, tip);
+    if (!commits) return false;
+    for (const [commit, parent] of commits) {
       // Walk all reachable commits, including merged branches. Compare a merge to its first
       // parent so changes already on the protected branch do not count as new merge inputs.
-      const [commit, parent] = line.split(' ').map(value => sha.parse(value));
       if (!commit || !parent) return false;
       const edge = `${parent}..${commit}`;
       if (checkedEdges.has(edge)) continue;
@@ -277,7 +293,7 @@ export function unchangedProofInputs(directory: string, original: Evaluation, ba
       if (changes.some(({ path }) => prPaths.has(path) || isPolicyPath(path))) return false;
       // An empty roster has no slot inputs beyond the signed evaluation.
       if (original.scope !== 'none' && (changes.some(({ path }) => proofDocuments.has(path) || distPath.test(path) ||
-          !/^(?:(?:docs|dev)\/.+|[^/.][^/]*)\.md$/.test(path)) || !allPlainMarkdown(changes, git, true))) return false;
+          path.endsWith('/.md') || !/^(?:(?:docs|dev)\/.+|[^/.][^/]*)\.md$/.test(path)) || !allPlainMarkdown(changes, git, true))) return false;
       checkedEdges.add(edge);
     }
   }

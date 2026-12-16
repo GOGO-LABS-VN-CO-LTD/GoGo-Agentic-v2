@@ -668,7 +668,7 @@ const registryRecoveryCuts = {
   'recovery/091': { names: recovery091Migrations, manifest: recovery091Manifest, failure: 'recovery_091' },
   'recovery/092': { names: recovery092Migrations, manifest: recovery092Manifest, failure: 'recovery_092' },
   'recovery/093': { names: migrations, manifest: new Map([...recovery092Manifest,
-    ['0093_g3_window_close.sql', '8ad54bf8f29b82f68f8eb61009055097a4f877efc1d480341a35798bac8ddf9c']]), failure: 'recovery_093' },
+    ['0093_g3_window_close.sql', 'd6df587815ceffbda7cf9c204b0a5f1ae1dcedc8a4cb8ccfaee345a77440bcc6']]), failure: 'recovery_093' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

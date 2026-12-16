@@ -196,6 +196,13 @@ export function g5WindowCloseCase(t: TestContext, testCase: 'A-02' | 'A-03') {
       }
 
       const run = await startRun('pilot-reserve-first');
+      const { rows: [privileges] } = await query(`SELECT
+        has_function_privilege('v2_provision',p.oid,'EXECUTE') AS provision,
+        has_function_privilege('v2_app',p.oid,'EXECUTE') AS app,
+        has_function_privilege('g5_check_ingest',p.oid,'EXECUTE') AS verification
+        FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+        WHERE n.nspname='v2' AND p.proname='close_g3_window'`);
+      assert.deepEqual(privileges, { provision: false, app: false, verification: true });
       const proof = JSON.parse(await readFile(run.proof, 'utf8')) as { signature: string };
       const forged = await files.file('tampered-window.json', JSON.stringify({ ...proof,
         claims: { ...run.claims, evidence: { ...evidence, evidenceId: 'other-evidence' } } }));

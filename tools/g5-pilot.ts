@@ -323,15 +323,18 @@ async function bindPlanningWindow(sql: Sql, environmentId: string, scope: string
   let previous = chain.find(row => row.window_id === predecessorWindowId);
   if (!previous) {
     requireCheck(chain.length === 0 && [rootWindow, 'g5-pilot'].includes(predecessorWindowId), 'planning_window_predecessor');
-    const { rows: [stored] } = await sql.query(`SELECT window_id,starts_at,ends_at,lane,max_calls,openrouter_cap_micros
-      FROM v2.reasoning_windows WHERE (scope_id,window_id,lane)=($1,$2,'g3')`, [scope, predecessorWindowId]);
+    const { rows: [stored] } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.lane,w.max_calls,w.openrouter_cap_micros,
+      coalesce(c.original_ends_at,w.ends_at) AS approved_ends_at
+      FROM v2.reasoning_windows w LEFT JOIN v2.g3_window_close_receipts c USING (scope_id,window_id)
+      WHERE (w.scope_id,w.window_id,w.lane)=($1,$2,'g3')`, [scope, predecessorWindowId]);
     if (predecessorWindowId === 'g5-pilot') {
       const { rows: [legacy] } = await sql.query('SELECT v2.owns_legacy_pilot_window($1,$2,$3) AS allowed',
         [scope, goalId, accountId]);
       requireCheck(legacy?.allowed === true, 'planning_window_run_binding');
     }
     const historical = PilotBudgetWindowSchema.safeParse(stored).data;
-    requireCheck(historical && pilotBudgetDigest(historical, accountId, costCenterId) === budgetLimitRef,
+    requireCheck(historical && pilotBudgetDigest({ ...historical, ends_at: z.date().parse(stored?.approved_ends_at) },
+      accountId, costCenterId) === budgetLimitRef,
       'planning_window_cap');
     previous = { ...historical, generation: 0, cap_micros: historical.openrouter_cap_micros,
       account_id: accountId, cost_center_id: costCenterId, authorized_cap_ref: budgetLimitRef };

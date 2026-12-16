@@ -11,21 +11,28 @@ CREATE TABLE v2.g3_window_close_receipts (
 ALTER TABLE v2.g3_window_close_receipts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v2.g3_window_close_receipts FORCE ROW LEVEL SECURITY;
 CREATE POLICY g3_window_close_receipt_read ON v2.g3_window_close_receipts FOR SELECT TO v2_owner
-  USING (session_user='g5_provision');
+  USING (session_user='g5_check_ingest');
 CREATE POLICY g3_window_close_receipt_insert ON v2.g3_window_close_receipts FOR INSERT TO v2_owner
-  WITH CHECK (session_user='g5_provision');
+  WITH CHECK (session_user='g5_check_ingest');
+CREATE POLICY g3_window_close_original_terms ON v2.g3_window_close_receipts FOR SELECT TO v2_provision
+  USING (true);
+GRANT SELECT (scope_id,window_id,original_ends_at) ON v2.g3_window_close_receipts TO v2_provision;
 
 CREATE POLICY g3_window_close_read ON v2.reasoning_windows FOR SELECT TO v2_owner
-  USING (session_user='g5_provision' AND lane='g3');
+  USING (session_user='g5_check_ingest' AND lane='g3');
 CREATE POLICY g3_window_close_update ON v2.reasoning_windows FOR UPDATE TO v2_owner
-  USING (session_user='g5_provision' AND lane='g3')
-  WITH CHECK (session_user='g5_provision' AND lane='g3');
-CREATE POLICY g3_window_close_owner_key_read ON v2.g5_owner_key_pin FOR SELECT TO v2_owner
-  USING (session_user='g5_provision');
+  USING (session_user='g5_check_ingest' AND lane='g3')
+  WITH CHECK (session_user='g5_check_ingest' AND lane='g3');
+CREATE POLICY g3_window_close_goal_read ON v2.goals FOR SELECT TO v2_owner
+  USING (session_user='g5_check_ingest');
+CREATE POLICY g3_window_close_head_read ON v2.goal_heads FOR SELECT TO v2_owner
+  USING (session_user='g5_check_ingest');
+CREATE POLICY g3_window_close_lease_read ON v2.leases FOR SELECT TO v2_owner
+  USING (session_user='g5_check_ingest');
 CREATE POLICY g3_window_close_execution_read ON v2.executions FOR SELECT TO v2_owner
-  USING (session_user='g5_provision');
+  USING (session_user='g5_check_ingest');
 CREATE POLICY g3_window_close_request_read ON v2.request_bindings FOR SELECT TO v2_owner
-  USING (session_user='g5_provision' AND request_namespace='g5-pilot');
+  USING (session_user='g5_check_ingest' AND request_namespace='g5-pilot');
 
 -- Share the Goal lock (the second lock in lock_budget) with reservations.
 -- Close needs no account lock because it neither reads account totals nor changes caps.
@@ -45,6 +52,7 @@ CREATE TRIGGER g3_window_close_lease_fence BEFORE INSERT OR UPDATE OF scope_id,g
   FOR EACH ROW WHEN (NEW.state IN ('held','stop_unconfirmed'))
   EXECUTE FUNCTION v2.lock_g3_goal_work();
 
+-- The isolated verification login attests that the CLI checked the pinned Owner signature.
 CREATE FUNCTION v2.close_g3_window(p_claims jsonb, p_digest v2.digest, p_scope text, p_root v2.id,
   p_workflow v2.digest, p_logical_run v2.id, p_key v2.digest, p_epoch bigint, p_external v2.digest, p_watermark text, p_head text)
 RETURNS jsonb
@@ -62,7 +70,7 @@ DECLARE
   saved v2.g3_window_close_receipts%ROWTYPE;
   now_at timestamptz;
 BEGIN
-  IF session_user <> 'g5_provision' OR current_setting('transaction_isolation') <> 'read committed'
+  IF session_user <> 'g5_check_ingest' OR current_setting('transaction_isolation') <> 'read committed'
     OR p_claims->>'action' IS DISTINCT FROM 'close-window'
     OR v2.json_scope(p_claims->'scope') IS DISTINCT FROM p_scope
     OR v2.lock_open_gate(p_watermark,p_head) IS NOT TRUE THEN
@@ -139,4 +147,10 @@ BEGIN
     'scopeId',saved.scope_id,'proofDigest',saved.proof_digest,'originalEndsAt',saved.original_ends_at,'closedAt',saved.closed_at));
 END $$;
 REVOKE ALL ON FUNCTION v2.close_g3_window(jsonb,v2.digest,text,v2.id,v2.digest,v2.id,v2.digest,bigint,v2.digest,text,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.close_g3_window(jsonb,v2.digest,text,v2.id,v2.digest,v2.id,v2.digest,bigint,v2.digest,text,text) TO v2_provision;
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='g5_check_ingest') THEN
+    GRANT EXECUTE ON FUNCTION v2.close_g3_window(
+      jsonb,v2.digest,text,v2.id,v2.digest,v2.id,v2.digest,bigint,v2.digest,text,text) TO g5_check_ingest;
+  END IF;
+END $$;

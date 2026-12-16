@@ -29,12 +29,11 @@ export async function closePilotWindow(config: PilotConfig, host: Host, windowId
     withConnection(host.observer, sql => readG5OwnerKey(sql, config.environmentId)));
   requirePilot(verify(null, g3WindowCloseBytes(claims), key, Buffer.from(proof.signature, 'base64url')), 'window_close_signature');
   const { context } = await host.resolve('owner');
-  const provision = host.provision;
-  requirePilot(provision, 'window_close_provision');
+  const verification = host.verification?.bind(host);
+  requirePilot(verification, 'window_close_verification');
   const head = await host.journal.head();
   const workflow = workflowKey(config.environmentId, path);
-  return permitted('window_close', async () => withConnection(await provision(), client => transaction(client, async sql => {
-    await sql.query('SET LOCAL ROLE v2_provision');
+  return permitted('window_close', async () => withConnection(await verification(), client => transaction(client, async sql => {
     const { rows: [row] } = await sql.query(
       'SELECT v2.close_g3_window($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
       [claims, canonicalDigest(proof), scopeKey(config.scope), rootWindow, workflow, opaqueWorkflowId(workflow),

@@ -111,6 +111,11 @@ BEGIN
         v2.control_grant(text,text,bigint,bigint,text,text,text,text,text,text,text,text,text,text,text) TO g5_check_ingest;
       GRANT SELECT (singleton,environment_id,spki_digest,spki) ON v2.g5_owner_key_pin TO g5_check_ingest;
     END IF;
+    IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='v2' AND p.proname='close_g3_window') THEN
+      GRANT EXECUTE ON FUNCTION v2.close_g3_window(
+        jsonb,v2.digest,text,v2.id,v2.digest,v2.id,v2.digest,bigint,v2.digest,text,text) TO g5_check_ingest;
+    END IF;
   END IF;
   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
   GRANT CREATE ON SCHEMA public TO v2_owner;

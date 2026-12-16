@@ -153,6 +153,10 @@ export function g5WindowCloseCase(t: TestContext, testCase: 'A-02' | 'A-03') {
           let denial: Promise<void> | undefined;
           await withConnection(writer, client => transaction(client, async sql => {
             await write(sql);
+            // A second claim writer can reach binding while close must wait for this writer.
+            assert.deepEqual((await query(
+              "SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1 || '/' || $2, 38002)) AS admitted", keys,
+            )).rows, [{ admitted: true }]);
             denial = assert.rejects(run.close(), reason);
             void denial.catch(() => {});
             await waitForFence('close_g3_window');

@@ -1,0 +1,50 @@
+ok 1 - PostgreSQL container builder receives 1 vCPU and 1 GiB
+ok 2 - \#391 RootlessKit publishes PostgreSQL outside the client port range
+ok 3 - \#270 Goal release protects the compiled binding and reports private diagnostics
+ok 4 - \#270 Goal executable requires host binding and explicit scope
+    ok 1 - Astra F-01 commission rolls back when Owner and attempt issuer share an SPKI
+    ok 2 - worker issuer survives commission retry and rejects replacement or private material
+    ok 3 - Fable F-02 doctor and commission reject another key for the same Owner
+    ok 4 - Fable F-03 runtime doctor may read the gate but cannot modify it or start restore
+    ok 5 - Owner pin catalog and RLS expose SELECT only to the control and doctor logins
+    ok 6 - F-01 failed commission preserves revoked app, control and check ingest CONNECT
+    ok 7 - F-03 rejected replacement pin leaves new Owner unbound
+    ok 8 - F-02 commission replays a signed suffix before reopening a closed gate
+ok 13 - \#244 PG17 blank runtime commission and read-only doctor
+            ok 1 - first attest
+            ok 2 - replay
+        ok 1 - attest rejects an unpinned issuer before signing or replay
+        ok 2 - public execution denies an unpinned worker proof before launch
+    ok 1 - \#246 export, attest, execution entry, replay, receipt and reconciliation
+ok 19 - \#288 G5 publication via worker entry and Owner CLI: push
+            ok 1 - first attest
+            ok 2 - replay
+        ok 1 - attest rejects an unpinned issuer before signing or replay
+        ok 2 - public execution denies an unpinned worker proof before launch
+    ok 1 - \#246 export, attest, execution entry, replay, receipt and reconciliation
+ok 25 - \#288 G5 publication via worker entry and Owner CLI: pull
+            ok 1 - first attest
+            ok 2 - replay
+        ok 1 - attest rejects an unpinned issuer before signing or replay
+        ok 2 - public execution denies an unpinned worker proof before launch
+    ok 1 - \#246 export, attest, execution entry, replay, receipt and reconciliation
+ok 31 - \#288 G5 publication via worker entry and Owner CLI: cancel-during-pull
+            ok 1 - first attest
+            ok 2 - replay
+        ok 1 - attest rejects an unpinned issuer before signing or replay
+        ok 2 - public execution denies an unpinned worker proof before launch
+    ok 1 - \#246 export, attest, execution entry, replay, receipt and reconciliation
+ok 37 - \#288 G5 publication via worker entry and Owner CLI: revoke-during-pull
+    ok 1 - D2b-2 ingress mTLS Unix socket and IPv4 OpenAPI
+    ok 2 - \#415/A-01 dispatched pilot turns keep their slot
+    ok 3 - \#415/A-04 authenticated pre-start readback controls critic retirement
+    ok 4 - \#441/A-03 transition receipt writes require the pilot provision login
+    ok 5 - \#350/A-01 Telegram checkpoint baseline requires the pilot provision login
+    ok 6 - \#450/A-02 pre-plan close SQL requires the pilot control login
+    ok 7 - \#454/A-01 caller grant receipts require the pilot provision login
+    ok 8 - \#454/A-02 create predecessor migration preserves historical caller receipts
+    ok 9 - \#376 explicit request identity and legacy migration through Goal CLI
+    ok 10 - \#378 verifiable pilot run checkpoints through Goal CLI
+    ok 11 - \#381 pilot checkpoint keeps legacy turn refs through attempt migration
+    ok 12 - \#383 pilot checkpoint reads both reasoning generations
+ok 38 - PostgreSQL + pgvector admission entry

@@ -162,7 +162,7 @@ const fileLabels = {
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
     ...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
-    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
@@ -170,7 +170,7 @@ const fileLabels = {
   ],
   [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
   [temporalPilotCritiqueSlot]: [
-    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-caller-reissue-legacy.test.ts',
   ],

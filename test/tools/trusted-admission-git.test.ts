@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
@@ -245,12 +245,12 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write(policyPath, policyBytes);
   const proposed = snapshot('Proposed Temporal pilot slots', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 14);
+  assert.equal(shadow.policy.roster.length, 16);
   assert.equal(shadow.policy.roster.some(gate => pilotSlots.some(slot => slot === gate.slot)), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 17);
+  assert.equal(active.policy.roster.length, 19);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -360,7 +360,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 17);
+  assert.equal(inspected.policy.roster.length, 19);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -390,7 +390,7 @@ void test('S4 docs-only scope: only root Markdown other than README, docs/adr an
     const head = snapshot(path, base);
     const { evaluation, policy } = inspect(dir, 'develop', base, head, base);
     assert.equal(evaluation.scope, scope, path);
-    assert.equal(selectRoster(policy, evaluation.scope).length, scope === 'none' ? 0 : 1, path);
+    assert.equal(selectRoster(policy, evaluation.scope).length, scope === 'none' ? 0 : 3, path);
     const legacy = spawnSync(process.execPath, [join(root, 'tools/ci-scope.ts'), base, head], {
       cwd: dir, env: { ...process.env, GITHUB_OUTPUT: '' }, encoding: 'utf8',
     });
@@ -581,4 +581,35 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
       : gate) }));
   const grown = snapshot('Protect a new pilot case before cutover', stagedHead);
   assert.throws(() => inspect(dir, 'develop', grown, splitHead, grown), /minimum must be at least 29/);
+});
+
+void test('#489 inspect binds a V2-only executor request to every V2 slot', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const unitSlots = ['integration-v2-unit-a', 'integration-v2-unit-b'];
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.filter(gate => !unitSlots.includes(gate.slot)) }));
+  write('README.md', '# Before\n');
+  const previous = snapshot('Protected legacy policy');
+  write(policyPath, policyBytes);
+  const base = snapshot('Split proposal', previous);
+  const shadow = inspect(dir, 'develop', previous, base, previous);
+  const oldRequest = executorRequest({ ...shadow.evaluation, repositoryId: 1, pullRequest: 489 }, shadow.policy,
+    { runId: 19, attempt: 1 }, 'a'.repeat(64));
+  assert.equal(oldRequest.roster.length, 17);
+  assert.ok(oldRequest.roster.every(gate => !unitSlots.includes(gate.slot)));
+  assert.equal(gateCommand(oldRequest.roster[0]!, oldRequest.roster), 'check');
+
+  write('README.md', '# After\n');
+  const candidate = snapshot('V2-only change', base);
+  const { evaluation, policy } = inspect(dir, 'develop', base, candidate, base);
+  assert.equal(evaluation.scope, 'v2');
+  const request = executorRequest({ ...evaluation, repositoryId: 1, pullRequest: 489 }, policy,
+    { runId: 20, attempt: 1 }, 'a'.repeat(64));
+  assert.equal(rosterDigest(request.roster), evaluation.rosterDigest);
+  const output = execFileSync(process.execPath, [join(root, 'tools/ci-shards.ts')], {
+    encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: '' },
+  });
+  const matrix = JSON.parse(/^v2_matrix=(.+)$/m.exec(output)![1]!) as { include: { name: string; script: string }[] };
+  assert.deepEqual(request.roster.map(({ slot }) => slot), ['v2', ...unitSlots]);
+  assert.deepEqual(request.roster.map(gate => [gate.slot === 'v2' ? 'v2-verify' : gate.slot, gateCommand(gate, request.roster)]),
+    matrix.include.map(({ name, script }) => [name, script]));
 });

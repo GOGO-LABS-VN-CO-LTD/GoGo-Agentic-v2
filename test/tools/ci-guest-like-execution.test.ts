@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
   historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
   transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { v2UnitShard, v2UnitShards, verificationShard } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -19,7 +20,7 @@ const guestSlots = ['integration-postgres-a-entry', 'integration-postgres-a', 'i
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
-function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
+function guestLikeFixture(t: TestContext, beforePlannerCutover = false, splitV2 = false) {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
@@ -30,13 +31,14 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
     'tools/trusted-admission/guest-image/inputs.lock.json']) {
     copyFileSync(join(repository, path), join(fixture, path));
   }
-  if (beforePlannerCutover) {
+  if (!splitV2 || beforePlannerCutover) {
     const file = join(fixture, 'tools/trusted-admission/policy.json');
     const policy = policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
-    const historicalGates = [historicalDispatchPlannerGate, historicalTransitionCloseGate];
-    writeFileSync(file, JSON.stringify({ ...policy, roster: policy.roster.map(
+    const historicalGates = beforePlannerCutover ? [historicalDispatchPlannerGate, historicalTransitionCloseGate] : [];
+    const roster = policy.roster.filter(gate => splitV2 || !v2UnitShard(gate.slot)).map(
       gate => historicalGates.find(historical => historical.slot === gate.slot) ?? gate,
-    ) }));
+    );
+    writeFileSync(file, JSON.stringify({ ...policy, roster }));
   }
   execFileSync('git', ['add', '.'], { cwd: fixture });
   const tree = execFileSync('git', ['write-tree'], { cwd: fixture, encoding: 'utf8' }).trim();
@@ -53,7 +55,14 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
   mkdirSync(temp);
   mkdirSync(probe);
   const executable = (path: string, script: string) => writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  executable(join(bin, 'npm'), 'test "$*" = "--ignore-scripts run --silent check" && printf "check invoked\\n"');
+  executable(join(bin, 'npm'), [
+    'case "$4" in',
+    'check|check:verify) printf "check invoked\\n" ;;',
+    ...v2UnitShards.map(shard => `${shard.script}) printf '%s\\n' 'TAP version 13' '# tests ${shard.minimum + shard.skipped}' ` +
+      `'# pass ${shard.minimum}' '# fail 0' '# cancelled 0' '# skipped ${shard.skipped}' '# todo 0' ;;`),
+    '*) exit 1 ;;',
+    'esac',
+  ].join('\n'));
   executable(join(bin, 'node'), 'exec "' + process.execPath + '" "$@"');
   executable(join(bin, 'chmod'), 'if [ "$GUEST_TEST_TAP" = shim ]; then shift; /bin/chmod 0600 "$@"; else /bin/chmod "$@"; fi');
   executable(join(probe, 'readlink'), 'test "$1" = /proc/self/ns/net && printf "net:[1234]\\n"');
@@ -158,7 +167,8 @@ if (args[0] === 'exec' && args[2] === 'sh' && args.at(-1).includes('/sys/class/n
   shell(args.slice(3), { PATH: join(bin, 'probe') + ':' + process.env.PATH });
 }
 const script = args.at(-1);
-if (args[0] === 'run' && script === 'check') {
+if (args[0] === 'run' && (script === 'check' || script === 'check:verify' || script.startsWith('test:v2:'))) {
+  if (!args.includes('--network=none')) process.exit(42);
   console.log('run argv ' + JSON.stringify(args));
   const command = args.indexOf('sh', args.indexOf('-i'));
   if (command === -1) console.log('check invoked');
@@ -714,4 +724,24 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       assert.doesNotMatch(result.stdout, /^\[integration-/m);
     });
   }
+});
+
+void test('#489 guest-like preflights and runs split V2 slots without the integration daemon', t => {
+  const { run, slotArgs } = guestLikeFixture(t, false, true);
+  const result = run('full', '', 'true');
+  assert.equal(result.status, 0, result.stderr);
+  const expected = new Map<string, string>([
+    ['v2', verificationShard.script],
+    ...v2UnitShards.map(({ name, script }) => [name, script] as const),
+  ]);
+  const slots = slotArgs(result.stdout).filter(({ slot }) => expected.has(slot));
+  assert.deepEqual(slots.map(({ slot, args }) => [slot, args.at(-1)]), [...expected]);
+  for (const { slot, args } of slots) {
+    assert.ok(args.includes('--network=none'), slot);
+    assert.ok(args.includes('/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700'), slot);
+    assert.ok(!args.some(arg => arg.includes('dst=/run/user/1000')), slot);
+    assert.ok(result.stdout.includes(`[${slot}] swc transform PASS\n`), slot);
+    assert.ok(result.stdout.includes(`\n${slot} PASS\n`), slot);
+  }
+  assert.match(result.stdout, /^guest-like 19\/19 slots PASS$/m);
 });

@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, observedProducer, verifierJobs, verifyExecution } from '../../tools/trusted-admission/control.ts';
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
-import { hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShard } from '../../tools/ci-shards.ts';
+import { gateCommand, hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
 import { guestResult, requireGuestImage } from '../../tools/trusted-admission/gate.ts';
@@ -404,6 +405,22 @@ void test('#137 prepare binds ready_for_review to the current head and rejects a
   assert.throws(() => readFileSync(reverted.manifestFile), /ENOENT/);
 });
 
+function fixtureObservation(head: string, gate: RequestManifest['roster'][number], roster: RequestManifest['roster'], tap?: string) {
+  const unit = v2UnitShard(gate.slot);
+  const status = `admission-v1 ${head} 0\n`;
+  if (gate.kind === 'check') return guestResult(head, gate, status, '', { command: gateCommand(gate, roster) });
+  if (unit) {
+    const unitTap = `# tests ${gate.minimum + unit.skipped}\n# pass ${gate.minimum}\n# fail 0\n# cancelled 0\n# skipped ${unit.skipped}\n# todo 0\n`;
+    return guestResult(head, gate, status, tap ?? unitTap);
+  }
+  const pilot = pilotNamesFor(gate.slot);
+  const report = tap ?? (pilot ? pilotTap(pilot) : undefined);
+  if (report !== undefined) return guestResult(head, gate, status, report);
+  return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
+    suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
+    requiredCase: gate.requiredCase, requiredCases: gate.requiredCases };
+}
+
 void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate to step 6', t => {
   const { revision, candidate, manifest, requestText, responses, addArtifact, control } = preparedPullRequest(t, 'README.md');
   const controller = { ...realController, head_sha: candidate };
@@ -412,20 +429,22 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
     responses[`${api}/actions/runs/${run.id}`] = run;
     responses[`${api}/actions/workflows/${basename(run.path)}`] = { id: run.workflow_id, path: run.path, state: 'active' };
   }
-  const jobs: Job[] = ['plan', 'Admission / v2', 'collect'].map((name, i) => ({
+  const jobs: Job[] = ['plan', ...manifest.roster.map(gate => `Admission / ${gate.slot}`), 'collect'].map((name, i) => ({
     ...job(500 + i, 700 + i), name, run_id: executor.id, head_sha: revision,
-    steps: name === 'Admission / v2' ? suiteSteps(blacksmithSuite) : [],
+    steps: name.startsWith('Admission / ') ? suiteSteps(blacksmithSuite) : [],
   }));
   responses[`${api}/actions/runs/${executor.id}/attempts/1/jobs?per_page=100&page=1`] = { total_count: jobs.length, jobs };
   const requestArtifact = addArtifact(controller, 'admission-request-1', 1, requestText);
-  addArtifact(executor, 'admission-job-1-v2', 2, JSON.stringify({
-    executor: { runId: executor.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
-    slot: 'v2', checkRunId: 701, measuredSha: candidate,
-    observation: { kind: 'check', script: 'check', checkPassed: true, buildPassed: true },
-  }));
+  for (const [index, gate] of manifest.roster.entries()) {
+    addArtifact(executor, `admission-job-1-${gate.slot}`, 2 + index, JSON.stringify({
+      executor: { runId: executor.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
+      slot: gate.slot, checkRunId: 701 + index, measuredSha: candidate,
+      observation: fixtureObservation(candidate, gate, manifest.roster),
+    }));
+  }
   const collect = (snapshots: { total_count: number; jobs: typeof jobs }[]) =>
     control('collect', { action: 'completed', workflow_run: controller }, executor.id, {
-      ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: '702',
+      ADMISSION_PLAN_CHECK_RUN_ID: '700', ADMISSION_CHECK_RUN_ID: String(701 + manifest.roster.length),
     }, { url: `${api}/actions/runs/${executor.id}/attempts/1/jobs?per_page=100&page=1`, snapshots });
   const suite = jobs[1]!;
   const gate = suite.steps.find(step => step.name === 'Admission host gate')!;
@@ -453,17 +472,18 @@ void test('#132 F-05 collect and verifyExecution bind the Blacksmith host gate t
   }
   const receiptText = readFileSync(collected.manifestFile, 'utf8');
   const receipt = JSON.parse(receiptText) as ResultManifest;
-  assert.deepEqual(receipt.proofs.map(({ slot, gateStep }) => ({ slot, gateStep })), [{ slot: 'v2', gateStep: 6 }]);
+  assert.deepEqual(receipt.proofs.map(({ slot, gateStep }) => ({ slot, gateStep })),
+    manifest.roster.map(gate => ({ slot: gate.slot, gateStep: 6 })));
 
   // observe invokes verifyExecution against the same Jobs API response for both receipts.
   const observe = (text: string) => {
-    addArtifact(executor, 'admission-result-1', 3, text);
+    addArtifact(executor, 'admission-result-1', 30, text);
     return control('observe', { action: 'completed', workflow_run: executor }, 900);
   };
   const verified = observe(receiptText);
   assert.equal(verified.status, 0, verified.stderr);
   const { verifiedJobs } = JSON.parse(readFileSync(verified.manifestFile, 'utf8')) as Awaited<ReturnType<typeof verifyExecution>>;
-  assert.deepEqual(verifiedJobs, [{ slot: 'v2', jobId: 501, gateStep: 6 }]);
+  assert.deepEqual(verifiedJobs, manifest.roster.map((gate, index) => ({ slot: gate.slot, jobId: 501 + index, gateStep: 6 })));
 
   receipt.proofs[0]!.gateStep = 5;
   const denied = observe(JSON.stringify(receipt));
@@ -486,13 +506,7 @@ function collectFixture(prepared: ReturnType<typeof preparedPullRequest>, tapByS
       const ok = run === executor || index === 0;
       const checkRunId = 710 + index;
       if (ok) {
-        const tap = tapBySlot[gate.slot] ?? (pilotNamesFor(gate.slot) ? pilotTap(pilotNamesFor(gate.slot)) : undefined);
-        const observation = tap !== undefined ? guestResult(candidate, gate, `admission-v1 ${candidate} 0\n`, tap)
-          : gate.kind === 'check'
-          ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true }
-          : { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1,
-            suitePassed: true, tests: gate.minimum, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
-            requiredCase: gate.requiredCase, requiredCases: gate.requiredCases };
+        const observation = fixtureObservation(candidate, gate, manifest.roster, tapBySlot[gate.slot]);
         addArtifact(run, `admission-job-1-${gate.slot}`, 10 + index, JSON.stringify({
           executor: { runId: run.id, attempt: 1 }, requestArtifact, nonce: manifest.nonce,
           slot: gate.slot, checkRunId, measuredSha: candidate, observation,
@@ -714,7 +728,7 @@ void test('S4 aggregate evidence binds PR, target, base and every expected legac
   const jobs = slots.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   assert.equal(legacyGateEvidence(jobs, slots, slots).length, slots.length);
   assert.throws(() => legacyGateEvidence(jobs.slice(1), slots, slots), /v2/);
-  assert.throws(() => legacyGateEvidence(jobs, ['v2'], slots), /integration-postgres-a/);
+  assert.throws(() => legacyGateEvidence(jobs, e2e.expectedSlots(policy, fixtures.readme), slots), /integration-postgres-a/);
   assert.throws(() => legacyGateEvidence(jobs, ['not-a-gate'], slots), /protected roster/);
 });
 
@@ -1155,7 +1169,7 @@ void test('#281 fail-fast is enabled for the executor suite matrix', () => {
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
-  assert.equal(all.length, 17);
+  assert.equal(all.length, 19);
   assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.
@@ -1164,7 +1178,7 @@ void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every s
   }
   assert.deepEqual(e2e.expectedSlots(policy, fixtures.mixed), all);
   assert.deepEqual(e2e.expectedSlots(policy, fixtures['policy-edit']), all);
-  assert.deepEqual(e2e.expectedSlots(policy, fixtures.readme), all.slice(0, 1));
+  assert.deepEqual(e2e.expectedSlots(policy, fixtures.readme), all.slice(0, 3));
   assert.deepEqual(e2e.expectedSlots(policy, fixtures.adr), []);
   // The expectation follows the protected file: a policy without its last shard expects one gate less.
   const dir = mkdtempSync(join(tmpdir(), 'admission-roster-'));

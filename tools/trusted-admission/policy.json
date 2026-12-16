@@ -4,6 +4,20 @@
   "roster": [
     { "slot": "v2", "kind": "check", "script": "check" },
     {
+      "slot": "integration-v2-unit-a",
+      "kind": "tap",
+      "script": "test:v2:a",
+      "title": "V2 unit A",
+      "minimum": 1003
+    },
+    {
+      "slot": "integration-v2-unit-b",
+      "kind": "tap",
+      "script": "test:v2:b",
+      "title": "V2 unit B",
+      "minimum": 1565
+    },
+    {
       "slot": "integration-postgres-a-entry",
       "kind": "tap",
       "script": "test:it:a:entry",

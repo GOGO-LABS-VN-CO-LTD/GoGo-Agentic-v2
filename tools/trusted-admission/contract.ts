@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { v2UnitShard, verificationShard } from '../ci-shards.ts';
 import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
   temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
@@ -66,7 +67,7 @@ export const observationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('tap'), script, title: label, minimum: id.optional(), suiteCount: count, suitePassed: z.boolean(),
     tests: count, directPassed: count, failed: count, skipped: count, todo: count,
-    requiredCase: label.optional(), requiredCases: z.array(label).optional(),
+    requiredCase: label.optional(), requiredCases: z.array(label).optional(), conditionalPassed: count.optional(),
   }),
 ]);
 export const supervisorStep = z.enum([
@@ -294,7 +295,19 @@ export function hash(bytes: string | Uint8Array): string {
 
 export function selectRoster(policy: Policy, scope: Evaluation['scope']): Policy['roster'] {
   if (scope === 'none') return [];
-  return scope === 'v2' ? policy.roster.slice(0, 1) : policy.roster;
+  return scope === 'v2' ? policy.roster.filter(gate => gate.kind === 'check' || v2UnitShard(gate.slot)) : policy.roster;
+}
+
+/** Only the protected roster can opt into split dispatch. The base still calls the full check. */
+export function gateCommand(gate: Policy['roster'][number], roster: Policy['roster']): string {
+  return gate.kind === 'check' && roster.some(entry => v2UnitShard(entry.slot)) ? verificationShard.script : gate.script;
+}
+
+export function executorRequest(binding: RequestManifest['binding'], policy: Policy,
+  controller: RequestManifest['controller'], nonce: string): RequestManifest {
+  return requestManifestSchema.parse({
+    schemaVersion, binding, roster: selectRoster(policy, binding.scope), controller, nonce,
+  });
 }
 
 export function rosterDigest(roster: Policy['roster']): string {

@@ -8,7 +8,8 @@ import type { TestContext } from 'node:test';
 import { createHash } from 'node:crypto';
 import { guestTimeout, hostTimeout, runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
-import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShard } from '../../tools/ci-shards.ts';
+import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { acceptImage, acceptanceHostTimeout, acceptanceQemuTimeout, localImageHost } from '../../tools/trusted-admission/guest-image/accept.ts';
 
@@ -203,12 +204,14 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
         timeouts.push(timeout);
         clock += Math.min(slotQemuMs, timeout);
         const script = readFileSync(join(directory, 'seed/command'), 'utf8').trim();
-        const gate = roster.find(entry => entry.script === script);
+        const gate = roster.find(entry => gateCommand(entry, roster) === script);
         assert.ok(gate);
         booted.push(gate.slot);
         if (timeout < slotQemuMs) throw new Error('fixture QEMU timed out');
         writeFileSync(join(directory, 'status'), `admission-v1 ${head} 0\n`);
         if (gate.kind === 'check') return '';
+        const unit = v2UnitShard(gate.slot);
+        if (unit) return `# tests ${gate.minimum + unit.skipped}\n# pass ${gate.minimum}\n# fail 0\n# cancelled 0\n# skipped ${unit.skipped}\n# todo 0\n`;
         if (pilotNamesFor(gate.slot)) return pilotTap(pilotNamesFor(gate.slot));
         return [`# Subtest: ${gate.title}`, ...Array.from({ length: gate.minimum }, (_, i) =>
           `    ok ${i + 1} - ${gate.requiredCases?.[i] ?? (i === 0 && gate.requiredCase ? gate.requiredCase : 'case ' + (i + 1))}`),

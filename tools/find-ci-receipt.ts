@@ -1,5 +1,5 @@
 import { appendFileSync } from 'node:fs';
-import { integrationShards } from './ci-shards.ts';
+import { integrationShards, v2Shards } from './ci-shards.ts';
 
 type WorkflowRun = {
   id: number; path: string; head_sha: string; run_attempt: number; status: string; conclusion: string | null;
@@ -28,7 +28,7 @@ export async function findCiReceipt(
     }
   }
 
-  const gate = shard === undefined ? 'Verify and build V2' : integrationShards.find(entry => entry.name === shard)?.gate;
+  const gate = shard === undefined ? 'Verify and build V2' : [...v2Shards, ...integrationShards].find(entry => entry.name === shard)?.gate;
   if (!gate) throw new Error('Unknown integration shard');
   const verification = `${gate} (${candidate})`;
   const runs = pages<WorkflowRun>('workflows/ci.yml/runs', 'workflow_runs', { head_sha: candidate });
@@ -37,10 +37,13 @@ export async function findCiReceipt(
         (!shard && (run.status !== 'completed' || run.conclusion !== 'success')) ||
         !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) continue;
     const jobs = pages<Job>(`runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
+    const matches: Job[] = [];
     for await (const job of jobs) {
-      if (job.run_attempt === run.run_attempt && job.name === (shard ?? 'v2') && job.conclusion === 'success' &&
-          job.steps?.some(step => step.name === verification && step.conclusion === 'success')) return run.id;
+      if (job.run_attempt === run.run_attempt && job.name === (shard ?? 'v2')) matches.push(job);
     }
+    const steps = matches[0]?.steps?.filter(step => step.name === verification);
+    if (matches.length === 1 && matches[0]?.conclusion === 'success' && steps?.length === 1 &&
+        steps[0]?.conclusion === 'success') return run.id;
   }
   return null;
 }

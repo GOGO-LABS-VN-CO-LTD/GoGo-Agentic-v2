@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { integrationShards, v2Shards } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 import { critiqueSlot, dispatchPlannerSlot, pilotReportsFor, transitionCloseSlot } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
@@ -41,8 +41,8 @@ void test('CI builds its integration matrix from the shard registry', async t =>
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     const emitted = await readFile(output, 'utf8');
-    assert.match(emitted, /^integration_matrix=.+\n$/);
-    const matrix = JSON.parse(emitted.slice('integration_matrix='.length)) as { include: Array<{ name: string; runner: string }> };
+    assert.match(emitted, /^integration_matrix=.+$/m);
+    const matrix = JSON.parse(/^integration_matrix=(.+)$/m.exec(emitted)![1]!) as { include: Array<{ name: string; runner: string }> };
     for (const shard of matrix.include) assert.equal(shard.runner, expected, shard.name);
     assert.deepEqual(matrix.include, integrationShards.map(shard => ({ ...shard, runner: expected })));
   }
@@ -86,7 +86,7 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
   };
   const valid = await run(headCheck.run, head.stdout.trim());
   assert.equal(valid.result.status, 0, valid.result.stderr);
-  assert.match(valid.output, /^integration_matrix=.+\n$/);
+  assert.match(valid.output, /^integration_matrix=.+$/m);
   const invalid = await run(headCheck.run, stale);
   assert.equal(invalid.result.status, 1);
   assert.match(invalid.result.stdout, /Scope checkout does not match candidate SHA/);
@@ -389,7 +389,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     return result;
   };
   const fullGate = resultGate + '\n' + roster.run;
-  const firstRun = [scope, { ...passed('v2'), steps: [] }, ...complete];
+  const firstRun = [scope, { ...passed('v2'), steps: [] }, ...v2Shards.map(shardJob), ...complete];
   const pass = (result: SpawnSyncReturns<string>) => assert.equal(result.status, 0, result.stderr);
   const fail = (result: SpawnSyncReturns<string>, reason: RegExp) => {
     assert.equal(result.status, 1, result.stdout + result.stderr);
@@ -546,4 +546,42 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     const renamed = { matrix: { include: [...removed.matrix.include, { name: brain.name, gate: surplus.gate }] } };
     fail(run(fullGate, [[scope, ...missing, { ...brain, steps: ninth.steps }]], renamed), /Missing successful gate for integration-temporal-brain/);
   });
+});
+
+void test('#489 CI V2 aggregate requires every exact-head shard gate once', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const aggregate = jobSteps(workflow, 'v2').find(step => step.name === 'Verify the full V2 shard roster')?.run;
+  assert.ok(aggregate);
+  const script = /^node --input-type=module <<'NODE'\n([\s\S]+)\nNODE\s*$/.exec(aggregate)?.[1];
+  assert.ok(script);
+  const candidate = 'a'.repeat(40);
+  const passed = { status: 'completed', conclusion: 'success' };
+  const jobs = [
+    ['scope', 'Classify PR paths'],
+    ['v2-verify', 'Verify V2 guards and build'],
+    ['integration-v2-unit-a', 'Run V2 unit A'],
+    ['integration-v2-unit-b', 'Run V2 unit B'],
+  ].map(([name, label], index) => ({
+    name, id: index + 1, run_id: 42, run_attempt: 1, ...passed,
+    steps: [{ name: `${label} (${candidate})`, ...passed }],
+  }));
+  const run = (list: typeof jobs) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const jobs = ${JSON.stringify(list)};
+    globalThis.setTimeout = callback => callback();
+    globalThis.fetch = async url => Response.json(url.includes('/attempts/')
+      ? { jobs, total_count: jobs.length } : jobs.find(job => url.endsWith('/' + job.id)));
+    ${script}
+  `], {
+    encoding: 'utf8', env: {
+      ...process.env, CANDIDATE_SHA: candidate, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_API_URL: 'https://api.example.invalid', GITHUB_REPOSITORY: 'example/repo',
+      REUSED: '{}', SCOPE_RESULT: 'success', SHARDS_RESULT: 'success',
+    },
+  });
+  assert.equal(run(jobs).status, 0);
+  assert.match(run(jobs.slice(0, -1)).stderr, /Missing or unsuccessful V2 shard: integration-v2-unit-b/);
+  assert.match(run([...jobs, jobs[2]!]).stderr, /Duplicate V2 job: integration-v2-unit-a/);
+  assert.match(run(jobs.map(job => job.name === 'v2-verify' ? {
+    ...job, steps: [{ name: `Verify and build V2 (${candidate})`, ...passed }],
+  } : job)).stderr, /Missing successful V2 gate: v2-verify/);
 });

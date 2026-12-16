@@ -3,8 +3,8 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { controllerEvent, failureReceiptSchema, hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
-  rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
+import { controllerEvent, failureReceiptSchema, gateCommand, hash, observationSchema, requestManifestSchema, requireProtectedPolicy, resultManifestSchema,
+  executorRequest, rosterDigest, schemaVersion, sha, target } from './contract.ts';
 export { requireProtectedPolicy, requireUnchangedPolicy } from './contract.ts';
 import type { Context, Evaluation, Evidence, FailureReceipt, GuestFailure, RequestManifest, ResultManifest } from './contract.ts';
 import { fetchObjects, fetchTargetObjects, GitHub, git, isRetryableGitHubRead, numericId, ReadDeadlineReached, readTimeoutMs, repositoryContext, runSchema } from './github.ts';
@@ -333,10 +333,7 @@ async function prepare(gh: GitHub, directory: string) {
   const { evaluation: inspected, policy } = await evaluation(gh, pr.number, pr.head.sha, revision, branch);
   const binding = { ...inspected, repositoryId: gh.context.id, pullRequest: pr.number };
   await requireCurrentBinding(gh, binding);
-  manifest(directory, requestManifestSchema.parse({
-    schemaVersion, binding,
-    roster: selectRoster(policy, inspected.scope), controller: ownAttempt(), nonce: randomBytes(32).toString('hex'),
-  }));
+  manifest(directory, executorRequest(binding, policy, ownAttempt(), randomBytes(32).toString('hex')));
 }
 
 async function loadRequest(gh: GitHub, revision: string, run: Run) {
@@ -456,7 +453,7 @@ function verifyGateRecord(record: JobRecord, request: RequestManifest) {
   if (!gate || (gate.kind === 'tap' && (observation.kind !== 'tap' || observation.minimum !== gate.minimum))) {
     throw new Error('Gate record differs from the protected roster');
   }
-  requireObservation(observation, gate);
+  requireObservation(observation, gate, gateCommand(gate, request.roster));
   return { measuredSha: record.measuredSha, observation };
 }
 

@@ -4,8 +4,9 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { v2UnitShard } from '../ci-shards.ts';
 import { requirePostgresACases } from '../postgres-a-baseline.ts';
-import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
+import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { encodedStderrLimit, formatGuestFailure } from './diagnostics.ts';
@@ -136,8 +137,8 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   };
 }
 
-export function observeSuite(gate: Gate, tap: string): Observation {
-  if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
+export function observeSuite(gate: Gate, tap: string, command = gate.script): Observation {
+  if (gate.kind === 'check') return { kind: 'check', script: command, checkPassed: true, buildPassed: true };
   const pilotCases = pilotCasesForGate(gate);
   if (pilotCases) {
     return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
@@ -151,6 +152,22 @@ export function observeSuite(gate: Gate, tap: string): Observation {
     });
     return z.number().int().nonnegative().parse(matches.length === 1 ? matches[0] : undefined);
   };
+  const unit = v2UnitShard(gate.slot);
+  if (unit) {
+    const tests = summary('tests');
+    const passed = summary('pass');
+    const failed = summary('fail');
+    const skipped = summary('skipped');
+    const todo = summary('todo');
+    if (summary('cancelled') !== 0 || tests !== passed + failed + skipped + todo) {
+      throw new Error('V2 unit TAP has cancellations or an inconsistent summary');
+    }
+    const conditionalPassed = unit.conditionalCases.filter(name =>
+      lines.filter(line => /^ok \d+ - /.test(line) && line.replace(/^ok \d+ - /, '') === name).length === 1,
+    ).length;
+    return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+      suiteCount: 0, suitePassed: false, tests, directPassed: passed, failed, skipped, todo, conditionalPassed };
+  }
   const unescape = (entry: string) => entry.replaceAll('\\#', '#');
   let suiteCount = 0;
   let suitePassed = false;
@@ -205,7 +222,7 @@ export function observeSuite(gate: Gate, tap: string): Observation {
 }
 
 export function guestResult(head: string, gate: Gate, status: string, tap: string,
-  options?: { requireG5Measurements: boolean }): Observation {
+  options?: { requireG5Measurements?: boolean; command?: string }): Observation {
   const measurements = options?.requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
   const receipt = `admission-v1 ${head} 0${measurements}`;
   if (status !== receipt + '\n' && status !== receipt + '\r\n') {
@@ -214,8 +231,8 @@ export function guestResult(head: string, gate: Gate, status: string, tap: strin
     }
     throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
   }
-  const observation = observeSuite(gate, tap);
-  requireObservation(observation, gate);
+  const observation = observeSuite(gate, tap, options?.command);
+  requireObservation(observation, gate, options?.command);
   return observation;
 }
 
@@ -432,7 +449,7 @@ function readGuest(request: RequestManifest, gate: Gate) {
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
   const { head, pack } = preparePack(request, needsCallerReissueBase(gate.script) ? callerReissueBaseSha : undefined);
-  return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
+  return { head, ...runGuestCapture(image, { head, pack, script: gateCommand(gate, request.roster) }) };
 }
 
 function reportPilotDurations(gate: Gate, tap: string) {
@@ -465,7 +482,7 @@ function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGue
     const diagnostic: GuestFailure['diagnostic'] = { slot: gate.slot, step, exit, ...details };
     return { measuredSha: head, diagnostic };
   }
-  const observation = guestResult(head, gate, status, text);
+  const observation = guestResult(head, gate, status, text, { command: gateCommand(gate, request.roster) });
   try {
     requirePostgresACases(gate.slot, text, true);
   } catch {

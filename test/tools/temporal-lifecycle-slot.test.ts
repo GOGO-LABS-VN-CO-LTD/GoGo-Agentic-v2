@@ -6,7 +6,7 @@ import manifest from '../../package.json' with { type: 'json' };
 import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerNames,
   pilotNamesFor, pilotSlots, telegramTransitionName, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { protectedPilotCases } from '../../tools/trusted-admission/temporal-pilot.ts';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { integrationShards, v2UnitShard } from '../../tools/ci-shards.ts';
 import policy from '../../tools/trusted-admission/policy.json' with { type: 'json' };
 
 const suite = 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle';
@@ -107,7 +107,7 @@ void test('#459 route-change cases run exactly once across all CI and TA integra
 
   const ci = integrationShards.map(shard => ({ slot: shard.name, script: 'script' in shard ? shard.script : 'test:launcher:it' }));
   assert.deepEqual(owners(ci), [critiqueSlot]);
-  assert.deepEqual(owners(policy.roster.filter(gate => gate.kind === 'tap')), [critiqueSlot]);
+  assert.deepEqual(owners(policy.roster.filter(gate => gate.kind === 'tap' && !v2UnitShard(gate.slot))), [critiqueSlot]);
   for (const name of critiqueNames.filter(name => name.startsWith('#459 '))) {
     assert.deepEqual(policy.roster.flatMap(gate => gate.pilotCases?.filter(label => label === name).map(() => gate.slot) ?? []),
       [critiqueSlot], name);
@@ -201,8 +201,8 @@ void test('#458 CI matrix CLI publishes the three pilot slots with their protect
     cwd: new URL('../../', import.meta.url), encoding: 'utf8',
     env: { ...process.env, GITHUB_OUTPUT: undefined },
   });
-  assert.match(matrix, /^integration_matrix=/u);
-  const { include } = JSON.parse(matrix.slice('integration_matrix='.length)) as { include: { name: string; script: keyof typeof manifest.scripts; title: string; minimum: number }[] };
+  assert.match(matrix, /^integration_matrix=/mu);
+  const { include } = JSON.parse(/^integration_matrix=(.+)$/m.exec(matrix)![1]!) as { include: { name: string; script: keyof typeof manifest.scripts; title: string; minimum: number }[] };
   const source = include.find(({ name }) => name === dispatchPlannerSlot);
   const destination = include.find(({ name }) => name === transitionCloseSlot);
   assert.ok(source && destination);
@@ -229,5 +229,5 @@ void test('#458 CI matrix CLI publishes the three pilot slots with their protect
     ['test:temporal-pilot-transition-close:it', 'Temporal G5 pilot transition and close', 13]);
   assert.deepEqual(protectedPilotCases(transitionCloseSlot), transitionCloseNames);
   assert.equal(include.length, 16);
-  assert.equal(policy.roster.length, 17);
+  assert.equal(policy.roster.filter(gate => !v2UnitShard(gate.slot)).length, 17);
 });

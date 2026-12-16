@@ -27,6 +27,7 @@ import type { ReplanEvidence } from '../../src/contracts/replan.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import { pilotProofArgv } from '../../src/entry/g5-pilot-planning.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
@@ -68,6 +69,7 @@ import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts'
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, materialCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
@@ -461,6 +463,21 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   assert.equal(identity.legacyPilotRunId, config.dispatch!.runId);
   assert.equal(identity.createReceipt.path.goalId, path.goalId);
   const keys = [scopeKey(path.scope), path.goalId];
+  if (mode === 'ready') {
+    const { rows } = await query('SELECT digest,canonical_bytes FROM v2.plan_versions WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)',
+      [...keys, path.planId]);
+    assert.equal(rows.length, 1);
+    const published = z.object({ digest, canonical_bytes: z.string() }).parse(rows[0]);
+    assert.equal(published.digest, prepared.planDigest);
+    assert.equal(sha256(published.canonical_bytes), prepared.planDigest);
+    const plan = PlanVersionSchema.parse(JSON.parse(published.canonical_bytes));
+    const task = plan.tasks[0]!;
+    assert.deepEqual(task.path, path);
+    assert.equal(task.commands.length, 1);
+    assert.deepEqual(task.allowedPaths, [prepared.write.file]);
+
+    await verifyPilotProofBytes(t, task.commands[0]!.argv, prepared.write.file, config.dispatch!.runId, prepared.planDigest);
+  }
   const state = async () => (await query(`SELECT h.admission_open,h.workflow_phase,
     (SELECT count(*)::int FROM v2.approvals a WHERE (a.scope_id,a.goal_id)=(h.scope_id,h.goal_id)) AS approvals,
     (SELECT count(*)::int FROM v2.owner_run_requirements r WHERE (r.scope_id,r.goal_id)=(h.scope_id,h.goal_id)) AS runs,
@@ -3477,7 +3494,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const template = candidate.tasks[0]!;
           const write = { key: canonicalDigest({ goal: goalPath, taskId, file }), baseSha, baseRef: 'refs/heads/main', file };
           return { ...template, path: { ...template.path, taskId }, title: 'Write ' + file, dependencies, allowedPaths: [file],
-            commands: template.commands.map(command => ({ ...command, argv: ['test', '-s', file] })),
+            commands: template.commands.map(command => ({ ...command, argv: pilotProofArgv(file, settings.runId) })),
             allowedActions: template.allowedActions.map(action => ({ ...action, argumentsDigest: action.capability.action === 'dispatch'
               ? sandboxPublishArguments(write, pilotTarget.repositoryId) : canonicalDigest({ write, agentId: settings.agentId }) })) };
         };

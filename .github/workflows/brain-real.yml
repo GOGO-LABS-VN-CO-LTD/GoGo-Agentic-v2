@@ -30,7 +30,7 @@ jobs:
   preflight:
     # Issue #132: checks out the dispatched candidate SHA and needs docker compose + python3, so not the
     # shared Mac mini. Blacksmith: a fresh Ubuntu VM per job.
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       actions: read

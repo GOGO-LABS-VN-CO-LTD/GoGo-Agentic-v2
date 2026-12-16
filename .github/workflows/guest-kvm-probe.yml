@@ -11,7 +11,7 @@ concurrency:
 jobs:
   refuse:
     if: github.ref != 'refs/heads/develop'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 2
     steps:
       - name: Refuse non-develop ref
@@ -23,7 +23,7 @@ jobs:
           exit 1
   probe:
     if: github.ref == 'refs/heads/develop'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     # Worst case: setup + apt <= 5 min, download 2 x 300 s + retry delay <= 11 min, stock boot 420 s +
     # stop 6 s, preallocated boot 180 s + stop 6 s, summary + upload <= 1 min: about 27 of 30 min.
     timeout-minutes: 30

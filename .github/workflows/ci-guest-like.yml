@@ -25,7 +25,7 @@ jobs:
       ((github.event_name == 'pull_request_target' && github.event.pull_request.draft == true &&
       contains(github.event.pull_request.labels.*.name, 'ci:integration')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop')) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:

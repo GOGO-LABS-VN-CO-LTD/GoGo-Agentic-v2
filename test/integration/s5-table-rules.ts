@@ -50,7 +50,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   caller_grant_reissue_receipts: rule(none), preplan_close_attestation_key: rule(none), preplan_close_issuances: rule(none), document_acl: rule(none), documents: acl,
   effect_receipts: rule(workers, insert(['dispatch'])), execution_bindings: rule(workers), executions: rule(goalReaders, command),
   findings: rule(goalReaders, command), g3_reservations: rule(workers),
-  g3_window_close_receipts: rule(none),
+  // Migration 0094: v2_app reads the original deadline of a closed window it can already read (reasoning_windows RLS).
+  g3_window_close_receipts: rule(workers),
   // Publication evidence is read-only to v2_app. The matrix binds command purpose.
   ...Object.fromEntries(logicalPublishTables.map(table => [table, rule(rows([]))])),
   g5_publish_adoption_proofs: rule(rows(['dispatch'])),
@@ -126,6 +127,9 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 
   delivery_attempts: { UPDATE: ['started_at'] },
   // migrations 0003, 0007, 0013, 0015, 0039
   goal_heads: { UPDATE: ['plan_id', 'revision', 'scope_epoch', 'admission_open', 'sequence', 'workflow_key', 'workflow_lineage', 'workflow_sequence', 'workflow_token', 'workflow_phase', 'workflow_wait', 'workflow_approval_requested', 'workflow_wake_sequence', 'workflow_needs_reconciliation', 'workflow_terminal_pending', 'workflow_fenced', 'workflow_block', 'workflow_resume_sequence', 'recovery_generation', 'recovery_readback', 'intake_digest'] },
+  // migrations 0094: the planning and dispatch budget-digest read joins the receipt for the approved deadline only.
+  // proof_digest, claims and closed_at stay unreadable to v2_app.
+  g3_window_close_receipts: { SELECT: ['scope_id', 'window_id', 'original_ends_at'] },
   // migrations 0090
   goal_reasoning_defaults: { UPDATE: ['critic_sealed'] },
   // migrations 0003, 0044

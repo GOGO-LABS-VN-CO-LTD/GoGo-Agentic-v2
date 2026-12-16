@@ -181,7 +181,7 @@ const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 // the rows still satisfy every NOT NULL, CHECK and key constraint. Values follow column names so FK parents line up.
 export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_records', 'brain_turn_records',
   'brain_turn_snapshots', 'budget_window_bindings', 'checkpoints', 'delivery_attempts', 'effect_receipts', 'execution_bindings', 'executions', 'findings',
-  'g3_reservations', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'g5_verification_receipts', 'goal_evidence_origins', 'goal_reasoning_defaults', 'goal_role_routes', 'leases',
+  'g3_reservations', 'g3_window_close_receipts', ...logicalPublishTables, 'g5_publish_adoption_proofs', 'g5_attempt_cancellations', 'g5_publish_dispatches', 'g5_readback_attestations', 'g5_verification_receipts', 'goal_evidence_origins', 'goal_reasoning_defaults', 'goal_role_routes', 'leases',
   'owner_question_answers', 'owner_replan_requests', 'owner_review_responses', 'owner_reviews', 'owner_run_requirements',
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
@@ -255,7 +255,8 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (type === 'boolean') row[name] = false;
     else if (type === 'uuid') row[name] = name === 'review_id' ? '00000000-0000-4000-8000-0000000000a1'
       : `00000000-0000-4000-8000-${sha256(key + suffix).slice(0, 12)}`;
-    else if (type.startsWith('timestamp')) row[name] = name.includes('expires') ? future : early;
+    // A close receipt is written before the approved deadline: CHECK (closed_at < original_ends_at).
+    else if (type.startsWith('timestamp')) row[name] = name.includes('expires') || key === 'g3_window_close_receipts.original_ends_at' ? future : early;
     else if (type === 'bytea') row[name] = Buffer.from('s5');
     else if (type === 'jsonb') row[name] = name === 'served_identity' ? { provider: 'codex' } : {};
     else throw new Error(`s5 seed: no value for ${key} ${type}`);

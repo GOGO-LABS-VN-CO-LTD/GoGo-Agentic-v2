@@ -575,6 +575,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       readEvidence: () => assert.fail('unexpected review readback') },
   }));
   if (setup === 'prepare') {
+    t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.resolve(created));
     t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
     t.mock.method(Worker, 'create', () => Promise.resolve({ runUntil: <T>(work: () => Promise<T>) => work() }));
     t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
@@ -713,6 +714,10 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
     },
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
+    seedPublishedPlan: (existing: PlanVersion) => {
+      goals = 1;
+      currentPlan = published = existing;
+    },
     publishedPlan: () => {
       assert.ok(published);
       return planBytes(published);

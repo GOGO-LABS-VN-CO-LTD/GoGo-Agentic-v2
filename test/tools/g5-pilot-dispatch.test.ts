@@ -1352,6 +1352,18 @@ void test('#487 prepare publishes a command that verifies the exact proof bytes'
   const published = PlanVersionSchema.parse(JSON.parse(bytes));
   const task = published.tasks[0]!;
   await verifyPilotProofBytes(t, task.commands[0]!.argv, write.file, dispatch.runId, publishedDigest);
+  assert.deepEqual(await pilot.prepare(), result);
+  assert.deepEqual(pilot.publishedPlan(), bytes);
+});
+
+void test('#487 F-01 prepare replay rejects a published root plan with the legacy verifier', async t => {
+  const pilot = fixture(t, 'prepare');
+  const task = plan.tasks[0]!;
+  const legacyPlan = { ...plan, tasks: [{ ...task, commands: [{ commandId: 'verify-file', argv: ['test', '-s', write.file] }],
+    dod: [{ ...task.dod[0]!, assertion: 'Only the approved proof file may change.' }] }] };
+  pilot.seedPublishedPlan(legacyPlan);
+  await assert.rejects(pilot.prepare(), blocked('pilot_plan_binding'));
+  assert.equal(sha256(pilot.publishedPlan()), planDigest(legacyPlan));
 });
 
 void test('F-03 prepare refuses a shorter configured expiry for the same run', async t => {

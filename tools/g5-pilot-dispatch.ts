@@ -611,6 +611,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && !plan.planning.parent && !plan.planning.replan
       && task.repositoryId === repositoryId && task.baseRevision === defaultWrite.baseSha
       && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
+      && task.commands.length === 1
+      && canonicalDigest(task.commands[0]?.argv) === canonicalDigest(pilotProofArgv(file, settings.runId))
       && canonicalDigest(task.allowedActions.map(canonicalDigest).sort()) === canonicalDigest(actions.map(canonicalDigest).sort())
       && plan.planning.repositories.length === 1
       && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId)
@@ -1034,7 +1036,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const task = plan.tasks[0]!;
       requirePilot(canonicalDigest(plan.planning.checks) === canonicalDigest(checks)
         && acceptance.every(({ evidence }) => plan.evidence.some(ref => canonicalDigest(ref) === canonicalDigest(evidence)))
-        && task.dod.length === 1 && task.commands.length === 1, 'pilot_plan_binding');
+        && task.dod.length === 1, 'pilot_plan_binding');
     };
     if (existing?.plan) requirePreparePlan(existing.plan);
     for (const builderGrant of builderGrants) {

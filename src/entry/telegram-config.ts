@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress } from '../contracts/identity.ts';
-import type { Product } from '../contracts/scope.ts';
+import type { GoalPath, Product } from '../contracts/scope.ts';
 import type { AuthenticatedIdentity } from '../persistence/principal-broker.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
@@ -25,6 +25,11 @@ export type TelegramOnceConfig = {
   senderSessionId: string;
   pollOperator: Pick<AuthenticatedIdentity, 'externalId' | 'sessionId'>;
   resetOwner?: TelegramAddress;
+  host?: {
+    gate(): Promise<void>;
+    verifyBot(): Promise<void>;
+    binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string };
+  };
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;

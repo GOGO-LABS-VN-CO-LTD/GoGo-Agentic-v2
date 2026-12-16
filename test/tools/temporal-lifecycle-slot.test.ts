@@ -228,6 +228,6 @@ void test('#458 CI matrix CLI publishes the three pilot slots with their protect
   assert.deepEqual([destination?.script, destination?.title, destination?.minimum],
     ['test:temporal-pilot-transition-close:it', 'Temporal G5 pilot transition and close', 13]);
   assert.deepEqual(protectedPilotCases(transitionCloseSlot), transitionCloseNames);
-  assert.equal(include.length, 14);
-  assert.equal(policy.roster.length, 15);
+  assert.equal(include.length, 16);
+  assert.equal(policy.roster.length, 17);
 });

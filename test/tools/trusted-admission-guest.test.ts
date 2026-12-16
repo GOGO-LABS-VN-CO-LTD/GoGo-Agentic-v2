@@ -5,7 +5,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { failureReceiptSchema, guestFailureSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
 import { critiqueSlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
@@ -72,8 +72,12 @@ function guestFixture(t: TestContext) {
   // The image ships runuser only as /usr/sbin/runuser (util-linux; rootfs SBOM of run 45140023012), and
   // sbin is not on the guest PATH. Model that layout: a runuser stand-in outside every PATH entry.
   mkdirSync(join(dir, 'sbin'));
-  writeFileSync(join(dir, 'sbin', 'runuser'), '#!/bin/bash\n[[ $1 = -u && $2 = admission && $3 = -- ]] || exit 64\nshift 3\nexec "$@"\n',
-    { mode: 0o755 });
+  writeFileSync(join(dir, 'sbin', 'runuser'), [
+    '#!/bin/bash', '[[ $1 = -u && $2 = admission && $3 = -- ]] || exit 64', 'shift 3',
+    // The stand-in shares the supervisor UID. Check the mode instead of simulating kernel access.
+    'if [[ "$*" = "test ! -w "*gate-stderr ]]; then [[ -z $(find "$4" -perm -022 -print) ]]; exit; fi',
+    'exec "$@"', '',
+  ].join('\n'), { mode: 0o755 });
   const script = readFileSync(guest, 'utf8')
     .replace('set -euo pipefail', `set -euo pipefail\n${osBindings}`)
     .replace('seed=/run/admission', 'seed=$1')
@@ -82,11 +86,14 @@ function guestFixture(t: TestContext) {
     .replaceAll('/usr/sbin/runuser', '"$seed/sbin/runuser"')
     .replaceAll('/dev/ttyS1', '"$seed/status"')
     .replaceAll('/dev/ttyS2', '"$seed/tap"')
+    .replaceAll('/dev/ttyS3', '"$seed/gate-stderr"')
     .replaceAll('/usr/local/bin:/usr/bin:/bin', '"$PATH"')
     .replaceAll('/home/admission', '"$seed/home"')
     .replace('v22.22.2', process.version)
     .replace('10.9.7', npmVersion);
   writeFileSync(join(dir, 'guest.sh'), script);
+  cpSync(new URL('../../tools/trusted-admission/guest-stderr.ts', import.meta.url), join(dir, 'guest-stderr.ts'));
+  writeFileSync(join(dir, 'gate-stderr'), '', { mode: 0o600 });
   // Host sbin entries stay off the guest PATH so a host runuser (Linux CI) cannot hide a bare `runuser`.
   const guestPath = inheritedPath.split(delimiter).filter(entry => !/(^|\/)sbin\/?$/.test(entry)).join(delimiter);
   const run = () => spawnSync('bash', [join(dir, 'guest.sh'), dir], {
@@ -102,6 +109,7 @@ void test('TA2-F-01 installs and runs the gate with lifecycle hooks disabled and
   const result = fixture.run();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fixture.status(), `admission-v1 ${fixture.sha} 0\n`);
+  assert.equal(readFileSync(join(fixture.dir, 'gate-stderr'), 'utf8'), '');
   assert.equal(readFileSync(join(fixture.work(), 'dist', 'result'), 'utf8'), 'tracked input\n');
   assert.equal(existsSync(join(fixture.dir, 'home', 'precheck-ran')), false);
   overwriteCopiedDag(fixture.work(), join(fixture.work(), 'dist', 'docs'));
@@ -216,16 +224,52 @@ function gateFixtureInput(head: string, slot = 'v2'): ReturnType<typeof gateInpu
   };
 }
 
-function runGateFixture(dir: string, destination: string, head: string, fixture: object, readGuest: string, slot = 'v2') {
+function runGateFixture(dir: string, destination: string, head: string, fixture: object, readGuest: string | undefined, slot = 'v2') {
   return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', [
     'import assert from "node:assert/strict";',
     'import { readFileSync } from "node:fs";',
     `import { runGate, captureGuestTap, systemHost } from ${JSON.stringify(gate.href)};`,
     'const { input, fixture } = JSON.parse(readFileSync(0, "utf8"));',
-    `runGate(process.argv[1], () => input, request => ${readGuest});`,
+    `runGate(process.argv[1], () => input, ${readGuest === undefined ? 'undefined' : `request => ${readGuest}`});`,
   ].join('\n'), destination], {
-    cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}` },
+    cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}`,
+      GITHUB_REPOSITORY: 'fixture/admission', GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY_ID: '1', GH_TOKEN: 'fixture' },
     input: JSON.stringify({ input: gateFixtureInput(head, slot), fixture }), encoding: 'utf8', timeout: 15_000,
+  });
+}
+
+for (const [suffix, missing, duplicate] of [
+  ['a', 'F-02 PG same-scope extra destination Goal without intake appears in receipt',
+    'F-01 PG missing current plan preserves history and admission stays closed'],
+  ['a-entry', 'first attest', 'replay'],
+] as const) {
+  void test(`#480 protected guest requires the PostgreSQL ${suffix} case multiset`, t => {
+    const dir = scratch(t);
+    const head = 'a'.repeat(40);
+    const slot = `integration-postgres-${suffix}`;
+    const gate = gateFixtureInput(head, slot).request.roster.find(entry => entry.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    const baseline = new URL(`../../tools/postgres-a-baseline/${suffix}.tap`, import.meta.url);
+    const rows = readFileSync(baseline, 'utf8').trimEnd().split('\n');
+    const suiteEnd = rows.length - 1;
+    const children = rows.slice(0, suiteEnd);
+    const suiteStart = children.findLastIndex(line => line.startsWith('ok ')) + 1;
+    const directCases = children.slice(suiteStart).filter(line => line.startsWith('    ok ')).length;
+    const tap = [
+      ...children.slice(0, suiteStart), `# Subtest: ${gate.title}`, ...children.slice(suiteStart),
+      `    1..${directCases}`, rows[suiteEnd], `# tests ${rows.length}`, '# fail 0', '# skipped 0', '# todo 0',
+    ].join('\n');
+    for (const [name, log, valid] of [['baseline', tap, true], ['duplicate', tap.replace(missing, duplicate), false]] as const) {
+      const destination = join(dir, name);
+      const result = runGateFixture(dir, destination, head, { head, status: `admission-v1 ${head} 0\n`, tap: log }, 'fixture', slot);
+      assert.ifError(result.error);
+      assert.equal(result.status, valid ? 0 : 1, result.stderr);
+      assert.equal(existsSync(join(destination, 'manifest.json')), valid);
+      if (!valid) {
+        assert.match(result.stderr, /TAP case multiset differs/u);
+        assert.ok(!result.stderr.includes(missing) && !result.stderr.includes(duplicate));
+      }
+    }
   });
 }
 
@@ -235,7 +279,7 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
     `#!${process.execPath}`,
     `if (process.argv[2] === '-v') console.log(${JSON.stringify(fixture.npmVersion)});`,
     "else if (process.argv[2] === 'ci') require('node:fs').mkdirSync('node_modules', { recursive: true });",
-    "else { console.log('gate output stays on the TAP port'); process.exit(3); }",
+    "else { console.log('gate output stays on the TAP port'); console.error('npm error marker'); process.exit(3); }",
   ].join('\n'));
   const result = fixture.run();
   assert.equal(result.status, 3, result.stderr);
@@ -243,6 +287,7 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
   const tap = readFileSync(join(fixture.dir, 'tap'), 'utf8');
   assert.equal(status, `admission-v1 ${fixture.sha} fail:gate:3\n`);
   assert.equal(tap, 'gate output stays on the TAP port\n');
+  assert.equal(Buffer.from(readFileSync(join(fixture.dir, 'gate-stderr'), 'utf8'), 'base64').toString(), 'npm error marker\n');
 
   const generic = 'Admission error: Guest supervisor did not confirm successful execution at the requested SHA';
   const diagnostic = 'Admission error: slot=v2 step=gate exit=3';
@@ -263,8 +308,114 @@ void test('GOGO-82 a failing gate command appends a failure line and never the s
     assert.equal(existsSync(join(destination, 'manifest.json')), false, entry.name);
     assert.equal(existsSync(join(destination, 'failure', 'manifest.json')), entry.expected === diagnostic, entry.name);
     assert.equal(executor.stdout, '', entry.name);
-    assert.equal(executor.stderr, `${entry.expected}\n`, entry.name);
+    assert.equal(executor.stderr.split('\n').at(-2), entry.expected, entry.name);
   }
+});
+
+void test('GOGO-470 F-02 drains verbose stderr without growing a guest file on success', t => {
+  const fixture = guestFixture(t);
+  installCommand(fixture.dir, 'npm', [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    `if (process.argv[2] === '-v') console.log(${JSON.stringify(fixture.npmVersion)});`,
+    "else if (process.argv[2] === 'ci') fs.mkdirSync('node_modules', { recursive: true });",
+    'else {',
+    '  const chunk = Buffer.alloc(65536, 0x78);',
+    '  for (let i = 0; i < 32; i++) fs.writeFileSync(2, chunk);',
+    '  console.log("stderrFileBytes=" + fs.fstatSync(2).size);',
+    '}',
+  ].join('\n'));
+  const result = fixture.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fixture.status(), `admission-v1 ${fixture.sha} 0\n`);
+  assert.equal(readFileSync(join(fixture.dir, 'gate-stderr'), 'utf8'), '');
+  const tap = readFileSync(join(fixture.dir, 'tap'), 'utf8');
+  assert.match(tap, /^stderrFileBytes=\d+\n$/);
+  assert.ok(Number(tap.trim().split('=')[1]) <= 65537, tap);
+});
+
+void test('GOGO-470 F-02 a failing suite sends just the last 65537 bytes to the diagnostic port', t => {
+  const fixture = guestFixture(t);
+  const lastLine = 'npm error code ENOMEM\n';
+  installCommand(fixture.dir, 'npm', [
+    `#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    `if (process.argv[2] === '-v') console.log(${JSON.stringify(fixture.npmVersion)});`,
+    "else if (process.argv[2] === 'ci') fs.mkdirSync('node_modules', { recursive: true });",
+    'else {',
+    '  fs.writeFileSync(2, Buffer.alloc(65536, 0x61));',
+    '  fs.writeFileSync(2, Buffer.alloc(65536, 0x62));',
+    `  fs.writeFileSync(2, ${JSON.stringify(lastLine)});`,
+    '  process.exitCode = 3;',
+    '}',
+  ].join('\n'));
+  const result = fixture.run();
+  assert.equal(result.status, 3, result.stderr);
+  assert.equal(fixture.status(), `admission-v1 ${fixture.sha} fail:gate:3\n`);
+  assert.equal(Buffer.from(readFileSync(join(fixture.dir, 'gate-stderr'), 'utf8'), 'base64').toString(),
+    'b'.repeat(65537 - Buffer.byteLength(lastLine)) + lastLine);
+});
+
+function runGuestDiagnosticsFixture(t: TestContext, stderr: Buffer) {
+  const dir = scratch(t);
+  const head = 'b'.repeat(40);
+  const destination = join(dir, 'record');
+  const tap = 'TAP version 13\n# Subtest: test/integration/temporal.test.ts\n' +
+    '    # Subtest: nested case\n    ok 1 - nested case\n' +
+    '# tests 5\n# pass 1\n# fail 0\n# cancelled 2\n# skipped 1\n# todo 1\n';
+  const imagePin = JSON.parse(readFileSync(new URL('../../tools/trusted-admission/guest-image.json', import.meta.url), 'utf8')) as { sha256: string };
+  installCommand(dir, 'git', `#!/bin/bash\ncase "$1" in rev-parse) echo ${head};; pack-objects) echo fixture;; esac\n`);
+  installCommand(dir, 'xorriso', '#!/bin/bash\nexit 0\n');
+  installCommand(dir, 'curl', '#!/bin/bash\ntouch guest.qcow2\n');
+  installCommand(dir, 'sha256sum', `#!/bin/bash\necho '${imagePin.sha256}  guest.qcow2'\n`);
+  installCommand(dir, 'qemu-img', '#!/bin/bash\necho \'{"format":"qcow2"}\'\n');
+  const encoded = stderr.toString('base64').match(/.{1,76}/g)?.join('\r\n') ?? '';
+  installCommand(dir, 'qemu-system-x86_64', [`#!${process.execPath}`,
+    'const fs = require("node:fs");',
+    'const serial = process.argv.filter((_, index, args) => args[index - 1] === "-serial");',
+    `fs.writeFileSync(serial[1].slice(5), ${JSON.stringify(`admission-v1 ${head} fail:gate:143\n`)});`,
+    `fs.writeFileSync(serial[3].slice(5), ${JSON.stringify(encoded + '\r\n')});`,
+    `process.stdout.write(${JSON.stringify(tap)});`,
+  ].join('\n'));
+  const result = runGateFixture(dir, destination, head, {}, undefined, lifecycleSlot);
+  assert.equal(result.status, 1, result.stderr);
+  return { result, destination, tap };
+}
+
+void test('GOGO-470 F-03 logs only allowed diagnostics and excludes cropped PEM and opaque env values', t => {
+  // The first byte of the guest's 65537-byte capture is already inside the PEM body.
+  const body = 'discarded-fragment\nYWJjZGVmZ2hpamtsbW5vcHFy\n-----END PRIVATE KEY-----\n' +
+    'opaqueFixtureValue8a91\nTOKEN=fixture-credential\n::add-mask::fixture-command\n' +
+    'Error [ERR_WORKER_OUT_OF_MEMORY]: free form env value\nnpm error code ENOMEM\n';
+  const stderr = Buffer.from('x'.repeat(65537 - Buffer.byteLength(body)) + body);
+  const { result, destination, tap } = runGuestDiagnosticsFixture(t, stderr);
+  assert.match(result.stderr, /npmExit=143 signalHint=SIGTERM/);
+  assert.match(result.stderr, /tests=5 pass=1 fail=0 cancelled=2 skipped=1 todo=1 lastUnfinished=temporal\.test\.ts/);
+  assert.doesNotMatch(result.stderr, /YWJjZGVm|PRIVATE KEY|opaqueFixture|fixture-credential|add-mask|free form/);
+  assert.match(result.stderr, /guest stderr \| Error \[ERR_WORKER_OUT_OF_MEMORY\]/);
+  assert.match(result.stderr, /guest stderr \| ENOMEM/);
+  const receipt = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
+  assert.doesNotMatch(receipt, /stderr|lost worker|signalHint|lastUnfinished|cancelled/);
+  assert.equal(failureReceiptSchema.parse(JSON.parse(receipt)).diagnostic.tapBytes, Buffer.byteLength(tap));
+});
+
+void test('GOGO-470 F-04 bounds the final console.error record including header, prefixes and newline', t => {
+  // R2 retains these complete lines and then adds a prefix to each, exceeding both caps.
+  const line = 'Error [ERR_WORKER_OUT_OF_MEMORY]: ' + 'é'.repeat(146) + '\n';
+  const { result } = runGuestDiagnosticsFixture(t, Buffer.from(line.repeat(200)));
+  const diagnostics = result.stderr.slice(result.stderr.indexOf('Admission guest failure:'),
+    result.stderr.lastIndexOf('Admission error:'));
+  assert.ok(diagnostics.endsWith('\n'));
+  const bytes = Buffer.byteLength(diagnostics);
+  const lines = diagnostics.split('\n').length - 1;
+  assert.ok(bytes <= 64 * 1024 && lines <= 200, `console.error wrote ${bytes} bytes across ${lines} lines`);
+  assert.match(diagnostics, /guest stderr \| Error \[ERR_WORKER_OUT_OF_MEMORY\]\n/);
+});
+
+void test('GOGO-470 guest failure withholds ambiguous and incomplete TAP fields', async () => {
+  const { formatGuestFailure } = await import('../../tools/trusted-admission/diagnostics.ts');
+  assert.match(formatGuestFailure(lifecycleSlot, 1, '# Subtest: temporal.test.ts\nok 1 - temporal.test.ts\n# pass 1\n# pass 2\n# todo 0'),
+    /tests=unknown pass=unknown fail=unknown cancelled=unknown skipped=unknown todo=unknown lastUnfinished=unknown/);
 });
 
 const pgSlot = 'integration-postgres-b-publication';
@@ -290,9 +441,33 @@ function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   const receipt = failureReceiptSchema.parse(JSON.parse(text));
   assert.equal(receipt.measuredSha, head);
   assert.equal(result.stdout, '');
-  assert.ok(result.stderr.length <= 512 + 'Admission error: \n'.length);
+  assert.ok(result.stderr.split('\n').at(-2)!.length <= 512 + 'Admission error: '.length);
   return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
 }
+
+void test('#480 canonical decisions retain pre-split PostgreSQL failure labels', () => {
+  for (const [slot, file, name, currentSlot, currentFile] of [
+    ['integration-postgres-a', 'postgres.test.ts', '#415/A-01 dispatched pilot turns keep their slot',
+      'integration-postgres-a-entry', 'postgres-a-entry.test.ts'],
+    [pgSlot, 'postgres-g5-publication.ts', '#351 G5 CLI Telegram binding and concurrent run conflict',
+      'integration-postgres-b-publication-reconcile', 'postgres-g5-publication.ts'],
+  ]) {
+    const failure = {
+      executor: { runId: 12, attempt: 1 }, checkRunId: 34,
+      diagnostic: { slot, file, name, step: 'gate', exit: 1, ordinal: 1,
+        failureType: 'testCodeFailure', pass: 0, fail: 1, skip: 0, tapBytes: 100 },
+    };
+    assert.deepEqual(guestFailureSchema.parse(failure), failure);
+    const receipt = {
+      ...failure, schemaVersion, requestArtifact: { runId: 10, attempt: 1, artifactId: 56, contentDigest: 'a'.repeat(64) },
+      nonce: 'b'.repeat(64), measuredSha: 'c'.repeat(40),
+    };
+    assert.equal(failureReceiptSchema.safeParse(receipt).success, false);
+    assert.equal(failureReceiptSchema.safeParse({
+      ...receipt, diagnostic: { ...receipt.diagnostic, slot: currentSlot, file: currentFile },
+    }).success, true);
+  }
+});
 
 void test('#409 failure receipts expose PostgreSQL case and file labels only in their assigned slot', t => {
   const admissionSlot = 'integration-postgres-c';
@@ -304,7 +479,16 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const recoveryTitle = 'PostgreSQL G5 recovery';
   const recoveryFile = 'postgres-g5-recovery.ts';
   const recoveryCase = '#384 G5 lost push acknowledgement runs only the pending pull';
+  const entryFile = 'postgres-a-entry.test.ts';
+  const entryCase = '#415/A-01 dispatched pilot turns keep their slot';
+  const reconcileFile = 'postgres-g5-publication.ts';
+  const reconcileCase = '#351 G5 CLI Telegram binding and concurrent run conflict';
   for (const [slot, title, file, name, expectedFile, expectedName] of [
+    ['integration-postgres-a-entry', 'PostgreSQL + pgvector admission entry', entryFile, entryCase, entryFile, entryCase],
+    ['integration-postgres-a', 'PostgreSQL + pgvector persistence and restore', entryFile, entryCase, 'unknown', 'unknown'],
+    ['integration-postgres-b-publication-reconcile', 'PostgreSQL G5 publication reconciliation',
+      reconcileFile, reconcileCase, reconcileFile, reconcileCase],
+    [pgSlot, pgTitle, reconcileFile, reconcileCase, reconcileFile, 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
     [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],
@@ -739,7 +923,7 @@ void test('TA2-F-04 stops the guest before an oversized serial producer reaches 
   const dir = scratch(t);
   installCommand(dir, 'qemu-system-x86_64', `#!${process.execPath}\n` + [
     "const fs = require('node:fs');",
-    "const backend = process.argv.at(-1);",
+    "const backend = process.argv.filter((_, index, args) => args[index - 1] === '-serial')[2];",
     "const serial = backend.startsWith('file:') ? fs.openSync(backend.slice(5), 'w') : 1;",
     "const oversized = fs.existsSync('oversized');",
     "fs.writeFileSync(serial, Buffer.alloc(8 * 1024 * 1024 + Number(oversized), 'x'));",

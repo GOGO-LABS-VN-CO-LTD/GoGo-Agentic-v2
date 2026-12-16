@@ -28,6 +28,7 @@ const adminControl = { group: 'gogo-admission-control', labels: ['self-hosted', 
 const blacksmith = 'blacksmith-4vcpu-ubuntu-2604';
 const sengi = 'sengi-basic-2-ubuntu-2404';
 const githubHosted = 'ubuntu-24.04';
+const v2Runner = "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}";
 // Owner design (R03-SEC-01b): the brain-real job checks out an authorized candidate on its own guarded group.
 const brainRealRunner = { group: 'brain-real', labels: ['self-hosted', 'macOS', 'ARM64'] };
 
@@ -38,18 +39,18 @@ const ciProtectedRef = "${{ (github.base_ref == 'develop' || github.base_ref == 
 
 const expected: Record<string, Record<string, unknown>> = {
   // #143-a: KVM guest measurement, dispatch from develop only; pull requests only compile without privileges.
-  'brain-dispatch-window.yml': { compile: blacksmith, refuse: blacksmith, measure: blacksmith },
-  'brain-real.yml': { preflight: blacksmith, 'brain-real': brainRealRunner },
-  'ci-guest-like.yml': { 'guest-like': blacksmith },
-  'ci.yml': { 'guest-like': undefined, 'admitted-tree': blacksmith, scope: blacksmith, receipts: blacksmith, v2: blacksmith,
-    'integration-suite-linux': blacksmith, integration: blacksmith },
+  'brain-dispatch-window.yml': { compile: v2Runner, refuse: v2Runner, measure: v2Runner },
+  'brain-real.yml': { preflight: v2Runner, 'brain-real': brainRealRunner },
+  'ci-guest-like.yml': { 'guest-like': v2Runner },
+  'ci.yml': { 'guest-like': undefined, 'admitted-tree': v2Runner, scope: v2Runner, receipts: v2Runner, v2: v2Runner,
+    'integration-suite-linux': v2Runner, integration: v2Runner },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
-  'guest-kvm-probe.yml': { refuse: blacksmith, probe: blacksmith },
-  'integration-one.yml': { run: blacksmith },
+  'guest-kvm-probe.yml': { refuse: v2Runner, probe: v2Runner },
+  'integration-one.yml': { run: v2Runner },
   'trusted-admission-controller.yml': { request: adminControl },
   'trusted-admission-e2e.yml': { 'timeout-canary': adminControl, observe: adminControl },
-  'trusted-admission-executor.yml': { plan: adminControl, suite: blacksmith, collect: adminControl },
+  'trusted-admission-executor.yml': { plan: adminControl, suite: v2Runner, collect: adminControl },
   'trusted-admission-master-signal.yml': { signal: githubHosted },
   'trusted-admission-observe.yml': { verify: adminControl },
   'trusted-admission-publish.yml': { publish: githubHosted, 'report-sweep-failure': githubHosted },
@@ -178,7 +179,10 @@ function violations(workflows: Map<string, Workflow>): string[] {
       const where = `${file}#${name}`;
       const runsOn = job['runs-on'];
       const text = JSON.stringify(job);
-      if (JSON.stringify(runsOn ?? '').includes('${{')) found.push(`${where}: runs-on must be static`);
+      const allowedSelector = runsOn === v2Runner && expected[file]?.[name] === v2Runner;
+      if (JSON.stringify(runsOn ?? '').includes('${{') && !allowedSelector) {
+        found.push(`${where}: runs-on must be static or use the approved V2_RUNNER selector on an allowed job`);
+      }
       const appKey = text.includes('ADMISSION_APP_PRIVATE_KEY') || JSON.stringify(job.environment ?? '').includes('trusted-admission');
       if (appKey && runsOn !== githubHosted && runsOn !== sengi) {
         found.push(`${where}: App key job must run on an ephemeral GitHub-hosted/Sengi VM, never Blacksmith or self-hosted`);
@@ -205,6 +209,12 @@ function violations(workflows: Map<string, Workflow>): string[] {
   }
   return found;
 }
+
+void test('#478 exactly 15 jobs use the V2_RUNNER selector and none pin Blacksmith', () => {
+  const runners = [...loadWorkflows().values()].flatMap(workflow => Object.values(workflow.jobs).map(job => job['runs-on']));
+  assert.equal(runners.filter(runner => runner === blacksmith).length, 0, 'jobs still pinned to Blacksmith');
+  assert.equal(runners.filter(runner => runner === v2Runner).length, 15);
+});
 
 void test('#132 every job runs on its decided runner', () => {
   const workflows = loadWorkflows();
@@ -337,7 +347,12 @@ void test('#132 the invariant catches each forbidden placement', () => {
   const brain = mutate('brain-real.yml', workflow => { (workflow.jobs['brain-real'] as Job)['runs-on'] = macMini; });
   assert.ok(brain.some(line => line === 'brain-real.yml#brain-real: self-hosted job references candidate code'), brain.join('\n'));
   const dynamic = mutate('trusted-admission-observe.yml', workflow => { (workflow.jobs.verify as Job)['runs-on'] = '${{ inputs.runner }}'; });
-  assert.deepEqual(dynamic, ['trusted-admission-observe.yml#verify: runs-on must be static']);
+  const selectorError = 'runs-on must be static or use the approved V2_RUNNER selector on an allowed job';
+  assert.deepEqual(dynamic, [`trusted-admission-observe.yml#verify: ${selectorError}`]);
+  const misplaced = mutate('guest-image-build.yml', workflow => { (workflow.jobs.build as Job)['runs-on'] = v2Runner; });
+  assert.deepEqual(misplaced, [`guest-image-build.yml#build: ${selectorError}`]);
+  const unbounded = mutate('ci.yml', workflow => { (workflow.jobs.scope as Job)['runs-on'] = '${{ vars.V2_RUNNER }}'; });
+  assert.deepEqual(unbounded, [`ci.yml#scope: ${selectorError}`]);
 });
 
 void test('#132 self-hosted detection covers group, label list and inline label forms', () => {
@@ -374,7 +389,7 @@ void test('#132 candidate CI checks Docker before running its gates', () => {
 void test('#135 candidate jobs consume only the result of protected receipt lookup', () => {
   const workflow = loadWorkflows().get('ci.yml') ?? assert.fail('ci.yml missing');
   const assertProtectedCheckout = (job: Job) => {
-    assert.equal(job['runs-on'], blacksmith);
+    assert.equal(job['runs-on'], v2Runner);
     assert.deepEqual(job.permissions, { actions: 'read', contents: 'read' });
     assert.deepEqual(checkoutSteps(job).map(step => step.with), [{ ref: ciProtectedRef, 'persist-credentials': false }]);
     assert.equal(steps(job).filter(step => tokenReference.test(JSON.stringify(step))).length, 1);
@@ -403,7 +418,7 @@ void test('#135 candidate jobs consume only the result of protected receipt look
   }
 });
 
-void test('candidate CI pins Node and npm on Blacksmith', () => {
+void test('candidate CI pins Node and npm', () => {
   const jobs = loadWorkflows().get('ci.yml')?.jobs ?? assert.fail('ci.yml missing');
   for (const name of ['scope', 'integration-suite-linux']) {
     const setup = steps(jobs[name] as Job).find(step => step.uses === 'actions/setup-node@v4');

@@ -39,7 +39,7 @@ void test('#429 integration-one is a dispatch-only, read-only, develop-only advi
   assert.doesNotMatch(text, /test-name-pattern|NODE_OPTIONS|workflow_sha/u);
   assert.deepEqual(workflow.permissions, { contents: 'read' });
   assert.equal(job.if, "github.ref == 'refs/heads/develop'");
-  assert.equal(job['runs-on'], 'blacksmith-4vcpu-ubuntu-2604');
+  assert.equal(job['runs-on'], "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}");
   assert.ok(job['timeout-minutes'] <= 20, 'no longer than the CI integration job');
   assert.equal(step('Run ')['timeout-minutes'], 19);
   assert.doesNotMatch(text, /\$\{\{\s*secrets\./u, 'the lane must not read secrets');

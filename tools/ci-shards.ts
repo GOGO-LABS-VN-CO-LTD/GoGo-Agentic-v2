@@ -2,7 +2,6 @@ import { appendFileSync } from 'node:fs';
 
 const temporalGate = 'Temporal integration';
 
-// Candidate shards run on the static Blacksmith runner in ci.yml (TA-HOST-132).
 export const integrationShards = [
   {
     name: 'integration-postgres-a',
@@ -20,7 +19,6 @@ export const integrationShards = [
       '#454/A-02 create predecessor migration preserves historical caller receipts',
     ],
     gate: 'Reject a skipped or empty integration run',
-    runner: 'blacksmith',
   },
   {
     name: 'integration-postgres-b-publication',
@@ -38,7 +36,6 @@ export const integrationShards = [
       '#351 G5 CLI Telegram binding and concurrent topic conflict',
     ],
     gate: 'Reject a skipped or empty integration run',
-    runner: 'blacksmith',
   },
   {
     name: 'integration-postgres-b-recovery',
@@ -52,7 +49,6 @@ export const integrationShards = [
       '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     ],
     gate: 'Reject a skipped or empty integration run',
-    runner: 'blacksmith',
   },
   {
     name: 'integration-postgres-c',
@@ -61,7 +57,6 @@ export const integrationShards = [
     title: 'PostgreSQL G5 ordered pilot admission',
     minimum: 5,
     gate: 'Reject a skipped or empty integration run',
-    runner: 'blacksmith',
   },
   {
     name: 'integration-temporal-lifecycle',
@@ -70,7 +65,6 @@ export const integrationShards = [
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
     minimum: 39,
-    runner: 'blacksmith',
   },
   {
     name: 'integration-temporal-pilot-dispatch-planner',
@@ -79,7 +73,6 @@ export const integrationShards = [
     title: 'Temporal G5 pilot dispatch and planner',
     minimum: 16,
     gate: temporalGate,
-    runner: 'blacksmith',
   },
   {
     name: 'integration-temporal-pilot-transition-close',
@@ -88,7 +81,6 @@ export const integrationShards = [
     title: 'Temporal G5 pilot transition and close',
     minimum: 13,
     gate: temporalGate,
-    runner: 'blacksmith',
   },
   {
     name: 'integration-temporal-pilot-critique',
@@ -97,7 +89,6 @@ export const integrationShards = [
     title: 'Temporal G5 pilot critique',
     minimum: 25,
     gate: temporalGate,
-    runner: 'blacksmith',
   },
   {
     name: 'integration-temporal-workflow',
@@ -106,7 +97,6 @@ export const integrationShards = [
     script: 'test:temporal-workflow:it',
     title: 'Workflow behavior on the pinned Temporal server',
     minimum: 15,
-    runner: 'blacksmith',
   },
   {
     // R03 2b (F-04): Brain reauthorization through the reasoning Activity on the pinned server.
@@ -116,7 +106,6 @@ export const integrationShards = [
     script: 'test:temporal-brain:it',
     title: 'F-04 Brain reauthorization through Temporal on the pinned server',
     minimum: 2,
-    runner: 'blacksmith',
   },
   {
     // BR-20 PR1 (Owner ci-policy 2026-11-25): stock Temporal privilege oracle. Minimum = the nine
@@ -127,13 +116,11 @@ export const integrationShards = [
     script: 'test:temporal-br20:it',
     title: 'BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker',
     minimum: 9,
-    runner: 'blacksmith',
   },
   {
     name: 'integration-launcher',
     kind: 'launcher',
     gate: 'Supervised read-only launcher integration',
-    runner: 'blacksmith',
   },
   {
     // G5 #18 slice 1 (design Rev 2, Owner-go 2026-11-22): supervised stop on real Docker.
@@ -145,7 +132,6 @@ export const integrationShards = [
     minimum: 12,
     requiredCase: 'VerifiedStopUnder20ContendedRuns',
     // Linux only: the descendant oracle reads host /proc (test/integration/execution-stop.test.ts:41-49, 93).
-    runner: 'blacksmith',
   },
   {
     // G5 #19 slice 2: full-migration PostgreSQL lease fencing and linked-worktree recovery.
@@ -156,13 +142,14 @@ export const integrationShards = [
     title: 'G5 workspace ownership',
     minimum: 10,
     requiredCase: 'FixRoundResumesSameSessionAndTree',
-    runner: 'blacksmith',
   },
 ] as const;
 
 if (import.meta.main) {
-  const output = `integration_matrix=${JSON.stringify({ include: integrationShards })}\n`;
-  const { GITHUB_OUTPUT } = process.env;
+  const { GITHUB_OUTPUT, INTEGRATION_RUNNER } = process.env;
+  const runner = INTEGRATION_RUNNER || 'ubuntu-24.04';
+  const include = integrationShards.map(shard => ({ ...shard, runner }));
+  const output = `integration_matrix=${JSON.stringify({ include })}\n`;
   if (GITHUB_OUTPUT) appendFileSync(GITHUB_OUTPUT, output);
   else process.stdout.write(output);
 }

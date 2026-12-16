@@ -144,9 +144,13 @@ void test('labeled draft develop CI and other active lanes keep full scope', t =
     const outputs = readOutputs(output);
     assert.deepEqual(outputs, pr ? { v2: 'true', integration: 'true' } : {}, lane);
     assert.equal(condition(matrix.if, { steps: { classify: { outputs } } }), true, lane);
-    execFileSync('bash', ['-ec', matrix.run], { cwd: directory, env });
+    execFileSync('bash', ['-ec', matrix.run], {
+      cwd: directory, env: { ...env, ...stepEnv(matrix, { vars: { V2_RUNNER: '' } }) },
+    });
     const scopeOutputs = readOutputs(output);
-    assert.deepEqual(JSON.parse(scopeOutputs.integration_matrix ?? ''), { include: integrationShards }, lane);
+    assert.deepEqual(JSON.parse(scopeOutputs.integration_matrix ?? ''), {
+      include: integrationShards.map(shard => ({ ...shard, runner: 'ubuntu-24.04' })),
+    }, lane);
 
     const needs = runJobs(github, undefined, { result: 'success', outputs: scopeOutputs });
     assert.equal(needs.scope?.result, 'success', lane);

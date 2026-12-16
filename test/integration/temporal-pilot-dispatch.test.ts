@@ -9,10 +9,6 @@ void test('#327 production dispatch preload keeps the off-host attempt bound thr
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 300_000,
 }, t => g5PilotDispatchCase(t, false, false, undefined, undefined, true));
 
-void test('#382 Temporal replacement worker recovers claim and custody receipts', {
-  skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
-}, t => g5PilotAdmissionCase(t, 'claim-successor-restart'));
-
 void test('#384 G5 terminal policy projects abandon and cancellation through the Goal worker', {
   skip: process.env.V2_TEMPORAL_IT !== '1', timeout: 480_000,
 }, async t => {

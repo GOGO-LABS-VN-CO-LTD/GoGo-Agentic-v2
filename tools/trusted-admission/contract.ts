@@ -159,18 +159,18 @@ const fileLabels = {
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts', 'temporal-pilot-planner.test.ts',
     ...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
-    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts',
     'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
   ],
   [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
   [temporalPilotCritiqueSlot]: [
-    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-caller-reissue-legacy.test.ts',
   ],

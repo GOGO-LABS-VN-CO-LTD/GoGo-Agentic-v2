@@ -50,7 +50,7 @@ jobs:
     name: Admission / ${{ matrix.slot }}
     # Issue #132: the guest runs candidate code and needs /dev/kvm on Linux, so never the Mac mini.
     # KVM on this label is NOT yet measured: dispatch guest-kvm-probe.yml on develop before relying on it.
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     timeout-minutes: 36
     strategy:
       fail-fast: true

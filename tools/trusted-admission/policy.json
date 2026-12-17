@@ -8,14 +8,14 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1005
+      "minimum": 1006
     },
     {
       "slot": "integration-v2-unit-b",
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1602
+      "minimum": 1605
     },
     {
       "slot": "integration-postgres-a-entry",

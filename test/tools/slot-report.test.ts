@@ -106,14 +106,14 @@ void test('#426 the measured count equals what the admission gate observes', () 
 });
 
 void test('#354 both unit rosters cover the added cases and report stale minimums', () => {
-  for (const [slot, previous, minimum] of [
-    ['integration-v2-unit-a', 1005, 1006],
-    ['integration-v2-unit-b', 1602, 1605],
+  for (const [slot, previous, minimum, skipped] of [
+    ['integration-v2-unit-a', 1005, 1006, 50],
+    ['integration-v2-unit-b', 1602, 1605, 59],
   ] as const) {
     const gate = tapGate(slot);
     const unit = v2UnitShard(slot)!;
     assert.ok(unit.minimum >= minimum, slot);
-    const tap = unitTap(unit);
+    const tap = unitTap(unit, 0, skipped);
     const stale = slotReport({ ...gate, minimum: previous }, tap);
     assert.deepEqual(stale.edits, [
       `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${slot} minimum ${previous} -> ${unit.minimum}`,

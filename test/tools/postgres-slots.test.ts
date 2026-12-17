@@ -100,9 +100,9 @@ function readCases(command: string, admissionGuest = false) {
       DOCKER_HOST: admissionGuest ? 'unix:///run/user/1000/docker.sock' : '',
     },
   });
-  return [...tap.matchAll(/^((?: {4}){0,2})ok \d+ - (.+?)( # SKIP(?: .*)?)?$/gm)]
-    .map(([, indent, name = '', skip]) => ({
-      depth: indent?.length, name: name.replaceAll('\\#', '#'), skipped: skip !== undefined,
+  return [...tap.matchAll(/^((?: {4}){0,2})(ok|not ok) \d+ - (.+?)( # (?:SKIP|TODO)(?: .*)?)?$/gm)]
+    .map(([, indent, outcome, name = '', directive]) => ({
+      depth: indent?.length, name: name.replaceAll('\\#', '#'), passed: outcome === 'ok' && directive === undefined,
     }));
 }
 
@@ -203,21 +203,37 @@ void test('#420 F-02 PostgreSQL B recovery registers both #384 lease subtests un
   const parentName = '#384 G5 lost push acknowledgement runs only the pending pull';
   const parent = cases.findIndex(({ depth, name }) => depth === 4 && name === parentName);
   assert.ok(parent >= 0, parentName);
-  assert.equal(cases[parent]?.skipped, false);
+  assert.equal(cases[parent]?.passed, true);
   const preceding = cases.slice(0, parent).findLastIndex(({ depth }) => depth !== 8);
   assert.deepEqual(cases.slice(preceding + 1, parent), [
-    { depth: 8, name: 'live lease keeps the pending pull on the original attempt', skipped: false },
-    { depth: 8, name: 'expired lease hands the pending pull to one successor', skipped: false },
+    { depth: 8, name: 'live lease keeps the pending pull on the original attempt', passed: true },
+    { depth: 8, name: 'expired lease hands the pending pull to one successor', passed: true },
   ]);
 });
 
-void test('PostgreSQL A entry omits #391 from unit runs in both hosted and admission guest environments', () => {
+function postgresAEntryRegistrationScript() {
   const script = scripts['test:it:a:entry'] ?? assert.fail('missing PostgreSQL slot A entry script');
+  const prefix = 'V2_PG_IT=1 node --import tsx ';
+  assert.ok(script.startsWith(prefix));
+  return prefix + '--experimental-test-module-mocks --import ./test/fixtures/postgres-a-entry-registration.ts ' +
+    script.slice(prefix.length);
+}
+
+void test('PostgreSQL A entry omits #391 from unit runs in both Linux lanes', () => {
+  const script = postgresAEntryRegistrationScript();
   const hosted = listCases(script).filter(({ depth }) => depth === 0);
   const guest = listCases(script, true).filter(({ depth }) => depth === 0);
   assert.ok(!hosted.some(({ name }) => name === rootlessPublishPort));
   assert.ok(!guest.some(({ name }) => name === rootlessPublishPort));
   assert.deepEqual(guest, hosted);
+});
+
+void test('PostgreSQL A entry runs #391 once only in the opted-in Linux admission guest', () => {
+  const script = postgresAEntryRegistrationScript().replace(' --test ', " --test --test-name-pattern='^#391 ' ");
+  const rootlessCases = (admissionGuest: boolean) => readCases(script, admissionGuest)
+    .filter(({ name }) => name === rootlessPublishPort);
+  assert.deepEqual(rootlessCases(false), []);
+  assert.deepEqual(rootlessCases(true), [{ depth: 0, name: rootlessPublishPort, passed: true }]);
 });
 
 void test('PostgreSQL A entry owns the twelve original direct cases through #383', () => {

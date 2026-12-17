@@ -211,10 +211,13 @@ void test('#420 F-02 PostgreSQL B recovery registers both #384 lease subtests un
   ]);
 });
 
-void test('PostgreSQL A entry registers #391 exactly once in the Linux admission guest', () => {
+void test('PostgreSQL A entry omits #391 from unit runs in both hosted and admission guest environments', () => {
   const script = scripts['test:it:a:entry'] ?? assert.fail('missing PostgreSQL slot A entry script');
-  const cases = listCases(script, true).filter(({ depth }) => depth === 0).map(({ name }) => name);
-  assert.deepEqual(cases.sort(), [...slotACases, ...(process.platform === 'linux' ? [rootlessPublishPort] : [])].sort());
+  const hosted = listCases(script).filter(({ depth }) => depth === 0);
+  const guest = listCases(script, true).filter(({ depth }) => depth === 0);
+  assert.ok(!hosted.some(({ name }) => name === rootlessPublishPort));
+  assert.ok(!guest.some(({ name }) => name === rootlessPublishPort));
+  assert.deepEqual(guest, hosted);
 });
 
 void test('PostgreSQL A entry owns the twelve original direct cases through #383', () => {

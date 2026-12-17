@@ -25,9 +25,8 @@ void test('PostgreSQL container builder receives 1 vCPU and 1 GiB', async () => 
 const optedIn = process.env.V2_PG_IT === '1';
 const admissionGuest = process.platform === 'linux' && process.env.HOME === '/home/admission' &&
   process.env.DOCKER_HOST === 'unix:///run/user/1000/docker.sock';
-if (admissionGuest) {
+if (optedIn && admissionGuest) {
   void test('#391 RootlessKit publishes PostgreSQL outside the client port range', {
-    skip: !optedIn,
     timeout: 150_000,
   }, rootlessPublishPortCase);
 }

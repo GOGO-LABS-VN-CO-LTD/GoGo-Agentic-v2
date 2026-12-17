@@ -2034,7 +2034,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           workerBroker: new ConnectionBroker(app, journal, false, config), worker: (await resolve('worker')).context, owner: reviewer.context, grant: callerGrants['goal.control.owner']!,
         } : undefined;
         await verifyPilotAdmission(t, admission, config, admin, query, cli,
-          (goalId, approvalId) => invoke([], { G5_DAEMON_ID: 'unavailable-daemon' }, 'run-card', goalId, approvalId),
+          (goalId, approvalId) => invoke([], { G5_TEST_EXECUTION_DAEMON: 'unavailable-daemon' }, 'run-card', goalId, approvalId),
           files.ownerKey.privateKey, approval.grantId,
           admissionModelTrace, async claims => {
             const control = postgresPool(await dsn(config.database.control!), 1);

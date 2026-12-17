@@ -528,9 +528,15 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   const runCard = () => cli('run-card', path.goalId, approvalId);
   let authorizedAt = approved.event.sequence;
   if (release) {
+    const projectedSequence = async () => revision.parse((await query(`SELECT workflow_sequence::int
+      FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys)).rows[0]?.workflow_sequence);
+    const beforeProjection = await projectedSequence();
+    t.diagnostic(`queued approval sequence=${authorizedAt}, workflow_sequence before run-card=${beforeProjection}`);
+    assert.ok(beforeProjection < authorizedAt, 'queued approval must still be pending projection before run-card');
     assert.deepEqual(await runCard(), {
       status: 'queued', reason: 'route_busy', approvalId, planDigest: prepared.planDigest,
     });
+    assert.ok(await projectedSequence() >= authorizedAt, 'run-card must project the queued approval before returning');
     assert.deepEqual(await runCardWithoutRoute(path.goalId, approvalId), {
       status: 'blocked', reason: 'execution_readiness_blocked', approvalId, planDigest: prepared.planDigest,
     });

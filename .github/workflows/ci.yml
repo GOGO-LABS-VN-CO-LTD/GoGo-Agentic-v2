@@ -85,6 +85,7 @@ jobs:
     outputs:
       v2: ${{ steps.classify.outputs.v2 }}
       integration: ${{ steps.classify.outputs.integration }}
+      v2_matrix: ${{ steps.matrix.outputs.v2_matrix }}
       integration_matrix: ${{ steps.matrix.outputs.integration_matrix }}
     steps:
       - uses: actions/checkout@v4
@@ -114,9 +115,9 @@ jobs:
             exit 0
           fi
           printf 'v2=true\nintegration=true\n' >> "$GITHUB_OUTPUT"
-      - name: Load integration shards
+      - name: Load V2 and integration shards
         id: matrix
-        if: steps.classify.outputs.integration != 'false'
+        if: steps.classify.outputs.v2 != 'false' || steps.classify.outputs.integration != 'false'
         env:
           INTEGRATION_RUNNER: *integration_runner
         run: node tools/ci-shards.ts
@@ -162,41 +163,39 @@ jobs:
           node --input-type=module <<'NODE'
           import { appendFileSync } from 'node:fs';
           import { findCiReceipt } from './tools/find-ci-receipt.ts';
-          import { integrationShards } from './tools/ci-shards.ts';
+          import * as shards from './tools/ci-shards.ts';
 
           const { GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA, GITHUB_OUTPUT,
             CHECK_V2, CHECK_INTEGRATION } = process.env;
           if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
 
           const slots = [
-            ...(CHECK_V2 === 'true' ? ['v2'] : []),
-            ...(CHECK_INTEGRATION === 'true' ? integrationShards.map(({ name }) => name) : []),
+            // Before the protected base adopts the new slots, run them without reuse.
+            ...(CHECK_V2 === 'true' ? (shards.v2Shards ?? []).map(({ name }) => name) : []),
+            ...(CHECK_INTEGRATION === 'true' ? shards.integrationShards.map(({ name }) => name) : []),
           ];
           const entries = await Promise.all(slots.map(async name => {
             const run = await findCiReceipt(GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, CANDIDATE_SHA,
-              fetch, name === 'v2' ? undefined : name);
+              fetch, name);
             if (run !== null) console.log(`Reusing ${name} verification for ${CANDIDATE_SHA} from CI run ${run}`);
             return [name, run !== null];
           }));
           appendFileSync(GITHUB_OUTPUT, `reused=${JSON.stringify(Object.fromEntries(entries))}\n`);
           NODE
 
-  v2:
-    # Keep skipped PR lanes from satisfying legacy required check names.
-    name: >-
-      ${{ github.event_name == 'pull_request' &&
-      ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
-      (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
-      'legacy-v2-inactive' || 'v2' }}
+  v2-shards:
+    name: ${{ matrix.name }}
     needs: [scope, receipts]
-    if: ${{ !cancelled() && needs.scope.result != 'skipped' && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
-    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.v2 != 'false' && needs.scope.outputs.v2_matrix != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scope.outputs.v2_matrix) }}
+    runs-on: *integration_runner
     timeout-minutes: 20
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
-      group: v2-${{ github.event.pull_request.head.sha || github.sha }}
-      # Serialize verification across push and PR events.
+      group: v2-${{ matrix.name }}-${{ github.event.pull_request.head.sha || github.sha }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -212,30 +211,128 @@ jobs:
       - name: Read protected receipt result
         id: receipt
         env:
-          REUSED: ${{ fromJSON(needs.receipts.outputs.reused || '{}').v2 || 'false' }}
+          REUSED: ${{ fromJSON(needs.receipts.outputs.reused || '{}')[matrix.name] || 'false' }}
         run: printf 'reused=%s\n' "$REUSED" >> "$GITHUB_OUTPUT"
-      - name: Verify and build V2 (${{ env.CANDIDATE_SHA }})
+      - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
         if: steps.receipt.outputs.reused != 'true'
+        env:
+          V2_SCRIPT: ${{ matrix.script }}
+          V2_SLOT: ${{ matrix.name }}
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           printf 'Candidate %s on %s\n' "$(git rev-parse HEAD)" "$RUNNER_NAME"
-          docker run --rm -v "$PWD":/src:ro node:22.22.2 sh -ec '
+          docker run --rm -v "$PWD":/src:ro -e V2_SCRIPT -e V2_SLOT node:22.22.2 sh -ec '
             mkdir -p /check
             cp -a /src/. /check/
             chown -R node:node /check
             cd /check
-            setpriv --reuid=node --regid=node --clear-groups env HOME=/home/node sh -ec "
+            setpriv --reuid=node --regid=node --clear-groups env HOME=/home/node bash -e -o pipefail -c "
               test \$(node -v) = v22.22.2
               test \$(npm -v) = 10.9.7
               npm ci --no-audit --no-fund
-              npm run check"'
+              if [[ \$V2_SLOT == v2-verify ]]; then
+                npm run \"\$V2_SCRIPT\"
+              else
+                npm run \"\$V2_SCRIPT\" | tee /tmp/v2-unit.tap
+                node --import tsx tools/slot-report.ts \"\$V2_SLOT\" /tmp/v2-unit.tap
+              fi"'
+
+  v2:
+    # Keep skipped PR lanes from satisfying legacy required check names.
+    name: >-
+      ${{ github.event_name == 'pull_request' &&
+      ((github.base_ref == 'develop' && github.event.pull_request.draft == false) ||
+      (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
+      'legacy-v2-inactive' || 'v2' }}
+    needs: [scope, receipts, v2-shards]
+    if: ${{ !cancelled() && needs.scope.result != 'skipped' && (needs.scope.result != 'success' || needs.scope.outputs.v2 != 'false') }}
+    runs-on: *integration_runner
+    timeout-minutes: 20
+    permissions: *actions_read
+    steps:
+      - name: Verify the full V2 shard roster
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REUSED: ${{ needs.receipts.outputs.reused || '{}' }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SHARDS_RESULT: ${{ needs.v2-shards.result }}
+        run: |
+          node --input-type=module <<'NODE'
+          const { CANDIDATE_SHA, GH_TOKEN, GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
+            REUSED, SCOPE_RESULT, SHARDS_RESULT } = process.env;
+          if (SCOPE_RESULT !== 'success' || SHARDS_RESULT !== 'success') throw new Error('V2 scope or shard job failed');
+          if (!/^[a-f0-9]{40}$/.test(CANDIDATE_SHA)) throw new Error('Invalid candidate SHA');
+          const expected = new Map([
+            ['v2-verify', 'Verify V2 guards and build'],
+            ['integration-v2-unit-a', 'Run V2 unit A'],
+            ['integration-v2-unit-b', 'Run V2 unit B'],
+          ]);
+          const actions = `${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions`;
+          const api = async url => {
+            const response = await fetch(url, {
+              headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${GH_TOKEN}` },
+              redirect: 'error', signal: AbortSignal.timeout(15_000),
+            });
+            if (!response.ok) throw new Error(`Cannot read V2 jobs (${response.status})`);
+            return response.json();
+          };
+          const latest = new Map();
+          for (let attempt = Number(GITHUB_RUN_ATTEMPT); attempt >= 1; attempt--) {
+            const { jobs, total_count } = await api(`${actions}/runs/${GITHUB_RUN_ID}/attempts/${attempt}/jobs?per_page=100`);
+            if (!Array.isArray(jobs) || jobs.length !== total_count) throw new Error('Incomplete V2 jobs response');
+            const seen = new Set();
+            for (const job of jobs) {
+              const { name } = job;
+              if (name !== 'scope' && name !== 'v2-verify' && !name.startsWith('integration-v2-unit-')) continue;
+              if (seen.has(name)) throw new Error(`Duplicate V2 job: ${name}`);
+              if (job.run_id !== Number(GITHUB_RUN_ID) || job.run_attempt !== attempt) {
+                throw new Error(`Wrong V2 job run or attempt: ${name}`);
+              }
+              seen.add(name);
+              if (!latest.has(name)) latest.set(name, job);
+            }
+            // Partial reruns may retain jobs from their scope attempt. Full reruns never do.
+            if (seen.has('scope')) break;
+          }
+          const passed = entry => entry?.status === 'completed' && entry.conclusion === 'success';
+          if (!passed(latest.get('scope'))) throw new Error('Missing successful V2 scope job');
+          latest.delete('scope');
+          for (const name of latest.keys()) {
+            if (!expected.has(name)) throw new Error(`Unexpected V2 shard: ${name}`);
+          }
+          const reused = JSON.parse(REUSED);
+          await Promise.all(Array.from(expected, async ([name, label]) => {
+            const job = latest.get(name);
+            if (!passed(job)) throw new Error(`Missing or unsuccessful V2 shard: ${name}`);
+            if (reused[name] === true) return;
+            const gate = `${label} (${CANDIDATE_SHA})`;
+            const hasGate = steps => {
+              const matching = steps?.filter(step => step.name === gate);
+              return matching?.length === 1 && passed(matching[0]);
+            };
+            if (hasGate(job.steps)) return;
+            // Job step conclusions can lag behind the matrix result.
+            for (let poll = 0; poll < 20; poll++) {
+              if (poll) await new Promise(resolve => setTimeout(resolve, 60_000));
+              const detail = await api(`${actions}/jobs/${job.id}`);
+              if (detail.id !== job.id || detail.run_id !== Number(GITHUB_RUN_ID) ||
+                  detail.run_attempt !== job.run_attempt || detail.name !== name) {
+                throw new Error(`Invalid V2 job identity: ${name}`);
+              }
+              if (passed(detail) && hasGate(detail.steps)) return;
+            }
+            throw new Error(`Missing successful V2 gate: ${name}`);
+          }));
+          NODE
+
   integration-suite-linux:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.integration_matrix) }}
     needs: [scope, receipts]
-    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration_matrix != '' }}
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration != 'false' && needs.scope.outputs.integration_matrix != '' }}
     # A failed scope or missing matrix skips the shards and fails the aggregate.
     runs-on: *integration_runner
     timeout-minutes: 20
@@ -249,7 +346,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # The legacy caller replay uses a pinned historical release from local Git objects.
-          fetch-depth: ${{ (matrix.script == 'test:temporal-pilot-critique:it' || matrix.script == 'test:temporal-pilot:it') && '0' || '1' }}
+          fetch-depth: ${{ (matrix.script == 'test:temporal-pilot-critique-b:it' || matrix.script == 'test:temporal-pilot-critique:it' || matrix.script == 'test:temporal-pilot:it') && '0' || '1' }}
           persist-credentials: false
       - name: Check Docker on the runner
         run: *check_docker
@@ -319,7 +416,7 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
-            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique)
+            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique|integration-temporal-pilot-critique-a|integration-temporal-pilot-critique-b)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit
               ;;
@@ -515,7 +612,12 @@ jobs:
             }
           }
           replaceShard('integration-temporal-pilot',
-            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique']);
+            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
+          if (matrixNames.has('integration-temporal-pilot-critique')) {
+            throw new Error('Unexpected legacy shard: integration-temporal-pilot-critique');
+          }
+          replaceShard('integration-temporal-pilot-critique',
+            ['integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
           // Require the new slot during rollout even if scope emits the old matrix.
           const transitionClose = 'integration-temporal-pilot-transition-close';
           if (!expected.has(transitionClose)) {
@@ -540,6 +642,7 @@ jobs:
             const seen = new Set();
             for (const job of jobs) {
               const { name } = job;
+              if (name.startsWith('integration-v2-unit-')) continue;
               if (name !== 'scope' && !expected.has(name) && !name.startsWith('integration-')) continue;
               if (seen.has(name)) throw new Error(`Duplicate integration job: ${name}`);
               seen.add(name);

@@ -1,7 +1,8 @@
 // Independent roster for the Temporal integration file registrations.
 export const dispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const transitionCloseSlot = 'integration-temporal-pilot-transition-close';
-export const critiqueSlot = 'integration-temporal-pilot-critique';
+export const critiqueASlot = 'integration-temporal-pilot-critique-a';
+export const critiqueBSlot = 'integration-temporal-pilot-critique-b';
 
 export const dispatchPlannerOnlyNames = [
   '#245 G5 approved pilot task reaches durable dispatchability',
@@ -49,7 +50,7 @@ export const historicalDispatchPlannerGate = {
   title: 'Temporal G5 pilot dispatch and planner', minimum: 28, pilotCases: [...historicalDispatchPlannerNames],
 } as const;
 
-export const critiqueNames = [
+export const critiqueANames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-closed',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-pass',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-wrong-model',
@@ -62,6 +63,8 @@ export const critiqueNames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-publish',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-deadline',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-long-run',
+] as const;
+export const critiqueBNames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-concurrent',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-prestart-retry',
   '#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired',
@@ -77,13 +80,15 @@ export const critiqueNames = [
   '#459 G5 Owner route change rejects invalid proofs and serializes competing revisions',
 ] as const;
 
+export const critiqueNames = [...critiqueANames, ...critiqueBNames] as const;
 const legacyPilotNames = [...historicalDispatchPlannerNames, telegramTransitionName, ...critiqueNames];
 const pilotNamesBySlot = {
   [dispatchPlannerSlot]: dispatchPlannerOnlyNames,
   [transitionCloseSlot]: transitionCloseNames,
-  [critiqueSlot]: critiqueNames,
+  [critiqueASlot]: critiqueANames,
+  [critiqueBSlot]: critiqueBNames,
 };
-export const pilotSlots = [dispatchPlannerSlot, transitionCloseSlot, critiqueSlot] as const;
+export const pilotSlots = [dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot] as const;
 
 export function pilotNamesFor(slot: string): readonly string[] | undefined {
   if (slot === 'integration-temporal-pilot') return legacyPilotNames;
@@ -102,7 +107,7 @@ type PilotReport = { label: string; log: string } & (
 
 export function pilotReportsFor(slot: typeof pilotSlots[number]): PilotReport[] {
   const names = pilotNamesBySlot[slot];
-  const other = slot === critiqueSlot ? dispatchPlannerOnlyNames[0] : critiqueNames[0];
+  const other = slot === critiqueASlot || slot === critiqueBSlot ? dispatchPlannerOnlyNames[0] : critiqueNames[0];
   const extra = 'G5 pilot resumes an approved dispatch after a worker restart';
   const base = pilotTap(names);
   const expanded = pilotTap([...names, extra]);

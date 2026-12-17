@@ -36,7 +36,7 @@ jobs:
         group: >-
           ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.postgres_split_timing &&
           '["integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile"]' ||
-          '["containers","integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile","integration-postgres-b-recovery","integration-postgres-c","integration-launcher","integration-g5-stop","integration-temporal-pilot-dispatch-planner","integration-temporal-pilot-transition-close","integration-temporal-pilot-critique"]') }}
+          '["containers","integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile","integration-postgres-b-recovery","integration-postgres-c","integration-launcher","integration-g5-stop","integration-temporal-pilot-dispatch-planner","integration-temporal-pilot-transition-close","integration-temporal-pilot-critique-a","integration-temporal-pilot-critique-b"]') }}
     timeout-minutes: 110
     env:
       GUEST_LIKE_GROUP: ${{ matrix.group }}

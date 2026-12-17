@@ -4,6 +4,20 @@
   "roster": [
     { "slot": "v2", "kind": "check", "script": "check" },
     {
+      "slot": "integration-v2-unit-a",
+      "kind": "tap",
+      "script": "test:v2:a",
+      "title": "V2 unit A",
+      "minimum": 1005
+    },
+    {
+      "slot": "integration-v2-unit-b",
+      "kind": "tap",
+      "script": "test:v2:b",
+      "title": "V2 unit B",
+      "minimum": 1602
+    },
+    {
       "slot": "integration-postgres-a-entry",
       "kind": "tap",
       "script": "test:it:a:entry",
@@ -125,11 +139,11 @@
       ]
     },
     {
-      "slot": "integration-temporal-pilot-critique",
+      "slot": "integration-temporal-pilot-critique-a",
       "kind": "tap",
-      "script": "test:temporal-pilot-critique:it",
-      "title": "Temporal G5 pilot critique",
-      "minimum": 25,
+      "script": "test:temporal-pilot-critique-a:it",
+      "title": "Temporal G5 pilot critique A",
+      "minimum": 12,
       "pilotCases": [
         "#332 G5 prepare through pinned shell and durable critic fences: critic-closed",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-pass",
@@ -142,12 +156,21 @@
         "#332 G5 prepare through pinned shell and durable critic fences: critic-objection",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-publish",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-deadline",
+        "#332 G5 prepare through pinned shell and durable critic fences: critic-long-run"
+      ]
+    },
+    {
+      "slot": "integration-temporal-pilot-critique-b",
+      "kind": "tap",
+      "script": "test:temporal-pilot-critique-b:it",
+      "title": "Temporal G5 pilot critique B",
+      "minimum": 13,
+      "pilotCases": [
         "#332 G5 prepare through pinned shell and durable critic fences: critic-final-grant",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-final-evidence",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-cleanup-pending",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-relay",
         "#381 G5 prepare resumes after pending, author and critic process deaths",
-        "#332 G5 prepare through pinned shell and durable critic fences: critic-long-run",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-concurrent",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-prestart-retry",
         "#332 G5 prepare through pinned shell and durable critic fences: critic-window-expired",

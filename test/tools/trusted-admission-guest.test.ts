@@ -5,10 +5,13 @@ import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { v2UnitShards } from '../../tools/ci-shards.ts';
+import { slotReport } from '../../tools/slot-report.ts';
 import { failureReceiptSchema, guestFailureSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueSlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { critiqueASlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
 const inheritedPath = process.env.PATH ?? '/usr/bin:/bin';
@@ -186,6 +189,23 @@ void test('TA2-F-01 refuses a receipt when the installed checkout no longer matc
 });
 
 const checkGate = { slot: 'v2', kind: 'check', script: 'check' } as const;
+
+void test('#489 F-02 requires both protected cases to pass in admission while allowing host skips', () => {
+  const unit = v2UnitShards[1];
+  const { name: slot, script, title, minimum, conditionalCases } = unit;
+  const gate = { kind: 'tap', slot, script, title, minimum } as const;
+  const head = 'b'.repeat(40);
+  const status = `admission-v1 ${head} 0\n`;
+  assert.deepEqual(slotReport(gate, unitTap(unit, 0)).problems, []);
+  assert.throws(() => guestResult(head, gate, status, unitTap(unit, 0)), /V2 unit observation/);
+  assert.throws(() => guestResult(head, gate, status, unitTap(unit, 1)), /V2 unit observation/);
+  const green = unitTap(unit);
+  assert.throws(() => guestResult(head, gate, status, green.replace(conditionalCases[1], conditionalCases[0])),
+    /V2 unit observation/);
+  const observation = guestResult(head, gate, status, green);
+  assert.ok(observation.kind === 'tap');
+  assert.equal(observation.conditionalPassed, 2);
+});
 
 void test('GOGO-82 a supervisor step that cannot start reports its name and exit code, never success', t => {
   const fixture = guestFixture(t);
@@ -583,11 +603,11 @@ void test('#405 pilot diagnostics are bound to the pilot slot', t => {
   const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:4:6'\n  ...\n`;
   const pilot = slotFailure(t, tap, dispatchPlannerSlot).diagnostic;
   assert.deepEqual([pilot.file, pilot.name], [file, name]);
-  const critique = slotFailure(t, tap, critiqueSlot).diagnostic;
+  const critique = slotFailure(t, tap, critiqueASlot).diagnostic;
   assert.deepEqual([critique.file, critique.name], ['unknown', 'unknown']);
   const critiqueFile = 'temporal-pilot-critique.test.ts';
   const critiqueTap = tap.replace(file, critiqueFile).replace(name, criticCase);
-  const critiqueOwn = slotFailure(t, critiqueTap, critiqueSlot).diagnostic;
+  const critiqueOwn = slotFailure(t, critiqueTap, critiqueASlot).diagnostic;
   assert.deepEqual([critiqueOwn.file, critiqueOwn.name], [critiqueFile, criticCase]);
   const dispatch = slotFailure(t, critiqueTap, dispatchPlannerSlot).diagnostic;
   assert.deepEqual([dispatch.file, dispatch.name], ['unknown', 'unknown']);

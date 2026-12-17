@@ -32,7 +32,7 @@ const v2Runner = "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'black
 // Owner design (R03-SEC-01b): the brain-real job checks out an authorized candidate on its own guarded group.
 const brainRealRunner = { group: 'brain-real', labels: ['self-hosted', 'macOS', 'ARM64'] };
 
-const ciCandidateJobs = new Set(['scope', 'v2', 'integration-suite-linux']);
+const ciCandidateJobs = new Set(['scope', 'v2-shards', 'integration-suite-linux']);
 const ciCandidateRef = '${{ github.event.pull_request.head.sha || github.sha }}';
 const ciProtectedRef = "${{ (github.base_ref == 'develop' || github.base_ref == 'master') && github.event.pull_request.base.sha || " +
   "(github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.sha || 'refs/heads/develop' }}";
@@ -42,7 +42,7 @@ const expected: Record<string, Record<string, unknown>> = {
   'brain-dispatch-window.yml': { compile: v2Runner, refuse: v2Runner, measure: v2Runner },
   'brain-real.yml': { preflight: v2Runner, 'brain-real': brainRealRunner },
   'ci-guest-like.yml': { 'guest-like': v2Runner },
-  'ci.yml': { 'guest-like': undefined, 'admitted-tree': v2Runner, scope: v2Runner, receipts: v2Runner, v2: v2Runner,
+  'ci.yml': { 'guest-like': undefined, 'admitted-tree': v2Runner, scope: v2Runner, receipts: v2Runner, 'v2-shards': v2Runner, v2: v2Runner,
     'integration-suite-linux': v2Runner, integration: v2Runner },
   // Unchanged by #132 (KVM + R2 secret): still on the blocked hosted label until the Owner decides.
   'guest-image-build.yml': { refuse: 'ubuntu-24.04', build: 'ubuntu-24.04' },
@@ -210,10 +210,10 @@ function violations(workflows: Map<string, Workflow>): string[] {
   return found;
 }
 
-void test('#478 exactly 15 jobs use the V2_RUNNER selector and none pin Blacksmith', () => {
+void test('#478 exactly 16 jobs use the V2_RUNNER selector and none pin Blacksmith', () => {
   const runners = [...loadWorkflows().values()].flatMap(workflow => Object.values(workflow.jobs).map(job => job['runs-on']));
   assert.equal(runners.filter(runner => runner === blacksmith).length, 0, 'jobs still pinned to Blacksmith');
-  assert.equal(runners.filter(runner => runner === v2Runner).length, 15);
+  assert.equal(runners.filter(runner => runner === v2Runner).length, 16);
 });
 
 void test('#132 every job runs on its decided runner', () => {
@@ -287,8 +287,8 @@ void test('#132 the invariant catches each forbidden placement', () => {
       assert.ok(pool.includes(`${where}: self-hosted checkout of ${ciCandidateRef}`));
     }
   }
-  const v2 = mutate('ci.yml', workflow => { (workflow.jobs.v2 as Job)['runs-on'] = ['self-hosted', 'macOS']; });
-  assert.ok(v2.includes('ci.yml#v2: self-hosted job references candidate code'));
+  const v2 = mutate('ci.yml', workflow => { (workflow.jobs['v2-shards'] as Job)['runs-on'] = ['self-hosted', 'macOS']; });
+  assert.ok(v2.includes('ci.yml#v2-shards: self-hosted job references candidate code'));
   const brainGroup = mutate('ci.yml', workflow => { (workflow.jobs.scope as Job)['runs-on'] = brainRealRunner; });
   assert.ok(brainGroup.includes('ci.yml#scope: self-hosted job references candidate code'));
   const added = mutate('ci.yml', workflow => { workflow.jobs.extra = { 'runs-on': macMini, steps: [{ run: 'true' }] }; });
@@ -369,17 +369,17 @@ void test('#132 self-hosted detection covers group, label list and inline label 
 void test('#132 candidate CI checks Docker before running its gates', () => {
   const jobs = loadWorkflows().get('ci.yml')?.jobs ?? assert.fail('ci.yml missing');
   const names = (job: Job) => steps(job).map(step => String(step.name ?? step.uses));
-  for (const name of ['v2', 'integration-suite-linux']) {
+  for (const name of ['v2-shards', 'integration-suite-linux']) {
     const list = names(jobs[name] as Job);
     const check = list.indexOf('Check Docker on the runner');
     assert.equal(check, 1, `${name}: Docker check right after checkout`);
     const firstDocker = steps(jobs[name] as Job).findIndex(step => /\bdocker run\b|npm run|npm ci|find-ci-receipt/.test((typeof step.run === 'string' ? step.run : '')) && step.name !== 'Check Docker on the runner');
     assert.ok(firstDocker > check, `${name}: Docker check precedes the first Docker use`);
   }
-  const check = steps(jobs.v2 as Job).find(step => step.name === 'Check Docker on the runner');
+  const check = steps(jobs['v2-shards'] as Job).find(step => step.name === 'Check Docker on the runner');
   assert.match(String(check?.run), /docker info/);
   assert.match(String(check?.run), /exit 1/);
-  assert.deepEqual(names(jobs.v2 as Job).slice(0, 3),
+  assert.deepEqual(names(jobs['v2-shards'] as Job).slice(0, 3),
     ['actions/checkout@v4', 'Check Docker on the runner', 'Read protected receipt result']);
   assert.equal(steps(jobs['integration-suite-linux'] as Job).find(step => step.name === check?.name)?.run, check?.run);
   assert.deepEqual(jobs.integration?.needs, ['scope', 'receipts', 'integration-suite-linux']);
@@ -400,12 +400,11 @@ void test('#135 candidate jobs consume only the result of protected receipt look
   const lookupStep = steps(lookup).find(step => step.id === 'lookup');
   assert.match(String(lookupStep?.run), /import \{ findCiReceipt \} from '\.\/tools\/find-ci-receipt\.ts'/);
   assert.deepEqual(lookup.outputs, { reused: '${{ steps.lookup.outputs.reused }}' });
-  for (const name of ['v2', 'integration-suite-linux']) {
+  for (const name of ['v2-shards', 'integration-suite-linux']) {
     const job = workflow.jobs[name] as Job;
     assert.deepEqual(job.needs, ['scope', 'receipts']);
     const consumption = steps(job).find(step => step.id === 'receipt');
-    const slot = name === 'v2' ? '.v2' : '[matrix.name]';
-    assert.deepEqual(consumption?.env, { REUSED: `\${{ fromJSON(needs.receipts.outputs.reused || '{}')${slot} || 'false' }}` });
+    assert.deepEqual(consumption?.env, { REUSED: `\${{ fromJSON(needs.receipts.outputs.reused || '{}')[matrix.name] || 'false' }}` });
     assert.equal(consumption?.run, 'printf \'reused=%s\\n\' "$REUSED" >> "$GITHUB_OUTPUT"');
     assert.doesNotMatch(JSON.stringify(job), /find-ci-receipt/);
   }
@@ -431,7 +430,7 @@ void test('candidate CI pins Node and npm', () => {
   assert.match(String(shardSteps[install]?.run), /npm install --global npm@10\.9\.7\b/);
   assert.match(String(shardSteps[install]?.run), /test "\$\(npm -v\)" = 10\.9\.7/);
 
-  const v2 = steps(jobs.v2 as Job).find(step => String(step.name).startsWith('Verify and build V2'));
+  const v2 = steps(jobs['v2-shards'] as Job).find(step => String(step.name).startsWith('${{ matrix.gate }}'));
   assert.match(String(v2?.run), /docker run .* node:22\.22\.2 /);
   assert.match(String(v2?.run), /test \\\$\(npm -v\) = 10\.9\.7/);
 });
@@ -445,19 +444,19 @@ void test('#135 candidate credentials guard rejects inherited env, widened permi
     ['ci.yml: workflow permissions must be contents: read', copy => {
       copy.permissions = { contents: 'read', 'id-token': 'write' };
     }],
-    ['ci.yml#v2: candidate job references credentials', copy => { (copy.jobs.v2 as Job).env = { GH_TOKEN: '${{ github.token }}' }; }],
-    ['ci.yml#v2: candidate job references credentials', copy => { (copy.jobs.v2 as Job).env = { K: '${{ secrets.K }}' }; }],
+    ['ci.yml#v2-shards: candidate job references credentials', copy => { (copy.jobs['v2-shards'] as Job).env = { GH_TOKEN: '${{ github.token }}' }; }],
+    ['ci.yml#v2-shards: candidate job references credentials', copy => { (copy.jobs['v2-shards'] as Job).env = { K: '${{ secrets.K }}' }; }],
     ['ci.yml#integration-suite-linux: candidate job references credentials', copy => {
       (copy.jobs['integration-suite-linux'] as Job).environment = 'trusted-admission';
     }],
-    ['ci.yml#v2: candidate permissions must be contents: read', copy => {
-      (copy.jobs.v2 as Job).permissions = { contents: 'read', 'id-token': 'write' };
+    ['ci.yml#v2-shards: candidate permissions must be contents: read', copy => {
+      (copy.jobs['v2-shards'] as Job).permissions = { contents: 'read', 'id-token': 'write' };
     }],
     ['ci.yml#integration-suite-linux: candidate permissions must be contents: read', copy => {
       (copy.jobs['integration-suite-linux'] as Job).permissions = { contents: 'read', actions: 'read' };
     }],
-    ['ci.yml#v2: checkout must disable persist-credentials', copy => {
-      delete (checkoutSteps(copy.jobs.v2 as Job)[0]?.with as Record<string, unknown>)['persist-credentials'];
+    ['ci.yml#v2-shards: checkout must disable persist-credentials', copy => {
+      delete (checkoutSteps(copy.jobs['v2-shards'] as Job)[0]?.with as Record<string, unknown>)['persist-credentials'];
     }],
   ];
   for (const [expectedViolation, edit] of mutants) {

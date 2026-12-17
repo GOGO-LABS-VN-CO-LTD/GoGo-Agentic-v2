@@ -52,7 +52,7 @@ function stepEnv(step: { env?: Record<string, string> }, context: object) {
 
 function runJobs(github: object, lookup: Outcome = {
   result: 'success', outputs: { skip: 'false' },
-}, scope: Outcome = { result: 'success', outputs: { v2: 'true', integration: 'true', integration_matrix: '{"include":[{}]}' } }) {
+}, scope: Outcome = { result: 'success', outputs: { v2: 'true', integration: 'true', integration_matrix: '{"include":[{}]}', v2_matrix: '{"include":[{}]}' } }) {
   const outcomes: Record<string, Outcome> = {};
   const run = (name: string): Outcome => {
     const prior = outcomes[name];
@@ -69,7 +69,7 @@ function runJobs(github: object, lookup: Outcome = {
   return outcomes;
 }
 
-const suite = ['v2', 'integration-suite-linux', 'integration'];
+const suite = ['v2-shards', 'v2', 'integration-suite-linux', 'integration'];
 function assertSuite(outcomes: ReturnType<typeof runJobs>, expected: string, lane: string) {
   for (const job of suite) assert.equal(outcomes[job]?.result, expected, `${lane}: ${job}`);
 }
@@ -217,7 +217,7 @@ void test('dispatch and unproven develop pushes run all legacy suites without re
     assert.equal(outcomes.receipts?.result, 'skipped', event.event_name);
     assert.equal(outcomes['guest-like']?.result, 'skipped', event.event_name);
   }
-  for (const name of suite.slice(0, 2)) {
+  for (const name of ['v2-shards', 'integration-suite-linux']) {
     assert.equal(workflow.jobs[name]?.steps?.[0]?.with?.ref, '${{ github.event.pull_request.head.sha || github.sha }}');
   }
 });
@@ -502,4 +502,14 @@ void test('push develop runs legacy suites whenever tree or admission proof is i
     assert.equal(lookup.outputs.skip, 'false', label);
     assertSuite(runJobs(push('develop'), lookup), 'success', label);
   }
+});
+
+void test('#489 V2-only scope runs all V2 slots with integration disabled', () => {
+  const outcomes = runJobs(pull(true, 'synchronize', 'develop', ['ci:integration']), undefined, {
+    result: 'success', outputs: { v2: 'true', v2_matrix: '{"include":[{}]}',
+      integration: 'false', integration_matrix: '{"include":[{}]}' },
+  });
+  assert.equal(outcomes['v2-shards']?.result, 'success');
+  assert.equal(outcomes.v2?.result, 'success');
+  assert.equal(outcomes['integration-suite-linux']?.result, 'skipped');
 });

@@ -10,7 +10,8 @@ import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
 import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
-import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShard } from '../../tools/ci-shards.ts';
+import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 
 type Job = {
   if: string;
@@ -55,7 +56,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   ) as unknown;
   const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-c',
     'integration-launcher', 'integration-g5-stop', 'integration-temporal-pilot-dispatch-planner', transitionCloseSlot,
-    'integration-temporal-pilot-critique'];
+    'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b'];
   assert.deepEqual(groups('workflow_dispatch', true), timedGroups);
   assert.deepEqual(groups('workflow_dispatch', false), standard);
   assert.deepEqual(groups('pull_request_target', true), standard);
@@ -136,12 +137,12 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.equal(execute('integration-launcher', 'true'), expected + ' integration-launcher');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b');
   assert.equal(execute('integration-postgres-b-recovery'), '');
-  assert.equal(execute('integration-temporal-pilot-critique'), '');
+  assert.equal(execute('integration-temporal-pilot-critique-b'), '');
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }] }));
   assert.equal(execute('containers', 'false'), expected + ' containers');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b-publication');
   assert.equal(execute('integration-postgres-b-recovery', 'true'), expected + ' integration-postgres-b-recovery');
-  assert.equal(execute('integration-temporal-pilot-critique', 'false'), expected + ' integration-temporal-pilot-critique');
+  assert.equal(execute('integration-temporal-pilot-critique-b', 'false'), expected + ' integration-temporal-pilot-critique-b');
   assert.equal(execute(transitionCloseSlot), '');
   const newSlots = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
   for (const slot of newSlots) assert.equal(execute(slot), '');
@@ -366,8 +367,8 @@ void test('container commands enforce offline install and read-only guest slots'
     readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8'),
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
-  const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 16);
+  const slots = roster.map(gate => guestSlotArgs(config, gateCommand(gate, roster)));
+  assert.equal(slots.length, 19);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {
@@ -399,8 +400,8 @@ void test('container commands enforce offline install and read-only guest slots'
       ...common, 'type=bind,src=/stage/modules,dst=/checkout/node_modules,readonly',
       'type=bind,src=/stage/dist,dst=/checkout/dist',
     ]);
-    assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gate.script]);
-    if (gate.slot === 'v2') {
+    assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gateCommand(gate, roster)]);
+    if (gate.kind === 'check' || v2UnitShard(gate.slot)) {
       assert.deepEqual(tmpfs(args), ['/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700']);
       assert.ok(args.indexOf('TMPDIR=/tmp') > args.indexOf('-i'));
       assert.deepEqual(args.slice(-9, -7), ['sh', '-ec']);

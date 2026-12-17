@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { integrationShards, v2UnitShard } from '../../tools/ci-shards.ts';
 import { registryProblems, slotReport } from '../../tools/slot-report.ts';
 import { policySchema, type Policy } from '../../tools/trusted-admission/contract.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
-import { pilotCasesBySlot, temporalPilotCritiqueSlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { pilotCasesBySlot, temporalPilotCritiqueASlot } from '../../tools/trusted-admission/temporal-pilot.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync(new URL('../../tools/trusted-admission/policy.json', import.meta.url), 'utf8')));
 type Gate = Extract<Policy['roster'][number], { kind: 'tap' }>;
@@ -74,8 +75,8 @@ void test('#426 required case lists are counted exactly once in both new Postgre
 });
 
 void test('#426 a pilot slot reports unprotected top-level cases as protected-list edits', () => {
-  const gate = tapGate(temporalPilotCritiqueSlot);
-  const cases = [...pilotCasesBySlot[temporalPilotCritiqueSlot], 'new pilot case'];
+  const gate = tapGate(temporalPilotCritiqueASlot);
+  const cases = [...pilotCasesBySlot[temporalPilotCritiqueASlot], 'new pilot case'];
   const tap = ['TAP version 13', ...cases.map((name, index) => `ok ${index + 1} - ${escape(name)}`), `1..${cases.length}`].join('\n');
   const report = slotReport(gate, tap);
   assert.deepEqual(report.missingRequired, []);
@@ -88,7 +89,9 @@ void test('#426 a pilot slot reports unprotected top-level cases as protected-li
 void test('#426 the measured count equals what the admission gate observes', () => {
   for (const gate of policy.roster) {
     if (gate.kind !== 'tap') continue;
-    const tap = gate.slot.startsWith('integration-temporal-pilot')
+    const unit = v2UnitShard(gate.slot);
+    const tap = unit ? unitTap(unit, 0)
+      : gate.slot.startsWith('integration-temporal-pilot')
       ? (() => {
         const cases = [...pilotCasesBySlot[gate.slot as keyof typeof pilotCasesBySlot]];
         return ['TAP version 13', ...cases.map((name, index) => `ok ${index + 1} - ${escape(name)}`), `1..${cases.length}`,
@@ -102,9 +105,48 @@ void test('#426 the measured count equals what the admission gate observes', () 
   }
 });
 
+void test('#489 the unit A roster covers the two cases added by #488', () => {
+  const gate = tapGate('integration-v2-unit-a');
+  const unit = v2UnitShard(gate.slot)!;
+  assert.ok(unit.minimum >= 1005);
+  const tap = unitTap(unit);
+  const stale = slotReport({ ...gate, minimum: 1003 }, tap);
+  assert.deepEqual(stale.edits, [
+    `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${gate.slot} minimum 1003 -> ${unit.minimum}`,
+  ]);
+  const current = slotReport(gate, tap);
+  assert.deepEqual([...current.problems, ...current.edits], []);
+});
+
+void test('#489 F-01 rejects a unit TAP summary with no case records', () => {
+  const gate = tapGate('integration-v2-unit-a');
+  const unit = v2UnitShard(gate.slot)!;
+  const flat = unitTap(unit);
+  const padded = flat.replace('ok 1 - case 1\n', `ok 1 - case${' '.repeat(65536)}1\n`);
+  const started = performance.now();
+  assert.deepEqual(observeSuite(gate, padded), observeSuite(gate, flat));
+  assert.ok(performance.now() - started < 1000, 'long TAP label must parse within one second');
+  const nested = flat.replace('ok 1 - case 1\n', [
+    '# Subtest: suite', '    ok 1 - case 1', '    1..1', 'ok 1 - suite',
+    '  ---', "  type: 'suite'", '  ...', '',
+  ].join('\n')).replace('# suites 0', '# suites 1');
+  assert.deepEqual(slotReport(gate, nested).problems, []);
+  for (const tap of [
+    flat.replace(/^(?:ok |1\.\.).*\n/gm, ''),
+    flat.replace(/^1\.\..*\n/m, ''),
+    nested.replace('    1..1', '    1..2'),
+    flat.replace('ok 2 - case 2', 'ok 1 - case 2'),
+    flat.replace('ok 1 - case 1', 'ok 1 - case 1 # SKIP'),
+    flat.replace('ok 1 - case 1', 'not ok 1 - case 1'),
+  ]) {
+    assert.throws(() => observeSuite(gate, tap), /V2 unit TAP/);
+    assert.ok(slotReport(gate, tap).problems.length > 0);
+  }
+});
+
 void test('#426 skipped pilot cases and a renamed singular required case are problems', () => {
-  const pilot = tapGate(temporalPilotCritiqueSlot);
-  const cases = [...pilotCasesBySlot[temporalPilotCritiqueSlot]];
+  const pilot = tapGate(temporalPilotCritiqueASlot);
+  const cases = [...pilotCasesBySlot[temporalPilotCritiqueASlot]];
   const skipped = ['TAP version 13', ...cases.map((name, index) => `ok ${index + 1} - ${escape(name)} # SKIP V2_TEMPORAL_IT not set`), `1..${cases.length}`].join('\n');
   const report = slotReport(pilot, skipped);
   assert.equal(report.failed, cases.length);
@@ -139,4 +181,32 @@ void test('#426 CI fails a slot whose minimum is below the observed cases (Owner
     assert.match(raised.stderr, new RegExp(`raise ${gate.slot} minimum ${gate.minimum} -> ${gate.minimum + 1}`, 'u'));
     assert.equal(run(gate.minimum - 1).status, 1);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+void test('#489 check:slots rejects dropping a file and repeating another at the same count', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'v2-unit-partition-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  symlinkSync(new URL('../', import.meta.url).pathname, join(cwd, 'test'), 'dir');
+  const scripts = {
+    check: 'npm run check:static && npm test && npm run build && npm run check:build',
+    'check:verify': 'npm run check:static && npm run build && npm run check:build',
+    test: 'V2_PG_IT=0 V2_G5_WORKSPACE_IT=0 V2_TEMPORAL_IT=0 V2_TEMPORAL_UNIT=0 node --import tsx --test --test-concurrency=1 test/guards.test.ts test/tools/slot-report.test.ts',
+    'test:v2:a': 'V2_PG_IT=0 V2_G5_WORKSPACE_IT=0 V2_TEMPORAL_IT=0 V2_TEMPORAL_UNIT=0 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/guards.test.ts',
+    'test:v2:b': 'V2_PG_IT=0 V2_G5_WORKSPACE_IT=0 V2_TEMPORAL_IT=0 V2_TEMPORAL_UNIT=0 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/guards.test.ts',
+  };
+  const check = () => {
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts }));
+    return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'),
+      new URL('../../tools/slot-report.ts', import.meta.url).pathname], { cwd, encoding: 'utf8' });
+  };
+  const result = check();
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing.*test\/tools\/slot-report\.test\.ts/);
+  assert.match(result.stderr, /duplicated.*test\/guards\.test\.ts/);
+  scripts['test:v2:b'] = scripts['test:v2:b'].replace('test/guards.test.ts', 'test/tools/slot-report.test.ts');
+  assert.equal(check().status, 0);
+  scripts['check:verify'] = 'npm run check:static && npm run build';
+  const drift = check();
+  assert.equal(drift.status, 1);
+  assert.match(drift.stderr, /check:verify must match npm run check/);
 });

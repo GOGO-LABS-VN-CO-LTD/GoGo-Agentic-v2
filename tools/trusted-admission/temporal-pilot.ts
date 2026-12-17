@@ -5,10 +5,12 @@ export const temporalPilotSlot = 'integration-temporal-pilot';
 export const temporalPilotDispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const temporalPilotTransitionCloseSlot = 'integration-temporal-pilot-transition-close';
 export const temporalPilotCritiqueSlot = 'integration-temporal-pilot-critique';
+export const temporalPilotCritiqueASlot = 'integration-temporal-pilot-critique-a';
+export const temporalPilotCritiqueBSlot = 'integration-temporal-pilot-critique-b';
 
 export const callerReissueBaseSha = '046e8b4b23d93e7529cef0b09687e3b91e30aa96';
 export function needsCallerReissueBase(script: string) {
-  return script === 'test:temporal-pilot-critique:it' || script === 'test:temporal-pilot:it';
+  return script === 'test:temporal-pilot-critique-b:it' || script === 'test:temporal-pilot-critique:it' || script === 'test:temporal-pilot:it';
 }
 
 function policyCases(slot: string): string[] {
@@ -18,12 +20,16 @@ function policyCases(slot: string): string[] {
 }
 const dispatchPlannerCases = policyCases(temporalPilotDispatchPlannerSlot);
 const transitionCloseCases = policyCases(temporalPilotTransitionCloseSlot);
-const critiqueCases = policyCases(temporalPilotCritiqueSlot);
+const critiqueA = policyCases(temporalPilotCritiqueASlot);
+const critiqueB = policyCases(temporalPilotCritiqueBSlot);
+const critiqueCases = [...critiqueA, ...critiqueB];
 
 export const pilotCasesBySlot = {
   [temporalPilotSlot]: [...new Set([...dispatchPlannerCases, ...transitionCloseCases, ...critiqueCases])],
   [temporalPilotDispatchPlannerSlot]: dispatchPlannerCases,
   [temporalPilotTransitionCloseSlot]: transitionCloseCases,
+  [temporalPilotCritiqueASlot]: critiqueA,
+  [temporalPilotCritiqueBSlot]: critiqueB,
   [temporalPilotCritiqueSlot]: critiqueCases,
 } satisfies Record<string, readonly string[]>;
 

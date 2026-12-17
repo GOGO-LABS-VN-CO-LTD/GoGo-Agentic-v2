@@ -585,6 +585,8 @@ async function readGuestFailure(gh: GitHub, run: Run, request: RequestManifest, 
       if ((await gh.run(run.id)).run_attempt !== run.run_attempt ||
           (await gh.run(request.controller.runId)).run_attempt !== request.controller.attempt) return undefined;
       const { executor, checkRunId, diagnostic } = failure;
+      // Host rejections are available in the artifact without changing the canonical guest diagnosis.
+      if ('kind' in diagnostic) continue;
       return { executor, checkRunId, diagnostic };
     } catch {
       // Missing or unreadable diagnostic evidence cannot prevent denial.

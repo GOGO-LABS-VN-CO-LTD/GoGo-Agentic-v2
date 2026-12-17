@@ -616,6 +616,14 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
     matrix.include.map(({ name, script }) => [name, script]));
 
   const [a, b] = v2UnitShards;
+  for (const shard of [a, b]) {
+    const gate = request.roster.find(entry => entry.slot === shard.name);
+    assert.ok(gate?.kind === 'tap');
+    assert.equal(gate.skipped, shard.skipped, `${shard.name} request must bind skipped`);
+    assert.deepEqual(gate.conditionalCases, shard.conditionalCases, `${shard.name} request must bind conditionalCases`);
+    const changedSkips = request.roster.map(entry => entry === gate ? { ...gate, skipped: shard.skipped + 1 } : entry);
+    assert.notEqual(rosterDigest(changedSkips), request.binding.rosterDigest);
+  }
   const proposedA = { ...a, skipped: 50 };
   const proposedB = { ...b, conditionalCases: [...b.conditionalCases, 'New admission guest case'] };
   const withCounts = [proposedA, proposedB];

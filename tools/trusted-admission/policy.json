@@ -8,14 +8,21 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1005
+      "minimum": 1005,
+      "skipped": 47,
+      "conditionalCases": []
     },
     {
       "slot": "integration-v2-unit-b",
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1602
+      "minimum": 1602,
+      "skipped": 59,
+      "conditionalCases": [
+        "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
+        "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"
+      ]
     },
     {
       "slot": "integration-postgres-a-entry",

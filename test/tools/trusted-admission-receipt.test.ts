@@ -229,6 +229,7 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
     assert.deepEqual(pilotCases?.toSorted(), pilotNamesFor(shard.name)?.toSorted());
     assert.deepEqual(gate, {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
+      ...(shard.kind === 'unit' ? { skipped: shard.skipped, conditionalCases: shard.conditionalCases } : {}),
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
       ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
     });

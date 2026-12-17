@@ -116,6 +116,11 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         if (prior) return lane.markCursorConflict(poll);
         await lane.discard(update, result.ignored);
         dispositions.push({ updateId, disposition: result.ignored, eventId: null });
+      } else if ('feedback' in result) {
+        const { feedback, replyTo } = result;
+        if (!replyTo) throw new Error('telegram_poll_binding_mismatch');
+        await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, feedback.code);
+        dispositions.push({ updateId, disposition: 'command', eventId: feedback.receiptId, reply: { code: feedback.code } });
       } else if ('text' in result) {
         if (prior) return lane.markCursorConflict(poll);
         const { replyTo, ...reply } = result;

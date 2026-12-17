@@ -15,8 +15,8 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1005,
-    skipped: 47,
+    minimum: 1006,
+    skipped: 50,
     gate: 'Run V2 unit A',
   },
   {
@@ -25,7 +25,7 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1602,
+    minimum: 1605,
     skipped: 59,
     gate: 'Run V2 unit B',
   },
@@ -112,7 +112,12 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:c',
     title: 'PostgreSQL G5 ordered pilot admission',
-    minimum: 5,
+    minimum: 8,
+    requiredCases: [
+      '#354 feedback records both note types',
+      '#354 feedback replay and rollback are atomic',
+      '#354 feedback rejects stale and unbound reviews',
+    ],
     gate: 'Reject a skipped or empty integration run',
   },
   {

@@ -8,14 +8,14 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1005
+      "minimum": 1006
     },
     {
       "slot": "integration-v2-unit-b",
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1602
+      "minimum": 1605
     },
     {
       "slot": "integration-postgres-a-entry",
@@ -82,7 +82,12 @@
       "kind": "tap",
       "script": "test:it:c",
       "title": "PostgreSQL G5 ordered pilot admission",
-      "minimum": 5
+      "minimum": 8,
+      "requiredCases": [
+        "#354 feedback records both note types",
+        "#354 feedback replay and rollback are atomic",
+        "#354 feedback rejects stale and unbound reviews"
+      ]
     },
     {
       "slot": "integration-temporal-lifecycle",

@@ -3,8 +3,8 @@
 // lower count is reported as a failure, never as a suggestion to lower the minimum.
 import { globSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { integrationShards, v2UnitShard, v2UnitShards, verificationShard } from './ci-shards.ts';
-import { policySchema, type Policy } from './trusted-admission/contract.ts';
+import { integrationShards, v2UnitShards, verificationShard } from './ci-shards.ts';
+import { policySchema, unitExpectation, type Policy } from './trusted-admission/contract.ts';
 import { observeSuite } from './trusted-admission/gate.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 import { pilotCasesForGate } from './trusted-admission/temporal-pilot.ts';
@@ -42,15 +42,22 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
   const lines = tap.split(/\r?\n/u);
   const report: SlotReport = { slot: gate.slot, minimum: gate.minimum, observed: undefined, failed: undefined,
     missingRequired: [], unprotectedTopLevel: [], problems: [], edits: [] };
-  if (v2UnitShard(gate.slot)) {
+  const unit = unitExpectation(gate);
+  if (unit) {
     try {
       const observation = observeSuite(gate, tap);
       if (observation.kind !== 'tap') throw new Error('Expected V2 unit TAP observation');
-      report.observed = observation.directPassed - (observation.conditionalPassed ?? 0);
+      const conditionalPassed = observation.conditionalPassed ?? 0;
+      report.observed = observation.directPassed - conditionalPassed;
+      const skipped = observation.skipped + conditionalPassed;
+      if (skipped !== unit.skipped) report.problems.push(`skipped ${unit.skipped} -> ${skipped}`);
       report.failed = observation.failed;
       if (report.observed > gate.minimum) {
         report.edits.push(`tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${gate.slot} minimum ${gate.minimum} -> ${report.observed}`);
-      } else {
+      } else if (report.observed < gate.minimum) {
+        report.problems.push(`minimum ${gate.minimum} -> ${report.observed}`);
+      }
+      if (report.problems.length === 0 && report.edits.length === 0) {
         requireObservation(observation, gate, gate.script, 'host');
       }
     } catch (error) {
@@ -107,6 +114,11 @@ export function registryProblems(policy: Policy, shards: typeof integrationShard
       ['requiredCase', optional('requiredCase' in shard ? shard.requiredCase : undefined), optional(gate.requiredCase)],
       ['requiredCases', optional('requiredCases' in shard ? shard.requiredCases : undefined), optional(gate.requiredCases)],
     ];
+    if (shard.kind === 'unit') {
+      const expectation = unitExpectation(gate);
+      fields.push(['skipped', shard.skipped, expectation?.skipped],
+        ['conditionalCases', optional(shard.conditionalCases), optional(expectation?.conditionalCases)]);
+    }
     for (const [field, left, right] of fields) {
       if (left !== right) problems.push(`${shard.name} ${field} differs: ci-shards.ts=${String(left)} policy.json=${String(right)}`);
     }
@@ -182,6 +194,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const report = slotReport(gate, readFileSync(file, 'utf8'));
   console.log(JSON.stringify(report, null, 2));
   // Owner 2026-12-10: the minimum covers every observed case. A pending raise fails like a lost case.
+  for (const problem of report.problems) console.error(`::error::${slot}: ${problem}`);
   for (const edit of report.edits) console.error(`::error::${slot}: ${edit}`);
   process.exit(report.problems.length > 0 ? 1 : report.edits.length > 0 ? 3 : 0);
 }

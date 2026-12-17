@@ -416,7 +416,9 @@ void test('GOGO-470 F-03 logs only allowed diagnostics and excludes cropped PEM 
   assert.match(result.stderr, /guest stderr \| ENOMEM/);
   const receipt = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
   assert.doesNotMatch(receipt, /stderr|lost worker|signalHint|lastUnfinished|cancelled/);
-  assert.equal(failureReceiptSchema.parse(JSON.parse(receipt)).diagnostic.tapBytes, Buffer.byteLength(tap));
+  const { diagnostic } = failureReceiptSchema.parse(JSON.parse(receipt));
+  assert.ok('step' in diagnostic);
+  assert.equal(diagnostic.tapBytes, Buffer.byteLength(tap));
 });
 
 void test('GOGO-470 F-04 bounds the final console.error record including header, prefixes and newline', t => {
@@ -462,6 +464,7 @@ function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   assert.equal(receipt.measuredSha, head);
   assert.equal(result.stdout, '');
   assert.ok(result.stderr.split('\n').at(-2)!.length <= 512 + 'Admission error: '.length);
+  assert.ok('step' in receipt.diagnostic);
   return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
 }
 
@@ -567,6 +570,7 @@ void test('#458 the transition-close failure receipt identifies readiness and me
   assert.equal(result.status, 1);
   assert.equal(result.stdout.trim(), `not ok ${readiness} duration_ms=9758`);
   const { diagnostic } = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
+  assert.ok('step' in diagnostic);
   assert.deepEqual([diagnostic.slot, diagnostic.file, diagnostic.name], [transitionCloseSlot, file, readiness]);
   assert.ok(!result.stderr.includes(plannerCase));
 });

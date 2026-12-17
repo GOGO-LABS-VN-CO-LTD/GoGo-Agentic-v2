@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { policySchema, type Policy } from './contract.ts';
+import { policySchema, unitExpectation, type Policy } from './contract.ts';
 import { pilotCasesForGate, temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export function parsePolicyBlob(blob: Buffer): Policy {
@@ -20,7 +20,7 @@ function preservesPilotSplit(
   return union.size === 28 && source.pilotCases.every(name => union.has(name));
 }
 
-// Only monotonic TAP expectations cross the candidate boundary. Commands, suite titles,
+// Proposed TAP expectations can cross the candidate boundary under the guards below. Commands, suite titles,
 // required cases, gate version and slot selection remain owned by the protected checkout.
 export function effectivePolicy(active: Policy, proposed: Policy): Policy {
   const destination = (policy: Policy) => policy.roster.find(
@@ -36,6 +36,18 @@ export function effectivePolicy(active: Policy, proposed: Policy): Policy {
       throw new Error(`Proposed ${gate.slot} minimum must be at least ${gate.minimum}`);
     }
     const minimum = next.minimum;
+    const unit = unitExpectation(gate);
+    if (unit) {
+      if (next.skipped === undefined && next.conditionalCases === undefined && gate.skipped === undefined) {
+        return { ...gate, minimum };
+      }
+      const { skipped, conditionalCases } = next;
+      if (skipped === undefined || conditionalCases === undefined ||
+          !unit.conditionalCases.every(name => conditionalCases.includes(name))) {
+        throw new Error(`Proposal removes a protected conditional case or skip expectation from ${gate.slot}`);
+      }
+      return { ...gate, minimum, skipped, conditionalCases };
+    }
     const previousCases = pilotCasesForGate(gate);
     if (!previousCases) return { ...gate, minimum };
     // Older policy blobs kept pilot names in protected code.

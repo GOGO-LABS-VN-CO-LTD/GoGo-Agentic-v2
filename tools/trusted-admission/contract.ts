@@ -24,8 +24,14 @@ const checkGate = z.strictObject({
 const tapGate = z.strictObject({
   slot: slot.refine(value => value !== 'v2'), kind: z.literal('tap'), script,
   title: label, minimum: id, requiredCase: label.optional(), requiredCases: z.array(label).min(1).optional(),
+  skipped: count.optional(),
+  conditionalCases: z.array(label).refine(names => new Set(names).size === names.length, 'Duplicate conditional case').optional(),
   pilotCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate pilot case').optional(),
-});
+}).refine(({ slot, skipped, conditionalCases, pilotCases }) =>
+  (skipped === undefined && conditionalCases === undefined) ||
+  (v2UnitShard(slot) !== undefined && skipped !== undefined && conditionalCases !== undefined &&
+    skipped >= conditionalCases.length && pilotCases === undefined),
+  'Unit skip expectations require both skipped and conditionalCases on a V2 unit slot');
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 export const policySchema = z.strictObject({
   version: id,
@@ -224,7 +230,12 @@ export const guestFailureSchema = guestFailure.extend({
       protectedCaseLabel('integration-postgres-b-publication-reconcile', name) === name;
   }),
 });
+const hostRejection = z.strictObject({
+  slot, kind: z.literal('host-rejection'), reason: z.enum(['tap', 'observation', 'postgres-case-multiset']),
+  counts: z.strictObject({ directPassed: count, skipped: count, conditionalPassed: count, failed: count, todo: count }).optional(),
+});
 export const failureReceiptSchema = guestFailure.extend({
+  diagnostic: z.union([failureDiagnostic.refine(currentFailureLabel), hostRejection]),
   schemaVersion: z.literal(schemaVersion), requestArtifact: artifact, nonce: digest, measuredSha: sha,
 });
 export type GuestFailure = z.infer<typeof guestFailureSchema>;
@@ -299,6 +310,13 @@ export function hash(bytes: string | Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+export function unitExpectation(gate: Extract<Policy['roster'][number], { kind: 'tap' }>) {
+  const legacy = v2UnitShard(gate.slot);
+  if (!legacy) return undefined;
+  // Legacy request and policy blobs retain their original digest during rollout.
+  return { skipped: gate.skipped ?? legacy.skipped, conditionalCases: gate.conditionalCases ?? legacy.conditionalCases };
+}
+
 export function selectRoster(policy: Policy, scope: Evaluation['scope']): Policy['roster'] {
   if (scope === 'none') return [];
   return scope === 'v2' ? policy.roster.filter(gate => gate.kind === 'check' || v2UnitShard(gate.slot)) : policy.roster;
@@ -329,7 +347,7 @@ export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDiges
 }
 
 /**
- * A candidate that proposes a policy change runs protected commands with monotonic proposed TAP expectations. Only the S3
+ * A candidate that proposes a policy change runs protected commands with guarded proposed TAP expectations. Only the S3
  * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
  */
 export function policyUnchanged(evaluation: Evaluation): boolean {

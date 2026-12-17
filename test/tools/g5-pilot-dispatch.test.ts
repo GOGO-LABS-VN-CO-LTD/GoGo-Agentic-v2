@@ -1654,13 +1654,32 @@ void test('#365 pilot dispatch rejects an Approve signature for a Run card', asy
   assert.equal(pilot.responses(), 0);
 });
 
-void test('F-04 pilot CLI retrieves a Run card for the committed approval and reports confirmation', async t => {
+void test('#491 pilot CLI projects a committed approval before opening a Run card', async t => {
   const pilot = fixture(t, 'run');
   const run = await pilot.runCli();
-  const open = t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
-    reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
-    buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+  pilot.commitRunApproval();
+  const wake = t.mock.method(GoalIngress.prototype, 'wake', (context: TenantContext, target: unknown) => {
+    assert.equal(context.channel, 'worker');
+    assert.deepEqual(target, { scope: path.scope, goalId: path.goalId });
+    return Promise.resolve('sent');
+  });
+  t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+  const poller = t.mock.method(Worker, 'create', () => Promise.resolve({
+    runUntil<T>(work: () => Promise<T>) {
+      assert.equal(wake.mock.callCount(), 1);
+      pilot.projectRenewals();
+      return work();
+    },
   }));
+  const open = t.mock.method(OwnerReview.prototype, 'open', (context: TenantContext) => {
+    assert.equal(context.channel, 'cli');
+    const { sequence, workflowSequence } = pilot.renewalHead();
+    assert.equal(workflowSequence, sequence, 'Run card opens before approval projection');
+    return Promise.resolve({
+      reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
+      buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+    });
+  });
   await assert.rejects(run.card('other-approval'), blocked('pilot_run_approval_binding'));
   assert.partialDeepStrictEqual(await run.card(), {
     status: 'signature_required', approvalId: approval.approvalId,
@@ -1669,6 +1688,8 @@ void test('F-04 pilot CLI retrieves a Run card for the committed approval and re
   await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
   await run(signed({ ...pilot.runDecision, action: 'run' }));
   assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
+  assert.equal(wake.mock.callCount(), 1);
+  assert.equal(poller.mock.callCount(), 1);
   assert.equal(open.mock.callCount(), 1);
   assert.equal(pilot.claimCount(), 0);
 });

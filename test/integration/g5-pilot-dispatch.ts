@@ -447,7 +447,9 @@ async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan
 }
 
 async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config: PilotConfig, admin: ConnectionPool,
-  query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>, ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
+  query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>,
+  runCardWithoutRoute: (goalId: string, approvalId: string) => Promise<unknown>,
+  ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
   grantId: string, modelTrace: string,
   recordInSql: (claims: z.infer<typeof RenewRunAuthorizationSchema>) => Promise<unknown>,
   complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
@@ -526,8 +528,14 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   const runCard = () => cli('run-card', path.goalId, approvalId);
   let authorizedAt = approved.event.sequence;
   if (release) {
+    assert.deepEqual(await runCard(), {
+      status: 'queued', reason: 'route_busy', approvalId, planDigest: prepared.planDigest,
+    });
+    assert.deepEqual(await runCardWithoutRoute(path.goalId, approvalId), {
+      status: 'blocked', reason: 'execution_readiness_blocked', approvalId, planDigest: prepared.planDigest,
+    });
+    assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
     await release();
-    await assert.rejects(claim, /BLOCKED ordered_admission_pending/u);
     const { card: fresh } = z.object({
       status: z.literal('signature_required'), approvalId: z.literal(approvalId), card: cardSchema,
     }).parse(await runCard());
@@ -535,6 +543,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     assert.equal(fresh.planDigest, prepared.planDigest);
     assert.ok(fresh.buttons.some(button => button.kind === 'run'));
     assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
+    await assert.rejects(claim, /BLOCKED ordered_admission_pending/u);
     await assert.rejects(cli('run', ...signCard(fresh)), /BLOCKED owner_approval_signature/u);
     const signed = signCard(fresh, true);
     authorizedAt = eventSchema.parse(await cli('run', ...signed)).event.sequence;
@@ -2018,7 +2027,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           finding, control: new ConnectionBroker(control ?? app, journal, !!control, config),
           workerBroker: new ConnectionBroker(app, journal, false, config), worker: (await resolve('worker')).context, owner: reviewer.context, grant: callerGrants['goal.control.owner']!,
         } : undefined;
-        await verifyPilotAdmission(t, admission, config, admin, query, cli, files.ownerKey.privateKey, approval.grantId,
+        await verifyPilotAdmission(t, admission, config, admin, query, cli,
+          (goalId, approvalId) => invoke([], { G5_DAEMON_ID: 'unavailable-daemon' }, 'run-card', goalId, approvalId),
+          files.ownerKey.privateKey, approval.grantId,
           admissionModelTrace, async claims => {
             const control = postgresPool(await dsn(config.database.control!), 1);
             try {

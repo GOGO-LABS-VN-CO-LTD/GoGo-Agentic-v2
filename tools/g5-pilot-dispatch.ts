@@ -184,7 +184,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
   const reason = verb === 'abandon' ? z.string().trim().min(1).max(512).parse(args[4]) : undefined;
-  const worker = workerOnly || verb === 'prepare' || verb === 'renew' || finalize ? await host.resolve('worker') : undefined;
+  let worker = workerOnly || verb === 'prepare' || verb === 'renew' || finalize ? await host.resolve('worker') : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
   let controlTransactions: Promise<ConnectionBroker> | undefined;
@@ -430,8 +430,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   // scoped 0060 and finance proofs independently of the Owner's command payload.
   async function lifecycleEvidence(disposition: 'complete' | 'abandon' | 'finish_cancel' = 'complete') {
     requirePilot(worker, 'completion_worker_unavailable');
+    const context = worker.context;
     const broker = await controlBroker();
-    return broker.run(worker.context, { ...executionRead, snapshot: true }, async sql => {
+    return broker.run(context, { ...executionRead, snapshot: true }, async sql => {
       const head = await readGoalHead(sql, goalPath, config.environmentId);
       const phase = GoalStateSchema.safeParse(head.workflow_phase).data;
       if (!phase || head.sequence !== head.workflow_sequence || head.intake_digest
@@ -440,7 +441,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const eligible = disposition === 'complete' ? ['executing', 'verifying'].includes(phase) && !head.workflow_needs_reconciliation
         : disposition === 'finish_cancel' ? phase === 'cancelling' : goalEdges[phase].includes('abandoned');
       if (!eligible) return;
-      const { plan } = await loadPlan(sql, worker.context, goalPath, head);
+      const { plan } = await loadPlan(sql, context, goalPath, head);
       if (plan.scopeEpoch !== head.scope_epoch) return;
       const approvedDigest = planDigest(plan);
       const approval = await latestPlanDecision(sql, path);
@@ -502,11 +503,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
   }
 
+  let runReview: { approvalId: string; planDigest: string; readiness?: 'eligible' | 'queued' | 'confirm_run' | 'blocked' } | undefined;
   const authority: CommandAuthority = {
     ...runtime.authority,
     resolvePlanDigests: runtime.authority.resolvePlanDigests,
     ...(runtime.authority.resolveRenewalDigests && { resolveRenewalDigests: runtime.authority.resolveRenewalDigests }),
-    reviewExecution: runtime.authority.reviewExecution,
+    reviewExecution: verb !== 'run-card' ? runtime.authority.reviewExecution : async (goal, plan, approval) => {
+      const review = runReview;
+      if (!review) return runtime.authority.reviewExecution(goal, plan, approval);
+      requirePilot(approval.approvalId === review.approvalId && planDigest(plan) === review.planDigest
+        && approval.planDigest === review.planDigest && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
+      // Report the authority result used to issue this review.
+      const readiness = await runtime.authority.reviewExecution(goal, plan, approval);
+      review.readiness = readiness;
+      return readiness;
+    },
     ...(runtime.authority.reviewExecutionAtDecision && {
       reviewExecutionAtDecision: runtime.authority.reviewExecutionAtDecision,
     }),
@@ -1400,17 +1411,27 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     path = plan.path;
     await requireCurrentBase(plan);
     const reviews = new OwnerReview(db, ingress, policy);
-    let runApprovalId: string | undefined;
     if (verb === 'run-card') {
       const approvalId = id.parse(reviewId);
+      const expectedDigest = planDigest(plan);
       const run = await db.run(owner!.context, commandRead, async sql => {
         const approval = await latestPlanDecision(sql, path);
         requirePilot(approval?.decision === 'approve' && approval.approvalId === approvalId
-          && approval.planDigest === planDigest(plan) && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
+          && approval.planDigest === expectedDigest && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
         return runConfirmation(sql, approval);
       });
       if (!run.required || run.confirmed) return { status: run.confirmed ? 'confirmed' : 'not_required', approvalId };
-      runApprovalId = approvalId;
+      worker = await host.resolve('worker');
+      await membership(worker, ['command', 'execution', 'dispatch', 'jobs'], ['command', 'dispatch', 'jobs']);
+      const context = worker.context;
+      requirePilot(owner!.context.scopeEpoch === context.scopeEpoch, 'scope_epoch');
+      await ingress.wake(context, goalPath);
+      const projected = () => db.run(context, commandRead, async sql => {
+        const head = await readGoalHead(sql, goalPath, config.environmentId);
+        return head.sequence === head.workflow_sequence ? true : null;
+      });
+      if (!await projected()) await control(() => waitFor(projected, 'run_card_projection_pending'));
+      runReview = { approvalId, planDigest: expectedDigest };
     }
     if (verb === 'review' || verb === 'run-card') {
       const card = await gogoGoal(reviews, owner!.context, ['review', path.goalId]);
@@ -1418,9 +1439,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const buttons = card.buttons.map(({ kind, label, optionId }) => ({ kind, label, ...(optionId && { optionId }) }));
       const review = { ...card, buttons, ...info, path, taskPath: plan.tasks[0]!.path, planDigest: card.confirmationDigest,
         scopeEpoch: plan.scopeEpoch, task: plan.tasks[0], ...(plan.planning.replan && { tasks: plan.tasks }) };
-      if (!runApprovalId) return review;
-      requirePilot(buttons.some(({ kind }) => kind === 'run'), 'pilot_run_card_unavailable');
-      return { status: 'signature_required', approvalId: runApprovalId, card: review };
+      if (!runReview) return review;
+      const { approvalId, planDigest: expectedDigest, readiness } = runReview;
+      if (buttons.some(({ kind }) => kind === 'run')) return { status: 'signature_required', approvalId, card: review };
+      if (readiness === 'queued') return { status: 'queued', reason: 'route_busy', approvalId, planDigest: expectedDigest };
+      const reason = readiness === 'blocked' ? 'execution_readiness_blocked' : 'pilot_run_card_unavailable';
+      return { status: 'blocked', reason, approvalId, planDigest: expectedDigest };
     }
     if (verb === 'approve' || verb === 'run') {
       const [, , , , expiresAt, signature] = args;

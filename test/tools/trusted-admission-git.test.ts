@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { v2UnitShards } from '../../tools/ci-shards.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
@@ -612,4 +614,39 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   assert.deepEqual(request.roster.map(({ slot }) => slot), ['v2', ...unitSlots]);
   assert.deepEqual(request.roster.map(gate => [gate.slot === 'v2' ? 'v2-verify' : gate.slot, gateCommand(gate, request.roster)]),
     matrix.include.map(({ name, script }) => [name, script]));
+
+  const [a, b] = v2UnitShards;
+  const proposedA = { ...a, skipped: 50 };
+  const proposedB = { ...b, conditionalCases: [...b.conditionalCases, 'New admission guest case'] };
+  const withCounts = [proposedA, proposedB];
+  const propose = (conditionalCases: readonly string[]) => {
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate => {
+      const unit = withCounts.find(entry => entry.name === gate.slot);
+      return unit ? { ...gate, skipped: unit.skipped,
+        conditionalCases: unit.name === b.name ? conditionalCases : unit.conditionalCases } : gate;
+    }) }));
+    return snapshot('Propose unit expectations', base);
+  };
+  const updated = inspect(dir, 'develop', base, propose(proposedB.conditionalCases), base);
+  assert.throws(() => requireUnchangedPolicy(updated.evaluation), /Owner approval.*proposed digest/);
+  assert.notEqual(updated.evaluation.proposedDigest, updated.evaluation.policyDigest);
+  const nextRequest = executorRequest({ ...updated.evaluation, repositoryId: 1, pullRequest: 489 }, updated.policy,
+    request.controller, request.nonce);
+  assert.notEqual(nextRequest.binding.rosterDigest, request.binding.rosterDigest);
+  assert.equal(nextRequest.binding.rosterDigest, rosterDigest(nextRequest.roster));
+  const gateA = nextRequest.roster.find(gate => gate.slot === a.name);
+  const gateB = nextRequest.roster.find(gate => gate.slot === b.name);
+  assert.ok(gateA?.kind === 'tap' && gateB?.kind === 'tap');
+  assert.equal(gateA.skipped, 50);
+  assert.deepEqual(gateB.conditionalCases, proposedB.conditionalCases);
+  requireObservation(observeSuite(gateA, unitTap(proposedA)), gateA);
+  assert.throws(() => requireObservation(observeSuite(gateA, unitTap(a)), gateA), /skipped/);
+  requireObservation(observeSuite(gateB, unitTap(proposedB)), gateB);
+  for (const tap of [
+    unitTap(proposedB, 2),
+    unitTap(proposedB).replace(b.conditionalCases[0], b.conditionalCases[1]),
+  ]) {
+    assert.throws(() => requireObservation(observeSuite(gateB, tap), gateB), /guest passes/);
+  }
+  assert.throws(() => inspect(dir, 'develop', base, propose(b.conditionalCases.slice(1)), base), /protected conditional case/);
 });

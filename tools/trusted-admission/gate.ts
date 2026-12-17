@@ -4,10 +4,9 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { v2UnitShard } from '../ci-shards.ts';
 import { requirePostgresACases } from '../postgres-a-baseline.ts';
-import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
-import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
+import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unitExpectation, unknownEvidence as unknown } from './contract.ts';
+import type { FailureReceipt, GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { encodedStderrLimit, formatGuestFailure } from './diagnostics.ts';
 import { fetchObjects, git } from './github.ts';
@@ -207,7 +206,7 @@ export function observeSuite(gate: Gate, tap: string, command = gate.script): Ob
     });
     return z.number().int().nonnegative().parse(matches.length === 1 ? matches[0] : undefined);
   };
-  const unit = v2UnitShard(gate.slot);
+  const unit = unitExpectation(gate);
   if (unit) {
     const tests = summary('tests');
     const passed = summary('pass');
@@ -276,16 +275,20 @@ export function observeSuite(gate: Gate, tap: string, command = gate.script): Ob
     ...(gate.requiredCases && { requiredCases: gate.requiredCases.filter(label => requiredCases.get(label) === 1) }) };
 }
 
-export function guestResult(head: string, gate: Gate, status: string, tap: string,
-  options?: { requireG5Measurements?: boolean; command?: string }): Observation {
-  const measurements = options?.requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
+function requireGuestSuccess(head: string, status: string, requireG5Measurements?: boolean) {
+  const measurements = requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
   const receipt = `admission-v1 ${head} 0${measurements}`;
   if (status !== receipt + '\n' && status !== receipt + '\r\n') {
-    if (options?.requireG5Measurements) {
+    if (requireG5Measurements) {
       throw new Error('Guest supervisor did not confirm G5 fixture and residue at the requested SHA');
     }
     throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
   }
+}
+
+export function guestResult(head: string, gate: Gate, status: string, tap: string,
+  options?: { requireG5Measurements?: boolean; command?: string }): Observation {
+  requireGuestSuccess(head, status, options?.requireG5Measurements);
   const observation = observeSuite(gate, tap, options?.command);
   requireObservation(observation, gate, options?.command);
   return observation;
@@ -519,7 +522,8 @@ function reportPilotDurations(gate: Gate, tap: string) {
   }
 }
 
-function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest) {
+function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest): { measuredSha: string } &
+  ({ observation: Observation; diagnostic?: never } | { diagnostic: FailureReceipt['diagnostic']; observation?: never }) {
   const { head, status, tap, stderr } = read(request, gate);
   const failure = parseGuestFailure(status);
   if (head !== request.binding.candidateSha) throw new Error('Gate measured a different PR head');
@@ -537,12 +541,25 @@ function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGue
     const diagnostic: GuestFailure['diagnostic'] = { slot: gate.slot, step, exit, ...details };
     return { measuredSha: head, diagnostic };
   }
-  const observation = guestResult(head, gate, status, text, { command: gateCommand(gate, request.roster) });
+  requireGuestSuccess(head, status);
+  const command = gateCommand(gate, request.roster);
+  let observation: Observation | undefined;
+  try {
+    observation = observeSuite(gate, text, command);
+    requireObservation(observation, gate, command);
+  } catch {
+    const counts = observation?.kind === 'tap' && observation.conditionalPassed !== undefined ? {
+      directPassed: observation.directPassed, skipped: observation.skipped,
+      conditionalPassed: observation.conditionalPassed, failed: observation.failed, todo: observation.todo,
+    } : undefined;
+    return { measuredSha: head, diagnostic: { slot: gate.slot, kind: 'host-rejection',
+      reason: observation ? 'observation' : 'tap', ...(counts && { counts }) } };
+  }
   try {
     requirePostgresACases(gate.slot, text, true);
   } catch {
     // Baseline diagnostics can include untrusted TAP labels.
-    throw new Error('PostgreSQL A TAP case multiset differs from the guest baseline');
+    return { measuredSha: head, diagnostic: { slot: gate.slot, kind: 'host-rejection', reason: 'postgres-case-multiset' } };
   }
   reportPilotDurations(gate, text);
   return { measuredSha: head, observation };
@@ -561,6 +578,11 @@ export function runGate(destinationArg: string | undefined, input = gateInput, r
         const { executor, requestArtifact, nonce, checkRunId } = record;
         writeGateFailure(destination, { schemaVersion, executor, requestArtifact, nonce, checkRunId,
           measuredSha: result.measuredSha, diagnostic: result.diagnostic });
+        if ('kind' in result.diagnostic) {
+          const message = result.diagnostic.reason === 'postgres-case-multiset'
+            ? 'PostgreSQL A TAP case multiset differs from the guest baseline' : 'Host rejected guest observation';
+          throw new Error(`${message} ${JSON.stringify(result.diagnostic)}`);
+        }
         const { step, exit } = result.diagnostic;
         const details = step === 'gate' && gate.kind === 'tap' ? ` ${JSON.stringify(result.diagnostic)}` : '';
         throw new Error(`slot=${slot} step=${step} exit=${exit}${details}`);

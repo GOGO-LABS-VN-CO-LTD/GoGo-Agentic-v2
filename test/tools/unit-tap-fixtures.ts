@@ -1,6 +1,4 @@
-import type { v2UnitShards } from '../../tools/ci-shards.ts';
-
-export function unitTap(unit: typeof v2UnitShards[number], conditionalPassed: number = unit.conditionalCases.length): string {
+export function unitTap(unit: { minimum: number; skipped: number; conditionalCases: readonly string[] }, conditionalPassed: number = unit.conditionalCases.length): string {
   const { minimum, skipped, conditionalCases } = unit;
   return [
     'TAP version 13',

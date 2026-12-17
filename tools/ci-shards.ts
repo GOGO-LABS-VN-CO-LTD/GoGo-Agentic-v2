@@ -2,6 +2,45 @@ import { appendFileSync } from 'node:fs';
 
 const temporalGate = 'Temporal integration';
 
+// The same unit command also runs in the admission guest as user 'admission'.
+const v2GuestCases = [
+  'TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy',
+  'GOGO-82 production Git still refuses the root-owned checkout in the admission guest',
+] as const;
+
+export const v2UnitShards = [
+  {
+    name: 'integration-v2-unit-a',
+    kind: 'unit',
+    script: 'test:v2:a',
+    title: 'V2 unit A',
+    conditionalCases: [],
+    minimum: 1005,
+    skipped: 47,
+    gate: 'Run V2 unit A',
+  },
+  {
+    name: 'integration-v2-unit-b',
+    kind: 'unit',
+    script: 'test:v2:b',
+    title: 'V2 unit B',
+    conditionalCases: v2GuestCases,
+    minimum: 1602,
+    skipped: 59,
+    gate: 'Run V2 unit B',
+  },
+] as const;
+
+export const verificationShard = {
+  name: 'v2-verify', kind: 'verify', script: 'check:verify', gate: 'Verify V2 guards and build',
+} as const;
+
+export const v2Shards = [verificationShard, ...v2UnitShards] as const;
+
+export function v2UnitShard(slot: string) {
+  return v2UnitShards.find(shard => shard.name === slot);
+}
+
 export const integrationShards = [
   {
     name: 'integration-postgres-a-entry',
@@ -106,11 +145,19 @@ export const integrationShards = [
     gate: temporalGate,
   },
   {
-    name: 'integration-temporal-pilot-critique',
+    name: 'integration-temporal-pilot-critique-a',
     kind: 'temporal',
-    script: 'test:temporal-pilot-critique:it',
-    title: 'Temporal G5 pilot critique',
-    minimum: 25,
+    script: 'test:temporal-pilot-critique-a:it',
+    title: 'Temporal G5 pilot critique A',
+    minimum: 12,
+    gate: temporalGate,
+  },
+  {
+    name: 'integration-temporal-pilot-critique-b',
+    kind: 'temporal',
+    script: 'test:temporal-pilot-critique-b:it',
+    title: 'Temporal G5 pilot critique B',
+    minimum: 13,
     gate: temporalGate,
   },
   {
@@ -172,7 +219,8 @@ if (import.meta.main) {
   const { GITHUB_OUTPUT, INTEGRATION_RUNNER } = process.env;
   const runner = INTEGRATION_RUNNER || 'ubuntu-24.04';
   const include = integrationShards.map(shard => ({ ...shard, runner }));
-  const output = `integration_matrix=${JSON.stringify({ include })}\n`;
+  const v2 = v2Shards.map(shard => ({ ...shard, runner }));
+  const output = `v2_matrix=${JSON.stringify({ include: v2 })}\nintegration_matrix=${JSON.stringify({ include })}\n`;
   if (GITHUB_OUTPUT) appendFileSync(GITHUB_OUTPUT, output);
   else process.stdout.write(output);
 }

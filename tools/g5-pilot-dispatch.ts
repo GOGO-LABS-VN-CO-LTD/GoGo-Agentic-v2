@@ -44,7 +44,8 @@ import { WORKFLOW_TYPE } from '../src/temporal/workflows/protocol.ts';
 import type { PilotConfig } from './g5-pilot.ts';
 import type { ControlReadback } from './g5-pilot-attempt.ts';
 import { pilotTelegramRoute } from '../src/entry/g5-pilot-custody.ts';
-import { pilotBriefEvidence, pilotProofAcceptance, readPilotBudgetWindows, requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
+import { pilotBriefEvidence, pilotProofAcceptance, pilotProofArgv, pilotProofAssertion, readPilotBudgetWindows,
+  requirePilotCandidate } from '../src/entry/g5-pilot-planning.ts';
 import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
 import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
@@ -590,7 +591,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         && plan.planning.repositories[0].installationId === String(pilotTarget.installationId)
         && plan.tasks.every(task => task.risk === 'low' && task.repositoryId === repositoryId
           && task.allowedPaths.length === 1 && /^g5-proof(?:-[a-z0-9-]+)?\.txt$/u.test(task.allowedPaths[0]!)
-          && task.commands.length === 1 && canonicalDigest(task.commands[0]?.argv) === canonicalDigest(['test', '-s', task.allowedPaths[0]])
+          && task.commands.length === 1
+          && canonicalDigest(task.commands[0]?.argv) === canonicalDigest(pilotProofArgv(task.allowedPaths[0]!, settings.runId))
           && task.allowedActions.length === builderGrants.length && builderGrants.every(grant => task.allowedActions.some(action =>
             canonicalDigest(action.capability) === canonicalDigest(grant.capability)
               && canonicalDigest(action.grant) === canonicalDigest(grantRef(grant)) && action.tool === null
@@ -609,6 +611,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       && !plan.planning.parent && !plan.planning.replan
       && task.repositoryId === repositoryId && task.baseRevision === defaultWrite.baseSha
       && task.allowedPaths.length === 1 && task.allowedPaths[0] === file
+      && task.commands.length === 1
+      && canonicalDigest(task.commands[0]?.argv) === canonicalDigest(pilotProofArgv(file, settings.runId))
       && canonicalDigest(task.allowedActions.map(canonicalDigest).sort()) === canonicalDigest(actions.map(canonicalDigest).sort())
       && plan.planning.repositories.length === 1
       && plan.planning.repositories[0]?.installationId === String(pilotTarget.installationId)
@@ -1032,7 +1036,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const task = plan.tasks[0]!;
       requirePilot(canonicalDigest(plan.planning.checks) === canonicalDigest(checks)
         && acceptance.every(({ evidence }) => plan.evidence.some(ref => canonicalDigest(ref) === canonicalDigest(evidence)))
-        && task.dod.length === 1 && task.commands.length === 1, 'pilot_plan_binding');
+        && task.dod.length === 1, 'pilot_plan_binding');
     };
     if (existing?.plan) requirePreparePlan(existing.plan);
     for (const builderGrant of builderGrants) {
@@ -1080,8 +1084,8 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     if (!plan) {
       const task: PlanTask = { version: 1, path: taskPath, title: 'Write g5-proof.txt', repositoryId,
         baseRevision: write.baseSha, risk: 'low', dependencies: [], allowedPaths: [file],
-        commands: [{ commandId, argv: ['test', '-s', file] }], evidence: [], allowedActions: actions,
-        dod: [{ version: 1, dodId, assertion: 'The only change is g5-proof.txt with the run ID',
+        commands: [{ commandId, argv: pilotProofArgv(file, settings!.runId) }], evidence: [], allowedActions: actions,
+        dod: [{ version: 1, dodId, assertion: pilotProofAssertion(brief?.content ?? settings!.runId + '\n'),
           verificationCheckId: commandId, evidenceRequired: true }] };
       const digests = await permitted('plan_authority', () => authority.resolvePlanDigests(builder.context, path));
       const { review, ...planDigests } = digests;

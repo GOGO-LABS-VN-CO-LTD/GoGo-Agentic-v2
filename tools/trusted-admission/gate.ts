@@ -4,8 +4,9 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { v2UnitShard } from '../ci-shards.ts';
 import { requirePostgresACases } from '../postgres-a-baseline.ts';
-import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
+import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
 import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { encodedStderrLimit, formatGuestFailure } from './diagnostics.ts';
@@ -136,8 +137,63 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   };
 }
 
-export function observeSuite(gate: Gate, tap: string): Observation {
-  if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
+function observeUnitTap(lines: string[], conditionalCases: readonly string[]) {
+  const counts = { pass: 0, fail: 0, skipped: 0, todo: 0, suites: 0 };
+  const scopes = [{ records: 0, planned: false }];
+  const conditional = new Map<string, boolean>();
+  const invalid = 'V2 unit TAP case records do not match their plan';
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    const plan = /^((?: {4})*)1\.\.(\d+)$/.exec(line);
+    const record = /^((?: {4})*)(ok|not ok) ([1-9]\d*) - (.+)$/.exec(line);
+    if (!plan && !record) {
+      if (/^\s*(?:Bail out!|(?:ok|not ok)(?:\s|$)|1\.\.)/i.test(line)) throw new Error(invalid);
+      continue;
+    }
+    const indent = (plan ?? record)?.[1] ?? '';
+    const depth = indent.length / 4;
+    if (depth === scopes.length && !scopes.at(-1)?.planned) scopes.push({ records: 0, planned: false });
+    const scope = scopes[depth];
+    if (!scope || scope.planned) throw new Error(invalid);
+    // Node closes a nested plan immediately before emitting its parent result.
+    if (depth < scopes.length - 1) {
+      if (!record || depth !== scopes.length - 2 || !scopes.at(-1)?.planned) throw new Error(invalid);
+      scopes.pop();
+    }
+    if (plan) {
+      if (Number(plan[2]) !== scope.records) throw new Error(invalid);
+      scope.planned = true;
+      continue;
+    }
+    if (!record || Number(record[3]) !== ++scope.records) throw new Error(invalid);
+    const label = record[4] ?? '';
+    // Only try the first character of each whitespace run.
+    const directive = /(?<![ \t])[ \t]+#[ \t]*(SKIP|TODO)(?:[ \t]|$)/i.exec(label);
+    const outcome = directive?.[1]?.toUpperCase() === 'TODO' ? 'todo'
+      : directive ? 'skipped' : record[2] === 'ok' ? 'pass' : 'fail';
+    const name = label.slice(0, directive?.index ?? label.length).replaceAll('\\#', '#');
+    const diagnosticIndent = indent + '  ';
+    let suite = false;
+    if (lines[index + 1] === diagnosticIndent + '---') {
+      const yamlEnd = diagnosticIndent + '...';
+      while (++index < lines.length && lines[index] !== yamlEnd) {
+        if (lines[index] === diagnosticIndent + "type: 'suite'") suite = true;
+      }
+      if (index === lines.length) throw new Error(invalid);
+    }
+    if (suite && outcome === 'fail') throw new Error('V2 unit TAP has a failed suite');
+    // Suite results occupy plan positions but do not contribute to Node's test totals.
+    counts[suite ? 'suites' : outcome]++;
+    if (depth === 0 && conditionalCases.includes(name)) {
+      conditional.set(name, !conditional.has(name) && !suite && outcome === 'pass');
+    }
+  }
+  if (scopes.length !== 1 || !scopes[0]?.planned) throw new Error(invalid);
+  return { ...counts, conditionalPassed: [...conditional.values()].filter(Boolean).length };
+}
+
+export function observeSuite(gate: Gate, tap: string, command = gate.script): Observation {
+  if (gate.kind === 'check') return { kind: 'check', script: command, checkPassed: true, buildPassed: true };
   const pilotCases = pilotCasesForGate(gate);
   if (pilotCases) {
     return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
@@ -151,6 +207,22 @@ export function observeSuite(gate: Gate, tap: string): Observation {
     });
     return z.number().int().nonnegative().parse(matches.length === 1 ? matches[0] : undefined);
   };
+  const unit = v2UnitShard(gate.slot);
+  if (unit) {
+    const tests = summary('tests');
+    const passed = summary('pass');
+    const failed = summary('fail');
+    const skipped = summary('skipped');
+    const todo = summary('todo');
+    const records = observeUnitTap(lines, unit.conditionalCases);
+    if (summary('cancelled') !== 0 || tests !== passed + failed + skipped + todo ||
+        passed !== records.pass || failed !== records.fail || skipped !== records.skipped ||
+        todo !== records.todo || summary('suites') !== records.suites) {
+      throw new Error('V2 unit TAP has cancellations or an inconsistent summary');
+    }
+    return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+      suiteCount: 0, suitePassed: false, tests, directPassed: passed, failed, skipped, todo, conditionalPassed: records.conditionalPassed };
+  }
   const unescape = (entry: string) => entry.replaceAll('\\#', '#');
   let suiteCount = 0;
   let suitePassed = false;
@@ -205,7 +277,7 @@ export function observeSuite(gate: Gate, tap: string): Observation {
 }
 
 export function guestResult(head: string, gate: Gate, status: string, tap: string,
-  options?: { requireG5Measurements: boolean }): Observation {
+  options?: { requireG5Measurements?: boolean; command?: string }): Observation {
   const measurements = options?.requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
   const receipt = `admission-v1 ${head} 0${measurements}`;
   if (status !== receipt + '\n' && status !== receipt + '\r\n') {
@@ -214,8 +286,8 @@ export function guestResult(head: string, gate: Gate, status: string, tap: strin
     }
     throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
   }
-  const observation = observeSuite(gate, tap);
-  requireObservation(observation, gate);
+  const observation = observeSuite(gate, tap, options?.command);
+  requireObservation(observation, gate, options?.command);
   return observation;
 }
 
@@ -432,7 +504,7 @@ function readGuest(request: RequestManifest, gate: Gate) {
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
   const { head, pack } = preparePack(request, needsCallerReissueBase(gate.script) ? callerReissueBaseSha : undefined);
-  return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
+  return { head, ...runGuestCapture(image, { head, pack, script: gateCommand(gate, request.roster) }) };
 }
 
 function reportPilotDurations(gate: Gate, tap: string) {
@@ -465,7 +537,7 @@ function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGue
     const diagnostic: GuestFailure['diagnostic'] = { slot: gate.slot, step, exit, ...details };
     return { measuredSha: head, diagnostic };
   }
-  const observation = guestResult(head, gate, status, text);
+  const observation = guestResult(head, gate, status, text, { command: gateCommand(gate, request.roster) });
   try {
     requirePostgresACases(gate.slot, text, true);
   } catch {

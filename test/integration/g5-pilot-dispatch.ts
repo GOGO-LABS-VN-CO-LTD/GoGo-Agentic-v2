@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,7 +15,8 @@ import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
-import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { preplanGoalCloseBytes } from '../../src/contracts/preplan-goal-close.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { acceptanceEvidence } from '../../src/context/assessment.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
@@ -32,7 +33,7 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
 import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
-import type { PlanPath } from '../../src/contracts/scope.ts';
+import type { GoalPath, PlanPath } from '../../src/contracts/scope.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
 import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
@@ -45,6 +46,7 @@ import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { normalizeCliUsage, UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../../src/persistence/ingress-policy.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
+import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal, Recovery } from '../../src/persistence/journal.ts';
 import { legacyDeploymentPolicyDigest } from '../../src/persistence/deployment-transition.ts';
 import { ConnectionBroker, postgresPool, scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
@@ -109,7 +111,7 @@ type DirectGrant = Extract<Grant, { kind: 'direct' }>;
 const fixtureFiles = z.strictObject({
   configPath: z.string(), budgetPolicyDigest: digest.optional(), callerGrants: z.record(z.string(), direct), approvalFile: z.string(),
   candidateFile: z.string(), preparedFile: z.string(), gateTrace: z.string(), appDsn: z.string(), adminDsn: z.string().optional(),
-  signingKeyFile: z.string().optional(),
+  signingKeyFile: z.string().optional(), observeExecutionRoute: z.literal(true).optional(),
 });
 const readJson = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, 'utf8'));
 export const slotAPublicationCases = ['push', 'pull', 'cancel-during-pull', 'revoke-during-pull'] as const;
@@ -233,6 +235,26 @@ export async function setupChild(path: string) {
     return;
   }
 
+  const reviewExecution = async (_goal: GoalPath, plan: PlanVersion) => {
+    if (!fixture.observeExecutionRoute) return 'eligible' as const;
+    const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
+    const app = postgresPool(fixture.appDsn, 1);
+    const observer = postgresPool((await readPilotSecret(config.database.doctor)).toString(), 1);
+    const journal = new FileDenialJournal(config.custody.directory, config.custody.witness,
+      await readPilotSecret(config.custody.keyFile));
+    try {
+      const worker = await identityResolver(config, app, journal, observer)('worker');
+      // The fixture supplies daemon readiness. The caller reads route occupancy from real claim rows.
+      const busy = await worker.broker.transactions.run(worker.context, { purpose: 'dispatch', action: 'read' }, async sql =>
+        (await sql.query(`SELECT EXISTS (
+          SELECT 1 FROM v2.scheduler_claims c JOIN v2.goals g USING (scope_id,goal_id)
+          WHERE c.scope_id=$1 AND c.goal_id<>$2 AND g.body->>'environmentId'=$3
+            AND (c.disposition='leased' OR (c.disposition='active' AND c.expires_at>clock_timestamp()))
+        ) AS busy WHERE v2.binding('dispatch')`, [scopeKey(plan.path.scope), plan.path.goalId, config.environmentId])).rows[0]?.busy);
+      if (busy === undefined) return 'blocked' as const;
+      return busy ? 'queued' as const : 'confirm_run' as const;
+    } finally { await Promise.all([app.end(), observer.end()]); }
+  };
   const services = {
     grant: (_context, { operation }) => {
       const value = fixture.callerGrants[operation];
@@ -241,7 +263,7 @@ export async function setupChild(path: string) {
     intake: emptyGoalIntake,
     authority: {
       approvalGrant: async () => direct.parse(await readJson(fixture.approvalFile)),
-      reviewExecution: () => Promise.resolve('eligible'),
+      reviewExecution,
       resolvePlanDigests: async () => {
         const candidate = await readFile(fixture.candidateFile, 'utf8').catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
@@ -407,7 +429,7 @@ export const pilotCriticCases = {
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
-  | 'transition';
+  | 'transition' | 'close-unadmitted';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
@@ -455,6 +477,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
     revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void> }) => Promise<void>,
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
+  closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>) => Promise<void>,
   authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant }) {
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
@@ -511,7 +534,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       }), { code: '42501' });
     }
   }
-  const queued = mode === 'queued';
+  const queued = mode === 'queued' || mode === 'close-unadmitted';
   const release = queued ? await occupyPilotRoute(admin, config,
     PlanVersionSchema.parse((await query('SELECT body FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2)', keys)).rows[0]?.body))
     : undefined;
@@ -541,6 +564,11 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       status: 'blocked', reason: 'execution_readiness_blocked', approvalId, planDigest: prepared.planDigest,
     });
     assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
+    if (closeUnadmitted) {
+      try { await closeUnadmitted(approvalId, prepared.planDigest, state); }
+      finally { await release(); }
+      return;
+    }
     await release();
     const { card: fresh } = z.object({
       status: z.literal('signature_required'), approvalId: z.literal(approvalId), card: cardSchema,
@@ -1214,7 +1242,7 @@ export function g5VerifierAuthorityCase(t: TestContext, loss: 'revoke' | 'expiry
 }
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
-  cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
+  cancellation?: 'release-stopped' | 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
@@ -1339,6 +1367,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const nextRunId = runId + '-next';
     const nextPath = pilotPlanPath(config, nextRunId);
     const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
+    const releasePeerGrants = cancellation === 'release-stopped' ? goalGrants(nextPath, '-next') : undefined;
     const critic = planner === 'resume' || planner === 'old-goal' ? pilotCriticCases['critic-pass']
       : planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
@@ -1509,8 +1538,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           ['command', 'dispatch', 'jobs', ...(!scopedGrants || transitionMode ? ['finance'] : [])]]);
         await storeGrant(sql, approval, reviewer.context);
         for (const grant of Object.values(callerGrants)) await storeGrant(sql, grant, reviewer.context);
-        if (nextGrants) {
-          for (const grant of [nextGrants.approval, ...Object.values(nextGrants.callerGrants)]) {
+        const peerGrants = nextGrants ?? releasePeerGrants;
+        if (peerGrants) {
+          for (const grant of [peerGrants.approval, ...Object.values(peerGrants.callerGrants)]) {
             await storeGrant(sql, grant, reviewer.context);
           }
         }
@@ -2240,7 +2270,107 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             correlationId: 'cancel-before-next-resume', kind: 'goal_control',
             control: { kind: 'cancel', confirmed: true, reason: evidence },
           }, config.environmentId);
-        }, authority);
+        }, admission === 'close-unadmitted' ? async (approvalId, digest, state) => {
+          const connection = Connection.lazy({ address: temporal.frontendAddress });
+          const client = new Client({ connection, namespace });
+          const goalKey = workflowKey(config.environmentId, goalPath);
+          const handle = client.workflow.getHandle(opaqueWorkflowId(goalKey));
+          const admissionActivities = async () => (await handle.fetchHistory()).events?.filter(event =>
+            event.activityTaskScheduledEventAttributes?.activityType?.name === 'recoveryAdmit').length ?? 0;
+          const pollAbort = new AbortController();
+          const polling = invokeWithSignal(AbortSignal.any([t.signal, pollAbort.signal]), [], {},
+            'await-claim', path.goalId, digest, String(reviewer.context.scopeEpoch), 'close-unadmitted-poll');
+          void polling.catch(() => undefined);
+          try {
+            try {
+              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(32_000)]), async () => {
+                const { rows } = await query(`SELECT 1 FROM v2.goal_heads
+                  WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, keys.slice(0, 2));
+                return rows.length === 1 && await admissionActivities() > 0;
+              }, 100);
+            } finally {
+              pollAbort.abort();
+              await Promise.allSettled([polling]);
+            }
+            const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
+              (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
+              FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
+            assert.ok(row);
+            const lineage = z.uuid().parse(row.workflow_lineage);
+            const base = { version: 1 as const, environmentId: config.environmentId, path: goalPath, owner: owner.subject,
+              workflowKey: goalKey, lineage, generation: Number(row.recovery_generation), reason: evidence, evidence };
+            const preplan = { ...base, action: 'close-preplan-goal' as const,
+              createCursor: { sequence: 1 as const, token: String(row.created_token) } };
+            const legacy = await files.file('legacy-close.json', JSON.stringify({ claims: preplan,
+              signature: sign(null, preplanGoalCloseBytes(preplan), files.ownerKey.privateKey).toString('base64url') }));
+            await assert.rejects(cli('close-preplan-goal', path.goalId, legacy), /BLOCKED preplan_close_baseline/u);
+            assert.equal((await handle.describe()).status.name, 'RUNNING');
+            assert.partialDeepStrictEqual(await state(), { workflow_phase: 'awaiting_approval', claims: 0, admission_open: false });
+            t.diagnostic('FAIL-before witness: close-preplan-goal denies the approved Goal and its Temporal lineage remains RUNNING');
+            const expired = new Date(Date.now() - 1_000).toISOString();
+            await query(`UPDATE v2.grants SET expires_at=$3::timestamptz,
+              body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
+            [key, callerGrants['goal.control.owner']!.grantId, expired]);
+            if (process.env.V2_P497_BASELINE === '1') {
+              assert.equal((await query("SELECT to_regclass('v2.stopped_claim_releases') AS migration", [])).rows[0]?.migration, null);
+              return;
+            }
+
+            const claims = { ...base, action: 'close-unadmitted-goal', planId: path.planId, planDigest: digest, approvalId,
+              policyDigest: config.policyDigest, scopeEpoch: Number(row.scope_epoch), revision: Number(row.revision),
+              cursor: { sequence: Number(row.workflow_sequence), token: row.workflow_token },
+              expiresAt: new Date(Date.now() + 180_000).toISOString() };
+            const signature = sign(null, Buffer.from(canonicalize(1, claims)), files.ownerKey.privateKey).toString('base64url');
+            const wrong = await files.file('close-unadmitted-tampered.json',
+              JSON.stringify({ claims: { ...claims, approvalId: 'other-approval' }, signature }));
+            await assert.rejects(cli('close-unadmitted-goal', path.goalId, wrong), /BLOCKED owner_recovery_signature/u);
+            assert.equal((await handle.describe()).status.name, 'RUNNING');
+            const proof = await files.file('close-unadmitted.json', JSON.stringify({ claims, signature }));
+            const close = () => cli('close-unadmitted-goal', path.goalId, proof);
+            const interruptClose = async (phase: 'cancelling' | 'cancelled', afterProjection: boolean) => {
+              const marker = join(hostRoot, 'close-stopped-at-' + phase);
+              const child = exec(process.execPath, ['--import', 'tsx', '--import', productionPreload,
+                '--import', './test/integration/fixtures/g5-terminal-before-projection.ts',
+                'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-unadmitted-goal', configPath, path.goalId, proof],
+              { env: { ...env, G5_TEST_TERMINAL_PHASE: phase, G5_TEST_TERMINAL_BARRIER: marker,
+                G5_TEST_TERMINAL_AFTER_PROJECTION: afterProjection ? '1' : '0' }, signal: t.signal });
+              void child.catch(() => undefined);
+              try {
+                await waitForMarker(AbortSignal.any([t.signal, AbortSignal.timeout(25_000)]), marker, value => /^\d+$/u.test(value), child);
+                assert.equal((await handle.describe()).status.name, 'RUNNING');
+              } finally {
+                child.child.kill('SIGKILL');
+                await Promise.allSettled([child]);
+              }
+              await assert.rejects(child, { signal: 'SIGKILL' });
+            };
+            await interruptClose('cancelling', false);
+            assert.partialDeepStrictEqual(await state(), { workflow_phase: 'awaiting_approval', claims: 0, admission_open: false });
+            await withConnection(admin, connection => transaction(connection, async sql => {
+              const { rows: [saved] } = await sql.query(`UPDATE v2.preplan_close_issuances
+                SET expires_at=issued_at+interval '1 millisecond' WHERE (scope_id,goal_id)=($1,$2)
+                RETURNING grant_id,expires_at`, keys.slice(0, 2));
+              assert.ok(saved?.expires_at instanceof Date && saved.expires_at.getTime() < Date.now());
+              await sql.query(`UPDATE v2.grants SET expires_at=$3::timestamptz,
+                body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
+              [key, saved.grant_id, saved.expires_at.toISOString()]);
+            }));
+            const admissionsBeforeFinish = await admissionActivities();
+            await interruptClose('cancelled', true);
+            assert.partialDeepStrictEqual(await state(), { workflow_phase: 'cancelled', claims: 0, admission_open: false });
+            const closed = await close();
+            assert.deepEqual(closed, { status: 'cancelled', sequence: claims.revision + 2, lineage });
+            assert.equal((await handle.describe()).status.name, 'COMPLETED');
+            assert.equal(await admissionActivities(), admissionsBeforeFinish);
+            const completed = (await handle.fetchHistory()).events?.filter(event => event.workflowExecutionCompletedEventAttributes);
+            assert.equal(completed?.length, 1);
+            assert.deepEqual(await close(), closed);
+            assert.partialDeepStrictEqual(await state(), { workflow_phase: 'cancelled', claims: 0, admission_open: false });
+            assert.deepEqual((await query(`SELECT workflow_control->>'kind' AS kind FROM v2.outbox
+              WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind' IN ('cancel','finish_cancel','admitted')
+              ORDER BY sequence`, keys.slice(0, 2))).rows, [{ kind: 'cancel' }, { kind: 'finish_cancel' }]);
+          } finally { await connection.close(); }
+        } : undefined, authority);
         return;
       }
       if (production) {
@@ -4408,6 +4538,214 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const claimEvidence = async () => (await query(
             'SELECT disposition,verified_stop_digest IS NOT NULL AS verified FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)',
             [key, requestId])).rows;
+          if (cancellation === 'release-stopped') {
+            const failed = (error: Error & { stdout?: string }) => {
+              assert.partialDeepStrictEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_failed' });
+              return true;
+            };
+            await assert.rejects(runEntry({ G5_TEST_EXECUTION_FAILED: '1' }), failed);
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+            const { rows: [stopped] } = await query(`SELECT c.verified_stop_digest,l.state FROM v2.scheduler_claims c
+              JOIN v2.leases l USING (scope_id,lease_id) WHERE (c.scope_id,c.request_id)=($1,$2)`, [key, requestId]);
+            assert.equal(stopped?.state, 'released');
+            const expired = new Date(Date.now() - 1_000).toISOString();
+            await query(`UPDATE v2.grants SET expires_at=$3::timestamptz,
+              body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
+            [key, callerGrants['goal.control.owner']!.grantId, expired]);
+            await refuse(command, 'grant_invalid_or_expired');
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+            assert.ok(releasePeerGrants);
+            const peerConfig = await files.file('release-peer-config.json', JSON.stringify({ ...config,
+              dispatch: { ...settings, runId: nextRunId } }));
+            const peerApprovalGrant = await files.file('release-peer-approval.json', JSON.stringify(releasePeerGrants.approval));
+            const peerFixture = await files.file('release-peer-ports.json', JSON.stringify({
+              ...fixtureFiles.parse(await readJson(fixture)), configPath: peerConfig,
+              callerGrants: releasePeerGrants.callerGrants, approvalFile: peerApprovalGrant,
+              candidateFile: join(tenantRoot, 'release-peer-plan.json'), observeExecutionRoute: true,
+            }));
+            const peer = (verb: string, ...args: string[]) => invoke([], {
+              G5_TEST_DISPATCH_CONFIG: peerConfig, G5_TEST_DISPATCH_FIXTURE: peerFixture,
+            }, verb, ...args);
+            const cardSchema = z.object({ reviewId: z.uuid(), planDigest: digest });
+            const signReview = (card: z.infer<typeof cardSchema>, run: boolean) => {
+              const claims = { goalId: nextPath.goalId, ...card, expiresAt: new Date(Date.now() + 180_000).toISOString(),
+                ...(run && { action: 'run' }) };
+              return [claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt,
+                sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url')];
+            };
+            await peer('prepare');
+            const peerCard = cardSchema.parse(await peer('review', nextPath.goalId));
+            const peerApproved = z.object({ event: EventSchema }).parse(await peer('approve', ...signReview(peerCard, false)));
+            const approvalId = peerApproved.event.reference.evidenceId;
+            const runCard = () => peer('run-card', nextPath.goalId, approvalId);
+            assert.deepEqual(await runCard(), { status: 'queued', reason: 'route_busy', approvalId, planDigest: peerCard.planDigest });
+            t.diagnostic('FAIL-before witness: expired caller grant denies cancel-attempt after verified stop and lease release');
+            if (process.env.V2_P497_BASELINE === '1') {
+              assert.equal((await query("SELECT to_regclass('v2.stopped_claim_releases') AS migration", [])).rows[0]?.migration, null);
+              return;
+            }
+
+            const claims = { version: 1, action: 'release-stopped-claim', path: exported.path, owner: owner.subject,
+              environmentId: config.environmentId, policyDigest: config.policyDigest, scopeEpoch: exported.scopeEpoch,
+              attemptId: exported.attemptId, requestId, requestDigest: canonicalDigest(exported),
+              leaseId: exported.leaseId, leaseEpoch: exported.leaseEpoch, evidenceDigest: digest.parse(stopped?.verified_stop_digest),
+              expiresAt: new Date(Date.now() + 180_000).toISOString() };
+            const proofFile = async (name: string, input: typeof claims) => files.file(name, JSON.stringify({
+              claims: input, signature: sign(null, Buffer.from(canonicalize(1, input)), files.ownerKey.privateKey).toString('base64url'),
+            }));
+            const file = await proofFile('release-stopped.json', claims);
+            const wrong = await proofFile('release-stopped-mismatched.json', { ...claims, evidenceDigest: '0'.repeat(64) });
+            await assert.rejects(cli('release-stopped-claim', path.goalId, wrong), /BLOCKED release_stopped_evidence/u);
+            const wrongScope = await proofFile('release-stopped-foreign.json', { ...claims,
+              path: { ...claims.path, scope: { ...claims.path.scope, productId: 'foreign-product' } } });
+            await assert.rejects(cli('release-stopped-claim', path.goalId, wrongScope), /BLOCKED owner_recovery_binding/u);
+            const denialDirectory = join(tenantRoot, 'artifacts');
+            const denialName = (await readdir(denialDirectory)).find(name => name.endsWith('.denied.json'));
+            assert.ok(denialName);
+            const denialPath = join(denialDirectory, denialName);
+            const denialBytes = await readFile(denialPath);
+            const denialArtifact = z.looseObject({ reason: z.literal('execution_failed') }).parse(JSON.parse(denialBytes.toString()));
+            try {
+              await writeFile(denialPath, JSON.stringify({ ...denialArtifact, reason: 'approval_required' }));
+              await assert.rejects(cli('release-stopped-claim', path.goalId, file), /BLOCKED release_stopped_evidence/u);
+            } finally { await writeFile(denialPath, denialBytes); }
+            const inventoryName = (await readdir(attempt.inventoryRoot)).find(name => /^[a-f0-9-]{36}\.json$/u.test(name));
+            assert.ok(inventoryName);
+            const inventoryPath = join(attempt.inventoryRoot, inventoryName);
+            await rename(inventoryPath, inventoryPath + '.offline');
+            try { await assert.rejects(cli('release-stopped-claim', path.goalId, file), /BLOCKED inventory_stop_receipt/u); }
+            finally { await rename(inventoryPath + '.offline', inventoryPath); }
+            const sessions = new ConnectionBroker(app, journal, false, config);
+            await sessions.run(reviewer.context, { purpose: 'execution', action: 'read' }, async sql => {
+              assert.equal((await sql.query(`SELECT session_user AS login`)).rows[0]?.login, 'g5_exec_app');
+              const { rows } = await sql.query('SELECT v2.release_stopped_claim($1,$2,$3,$4) AS result',
+                [key, { claims, ownerSession: reviewer.context.sessionId }, canonicalDigest(claims), '0'.repeat(64)]);
+              assert.equal(rows[0]?.result, null);
+            });
+            await assert.rejects(sessions.run(reviewer.context, { purpose: 'execution', action: 'read' },
+              sql => sql.query("UPDATE v2.scheduler_claims SET disposition='cancelled' WHERE scope_id=$1 AND request_id=$2", [key, requestId])),
+            { code: '42501' });
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+            const release = () => cli('release-stopped-claim', path.goalId, file);
+            const payload = { claims, ownerSession: reviewer.context.sessionId, ownerKeyDigest: g5OwnerSpkiDigest(files.ownerKey.publicKey),
+              holder: worker.subject,
+              workerSession: exported.sessionId, worktreeId: exported.worktreeId, planDigest: exported.planDigest,
+              approvalId: exported.approvalId };
+            const control = postgresPool(await dsn(config.database.control!), 1);
+            try {
+              const broker = new ConnectionBroker(control, journal, true, config);
+              await broker.run(reviewer.context, { purpose: 'execution', action: 'read' }, async sql => {
+                const { rows } = await sql.query('SELECT v2.release_stopped_claim($1,$2,$3,$4) AS result',
+                  [key, payload, canonicalDigest(claims), '0'.repeat(64)]);
+                assert.equal(rows[0]?.result, null);
+              });
+            } finally { await control.end(); }
+            const setLeaseState = (state: 'stop_unconfirmed' | 'released') => query(`UPDATE v2.leases SET state=$3,
+              body=jsonb_set(body,'{state}',to_jsonb($3::text)) WHERE (scope_id,lease_id)=($1,$2)`,
+            [key, exported.leaseId, state]);
+            await setLeaseState('stop_unconfirmed');
+            try { await assert.rejects(release(), /BLOCKED release_stopped_ineligible/u); }
+            finally { await setLeaseState('released'); }
+            const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
+            const quarantine = [key, path.goalId, exported.path.taskId, action, canonicalDigest({ action, requestId })];
+            const appName = 'p497-release-waits-for-effect-writer';
+            let contender: Promise<unknown> | undefined;
+            await withConnection(admin, connection => transaction(connection, async tx => {
+              await tx.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', keys.slice(0, 2));
+              await tx.query('INSERT INTO v2.g5_publish_quarantines VALUES ($1,$2,$3,$4,$5)', quarantine);
+              contender = invoke([], { PGAPPNAME: appName }, 'release-stopped-claim', path.goalId, file);
+              void contender.catch(() => undefined);
+              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]), async () =>
+                (await query(`SELECT 1 FROM pg_stat_activity WHERE application_name=$1
+                  AND query LIKE '%release_stopped_claim%' AND wait_event_type='Lock'`, [appName])).rowCount === 1, 100);
+            }));
+            await assert.rejects(contender!, /BLOCKED release_stopped_ineligible/u);
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+            assert.equal((await query('SELECT 1 FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rowCount, 0);
+            // Isolate the next condition after exercising the no-delivery quarantine.
+            await query(`DELETE FROM v2.g5_publish_quarantines
+              WHERE (scope_id,goal_id,task_id,action_id,evidence_digest)=($1,$2,$3,$4,$5)`, quarantine);
+            const delivery = [key, path.goalId, exported.path.planId, exported.path.taskId, exported.path.executionRunId,
+              action, exported.attemptId];
+            const publish = { version: 1, kind: 'g5_publish', intent: canonicalDigest(delivery), sha: exported.write?.baseSha };
+            await query(`INSERT INTO v2.action_intents (scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
+              VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...delivery.slice(0, 6), { ...publish, path: exported.path, logicalActionId: action, state: 'recorded' }]);
+            await query(`INSERT INTO v2.delivery_attempts
+              (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,true)`, [...delivery, publish, exported.leaseId, exported.leaseEpoch]);
+            await assert.rejects(release(), /BLOCKED release_stopped_ineligible/u);
+            await query(`INSERT INTO v2.effect_receipts
+              (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,1,'absent',$7,1,$8)`, [...delivery, canonicalDigest({ delivery, status: 'absent' })]);
+            const [first, second] = await Promise.all([release(), release()]);
+            assert.deepEqual(first, second);
+            assert.deepEqual(first, await release());
+            assert.partialDeepStrictEqual(first, { action: claims.action, evidenceDigest: claims.evidenceDigest,
+              attemptId: claims.attemptId, from: 'leased', to: 'cancelled' });
+            assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
+            const ready = await runCard();
+            assert.partialDeepStrictEqual(ready, { status: 'signature_required', approvalId });
+            const run = z.object({ card: cardSchema }).parse(ready).card;
+
+            assert.deepEqual((await query('SELECT receipt FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rows,
+              [{ receipt: first }]);
+            const conflict = await proofFile('release-stopped-conflict.json', { ...claims,
+              expiresAt: new Date(Date.now() + 200_000).toISOString() });
+            await assert.rejects(cli('release-stopped-claim', path.goalId, conflict), /BLOCKED release_stopped_conflict/u);
+            const peerKeys = [key, nextPath.goalId];
+            const phase = async (goalId: string) => (await query(`SELECT revision,scope_epoch,workflow_key,workflow_lineage,
+              workflow_sequence,workflow_token,recovery_generation,sequence,workflow_phase,admission_open
+              FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, [key, goalId])).rows[0]!;
+            const makeClose = async (target: PlanPath, approval: string, planDigest: string) => {
+              const row = await phase(target.goalId);
+              const payload = { version: 1, action: 'close-unadmitted-goal', environmentId: config.environmentId,
+                policyDigest: config.policyDigest, owner: owner.subject, path: { scope: target.scope, goalId: target.goalId },
+                planId: target.planId, planDigest, approvalId: approval, scopeEpoch: Number(row.scope_epoch),
+                workflowKey: row.workflow_key, lineage: row.workflow_lineage, generation: Number(row.recovery_generation),
+                revision: Number(row.revision), cursor: { sequence: Number(row.workflow_sequence), token: row.workflow_token },
+                reason: evidence, evidence, expiresAt: new Date(Date.now() + 180_000).toISOString() };
+              const signature = sign(null, Buffer.from(canonicalize(1, payload)), files.ownerKey.privateKey).toString('base64url');
+              return files.file(target.goalId + '-close-proof.json', JSON.stringify({ claims: payload, signature }));
+            };
+            const admitted = await makeClose(path, exported.approvalId, exported.planDigest);
+            await assert.rejects(cli('close-unadmitted-goal', path.goalId, admitted), /BLOCKED close_unadmitted_ineligible/u);
+            assert.partialDeepStrictEqual(await phase(path.goalId), { admission_open: true, workflow_phase: 'executing' });
+
+            const catchUp = new AbortController();
+            const makeCurrent = invokeWithSignal(AbortSignal.any([t.signal, catchUp.signal]), [], {
+              G5_TEST_DISPATCH_CONFIG: peerConfig, G5_TEST_DISPATCH_FIXTURE: peerFixture,
+            }, 'await-claim', nextPath.goalId, run.planDigest, String(exported.scopeEpoch), 'peer-projection-only');
+            void makeCurrent.catch(() => undefined);
+            try {
+              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(24_000)]), async () => {
+                const row = await phase(nextPath.goalId);
+                return row.workflow_sequence === row.sequence;
+              }, 100);
+            } finally {
+              catchUp.abort();
+              await Promise.allSettled([makeCurrent]);
+            }
+            const peerProof = await makeClose(nextPath, approvalId, run.planDigest);
+            const [closed, confirmed] = await Promise.allSettled([
+              peer('close-unadmitted-goal', nextPath.goalId, peerProof), peer('run', ...signReview(run, true)),
+            ]);
+            assert.notEqual(closed.status, confirmed.status, JSON.stringify({ closed, confirmed }));
+            if (closed.status === 'fulfilled') {
+              assert.partialDeepStrictEqual(closed.value, { status: 'cancelled' });
+              assert.partialDeepStrictEqual(await phase(nextPath.goalId), { admission_open: false, workflow_phase: 'cancelled' });
+            } else {
+              assert.match(String(closed.reason), /BLOCKED close_unadmitted_ineligible/u);
+              assert.partialDeepStrictEqual(await peer('await-claim', nextPath.goalId, run.planDigest,
+                String(exported.scopeEpoch), 'peer-run-won'), { admitted: true });
+              assert.partialDeepStrictEqual(await phase(nextPath.goalId), { admission_open: true, workflow_phase: 'executing' });
+            }
+            const peerEvents = (await query(`SELECT workflow_control->>'kind' AS kind FROM v2.outbox
+              WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind' IN ('cancel','finish_cancel','admitted') ORDER BY sequence`,
+            peerKeys)).rows;
+            assert.deepEqual(peerEvents, closed.status === 'fulfilled' ? [{ kind: 'cancel' }, { kind: 'finish_cancel' }] : [{ kind: 'admitted' }]);
+
+            return;
+          }
           if (cancellation === 'stop_before_cancel') {
             await assert.rejects(runEntry({ G5_TEST_UNSAFE_DIFF: '1' }), denied('workspace_path_denied'));
             assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);

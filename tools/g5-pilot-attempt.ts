@@ -10,6 +10,7 @@ import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/con
 import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import type { ExecutionWrite } from '../src/contracts/execution.ts';
 import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameSubject } from '../src/contracts/scope.ts';
+import type { ReleaseStoppedClaimClaims } from '../src/contracts/pilot-owner-recovery.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
@@ -25,7 +26,8 @@ import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
-import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
+import { InventoryStopAuthority, SavedWorkStore } from '../src/execution/internal/saved-work.ts';
+import { ExecutionInventory, InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
@@ -268,6 +270,37 @@ async function readManifest(directory: string, rawManifest?: unknown) {
   requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(join(directory, 'request.json')))) === canonicalDigest(manifest.request),
     'attempt_request_binding');
   return manifest;
+}
+
+export async function readStoppedClaim(config: PilotConfig, settings: Settings, claims: z.infer<typeof ReleaseStoppedClaimClaims>) {
+  const attempt = settings.attempt;
+  requirePilot(attempt, 'attempt_config');
+  const ids = attemptIds({ scope: claims.path.scope, requestId: claims.requestId });
+  const { directory } = paths(settings, claims.path.scope, claims.requestId);
+  await checkPaths(settings, directory, false);
+  const manifest = await readManifest(directory);
+  const { request } = manifest;
+  requirePilot(claims.attemptId === ids.attemptId && request.attemptId === ids.attemptId
+    && request.claimRequestId === claims.requestId && canonicalDigest(request) === claims.requestDigest
+    && sameRun(request.path, claims.path) && request.path.executionRunId === ids.executionRunId
+    && request.leaseId === claims.leaseId && request.leaseId === ids.leaseId && request.leaseEpoch === claims.leaseEpoch
+    && request.scopeEpoch === claims.scopeEpoch && manifest.queueId === attempt.queueId
+    && sameSubject(manifest.subject, config.identities.worker.subject), 'release_stopped_binding');
+  // Existing hosts place saved-work artifacts beside the inventory directory.
+  const artifactRoot = attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts');
+  await checkDirectory(artifactRoot);
+  const binding = bindingFor(manifest);
+  const inventory = new ExecutionInventory(attempt.inventoryRoot);
+  const stops = new InventoryStopAuthority(inventory);
+  const { stop: receipt } = await readStoppedInventory(attempt.inventoryRoot, manifest);
+  stops.assertCurrent(binding, receipt);
+  const store = new SavedWorkStore(artifactRoot, claims.path.scope, new TrustedWorkspaceRegistry([manifest.workspace]), stops);
+  const denial = store.readDiffDenial(binding, claims.attemptId);
+  requirePilot(denial?.status === 'blocked' && denial.reason === 'execution_failed'
+    && denial.stopDigest === canonicalDigest(receipt)
+    && claims.evidenceDigest === canonicalDigest({ receipt, evidence: denial.evidenceRef }), 'release_stopped_evidence');
+  return { holder: manifest.subject, workerSession: request.sessionId, worktreeId: request.worktreeId,
+    approvalId: request.approvalId, planDigest: request.planDigest };
 }
 
 export async function readAttempt(settings: Settings, scope: Scope, requestId: string, legacyReceiptGoalId?: string) {
@@ -563,20 +596,12 @@ export async function readReceipt(settings: { attempt?: ReceiptSettings | undefi
   return { ...receipt, published };
 }
 
-async function readHostPublication(settings: { attempt?: ReceiptSettings | undefined }, manifest: G5Manifest, target: PublishTarget) {
-  const attempt = settings.attempt;
-  requirePilot(attempt, 'attempt_config');
-  const { request } = manifest;
-  const { path, sessionId, invocationId, attemptId, write } = request;
-  requirePilot(write, 'receipt_write_binding');
-  const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
-  const binding = bindingFor(manifest);
-  const intent = canonicalDigest({ write, target, binding, attemptId });
-  const root = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(path.scope, binding).worktreeRoot;
-  await checkDirectory(attempt.inventoryRoot);
-  const records = (await Promise.all((await readdir(attempt.inventoryRoot)).filter(name => name.endsWith('.json')
+async function readStoppedInventory(inventoryRoot: string, { request }: G5Manifest) {
+  const { path, sessionId, invocationId, attemptId } = request;
+  await checkDirectory(inventoryRoot);
+  const records = (await Promise.all((await readdir(inventoryRoot)).filter(name => name.endsWith('.json')
     && z.uuid().safeParse(name.slice(0, -5)).success).map(async name => {
-    const record = InventoryRecordSchema.parse(await readJson(join(attempt.inventoryRoot, name)));
+    const record = InventoryRecordSchema.parse(await readJson(join(inventoryRoot, name)));
     requirePilot(name === record.slotNonce + '.json', 'inventory_slot_binding');
     return record;
   }))).filter(record => sameRun(record.path, path));
@@ -591,9 +616,25 @@ async function readHostPublication(settings: { attempt?: ReceiptSettings | undef
   requirePilot(sameRun(identity.path, path) && identity.attemptId === attemptId && identity.sessionId === sessionId
     && identity.invocationId === invocationId && identity.slotNonce === record.slotNonce
     && identity.containerId === record.containerId && identity.hostId === record.hostId
-    && identity.bootId === record.bootId && identity.daemonId === record.daemonId
-    && record.hostId === attempt.hostId && record.bootId === attempt.bootId && record.daemonId === attempt.daemonId,
+    && identity.bootId === record.bootId && identity.daemonId === record.daemonId,
   'inventory_host_binding');
+
+  return { record, stop, identity };
+}
+
+async function readHostPublication(settings: { attempt?: ReceiptSettings | undefined }, manifest: G5Manifest, target: PublishTarget) {
+  const attempt = settings.attempt;
+  requirePilot(attempt, 'attempt_config');
+  const { request } = manifest;
+  const { path, attemptId, write } = request;
+  requirePilot(write, 'receipt_write_binding');
+  const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+  const binding = bindingFor(manifest);
+  const intent = canonicalDigest({ write, target, binding, attemptId });
+  const root = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(path.scope, binding).worktreeRoot;
+  const { record, stop, identity } = await readStoppedInventory(attempt.inventoryRoot, manifest);
+  requirePilot(record.hostId === attempt.hostId && record.bootId === attempt.bootId && record.daemonId === attempt.daemonId,
+    'inventory_host_binding');
 
   const ledgerStat = await lstat(attempt.ledgerPath);
   requirePilot(ledgerStat.isFile() && ledgerStat.uid === process.getuid?.() && (ledgerStat.mode & 0o022) === 0

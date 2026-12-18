@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, verify } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { PilotOwnerRecoveryClaims, SignedPilotOwnerRecovery, verifyPilotOwnerRecovery }
+  from '../../src/contracts/pilot-owner-recovery.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { runRenewalBytes, SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, G5WorkerProofSchema, g5PilotEnvironment, verifyG5WorkerSignature } from '../../src/entry/g5-attempt-contracts.ts';
 import { executionRequest } from '../execution/fixtures.ts';
@@ -317,4 +319,34 @@ void test('#459 Owner signer binds role, revision and exact route price', async 
   assert.equal((await stat(output)).mode & 0o777, 0o600);
   assert.equal(verifyG5RouteChangeSignature(key.publicKey, proof), true);
   assert.equal(verifyG5RouteChangeSignature(key.publicKey, { ...proof, claims: { ...proof.claims, expectedRevision: 2 } }), false);
+});
+
+
+void test('#497 Owner signer binds recovery action and canonical claims', async t => {
+  const { file, keys, path } = await fixture(t);
+  const signer = await keys('owner-recovery');
+  const other = await keys('other-recovery');
+  const hex = 'a'.repeat(64);
+  const common = { version: 1, owner, environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
+    scopeEpoch: 1, expiresAt: expiry(300_000) };
+  const release = PilotOwnerRecoveryClaims.parse({ ...common, action: 'release-stopped-claim', path: runPath,
+    attemptId: hex, requestId: 'claim', requestDigest: hex, leaseId: 'lease', leaseEpoch: 1, evidenceDigest: hex });
+  const close = PilotOwnerRecoveryClaims.parse({ ...common, action: 'close-unadmitted-goal',
+    path: { scope: runPath.scope, goalId: runPath.goalId }, planId: runPath.planId, planDigest: hex,
+    approvalId: 'approval', workflowKey: hex, lineage: 'd88e4393-eb9d-4507-b045-3366aabe3b7c',
+    generation: 0, revision: 4, cursor: { sequence: 4, token: hex }, reason: evidence, evidence });
+  for (const claims of [release, close]) {
+    const input = await file(claims.action + '-claims.json', JSON.stringify(claims));
+    const output = path(claims.action + '-proof.json');
+    success(claims.action, signer.key, signer.pub, input, output);
+    const proof = SignedPilotOwnerRecovery.parse(JSON.parse(await readFile(output, 'utf8')));
+    assert.equal(canonicalize(1, proof.claims), canonicalize(1, claims));
+    assert.ok(verify(null, Buffer.from(canonicalize(1, claims)), signer.publicKey, Buffer.from(proof.signature, 'base64url')));
+    assert.ok(verifyPilotOwnerRecovery(proof, signer.publicKey));
+    assert.equal(verifyPilotOwnerRecovery(proof, other.publicKey), false);
+    assert.equal(verifyPilotOwnerRecovery({ ...proof, claims: { ...proof.claims, scopeEpoch: 2 } }, signer.publicKey), false);
+    assert.equal(verifyPilotOwnerRecovery({ ...proof, claims: claims.action === release.action ? close : release }, signer.publicKey), false);
+    const otherAction = claims.action === release.action ? close.action : release.action;
+    await denied(path(otherAction + '-bad-proof.json'), signer.pem, otherAction, signer.key, signer.pub, input);
+  }
 });

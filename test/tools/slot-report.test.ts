@@ -189,13 +189,14 @@ void test('#426 CI fails a slot whose minimum is below the observed cases (Owner
     assert.equal(run(gate.minimum - 1).status, 1);
     const unit = v2UnitShard('integration-v2-unit-a')!;
     const file = join(directory, 'unit.tap');
-    for (const [minimum, skipped] of [[1005, 50], [1005, 44], [1004, 50], [1006, 50]] as const) {
+    for (const [minimum, skipped] of [[unit.minimum, 50], [unit.minimum, 44],
+      [unit.minimum - 1, 50], [unit.minimum + 1, 50]] as const) {
       writeFileSync(file, unitTap({ ...unit, minimum, skipped }));
       const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/slot-report.ts', unit.name, file], { encoding: 'utf8' });
       assert.ifError(result.error);
       assert.notEqual(result.status, 0);
-      assert.match(result.stderr, new RegExp(`${unit.name}: .*skipped 47 -> ${skipped}`, 'u'));
-      if (minimum !== unit.minimum) assert.match(result.stderr, new RegExp(`minimum 1005 -> ${minimum}`, 'u'));
+      assert.match(result.stderr, new RegExp(`${unit.name}: .*skipped ${unit.skipped} -> ${skipped}`, 'u'));
+      if (minimum !== unit.minimum) assert.match(result.stderr, new RegExp(`minimum ${unit.minimum} -> ${minimum}`, 'u'));
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

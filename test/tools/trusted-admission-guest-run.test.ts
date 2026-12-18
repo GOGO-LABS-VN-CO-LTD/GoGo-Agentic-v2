@@ -130,7 +130,7 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
   const failure = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
   assert.deepEqual(failure, { schemaVersion: 1, ...binding, measuredSha: head, diagnostic: {
     slot, kind: 'host-rejection', reason: 'observation',
-    counts: { directPassed: 1005, skipped: 50, conditionalPassed: 0, failed: 0, todo: 0 },
+    counts: { directPassed: unit.minimum, skipped: 50, conditionalPassed: 0, failed: 0, todo: 0 },
   } });
 
   const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });

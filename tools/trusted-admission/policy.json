@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1005,
+      "minimum": 1006,
       "skipped": 47,
       "conditionalCases": []
     },
@@ -18,7 +18,7 @@
       "script": "test:v2:b",
       "title": "V2 unit B",
       "minimum": 1603,
-      "skipped": 59,
+      "skipped": 61,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
         "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"
@@ -77,11 +77,12 @@
       "kind": "tap",
       "script": "test:it:b:recovery",
       "title": "PostgreSQL G5 recovery",
-      "minimum": 11,
+      "minimum": 12,
       "requiredCases": [
         "#415/A-02 Owner quarantine resolution requires trusted proof",
         "#415/A-05 abandon decision belongs to its Owner command",
-        "#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries"
+        "#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries",
+        "#497 Owner releases a stopped claim after caller grant expiry"
       ]
     },
     {
@@ -103,13 +104,14 @@
       "kind": "tap",
       "script": "test:temporal-pilot-planner-only:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 16,
+      "minimum": 17,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
         "#382 Temporal replacement worker recovers claim and custody receipts",
         "#384 G5 terminal policy projects abandon and cancellation through the Goal worker",
         "#383 G5 material revision preserves the logical run and requires fresh approval",
+        "#497 Owner closes an approved Goal before admission",
         "#383 G5 unrelated base movement preserves the approved revision",
         "#383 G5 forged base refresh cannot move the publish base",
         "F-06 G5 exported manifest denies out-of-scope workload changes",

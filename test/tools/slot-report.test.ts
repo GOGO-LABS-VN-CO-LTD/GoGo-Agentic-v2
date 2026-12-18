@@ -31,7 +31,8 @@ const casesFor = (gate: Gate, count: number) => {
 
 void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
-  assert.ok(tapGate('integration-v2-unit-b').minimum >= 1603, '#495 unit B must count the registration regression');
+  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1009, '#497 unit A coverage');
+  assert.ok(tapGate('integration-v2-unit-b').minimum >= 1604, '#497 unit B coverage');
 });
 
 void test('#426 registry drift is reported per field', () => {

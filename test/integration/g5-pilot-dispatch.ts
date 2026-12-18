@@ -4666,19 +4666,24 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
             const quarantine = [key, path.goalId, exported.path.taskId, action, canonicalDigest({ action, requestId })];
             const appName = 'p497-release-waits-for-effect-writer';
-            let contender: Promise<unknown> | undefined;
-            await withConnection(admin, connection => transaction(connection, async tx => {
-              await tx.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', keys.slice(0, 2));
-              await tx.query('INSERT INTO v2.g5_publish_quarantines VALUES ($1,$2,$3,$4,$5)', quarantine);
-              contender = invoke([], { PGAPPNAME: appName }, 'release-stopped-claim', path.goalId, file);
-              void contender.catch(() => undefined);
-              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(15_000)]), async () =>
-                (await query(`SELECT 1 FROM pg_stat_activity WHERE application_name=$1
-                  AND query LIKE '%release_stopped_claim%' AND wait_event_type='Lock'`, [appName])).rowCount === 1, 100);
-            }));
-            await assert.rejects(contender!, /BLOCKED release_stopped_ineligible/u);
-            assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
-            assert.equal((await query('SELECT 1 FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rowCount, 0);
+            await subtest.test('release waits for the quarantine writer and observes its commit', async () => {
+              let contender: Promise<unknown> | undefined;
+              await withConnection(admin, connection => transaction(connection, async tx => {
+                await tx.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', keys.slice(0, 2));
+                await tx.query('INSERT INTO v2.g5_publish_quarantines VALUES ($1,$2,$3,$4,$5)', quarantine);
+                contender = invoke([], { PGAPPNAME: appName }, 'release-stopped-claim', path.goalId, file);
+                await waitForCondition(AbortSignal.any([subtest.signal, AbortSignal.timeout(15_000)]), async () => {
+                  // The writer holds the only admin connection. Refresh its view of the contender on every poll.
+                  await tx.query('SELECT pg_stat_clear_snapshot()');
+                  return (await tx.query(`SELECT 1 FROM pg_stat_activity WHERE application_name=$1
+                    AND query LIKE '%release_stopped_claim%' AND wait_event_type='Lock'
+                    AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`, [appName])).rowCount === 1;
+                }, 100, contender.then(() => assert.fail('release finished before the quarantine writer committed')));
+              }));
+              await assert.rejects(contender!, /BLOCKED release_stopped_ineligible/u);
+              assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+              assert.equal((await query('SELECT 1 FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rowCount, 0);
+            });
             // Isolate the next condition after exercising the no-delivery quarantine.
             await query(`DELETE FROM v2.g5_publish_quarantines
               WHERE (scope_id,goal_id,task_id,action_id,evidence_digest)=($1,$2,$3,$4,$5)`, quarantine);

@@ -36,6 +36,10 @@ GRANT SELECT (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id) ON v
 GRANT SELECT (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_digest)
   ON v2.effect_receipts TO v2_policy;
 GRANT SELECT (scope_id,goal_id,logical_run_id,task_id,effect_kind,target_digest) ON v2.g5_logical_publish_effects TO v2_policy;
+GRANT SELECT (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,request_id,request_digest)
+  ON v2.g5_publish_pull_successors TO v2_policy;
+GRANT SELECT (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,effect_kind)
+  ON v2.g5_publish_effect_dispatches TO v2_policy;
 GRANT SELECT (scope_id,goal_id,logical_run_id,task_id,effect_kind,target_digest) ON v2.g5_publish_effect_deliveries TO v2_policy;
 GRANT SELECT (scope_id,goal_id,task_id,action_id,evidence_digest) ON v2.g5_publish_quarantines TO v2_policy;
 GRANT SELECT (scope_id,goal_id,task_id,action_id,evidence_digest,disposition,receipt_digest,readback_digest)
@@ -61,6 +65,7 @@ DECLARE relation text;
 BEGIN
   FOREACH relation IN ARRAY ARRAY['action_intents','workflow_steps','delivery_attempts','effect_receipts','g5_publish_effect_deliveries',
     'g5_publish_quarantines','g5_publish_quarantine_resolutions','g5_publish_adoption_proofs',
+    'g5_logical_publish_effects','g5_publish_pull_successors','g5_publish_effect_dispatches',
     'executions','owner_run_requirements','owner_review_responses','approvals','outbox'] LOOP
     EXECUTE format('CREATE POLICY owner_recovery_read ON v2.%I FOR SELECT TO v2_policy
       USING (v2.g5_preplan_close_actor(scope_id))', relation);
@@ -110,28 +115,37 @@ DECLARE
   saved_digest v2.digest;
   receipt_body jsonb;
 BEGIN
-  IF NOT v2.g5_owner_recovery_actor(s,payload->>'ownerSession',payload->>'ownerKeyDigest') OR proof IS NULL OR attestation IS NULL
+  IF NOT v2.g5_owner_recovery_actor(s,payload->>'ownerSession',payload->>'ownerKeyDigest') OR proof IS NULL
     OR (claims->>'action',v2.json_scope(target->'scope'),claims#>>'{owner,actorId}',claims#>>'{owner,principalId}',
       claims->>'environmentId',claims->>'policyDigest',claims->>'scopeEpoch')
       IS DISTINCT FROM ('release-stopped-claim'::text,s,v2.setting('actor'),v2.setting('principal'),
         v2.setting('environment'),v2.setting('policy'),v2.setting('epoch'))
     OR NOT EXISTS (SELECT 1 FROM v2.deployment WHERE singleton
-      AND (environment_id,policy_digest)=(claims->>'environmentId',claims->>'policyDigest'))
-    OR sha256(decode(attestation,'hex')) IS DISTINCT FROM sha256(decode(v2.preplan_close_attestation(payload,proof),'hex')) THEN
+      AND (environment_id,policy_digest)=(claims->>'environmentId',claims->>'policyDigest')) THEN
     RETURN NULL;
   END IF;
 
-  -- Match the publication writer's head -> claim -> lease lock order. This also fences effect registration.
-  PERFORM 1 FROM v2.goal_heads h JOIN v2.goals goal USING (scope_id,goal_id)
-    WHERE (h.scope_id,h.goal_id,goal.owner_actor,goal.owner_id)=(s,g,v2.setting('actor'),v2.setting('principal'))
-      AND goal.body->>'environmentId'=claims->>'environmentId' FOR UPDATE OF h;
-  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF attestation IS NOT NULL THEN
+    IF sha256(decode(attestation,'hex')) IS DISTINCT FROM sha256(decode(v2.preplan_close_attestation(payload,proof),'hex')) THEN
+      RETURN NULL;
+    END IF;
+    -- Match the publication writer's head -> claim -> lease lock order.
+    PERFORM 1 FROM v2.goal_heads h JOIN v2.goals goal USING (scope_id,goal_id)
+      WHERE (h.scope_id,h.goal_id,goal.owner_actor,goal.owner_id)=(s,g,v2.setting('actor'),v2.setting('principal'))
+        AND goal.body->>'environmentId'=claims->>'environmentId' FOR UPDATE OF h;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+  END IF;
 
-  SELECT r.proof_digest,r.receipt INTO saved_digest,receipt_body FROM v2.stopped_claim_releases r
-    WHERE (r.scope_id,r.request_id)=(s,request_key);
+  -- A readback has no custody attestation and cannot acquire mutation locks.
+  SELECT r.proof_digest,r.receipt INTO saved_digest,receipt_body
+    FROM v2.stopped_claim_releases r JOIN v2.goals goal ON (goal.scope_id,goal.goal_id)=(r.scope_id,g)
+    WHERE (r.scope_id,r.request_id,r.receipt->'path',r.receipt->'owner')=(s,request_key,target,claims->'owner')
+      AND (goal.owner_actor,goal.owner_id,goal.body->>'environmentId')=
+        (v2.setting('actor'),v2.setting('principal'),claims->>'environmentId');
   IF FOUND THEN
     RETURN CASE WHEN proof=saved_digest THEN receipt_body ELSE '"conflict"'::jsonb END;
   END IF;
+  IF attestation IS NULL THEN RETURN NULL; END IF;
   IF (claims->>'expiresAt')::timestamptz <= clock_timestamp() THEN RETURN NULL; END IF;
 
   PERFORM 1 FROM v2.scheduler_claims c
@@ -174,7 +188,18 @@ BEGIN
       ORDER BY r.sequence DESC LIMIT 1
     ) latest ON true
       WHERE (d.scope_id,d.goal_id,d.task_id)=(s,g,target->>'taskId')
-        AND (COALESCE(latest.status,'unknown') NOT IN ('confirmed','absent')
+        -- The successor already inherited this exact predecessor's undelivered pull.
+        AND ((COALESCE(latest.status,'unknown') NOT IN ('confirmed','absent')
+          AND NOT (COALESCE(latest.status,'unknown')='unknown' AND NOT COALESCE(latest.saw_confirmation,false) AND EXISTS (
+            SELECT 1 FROM v2.g5_publish_pull_successors p JOIN v2.scheduler_claims c
+              USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,run_id,attempt_id)
+            WHERE (p.scope_id,p.goal_id,p.plan_id,p.task_id,p.run_id,p.action_id,p.attempt_id)=
+              (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id)
+              AND (c.plan_id,c.disposition)=(target->>'planId','stopped_for_successor')
+              AND c.run_id<>target->>'executionRunId'
+              AND NOT EXISTS (SELECT 1 FROM v2.g5_publish_effect_dispatches m WHERE
+                (m.scope_id,m.goal_id,m.plan_id,m.task_id,m.run_id,m.action_id,m.attempt_id,m.effect_kind)=
+                (d.scope_id,d.goal_id,d.plan_id,d.task_id,d.run_id,d.action_id,d.attempt_id,'pull')))))
           OR (latest.saw_confirmation AND (latest.saw_absence OR d.run_id=target->>'executionRunId')))) THEN
     RETURN NULL;
   END IF;

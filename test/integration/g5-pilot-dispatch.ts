@@ -60,7 +60,7 @@ import { taskInputDigest } from '../../src/planning/replan.ts';
 import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
 import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
-import { isolationFor } from '../../tools/g5-pilot-attempt.ts';
+import { isolationFor, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, loadRouteRegistry, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import type { PilotIdentity } from '../../tools/g5-pilot-dispatch.ts';
@@ -1516,6 +1516,24 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     const app = postgresPool(appDsn, 1, { connectionTimeoutMillis: 4_000 });
     const observer = postgresPool(await dsn(config.database.doctor), 1, { connectionTimeoutMillis: 4_000 });
     const resolve = identityResolver(config, app, journal, observer);
+    const withCloseControl = async <T>(work: () => Promise<T>) => {
+      const [{ NativeConnection }, { createGoalWorker }, { GoalOrder }] = await Promise.all([
+        import('@temporalio/worker'), import('../../src/temporal/worker.ts'), import('../../src/temporal/store.ts'),
+      ]);
+      const workerApp = postgresPool(appDsn, 2);
+      try {
+        const identity = await identityResolver(config, workerApp, journal, observer)('worker');
+        const db = identity.broker.transactions;
+        const commands = new Commands(db, { gate: new PolicyGate(identity.broker), grant: () => Promise.resolve(undefined) }, emptyGoalIntake);
+        const connection = await NativeConnection.connect({ address: temporal.frontendAddress });
+        try {
+          const poller = await createGoalWorker({ connection, namespace, buildId: 'g5-pilot', scope: config.scope,
+            environmentId: config.environmentId, order: new GoalOrder(db, identity.context, config.scope, commands),
+            notifyWorkflow: () => Promise.resolve() });
+          return await poller.runUntil(work);
+        } finally { await connection.close(); }
+      } finally { await workerApp.end(); }
+    };
     const stopAuthorityKey = randomBytes(32);
     let sourcePoolsClosed = false;
     try {
@@ -2327,24 +2345,22 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal((await handle.describe()).status.name, 'RUNNING');
             const proof = await files.file('close-unadmitted.json', JSON.stringify({ claims, signature }));
             const close = () => cli('close-unadmitted-goal', path.goalId, proof);
-            const interruptClose = async (phase: 'cancelling' | 'cancelled', afterProjection: boolean) => {
-              const marker = join(hostRoot, 'close-stopped-at-' + phase);
+            const interruptClose = async (kind: 'cancel' | 'finish_cancel') => {
+              const marker = join(hostRoot, 'close-stopped-at-' + kind);
               const child = exec(process.execPath, ['--import', 'tsx', '--import', productionPreload,
-                '--import', './test/integration/fixtures/g5-terminal-before-projection.ts',
+                '--import', './test/integration/fixtures/g5-close-caller-barrier.ts',
                 'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-unadmitted-goal', configPath, path.goalId, proof],
-              { env: { ...env, G5_TEST_TERMINAL_PHASE: phase, G5_TEST_TERMINAL_BARRIER: marker,
-                G5_TEST_TERMINAL_AFTER_PROJECTION: afterProjection ? '1' : '0' }, signal: t.signal });
+              { env: { ...env, G5_TEST_CLOSE_KIND: kind, G5_TEST_CLOSE_BARRIER: marker }, signal: t.signal });
               void child.catch(() => undefined);
               try {
-                await waitForMarker(AbortSignal.any([t.signal, AbortSignal.timeout(25_000)]), marker, value => /^\d+$/u.test(value), child);
-                assert.equal((await handle.describe()).status.name, 'RUNNING');
+                await waitForMarker(AbortSignal.any([t.signal, AbortSignal.timeout(25_000)]), marker, value => value === kind, child);
               } finally {
                 child.child.kill('SIGKILL');
                 await Promise.allSettled([child]);
               }
               await assert.rejects(child, { signal: 'SIGKILL' });
             };
-            await interruptClose('cancelling', false);
+            await interruptClose('cancel');
             assert.partialDeepStrictEqual(await state(), { workflow_phase: 'awaiting_approval', claims: 0, admission_open: false });
             await withConnection(admin, connection => transaction(connection, async sql => {
               const { rows: [saved] } = await sql.query(`UPDATE v2.preplan_close_issuances
@@ -2356,9 +2372,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               [key, saved.grant_id, saved.expires_at.toISOString()]);
             }));
             const admissionsBeforeFinish = await admissionActivities();
-            await interruptClose('cancelled', true);
-            assert.partialDeepStrictEqual(await state(), { workflow_phase: 'cancelled', claims: 0, admission_open: false });
-            const closed = await close();
+            const closed = await withCloseControl(async () => {
+              await interruptClose('finish_cancel');
+              return close();
+            });
             assert.deepEqual(closed, { status: 'cancelled', sequence: claims.revision + 2, lineage });
             assert.equal((await handle.describe()).status.name, 'COMPLETED');
             assert.equal(await admissionActivities(), admissionsBeforeFinish);
@@ -4677,9 +4694,49 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await query(`INSERT INTO v2.effect_receipts
               (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
               VALUES ($1,$2,$3,$4,$5,$6,$7,1,'absent',$7,1,$8)`, [...delivery, canonicalDigest({ delivery, status: 'absent' })]);
-            const [first, second] = await Promise.all([release(), release()]);
+            const predecessor = 'release-predecessor';
+            const predecessorRun = 'release-predecessor-run';
+            const predecessorAttempt = canonicalDigest({ predecessor });
+            const predecessorFileDigest = canonicalDigest({ predecessor, kind: 'request' });
+            const priorDelivery = [...delivery.slice(0, 4), predecessorRun, action, predecessorAttempt];
+            // Restore the already-consumed predecessor at the recovery boundary.
+            await restoreTurnFixture(`INSERT INTO v2.scheduler_claims
+              (scope_id,goal_id,plan_id,task_id,request_id,run_id,attempt_id,request_digest,plan_digest,
+               scope_epoch,approval_id,session_id,lease_id,lease_epoch,worktree_id,verified_stop_digest,disposition)
+              SELECT scope_id,goal_id,plan_id,task_id,$3,$4,$5,$6,plan_digest,
+                scope_epoch,approval_id,session_id,lease_id,lease_epoch,worktree_id,verified_stop_digest,'stopped_for_successor'
+              FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)`,
+            [key, requestId, predecessor, predecessorRun, predecessorAttempt, predecessorFileDigest]);
+            await restoreTurnFixture(`INSERT INTO v2.action_intents (scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
+              VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...priorDelivery.slice(0, 6),
+              { ...publish, path: { ...exported.path, executionRunId: predecessorRun }, logicalActionId: action, state: 'recorded' }]);
+            await restoreTurnFixture(`INSERT INTO v2.delivery_attempts
+              (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,true)`, [...priorDelivery, publish, exported.leaseId, exported.leaseEpoch]);
+            await restoreTurnFixture(`INSERT INTO v2.effect_receipts
+              (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,1,'unknown',$7,1,$8)`, [...priorDelivery, canonicalDigest(priorDelivery)]);
+            await assert.rejects(release(), /BLOCKED release_stopped_ineligible/u);
+            await restoreTurnFixture(`INSERT INTO v2.g5_publish_pull_successors
+              (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,request_id,request_digest,logical_intent,head_sha)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [...priorDelivery, predecessor, predecessorFileDigest,
+              publish.intent, exported.write.baseSha]);
+            await restoreTurnFixture(`INSERT INTO v2.g5_publish_effect_dispatches VALUES ($1,$2,$3,$4,$5,$6,$7,'pull')`, priorDelivery);
+            await assert.rejects(release(), /BLOCKED release_stopped_ineligible/u);
+            await restoreTurnFixture(`DELETE FROM v2.g5_publish_effect_dispatches
+              WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id)=($1,$2,$3,$4,$5,$6,$7)`, priorDelivery);
+            const snapshot = await snapshotStoppedClaim(dirname(manifestFile), attempt.inventoryRoot, denialDirectory);
+            subtest.after(() => rm(snapshot.directory, { recursive: true, force: true }));
+            assert.equal(snapshot.evidenceDigest, claims.evidenceDigest);
+            const runtimeConfig = await files.file('release-runtime-custody.json', JSON.stringify({ ...config,
+              dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') } },
+            }));
+            const releaseRuntime = () => invoke([], { G5_TEST_DISPATCH_CONFIG: runtimeConfig }, 'release-stopped-claim', path.goalId, file);
+            const [first, second] = await Promise.all([releaseRuntime(), releaseRuntime()]);
             assert.deepEqual(first, second);
-            assert.deepEqual(first, await release());
+            await rename(snapshot.directory, snapshot.directory + '-retired');
+            try { assert.deepEqual(first, await releaseRuntime()); }
+            finally { await rename(snapshot.directory + '-retired', snapshot.directory); }
             assert.partialDeepStrictEqual(first, { action: claims.action, evidenceDigest: claims.evidenceDigest,
               attemptId: claims.attemptId, from: 'leased', to: 'cancelled' });
             assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
@@ -4726,9 +4783,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               await Promise.allSettled([makeCurrent]);
             }
             const peerProof = await makeClose(nextPath, approvalId, run.planDigest);
-            const [closed, confirmed] = await Promise.allSettled([
-              peer('close-unadmitted-goal', nextPath.goalId, peerProof), peer('run', ...signReview(run, true)),
-            ]);
+            const closing = peer('close-unadmitted-goal', nextPath.goalId, peerProof);
+            void closing.catch(() => undefined);
+            const [confirmed] = await Promise.allSettled([peer('run', ...signReview(run, true))]);
+            const [closed] = await Promise.allSettled([confirmed.status === 'fulfilled' ? closing : withCloseControl(() => closing)]);
             assert.notEqual(closed.status, confirmed.status, JSON.stringify({ closed, confirmed }));
             if (closed.status === 'fulfilled') {
               assert.partialDeepStrictEqual(closed.value, { status: 'cancelled' });

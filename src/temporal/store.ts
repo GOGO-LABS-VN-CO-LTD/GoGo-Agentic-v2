@@ -51,7 +51,7 @@ async function sameProjection(sql: Sql, path: GoalPath, head: Head, ref: GoalRef
 
 export class GoalOrder {
   constructor(private readonly broker: ConnectionBroker, private readonly worker: TenantContext,
-    private readonly scope: Product, private readonly commands: Commands, private readonly restrictedTo?: GoalRef) {
+    private readonly scope: Product, private readonly commands: Commands) {
     requireContext(worker, scope, worker.scopeEpoch);
     if (worker.channel !== 'worker') deny('workflow_worker_required');
   }
@@ -59,11 +59,6 @@ export class GoalOrder {
   async #run<T>(input: GoalRef, work: (sql: Sql, path: GoalPath, head: Head) => Promise<T>, missing: () => T,
     read: 'projection' | 'metadata' = 'projection'): Promise<T> {
     const ref = goalRefSchema.parse(input);
-    // A control-only caller shares this queue with ordinary admission workers.
-    // Leave unrelated activities retryable for a worker with their authority.
-    if (this.restrictedTo && (this.restrictedTo.goal !== ref.goal || this.restrictedTo.lineage !== ref.lineage)) {
-      throw new Error('workflow_worker_target_unavailable');
-    }
     return this.broker.run(this.worker, request, async sql => {
       const row = (await sql.query('SELECT goal_id FROM v2.goal_heads WHERE scope_id=$1 AND workflow_key=$2',
         [scopeKey(this.scope), ref.goal])).rows[0];

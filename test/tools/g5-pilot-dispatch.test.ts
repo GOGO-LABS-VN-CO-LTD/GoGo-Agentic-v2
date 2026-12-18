@@ -1,3 +1,5 @@
+import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
+import { CloseUnadmittedGoalClaims, ReleaseStoppedClaimClaims } from '../../src/contracts/pilot-owner-recovery.ts';
 import { decisions, generate } from './g5-config-fixture.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -41,8 +43,10 @@ import { PolicyAdmin, PolicyDenied } from '../../src/persistence/policy.ts';
 import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import { workflowQueues } from '../../src/temporal/wire.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
-import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
+import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
@@ -50,6 +54,121 @@ import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('#497 reads a stopped denial from runtime custody outside the execution tenant root', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.attempt('export'));
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const { request, workspace, queueId } = manifest;
+  const { path, invocationId, attemptId, sessionId, provider } = request;
+  const { hostId, bootId, daemonId } = attempt;
+  const slotNonce = randomUUID();
+  const containerId = 'c'.repeat(64);
+  const receiptRoot = root + '-runtime-receipt';
+  t.after(() => rmSync(receiptRoot, { recursive: true, force: true }));
+  const inventoryRoot = join(receiptRoot, 'inventory');
+  const artifacts = join(receiptRoot, 'artifacts');
+  for (const directory of [inventoryRoot, artifacts]) mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const identity = { version: 1, path, provider, slotNonce, invocationId, attemptId, sessionId, hostId,
+    bootId, daemonId, containerId, imageId: 'sha256:' + 'a'.repeat(64), startedAt: start, pid: 1, pgid: 1, processStart: '1' };
+  const observation = { attemptId, slotNonce, daemonId, containerId, exited: true, removed: true, everStarted: true,
+    exitCode: 1, hostProcesses: 0 };
+  const stop = { version: 1, outcome: 'verified_stopped', identity, requestedSignal: 'none', signalDelivery: 'not_requested',
+    killed: false, observation, evidence: stopEvidence(observation), recordedAt: now };
+  const record = { version: 1, slotNonce, phase: 'released', issue: 1, path, provider, tenant: canonicalDigest(gogo),
+    request: invocationId, attemptId, invocationId, sessionId, hostId, bootId, daemonId,
+    containerName: 'g5-' + slotNonce, containerId, identity, stop, updatedAt: now, exitObserved: null, startDispatched: true };
+  writeFileSync(join(inventoryRoot, slotNonce + '.json'), JSON.stringify(record), { mode: 0o600 });
+
+  const executionArtifacts = join(root, 'failed-artifacts');
+  const binding = { version: 1 as const, path, repositoryId, canonicalRef: workspace.canonicalRef,
+    baseOid: workspace.baseOid, queueId, worktreeId: request.worktreeId, sessionId, credentialRef: workspace.credentialRef,
+    leaseId: request.leaseId, leaseEpoch: request.leaseEpoch, allowedPathsDigest: workspace.allowedPathsDigest };
+  const source = new SavedWorkStore(executionArtifacts, gogo, new TrustedWorkspaceRegistry([workspace]),
+    { assertCurrent: () => undefined });
+  const denial = source.recordExecutionDenial(binding, attemptId, InventoryRecordSchema.parse(record).stop!, 'execution_failed');
+  const [name] = await fs.readdir(executionArtifacts);
+  const imported = join(artifacts, name!);
+  writeFileSync(imported, readFileSync(join(executionArtifacts, name!)), { mode: 0o600 });
+  const settings = { ...dispatch, attempt: { ...attempt, inventoryRoot } };
+  const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim', path, owner: config.identities.owner.subject,
+    environmentId: config.environmentId, policyDigest: config.policyDigest, scopeEpoch: request.scopeEpoch, attemptId,
+    requestId: request.claimRequestId, requestDigest: canonicalDigest(request), leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
+    evidenceDigest: canonicalDigest({ receipt: stop, evidence: denial.evidenceRef }), expiresAt: now });
+  const read = () => readStoppedClaim(config, settings, claims);
+  assert.partialDeepStrictEqual(await read(), { workerSession: sessionId, worktreeId: request.worktreeId });
+  const snapshot = await snapshotStoppedClaim(dirname(manifestFile), inventoryRoot, executionArtifacts);
+  t.after(() => rmSync(snapshot.directory, { recursive: true, force: true }));
+  assert.equal(snapshot.requestDigest, claims.requestDigest);
+  assert.equal(snapshot.evidenceDigest, claims.evidenceDigest);
+  assert.partialDeepStrictEqual(await readStoppedClaim(config, {
+    ...settings, attempt: { ...settings.attempt, inventoryRoot: join(snapshot.directory, 'inventory') },
+  }, claims), { workerSession: sessionId });
+  await fs.chmod(imported, 0o644);
+  await assert.rejects(read(), blocked('attempt_file_custody'));
+});
+
+void test('#497 a committed release receipt survives missing custody', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim',
+    path: { ...taskPath, executionRunId: 'missing-run' }, owner: config.identities.owner.subject,
+    environmentId: config.environmentId, policyDigest: config.policyDigest, scopeEpoch: epoch, attemptId: 'a'.repeat(64),
+    requestId: 'missing-custody', requestDigest: 'b'.repeat(64), leaseId: 'missing-lease', leaseEpoch: 1,
+    evidenceDigest: 'c'.repeat(64), expiresAt: start });
+  const saved: Partial<typeof claims> = { ...claims };
+  delete saved.expiresAt;
+  let lookedUp = false;
+  t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+    work({ query: (_query, values) => {
+      const [scope, payload, proofDigest, attestation] = values!;
+      assert.equal(scope, scopeKey(path.scope));
+      assert.deepEqual((payload as { claims: unknown }).claims, claims);
+      assert.equal(attestation, null);
+      lookedUp = true;
+      return Promise.resolve({ rowCount: 1, rows: [{ receipt: { ...saved, proofDigest, status: 'cancelled', from: 'leased', to: 'cancelled' } }] });
+    } }));
+  assert.partialDeepStrictEqual(await pilot.ownerRecovery(claims), { status: 'cancelled', requestId: claims.requestId });
+  assert.equal(lookedUp, true);
+});
+
+void test('#497 close leaves the shared control queue to the running Goal worker', async t => {
+  const pilot = fixture(t, 'ordered');
+  const target = { scope: path.scope, goalId: path.goalId };
+  const lineage = randomUUID();
+  const evidence = { evidenceId: 'close-reason', revision: 1, digest: 'd'.repeat(64) };
+  const claims = CloseUnadmittedGoalClaims.parse({ version: 1, action: 'close-unadmitted-goal', path: target,
+    owner: config.identities.owner.subject, environmentId: config.environmentId, policyDigest: config.policyDigest,
+    scopeEpoch: epoch, workflowKey: workflowKey(config.environmentId, target), lineage, generation: 0,
+    revision: 5, cursor: { sequence: 5, token: 'e'.repeat(64) }, planId: path.planId, planDigest: planDigest(plan),
+    approvalId: approval.approvalId, reason: evidence, evidence, expiresAt: now });
+  let projected = claims.revision;
+  let closeDigest: string | undefined;
+  const queued: string[] = [];
+  t.mock.method(GoalIngress.prototype, 'submit', (_context: TenantContext, input: unknown) => {
+    const command = z.object({ correlationId: z.string(), control: z.object({ kind: z.string() }) }).parse(input);
+    queued.push(command.control.kind);
+    closeDigest = command.correlationId;
+    // Model readback after the independently running worker projects the event.
+    projected++;
+    return Promise.resolve(undefined);
+  });
+  const query = pilot.sql.query.bind(pilot.sql);
+  t.mock.method(pilot.sql, 'query', async (statement: string, parameters: unknown[]) => {
+    const result = await query(statement, parameters);
+    if (!statement.includes('SELECT h.* FROM v2.goal_heads')) return result;
+    return { rows: [{ ...result.rows[0], workflow_lineage: lineage, workflow_key: claims.workflowKey,
+      sequence: projected, workflow_sequence: projected, preplan_close_digest: closeDigest, recovery_generation: 0,
+      workflow_phase: projected === 7 ? 'cancelled' : projected === 6 ? 'cancelling' : 'awaiting_approval' }] };
+  });
+  t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe: () => Promise.resolve({
+    runId: lineage, type: WORKFLOW_TYPE, taskQueue: workflowQueues(config.environmentId, path.scope).control,
+    status: { name: projected === 7 ? 'COMPLETED' : 'RUNNING' },
+  }) }));
+  t.mock.method(NativeConnection, 'connect', () => assert.fail('close started a shared-queue poller'));
+  assert.deepEqual(await pilot.ownerRecovery(claims), { status: 'cancelled', lineage, sequence: 7 });
+  assert.deepEqual(queued, ['cancel', 'finish_cancel']);
+});
 
 void test('#381 concurrent prepare reads the immutable candidate as soon as publication becomes visible', async t => {
   const candidate = { plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) };

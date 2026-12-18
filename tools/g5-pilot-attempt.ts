@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -9,7 +10,7 @@ import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import type { ExecutionWrite } from '../src/contracts/execution.ts';
-import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameSubject } from '../src/contracts/scope.ts';
+import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameScope, sameSubject } from '../src/contracts/scope.ts';
 import type { ReleaseStoppedClaimClaims } from '../src/contracts/pilot-owner-recovery.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
@@ -26,7 +27,7 @@ import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
-import { InventoryStopAuthority, SavedWorkStore } from '../src/execution/internal/saved-work.ts';
+import { diffDenialFile, InventoryStopAuthority, parseDiffDenial } from '../src/execution/internal/saved-work.ts';
 import { ExecutionInventory, InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
@@ -286,21 +287,47 @@ export async function readStoppedClaim(config: PilotConfig, settings: Settings, 
     && request.leaseId === claims.leaseId && request.leaseId === ids.leaseId && request.leaseEpoch === claims.leaseEpoch
     && request.scopeEpoch === claims.scopeEpoch && manifest.queueId === attempt.queueId
     && sameSubject(manifest.subject, config.identities.worker.subject), 'release_stopped_binding');
-  // Existing hosts place saved-work artifacts beside the inventory directory.
   const artifactRoot = attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts');
-  await checkDirectory(artifactRoot);
-  const binding = bindingFor(manifest);
-  const inventory = new ExecutionInventory(attempt.inventoryRoot);
-  const stops = new InventoryStopAuthority(inventory);
-  const { stop: receipt } = await readStoppedInventory(attempt.inventoryRoot, manifest);
-  stops.assertCurrent(binding, receipt);
-  const store = new SavedWorkStore(artifactRoot, claims.path.scope, new TrustedWorkspaceRegistry([manifest.workspace]), stops);
-  const denial = store.readDiffDenial(binding, claims.attemptId);
-  requirePilot(denial?.status === 'blocked' && denial.reason === 'execution_failed'
-    && denial.stopDigest === canonicalDigest(receipt)
-    && claims.evidenceDigest === canonicalDigest({ receipt, evidence: denial.evidenceRef }), 'release_stopped_evidence');
+  const { evidenceDigest } = await stoppedDenialEvidence(manifest, attempt.inventoryRoot, artifactRoot);
+  requirePilot(claims.evidenceDigest === evidenceDigest, 'release_stopped_evidence');
   return { holder: manifest.subject, workerSession: request.sessionId, worktreeId: request.worktreeId,
     approvalId: request.approvalId, planDigest: request.planDigest };
+}
+
+async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string, artifactRoot: string) {
+  await checkDirectory(artifactRoot);
+  const binding = bindingFor(manifest);
+  const { workspace } = manifest;
+  requirePilot(sameScope(workspace.scope, binding.path.scope) && workspace.repositoryId === binding.repositoryId
+    && workspace.worktreeId === binding.worktreeId, 'release_stopped_binding');
+  const { record, stop } = await readStoppedInventory(inventoryRoot, manifest);
+  new InventoryStopAuthority(new ExecutionInventory(inventoryRoot)).assertCurrent(binding, stop);
+  const { attemptId } = manifest.request;
+  const name = diffDenialFile(binding, attemptId);
+  const input = await readOptionalJson(join(artifactRoot, name));
+  const denial = input === undefined ? undefined : parseDiffDenial(binding, attemptId, input);
+  requirePilot(denial?.status === 'blocked' && denial.reason === 'execution_failed'
+    && denial.stopDigest === canonicalDigest(stop), 'release_stopped_evidence');
+  return { name, input, record, evidenceDigest: canonicalDigest({ receipt: stop, evidence: denial.evidenceRef }) };
+}
+
+export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string) {
+  await checkDirectory(manifestDirectory);
+  const manifest = await readManifest(manifestDirectory);
+  const { name, input, record, evidenceDigest } = await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot);
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'g5-stopped-'));
+  try {
+    const inventory = join(directory, 'inventory');
+    const artifacts = join(directory, 'artifacts');
+    await mkdir(inventory, { mode: 0o700 });
+    await mkdir(artifacts, { mode: 0o700 });
+    await writeOnce(inventory, join(inventory, record.slotNonce + '.json'), record);
+    await writeOnce(artifacts, join(artifacts, name), input);
+    return { directory, requestDigest: canonicalDigest(manifest.request), evidenceDigest };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export async function readAttempt(settings: Settings, scope: Scope, requestId: string, legacyReceiptGoalId?: string) {

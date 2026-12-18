@@ -170,39 +170,43 @@ export async function runPilotOwnerRecovery(config: PilotConfig, host: Host, act
     }));
   }
   if (claims.action === 'release-stopped-claim') {
-    const { readStoppedClaim } = await import('./g5-pilot-attempt.ts');
-    const facts = await permitted('release_stopped_custody', () => readStoppedClaim(config, settings, claims));
-    const payload = { claims, ...boundOwner, ...facts };
-    const tag = await attest(payload);
-    return commandDb.run(owner.context, executionRead, async sql => {
+    const bound = { claims, ...boundOwner };
+    const release = (payload: typeof bound, tag: string | null) => commandDb.run(owner.context, executionRead, async sql => {
       const { rows } = await sql.query('SELECT v2.release_stopped_claim($1,$2,$3,$4) AS receipt',
         [scopeKey(path.scope), payload, proofDigest, tag]);
-      requirePilot(rows[0]?.receipt, 'release_stopped_ineligible');
-      requirePilot(rows[0]?.receipt !== 'conflict', 'release_stopped_conflict');
-      return StoppedClaimReleaseReceipt.parse(rows[0].receipt);
+      const receipt: unknown = rows[0]?.receipt;
+      requirePilot(receipt !== 'conflict', 'release_stopped_conflict');
+      return receipt == null ? undefined : StoppedClaimReleaseReceipt.parse(receipt);
     });
+    const saved = await release(bound, null);
+    if (saved) return saved;
+    const { readStoppedClaim } = await import('./g5-pilot-attempt.ts');
+    let facts: Awaited<ReturnType<typeof readStoppedClaim>>;
+    try {
+      facts = await permitted('release_stopped_custody', () => readStoppedClaim(config, settings, claims));
+    } catch (error) {
+      // A concurrent release can commit before its caller retires the snapshot.
+      const committed = await release(bound, null);
+      if (committed) return committed;
+      throw error;
+    }
+    const payload = { ...bound, ...facts };
+    const receipt = await release(payload, await attest(payload));
+    requirePilot(receipt, 'release_stopped_ineligible');
+    return receipt;
   }
   const payload = { claims, ...boundOwner, policyId: config.rolePolicy.policyId };
-  return closeUnadmittedGoal(claims, proofDigest, config, host, owner, commandDb, payload, () => attest(payload));
+  return closeUnadmittedGoal(claims, proofDigest, config, owner, commandDb, payload, () => attest(payload));
 }
 
 async function closeUnadmittedGoal(claims: Extract<PilotOwnerRecoveryClaims, { action: 'close-unadmitted-goal' }>,
-  proofDigest: string, config: PilotConfig, host: Host, owner: Identity, commandDb: ConnectionBroker,
+  proofDigest: string, config: PilotConfig, owner: Identity, commandDb: ConnectionBroker,
   payload: { claims: typeof claims; ownerSession: string; ownerKeyDigest: string; policyId: string }, attest: () => Promise<string>) {
   const { path } = claims;
   const settings = config.dispatch!;
   requirePilot(claims.workflowKey === workflowKey(config.environmentId, path)
     && claims.revision === claims.cursor.sequence, 'close_unadmitted_binding');
-  const deployment = pilotDispatchBinding();
-  requirePilot(deployment, 'deployment_adapters');
-  const custody = { environmentId: config.environmentId, policyDigest: config.policyDigest,
-    plan: { ...path, planId: claims.planId }, repository: settings.repository,
-    tenantRoot: settings.tenantRoot, worktreeRoot: settings.worktreeRoot };
   const noIntake = () => Promise.reject(new Error('close_unadmitted_control_only'));
-  const notifyWorkflow = 'dispatch' in deployment
-    ? (event: Parameters<NonNullable<typeof deployment.preplanNotice>>[1]) =>
-      deployment.preplanNotice ? deployment.preplanNotice(custody, event) : noIntake()
-    : deployment.notifyWorkflow;
   // The proof supplies authority for exactly these two commands. No caller grant lookup is needed.
   const policy = { gate: new PolicyGate(owner.broker), grant: () => Promise.resolve(undefined) };
   const command = (control: { kind: 'cancel'; confirmed: true; reason: typeof claims.reason }
@@ -257,41 +261,30 @@ async function closeUnadmittedGoal(claims: Extract<PilotOwnerRecoveryClaims, { a
       return closed;
     }
     if (!initial.preplan_close_digest) await permitted('close_unadmitted_cancel', () => ingress.submit(owner.context, cancel));
-    const worker = await host.resolve('worker');
-    const [{ NativeConnection }, { createGoalWorker }] = await Promise.all([
-      import('@temporalio/worker'), import('../src/temporal/worker.ts'),
-    ]);
-    const native = await permitted('temporal_control', () => NativeConnection.connect({ address: config.temporal.frontendAddress }));
-    try {
-      const workerDb = worker.broker.transactions;
-      const order = new GoalOrder(workerDb, worker.context, path.scope, new Commands(workerDb, policy, undefined, authority),
-        { goal: claims.workflowKey, lineage: claims.lineage });
-      const poller = await createGoalWorker({ connection: native, namespace: settings.namespace, buildId: 'g5-pilot',
-        scope: path.scope, environmentId: config.environmentId, order, notifyWorkflow });
-      return await poller.runUntil(async () => {
-        const deadline = Date.now() + 35_000;
-        while (Date.now() < deadline) {
-          const head = await observe();
-          if (head.preplan_close_digest === proofDigest && head.workflow_phase === 'cancelling'
-              && head.sequence === claims.revision + 1 && head.workflow_sequence === head.sequence) {
-            await permitted('close_unadmitted_finish', () => ingress.submit(owner.context, finish));
-          } else {
-            const result = terminal(head);
-            if (result) {
-              const run = await describe();
-              if (run.status.name === 'RUNNING') {
-                await waitForTerminalRun(client, run.workflowId, run.runId, deadline);
-                requirePilot((await describe()).status.name === 'COMPLETED', 'terminal_workflow_pending');
-              }
-              return result;
-            }
-            if (head.workflow_sequence < head.sequence) await ingress.wake(owner.context, path);
+    // The deployment's control worker owns the shared queue. This command only
+    // submits the signed events and waits for their durable projection.
+    const deadline = Date.now() + 35_000;
+    while (Date.now() < deadline) {
+      const head = await observe();
+      if (head.preplan_close_digest === proofDigest && head.workflow_phase === 'cancelling'
+          && head.sequence === claims.revision + 1 && head.workflow_sequence === head.sequence) {
+        await permitted('close_unadmitted_finish', () => ingress.submit(owner.context, finish));
+      } else {
+        const result = terminal(head);
+        if (result) {
+          const run = await describe();
+          if (run.status.name === 'RUNNING') {
+            await ingress.wake(owner.context, path);
+            await waitForTerminalRun(client, run.workflowId, run.runId, deadline);
+            requirePilot((await describe()).status.name === 'COMPLETED', 'terminal_workflow_pending');
           }
-          await delay(150);
+          return result;
         }
-        throw new PilotBlocked('terminal_workflow_pending');
-      });
-    } finally { await native.close(); }
+        if (head.workflow_sequence < head.sequence) await ingress.wake(owner.context, path);
+      }
+      await delay(150);
+    }
+    throw new PilotBlocked('terminal_workflow_pending');
   } finally { await connection.close(); }
 }
 

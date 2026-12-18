@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, verify } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../../src/contracts/digests.ts';
 import { runRenewalBytes, SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, G5WorkerProofSchema, g5PilotEnvironment, verifyG5WorkerSignature } from '../../src/entry/g5-attempt-contracts.ts';
 import { executionRequest } from '../execution/fixtures.ts';
@@ -317,4 +317,22 @@ void test('#459 Owner signer binds role, revision and exact route price', async 
   assert.equal((await stat(output)).mode & 0o777, 0o600);
   assert.equal(verifyG5RouteChangeSignature(key.publicKey, proof), true);
   assert.equal(verifyG5RouteChangeSignature(key.publicKey, { ...proof, claims: { ...proof.claims, expectedRevision: 2 } }), false);
+});
+
+void test('#483 Owner signer and pilot CLI recognize close-window', async t => {
+  const f = await fixture(t);
+  const identity = await f.keys('window-owner');
+  const input = await f.file('window-claims.json', JSON.stringify({
+    version: 1, action: 'close-window', ...deployment, owner: { principalId: 'owner', actorId: 'owner' },
+    runId: 'pilot-a', goalId: 'g5-a', windowId: 'w-a', generation: 0,
+    expiresAt: expiry(60_000), reason: evidence, evidence: { ...evidence, evidenceId: 'failed-run-receipt' },
+  }));
+  const output = f.path('window-proof.json');
+  const signed = run('close-window', identity.key, identity.pub, input, output);
+  const pilot = spawnSync(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
+    'unused-pin', 'close-window', f.path('missing-config.json'), 'w-a', output], { encoding: 'utf8' });
+  assert.deepEqual([signed.status, signed.stderr, pilot.status, pilot.stderr], [0, '', 1, 'config\n']);
+  const proof = JSON.parse(await readFile(output, 'utf8')) as { claims: unknown; signature: string };
+  assert.deepEqual(proof.claims, JSON.parse(await readFile(input, 'utf8')));
+  assert.ok(verify(null, Buffer.from(canonicalize(1, proof.claims)), identity.publicKey, Buffer.from(proof.signature, 'base64url')));
 });

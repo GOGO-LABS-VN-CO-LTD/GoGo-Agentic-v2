@@ -112,7 +112,12 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:c',
     title: 'PostgreSQL G5 ordered pilot admission',
-    minimum: 5,
+    minimum: 8,
+    requiredCases: [
+      '#483/A-01 Owner closes the failed G3 window and reuses its scope',
+      '#483/A-02 live execution work or unsettled G3 usage blocks close',
+      '#483/A-03 signed retries and G3 reservations serialize with close',
+    ],
     gate: 'Reject a skipped or empty integration run',
   },
   {

@@ -15,7 +15,7 @@ import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
-import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { acceptanceEvidence } from '../../src/context/assessment.ts';
 import { provenanceManifest } from '../../src/context/collection.ts';
@@ -1215,7 +1215,7 @@ export function g5VerifierAuthorityCase(t: TestContext, loss: 'revoke' | 'expiry
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'window-close' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
   verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
@@ -1338,7 +1338,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     } };
     const nextRunId = runId + '-next';
     const nextPath = pilotPlanPath(config, nextRunId);
-    const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
+    const nextGrants = planner === 'windows' || planner === 'window-close' ? goalGrants(nextPath, '-next') : undefined;
     const critic = planner === 'resume' || planner === 'old-goal' ? pilotCriticCases['critic-pass']
       : planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
@@ -1612,6 +1612,66 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             files.testPinPath, 'provision-planning-window', runConfig, input], { signal: t.signal });
           assert.deepEqual(JSON.parse(stdout), { scope: config.scope, window: approved.window });
         };
+        if (planner === 'window-close') {
+          const original = windowTerms(windows[0], start - 60_000, start + 119 * 60_000, 5);
+          await provisionRun(settings, original);
+          t.diagnostic('#483 A provisioned by CLI');
+          const envA = { G5_TEST_PLANNER_CONFIG: configPath, G5_TEST_RESERVATION_WINDOW: windows[0],
+            G5_TEST_WINDOW_APPROVAL: '1', G5_TEST_WINDOW_FAILED_DRAFT: '1' };
+          await assert.rejects(invoke([], envA, 'prepare'), /BLOCKED (?:pilot_planner|prepare)/u);
+          const before = await snapshotA();
+          const [originalRow] = before.window;
+          assert.partialDeepStrictEqual(before.window, [{ calls: 1, reserved_micros: micros }]);
+          assert.equal(before.reservations.length, 1);
+          const invocationId = before.reservations[0]?.invocation_id;
+          assert.equal(before.ledger.filter(row => row.invocation_id === invocationId && row.kind === 'settlement').length, 1);
+
+          const provisionB = (startsAt: number) => provisionRun({ ...settings, runId: nextRunId },
+            windowTerms(windows[1], startsAt, start + 120 * 60_000, 5));
+          await assert.rejects(provisionB(start), /planning_window_conflict/u);
+          t.diagnostic('#483 B denied planning_window_conflict while A is active');
+          const privateKey = await files.file('window-owner.key', files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+          const signWindow = pilotArtifactSigner(hostRoot, privateKey, files.config.identities.owner.publicKeyFile, t.signal);
+          const claims = { version: 1, action: 'close-window', environmentId: config.environmentId, policyDigest: config.policyDigest,
+            scope: config.scope, owner: owner.subject, runId, goalId: path.goalId, windowId: windows[0], generation: 0,
+            expiresAt: new Date(await dbTime() + 120_000).toISOString(), reason: evidence, evidence };
+          const close = () => invoke([], {}, 'close-window', windows[0], join(hostRoot, 'red-probe-proof.json'));
+          await files.file('red-probe-proof.json', JSON.stringify({ claims, signature: sign(null,
+            Buffer.from(canonicalize(1, claims)), files.ownerKey.privateKey).toString('base64url') }));
+          const result = await signWindow('close-window', 'close-a', claims)
+            .then(proof => invoke([], {}, 'close-window', windows[0], proof))
+            .catch(async (error: unknown) => {
+              if (!String(error).includes('Usage: g5-owner-sign')) throw error;
+              await assert.rejects(close(), /\busage\b/u);
+              await assert.rejects(provisionB(start), /planning_window_conflict/u);
+              t.diagnostic('#483 base CLI returned usage for close-window and B remained blocked');
+              throw error;
+            });
+          const { closedAt } = z.object({ closedAt: z.iso.datetime({ offset: true }) }).parse(result);
+          assert.ok(Date.parse(closedAt) < Date.parse(original.endsAt));
+          const after = await snapshotA();
+          assert.deepEqual(after, { ...before, window: [{ ...originalRow, ends_at: new Date(closedAt) }] });
+          const { reserveG3 } = await import('../../src/persistence/benchmark.ts');
+          const workerIdentity = await resolve('worker');
+          const invocation = { version: 1, invocationId: 'closed-window-retry', scope: path.scope,
+            work: { kind: 'planning', planningWorkId: path.planId, goalId: path.goalId }, brainId: null, issueId: '483',
+            agentRole: 'synthesis', phase: 'plan', costCenterId: 'pilot', billingAccountId: 'pilot',
+            traceId: 'closed-window-retry', correlationId: 'closed-window-retry',
+            requested: { provider: ROUTES.synthesis.provider, family: ROUTES.synthesis.family, model: ROUTES.synthesis.model }, route: 'api',
+            reservedAt: new Date().toISOString() } as const;
+          await assert.rejects(workerIdentity.broker.transactions.run(workerIdentity.context,
+            { purpose: 'command', action: 'read' }, sql => reserveG3(sql, windows[0], invocation, micros)),
+          /g3_window_exhausted/u);
+          assert.deepEqual(await snapshotA(), after);
+
+          await approveCustody(nextGrants.approval, nextPath, { ...callerGrants, ...nextGrants.callerGrants });
+          await provisionB(Math.max(await dbTime(), Date.parse(closedAt) + 1));
+          const fresh = receipt.parse(await invoke([], { G5_TEST_PLANNER_CONFIG: nextConfig,
+            G5_TEST_RESERVATION_WINDOW: windows[1], G5_TEST_WINDOW_APPROVAL: '1', G5_TEST_PLANNER_CRITIQUE: '1' }, 'prepare'));
+          assert.equal(fresh.taskPath.goalId, nextPath.goalId);
+          assert.deepEqual(await snapshotA(), after);
+          return;
+        }
         await provisionRun(settings, approvedA);
         const initialA = await snapshotA();
         assert.equal(initialA.window.length, 1);

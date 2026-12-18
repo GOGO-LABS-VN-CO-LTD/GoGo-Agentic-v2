@@ -323,15 +323,18 @@ async function bindPlanningWindow(sql: Sql, environmentId: string, scope: string
   let previous = chain.find(row => row.window_id === predecessorWindowId);
   if (!previous) {
     requireCheck(chain.length === 0 && [rootWindow, 'g5-pilot'].includes(predecessorWindowId), 'planning_window_predecessor');
-    const { rows: [stored] } = await sql.query(`SELECT window_id,starts_at,ends_at,lane,max_calls,openrouter_cap_micros
-      FROM v2.reasoning_windows WHERE (scope_id,window_id,lane)=($1,$2,'g3')`, [scope, predecessorWindowId]);
+    const { rows: [stored] } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.lane,w.max_calls,w.openrouter_cap_micros,
+      coalesce(c.original_ends_at,w.ends_at) AS approved_ends_at
+      FROM v2.reasoning_windows w LEFT JOIN v2.g3_window_close_receipts c USING (scope_id,window_id)
+      WHERE (w.scope_id,w.window_id,w.lane)=($1,$2,'g3')`, [scope, predecessorWindowId]);
     if (predecessorWindowId === 'g5-pilot') {
       const { rows: [legacy] } = await sql.query('SELECT v2.owns_legacy_pilot_window($1,$2,$3) AS allowed',
         [scope, goalId, accountId]);
       requireCheck(legacy?.allowed === true, 'planning_window_run_binding');
     }
     const historical = PilotBudgetWindowSchema.safeParse(stored).data;
-    requireCheck(historical && pilotBudgetDigest(historical, accountId, costCenterId) === budgetLimitRef,
+    requireCheck(historical && pilotBudgetDigest({ ...historical, ends_at: z.date().parse(stored?.approved_ends_at) },
+      accountId, costCenterId) === budgetLimitRef,
       'planning_window_cap');
     previous = { ...historical, generation: 0, cap_micros: historical.openrouter_cap_micros,
       account_id: accountId, cost_center_id: costCenterId, authorized_cap_ref: budgetLimitRef };
@@ -412,6 +415,9 @@ export async function provisionPilotPlanningWindow(db: ConnectionPool | Sql,
   const provision = async (sql: Sql) => {
     requireTransaction(sql);
     await sql.query('SET LOCAL ROLE v2_provision');
+    // Tool enablement takes the policy gate exclusively. Acquire it before
+    // budget locks so provision and close use the same lock order.
+    await sql.query('SELECT * FROM v2.lock_deployment_transition_gate()');
     const deployment = (await sql.query('SELECT environment_id,policy_digest FROM v2.deployment WHERE singleton')).rows[0];
     requireCheck(deployment?.environment_id === config.environmentId && deployment.policy_digest === config.policyDigest,
       'deployment_binding');
@@ -913,7 +919,7 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
     return preflightPilotExecution(process.env);
   }
   const lengths: Readonly<Record<string, number>> = {
-    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, 'route-change': 3, ...dispatchLengths,
+    commission: 2, doctor: 2, 'provision-planning-window': 3, 'transition-deployment': 4, 'close-preplan-goal': 4, 'close-window': 4, 'route-change': 3, ...dispatchLengths,
   };
   const account = userInfo();
   const productionUser = account.username === 'gogo-runtime';
@@ -1055,6 +1061,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
             throw error;
           }
         });
+      }
+      if (command === 'close-window') {
+        const { closePilotWindow } = await import('./g5-pilot-window-close.ts');
+        const proof = await check('window_close_proof', async () => JSON.parse((await readPilotSecret(args[3]!)).toString()) as unknown);
+        return await closePilotWindow(config, host, args[2]!, proof);
       }
       if (command === 'close-preplan-goal') {
         const { closePreplanGoal } = await import('./g5-pilot-preplan-close.ts');

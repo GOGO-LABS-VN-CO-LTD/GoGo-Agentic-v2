@@ -131,6 +131,9 @@ const caseLabels = {
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
+    '#483/A-01 Owner closes the failed G3 window and reuses its scope',
+    '#483/A-02 live execution work or unsettled G3 usage blocks close',
+    '#483/A-03 signed retries and G3 reservations serialize with close',
   ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',

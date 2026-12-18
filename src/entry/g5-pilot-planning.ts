@@ -228,11 +228,17 @@ export function createPilotPlanning(host: PilotPlanningHost, options: PilotPlann
     ])));
 }
 
+export function pilotPlanBudgetDigest(row: Record<string, unknown>, account: string, costCenter: string) {
+  const window = PilotBudgetWindowSchema.parse(row);
+  return pilotBudgetDigest({ ...window, ends_at: z.date().parse(row.original_ends_at ?? window.ends_at) }, account, costCenter);
+}
+
 export async function readPilotBudgetWindows(sql: Sql, path: PlanPath, rootWindow: string, billingAccountId: string) {
-  const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
+  const { rows } = await sql.query(`SELECT w.window_id,w.starts_at,w.ends_at,c.original_ends_at,w.max_calls,w.openrouter_cap_micros,w.lane,
       b.account_id,b.cost_center_id,b.generation,b.authorized_cap_ref,p.body->>'budgetPolicyDigest' AS historical_digest,
       p.body AS historical_plan, p.digest AS historical_plan_digest, p.canonical_bytes AS historical_plan_bytes
       FROM v2.reasoning_windows w
+      LEFT JOIN v2.g3_window_close_receipts c USING (scope_id,window_id)
       LEFT JOIN v2.budget_window_bindings b USING (scope_id,window_id)
       LEFT JOIN v2.plan_versions p ON (p.scope_id,p.goal_id,p.plan_id)=(w.scope_id,$3,$4)
       WHERE w.scope_id=$1 AND w.lane='g3' AND
@@ -291,7 +297,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
       criticModel = modelIdentity(route);
       criticRevision = revision;
     }
-    const budgetDigest = (row: unknown) => pilotBudgetDigest(PilotBudgetWindowSchema.parse(row), options.billingAccountId, options.costCenterId);
+    const budgetDigest = (row: Record<string, unknown>) => pilotPlanBudgetDigest(row, options.billingAccountId, options.costCenterId);
     const historical = rows[0]?.historical_digest;
     const matched = historical ? rows.filter(row => budgetDigest(row) === historical) : rows.slice(0, 1);
     requirePilot(matched.length === 1, 'pilot_planning_budget');

@@ -150,7 +150,9 @@ void test('Owner reviews the pinned planner grants without resolving a caller mo
       { provider: 'claude', model: 'claude-fable-5-2', family: 'claude' },
     ] };
   const oldBytes = planBytes(legacy);
-  historical = { historical_digest: legacy.budgetPolicyDigest, historical_plan: legacy,
+  // The unbound root was closed after the Plan pinned its budget.
+  historical = { ends_at: new Date(Date.parse(start) + 1000), original_ends_at: new Date(end),
+    historical_digest: legacy.budgetPolicyDigest, historical_plan: legacy,
     historical_plan_bytes: oldBytes, historical_plan_digest: planDigest(legacy) };
   checked.length = 0;
   const renewed = await authority.resolveRenewalDigests!(context, planPath);

@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { NewCallerGrantReissueClaimsSchema, callerGrantReissueBytes } from '../src/contracts/caller-grant-reissue.ts';
 import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes, TelegramTransitionClaimsSchema } from '../src/contracts/deployment-transition.ts';
 import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
+import { G3WindowCloseClaimsSchema, g3WindowCloseBytes } from '../src/contracts/g3-window-close.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
@@ -89,8 +90,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'reissue-caller-grants', 'route-change'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|reissue-caller-grants|route-change> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'close-window', 'reissue-caller-grants', 'route-change'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|close-window|reissue-caller-grants|route-change> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -126,6 +127,17 @@ async function main(args: string[]) {
     const claims = PreplanGoalCloseClaimsSchema.parse(JSON.parse(input.toString('utf8')));
     if (publicKey.asymmetricKeyType !== 'ed25519') throw new Error('signing_claims_or_key');
     const bytes = preplanGoalCloseBytes(claims);
+    const signature = sign(null, bytes, key);
+    if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
+    await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
+    return;
+  }
+  if (command === 'close-window') {
+    const claims = G3WindowCloseClaimsSchema.parse(JSON.parse(input.toString('utf8')));
+    if (Date.parse(claims.expiresAt) <= Date.now() || publicKey.asymmetricKeyType !== 'ed25519') {
+      throw new Error('signing_claims_or_key');
+    }
+    const bytes = g3WindowCloseBytes(claims);
     const signature = sign(null, bytes, key);
     if (!verify(null, bytes, publicKey, signature)) throw new Error('signature_verification');
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');

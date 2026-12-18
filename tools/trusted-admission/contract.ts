@@ -119,6 +119,7 @@ const caseLabels = {
     '#415/A-02 Owner quarantine resolution requires trusted proof',
     '#415/A-05 abandon decision belongs to its Owner command',
     '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+    '#497 Owner releases a stopped claim after caller grant expiry',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',

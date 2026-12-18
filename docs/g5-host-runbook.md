@@ -587,6 +587,32 @@ bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
 [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
 
+### Bàn giao stop khi execution thất bại
+
+Khi attempt trả `execution_failed`, quiesce inventory writer rồi chạy dưới
+`gogo-exec` với manifest và request đã nhận trong bước handover.
+
+```sh
+node --import tsx tools/g5-stopped-snapshot.ts \
+  "${G5_STOPPED_MANIFEST_DIRECTORY:?thư mục handover đã nhận}" "$G5_INVENTORY_ROOT" "$G5_ARTIFACT_ROOT"
+```
+
+Lệnh in `directory`, `requestDigest` và `evidenceDigest`. Admin đọc hai file
+trong `inventory/` và `artifacts/` bằng tài khoản nguồn. Tạo thư mục đích mới
+cho `gogo-runtime` và ghi file bằng tài khoản nhận, giữ nguyên tên file và
+thư mục con, mode 0700 cho thư mục và 0600 cho file. Đặt
+`dispatch.attempt.inventoryRoot` thành thư mục `inventory/` đích và
+`dispatch.attempt.artifactRoot` nếu có thành thư mục `artifacts/` cùng cấp.
+Dùng hai digest để đối chiếu claim trước khi Owner ký `release-stopped-claim`.
+Retry cùng proof sau khi release commit đọc lại receipt trong PostgreSQL.
+
+`close-unadmitted-goal` cần control worker của deployment đang chạy, với
+authority cho các Goal dùng chung control queue. Lệnh close gửi cancel,
+finish và chờ workflow projection. Nếu worker gián đoạn, khôi phục worker
+rồi chạy lại cùng proof.
+
+### Đối soát publish
+
 `reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
 đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
 và repository. Adapter dùng

@@ -13,7 +13,7 @@ import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
-import { critiqueANames, critiqueASlot, dispatchPlannerOnlyNames, historicalDispatchPlannerGate,
+import { critiqueANames, critiqueASlot, legacyDispatchPlannerOnlyNames, historicalDispatchPlannerGate,
   historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotTap, pilotSlots, transitionCloseNames } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -509,7 +509,10 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.deepEqual(protectedPolicy.roster.find(gate => gate.slot === destination.slot), {
     ...destination, minimum: 13, pilotCases: [...transitionCloseNames],
   });
-  const split = protectedPolicy.roster.map(gate => gate.slot === destination.slot ? destination : gate);
+  const historicalPlanner = { ...source, script: 'test:temporal-pilot-planner-only:it', minimum: 16,
+    pilotCases: [...legacyDispatchPlannerOnlyNames] };
+  const split = protectedPolicy.roster.map(gate => gate.slot === destination.slot ? destination
+    : gate.slot === source.slot ? historicalPlanner : gate);
   const staged = split.map(gate => gate.slot === source.slot ? source : gate);
   const original = staged.filter(gate => gate.slot !== destination.slot);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: original }));
@@ -520,9 +523,6 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.deepEqual(staging.policy.roster, original);
   assert.throws(() => requireUnchangedPolicy(staging.evaluation), /policy changed/);
 
-  assert.deepEqual(split.find(gate => gate.slot === source.slot), {
-    ...source, script: 'test:temporal-pilot-planner-only:it', minimum: 16, pilotCases: [...dispatchPlannerOnlyNames],
-  });
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split }));
   const splitHead = snapshot('Propose 16 + 12', stagedHead);
   assert.throws(() => inspect(dir, 'develop', base, splitHead, base), /minimum must be at least 28/);
@@ -533,12 +533,12 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => requireUnchangedPolicy(proposal.evaluation), /policy changed/);
   const activeSource = proposal.policy.roster.find(gate => gate.slot === source.slot)!;
   requireObservation(observeSuite(activeSource, pilotTap(historicalDispatchPlannerNames)), activeSource);
-  assert.throws(() => observeSuite(activeSource, pilotTap(dispatchPlannerOnlyNames)), /every expected top-level case/);
+  assert.throws(() => observeSuite(activeSource, pilotTap(legacyDispatchPlannerOnlyNames)), /every expected top-level case/);
 
   const merged = inspect(dir, 'develop', splitHead, splitHead, splitHead);
   assert.deepEqual(merged.policy.roster, split);
   for (const gate of merged.policy.roster) {
-    if (gate.slot === source.slot) requireObservation(observeSuite(gate, pilotTap(dispatchPlannerOnlyNames)), gate);
+    if (gate.slot === source.slot) requireObservation(observeSuite(gate, pilotTap(legacyDispatchPlannerOnlyNames)), gate);
     if (gate.slot === destination.slot) requireObservation(observeSuite(gate, pilotTap(splitCases)), gate);
   }
 
@@ -550,7 +550,7 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   requireObservation(observeSuite(telegramGate, pilotTap(transitionCloseNames)), telegramGate);
   assert.throws(() => observeSuite(telegramGate, pilotTap(splitCases)), /every expected top-level case/);
 
-  const missing = dispatchPlannerOnlyNames.slice(1);
+  const missing = legacyDispatchPlannerOnlyNames.slice(1);
   for (const [reason, pilotCases] of [
     ['Missing original case', missing],
     ['Replacement case', [...missing, 'G5 pilot dispatches a replacement RUN']],

@@ -70,8 +70,9 @@ const reconciliationCases = [
   '#384 G5 lost PR acknowledgement reconciles the original attempt',
 ];
 const diagnosticCase = '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries';
+const stoppedClaimReleaseCase = '#497 Owner releases a stopped claim after caller grant expiry';
 const recoveryCases = [
-  diagnosticCase,
+  diagnosticCase, stoppedClaimReleaseCase,
   ...authorityCases['b-recovery'],
   '#379 all three expired grants renew through SQL completion',
   '#379 Temporal authorization fence rejects renewal without writes',
@@ -121,7 +122,7 @@ void test('#480 CI matrix publishes the four PostgreSQL admission shards', () =>
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 11], ['c', 5]] as const;
+  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 12], ['c', 5]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
@@ -157,7 +158,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 11, publicationCases],
     ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 9, reconciliationCases],
-    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 11, recoveryCases],
+    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 12, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix.replaceAll(':', '-')}`;
@@ -184,7 +185,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/')), ...recoveryCases.filter(name => name !== diagnosticCase)].sort());
+    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/')), ...recoveryCases.filter(name => name !== diagnosticCase && name !== stoppedClaimReleaseCase)].sort());
   const files = [aEntry, a, publication, reconcile, recovery, c].map(script => script.split(' ').at(-1));
   const args = a.split(' ').slice(0, -1);
   assert.equal(scripts['test:it'], [...args, ...files].join(' '));
@@ -261,7 +262,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     'a-entry': authorityCases['a-entry'],
     'b-publication': authorityCases['b-publication'],
     'b-publication-reconcile': telegramBindingCases,
-    'b-recovery': [...authorityCases['b-recovery'], diagnosticCase],
+    'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase],
   };
   assert.deepEqual(policy.roster.filter(gate => gate.kind === 'tap' && gate.slot.startsWith('integration-postgres-') && gate.requiredCases)
     .map(gate => gate.slot), Object.keys(requiredBySlot).map(slot => `integration-postgres-${slot}`));

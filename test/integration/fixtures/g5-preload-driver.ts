@@ -318,6 +318,11 @@ function dockerCall(args: string[], child: FakeChild) {
       fs.writeFileSync(process.env.G5_TEST_RELEASE_FILE, item.Id);
       return child.finish();
     }
+    if (process.env.G5_TEST_EXECUTION_FAILED === '1') {
+      item.State = { ...item.State, Running: false, Pid: 0, ExitCode: 1 };
+      item.attach?.finish('', '', 1);
+      return child.finish();
+    }
     item.State = { ...item.State, Running: false, Pid: 0 };
     item.attach?.finish(process.env.G5_TEST_USAGE_LAUNCH_BARRIER ? JSON.stringify({
       type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 },

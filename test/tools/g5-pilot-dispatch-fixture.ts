@@ -13,6 +13,8 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import pg from 'pg';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
+import { pilotOwnerRecoveryBytes } from '../../src/contracts/pilot-owner-recovery.ts';
+import type { PilotOwnerRecoveryClaims } from '../../src/contracts/pilot-owner-recovery.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
@@ -42,7 +44,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
-import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
+import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch, runPilotOwnerRecovery } from '../../tools/g5-pilot-dispatch.ts';
 
 // Keep the real metering methods available while the other pilot operations use the fixture.
 const checkIn = Reflect.get(PolicyGate.prototype, 'checkIn');
@@ -798,6 +800,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       t.after(() => { remoteState = 'published'; });
     },
     observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
+    ownerRecovery(claims: PilotOwnerRecoveryClaims) {
+      const signature = sign(null, pilotOwnerRecoveryBytes(claims), ownerKey.privateKey).toString('base64url');
+      return runPilotOwnerRecovery({ ...deployment, dispatch: { ...dispatch, attempt } }, host, claims.action,
+        claims.path.goalId, { claims, signature });
+    },
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },

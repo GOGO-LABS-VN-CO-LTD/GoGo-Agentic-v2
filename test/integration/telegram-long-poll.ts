@@ -609,19 +609,31 @@ export async function telegramOwnerDecisionCase(t: TestContext, fixture: {
     await seedTelegramBinding(sql, 'topic-301', target, v1ReviewRef);
   });
 
+  const captured: Array<{ response: Parameters<NonNullable<CommandAuthority['captureReviewInput']>>[2]['response'];
+    reference: Awaited<ReturnType<NonNullable<CommandAuthority['captureReviewInput']>>> }> = [];
+  const capture = policy.captureReviewInput?.bind(policy);
+  assert.ok(capture);
+  const authority = { ...policy, async captureReviewInput(...args: Parameters<typeof capture>) {
+    const reference = await capture(...args);
+    captured.push({ response: args[2].response, reference });
+    return reference;
+  } };
   let plan = fixture.candidate;
   let offset = 0;
   function config(transport: TelegramBotTransport, pool = app, receivingBot = bot): TelegramOnceConfig {
     return { pool, journal, bot: receivingBot, deployment: { ...fixtureDeployment, telegramProduct: plan.path.scope },
-      senderSessionId: telegram.sessionId, authority: policy, intake: emptyGoalIntake, reportOwner: address,
+      senderSessionId: telegram.sessionId, authority, intake: emptyGoalIntake, reportOwner: address,
       pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
       transportForBot: () => transport,
       grant: (_context, { operation }) => Promise.resolve({ grantId: plan.path.planId + '/' + operation, revision: 1, revokeEpoch: 0 }),
     };
   }
-  function run(update: unknown, pool = app, receivingBot = bot) {
+  function run(update: unknown, pool = app, receivingBot = bot, replies: string[] = []) {
     return telegramOnce(config(request => {
-      assert.equal(request.method, 'getUpdates');
+      if (request.method === 'sendMessage') {
+        replies.push(request.body.text);
+        return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 507 } } });
+      }
       return Promise.resolve(success(update));
     }, pool, receivingBot));
   }
@@ -694,7 +706,17 @@ export async function telegramOwnerDecisionCase(t: TestContext, fixture: {
       assert.deepEqual(await readback(), before);
     }
 
-    const update = callback(button(kind), offset++);
+    const requestedText = 'Narrow the plan to the first task.\nKeep the rollback.';
+    if (kind === 'request_changes') {
+      const before = await readback();
+      const replies: string[] = [];
+      assert.equal((await run(callback(button(kind), offset++), app, bot, replies)).dispositions[0]?.disposition, 'reply');
+      assert.ok(replies[0]?.includes('/goal-request-changes@ProjectBot ' + button(kind)));
+      assert.deepEqual(await readback(), before);
+      assert.equal(captured.length, 0);
+    }
+    const update = kind === 'request_changes' ? { ...ownerUpdate, update_id: offset++, message: { ...ownerUpdate.message,
+      text: '/goal-request-changes@ProjectBot ' + button(kind) + ' ' + requestedText } } : callback(button(kind), offset++);
     const eventId = telegramReviewCommandId(address.botId, update.update_id);
     if (kind === 'reject') {
       let disconnected = false;
@@ -722,6 +744,15 @@ export async function telegramOwnerDecisionCase(t: TestContext, fixture: {
     assert.ok(decision);
     assert.partialDeepStrictEqual(decision, { event_id: eventId, update_id: update.update_id, body: { kind },
       workflow_control: { kind: kind === 'request_changes' ? 'material_replan' : kind } });
+    if (kind === 'request_changes') {
+      assert.deepEqual(captured.map(input => input.response), [{ kind, text: requestedText }]);
+      const source = captured[0]!.reference;
+      assert.partialDeepStrictEqual(decision, { body: { input: source } });
+      const { rows } = await withConnection(admin, sql => sql.query(`SELECT body FROM v2.replan_triggers
+        WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) AND body->>'kind'='owner_constraint'`, [...keys, plan.path.planId]));
+      assert.equal(rows.length, 1);
+      assert.partialDeepStrictEqual(rows[0]?.body, { kind: 'owner_constraint', source });
+    }
     assert.equal(saved.counts?.admissions, 0);
     assert.equal(saved.counts?.admitted, false);
     assert.deepEqual((await run(update)).dispositions, [{ updateId: update.update_id, disposition: 'command', eventId }]);
@@ -747,24 +778,25 @@ export async function telegramOwnerDecisionCase(t: TestContext, fixture: {
   const delivery = config(request => {
     assert.equal(request.method, 'sendMessage');
     sent.push(request.body);
-    return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 508 } } });
+    return sent.length === 1 ? Promise.reject(new Error('fixture_lost_send_reply'))
+      : Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 508 } } });
   });
   await assert.rejects(telegramReport(delivery), /telegram_report_not_projected/);
   assert.equal(sent.length, 0);
   assert.equal(await fixture.project(terminal.sequence), 'completed');
-  assert.equal(await telegramReport(delivery), true);
+  await assert.rejects(telegramReport(delivery), /telegram_report_send_unconfirmed/);
   assert.equal(await telegramReport(delivery), false);
-  const { rows: [receipt] } = await withConnection(admin, sql => sql.query(`SELECT o.event_id,o.delivered_at,o.telegram_receipt,
+  const { rows: [receipt] } = await withConnection(admin, sql => sql.query(`SELECT o.event_id,o.delivered_at,o.telegram_receipt,o.telegram_send_started_at,
     s.phase, s.lineage = h.workflow_lineage AS same_run
     FROM v2.outbox o JOIN v2.workflow_steps s USING (scope_id,goal_id,sequence)
     JOIN v2.goal_heads h USING (scope_id,goal_id)
     WHERE (o.scope_id,o.goal_id,o.event_id)=($1,$2,$3)`, [...keys, terminal.eventId]));
-  assert.ok(receipt?.delivered_at instanceof Date);
+  assert.ok(receipt?.telegram_send_started_at instanceof Date);
   assert.deepEqual(sent, [{ chat_id: address.chatId, message_thread_id: Number(address.topicId), text: 'Goal completed' }]);
   assert.partialDeepStrictEqual(receipt, { event_id: terminal.eventId, phase: 'completed', same_run: true,
-    telegram_receipt: { chatId: sent[0]!.chat_id, topicId: String(sent[0]!.message_thread_id), messageId: 508 } });
+    delivered_at: null, telegram_receipt: null });
   assert.equal((await readback()).counts?.admissions, 1);
-  t.diagnostic(JSON.stringify({ terminalEventId: canonicalDigest(terminal.eventId), messageId: 508 }));
+  t.diagnostic(JSON.stringify({ terminalEventId: canonicalDigest(terminal.eventId), sendState: 'unconfirmed' }));
 }
 
 export async function seedTelegramReviewGrants(admin: ConnectionPool, target: GoalPath, candidate: PlanVersion,

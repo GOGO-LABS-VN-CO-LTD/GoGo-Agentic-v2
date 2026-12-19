@@ -75,11 +75,12 @@ export class TelegramReplay {
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
     const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
+    const changes = command === 'goal-request-changes' ? /^(\S+)\s+([\s\S]+)$/.exec(addressed?.args ?? '') : null;
     const reviewPrefix = '/goal-review@' + this.source.botUsername + ' ';
     const review = text === null || (this.source.reviewRef === undefined
       ? text.startsWith(reviewPrefix) : text === reviewPrefix + this.source.reviewRef);
     const disposition = telegramCommandCatalog.find(([name]) => name === command)?.[5];
-    if (!review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
+    if (!review && !changes && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
         || command === 'commands' || command === 'goal-review')) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');
@@ -112,7 +113,7 @@ export class TelegramReplay {
       const reply = renderTelegramHelp(helpCommand, this.source.botUsername, help.profile, help.goalCoordinatorBotId === this.source.botId);
       return { ...reply, ...(poll && { replyTo: address.data }) };
     }
-    if (!review) {
+    if (!review && !changes) {
       const product = this.source.catalogProduct;
       if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) return deny('review_topic_mismatch');
       requireContext(context, product, context.scopeEpoch);
@@ -120,11 +121,17 @@ export class TelegramReplay {
         : { code: 'telegram_command_unimplemented', text: 'chưa có trong V2' };
       return { ...reply, ...(poll && { replyTo: address.data }) };
     }
-    if (poll && callbackData !== null && !telegramReviewCallbackData.safeParse(callbackData).success) {
+    const token = changes?.[1] ?? callbackData;
+    if (poll && token !== null && !telegramReviewCallbackData.safeParse(token).success) {
       return { ignored: 'rejected' } as const;
     }
-    const input = callbackData === null ? { command: '/goal-review' } : { callbackData };
+    const input = token === null ? { command: '/goal-review' } : { callbackData: token, ...(changes && { text: changes[2] }) };
     const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId }) };
-    return telegramReviewReplay(this.reviews, gateway, envelope, binding.binding && poll ? { ...poll, binding: binding.binding } : poll);
+    const result = await telegramReviewReplay(this.reviews, gateway, envelope, binding.binding && poll ? { ...poll, binding: binding.binding } : poll);
+    if ('requestChanges' in result) {
+      return { code: 'telegram_request_changes_text', replyTo: address.data,
+        text: `Reply in this topic with /goal-request-changes@${this.source.botUsername} ${result.requestChanges.join('.')} followed by your requested changes.` };
+    }
+    return result;
   }
 }

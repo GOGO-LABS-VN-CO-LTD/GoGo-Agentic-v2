@@ -1,9 +1,10 @@
 import { z } from 'zod';
 
 const update = z.looseObject({ update_id: z.int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1) });
+const rejectedReply = z.object({ ok: z.literal(false), error_code: z.int(), description: z.string() });
 const reply = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), result: z.array(update) }),
-  z.object({ ok: z.literal(false), error_code: z.int(), description: z.string() }),
+  rejectedReply,
 ]);
 
 export type TelegramBotTransport = (request: {
@@ -27,8 +28,14 @@ export async function getUpdates(transport: TelegramBotTransport, offset: number
 
 const sentMessage = z.object({ ok: z.literal(true), result: z.object({ message_id: z.int() }) });
 
+export class TelegramSendRejected extends Error {
+  constructor() { super('telegram_reply_rejected'); }
+}
+
 export async function sendTopicReply(transport: TelegramBotTransport, chatId: string, topicId: string, text: string) {
   const response = await transport({ method: 'sendMessage', body: { chat_id: chatId, message_thread_id: Number(topicId), text } });
+  if (response.status >= 400 && response.status < 500
+      && rejectedReply.safeParse(response.body).data?.error_code === response.status) throw new TelegramSendRejected();
   const parsed = sentMessage.safeParse(response.body);
   if (response.status !== 200 || !parsed.success) {
     throw new Error('telegram_reply_unconfirmed');

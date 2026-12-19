@@ -7,7 +7,7 @@ import type { ReplanEvidence } from '../contracts/replan.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import type { OperationId } from '../contracts/policy.ts';
-import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameScope, sameSubject, text } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { deliverNext, findGoalHead, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalOwner, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
@@ -69,17 +69,17 @@ const triggerLabels: Record<ReplanEvidence['kind'], string> = {
 
 const replayReviewInput = z.union([
   z.strictObject({ command: z.literal('/goal-review') }),
-  z.strictObject({ callbackData }),
+  z.strictObject({ callbackData, text: text.refine(value => value.trim().length > 0).optional() }),
 ]);
 type ReplayReviewInput = z.infer<typeof replayReviewInput>;
 
 const requestChangesLabel = 'Request changes';
 
-function replayResponse(ticket: ReviewTicket, token: string): ReviewResponse | undefined {
+function replayResponse(ticket: ReviewTicket, token: string, text?: string): ReviewResponse | { kind: 'request_changes' } | undefined {
   const button = ticket.buttons.find(button => button.token === token);
+  if (button?.kind === 'request_changes') return { kind: button.kind, ...(text !== undefined && { text }) };
+  if (text !== undefined) return;
   if (button?.kind === 'approve' || button?.kind === 'reject') return { kind: button.kind };
-  // The button submits the displayed request without any additional Owner notes.
-  if (button?.kind === 'request_changes') return { kind: button.kind, text: requestChangesLabel };
 }
 
 
@@ -201,7 +201,7 @@ export class OwnerReview {
       const ticket = ReviewTicket.parse(row.body);
       if (!this.#ticketBound(context, ticket) || ticket.scopeEpoch !== head.scope_epoch
           || (ticket.plan?.path.planId ?? null) !== head.plan_id
-          || !replayResponse(ticket, token)
+          || !replayResponse(ticket, token, input.text)
           || !await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision)) return { ignored: 'rejected' };
       const digest = head.plan_id ? planDigest((await loadPlan(sql, context, path, head)).plan) : null;
       return digest === (ticket.plan?.digest ?? null) ? { ticket } : { ignored: 'rejected' };
@@ -209,7 +209,7 @@ export class OwnerReview {
   }
 
   async replayTelegram(context: TenantContext, path: GoalPath, updateId: number,
-    input: ReplayReviewInput, poll?: TelegramPollUpdate): Promise<{ ignored: 'rejected' } |
+    input: ReplayReviewInput, poll?: TelegramPollUpdate): Promise<{ ignored: 'rejected' } | { requestChanges: [string, string] } |
       { event: Event; card?: Card; delivery?: Awaited<ReturnType<GoalIngress['submit']>>['delivery'] }> {
     const telegram = context.telegram ?? deny('review_topic_mismatch');
     const opening = 'command' in input;
@@ -225,7 +225,7 @@ export class OwnerReview {
         const row = await this.#ticketRow(sql, path, reviewId);
         return row && ReviewTicket.parse(row.body);
       });
-      const response = ticket && replayResponse(ticket, token);
+      const response = ticket && replayResponse(ticket, token, input.text);
       operation = response ? telegramResponseOperation[response.kind] : 'telegram.command.goal-approve';
     }
     await this.authorizeTelegram(context, path, operation);
@@ -254,7 +254,11 @@ export class OwnerReview {
       }
       const [reviewId, token] = input.callbackData;
       ticket = candidate?.ticket ?? await this.#ticket(context, path, reviewId);
-      const response = replayResponse(ticket, token) ?? deny('owner_review_binding_mismatch');
+      const response = replayResponse(ticket, token, input.text) ?? deny('owner_review_binding_mismatch');
+      if (response.kind === 'request_changes' && !('text' in response)) {
+        if (!candidate) return deny('owner_review_binding_mismatch');
+        return { requestChanges: input.callbackData };
+      }
       responseValidated = true;
       return await this.#submitResponse(context, path, ticket, token, response, { commandId, correlationId, ...(poll && { poll }) });
     } catch (error) {

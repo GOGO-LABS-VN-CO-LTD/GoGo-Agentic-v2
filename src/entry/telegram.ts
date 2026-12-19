@@ -17,7 +17,7 @@ import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
-import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
+import { getUpdates, sendTopicReply, TelegramSendRejected } from '../telegram/get-updates.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -63,19 +63,41 @@ export async function telegramReport(config: TelegramOnceConfig) {
   const access = { purpose: 'owner-review', action: 'read' } as const;
   await broker.run(context, access, authorize);
   const transport = config.transportForBot(bot);
-  return deliverNext(broker, context, path, event => broker.run(context, access, async sql => {
-    await authorize(sql);
-    const terminalPhase = z.enum(['completed', 'cancelled', 'abandoned']);
-    const { rows: [projection] } = await sql.query(`SELECT s.phase
-      FROM v2.workflow_steps s JOIN v2.goal_heads h USING (scope_id,goal_id)
-      WHERE (s.scope_id,s.goal_id,s.sequence)=($1,$2,$3) AND s.lineage=h.workflow_lineage
-        AND s.sequence<=h.workflow_sequence AND s.phase=h.workflow_phase AND NOT h.workflow_fenced`,
-    [...goalKey(path), event.sequence]);
-    const phase = terminalPhase.safeParse(projection?.phase);
-    if (!phase.success) throw new Error('telegram_report_not_projected');
-    const messageId = await transactionIO(() => sendTopicReply(transport, sender.chatId, sender.topicId, `Goal ${phase.data}`));
+  return deliverNext(broker, context, path, async (event, claim) => {
+    const claimKey = [...goalKey(path), claim.eventId, claim.workerId, claim.fencingToken];
+    const phase = await broker.run(context, access, async sql => {
+      await authorize(sql);
+      const { rows: [projection] } = await sql.query(`SELECT s.phase
+        FROM v2.workflow_steps s JOIN v2.goal_heads h USING (scope_id,goal_id)
+        WHERE (s.scope_id,s.goal_id,s.sequence)=($1,$2,$3) AND s.lineage=h.workflow_lineage
+          AND s.sequence<=h.workflow_sequence AND s.phase=h.workflow_phase AND NOT h.workflow_fenced`,
+      [...goalKey(path), event.sequence]);
+      const phase = z.enum(['completed', 'cancelled', 'abandoned']).safeParse(projection?.phase);
+      if (!phase.success) throw new Error('telegram_report_not_projected');
+      // Commit before sending so a lost reply or process crash cannot cause a second send.
+      const started = await sql.query(`UPDATE v2.outbox SET telegram_send_started_at=clock_timestamp()
+        WHERE (scope_id,goal_id,event_id,claimant_id,claim_token)=($1,$2,$3,$4,$5)
+          AND delivery_channel='telegram-terminal' AND delivered_at IS NULL
+          AND telegram_send_started_at IS NULL AND claim_expires_at > clock_timestamp()`,
+      claimKey);
+      if (started.rowCount !== 1) throw new Error('telegram_report_claim_lost');
+      return phase.data;
+    });
+    const messageId = await broker.run(context, access, async sql => {
+      await authorize(sql);
+      try {
+        return await transactionIO(() => sendTopicReply(transport, sender.chatId, sender.topicId, `Goal ${phase}`));
+      } catch (error) {
+        if (!(error instanceof TelegramSendRejected)) throw new Error('telegram_report_send_unconfirmed');
+        await sql.query(`UPDATE v2.outbox SET telegram_send_started_at=NULL
+          WHERE (scope_id,goal_id,event_id,claimant_id,claim_token)=($1,$2,$3,$4,$5)
+            AND delivered_at IS NULL`, claimKey);
+        return null;
+      }
+    });
+    if (messageId === null) throw new TelegramSendRejected();
     return { chatId: sender.chatId, topicId: sender.topicId, messageId };
-  }), 'telegram-terminal');
+  }, 'telegram-terminal');
 }
 
 export async function telegramOnce(config: TelegramOnceConfig) {
@@ -166,7 +188,8 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         if (!replyTo) throw new Error('telegram_poll_binding_mismatch');
         await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         await lane.discard(update, 'reply');
-        dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
+        dispositions.push({ updateId, disposition: 'reply', eventId: null,
+          reply: 'code' in reply && reply.code === 'telegram_request_changes_text' ? { code: reply.code } : reply });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }

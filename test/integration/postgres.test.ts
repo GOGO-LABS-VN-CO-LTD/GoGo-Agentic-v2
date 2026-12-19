@@ -40,7 +40,7 @@ import type { Brain, Document, Grant, GrantRef, MemoryRecord, Source } from '../
 import { BrainSchema } from '../../src/contracts/expansion.ts';
 import { EvidenceRefSchema } from '../../src/contracts/scope.ts';
 import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
-import { ApprovalSchema, DeliveryAttemptSchema } from '../../src/contracts/domain.ts';
+import { ApprovalSchema, DeliveryAttemptSchema, EventSchema } from '../../src/contracts/domain.ts';
 import type { Approval, DeliveryAttempt, Event, Finding, PlanVersion, ReplanDecision } from '../../src/contracts/domain.ts';
 import type { ReplanCompletion, ReplanEvidence } from '../../src/contracts/replan.ts';
 import { REPLAN_BUDGET, taskInputDigest } from '../../src/planning/replan.ts';
@@ -98,6 +98,7 @@ import { checkpointRef, Checkpoint, LaunchArguments } from '../../src/reasoning/
 import { g2DatabaseCases, launcherEnvironment, launcherFixture } from './g2-regressions.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { LegacyGoalIngressFixture } from '../fixtures/legacy-ingress.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { gogo, organization, personal, productB, planAuthority, planningMetadata, model, tool, isolation, args,
@@ -1182,6 +1183,36 @@ void test('PostgreSQL + pgvector persistence and restore', {
         return fixture.commands.execute(fixture.cli, { ...commandFields('qt-complete', verified.sequence),
           path: fixture.target, kind: 'goal_control', control: { kind: 'complete', evidence } });
       },
+    });
+    await suite.test('CLI Goal without a topic stays on the events channel', async () => {
+      const target = { scope: gogo, goalId: 'qt-cli-unbound' };
+      const commands = new Commands(db.broker, { ...fixture.policy,
+        reconcileLifecycle: (_context, path, command) => Promise.resolve(
+          path.goalId === target.goalId && command.kind === 'abandon'),
+      });
+      const ingress = new LegacyGoalIngressFixture(db.broker, commands, {} as Client, fixtureDeployment.environmentId);
+      const creation = { ...commandFields('qt-cli-create', 0), path: target,
+        kind: 'create_goal', goal: { ...goal, path: target } };
+      await ingress.operatorCli(fixture.cli, ['create', JSON.stringify(creation)], line => {
+        const receipt: unknown = JSON.parse(line);
+        assert.ok(receipt && typeof receipt === 'object' && 'event' in receipt);
+        assert.equal(EventSchema.parse(receipt.event).eventId, creation.eventId);
+      });
+      const order = initialOrder(target);
+      await orderThrough(db.broker, commands, 1, order);
+      const stopped = await commands.execute(fixture.cli, { ...commandFields('qt-cli-stop', 1),
+        kind: 'goal_control', path: target, control: { kind: 'stop' } });
+      await orderThrough(db.broker, commands, stopped.sequence, order);
+      const terminal = await commands.execute(fixture.cli, { ...commandFields('qt-cli-abandon', stopped.sequence),
+        kind: 'goal_control', path: target, control: { kind: 'abandon', reason: evidence, evidence } });
+      await orderThrough(db.broker, commands, terminal.sequence, order);
+      assert.equal(order.phase, 'abandoned');
+      for (const eventId of [creation.eventId, stopped.eventId, terminal.eventId]) {
+        assert.equal(await deliverNext(db.broker, contexts.worker, target, event => {
+          assert.equal(event.eventId, eventId);
+          return Promise.resolve();
+        }), true);
+      }
     });
   });
 

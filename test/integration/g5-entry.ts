@@ -1666,8 +1666,9 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       FROM v2.g5_publish_effect_deliveries d WHERE (scope_id,goal_id)=($1,$2) ORDER BY effect_kind`);
     const claims = () => rows(`SELECT request_id,disposition FROM v2.scheduler_claims
       WHERE (scope_id,goal_id)=($1,$2) ORDER BY request_id`);
-    const statuses = () => rows(`SELECT status FROM v2.effect_receipts
+    const receipts = () => rows(`SELECT * FROM v2.effect_receipts
       WHERE (scope_id,goal_id)=($1,$2) ORDER BY sequence`);
+    const statuses = async () => (await receipts()).map(({ status }) => ({ status }));
     const attestations = () => withConnection(admin, async sql => (await sql.query(
       'SELECT * FROM v2.g5_readback_attestations WHERE scope_id=$1', [scope])).rows);
     const delivered = [{ ...correlation, effect_kind: 'pull' }, { ...correlation, effect_kind: 'push' }];
@@ -1725,10 +1726,13 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
         request_id: request.claimRequestId, request_digest: requestDigest, attempt_id: request.attemptId,
         action_id: action, receipt_digest: receiptDigest, readback_digest: readbackDigest }];
       assert.deepEqual(await attestations(), proof);
+      const confirmedReceipts = await receipts();
+      assert.equal(confirmedReceipts.filter(row => row.status === 'confirmed').length, 1);
       assert.deepEqual(await reader.reconcile(), first);
+      assert.deepEqual(await receipts(), confirmedReceipts, 'replay must preserve the full receipt history');
+      assert.deepEqual({ ...await reader.receipt() as object, ref }, first);
       assert.deepEqual(await attestations(), proof);
       assert.deepEqual(await claims(), [{ ...leased[0], disposition: 'succeeded' }]);
-      assert.deepEqual((await statuses()).filter(row => row.status === 'confirmed'), [{ status: 'confirmed' }]);
       t.diagnostic('P08 ' + JSON.stringify({ stage: 'confirmed replay', ...correlation, claimRequestId: request.claimRequestId,
         receiptDigest, readbackDigest, mutations }));
     }

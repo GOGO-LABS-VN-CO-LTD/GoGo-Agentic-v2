@@ -58,6 +58,8 @@ export async function g5CliReadback(t: TestContext, input: {
   const token = randomBytes(32).toString('hex');
   const githubReadbackTokenFile = await save('github-readback.token', token + '\n');
   const observed: { path: string; method: string | undefined; accepted: boolean }[] = [];
+  const firstReadPath = '/installation/repositories?per_page=2';
+  let concurrentStarts: (() => void)[] | undefined;
   // The Mac mini acceptance run measures real GitHub readback. This loopback
   // server serves the sandbox snapshot over HTTP and requires the control token.
   const server = createServer((req, res) => {
@@ -70,7 +72,14 @@ export async function g5CliReadback(t: TestContext, input: {
     } else if (req.method !== 'GET' || !body) {
       res.writeHead(404).end();
     } else {
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      const reply = () => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      if (concurrentStarts && path === firstReadPath) {
+        // Each CLI awaits this GET before proceeding to readback and attestation.
+        concurrentStarts.push(reply);
+        if (concurrentStarts.length === 2) concurrentStarts.forEach(send => send());
+      } else {
+        reply();
+      }
     }
   });
   await new Promise<void>((resolve, reject) => {
@@ -108,6 +117,8 @@ export async function g5CliReadback(t: TestContext, input: {
     },
   });
   const configPath = await save('pilot.json', JSON.stringify(config));
+  const receiptConfig = await save('pilot-receipt.json',
+    JSON.stringify({ ...config, githubReadbackApiOrigin: undefined, githubReadbackTokenFile: undefined }));
   const attempts = join(workspace.tenantRoot, 'g5-attempts');
   const directory = join(attempts, request.attemptId);
   await mkdir(attempts, { mode: 0o700 });
@@ -140,14 +151,17 @@ export async function g5CliReadback(t: TestContext, input: {
     },
     async concurrentReconcile() {
       const from = observed.length;
-      const results = await Promise.all([reconcile(), reconcile()]);
-      compareReads(from, [...expected, ...expected]);
-      return results;
+      concurrentStarts = [];
+      try {
+        const results = await Promise.all([reconcile(), reconcile()]);
+        compareReads(from, [...expected, ...expected]);
+        return results;
+      } finally {
+        concurrentStarts = undefined;
+      }
     },
     async receipt() {
       const from = observed.length;
-      const receiptConfig = await save('pilot-receipt.json',
-        JSON.stringify({ ...config, githubReadbackApiOrigin: undefined, githubReadbackTokenFile: undefined }));
       const result = await invoke(['test/integration/g5-pilot-cli.ts', receiptConfig, 'receipt'], receiptConfig);
       compareReads(from, []);
       return result;
@@ -158,7 +172,7 @@ export async function g5CliReadback(t: TestContext, input: {
         JSON.stringify({ ...config, githubReadbackTokenFile: publisherTokenFile }));
       const from = observed.length;
       await assert.rejects(reconcile(publisherConfig), /BLOCKED remote_readback(?:\r?\n|$)/u);
-      compareReads(from, [{ path: '/installation/repositories?per_page=2', method: 'GET', accepted: false }]);
+      compareReads(from, [{ path: firstReadPath, method: 'GET', accepted: false }]);
     },
     async rejectWrongBytes() {
       const from = observed.length;

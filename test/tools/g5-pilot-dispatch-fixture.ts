@@ -490,9 +490,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ busy: competingClaim }];
         }
         if (statement.includes('SELECT 1 FROM v2.scheduler_claims')) {
-          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId,
-            approval.planDigest, epoch, approval.approvalId, saved?.request_id]);
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, currentPlan.path.planId, saved?.task_id ?? taskPath.taskId,
+            currentApproval.planDigest, currentApproval.scopeEpoch, currentApproval.approvalId, saved?.request_id]);
           return saved && missingCancelBinding !== 'claim' ? [saved] : [];
+        }
+        if (statement.startsWith('SELECT plan_id FROM v2.scheduler_claims')) {
+          return saved && saved.request_id === parameters?.[2] && saved.plan_digest === parameters?.[3]
+            && saved.scope_epoch === parameters?.[4] ? [saved] : [];
         }
         if (statement.startsWith('SELECT task_id FROM v2.scheduler_claims')) {
           return saved && saved.request_id === parameters?.[3] && saved.plan_id === parameters?.[2] ? [saved] : [];
@@ -684,9 +688,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         plan_digest: currentApproval.planDigest, scope_epoch: selected.scopeEpoch, approval_id: currentApproval.approvalId,
         request_id: requestId, disposition: 'active', unexpired: false };
     },
-    successorCommand: (verb: 'await-claim' | 'export', selected: PlanVersion, requestId: string) =>
+    successorCommand: (verb: 'await-claim' | 'export' | 'attest' | 'reconcile', selected: PlanVersion, requestId: string, ...args: string[]) =>
       runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
-        [verb, path.goalId, planDigest(selected), String(selected.scopeEpoch), requestId]),
+        [verb, path.goalId, planDigest(selected), String(selected.scopeEpoch), requestId, ...args]),
     moveGoalEpoch: () => { goalEpoch++; },
     resumeSuccessor: (selected: PlanVersion, requestId: string, checkpoint: string) =>
       runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,

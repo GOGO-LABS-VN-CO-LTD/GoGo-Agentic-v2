@@ -4401,7 +4401,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 const pendingSnapshot = await snapshot();
                 assert.deepEqual(pendingSnapshot, { ...hidden, durable: { ...hidden.durable, push_readbacks: [push.sha] } });
                 const published = { status: 'published', sha: push.sha, number: 7 };
-                assert.partialDeepStrictEqual(await workerOutcome(), published);
+                const publishedOutcome = await runEntry(env);
+                assert.partialDeepStrictEqual(publishedOutcome, published);
                 const receipt = await recover();
                 assert.partialDeepStrictEqual(receipt, { attemptId: binding.attemptId, ref: push.ref, published });
                 const visible = await snapshot();
@@ -4410,7 +4411,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 assert.deepEqual(visible.effects, { launches: 1, pushes: 1, pulls: 1 });
                 assert.deepEqual(visible.claims, [{ disposition: 'succeeded' }]);
                 assert.deepEqual(visible.receipts, ['confirmed']);
-                assert.partialDeepStrictEqual(await workerOutcome({}, 'workerOutcome.publishedReplay'), published);
+                assert.deepEqual(await runEntry(env), publishedOutcome);
                 const afterWorkerReplay = await snapshot();
                 assert.deepEqual(afterWorkerReplay, visible);
                 assert.deepEqual(await recover(), receipt);

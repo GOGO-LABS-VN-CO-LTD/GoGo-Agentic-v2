@@ -15,10 +15,13 @@ const preload = `
   import childProcess from 'node:child_process';
   import { syncBuiltinESMExports } from 'node:module';
   const directory = '/run/turn-login';
-  const tokenPath = directory + '/provider-token';
+  const tokenPath = directory + (process.env.FIXTURE_COLIMA ? '/provider-auth' : '/provider-token');
   const { existsSync, openSync, fstatSync, statfsSync, mkdirSync, writeSync, constants } = fs;
   const tokenDescriptors = new Set();
-  process.getuid = process.geteuid = process.getegid = () => 10001;
+  const uid = process.env.FIXTURE_COLIMA ? 502 : 10001;
+  const gid = process.env.FIXTURE_COLIMA ? 1000 : 10001;
+  process.getuid = process.geteuid = () => uid;
+  process.getegid = () => gid;
   fs.existsSync = path => path === tokenPath || existsSync(path);
   fs.statfsSync = path => path === directory ? { type: 0x01021994 } : statfsSync(path);
   fs.openSync = (path, flags, ...args) => {
@@ -30,7 +33,7 @@ const preload = `
   };
   fs.fstatSync = fd => {
     const stat = fstatSync(fd);
-    return tokenDescriptors.has(fd) ? Object.assign(stat, { uid: 10001, gid: 10001 }) : stat;
+    return tokenDescriptors.has(fd) ? Object.assign(stat, { uid: process.env.FIXTURE_WRONG_OWNER ? 10001 : uid, gid }) : stat;
   };
   fs.mkdirSync = (path, ...args) => path.startsWith('/scratch/') ? undefined : mkdirSync(path, ...args);
   net.Server.prototype.listen = function () {
@@ -66,4 +69,19 @@ void test('provider entry refuses a custody marker before bridge or CLI', async 
   const marker = await run('g5-custody-canary-' + 'a'.repeat(64));
   assert.equal(marker.stdout, '', 'provider must refuse the marker before bridge.listen or cli.spawn');
   assert.equal(marker.status, PRE_TURN_AUTH_EXIT);
+
+  const probe = (args: string[], wrongOwner = false) => spawnSync(process.execPath, [
+    '--disable-warning=ExperimentalWarning', '--experimental-strip-types',
+    '--import', 'data:text/javascript,' + encodeURIComponent(preload), entry, 'credential-probe', ...args,
+  ], {
+    encoding: 'utf8', env: { FIXTURE_TOKEN_FILE: tokenFile, FIXTURE_COLIMA: '1',
+      ...(wrongOwner && { FIXTURE_WRONG_OWNER: '1' }) }, timeout: 5000,
+  });
+  const mapped = probe(['provider-auth', 'colima']);
+  assert.ifError(mapped.error);
+  assert.equal(mapped.status, 0, mapped.stderr);
+  assert.deepEqual(JSON.parse(mapped.stdout), { uid: 502, gid: 1000, mode: 0o600, size: Buffer.byteLength('g5-custody-canary-') + 64 });
+  assert.match(probe(['provider-auth', 'colima'], true).stderr, /unsafe_delivered_credential/u);
+  assert.match(probe(['provider-auth']).stderr, /credential_probe_wrong_user/u);
+  assert.match(probe(['provider-token', 'colima']).stderr, /invalid_container_arity/u);
 });

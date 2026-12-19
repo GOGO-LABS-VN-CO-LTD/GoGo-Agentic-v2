@@ -35,6 +35,7 @@ export const CredentialInventoryRecordSchema = z.strictObject({
   agentId: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   agentCommand: z.array(z.string().max(200)).min(1).max(32),
   pilotCriticMode: z.literal('canary').optional(), // Recovery of records from the initial canary implementation.
+  colimaWorktree: z.literal(true).optional(),
   dispatched: z.strictObject({ volume: z.boolean(), holder: z.boolean(), helper: z.boolean(), agent: z.boolean() }),
   volumeRemovalWitness: z.literal(true).optional(),
   agentIdentityVerified: z.literal(true).optional(),

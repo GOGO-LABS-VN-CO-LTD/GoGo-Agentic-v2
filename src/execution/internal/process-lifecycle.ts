@@ -15,13 +15,14 @@ import { scopeKey } from '../../persistence/postgres.ts';
 import { controls, dockerInspectAbsentOutput, dockerObjectAbsent } from '../../launcher/docker.ts';
 import type { ContainerExpectation, DockerClient, DockerLauncher, G5CredentialStage } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
+import { G5_COLIMA_WORKTREE_OWNER } from '../../launcher/pins.ts';
 import { readCli } from '../../reasoning/receipt.ts';
 import { WorkflowProjectionLag } from '../policy.ts';
 import type { Admission } from '../policy.ts';
 import { AttemptCancelled } from './attempt-cancellation.ts';
 import { attestProcView, hostProcessProbe } from './host-processes.ts';
 import type { GuestProcessProbe } from './host-processes.ts';
-import type { ExecutionInventory, InventoryRecord } from './inventory.ts';
+import type { BuilderDiagnostic, ExecutionInventory, InventoryRecord } from './inventory.ts';
 
 export const SUPERVISOR_ENTRY = '/opt/g5/supervisor.ts';
 export const SUPERVISOR_UID = 10001;
@@ -64,7 +65,7 @@ export type StartOutcome = { kind: 'busy' } | { kind: 'running'; process: Runnin
 type UnavailableUsage = Extract<RawUsage, { source: 'unavailable' }>;
 export type Usage = { status: 'reported'; raw: Exclude<RawUsage, UnavailableUsage> }
   | { status: 'pending'; reason: UnavailableUsage['reason'] };
-export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage };
+export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage; diagnostic?: BuilderDiagnostic };
 type CompletionFence = (recordCompletion: () => void) => Promise<void>;
 
 const inspectSchema = z.array(z.object({
@@ -92,6 +93,45 @@ const secrets = [
 // Stored output never carries provider credentials or bearer material.
 export function redactOutput(text: string): string {
   return secrets.reduce((value, pattern) => value.replace(pattern, '[redacted]'), redactGithubTokens(text));
+}
+
+const controlCharacters = /[\p{Cc}\p{Cf}]/gu;
+function diagnosticTextFrom(text: string): string | undefined {
+  // Preserve token boundaries on the first pass and catch tokens split by format controls on the second.
+  const bytes = Buffer.from(redactOutput(redactOutput(text).replace(controlCharacters, '')).trim());
+  let end = Math.min(bytes.length, 1024);
+  // Drop the trailing partial UTF-8 character.
+  while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString() || undefined;
+}
+
+const builderEvent = z.object({
+  type: z.literal('item.completed'),
+  item: z.object({ type: z.string(), text: z.string().optional(), status: z.string().optional(),
+    exit_code: z.int().nullable().optional(), error: z.object({ message: z.string() }).nullable().optional() }),
+});
+function builderDiagnostic(output: string): BuilderDiagnostic | undefined {
+  let finalAssistantMessage: string | undefined;
+  let lastFailedToolError: string | undefined;
+  for (const line of output.split('\n')) {
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { continue; }
+    const event = builderEvent.safeParse(value);
+    if (!event.success) continue;
+    const { item } = event.data;
+    if (item.type === 'agent_message' && item.text) finalAssistantMessage = item.text;
+    if ((item.type === 'mcp_tool_call' || item.type === 'collab_tool_call') && item.status === 'failed' && item.error?.message) {
+      lastFailedToolError = item.error.message;
+    }
+    if (item.type === 'command_execution' && item.exit_code) {
+      lastFailedToolError = item.error?.message ?? `Command exited with code ${item.exit_code}`;
+    }
+  }
+  finalAssistantMessage = finalAssistantMessage && diagnosticTextFrom(finalAssistantMessage);
+  lastFailedToolError = lastFailedToolError && diagnosticTextFrom(lastFailedToolError);
+  if (finalAssistantMessage || lastFailedToolError) return {
+    ...(finalAssistantMessage && { finalAssistantMessage }), ...(lastFailedToolError && { lastFailedToolError }),
+  };
 }
 
 // Reuse the CLI receipt parser: Claude final result and Codex completed-turn usage, or a pending
@@ -275,9 +315,6 @@ export class ProcessLifecycle {
     // Admission is checked again immediately before each dispatch.
     if (!admission.active()) return { kind: 'ended', result: await this.#neverStarted(record, null) };
     const limits = this.#limits;
-    const scratch = `rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=256m`;
-    const tmpfs = { '/run/g5': `rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=1m`,
-      '/tmp': 'rw,nosuid,nodev,noexec,size=16m', ...(workspace && { '/scratch': scratch }) };
     record = this.#advanceHeld(record, { phase: 'intent' });
     let credentials: G5CredentialStage | undefined;
     if (workspace && launcher) {
@@ -296,11 +333,16 @@ export class ProcessLifecycle {
         return { kind: 'ended', result: await this.#neverStarted(record, null) };
       }
     }
+    const { uid, gid } = credentials?.colimaWorktree ? G5_COLIMA_WORKTREE_OWNER : { uid: SUPERVISOR_UID, gid: SUPERVISOR_UID };
+    const user = `${uid}:${gid}`;
+    const privateTmpfs = `rw,nosuid,nodev,noexec,uid=${uid},gid=${gid},mode=0700`;
+    const tmpfs = { '/run/g5': `${privateTmpfs},size=1m`, '/tmp': 'rw,nosuid,nodev,noexec,size=16m',
+      ...(workspace && { '/scratch': `${privateTmpfs},size=256m` }) };
     const command = ['run', '--gate-timeout-ms', String(limits.startMs), '--', ...(workspace ? g5Agent : []), ...argv];
-    const workspaceArgs = workspace && credentials ? ['--user', `${SUPERVISOR_UID}:${SUPERVISOR_UID}`, '--workdir=/repo',
+    const workspaceArgs = workspace && credentials ? ['--user', user, '--workdir=/repo',
       '--mount', `type=bind,src=${workspace.root},dst=/repo`, ...credentials.args] : [];
     const expectation = (id: string, running: boolean): ContainerExpectation => ({ id, image: this.config.image, name,
-      labels: { [SLOT_LABEL]: nonce, [ATTEMPT_LABEL]: request.attemptId }, user: `${SUPERVISOR_UID}:${SUPERVISOR_UID}`,
+      labels: { [SLOT_LABEL]: nonce, [ATTEMPT_LABEL]: request.attemptId }, user,
       entrypoint: supervisor, command, running, networkMode: 'none', workdir: '/repo', memory: 512 * 1024 * 1024,
       tmpfs, mounts: [{ type: 'bind', source: workspace!.root, destination: '/repo', rw: true }, ...credentials!.mounts] });
     let createDispatched = false;
@@ -450,16 +492,18 @@ export class ProcessLifecycle {
   // period, require exit readback of the same container, removal readback and an empty host
   // process inventory before the receipt and release.
   async #terminate(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM', completed = false,
-    withCompletion?: CompletionFence, usage?: NonNullable<InventoryRecord['exitObserved']>['usage']): Promise<StopResult> {
+    withCompletion?: CompletionFence, usage?: NonNullable<InventoryRecord['exitObserved']>['usage'],
+    diagnostic?: BuilderDiagnostic): Promise<StopResult> {
     if (!record.worktreeGitLink) return this.#terminateHeld(record, identity, first, completed);
     const result = await this.inventory.withStopLock(record.slotNonce,
-      () => this.#terminateHeld(this.#record(identity), identity, first, completed, withCompletion, usage));
+      () => this.#terminateHeld(this.#record(identity), identity, first, completed, withCompletion, usage, diagnostic));
     if (!result) throw new Error('execution_stop_busy');
     return result;
   }
 
   async #terminateHeld(record: InventoryRecord, identity: ProcessIdentity, first: 'INT' | 'TERM',
-    completed: boolean, withCompletion?: CompletionFence, usage?: NonNullable<InventoryRecord['exitObserved']>['usage']): Promise<StopResult> {
+    completed: boolean, withCompletion?: CompletionFence, usage?: NonNullable<InventoryRecord['exitObserved']>['usage'],
+    diagnostic?: BuilderDiagnostic): Promise<StopResult> {
     const limits = this.#limits;
     if (!record.identity || canonicalDigest(record.identity) !== canonicalDigest(identity)) {
       return this.#quarantine(record, 'identity_mismatch', identity.containerId, identity);
@@ -520,11 +564,13 @@ export class ProcessLifecycle {
       const previousExit = record.exitObserved?.containerId === id ? record.exitObserved : undefined;
       const previousCompletion = previousExit?.publishReady;
       const metering = previousExit?.usage ?? (requestedSignal === 'none' || usage?.source === 'unavailable' ? usage : undefined);
+      const projection = previousExit?.diagnostic ?? diagnostic;
       const publishReady = record.worktreeGitLink && (completed || previousCompletion) && requestedSignal === 'none' && exitCode === 0;
       const recordExit = () => {
         record = this.#write(record, { phase: 'exited', exitObserved: {
           containerId: id, exitCode, signals: { requestedSignal, signalDelivery, killed },
-          ...(metering && { usage: metering }), ...(publishReady && { publishReady: true }) } });
+          ...(metering && { usage: metering }), ...(projection && { diagnostic: projection }),
+          ...(publishReady && { publishReady: true }) } });
       };
       if (publishReady && !previousCompletion && withCompletion) await withCompletion(recordExit);
       else recordExit();
@@ -569,10 +615,12 @@ export class ProcessLifecycle {
     const usage: Usage = attach.interrupted ? { status: 'pending', reason: 'lost_response' }
       : usageFromOutput(running.identity.provider, output, running.identity.invocationId);
     const raw = usage.status === 'pending' ? { source: 'unavailable' as const, reason: usage.reason } : usage.raw;
+    const diagnostic = running.identity.provider === 'codex' ? builderDiagnostic(output) : undefined;
     const result = await this.#terminate(this.#record(running.identity), running.identity, 'TERM',
       !attach.interrupted && attach.code === 0, withCompletion,
-      raw.source === 'codex_turn_completed' || raw.source === 'unavailable' ? raw : undefined);
-    return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''), usage };
+      raw.source === 'codex_turn_completed' || raw.source === 'unavailable' ? raw : undefined, diagnostic);
+    return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''), usage,
+      ...(diagnostic && { diagnostic }) };
   }
 
   // Liveness and run deadline supervision. A supervisor the kernel reports stopped or missing for

@@ -160,6 +160,22 @@ export async function noPriorPublication(ledgerPath: string, write: ExecutionWri
   } catch { return false; }
 }
 
+async function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string) {
+  try {
+    const stat = await lstat(ledgerPath);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0
+      || stat.nlink !== 1 || await realpath(ledgerPath) !== ledgerPath) return false;
+    const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+    try {
+      ledger.exec('BEGIN');
+      return !ledger.prepare('SELECT 1 FROM g5_publish WHERE key IN (?,?)')
+        .get(action, publishDeliveryKey(action, attemptId)) && !hasLocalPublishConflict(ledger, action);
+    } finally { ledger.close(); }
+  } catch { return false; }
+}
+
+const stoppedPublicationFile = 'pre-publish.json';
+
 const handoverReceipt = z.strictObject({
   version: z.literal(1), checkpointDigest: digest, requestId: id, attemptId: id,
   manifestBytesDigest: digest, requestBytesDigest: digest, requestDigest: digest, journalHead: JournalHeadSchema,
@@ -288,10 +304,16 @@ export async function readStoppedClaim(config: PilotConfig, settings: Settings, 
     && request.scopeEpoch === claims.scopeEpoch && manifest.queueId === attempt.queueId
     && sameSubject(manifest.subject, config.identities.worker.subject), 'release_stopped_binding');
   const artifactRoot = attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts');
-  const { evidenceDigest } = await stoppedDenialEvidence(manifest, attempt.inventoryRoot, artifactRoot);
+  const { evidenceDigest, publication } = await stoppedDenialEvidence(manifest, attempt.inventoryRoot, artifactRoot);
   requirePilot(claims.evidenceDigest === evidenceDigest, 'release_stopped_evidence');
+  if (publication) {
+    const received = await readOptionalJson(join(artifactRoot, stoppedPublicationFile));
+    requirePilot(received !== undefined && canonicalDigest(received) === canonicalDigest(publication)
+      && claims.publicationProofDigest === canonicalDigest(publication), 'release_stopped_publication');
+  } else requirePilot(claims.publicationProofDigest === undefined, 'release_stopped_publication');
   return { holder: manifest.subject, workerSession: request.sessionId, worktreeId: request.worktreeId,
-    approvalId: request.approvalId, planDigest: request.planDigest };
+    approvalId: request.approvalId, planDigest: request.planDigest,
+    ...(publication && { prePublishAction: publication.action }) };
 }
 
 async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string, artifactRoot: string) {
@@ -306,15 +328,30 @@ async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string
   const name = diffDenialFile(binding, attemptId);
   const input = await readOptionalJson(join(artifactRoot, name));
   const denial = input === undefined ? undefined : parseDiffDenial(binding, attemptId, input);
-  requirePilot(denial?.status === 'blocked' && denial.reason === 'execution_failed'
-    && denial.stopDigest === canonicalDigest(stop), 'release_stopped_evidence');
-  return { name, input, record, evidenceDigest: canonicalDigest({ receipt: stop, evidence: denial.evidenceRef }) };
+  requirePilot(denial && denial.stopDigest === canonicalDigest(stop) && !denial.disposition, 'release_stopped_evidence');
+  const evidenceDigest = canonicalDigest({ receipt: stop, evidence: denial.evidenceRef });
+  if (denial.status === 'blocked' && denial.reason === 'execution_failed') return { name, input, record, evidenceDigest };
+  const { request } = manifest;
+  requirePilot((denial.status === 'blocked' && denial.reason === 'publish_diff_denied'
+    || denial.status === 'denied' && denial.reason === 'workspace_path_denied')
+    && denial.publishObservation !== 'branch_present' && request.write, 'release_stopped_evidence');
+  const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+  const publication = { version: 1, outcome: 'unprepared', action, attemptId, evidenceDigest,
+    requestDigest: canonicalDigest(request) };
+  return { name, input, record, evidenceDigest, publication };
 }
 
-export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string) {
+export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string, ledgerPath?: string) {
   await checkDirectory(manifestDirectory);
   const manifest = await readManifest(manifestDirectory);
-  const { name, input, record, evidenceDigest } = await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot);
+  const { name, input, record, evidenceDigest, publication } = await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot);
+  if (publication) {
+    // The execution kit keeps these three stores under the same private state directory.
+    const state = dirname(inventoryRoot);
+    requirePilot(dirname(artifactRoot) === state && ledgerPath === join(state, 'publish.sqlite')
+      && await verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId),
+    'release_stopped_publication');
+  }
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'g5-stopped-'));
   try {
     const inventory = join(directory, 'inventory');
@@ -323,7 +360,9 @@ export async function snapshotStoppedClaim(manifestDirectory: string, inventoryR
     await mkdir(artifacts, { mode: 0o700 });
     await writeOnce(inventory, join(inventory, record.slotNonce + '.json'), record);
     await writeOnce(artifacts, join(artifacts, name), input);
-    return { directory, requestDigest: canonicalDigest(manifest.request), evidenceDigest };
+    if (publication) await writeOnce(artifacts, join(artifacts, stoppedPublicationFile), publication);
+    return { directory, requestDigest: canonicalDigest(manifest.request), evidenceDigest,
+      ...(publication && { publicationProofDigest: canonicalDigest(publication) }) };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
     throw error;

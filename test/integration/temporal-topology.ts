@@ -287,22 +287,9 @@ async function startTopology(shutdown: Close[], tls?: FrontendTLS) {
 }
 
 type PilotTopology = Awaited<ReturnType<typeof startPilotTopology>>;
-const pilotReadbacks = new WeakMap<TestContext, (topology: PilotTopology) => Promise<void>>();
-
-// Let a qualification case read the existing fixture before its services shut down.
-export function observePilotTopology(t: TestContext, readback: (topology: PilotTopology) => Promise<void>) {
-  assert.ok(!pilotReadbacks.has(t));
-  pilotReadbacks.set(t, readback);
-}
 
 export function withPilotTopology(t: TestContext, use: (topology: PilotTopology) => Promise<void>, environmentId?: string, rolePolicy?: PilotConfig['rolePolicy']) {
-  return withShutdown(async shutdown => {
-    const readback = pilotReadbacks.get(t);
-    pilotReadbacks.delete(t);
-    const topology = await startPilotTopology(t, shutdown, environmentId, rolePolicy);
-    await use(topology);
-    if (readback && !t.signal.aborted) await readback(topology);
-  });
+  return withShutdown(async shutdown => use(await startPilotTopology(t, shutdown, environmentId, rolePolicy)));
 }
 
 export async function waitForPilotFrontend(

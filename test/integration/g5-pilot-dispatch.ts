@@ -27,7 +27,7 @@ import { ExecutionRequestSchema, sandboxPublishArguments } from '../../src/contr
 import type { ReplanEvidence } from '../../src/contracts/replan.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema, g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import { configurePilotPlanning } from '../../src/entry/g5-pilot-dispatch-config.ts';
-import type { PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
+import type { PilotCustodyHost, PilotDispatchPorts, PilotPlanningHost, PilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotProofArgv } from '../../src/entry/g5-pilot-planning.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
@@ -186,6 +186,17 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
     assert.equal(updated.rowCount, 1);
     return event;
   });
+}
+
+export async function observeP09OwnerNotice(
+  host: Pick<PilotCustodyHost, 'tenantRoot' | 'worktreeRoot' | 'plan'>,
+  trace: string,
+  notice: Parameters<PilotDispatchPorts['notifyWorkflow']>[0],
+) {
+  const { deliverNotice } = await import('../../src/entry/g5-owner-notice.ts');
+  // Count calls at the receiver boundary before its idempotent ACK write.
+  await appendFile(trace, JSON.stringify(notice) + '\n');
+  await deliverNotice(host, notice.path, notice.eventId, notice);
 }
 
 export async function setupChild(path: string) {
@@ -372,6 +383,8 @@ export async function setupChild(path: string) {
       await appendFile(fixture.candidateFile, JSON.stringify(plan), { mode: 0o600, flag: 'wx' });
     },
     async notifyWorkflow(notice) {
+      const trace = process.env.G5_TEST_P09_OWNER_DELIVERIES;
+      if (trace) return observeP09OwnerNotice({ ...config.dispatch!, plan: pilotPlanPath(config, config.dispatch!.runId) }, trace, notice);
       // Acknowledge only after writing the fixture Owner inbox.
       const path = join(config.dispatch!.tenantRoot, 'notices', canonicalDigest(notice.eventId) + '.json');
       const contents = JSON.stringify(notice);
@@ -1243,10 +1256,12 @@ export function g5VerifierAuthorityCase(t: TestContext, loss: 'revoke' | 'expiry
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'release-stopped' | 'release-empty-diff' | 'release-outside-path' | 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash' | 'usage-crash-terminal-report', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
   verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
+  const terminalReport = publication === 'usage-crash-terminal-report';
+  const usageCrash = publication === 'usage-crash' || terminalReport;
   const prePublishRelease = cancellation === 'release-empty-diff' || cancellation === 'release-outside-path';
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
@@ -1400,6 +1415,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
       ...(scopedGrants && { budgetPolicyDigest: pilotBudgetDigest(budgetWindow, billingAccountId, costCenterId) }),
       ...(!production && { signingKeyFile, adminDsn: await dsn(config.database.bootstrap!) }) }));
     const env: NodeJS.ProcessEnv = { ...process.env, G5_TEST_DISPATCH_FIXTURE: fixture, G5_OWNER_NOTICE_INBOX: join(tenantRoot, 'notices'),
+      ...(terminalReport && { G5_TEST_P09_OWNER_DELIVERIES: await files.file('p09-owner-deliveries.jsonl', '') }),
       ...(production && { G5_TEST_PRODUCTION_DISPATCH: '1' }),
       ...(revisionCase === 'material' && { G5_TEST_MATERIAL_CRITIQUE: '1' }) };
     async function approveCustody(approvalGrant: DirectGrant, planPath = path, grants = callerGrants, replans?: unknown[],
@@ -4095,7 +4111,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
         await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
-        if (publication === 'usage-crash') {
+        if (usageCrash) {
           const barrier = join(hostRoot, 'usage-launch');
           const remote = { G5_TEST_REMOTE_LOG: join(hostRoot, 'usage-remote.jsonl') };
           const recordId = (kind: 'reservation' | 'settlement') => canonicalDigest({ scope: path.scope, invocationId: exported.invocationId, kind });
@@ -4140,7 +4156,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             outcome: 'succeeded', raw, units: normalizeCliUsage(raw), cost: { kind: 'cli_without_bill' } });
           assert.deepEqual(await runEntry(remote), published);
           assert.partialDeepStrictEqual(await invoke(['--import', driver], { ...hostEnv, ...remote }, 'reconcile', ...args), { published });
-          assert.partialDeepStrictEqual(await cli('finalize', path.goalId, exported.planDigest, String(exported.scopeEpoch)), { status: 'completed' });
+          if (terminalReport) {
+            const { assertP09TerminalReport } = await import('./g5-p09-terminal-report.ts');
+            await assertP09TerminalReport(subtest, { admin, root: hostRoot, config, request: exported,
+              logicalRunId, cli, observedPublication: published });
+          } else {
+            assert.partialDeepStrictEqual(await cli('finalize', path.goalId, exported.planDigest, String(exported.scopeEpoch)), { status: 'completed' });
+          }
           assert.deepEqual(await usageRows(), ledger);
           assert.deepEqual(await usageAllows(), ledger.map(row => row.body.recordId).sort());
           assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
@@ -5091,7 +5113,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         (SELECT count(*)::int FROM v2.executions WHERE (scope_id,goal_id)=($1,$2)) AS executions`, [key, path.goalId])).rows;
       const beforeRefusal = await claimWrites();
       // A terminal Goal refuses the claim before any grant check.
-      await assert.rejects(awaitClaim(latestAttempt), publication === 'lost-pull-ack' && finding !== 'A-02' || publication === 'usage-crash'
+      await assert.rejects(awaitClaim(latestAttempt), publication === 'lost-pull-ack' && finding !== 'A-02' || usageCrash
         ? /BLOCKED goal_terminal/u : /BLOCKED dispatch\/repository/u);
       assert.deepEqual(await claimWrites(), beforeRefusal);
       t.diagnostic(JSON.stringify({ sha: process.env.CANDIDATE_SHA ?? null, baseSha,

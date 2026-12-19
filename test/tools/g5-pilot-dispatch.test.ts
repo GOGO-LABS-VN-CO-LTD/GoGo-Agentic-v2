@@ -15,6 +15,7 @@ import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -54,6 +55,31 @@ import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('P09 counts receiver calls even when the same event ID yields one durable ACK', async t => {
+  const { observeP09OwnerNotice } = await import('../integration/g5-pilot-dispatch.ts');
+  const tenantRoot = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'g5-p09-receiver-')));
+  t.after(() => fs.rm(tenantRoot, { recursive: true, force: true }));
+  const inbox = join(tenantRoot, 'notices');
+  const trace = join(tenantRoot, 'deliveries.jsonl');
+  await fs.mkdir(inbox, { mode: 0o700 });
+  await fs.writeFile(trace, '');
+  const priorInbox = process.env.G5_OWNER_NOTICE_INBOX;
+  process.env.G5_OWNER_NOTICE_INBOX = inbox;
+  t.after(() => {
+    if (priorInbox === undefined) delete process.env.G5_OWNER_NOTICE_INBOX;
+    else process.env.G5_OWNER_NOTICE_INBOX = priorInbox;
+  });
+  const host = { tenantRoot, worktreeRoot: join(tenantRoot, 'work'), plan: path };
+  const notice = { path, eventId: 'p09-notice', code: 'GOAL_REASONING_RECONCILIATION_REQUIRED' as const };
+  await observeP09OwnerNotice(host, trace, notice);
+  await observeP09OwnerNotice(host, trace, notice);
+  const ack = canonicalDigest(notice.eventId) + '.json';
+  assert.deepEqual(await fs.readdir(inbox), [ack]);
+  assert.deepEqual(JSON.parse(await fs.readFile(join(inbox, ack), 'utf8')), notice);
+  const delivery = JSON.stringify(notice) + '\n';
+  assert.equal(await fs.readFile(trace, 'utf8'), delivery.repeat(2));
+});
 
 void test('#497 reads a stopped denial from runtime custody outside the execution tenant root', async t => {
   const pilot = fixture(t, 'ordered');

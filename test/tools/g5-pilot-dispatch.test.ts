@@ -642,7 +642,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
           assert.equal(naturalCompletion, revokeAtStop || emptyDiff);
           assert.partialDeepStrictEqual(stopped.result, { outcome: 'verified_stopped',
             identity: args[0].identity, observation: { exited: true, removed: true, hostProcesses: 0 } });
-          if (mode === 'revoked-replay') throw new Error('interrupted_after_stop');
+          if (mode === 'revoked-replay' || emptyDiff) throw new Error('interrupted_after_stop');
           return stopped;
         },
       };
@@ -665,10 +665,14 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   }
   if (emptyDiff) {
     const outcome = { status: 'blocked', reason: 'publish_diff_denied' };
-    assert.deepEqual(await submitExecution(request), outcome);
-    assert.equal(pilot.leaseState(), 'released');
     const artifactRoot = join(workerRoot, 'artifacts');
     const inventoryRoot = join(workerRoot, 'inventory');
+    await assert.rejects(submitExecution(request), /interrupted_after_stop/);
+    assert.equal(pilot.leaseState(), 'held');
+    assert.equal((await fs.readdir(artifactRoot)).some(file => file.endsWith('.denied.json')), false);
+    assert.deepEqual(await submitExecution(request), outcome);
+    assert.equal(pilot.leaseState(), 'released');
+    assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
     const name = (await fs.readdir(artifactRoot)).find(file => file.endsWith('.denied.json'));
     assert.ok(name);
     const artifactFile = join(artifactRoot, name);

@@ -44,6 +44,9 @@ BEGIN
   END IF;
   RETURN v2.release_stopped_claim_fenced(s,payload,proof,attestation);
 END $$;
+-- 0093 revoked schema CREATE. The new owner needs it for the ownership transfer.
+GRANT CREATE ON SCHEMA v2 TO v2_policy;
 ALTER FUNCTION v2.release_stopped_claim(text,jsonb,v2.digest,v2.digest) OWNER TO v2_policy;
+REVOKE CREATE ON SCHEMA v2 FROM v2_policy;
 REVOKE ALL ON FUNCTION v2.release_stopped_claim(text,jsonb,v2.digest,v2.digest) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.release_stopped_claim(text,jsonb,v2.digest,v2.digest) TO v2_app;

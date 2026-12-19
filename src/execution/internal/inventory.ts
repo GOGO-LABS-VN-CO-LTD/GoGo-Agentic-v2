@@ -6,6 +6,12 @@ import { containerIdSchema, daemonIdSchema, ExecutionProviderSchema, ProcessIden
 import { CodexTurnUsageSchema, UnavailableUsageSchema } from '../../contracts/usage.ts';
 import { digest, id, sameScope, RunPathSchema, timestamp, version } from '../../contracts/scope.ts';
 
+const diagnosticText = z.string().min(1).refine(text => Buffer.byteLength(text) <= 1024 && !/[\p{Cc}\p{Cf}]/u.test(text));
+export const BuilderDiagnosticSchema = z.strictObject({
+  finalAssistantMessage: diagnosticText.optional(), lastFailedToolError: diagnosticText.optional(),
+}).refine(value => value.finalAssistantMessage !== undefined || value.lastFailedToolError !== undefined);
+export type BuilderDiagnostic = z.infer<typeof BuilderDiagnosticSchema>;
+
 // start_dispatched is durable before `docker start`; exited is durable before `docker rm`.
 export const InventoryPhaseSchema = z.enum(['claimed', 'intent', 'created', 'removing_unstarted', 'start_dispatched', 'running', 'exited', 'stopped', 'quarantined', 'released']);
 export const InventoryRecordSchema = z.strictObject({
@@ -14,6 +20,7 @@ export const InventoryRecordSchema = z.strictObject({
   daemonId: daemonIdSchema, containerName: z.string().regex(/^g5-[0-9a-f-]{36}$/), containerId: containerIdSchema.nullable(),
   identity: ProcessIdentitySchema.nullable(), stop: StopResultSchema.nullable(), updatedAt: timestamp,
   exitObserved: z.strictObject({ containerId: containerIdSchema, exitCode: z.int().min(0).max(255),
+    diagnostic: BuilderDiagnosticSchema.optional(),
     usage: z.discriminatedUnion('source', [CodexTurnUsageSchema, UnavailableUsageSchema]).optional(),
     publishReady: z.literal(true).optional(), signals: z.strictObject({ requestedSignal: RequestedSignalSchema, signalDelivery: SignalDeliverySchema, killed: z.boolean() }).optional(),
   }).nullable(),

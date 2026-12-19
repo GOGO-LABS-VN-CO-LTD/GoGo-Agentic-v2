@@ -17,7 +17,7 @@ import type { Sql } from '../../persistence/postgres.ts';
 import type { ExecutionSuccess } from '../index.ts';
 import { WorkflowProjectionLag } from '../policy.ts';
 import { githubPublishDeadline } from './github-publish.ts';
-import type { BuilderDiagnostic } from './process-lifecycle.ts';
+import type { BuilderDiagnostic } from './inventory.ts';
 import type { MutationGuard, SavedWorkManifest, SavedWorkStore, StoppedDenialReason } from './saved-work.ts';
 import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';

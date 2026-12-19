@@ -10,10 +10,12 @@ image=${3:?}
 repository=${4:?}
 worktree_root=${5:?}
 base=${6:?}
-# Match G5_COLIMA_WORKTREE_USER in the pinned workload image.
-uid=502
-gid=1000
+# The staging script fills this from the same release pin used by the builder.
+builder_user='@G5_COLIMA_WORKTREE_OWNER@'
 fail() { printf 'BLOCKED workspace write probe %s\n' "$*" >&2; exit 1; }
+[[ $builder_user =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || fail 'missing staged builder identity'
+uid=${builder_user%:*}
+gid=${builder_user#*:}
 [[ $(id -u) == 0 && $sha =~ ^[a-f0-9]{40}$ && $base =~ ^[a-f0-9]{40}$ &&
    $daemon =~ ^[0-9a-f-]{36}$ && $image =~ ^sha256:[a-f0-9]{64}$ ]] || fail 'invalid pins'
 runtime=(sudo -Hu gogo-runtime)
@@ -83,7 +85,7 @@ printf '%s\n' "$nonce" | "${docker[@]}" run --interactive --name "$writer" "${co
 # Use only the nonce in the login volume. The empty egress volume stays disconnected.
 # shellcheck disable=SC2016 # The guest shell receives the marker name and nonce as arguments.
 "${docker[@]}" run --init --name "$name" "${controls[@]}" --memory=512m \
-  --user "$uid:$gid" --workdir /repo \
+  --user "$builder_user" --workdir /repo \
   --tmpfs "/run/g5:rw,nosuid,nodev,noexec,uid=$uid,gid=$gid,mode=0700,size=1m" \
   --tmpfs "/scratch:rw,nosuid,nodev,noexec,uid=$uid,gid=$gid,mode=0700,size=256m" \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m \
@@ -91,12 +93,13 @@ printf '%s\n' "$nonce" | "${docker[@]}" run --interactive --name "$writer" "${co
   --mount "$login_mount,readonly,volume-nocopy" \
   --mount "type=volume,src=$egress,dst=/run/egress,readonly,volume-nocopy" \
   --entrypoint /bin/sh "$image" -ec \
-  '[ "$(stat -c "%u:%g:%a" .)" = "$(id -u):$(id -g):700" ]
-   marker=$1; nonce=$2; shift 2
+  '[ "$(id -u):$(id -g)" = "$1" ]
+   [ "$(stat -c "%u:%g:%a" .)" = "$1:700" ]
+   marker=$2; nonce=$3; shift 3
    node "$@" credential-probe provider-auth colima >/dev/null
    umask 077
    set -C
-   printf "%s\n" "$nonce" > "$marker"' -- "$marker" "$nonce" "${entry[@]}" </dev/null
+   printf "%s\n" "$nonce" > "$marker"' -- "$builder_user" "$marker" "$nonce" "${entry[@]}" </dev/null
 [[ -f $root/$marker && ! -L $root/$marker ]] || fail 'guest marker missing'
 printf '%s\n' "$nonce" | "${runtime[@]}" cmp -s - "$root/$marker" || fail 'guest bytes mismatch'
 printf '%s\n' "$nonce" | sudo -Hu gogo-exec cmp -s - "$root/$marker" || fail 'publisher cannot read guest bytes'

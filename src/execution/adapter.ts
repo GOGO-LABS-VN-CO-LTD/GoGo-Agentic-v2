@@ -19,11 +19,10 @@ import { g5EffectiveBase } from '../persistence/replan.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { withEntryStage, withEntryStageSync } from './internal/entry-diagnostic.ts';
 import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
-import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
+import { ExecutionInventory, type BuilderDiagnostic, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
-import type { BuilderDiagnostic } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
 import { approvedPublishInput, SandboxPublisher } from './internal/publisher.ts';
 import type { PublishConnection, PublishTarget } from './internal/publisher.ts';
@@ -344,7 +343,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         } : undefined);
       // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
       if (prior?.gateProjectionLag && prior.phase === 'released' && prior.stop) {
-        await recordLocalStop(prior.stop, prior.worktreeGitLink);
+        await recordLocalStop(prior.stop, prior.worktreeGitLink, prior.exitObserved?.diagnostic);
         await usage.settle(prior);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
@@ -354,19 +353,21 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await usage.settle(prior);
         return await isCancelled(context) ? cancelled : { status: 'blocked', reason: 'execution_attempt_finished' };
       }
-      const settleBeforePublish = async (record: InventoryRecord | undefined, diagnostic?: BuilderDiagnostic) => {
+      const settleBeforePublish = async (record: InventoryRecord | undefined) => {
         try {
           await usage.settle(record);
         } catch (error) {
           if (error instanceof PolicyDenied && record?.phase === 'released' && record.stop?.outcome === 'verified_stopped') {
-            await recordLocalStop(record.stop, record.worktreeGitLink, diagnostic);
+            await recordLocalStop(record.stop, record.worktreeGitLink, record.exitObserved?.diagnostic);
           }
           throw error;
         }
       };
       await settleBeforePublish(prior);
+      const priorDiagnostic = prior?.exitObserved?.diagnostic;
       const existing = await withEntryStage('publish.reconcile', () => publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
-        ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
+        ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true,
+          ...(priorDiagnostic && { diagnostic: priorDiagnostic }) } }
         : publish, 'reconcile'));
       if (existing) return existing;
       if (await isCancelled(context)) {
@@ -405,7 +406,6 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
 
       let receipt: StopResult;
       let completed = false;
-      let diagnostic: BuilderDiagnostic | undefined;
       const started = await withEntryStage('launch.start', () => lifecycle.start(admission, { tenant: canonicalDigest(path.scope), argv, workspace: { root,
         credentialRef: bound.credentialRef, worktreeGitLink: gitLink,
         beginLaunch: async () => {
@@ -449,7 +449,6 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
             recordCompletion();
           }));
         receipt = stopped.result;
-        diagnostic = 'diagnostic' in stopped ? stopped.diagnostic : undefined;
         completed = !('trigger' in stopped) && receipt.outcome === 'verified_stopped' && receipt.requestedSignal === 'none';
       }
       if (receipt.outcome !== 'verified_stopped') {
@@ -458,7 +457,9 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
-      await settleBeforePublish(recordedAttempt(), diagnostic);
+      const recorded = recordedAttempt();
+      await settleBeforePublish(recorded);
+      const diagnostic = recorded?.exitObserved?.diagnostic;
       const stopped = { root, receipt, gitLink, publishReady: completed, ...(diagnostic && { diagnostic }) };
       const published = await withEntryStage('publish.reconcile', () => publisher.publish({ ...publish, stopped }, 'reconcile'));
       if (!published) throw new Error('publish_missing');

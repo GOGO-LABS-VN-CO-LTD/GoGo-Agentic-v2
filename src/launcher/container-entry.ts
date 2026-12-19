@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, existsSync, fchownSync, fsyncSync, fstatSync, mkdirSync, openSync,
   statfsSync, symlinkSync, writeSync } from 'node:fs';
 import { CLAUDE_TOKEN_MOUNT, CREDENTIAL_DIRECTORY, PROVIDER_AUTH_MOUNT, readClaudeToken, runClaudeWithToken } from './claude-token.ts';
-import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY, G5_COLIMA_WORKTREE_USER, PRE_TURN_AUTH_EXIT } from './pins.ts';
+import { CUSTODY_CANARY_ENV, CUSTODY_CANARY_PROTOCOL, CUSTODY_CANARY_READY, G5_COLIMA_WORKTREE_OWNER, PRE_TURN_AUTH_EXIT } from './pins.ts';
 import { once } from 'node:events';
 import { BRIDGE_PORT, bridge, PROXY_SOCKET, serveProxy } from './egress.ts';
 import { createConnection } from 'node:net';
@@ -65,7 +65,7 @@ const credentialFile = (name: CredentialName) => `${CREDENTIAL_DIRECTORY}/${name
 const requireTmpfs = () => {
   if (Number(statfsSync(CREDENTIAL_DIRECTORY).type) !== TMPFS_MAGIC) throw new Error('credential_not_tmpfs');
 };
-const credentialUser = (colima: boolean) => colima ? G5_COLIMA_WORKTREE_USER : { uid: 10001, gid: 10001 };
+const credentialUser = (colima: boolean) => colima ? G5_COLIMA_WORKTREE_OWNER : { uid: 10001, gid: 10001 };
 const verifyCredential = (name: CredentialName, colima = false) => {
   const { uid, gid } = credentialUser(colima);
   if (process.geteuid?.() !== uid || process.getegid?.() !== gid) throw new Error('credential_probe_wrong_user');
@@ -126,7 +126,7 @@ if (mode === 'credential-hold') {
   const binary = value;
   const criticMode = process.env[CUSTODY_CANARY_ENV];
   const canary = criticMode === 'canary' && mode === 'agent' && binary === 'claude';
-  const colima = mode === 'g5-agent' && process.geteuid?.() === G5_COLIMA_WORKTREE_USER.uid;
+  const colima = mode === 'g5-agent' && process.geteuid?.() === G5_COLIMA_WORKTREE_OWNER.uid;
   let token: string | undefined;
   try {
     if (criticMode !== undefined && !canary) throw new Error('invalid_pilot_critic_mode');

@@ -1,5 +1,6 @@
-import { copyFileSync, chmodSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
+import { G5_COLIMA_WORKTREE_OWNER } from '../../../src/launcher/pins.ts';
 
 const [directory, ...extra] = process.argv.slice(2);
 if (!directory || extra.length) throw new Error('Usage: g5-stage-prep-worktree-write.ts KIT_STAGING');
@@ -29,7 +30,11 @@ runnerScript = insertBefore(runnerScript, 'g5-prep-db.mjs "${pilot_runners[@]}")
 runnerScript = insertBefore(runnerScript, 'stage "Credential provider · nhập ẩn qua TTY"\n',
   'record workspace-write host workspace-write "$daemon" "$workload" "$base"\n');
 
-copyFileSync(new URL(helper, import.meta.url), join(staging, helper));
+const { uid, gid } = G5_COLIMA_WORKTREE_OWNER;
+const probe = readFileSync(new URL(helper, import.meta.url), 'utf8');
+const identityToken = '@G5_COLIMA_WORKTREE_OWNER@';
+if (probe.split(identityToken).length !== 2) throw new Error('Unrecognized G5 worktree probe template');
+writeFileSync(join(staging, helper), probe.replace(identityToken, `${uid}:${gid}`));
 chmodSync(join(staging, helper), 0o755);
 writeFileSync(host, hostScript);
 writeFileSync(runner, runnerScript);

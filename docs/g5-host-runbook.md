@@ -599,13 +599,13 @@ cùng những file prep khác.
 node --import tsx deploy/g5/host/g5-stage-prep-worktree-write.ts "$G5_KIT_STAGING"
 ```
 
-Pin workload image được build từ release có `G5_COLIMA_WORKTREE_USER`.
-G5 builder trên macOS chạy với UID/GID guest `502:1000`, trùng owner của
-worktree `0700`. Quyền ghi đến từ owner mode hiện có. Host giữ nguyên ACL
-và mode. Builder dùng umask `077`, root filesystem read-only, bỏ capabilities
-và chỉ bind RW worktree riêng. Credential file giữ mode `0600` theo owner
-mới trên tmpfs read-only của builder. Probe dùng cùng identity và mount modes,
-với nonce làm dữ liệu thử cho credential mount.
+Stage kit và pin workload image từ cùng release. Script stage dùng pin
+`G5_COLIMA_WORKTREE_OWNER` của builder. Probe chưa stage sẽ từ chối chạy.
+Colima trình bày worktree `0700` với owner `502:1000` trong guest. Builder
+và probe dùng identity của owner để ghi theo mode hiện có, với root filesystem
+read-only, không capabilities và chỉ bind RW worktree riêng. Host giữ ACL
+và mode. Probe tạo marker với umask `077`, dùng nonce thay cho credential thật
+trên mount read-only.
 Đọc `workspace-write.txt` trong log prep. Receipt ghi release SHA, daemon ID,
 workload image digest, UID/GID và kết quả `cmp` sau khi cả `gogo-runtime`
 và `gogo-exec` đọc đúng bytes từ host và probe xác minh cleanup.

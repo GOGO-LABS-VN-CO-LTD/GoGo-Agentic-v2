@@ -4301,21 +4301,124 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               // Wait for the production deadline with the barrier still closed. Readback stays hidden across restart.
               assert.deepEqual(await first, gone);
               const calls = await readCalls();
-              assert.deepEqual(await workerOutcome({}, 'workerOutcome.hiddenReplay'), gone);
-              assert.deepEqual(await readCalls(), calls);
+              if (publication !== 'lost-push-ack') {
+                assert.deepEqual(await workerOutcome({}, 'workerOutcome.hiddenReplay'), gone);
+                assert.deepEqual(await readCalls(), calls);
+              }
               assert.deepEqual(await statuses(), []);
               assert.deepEqual(calls.map(call => call.kind), stage === 'pull' ? ['push', 'pull'] : ['push']);
               if (publication === 'lost-push-ack') {
+                const push = z.object({ kind: z.literal('push'), ref: z.string().startsWith('refs/heads/g5/'),
+                  sha: z.string().regex(/^[a-f0-9]{40}$/u) }).parse(calls[0]);
+                // Each invocation uses the control caller's independent reader and the same exported attempt.
+                const recover = () => invokeWithSignal(signal, ['--import', driver], { ...hostEnv, ...env }, 'reconcile', ...args);
+                const finalize = () => invokeWithSignal(signal, [], {}, 'finalize', ...args.slice(0, 3));
+                const snapshot = async () => {
+                  const { status, temporalRunId } = await pilotStatus();
+                  assert.partialDeepStrictEqual(status, { goalId: path.goalId, logicalRunId: beforeClaim.status.logicalRunId,
+                    planId: exported.path.planId, claimRequestId: requestId, attemptId: exported.attemptId });
+                  assert.equal(temporalRunId, beforeClaim.temporalRunId);
+                  // Read the whole Goal to catch a successor with a different request, attempt or run ID.
+                  const { rows: [durable] } = await query(`SELECT
+                    to_jsonb(ARRAY(SELECT jsonb_build_object('requestId',request_id,'attemptId',attempt_id,
+                      'executionRunId',run_id,'leaseId',lease_id,'leaseEpoch',lease_epoch,'approvalId',approval_id,
+                      'planDigest',plan_digest,'scopeEpoch',scope_epoch)
+                      FROM v2.scheduler_claims WHERE (scope_id,goal_id)=($1,$2) ORDER BY request_id)) AS claims,
+                    to_jsonb(ARRAY(SELECT jsonb_build_object('id',lease_id,'epoch',epoch,'launchIntent',launch_intent)
+                      FROM v2.leases WHERE (scope_id,goal_id)=($1,$2) ORDER BY lease_id)) AS leases,
+                    ARRAY(SELECT state FROM v2.leases WHERE (scope_id,goal_id)=($1,$2) ORDER BY lease_id) AS lease_states,
+                    ARRAY(SELECT run_id::text FROM v2.executions WHERE (scope_id,goal_id)=($1,$2) ORDER BY run_id) AS executions,
+                    ARRAY(SELECT successor_request_id::text FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)
+                      ORDER BY successor_request_id) AS successions,
+                    ARRAY(SELECT digest::text FROM v2.plan_versions WHERE (scope_id,goal_id)=($1,$2) ORDER BY plan_id) AS plans,
+                    ARRAY(SELECT approval_id::text FROM v2.approvals WHERE (scope_id,goal_id)=($1,$2) ORDER BY approval_id) AS approvals,
+                    ARRAY(SELECT invocation_id::text FROM v2.pilot_planner_turns WHERE (scope_id,goal_id)=($1,$2)
+                      ORDER BY invocation_id) AS planner_turns,
+                    ARRAY(SELECT invocation_id::text FROM v2.pilot_critic_turns WHERE (scope_id,goal_id)=($1,$2)
+                      ORDER BY invocation_id) AS critic_turns,
+                    ARRAY(SELECT record_id::text FROM v2.usage_ledger JOIN v2.usage_reservations USING (scope_id,invocation_id,account_id)
+                      WHERE (usage_reservations.scope_id,usage_reservations.goal_id)=($1,$2) AND kind='settlement'
+                      ORDER BY record_id) AS settlements,
+                    ARRAY(SELECT command_id::text FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)
+                      AND workflow_control->>'kind' IN ('verify','complete') ORDER BY sequence) AS terminal_commands,
+                    ARRAY(SELECT head_sha FROM v2.g5_publish_push_readbacks WHERE (scope_id,goal_id)=($1,$2)
+                      ORDER BY attempt_id) AS push_readbacks`, keys.slice(0, 2));
+                  assert.ok(durable);
+                  return { status, temporalRunId, durable, claims: await claimDisposition(), receipts: await statuses(),
+                    calls: await readCalls(), effects: z.object({ launches: z.number(), pushes: z.number(), pulls: z.number() })
+                      .parse(await readJson(effects)) };
+                };
+                const hidden = await snapshot();
+                const binding = { requestId, attemptId: exported.attemptId, executionRunId: exported.path.executionRunId,
+                  approvalId, leaseId: exported.leaseId, leaseEpoch: exported.leaseEpoch,
+                  planDigest: exported.planDigest, scopeEpoch: exported.scopeEpoch };
+                subtest.diagnostic(JSON.stringify({ sha, phase: 'hidden.before', binding, worker: gone, snapshot: hidden }));
+                const usage = await usageRows();
+                assert.deepEqual(usage.map(row => row.kind), ['reservation', 'settlement']);
+                assert.deepEqual(hidden.durable, {
+                  ...hidden.durable,
+                  claims: [binding], leases: [{ id: binding.leaseId, epoch: binding.leaseEpoch, launchIntent: binding.attemptId }],
+                  lease_states: ['held'], executions: [binding.executionRunId], successions: [], plans: [binding.planDigest],
+                  approvals: [approvalId], settlements: [usage[1]?.body.recordId], terminal_commands: [], push_readbacks: [],
+                });
+                assert.deepEqual(hidden.claims, [{ disposition: 'leased' }]);
+                assert.deepEqual(hidden.receipts, []);
+                assert.deepEqual(hidden.calls, [push]);
+                assert.deepEqual(hidden.effects, { launches: 1, pushes: 1, pulls: 0 });
+                assert.equal((await query(`SELECT 1 FROM v2.leases l JOIN v2.approvals a USING (scope_id,goal_id,plan_id)
+                  JOIN v2.grants g ON g.scope_id=a.scope_id AND g.grant_id=a.body#>>'{authorization,grantId}'
+                    AND g.revision=(a.body#>>'{authorization,revision}')::bigint
+                    AND g.revoke_epoch=(a.body#>>'{authorization,revokeEpoch}')::bigint
+                  JOIN v2.grant_epochs e ON (e.scope_id,e.grant_id,e.revision,e.revoke_epoch,e.policy_version)
+                    =(g.scope_id,g.grant_id,g.revision,g.revoke_epoch,g.policy_version)
+                  WHERE (l.scope_id,l.lease_id,a.approval_id)=($1,$2,$3) AND l.state='held'
+                    AND l.expires_at>statement_timestamp() AND g.expires_at>statement_timestamp()`,
+                  [key, binding.leaseId, approvalId])).rowCount, 1);
+                for (const replay of [1, 2]) {
+                  await assert.rejects(recover(), (error: Error & { code?: number; stderr?: string }) => {
+                    const verdict = error.stderr?.trim().split(/\r?\n/u).at(-1);
+                    assert.equal(error.code, 1);
+                    assert.equal(verdict, 'BLOCKED remote_receipt_binding');
+                    subtest.diagnostic(JSON.stringify({ sha, phase: 'hidden.reconcile', replay, exit: error.code, verdict }));
+                    return true;
+                  });
+                  const after = await snapshot();
+                  subtest.diagnostic(JSON.stringify({ sha, phase: 'hidden.afterReconcile', replay, snapshot: after }));
+                  assert.deepEqual(after, hidden);
+                  const finalization = await finalize();
+                  assert.deepEqual(finalization, { status: 'reconciliation_required' });
+                  subtest.diagnostic(JSON.stringify({ sha, phase: 'hidden.finalize', replay, finalization }));
+                  assert.deepEqual(await snapshot(), hidden);
+                }
+                assert.deepEqual(await workerOutcome({}, 'workerOutcome.hiddenReplay'), gone);
+                assert.deepEqual(await snapshot(), hidden);
+
                 await rm(hide);
                 assert.deepEqual(await workerOutcome(), gone);
-                assert.deepEqual(await readCalls(), calls);
-                const recover = () => invoke(['--import', driver], { ...hostEnv, ...env }, 'reconcile', ...args);
-                assert.partialDeepStrictEqual(await recover(), { status: 'pull_pending', preparedSha: calls[0]?.sha });
-                assert.partialDeepStrictEqual(await workerOutcome(), { status: 'published', sha: calls[0]?.sha, number: 7 });
-                assert.partialDeepStrictEqual(await recover(), { published: { sha: calls[0]?.sha, number: 7 } });
-                assert.deepEqual((await readCalls()).map(call => call.kind), ['push', 'pull']);
-                assert.deepEqual(await claimDisposition(), [{ disposition: 'succeeded' }]);
-                assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1 });
+                assert.deepEqual(await snapshot(), hidden);
+                const pending = await recover();
+                assert.deepEqual(pending, { status: 'pull_pending', attemptId: binding.attemptId, ref: push.ref, preparedSha: push.sha });
+                const pendingSnapshot = await snapshot();
+                assert.deepEqual(pendingSnapshot, { ...hidden, durable: { ...hidden.durable, push_readbacks: [push.sha] } });
+                const published = { status: 'published', sha: push.sha, number: 7 };
+                const publishedOutcome = await runEntry(env);
+                assert.partialDeepStrictEqual(publishedOutcome, published);
+                const receipt = await recover();
+                assert.partialDeepStrictEqual(receipt, { attemptId: binding.attemptId, ref: push.ref, published });
+                const visible = await snapshot();
+                assert.deepEqual(visible.durable, { ...pendingSnapshot.durable, lease_states: ['released'] });
+                assert.deepEqual(visible.calls, [push, { kind: 'pull', head: push.ref.slice('refs/heads/'.length), base: 'main' }]);
+                assert.deepEqual(visible.effects, { launches: 1, pushes: 1, pulls: 1 });
+                assert.deepEqual(visible.claims, [{ disposition: 'succeeded' }]);
+                assert.deepEqual(visible.receipts, ['confirmed']);
+                assert.deepEqual(await runEntry(env), publishedOutcome);
+                const afterWorkerReplay = await snapshot();
+                assert.deepEqual(afterWorkerReplay, visible);
+                assert.deepEqual(await recover(), receipt);
+                const afterReplay = await snapshot();
+                assert.deepEqual(afterReplay, visible);
+                subtest.diagnostic(JSON.stringify({ sha, phase: 'visible', binding, pending, receipt,
+                  beforeReplay: visible, afterWorkerReplay, afterReplay, pendingSnapshot }));
               }
               if (publication === 'lost-pull-ack') {
                 assert.ok(watch);

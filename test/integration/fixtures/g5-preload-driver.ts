@@ -26,6 +26,20 @@ const colima = join(root, 'fixture-colima');
 const egressImage = `sha256:${'b'.repeat(64)}`;
 const egress = 'g5-fixture-codex';
 const supervisor = ['node', '--disable-warning=ExperimentalWarning', '--experimental-strip-types', '/opt/g5/supervisor.ts'];
+const readWrite = () => {
+  const { write } = ExecutionRequestSchema.parse(JSON.parse(fs.readFileSync(process.env.G5_TEST_REQUEST!, 'utf8')));
+  assert.ok(write);
+  return write;
+};
+const leaseMarker = process.env.G5_TEST_STOP_AFTER_LEASE;
+if (leaseMarker) {
+  const { mock } = await import('node:test');
+  const { ProcessLifecycle } = await import('../../../src/execution/internal/process-lifecycle.ts');
+  mock.method(ProcessLifecycle.prototype, 'start', () => {
+    fs.writeFileSync(leaseMarker, '');
+    throw new Error('fixture_successor_lease_observed');
+  });
+}
 if (process.env.G5_TEST_NOW) Date.now = () => Number(process.env.G5_TEST_NOW);
 const effects = { pemOpens: 0, installationChecks: 0, launches: 0, pushes: 0, pulls: 0, postgresConnections: 0, ref: '', sha: '', head: '', probeCounts: 0,
   manifestOpens: 0, workload: [] as string[], workloadMounts: [] as object[] };
@@ -311,7 +325,9 @@ function dockerCall(args: string[], child: FakeChild) {
     supervisor: { pid: 6, heartbeat: item.workloadReleased ? 1 + Math.floor(performance.now() / 50) : 1, state: 'S' },
     workloadReady: item.workloadReleased }));
   if (args.includes('release')) {
-    if (process.env.G5_TEST_EMPTY_DIFF !== '1') fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
+    if (process.env.G5_TEST_EMPTY_DIFF !== '1') {
+      fs.writeFileSync(join(tree, readWrite().file), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
+    }
     if (process.env.G5_TEST_UNSAFE_DIFF === '1') fs.writeFileSync(join(tree, 'package.json'), '{}\n');
     item.workloadReleased = true;
     if (process.env.G5_TEST_RELEASE_FILE) {
@@ -448,9 +464,7 @@ globalThis.fetch = (input, init) => {
       variant === 'next page' ? { headers: { link: '<https://api.github.com/installation/repositories?page=2>; rel="next"' } } : {}));
   }
   const api = '/repos/' + repo.full_name;
-  const { write: remote } = JSON.parse(fs.readFileSync(process.env.G5_TEST_REQUEST!, 'utf8')) as {
-    write: { baseSha: string; baseRef: string };
-  };
+  const remote = readWrite();
   if (url.pathname === api) return Promise.resolve(Response.json(repo));
   if (url.pathname.startsWith(api + '/git/ref/')) {
     const ref = 'refs/' + url.pathname.slice((api + '/git/ref/').length);
@@ -474,11 +488,12 @@ globalThis.fetch = (input, init) => {
       remote.baseSha, effects.sha], { encoding: 'utf8' }).split('\0').filter(Boolean).map(filename => ({ filename }));
     return Promise.resolve(Response.json({ sha: effects.sha, parents, files }));
   }
-  if (url.pathname === api + '/contents/g5-proof.txt') {
-    assert.equal(url.searchParams.get('ref'), effects.sha);
+  if (url.pathname === api + '/contents/' + encodeURIComponent(remote.file)) {
+    const { sha } = remoteState();
+    assert.equal(url.searchParams.get('ref'), sha);
     const content = process.env.G5_TEST_CONFLICTING_CONTENT === '1' ? Buffer.from('different publication') :
-      execFileSync('git', ['-C', tree, 'show', effects.sha + ':g5-proof.txt']);
-    return Promise.resolve(Response.json({ type: 'file', path: 'g5-proof.txt', size: content.length,
+      execFileSync('git', ['-C', tree, 'show', sha + ':' + remote.file]);
+    return Promise.resolve(Response.json({ type: 'file', path: remote.file, size: content.length,
       encoding: 'base64', content: content.toString('base64') }));
   }
   assert.equal(url.pathname, api + '/pulls');

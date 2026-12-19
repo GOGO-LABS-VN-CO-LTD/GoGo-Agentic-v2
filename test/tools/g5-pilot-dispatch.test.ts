@@ -789,7 +789,7 @@ void test('#383 Astra F-01 exports the verified execution base under the origina
   await assert.rejects(pilot.attemptFor('neutral-export', 'export'), blocked('g5_unverified_base_refresh'));
 });
 
-const successorFile = 'g5-proof-b.txt';
+const successorFile = 'g5-proof-b-revised.txt';
 
 function successorPlans(argv = pilotProofArgv(successorFile, dispatch.runId)) {
   const nextPath = { ...path, planId: 'resume-b-plan' };
@@ -841,6 +841,18 @@ void test('#383 Astra F-02 resumes B using the successor claim and rejects a sta
   assert.deepEqual(await pilot.resumeSuccessor(successor, requestId, checkpoint), resumed);
   pilot.moveGoalEpoch();
   await assert.rejects(pilot.resumeSuccessor(successor, requestId, checkpoint), blocked('pilot_queue_binding'));
+
+  // #339: await-claim and export must bind every builder instruction to the claimed path.
+  pilot.setSuccessor(successor, pinned);
+  const exportRequestId = 'revision-successor-b';
+  const claim = await pilot.successorCommand('await-claim', successor, exportRequestId);
+  assert.partialDeepStrictEqual(claim, { path: nextTask.path, planDigest: planDigest(successor), scopeEpoch: successor.scopeEpoch });
+  const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.successorCommand('export', successor, exportRequestId));
+  const { request, prompt } = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  assert.equal(request.write?.file, successorFile);
+  const [, writeCommand, compareCommand, onlyModify] = prompt.split('\n');
+  assert.deepEqual([writeCommand?.split(' > ')[1], compareCommand?.split('cmp -s - ')[1], onlyModify?.split('. ')[0]],
+    [successorFile, successorFile, 'Only modify ' + successorFile]);
 });
 
 function mockClosedGoalWorkflow(t: TestContext) {

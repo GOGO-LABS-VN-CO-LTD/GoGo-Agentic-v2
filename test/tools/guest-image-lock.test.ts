@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShard } from '../../tools/ci-shards.ts';
+import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { acceptImage, localImageHost, packHead } from '../../tools/trusted-admission/guest-image/accept.ts';
 import {
   guestImageFindings, lockFindings, lockSchema, prepare, readLock, readRepoPins, registryFindings, sha256,
@@ -286,16 +288,20 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
   const results = acceptImage({ image, input: { head, pack: Buffer.from('pack') }, roster, host: neverHost, now: () => 0,
     run: (_image, input) => {
       seen.push(input.script);
-      const gate = roster.find(entry => entry.script === input.script);
+      const gate = roster.find(entry => gateCommand(entry, roster) === input.script);
       assert.ok(gate);
       if (gate.slot === 'integration-temporal-brain') return { status: `admission-v1 ${'c'.repeat(40)} 0\n`, tap: '' };
       if (gate.kind === 'check') return { status: `admission-v1 ${head} 0\n`, tap: '' };
+      const unit = v2UnitShard(gate.slot);
+      if (unit) {
+        return { status: `admission-v1 ${head} 0\n`, tap: unitTap(unit) };
+      }
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
       const pilotNames = pilotNamesFor(gate.slot);
-      const labels = gate.requiredCases ?? (gate.requiredCase ? [gate.requiredCase] : []);
+      const labels = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
       return { status: `admission-v1 ${head} 0\n`, tap: pilotNames ? pilotTap(pilotNames) : tapFor(gate.title, count, labels) };
     } });
-  assert.deepEqual(seen, roster.map(entry => entry.script));
+  assert.deepEqual(seen, roster.map(gate => gateCommand(gate, roster)));
   const failed = results.filter(result => !result.passed).map(result => [result.slot, result.error]);
   assert.deepEqual(failed, [
     ['integration-temporal-brain', 'Guest supervisor did not confirm successful execution at the requested SHA'],
@@ -305,7 +311,8 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
 });
 
 void test('GOGO-82 self-acceptance records the supervisor failure line only when the whole status matches it', () => {
-  const [check, tapGate] = roster;
+  const [check] = roster;
+  const tapGate = roster.find(gate => gate.slot === 'integration-postgres-a-entry');
   assert.ok(check && tapGate);
   const other = 'c'.repeat(40);
   const successReceipt = `admission-v1 ${head} 0`;

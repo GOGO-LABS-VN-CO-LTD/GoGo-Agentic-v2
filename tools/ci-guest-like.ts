@@ -4,13 +4,14 @@ import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { hash, policyPath, policySchema, sha } from './trusted-admission/contract.ts';
+import { v2UnitShard, v2UnitShards, verificationShard } from './ci-shards.ts';
+import { gateCommand, hash, policyPath, policySchema, sha } from './trusted-admission/contract.ts';
 import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
   requireGuestImage, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
-import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueSlot,
+import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
 import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
 
@@ -180,7 +181,7 @@ export function guestInstallArgs(config: Container) {
 
 export function guestSlotArgs(config: Container, script: string, daemon?: IsolatedDaemon) {
   const npm = ['npm', '--ignore-scripts', 'run', '--silent', script];
-  if (script === 'check') return containerArgs(config, 'v2', ['sh', '-ec', v2Preflight, '--', ...npm]);
+  if (script === 'check' || script === verificationShard.script || v2UnitShards.some(shard => shard.script === script)) return containerArgs(config, 'v2', ['sh', '-ec', v2Preflight, '--', ...npm]);
   return containerArgs(config, 'slot', npm, daemon);
 }
 
@@ -216,7 +217,7 @@ function docker(stage: string, args: string[]) {
   for (const output of [result.stdout, result.stderr]) {
     if (output) console.log(output.trimEnd().replace(/^/gm, `[${stage}] `));
   }
-  if (stage === 'v2' && result.status === preflightExit) {
+  if ((stage === 'v2' || v2UnitShard(stage)) && result.status === preflightExit) {
     throw new V2PreflightError('shim or SWC preflight failed');
   }
   if (result.error || result.status !== 0) {
@@ -384,7 +385,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   console.log(`candidate=${head} protected=${protectedHead} image=${image}`);
 
   const group = process.env.GUEST_LIKE_GROUP;
-  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueSlot]);
+  const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueSlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot]);
   const groupedGate = fullRoster.find(gate => gate.slot === group && (vmSlots.has(group) || isolatedGroups.has(group)));
   if (group && group !== 'containers' && !groupedGate) throw new Error('Unknown guest-like group');
   const vmGate = groupedGate && vmSlots.has(groupedGate.slot) ? groupedGate : undefined;
@@ -450,11 +451,12 @@ function main(protectedPath: string, candidatePath: string, head: string) {
     let guest: ReturnType<typeof prepareVmGuest> | undefined;
     const getGuest = () => guest ??= prepareVmGuest(admission, work);
     for (const gate of roster) {
+      const needsDaemon = gate.kind === 'tap' && !v2UnitShard(gate.slot);
       if (vmSlots.has(gate.slot)) {
         if (!runGuestSlot(gate, getGuest, config.source, head, nodeImage.ref)) unsuccessful = true;
         continue;
       }
-      if (gate.kind === 'tap' && !daemonAttempted) {
+      if (needsDaemon && !daemonAttempted) {
         daemonAttempted = true;
         try {
           daemon = startIsolatedDaemon(work, daemonName, lock.images.map(({ ref }) => ref), nodeImage.ref);
@@ -462,25 +464,29 @@ function main(protectedPath: string, candidatePath: string, head: string) {
           daemonError = error;
         }
       }
-      if (gate.kind === 'tap' && !daemon) {
+      if (needsDaemon && !daemon) {
         console.error(`${gate.slot} BLOCKED: isolated daemon preparation failed (${String(daemonError)})`);
         unsuccessful = true;
         continue;
       }
-      const slotDaemon = gate.kind === 'tap' ? daemon : undefined;
+      const slotDaemon = needsDaemon ? daemon : undefined;
       if (slotDaemon && !validDaemonRuntime(slotDaemon.runtime)) {
         console.error(`${gate.slot} BLOCKED: invalid isolated daemon runtime or socket`);
         unsuccessful = true;
         continue;
       }
+      const started = performance.now();
       try {
-        const tap = docker(gate.slot, guestSlotArgs(config, gate.script, slotDaemon));
-        requireObservation(observeSuite(gate, tap), gate);
+        const command = gateCommand(gate, fullRoster);
+        const tap = docker(gate.slot, guestSlotArgs(config, command, slotDaemon));
+        requireObservation(observeSuite(gate, tap, command), gate, command, 'host');
         console.log(`${gate.slot} PASS`);
       } catch (error) {
         const verdict = error instanceof V2PreflightError ? 'BLOCKED' : 'FAIL';
         console.error(`${gate.slot} ${verdict}: ${error instanceof Error ? error.message : String(error)}`);
         unsuccessful = true;
+      } finally {
+        console.log(`${gate.slot} elapsed_ms=${Math.round(performance.now() - started)}`);
       }
     }
     if (unsuccessful) {

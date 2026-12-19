@@ -78,7 +78,7 @@ void test('#290 stop authority forces RLS and scopes key access by environment',
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0093_telegram_catalog_read.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0099_telegram_catalog_read.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
@@ -91,7 +91,8 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql', '0081_g5_publish_verification.sql',
     '0082_g5_pilot_root_grants.sql', '0083_deployment_transition.sql', '0084_g5_verifier_authority.sql', '0085_preplan_goal_close.sql',
     '0086_preplan_close_grants.sql', '0087_caller_grant_reissue.sql', '0088_caller_grant_reissue_create.sql', '0089_role_routes.sql',
-    '0090_goal_route_snapshot.sql', '0091_pilot_telegram_binding.sql', '0092_telegram_transition_checkpoint.sql', '0093_telegram_catalog_read.sql']);
+    '0090_goal_route_snapshot.sql', '0091_pilot_telegram_binding.sql', '0092_telegram_transition_checkpoint.sql', '0093_g5_owner_recovery.sql',
+    '0094_g5_pre_publish_release.sql', '0099_telegram_catalog_read.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -137,8 +138,9 @@ void test('A3S10-F-05 recovery accepts only exact rehearsed prefixes and their c
 });
 
 void test('the pinned recovery cuts accept their histories and reject a changed migration', async () => {
-  const history = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
+  const rows = await Promise.all(migrations.map(async (name, index) => ({ ordinal: index + 1, name,
     digest: sha256(await readFile(new URL('../../migrations/' + name, import.meta.url))) })));
+  let history = rows;
   let restores = 0;
   const pool: ConnectionPool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
     release() {},
@@ -156,13 +158,16 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   await assert.rejects(migrate(pool, undefined, 'recovery/085'), /recovery_085_unapproved_prefix/u);
   await assert.rejects(migrate(pool, undefined, 'recovery/086'), /recovery_086_unapproved_prefix/u);
   await assert.rejects(migrate(pool, undefined, 'recovery/087'), /recovery_087_unapproved_prefix/u);
-  const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
-  const generationDigest = generation.digest;
   assert.equal(restores, 0);
-  for (const cut of ['093', '092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+  for (const cut of ['099', '094', '093', '092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+    const boundary = rows.findIndex(row => row.name.startsWith(`${cut.padStart(4, '0')}_`));
+    assert.ok(boundary >= 0, `Missing migration for recovery/${cut}`);
+    history = rows.slice(0, boundary + 1).map(row => ({ ...row }));
     const restoresBefore: number = restores;
     const mismatch = new RegExp(`recovery_${cut}_manifest_mismatch`, 'u');
     if (cut >= '080') {
+      const generation = history.find(row => row.name === '0078_pilot_reasoning_generations.sql')!;
+      const generationDigest = generation.digest;
       generation.digest = '0'.repeat(64);
       await assert.rejects(migrate(pool, undefined, `recovery/${cut}`), mismatch);
       assert.equal(restores, restoresBefore);
@@ -174,7 +179,6 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
     history.at(-1)!.digest = '0'.repeat(64);
     await assert.rejects(migrate(pool, undefined, `recovery/${cut}`), mismatch);
     assert.equal(restores, expectedRestores);
-    history.pop();
   }
 });
 

@@ -23,7 +23,7 @@ jobs:
   run:
     name: ${{ inputs.slot }}
     if: github.ref == 'refs/heads/develop'
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}
     # Same bounds as ci.yml: job 20 minutes, slot step 19 minutes.
     timeout-minutes: 20
     steps:

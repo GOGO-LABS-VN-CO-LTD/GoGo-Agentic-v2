@@ -1183,6 +1183,10 @@ export class Commands {
       ? await findGoalHead(sql, command.path, command.kind === 'workflow_block' ? 'metadata' : 'projection') : undefined;
     const existing = sameTenant ? await sql.query(`SELECT request_hash, body, actor_id, principal_id FROM v2.inbox
       WHERE scope_id=$1 AND command_id=$2`, [keys[0], command.commandId]) : undefined;
+    // A proof-bound close may commit after the admission activity formed its candidate.
+    // Report the lost cursor so GoalOrder delivers the committed cancel instead of fencing the workflow.
+    if (command.kind === 'admit_plan' && proof && head?.preplan_close_digest && head.sequence > proof.sequence
+        && head.workflow_lineage === proof.lineage) return deny('workflow_order_required');
     const saved = existing?.rows[0];
     const subject = context.principal.subject;
     const replay = saved?.request_hash === requestHash && saved.actor_id === subject.actorId && saved.principal_id === subject.principalId

@@ -1,10 +1,12 @@
 // Issue #426: measure what a slot's TAP actually contains and print the exact roster edits, so
 // minimums and protected names are derived from a run instead of counted by hand. Raise-only: a
 // lower count is reported as a failure, never as a suggestion to lower the minimum.
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { integrationShards } from './ci-shards.ts';
-import { policySchema, type Policy } from './trusted-admission/contract.ts';
+import { integrationShards, v2UnitShards, verificationShard } from './ci-shards.ts';
+import { policySchema, unitExpectation, type Policy } from './trusted-admission/contract.ts';
+import { observeSuite } from './trusted-admission/gate.ts';
+import { requireObservation } from './trusted-admission/verify.ts';
 import { pilotCasesForGate } from './trusted-admission/temporal-pilot.ts';
 
 type Gate = Extract<Policy['roster'][number], { kind: 'tap' }>;
@@ -40,6 +42,29 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
   const lines = tap.split(/\r?\n/u);
   const report: SlotReport = { slot: gate.slot, minimum: gate.minimum, observed: undefined, failed: undefined,
     missingRequired: [], unprotectedTopLevel: [], problems: [], edits: [] };
+  const unit = unitExpectation(gate);
+  if (unit) {
+    try {
+      const observation = observeSuite(gate, tap);
+      if (observation.kind !== 'tap') throw new Error('Expected V2 unit TAP observation');
+      const conditionalPassed = observation.conditionalPassed ?? 0;
+      report.observed = observation.directPassed - conditionalPassed;
+      const skipped = observation.skipped + conditionalPassed;
+      if (skipped !== unit.skipped) report.problems.push(`skipped ${unit.skipped} -> ${skipped}`);
+      report.failed = observation.failed;
+      if (report.observed > gate.minimum) {
+        report.edits.push(`tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${gate.slot} minimum ${gate.minimum} -> ${report.observed}`);
+      } else if (report.observed < gate.minimum) {
+        report.problems.push(`minimum ${gate.minimum} -> ${report.observed}`);
+      }
+      if (report.problems.length === 0 && report.edits.length === 0) {
+        requireObservation(observation, gate, gate.script, 'host');
+      }
+    } catch (error) {
+      report.problems.push(error instanceof Error ? error.message : String(error));
+    }
+    return report;
+  }
   const protectedNames = pilotCasesForGate(gate);
   let names: string[];
   if (protectedNames) {
@@ -72,10 +97,11 @@ export function slotReport(gate: Gate, tap: string): SlotReport {
   return report;
 }
 
-/** Roster and CI shard registry must describe each integration slot identically. */
+/** Roster and CI shard registry must describe each V2 unit and integration slot identically. */
 export function registryProblems(policy: Policy, shards: typeof integrationShards): string[] {
   const problems: string[] = [];
-  for (const shard of shards) {
+  const counted = [...v2UnitShards, ...shards];
+  for (const shard of counted) {
     const gate = policy.roster.find(entry => entry.slot === shard.name);
     if (!gate) { problems.push(`${shard.name} is in ci-shards.ts but not in policy.json`); continue; }
     // The launcher shard is gated by its own workflow step; every other shard must carry a minimum.
@@ -88,14 +114,63 @@ export function registryProblems(policy: Policy, shards: typeof integrationShard
       ['requiredCase', optional('requiredCase' in shard ? shard.requiredCase : undefined), optional(gate.requiredCase)],
       ['requiredCases', optional('requiredCases' in shard ? shard.requiredCases : undefined), optional(gate.requiredCases)],
     ];
+    if (shard.kind === 'unit') {
+      const expectation = unitExpectation(gate);
+      fields.push(['skipped', shard.skipped, expectation?.skipped],
+        ['conditionalCases', optional(shard.conditionalCases), optional(expectation?.conditionalCases)]);
+    }
     for (const [field, left, right] of fields) {
       if (left !== right) problems.push(`${shard.name} ${field} differs: ci-shards.ts=${String(left)} policy.json=${String(right)}`);
     }
   }
   for (const gate of policy.roster) {
-    if (gate.slot.startsWith('integration-') && !shards.some(shard => shard.name === gate.slot)) {
+    if (gate.slot.startsWith('integration-') && !counted.some(shard => shard.name === gate.slot)) {
       problems.push(`${gate.slot} is in policy.json but not in ci-shards.ts`);
     }
+  }
+  return problems;
+}
+
+const offlineTest = 'V2_PG_IT=0 V2_G5_WORKSPACE_IT=0 V2_TEMPORAL_IT=0 V2_TEMPORAL_UNIT=0 node --import tsx --test ';
+
+export function unitPartitionProblems(scripts: Record<string, string>, cwd: string): string[] {
+  const problems: string[] = [];
+  const full = scripts.check?.split(' && ') ?? [];
+  const verify = full.filter(command => command !== 'npm test').join(' && ');
+  if (full.filter(command => command === 'npm test').length !== 1 ||
+      !verify.endsWith(' && npm run build && npm run check:build') || scripts[verificationShard.script] !== verify) {
+    problems.push(`${verificationShard.script} must match npm run check with only the unit invocation removed`);
+  }
+  const files = (name: string, reporter: boolean) => {
+    const prefix = offlineTest + (reporter ? '--test-reporter=tap ' : '') + '--test-concurrency=1 ';
+    const script = scripts[name];
+    const paths = script?.startsWith(prefix) ? script.slice(prefix.length).split(/ +/) : [];
+    if (!paths.length || paths.some(path => !/^test\/(?:[\w-]+\/)*(?:[\w-]+|\*)\.test\.ts$/.test(path))) {
+      problems.push(`${name} must run the offline test command with explicit test paths or file globs`);
+      return [];
+    }
+    return paths.flatMap(path => {
+      const matches = globSync(path, { cwd });
+      if (!matches.length) problems.push(`${name} test path matches no files: ${path}`);
+      return matches;
+    });
+  };
+  // The legacy full entry point supplies the inventory independently of the partition.
+  const expected = new Set<string>();
+  for (const file of files('test', false)) {
+    if (expected.has(file)) problems.push(`npm test duplicated file: ${file}`);
+    expected.add(file);
+  }
+  const counts = new Map<string, number>();
+  for (const file of v2UnitShards.flatMap(({ script }) => files(script, true))) {
+    counts.set(file, (counts.get(file) ?? 0) + 1);
+  }
+  for (const file of expected) {
+    if (!counts.has(file)) problems.push(`V2 unit partition missing file: ${file}`);
+  }
+  for (const [file, count] of counts) {
+    if (!expected.has(file)) problems.push(`V2 unit partition unexpected file: ${file}`);
+    if (count > 1) problems.push(`V2 unit partition duplicated file: ${file}`);
   }
   return problems;
 }
@@ -104,10 +179,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('./trusted-admission/policy.json', import.meta.url), 'utf8')));
   const [slot, file] = process.argv.slice(2);
   if (!slot) {
-    const problems = registryProblems(policy, integrationShards);
+    const { scripts } = JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
+    const problems = [...registryProblems(policy, integrationShards), ...unitPartitionProblems(scripts, process.cwd())];
     for (const problem of problems) console.error(`check:slots: ${problem}`);
     if (problems.length > 0) process.exit(1);
-    console.log(`check:slots: ${integrationShards.length} integration slots agree between ci-shards.ts and policy.json`);
+    console.log(`check:slots: ${integrationShards.length} integration slots and ${v2UnitShards.length} V2 unit slots agree; unit file partition matches npm test`);
     process.exit(0);
   }
   const gate = policy.roster.find(entry => entry.slot === slot);
@@ -118,6 +194,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const report = slotReport(gate, readFileSync(file, 'utf8'));
   console.log(JSON.stringify(report, null, 2));
   // Owner 2026-12-10: the minimum covers every observed case. A pending raise fails like a lost case.
+  for (const problem of report.problems) console.error(`::error::${slot}: ${problem}`);
   for (const edit of report.edits) console.error(`::error::${slot}: ${edit}`);
   process.exit(report.problems.length > 0 ? 1 : report.edits.length > 0 ? 3 : 0);
 }

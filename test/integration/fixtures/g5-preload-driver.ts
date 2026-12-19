@@ -311,15 +311,26 @@ function dockerCall(args: string[], child: FakeChild) {
     supervisor: { pid: 6, heartbeat: item.workloadReleased ? 1 + Math.floor(performance.now() / 50) : 1, state: 'S' },
     workloadReady: item.workloadReleased }));
   if (args.includes('release')) {
-    fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
+    if (process.env.G5_TEST_EMPTY_DIFF !== '1') fs.writeFileSync(join(tree, 'g5-proof.txt'), (process.env.G5_TEST_PROOF_CONTENT ?? 'approved run') + '\n');
     if (process.env.G5_TEST_UNSAFE_DIFF === '1') fs.writeFileSync(join(tree, 'package.json'), '{}\n');
     item.workloadReleased = true;
     if (process.env.G5_TEST_RELEASE_FILE) {
       fs.writeFileSync(process.env.G5_TEST_RELEASE_FILE, item.Id);
       return child.finish();
     }
+    if (process.env.G5_TEST_EXECUTION_FAILED === '1') {
+      item.State = { ...item.State, Running: false, Pid: 0, ExitCode: 1 };
+      item.attach?.finish('', '', 1);
+      return child.finish();
+    }
     item.State = { ...item.State, Running: false, Pid: 0 };
-    item.attach?.finish(process.env.G5_TEST_USAGE_LAUNCH_BARRIER ? JSON.stringify({
+    const diagnostic = [
+      { type: 'item.completed', item: { type: 'command_execution', exit_code: 1, aggregated_output: 'fixture-private-output' } },
+      { type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', error: { message: 'fixture final tool error' } } },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'fixture final sk-p499sentinel567\u001b ' + 'é'.repeat(600) } },
+    ].map(event => JSON.stringify(event)).join('\n');
+    item.attach?.finish(process.env.G5_TEST_DIAGNOSTIC === '1' ? diagnostic + '\n{broken'
+      : process.env.G5_TEST_USAGE_LAUNCH_BARRIER ? JSON.stringify({
       type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 20, reasoning_output_tokens: 5 },
     }) + '\n' : '{"type":"fixture"}');
   } else if (args.includes('signal') && item.workloadReleased) {

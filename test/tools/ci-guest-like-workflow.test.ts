@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
 import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
-import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShard } from '../../tools/ci-shards.ts';
+import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 
 type Job = {
   if: string;
@@ -30,6 +32,8 @@ type Workflow = {
 
 const root = new URL('../../', import.meta.url);
 const workflow = (name: string) => parse(readFileSync(new URL(`.github/workflows/${name}.yml`, root), 'utf8')) as Workflow;
+const timedGroups = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+  'integration-postgres-b-publication-reconcile'];
 
 void test('guest-like runs for opted-in drafts and has a standalone dispatch path', () => {
   const definition = workflow('ci-guest-like');
@@ -39,17 +43,26 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   assert.deepEqual(definition.on.pull_request_target.types, actions);
   assert.deepEqual(definition.on.workflow_call.inputs.candidate_sha, { required: true, type: 'string' });
   const required = { required: true, type: 'string' };
-  assert.deepEqual(definition.on.workflow_dispatch.inputs, {
+  const { postgres_split_timing: timing, ...pins } = definition.on.workflow_dispatch.inputs;
+  assert.deepEqual(pins, {
     candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
   });
-  assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: {
-    group: ['containers', 'integration-postgres-a', 'integration-postgres-b-publication',
-      'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop',
-      'integration-temporal-pilot-dispatch-planner', transitionCloseSlot, 'integration-temporal-pilot-critique'],
-  } });
+  assert.equal((timing as { default: boolean }).default, false);
+  const strategy = job.strategy as { 'fail-fast': boolean; matrix: { group: string } };
+  assert.equal(strategy['fail-fast'], false);
+  const groups = (event_name: string, postgres_split_timing: boolean) => runInNewContext(
+    strategy.matrix.group.trim().slice(3, -2),
+    { github: { event_name }, inputs: { postgres_split_timing }, fromJSON: JSON.parse }, { timeout: 100 },
+  ) as unknown;
+  const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-launcher', 'integration-g5-stop', 'integration-temporal-pilot-dispatch-planner', transitionCloseSlot,
+    'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b'];
+  assert.deepEqual(groups('workflow_dispatch', true), timedGroups);
+  assert.deepEqual(groups('workflow_dispatch', false), standard);
+  assert.deepEqual(groups('pull_request_target', true), standard);
   assert.equal(job.env.GUEST_LIKE_GROUP, '${{ matrix.group }}');
   assert.deepEqual(definition.permissions, { contents: 'read' });
-  assert.equal(job['runs-on'], 'blacksmith-4vcpu-ubuntu-2604');
+  assert.equal(job['runs-on'], "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}");
   const condition = job.if.trim().slice(3, -2)
     .replace('.labels.*.name', '.labels.map(label => label.name)');
   const runs = (github: object, inputs: object = {}) => runInNewContext(condition, {
@@ -124,13 +137,18 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.equal(execute('integration-launcher', 'true'), expected + ' integration-launcher');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b');
   assert.equal(execute('integration-postgres-b-recovery'), '');
-  assert.equal(execute('integration-temporal-pilot-critique'), '');
+  assert.equal(execute('integration-temporal-pilot-critique-b'), '');
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }] }));
   assert.equal(execute('containers', 'false'), expected + ' containers');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b-publication');
   assert.equal(execute('integration-postgres-b-recovery', 'true'), expected + ' integration-postgres-b-recovery');
-  assert.equal(execute('integration-temporal-pilot-critique', 'false'), expected + ' integration-temporal-pilot-critique');
+  assert.equal(execute('integration-temporal-pilot-critique-b', 'false'), expected + ' integration-temporal-pilot-critique-b');
   assert.equal(execute(transitionCloseSlot), '');
+  const newSlots = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
+  for (const slot of newSlots) assert.equal(execute(slot), '');
+  writeFileSync(policy, JSON.stringify({ roster: ['integration-postgres-a', 'integration-postgres-b-publication',
+    ...newSlots].map(slot => ({ slot })) }));
+  for (const slot of newSlots) assert.equal(execute(slot, 'true'), `${expected} ${slot}`);
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }, { slot: transitionCloseSlot }] }));
   assert.equal(execute(transitionCloseSlot, 'false'), expected + ' ' + transitionCloseSlot);
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
@@ -247,6 +265,60 @@ void test('F-01 dispatch selects only first-parent develop history', t => {
     replay(sha);
     assert.equal(git('rev-parse', 'HEAD'), sha);
   }
+  git('checkout', '--detach', merge);
+  const timing = (candidate: string, trusted: string) => execFileSync('bash', ['-eo', 'pipefail', '-c', select], {
+    cwd: directory, env: { PATH: process.env.PATH, EVENT: 'workflow_dispatch', CANDIDATE_SHA: candidate,
+      TRUSTED_SHA: trusted, POSTGRES_SPLIT_TIMING: 'true' }, stdio: 'pipe',
+  });
+  assert.throws(() => timing(topic, merge), { status: 1 });
+  assert.throws(() => timing(topic, topic), { status: 1 });
+  timing(merge, merge);
+  assert.equal(git('rev-parse', 'HEAD'), merge);
+});
+
+void test('#480 timing runs only supported protected groups and requires host QEMU evidence', t => {
+  const job = workflow('ci-guest-like').jobs['guest-like'] ?? assert.fail('missing job');
+  const select = job.steps.find(step => step.id === 'group')?.run ?? assert.fail('missing group selection');
+  const run = job.steps.at(-1)?.run ?? assert.fail('missing guest invocation');
+  const directory = mkdtempSync(join(tmpdir(), 'postgres-split-timing-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const tools = join(directory, 'protected/tools');
+  mkdirSync(join(tools, 'trusted-admission'), { recursive: true });
+  const policy = join(tools, 'trusted-admission/policy.json');
+  const output = join(directory, 'out');
+  const env = { ...process.env, POSTGRES_SPLIT_TIMING: 'true', GITHUB_OUTPUT: output };
+  const shell = (command: string, group: string) => spawnSync('bash', ['-ec', command], {
+    cwd: directory, env: { ...env, GUEST_LIKE_GROUP: group }, encoding: 'utf8',
+  });
+  writeFileSync(policy, JSON.stringify({ roster: timedGroups.map(slot => ({ slot })) }));
+  assert.equal(shell(select, timedGroups[0]!).status, 1);
+  symlinkSync(fileURLToPath(new URL('tools/postgres-split-timing.ts', root)), join(tools, 'postgres-split-timing.ts'));
+  for (const slot of timedGroups) {
+    writeFileSync(output, '');
+    const selected = shell(select, slot);
+    assert.equal(selected.status, 0, selected.stderr);
+    assert.equal(readFileSync(output, 'utf8'), `run=true\ngroup=${slot}\nkvm=true\n`);
+  }
+  writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-a' }] }));
+  assert.equal(shell(select, timedGroups[0]!).status, 1);
+
+  const slot = 'integration-postgres-a-entry';
+  const baseline = readFileSync(new URL('tools/postgres-a-baseline/a-entry.tap', root), 'utf8').trimEnd()
+    .split('\n').map(line => `[${slot}] ${line}`).join('\n');
+  const timing = (ms: number) => `Admission QEMU: outcome=success qemuElapsedMs=${ms} exitStatus=0 signal=null`;
+  for (const [tap, host, harnessExit, expected] of [
+    [baseline, timing(648000), 0, 0],
+    [baseline, timing(648001), 0, 1],
+    [baseline, `[${slot}] ${timing(1)}`, 0, 1],
+    [baseline, `${timing(1)}\n${timing(2)}`, 0, 1],
+    [baseline.replace(/^.*#391.*\n/mu, ''), timing(1), 0, 1],
+    [baseline, timing(1), 1, 1],
+  ] as const) {
+    writeFileSync(join(tools, 'ci-guest-like.ts'),
+      `console.log(${JSON.stringify(tap)}); console.error(${JSON.stringify(host)}); process.exitCode = ${harnessExit};\n`);
+    const result = shell(run, slot);
+    assert.equal(result.status, expected, result.stdout + result.stderr);
+  }
 });
 
 void test('F-03 replay selects the same trusted object when develop advances', () => {
@@ -295,8 +367,8 @@ void test('container commands enforce offline install and read-only guest slots'
     readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8'),
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
-  const slots = roster.map(gate => guestSlotArgs(config, gate.script));
-  assert.equal(slots.length, 14);
+  const slots = roster.map(gate => guestSlotArgs(config, gateCommand(gate, roster)));
+  assert.equal(slots.length, 19);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {
@@ -328,8 +400,8 @@ void test('container commands enforce offline install and read-only guest slots'
       ...common, 'type=bind,src=/stage/modules,dst=/checkout/node_modules,readonly',
       'type=bind,src=/stage/dist,dst=/checkout/dist',
     ]);
-    assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gate.script]);
-    if (gate.slot === 'v2') {
+    assert.deepEqual(args.slice(-5), ['npm', '--ignore-scripts', 'run', '--silent', gateCommand(gate, roster)]);
+    if (gate.kind === 'check' || v2UnitShard(gate.slot)) {
       assert.deepEqual(tmpfs(args), ['/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700']);
       assert.ok(args.indexOf('TMPDIR=/tmp') > args.indexOf('-i'));
       assert.deepEqual(args.slice(-9, -7), ['sh', '-ec']);

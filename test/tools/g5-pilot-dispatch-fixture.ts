@@ -8,22 +8,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
 import type { TestContext } from 'node:test';
-import { Connection } from '@temporalio/client';
+import { Connection, WorkflowClient } from '@temporalio/client';
+import { NativeConnection, Worker } from '@temporalio/worker';
 import pg from 'pg';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
+import type { TenantContext } from '../../src/contracts/identity.ts';
+import { pilotOwnerRecoveryBytes } from '../../src/contracts/pilot-owner-recovery.ts';
+import type { PilotOwnerRecoveryClaims } from '../../src/contracts/pilot-owner-recovery.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
 import type { PilotDispatchPorts } from '../../src/entry/g5-pilot-dispatch-config.ts';
-import { pilotBriefEvidence, pilotProofAcceptance } from '../../src/entry/g5-pilot-planning.ts';
+import { pilotBriefEvidence, pilotProofAcceptance, pilotProofArgv, pilotProofAssertion } from '../../src/entry/g5-pilot-planning.ts';
 import type { Grant } from '../../src/contracts/expansion.ts';
 import { runRenewalBytes, RenewRunAuthorizationSchema } from '../../src/contracts/run-renewal.ts';
 import type { z } from 'zod';
 import { OPERATION_REGISTRY, rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import type { PolicyAuthority } from '../../src/contracts/policy.ts';
-import type { Approval, PlanVersion } from '../../src/contracts/domain.ts';
+import type { Approval, Event, PlanVersion } from '../../src/contracts/domain.ts';
 import type { ExecutionIsolation } from '../../src/contracts/scope.ts';
-import { Commands, workflowKey } from '../../src/persistence/commands.ts';
+import { CommandSchema, Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import { PrincipalBroker, receipt } from '../../src/persistence/principal-broker.ts';
@@ -31,6 +35,7 @@ import { Scheduler } from '../../src/scheduler/claim.ts';
 import { ConnectionBroker, scopeKey } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
+import { project } from '../../src/temporal/wire.ts';
 import { readAttestationSignature } from '../../tools/g5-pilot-attempt.ts';
 import { runPilotCli } from '../../tools/g5-pilot.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
@@ -39,7 +44,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
-import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
+import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch, runPilotOwnerRecovery } from '../../tools/g5-pilot-dispatch.ts';
 
 // Keep the real metering methods available while the other pilot operations use the fixture.
 const checkIn = Reflect.get(PolicyGate.prototype, 'checkIn');
@@ -95,8 +100,8 @@ const proof = pilotBriefEvidence(path, {
   createdAt: dispatch.createdAt, expiresAt: dispatch.grantExpiresAt, owner,
 }).evidence.ref;
 const proofTask = { ...task, path: taskPath, baseRevision: baseSha, repositoryId, allowedPaths: [write.file], evidence: [proof],
-  commands: [{ commandId: 'verify-file', argv: ['test', '-s', write.file] }],
-  dod: [{ ...task.dod[0]!, dodId: 'proof-file', verificationCheckId: 'verify-file' }],
+  commands: [{ commandId: 'verify-file', argv: pilotProofArgv(write.file, dispatch.runId) }],
+  dod: [{ ...task.dod[0]!, dodId: 'proof-file', assertion: pilotProofAssertion(dispatch.runId + '\n'), verificationCheckId: 'verify-file' }],
   allowedActions: [agent, repo].map(grant => ({ capability: grant.capability, grant: ref(grant), tool: null,
     argumentsDigest: grant === repo ? sandboxPublishArguments(write, pilotTarget.repositoryId)
       : canonicalDigest({ write, agentId: dispatch.agentId }) })) };
@@ -168,7 +173,7 @@ configurePilotDispatch({
   cancelGrant: () => Promise.resolve(ports.grant),
 });
 
-function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance',
+function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance' | 'prepare',
   policy = rolePolicy, pinKey = ownerKey.publicKey) {
   let verifiedRevisionMarked = true;
   let verifiedRevision: string | undefined;
@@ -195,12 +200,18 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let revokeAfterClaim = false;
   let competingClaim = false;
   let turnLocked = false;
-  const noGoal = setup === 'empty' || setup === 'missing-acceptance';
+  const noGoal = setup === 'empty' || setup === 'missing-acceptance' || setup === 'prepare';
   let goals = noGoal ? 0 : 1;
   let saved: Record<string, unknown> | undefined;
   const abandoned: Record<string, unknown>[] = [];
   const successions: Record<string, unknown>[] = [];
   const goalPath = { scope: path.scope, goalId: path.goalId };
+  let published: PlanVersion | undefined;
+  const created: Event = { version: 1, eventId: 'create', path: goalPath, kind: 'goal_phase', commandId: 'create', sequence: 1,
+    correlationId: 'create', scopeEpoch: epoch, occurredAt: start, reference: proof };
+  const workflowRef = { goal: workflowKey(config.environmentId, goalPath), lineage: '11111111-1111-4111-8111-111111111111' };
+  const createToken = canonicalDigest({ ref: workflowRef, before: { sequence: 0, token: null },
+    pending: project(created, { kind: 'create' }), phase: 'intake', wait: null, admission: false });
   const checkpointSources = () => [
     { source: 'goal_heads', key: [path.goalId], row: { goal_id: path.goalId, sequence: 3 } },
     { source: 'plan_versions', key: [currentPlan.path.planId], row: { plan_id: currentPlan.path.planId, body: currentPlan } },
@@ -226,8 +237,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let missingCancelBinding: 'goal' | 'claim' | 'execution' | undefined;
   const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
   let responses = 0;
-  const runDecision = { ...decision, reviewId: randomUUID() };
-  const runTicket = { ...ticket, reviewId: runDecision.reviewId, runApprovalId: approval.approvalId,
+  const runDecision = { ...decision, reviewId: randomUUID(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const runTicket = { ...ticket, reviewId: runDecision.reviewId, expiresAt: runDecision.expiresAt, runApprovalId: approval.approvalId,
     buttons: [{ ...button, kind: 'run' }] };
   let cancellation: Record<string, unknown> | undefined;
   let publishDisposition: 'unknown' | 'confirmed' | undefined;
@@ -245,6 +256,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
             ? [{ manifest: committedCheckpoint.manifest, source_cutoff: committedCheckpoint.manifest.cutoff,
               environment: config.environmentId }] : [];
         }
+        if (setup === 'prepare' && statement.includes('SELECT v2.run_checkpoint_owner')) return [{ allowed: true }];
+        if (setup === 'prepare' && statement.includes('FROM v2.run_checkpoints c LEFT JOIN v2.run_checkpoint_outbox')) return [];
         if (statement.startsWith('WITH binding AS (')) return checkpointSources();
         if (statement.includes('set_config(\'v2.checkpoint_goal\'') || statement === "SET LOCAL timezone = 'UTC'") return [];
         if (statement.includes('SELECT predecessor_request_id,successor_request_id')) {
@@ -440,6 +453,13 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           assert.deepEqual(parameters, [scopeKey(gogo), path.goalId]);
           return goals > 0 ? [{ body: goal }] : [];
         }
+        if (setup === 'prepare' && statement.includes('v2.goal_heads')) {
+          if (goals === 0) return [];
+          const cursor = published ? 2 : 1;
+          return [{ revision: cursor, sequence: cursor, workflow_sequence: cursor, scope_epoch: epoch, admission_open: false,
+            plan_id: published?.path.planId ?? null, workflow_phase: published ? 'awaiting_approval' : 'intake',
+            workflow_key: workflowRef.goal, workflow_lineage: workflowRef.lineage, workflow_token: createToken }];
+        }
         if (statement.includes('v2.goal_heads')) return noGoal
           || (missingCancelBinding === 'goal' && statement.includes('FOR UPDATE')) ? [] : [{ revision: terminalPhase ? 4 : sequence, sequence: terminalPhase ? 4 : sequence,
           scope_epoch: goalEpoch, plan_id: currentPlan.path.planId, admission_open: setup === 'ordered' && !authorizationFenced && !terminalPhase, workflow_sequence: terminalPhase ? 4 : workflowSequence,
@@ -527,6 +547,16 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     });
   t.mock.method(GoalIngress.prototype, 'submit', (_context: unknown, command: unknown) => {
     assert.notEqual(setup, 'retry', 'retry must bind the existing Goal');
+    if (setup === 'prepare') {
+      const parsed = CommandSchema.parse(command);
+      if (parsed.kind === 'publish_plan') {
+        currentPlan = published = parsed.plan;
+        return Promise.resolve({ event: { ...created, sequence: 2 } });
+      }
+      assert.equal(parsed.kind, 'create_goal');
+      goals++;
+      return Promise.resolve({ event: created });
+    }
     if (setup === 'review' || setup === 'run') {
       assert.ok(command && typeof command === 'object');
       assert.partialDeepStrictEqual(command, { kind: 'respond_owner_review', reviewId: setup === 'run' ? runDecision.reviewId : reviewId,
@@ -541,11 +571,27 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     } });
     throw create;
   });
-  if (setup === 'missing-acceptance') t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
+  if (setup === 'prepare' || setup === 'missing-acceptance') t.mock.method(ports.authority, 'resolvePlanDigests', () => Promise.resolve({
     effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest, budgetPolicyDigest: plan.budgetPolicyDigest,
-    review: { requirements: { acceptance: [], contracts: [] }, ownerQuestions: [],
+    review: { requirements: { acceptance: setup === 'prepare' ? [pilotProofAcceptance] : [], contracts: [] }, ownerQuestions: [],
       readEvidence: () => assert.fail('unexpected review readback') },
   }));
+  if (setup === 'prepare') {
+    t.mock.method(Commands.prototype, 'bindLegacyPilotRequest', () => Promise.resolve(created));
+    t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+    t.mock.method(Worker, 'create', () => Promise.resolve({ runUntil: <T>(work: () => Promise<T>) => work() }));
+    t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({
+      query: () => Promise.resolve({ ...workflowRef, reasoningQueue: 'pilot-reasoning', cursor: { sequence: 1, token: createToken },
+        phase: 'intake', wait: null, admission: false, reasoning: false, pausedFrom: null, fence: false, pending: null, wake: 0 }),
+    }));
+    t.mock.method(ports, 'planCandidate', (_context: TenantContext, { envelope }: Parameters<PilotDispatchPorts['planCandidate']>[1]) => {
+      const candidate = { ...plan, ...envelope.plan, tasks: [envelope.task],
+        planning: { ...plan.planning, checks: envelope.checks } };
+      return Promise.resolve({ plan: candidate, canonicalBytes: planBytes(candidate), digest: planDigest(candidate) });
+    });
+    t.mock.method(ports, 'validateCandidate', () => Promise.resolve());
+    t.mock.method(ports, 'attestPlan', () => Promise.resolve());
+  }
   t.mock.method(PolicyGate.prototype, 'checkIn', function (this: PolicyGate, ...args: Parameters<PolicyGate['checkIn']>) {
     return (args[2] as { operation?: string })?.operation === 'usage.append' ? checkIn.apply(this, args) : Promise.resolve();
   });
@@ -670,6 +716,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       return runPilotDispatch(deployment, host, ['renew', path.goalId, proofFile]);
     },
     prepare: (settings = dispatch) => runPilotDispatch({ ...deployment, dispatch: settings }, host, ['prepare']),
+    seedPublishedPlan: (existing: PlanVersion) => {
+      goals = 1;
+      currentPlan = published = existing;
+    },
+    publishedPlan: () => {
+      assert.ok(published);
+      return planBytes(published);
+    },
     bindLegacy: () => runPilotDispatch(deployment, host, ['prepare', '--bind-legacy']),
     mintSuccessor: (rootId: string, grantId: string) => {
       renewalSuccessors.set(rootId, [...renewalSuccessors.get(rootId) ?? [], { grantId, revision: 1, revokeEpoch: 0 }]);
@@ -746,6 +800,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       t.after(() => { remoteState = 'published'; });
     },
     observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
+    ownerRecovery(claims: PilotOwnerRecoveryClaims) {
+      const signature = sign(null, pilotOwnerRecoveryBytes(claims), ownerKey.privateKey).toString('base64url');
+      return runPilotOwnerRecovery({ ...deployment, dispatch: { ...dispatch, attempt } }, host, claims.action,
+        claims.path.goalId, { claims, signature });
+    },
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
@@ -754,6 +813,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
       ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),
     runDecision,
+    commitRunApproval() { sequence++; },
     async runCli() {
       const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
       const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
@@ -761,25 +821,38 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         sessionId: ownerContext.sessionId, expiresAt: runDecision.expiresAt };
       const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), ownerKey.privateKey).toString('base64url');
       const proofFile = await files.file('dispatch-owner.json', JSON.stringify({ claims, signature }));
+      const workerClaims = { ...claims, channel: 'worker', subject: worker, externalId: config.identities.worker.externalId,
+        sessionId: workerContext.sessionId };
+      const workerProof = await files.file('dispatch-worker.json', JSON.stringify({ claims: workerClaims,
+        signature: sign(null, Buffer.from(canonicalDigest(workerClaims), 'ascii'), files.workerKey.privateKey).toString('base64url'),
+      }));
       const { database, custody, inventory } = files.config;
       const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
-        identities: { ...deployment.identities, owner: { ...deployment.identities.owner, proofFile } } }));
+        identities: { owner: { ...deployment.identities.owner, proofFile },
+          worker: { ...deployment.identities.worker, proofFile: workerProof, publicKeyFile: files.config.identities.worker.publicKeyFile } } }));
       await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
-      t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(Object.assign(new EventEmitter(), {
-        release() {},
-        query(statement: string, args?: unknown[]) {
-          const member = { scope_id: scopeKey(gogo), actor_id: owner.actorId, principal_id: owner.principalId,
-            role: 'owner', epoch, active: true, purposes: ['command', 'owner-review'], privileges: ['command', 'goal_read'],
-            environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
-          const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
-            : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
-              pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
-            : statement.includes('v2.lock_open_gate(') ? [{ ready: true }]
-            : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
-            : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
-          return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
-        },
-      })));
+      t.mock.method(pg.Pool.prototype, 'connect', () => {
+        let actor = owner;
+        return Promise.resolve(Object.assign(new EventEmitter(), {
+          release() {},
+          query(statement: string, args?: unknown[]) {
+            if (statement.includes('v2.resolve_principal(')) actor = args?.[0] === 'worker' ? worker : owner;
+            if (statement.startsWith("SELECT set_config('v2.actor'")) actor = args?.[0] === worker.actorId ? worker : owner;
+            const member = { scope_id: scopeKey(gogo), actor_id: actor.actorId, principal_id: actor.principalId,
+              role: actor === worker ? 'service' : 'owner', epoch, active: true,
+              purposes: actor === worker ? ['command', 'execution', 'dispatch', 'jobs'] : ['command', 'owner-review'],
+              privileges: actor === worker ? ['command', 'dispatch', 'jobs'] : ['command', 'goal_read'],
+              environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
+            const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
+              : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
+                pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
+              : statement.includes('v2.lock_open_gate(') ? [{ ready: true }]
+              : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
+              : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
+            return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
+          },
+        }));
+      });
       return Object.assign((signature: string) => runPilotCli(
         ['run', file, runDecision.goalId, runDecision.reviewId, runDecision.planDigest, runDecision.expiresAt, signature],
         files.testPinPath), {

@@ -3054,7 +3054,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
         temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
       if (production) assert.equal(prepared.planDigest, critiquedDigest);
-      await files.file('prepared.json', JSON.stringify(prepared));
+      await writeFile(preparedFile, JSON.stringify(prepared), { mode: 0o600 });
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
       if (baseline) {

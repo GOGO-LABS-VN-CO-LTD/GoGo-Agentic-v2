@@ -83,20 +83,27 @@ export async function telegramReport(config: TelegramOnceConfig) {
       if (started.rowCount !== 1) throw new Error('telegram_report_claim_lost');
       return phase.data;
     });
-    const messageId = await broker.run(context, access, async sql => {
-      await authorize(sql);
-      try {
-        return await transactionIO(() => sendTopicReply(transport, sender.chatId, sender.topicId, `Goal ${phase}`));
-      } catch (error) {
-        if (!(error instanceof TelegramSendRejected)) throw new Error('telegram_report_send_unconfirmed');
-        await sql.query(`UPDATE v2.outbox SET telegram_send_started_at=NULL
-          WHERE (scope_id,goal_id,event_id,claimant_id,claim_token)=($1,$2,$3,$4,$5)
-            AND delivered_at IS NULL`, claimKey);
-        return null;
-      }
-    });
-    if (messageId === null) throw new TelegramSendRejected();
-    return { chatId: sender.chatId, topicId: sender.topicId, messageId };
+    const sendAttempt = new AbortController();
+    let transportStarted = false;
+    try {
+      const messageId = await broker.run(context, access, async sql => {
+        await authorize(sql);
+        return transactionIO(() => {
+          sendAttempt.signal.throwIfAborted();
+          transportStarted = true;
+          return sendTopicReply(transport, sender.chatId, sender.topicId, `Goal ${phase}`);
+        });
+      });
+      return { chatId: sender.chatId, topicId: sender.topicId, messageId };
+    } catch (error) {
+      // A disconnected broker may return while its authorization callback is still settling.
+      sendAttempt.abort();
+      if (transportStarted && !(error instanceof TelegramSendRejected)) throw new Error('telegram_report_send_unconfirmed');
+      await broker.run(context, access, sql => sql.query(`UPDATE v2.outbox SET telegram_send_started_at=NULL
+        WHERE (scope_id,goal_id,event_id,claimant_id,claim_token)=($1,$2,$3,$4,$5)
+          AND delivered_at IS NULL`, claimKey));
+      throw error;
+    }
   }, 'telegram-terminal');
 }
 

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { Client } from '@temporalio/client';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
@@ -18,7 +20,7 @@ import { Commands, claimNext } from '../../src/persistence/commands.ts';
 import type { Command } from '../../src/persistence/commands.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
-import { scopeKey } from '../../src/persistence/postgres.ts';
+import { migrations, scopeKey } from '../../src/persistence/postgres.ts';
 import type { Connection } from '../../src/persistence/postgres.ts';
 import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { LegacyCommandsFixture, LegacyGoalIngressFixture } from '../fixtures/legacy-ingress.ts';
@@ -279,6 +281,36 @@ void test('F-02 unbound CLI Goal terminal event remains claimable via events', a
   assert.deepEqual((await claim())?.event, event);
 });
 
+void test('F-02 upgrade after 0095 restores unbound pending terminal events', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`ATTACH ':memory:' AS v2;
+      CREATE TABLE v2.goals(scope_id, goal_id, body);
+      CREATE TABLE v2.telegram_bindings(scope_id, goal_id, environment_id, active);
+      CREATE TABLE v2.outbox(scope_id, goal_id, delivery_channel, delivered_at, telegram_send_started_at,
+        claimant_id, claim_token, claim_expires_at);
+      INSERT INTO v2.goals VALUES ('s','cli','{"environmentId":"dev"}'), ('s','bound','{"environmentId":"dev"}');
+      INSERT INTO v2.telegram_bindings VALUES ('s','cli','other',true), ('s','cli','dev',false), ('s','bound','dev',true);
+      INSERT INTO v2.outbox VALUES
+        ('s','cli','telegram-terminal',NULL,NULL,'worker','token',1),
+        ('s','bound','telegram-terminal',NULL,NULL,NULL,NULL,NULL),
+        ('s','cli','telegram-terminal',1,NULL,NULL,NULL,NULL),
+        ('s','cli','telegram-terminal',NULL,1,NULL,NULL,NULL),
+        ('s','cli','owner-review',NULL,NULL,NULL,NULL,NULL);`);
+    // Exercise the registered backfill DML offline against rows from the old routing rule.
+    for (const file of migrations.filter(name => name > '0095_telegram_terminal_receipt.sql' && name < '0098')) {
+      const sql = readFileSync(new URL('../../migrations/' + file, import.meta.url), 'utf8');
+      for (const [update] of sql.matchAll(/^UPDATE v2\.outbox\b[^;]+;/gmu)) db.exec(update);
+    }
+    assert.deepEqual(db.prepare('SELECT delivery_channel FROM v2.outbox ORDER BY rowid').all()
+      .map(row => row.delivery_channel), ['events', 'telegram-terminal', 'telegram-terminal', 'telegram-terminal', 'owner-review']);
+    assert.deepEqual(Object.values(db.prepare('SELECT claimant_id,claim_token,claim_expires_at FROM v2.outbox WHERE rowid=1').get() ?? {}),
+      [null, null, null]);
+  } finally {
+    db.close();
+  }
+});
+
 void test('F-03 Telegram accepts terminal send before ACK is lost', async () => {
   const event = { version: 1, path, eventId: 'cli-complete', commandId: 'cli-complete', correlationId: 'cli-complete',
     sequence: 4, scopeEpoch: epoch, kind: 'goal_phase', occurredAt: now, reference: evidence };
@@ -288,6 +320,7 @@ void test('F-03 Telegram accepts terminal send before ACK is lost', async () => 
   let sendStarted = false;
   let delivered = false;
   let rejected = false;
+  let failAuthorization = true;
   const connection: Connection = {
     release() {},
     query(statement, params) {
@@ -323,7 +356,8 @@ void test('F-03 Telegram accepts terminal send before ACK is lost', async () => 
     deployment: { ...fixtureDeployment, telegramProduct: gogo }, reportOwner: address,
     bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
     senderSessionId: replaySession(cli, path)(address).sessionId, pollOperator: { externalId: 'fixture', sessionId: 'fixture' },
-    authority: { verifyReviewTopic: () => Promise.resolve(true),
+    authority: { verifyReviewTopic: () => failAuthorization && sendStarted
+      ? Promise.reject(new Error('fixture_authority_unavailable')) : Promise.resolve(true),
       resolvePlanDigests: () => assert.fail('unexpected plan resolution'),
       resolveDecision: () => assert.fail('unexpected decision'),
       resolveReplan: () => assert.fail('unexpected replan'),
@@ -336,6 +370,10 @@ void test('F-03 Telegram accepts terminal send before ACK is lost', async () => 
     },
     grant: () => Promise.resolve(undefined),
   };
+  await assert.rejects(telegramReport(config), /fixture_authority_unavailable/);
+  assert.equal(sent, 0);
+  assert.equal(sendStarted, false);
+  failAuthorization = false;
   await assert.rejects(telegramReport(config), /fixture_lost_send_reply|telegram_report_send_unconfirmed/);
   const replay = await telegramReport(config);
   assert.equal(sent, 1);

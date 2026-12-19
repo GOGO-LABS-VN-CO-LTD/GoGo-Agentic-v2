@@ -153,7 +153,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   };
   const isCancelled = (context: TenantContext) => principals.transactions.run(context,
     { purpose: 'execution', action: 'read' }, cancellation.blocksMutation);
-  const inventory = new ExecutionInventory(deployment.inventoryRoot);
+  const inventory = new ExecutionInventory(deployment.inventoryRoot, deployment.ledgerPath);
   const stops = new InventoryStopAuthority(inventory);
   const store = new SavedWorkStore(deployment.artifactRoot, path.scope, registry, stops);
   const lifecycle = deployment.createLifecycle(inventory);

@@ -4,6 +4,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import type { BigIntStats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
+import { canonicalDigest } from '../../contracts/digests.ts';
 
 const fileIdentity = z.tuple([z.string(), z.string(), z.string()]);
 const provenance = z.strictObject({
@@ -35,6 +36,15 @@ function directoryIdentity(path: string) {
   requireCustody(stat.isDirectory() && Number(stat.uid) === process.getuid?.()
     && (stat.mode & 0o7777n) === 0o700n && realpathSync(path) === path && stat.birthtimeNs > 0n);
   return identity(stat);
+}
+
+function publishStateDigest(ledgerPath: string, directory: Provenance['directory']) {
+  return canonicalDigest({ ledgerPath, directory });
+}
+
+export function capturePublishStateDigest(ledgerPath: string) {
+  try { return publishStateDigest(ledgerPath, directoryIdentity(dirname(ledgerPath))); }
+  catch { return undefined; }
 }
 
 function privateFile(stat: BigIntStats) {
@@ -154,14 +164,13 @@ export function withPublishLedgerWrite<T>(ledgerPath: string, work: () => T): T 
   });
 }
 
-export function verifyPublishLedger(ledgerPath: string, stoppedAt: string, verifyExisting: () => boolean): boolean {
+export function verifyPublishLedger(ledgerPath: string, stateDigest: string | undefined, verifyExisting: () => boolean): boolean {
+  if (!stateDigest) return false;
   const directory = dirname(ledgerPath);
   try {
     return withLifecycleLock(directory, 0, () => {
       const record = readRecord(directory, ledgerPath);
-      // Evidence from a retired state cannot qualify against a newly provisioned directory.
-      const provisionedAt = Number(BigInt(record.directory[2]) / 1_000_000n);
-      if (record.ledger === null || Date.parse(stoppedAt) < provisionedAt) return false;
+      if (record.ledger === null || stateDigest !== publishStateDigest(ledgerPath, record.directory)) return false;
       const sidecars = ledgerSidecars(ledgerPath);
       const ledger = record.ledger;
       if (ledger === 'absent') {

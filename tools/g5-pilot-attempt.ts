@@ -161,8 +161,8 @@ export async function noPriorPublication(ledgerPath: string, write: ExecutionWri
   } catch { return false; }
 }
 
-function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string, stoppedAt: string) {
-  return verifyPublishLedger(ledgerPath, stoppedAt, () => {
+function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string, stateDigest: string | undefined) {
+  return verifyPublishLedger(ledgerPath, stateDigest, () => {
     const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
     try {
       ledger.exec('BEGIN');
@@ -336,7 +336,7 @@ async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string
   const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
   const publication = { version: 1, outcome: 'unprepared', action, attemptId, evidenceDigest,
     requestDigest: canonicalDigest(request) };
-  return { name, input, record, evidenceDigest, publication, stoppedAt: stop.recordedAt };
+  return { name, input, record, evidenceDigest, publication };
 }
 
 export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string, ledgerPath?: string) {
@@ -348,7 +348,7 @@ export async function snapshotStoppedClaim(manifestDirectory: string, inventoryR
     const manifest = await readManifest(manifestDirectory);
     return { ...await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot), requestDigest: canonicalDigest(manifest.request) };
   };
-  const { name, input, record, evidenceDigest, publication, stoppedAt, requestDigest } = await readSource().catch(async (error: unknown) => {
+  const { name, input, record, evidenceDigest, publication, requestDigest } = await readSource().catch(async (error: unknown) => {
     if (stateLedger) {
       await checkDirectory(state).catch((cause: unknown) => {
         throw new PilotBlocked('release_stopped_publication', { cause });
@@ -357,8 +357,8 @@ export async function snapshotStoppedClaim(manifestDirectory: string, inventoryR
     throw error;
   });
   if (publication) {
-    requirePilot(stateLedger && verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId, stoppedAt),
-      'release_stopped_publication');
+    requirePilot(stateLedger && verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId,
+      record.publishStateDigest), 'release_stopped_publication');
   }
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'g5-stopped-'));
   try {

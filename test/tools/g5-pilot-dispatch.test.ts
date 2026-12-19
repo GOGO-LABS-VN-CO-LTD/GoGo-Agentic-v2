@@ -37,7 +37,7 @@ import { PlanVersionSchema } from '../../src/contracts/domain.ts';
 import { pilotDispatchBinding } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotProofArgv } from '../../src/entry/g5-pilot-planning.ts';
 import { G5AttemptReviewSchema, G5ManifestSchema, G5WorkerProofSchema } from '../../src/entry/g5-attempt-contracts.ts';
-import { TrustedWorkspaceRegistry } from '../../src/execution/internal/worktrees.ts';
+import { createLinkedWorktree, TrustedWorkspaceRegistry, workspaceEntry } from '../../src/execution/internal/worktrees.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
@@ -52,6 +52,7 @@ import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStopped
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
+import { pilotDispatchWorkspacePaths, readDispatchProbeWorkspace } from '../integration/g5-pilot-dispatch.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
@@ -530,6 +531,11 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   if (prePublishDenial) provisionPublishState(workerRoot);
   else mkdirSync(workerRoot, { mode: 0o700 });
   t.after(() => rmSync(workerRoot, { recursive: true, force: true }));
+  const replacementRoot = workerRoot + '-replacement';
+  if (emptyDiff) {
+    provisionPublishState(replacementRoot);
+    t.after(() => rmSync(replacementRoot, { recursive: true, force: true }));
+  }
   const slots = new ProviderSlots(join(workerRoot, 'slots.sqlite'));
   t.after(() => slots.close());
   const fake = daemon();
@@ -780,7 +786,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
       return;
     }
 
-    await t.test('original existing ledger is required and publication conflicts remain fenced', () => {
+    await t.test('original existing ledger is required and publication conflicts remain fenced', async () => {
       withPublishLedgerWrite(ledgerPath, () => seedEmptyPublishLedger(ledgerPath));
       const valid = sourceSnapshot();
       assert.equal(valid.status, 0, valid.stderr);
@@ -794,6 +800,16 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
           ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
             .run(key, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
           rejectSnapshot();
+          if (key === action) {
+            for (const store of ['inventory', 'artifacts']) {
+              await fs.cp(join(workerRoot, store), join(replacementRoot, store), { recursive: true });
+            }
+            await assert.rejects(async () => {
+              const unexpected = await snapshotStoppedClaim(dirname(manifestFile), join(replacementRoot, 'inventory'),
+                join(replacementRoot, 'artifacts'), join(replacementRoot, 'publish.sqlite'));
+              await fs.rm(unexpected.directory, { recursive: true, force: true });
+            }, blocked('release_stopped_publication'));
+          }
           ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(key);
         }
         ledger.exec('CREATE TABLE g5_publish_conflicts (action_id TEXT PRIMARY KEY)');
@@ -894,6 +910,27 @@ void test('#499 an empty diff keeps a redacted diagnostic through execution repl
 
 void test('#502 an out-of-scope diff leaves the first-run ledger absent through stopped handoff',
   t => verifyBuilderUsage(t, 'outside-path'));
+
+void test('#502 recovery fixture keeps the linked worktree and child manifest under the executor tenant', async t => {
+  const hostRoot = await fs.mkdtemp(join(root, 'recovery-workspace-'));
+  t.after(() => fs.rm(hostRoot, { recursive: true, force: true }));
+  const { tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, true);
+  await fs.mkdir(tenantRoot, { mode: 0o700 });
+  const spec = workspaceEntry({ scope: path.scope, repository, ref: write.baseRef, tenantRoot, worktreeRoot,
+    credentialRef: dispatch.credentialRef, allowedPaths: [write.file] });
+  await t.test('links the worktree under the tenant', child => {
+    const binding = { version: 1 as const, path: { ...taskPath, executionRunId: 'fixture-recovery-probe' },
+      repositoryId: spec.repositoryId, canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: attempt.queueId,
+      credentialRef: spec.credentialRef, worktreeId: spec.worktreeId, sessionId: workerContext.sessionId,
+      leaseId: 'fixture-recovery-lease', leaseEpoch: attempt.leaseEpoch, allowedPathsDigest: spec.allowedPathsDigest };
+    const linked = createLinkedWorktree(repository, spec, binding);
+    child.after(() => { execFileSync('git', ['-C', repository, 'worktree', 'remove', '--force', linked]); });
+  });
+  await t.test('child resolves the written workspace manifest', async () => {
+    await fs.writeFile(workspaceFile, JSON.stringify(spec), { mode: 0o600 });
+    assert.deepEqual(await readDispatchProbeWorkspace(tenantRoot), spec);
+  });
+});
 
 void test('#383 Astra F-01 exports the verified execution base under the original plan digest', async t => {
   const pilot = fixture(t, 'ordered');

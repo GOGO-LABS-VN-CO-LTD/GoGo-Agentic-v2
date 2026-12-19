@@ -639,7 +639,9 @@ Khi attempt trả `blocked/execution_failed`, `blocked/publish_diff_denied` ho�
 ledger writer thoát. Giữ trạng thái quiesce đến khi hoàn tất bàn giao và
 Owner release. Chạy dưới `gogo-exec` với manifest và request nhận trong bước
 handover. Với hai denial trước publish, snapshot chỉ chấp nhận state riêng
-mode 0700 có bản ghi vòng đời hợp lệ. Ledger có thể vắng nếu bản ghi còn
+mode 0700 có bản ghi vòng đời hợp lệ và khớp identity đã lưu trong inventory
+trước khi launch attempt. Inventory cũ thiếu identity này không cấp được
+publication proof. Ledger có thể vắng nếu bản ghi còn
 xác nhận chưa từng tạo. Khi ledger đã tạo, snapshot đọc ledger gốc mode
 0600 theo đúng publication key.
 

@@ -189,6 +189,15 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
   });
 }
 
+export function pilotDispatchWorkspacePaths(hostRoot: string, prePublishRelease: boolean) {
+  const tenantRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
+  return { tenantRoot, worktreeRoot: join(tenantRoot, 'work', 'worktrees'), workspaceFile: join(tenantRoot, 'workspace.json') };
+}
+
+export async function readDispatchProbeWorkspace(tenantRoot: string) {
+  return WorkspaceManifestEntrySchema.parse(await readJson(join(tenantRoot, 'workspace.json')));
+}
+
 export async function setupChild(path: string) {
   const fixture = fixtureFiles.parse(await readJson(path));
   const config = await readJson(process.env.G5_TEST_DISPATCH_CONFIG ?? fixture.configPath) as PilotConfig;
@@ -198,7 +207,7 @@ export async function setupChild(path: string) {
     const { readPilotSecret, verifiedIdentity } = await import('../../tools/g5-pilot.ts');
     const prepared = receipt.parse(await readJson(fixture.preparedFile));
     const request = ExecutionRequestSchema.parse(await readJson(requestPath));
-    const view = WorkspaceManifestEntrySchema.parse(await readJson(join(config.dispatch!.tenantRoot, 'workspace.json')));
+    const view = await readDispatchProbeWorkspace(config.dispatch!.tenantRoot);
     const pool = postgresPool(fixture.appDsn, 1, { allowExitOnIdle: true });
     process.once('beforeExit', () => { void pool.end(); });
     const journal = new FileDenialJournal(config.custody.directory, config.custody.witness,
@@ -1283,10 +1292,9 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     } finally { await conn.close(); }
 
     const hostRoot = await realpath(files.directory);
-    const tenantRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
+    const { tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, prePublishRelease);
     if (prePublishRelease) provisionPublishState(tenantRoot);
     const repository = join(tenantRoot, 'repository');
-    const worktreeRoot = join(hostRoot, 'work', 'worktrees');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
     for (const dir of [repository, worktreeRoot, handoff, join(tenantRoot, 'inventory'), join(tenantRoot, 'artifacts'),
       join(tenantRoot, 'notices'), join(tenantRoot, 'credentials'), join(hostRoot, '.codex')]) {
@@ -3908,7 +3916,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: isolation.queueId, credentialRef: spec.credentialRef,
         worktreeId: spec.worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
         allowedPathsDigest: spec.allowedPathsDigest });
-      await files.file('workspace.json', JSON.stringify(spec));
+      await writeFile(workspaceFile, JSON.stringify(spec), { mode: 0o600 });
       const requestFile = await files.file('execution-request.json', JSON.stringify(request));
       const awaitClaim = (attempt = requestId) => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch), attempt);
       let latestAttempt = requestId;

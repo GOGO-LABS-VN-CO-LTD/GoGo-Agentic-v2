@@ -23,7 +23,8 @@ import { STATE_QUERY, WORKFLOW_TYPE } from '../../src/temporal/workflows/protoco
 import { pilotPlanPath } from '../../tools/g5-pilot-dispatch.ts';
 import { closePreplanGoal } from '../../tools/g5-pilot-preplan-close.ts';
 import { evidence } from '../contracts/fixtures.ts';
-import { assertCrashSignal } from '../integration/g5-preplan-close.ts';
+import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
+import { assertCrashSignal, interruptAtCloseMarker } from '../integration/g5-preplan-close.ts';
 import { goalFor, ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { config, root } from './g5-pilot-dispatch-fixture.ts';
 
@@ -37,6 +38,18 @@ void test('#450 crash barrier checks the actual execFile termination signal', as
       return true;
     });
   }
+});
+
+void test('#509/450 interrupt preserves a child exit before the close marker', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'g5-close-exit-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const fault = closeExitProbe(t, 71, 'S509_PREMARKER');
+  const child = promisify(execFile)(process.execPath, ['--import', 'tsx', ...fault.preload,
+    'test/integration/g5-pilot-cli.ts', 'fixture-pin', 'close-preplan-goal', '/dev/null', 'pilot-goal', '/dev/null'],
+  { signal: t.signal });
+  fault.observe(child.child);
+  await fault.rejects(interruptAtCloseMarker(t.signal, join(directory, 'reached'), child,
+    () => assert.fail('verify ran before the marker')));
 });
 
 void test('#450 close-preplan-goal reaches pilot config validation', () => {

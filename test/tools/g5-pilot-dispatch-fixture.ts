@@ -490,9 +490,16 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
           return [{ busy: competingClaim }];
         }
         if (statement.includes('SELECT 1 FROM v2.scheduler_claims')) {
-          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, path.planId, taskPath.taskId,
-            approval.planDigest, epoch, approval.approvalId, saved?.request_id]);
+          assert.deepEqual(parameters, [scopeKey(gogo), path.goalId, currentPlan.path.planId, saved?.task_id ?? taskPath.taskId,
+            currentApproval.planDigest, currentApproval.scopeEpoch, currentApproval.approvalId, saved?.request_id]);
           return saved && missingCancelBinding !== 'claim' ? [saved] : [];
+        }
+        if (statement.startsWith('SELECT plan_id FROM v2.scheduler_claims')) {
+          return saved && saved.request_id === parameters?.[2] && saved.plan_digest === parameters?.[3]
+            && saved.scope_epoch === parameters?.[4] ? [saved] : [];
+        }
+        if (statement.startsWith('SELECT task_id FROM v2.scheduler_claims')) {
+          return saved && saved.request_id === parameters?.[3] && saved.plan_id === parameters?.[2] ? [saved] : [];
         }
         if (statement.includes('FROM v2.scheduler_claims')) return saved?.request_id === parameters?.[1] && saved ? [saved] : [];
         if (statement.includes('FROM v2.task_fences')) return [];
@@ -670,17 +677,20 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       return runPilotDispatch(deployment, verificationHost, [verb, path.goalId, file]);
     },
     verifyBase: (revision: string, marked = true) => { verifiedRevision = revision; verifiedRevisionMarked = marked; },
-    setSuccessor: (selected: PlanVersion, pinned: PlanVersion, requestId: string) => {
+    setSuccessor: (selected: PlanVersion, pinned: PlanVersion, requestId?: string) => {
       currentPlan = selected;
       goalEpoch = selected.scopeEpoch;
       fixtureSuccessorPlan = target => target.planId === pinned.path.planId ? pinned : undefined;
       t.after(() => { fixtureSuccessorPlan = undefined; });
       currentApproval = { ...currentApproval, path: selected.path, planDigest: planDigest(selected),
         planRevision: selected.revision, scopeEpoch: selected.scopeEpoch };
-      saved = { goal_id: selected.path.goalId, plan_id: selected.path.planId, task_id: selected.tasks[0]!.path.taskId,
+      saved = requestId === undefined ? undefined : { goal_id: selected.path.goalId, plan_id: selected.path.planId, task_id: selected.tasks[0]!.path.taskId,
         plan_digest: currentApproval.planDigest, scope_epoch: selected.scopeEpoch, approval_id: currentApproval.approvalId,
         request_id: requestId, disposition: 'active', unexpired: false };
     },
+    successorCommand: (verb: 'await-claim' | 'export' | 'attest' | 'reconcile', selected: PlanVersion, requestId: string, ...args: string[]) =>
+      runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+        [verb, path.goalId, planDigest(selected), String(selected.scopeEpoch), requestId, ...args]),
     moveGoalEpoch: () => { goalEpoch++; },
     resumeSuccessor: (selected: PlanVersion, requestId: string, checkpoint: string) =>
       runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,

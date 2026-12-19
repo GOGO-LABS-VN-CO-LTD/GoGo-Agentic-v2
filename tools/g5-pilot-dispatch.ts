@@ -89,13 +89,13 @@ export async function assertPilotBuilderBudget(sql: Sql, path: PlanPath, rootWin
   }
 }
 
-function proofFilePrompt(runId: string) {
+function proofFilePrompt(runId: string, file: string) {
   const literal = "'" + runId.replaceAll("'", "'\\''") + "'";
   return [
     'Run these commands in the workspace:',
-    `printf '%s\\n' ${literal} > g5-proof.txt`,
-    `printf '%s\\n' ${literal} | cmp -s - g5-proof.txt`,
-    'Only modify g5-proof.txt. Leave the file uncommitted. Do not run git add or git commit.',
+    `printf '%s\\n' ${literal} > ${file}`,
+    `printf '%s\\n' ${literal} | cmp -s - ${file}`,
+    `Only modify ${file}. Leave the file uncommitted. Do not run git add or git commit.`,
   ].join('\n');
 }
 
@@ -936,7 +936,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         workspace: { ...workspace, baseOid: write.baseSha },
         subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
         queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
-        prompt: proofFilePrompt(settings.runId),
+        prompt: proofFilePrompt(settings.runId, write.file),
       });
     };
     if (handover) {
@@ -977,7 +977,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       if (readback) {
         const priorPrompt = 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to '
           + write.file + '. Do not modify other files.';
-        if (previous.prompt === priorPrompt) expected.prompt = priorPrompt;
+        if (previous.prompt === priorPrompt || previous.prompt === proofFilePrompt(settings.runId, defaultWrite.file)) {
+          expected.prompt = previous.prompt;
+        }
       }
       requirePilot(canonicalDigest(previous) === canonicalDigest(expected), 'attempt_manifest_binding');
       if (readback) {

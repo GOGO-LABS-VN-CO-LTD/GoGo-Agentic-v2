@@ -32,10 +32,10 @@ import { pilotProofArgv } from '../../src/entry/g5-pilot-planning.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
-import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
+import { EvidenceRefSchema, SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../../src/contracts/scope.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
-import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
+import { PublishReceiptSchema, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -60,7 +60,7 @@ import { taskInputDigest } from '../../src/planning/replan.ts';
 import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
 import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
-import { isolationFor, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
+import { snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, loadRouteRegistry, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import type { PilotIdentity } from '../../tools/g5-pilot-dispatch.ts';
@@ -282,6 +282,9 @@ export async function setupChild(path: string) {
     validateCandidate: () => Promise.resolve(),
   } satisfies Pick<PilotDispatchPorts, 'grant' | 'intake' | 'authority' | 'planCandidate' | 'validateCandidate'>;
   if (process.env.G5_TEST_PRODUCTION_DISPATCH === '1') {
+    if (process.env.G5_GITHUB_READ_TOKEN_FILE && process.env.G5_TEST_EFFECTS) {
+      await import('./fixtures/g5-admission-readback.ts');
+    }
     const pilot = await pilotPlannerModuleAvailable() ? await import('../../src/entry/g5-pilot-planning.ts') : undefined;
     const requirements = { acceptance: pilot ? [pilot.pilotProofAcceptance] : [], contracts: [] };
     function collected(ref: Collected['ref'], artifact?: ReturnType<NonNullable<typeof pilot>['pilotBriefEvidence']>): Collected {
@@ -1725,10 +1728,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
 
       const saveHostFile = async (name: string, content: string | Buffer) => realpath(await files.file(name, content));
-      async function executionHost(worktree: string, exportedRequest: string, manifestFile: string, proofFile: string) {
+      async function executionHost(worktree: string, exportedRequest: string, manifestFile: string, proofFile: string,
+        effects = join(hostRoot, 'effects.json')) {
         await saveHostFile('.codex/auth.json', '{"fixture":"codex-auth"}');
         const installation = fixtureInstallation();
-        const effects = join(hostRoot, 'effects.json');
         return { G5_TEST_ROOT: hostRoot, G5_TEST_TREE: worktree, G5_TEST_EFFECTS: effects, G5_TEST_REQUEST: exportedRequest,
           ...(!revisionCase && { G5_TEST_VERIFICATION_DB_FILE: config.database.bootstrap,
             G5_TEST_VERIFICATION_CREDENTIALS: await saveHostFile('fixture-verification.json', JSON.stringify({
@@ -3794,43 +3797,149 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         await assert.rejects(cli('export', ...claimArgs(parent, 'revision-parent-b')), /pilot_queue_binding/u);
         const { approvalId: freshApproval } = await reviewAndApprove(applied);
         assert.notEqual(freshApproval, parentApproval.approvalId);
-        const nextClaim = await cli('await-claim', ...claimArgs(applied, 'revision-successor-b'));
-        assert.partialDeepStrictEqual(nextClaim, { path: { taskId: 'proof-b' }, approvalId: freshApproval });
-        await assert.rejects(cli('await-claim', ...claimArgs(applied, 'revision-successor-c')), /scheduler_claim/u);
-        const exported = z.object({ manifestFile: z.string() }).parse(await cli('export', ...claimArgs(applied, 'revision-successor-b')));
-        const manifest = G5ManifestSchema.parse(await readJson(exported.manifestFile));
-        assert.equal(manifest.request.write?.file, 'g5-proof-b-revised.txt');
-        const { request } = manifest;
-        const requestDigest = canonicalDigest(request);
-        const action = canonicalDigest({ requestDigest, file: request.write?.file });
-        const receiptDigest = canonicalDigest({ run: request.path, result: 'pass' });
-        const readbackDigest = canonicalDigest({ action, receiptDigest });
-        const bReceipt = { evidenceId: request.attemptId, revision: 1, digest: receiptDigest };
-        const completion = { environment: config.environmentId, request: requestDigest, attempt: request.attemptId,
-          action, receipt: receiptDigest, readback: readbackDigest };
-        // Install the B completion readback at the execution boundary to check C's scheduler dependency.
-        await withConnection(admin, sql => transaction(sql, async tx => {
-          await tx.query(`INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body,exit_receipt)
-            VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...runKeys, applied.path.planId, request.path.taskId, request.path.executionRunId,
-            { ...sample.execution, path: request.path, planDigest: request.planDigest, scopeEpoch: request.scopeEpoch,
-              leaseEpoch: request.leaseEpoch, state: 'succeeded', sessionId: request.sessionId, isolation: isolationFor(manifest) }, bReceipt]);
-          // The claim binds its lease by foreign key. Export alone records no lease, so store the released one.
-          const bLease = { ...sample.lease, path: request.path, leaseId: request.leaseId, worktreeId: request.worktreeId,
-            epoch: request.leaseEpoch, scopeEpoch: request.scopeEpoch, state: 'released',
-            expiresAt: new Date(Date.now() + 300_000).toISOString() };
-          await tx.query(`INSERT INTO v2.leases (scope_id,goal_id,plan_id,task_id,run_id,worktree_id,lease_id,epoch,scope_epoch,state,expires_at,body)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-          [...runKeys, applied.path.planId, request.path.taskId, request.path.executionRunId, bLease.worktreeId, bLease.leaseId,
-            bLease.epoch, bLease.scopeEpoch, bLease.state, bLease.expiresAt, bLease]);
-          assert.equal((await tx.query(`UPDATE v2.scheduler_claims SET disposition='succeeded',run_id=$3,attempt_id=$4,session_id=$5,
-            lease_id=$6,lease_epoch=$7,worktree_id=$8,request_digest=$9,verified_stop_digest=$10,completion=$11
-            WHERE (scope_id,request_id)=($1,$2)`, [key, request.claimRequestId, request.path.executionRunId, request.attemptId,
-            request.sessionId, request.leaseId, request.leaseEpoch, request.worktreeId, requestDigest, receiptDigest, completion])).rowCount, 1);
-          await tx.query(`INSERT INTO v2.g5_readback_attestations VALUES (1,$1,$2,$3,$4,$5,$6,$7,$8)`,
-            [config.environmentId, key, request.claimRequestId, requestDigest, request.attemptId, action, receiptDigest, readbackDigest]);
+        const aArgs = claimArgs(applied, 'revision-successor-b');
+        const bArgs = claimArgs(applied, 'revision-successor-c');
+        const successorKeys = [...runKeys, applied.path.planId];
+        assert.deepEqual(applied.tasks.find(task => task.path.taskId === 'proof-c')?.dependencies, ['proof-b']);
+        const expectedClaim = (taskId: string, requestId: string) => ({
+          path: { ...applied.path, taskId }, planDigest: planDigest(applied), scopeEpoch: applied.scopeEpoch,
+          approvalId: freshApproval, requestId, admitted: true,
+        });
+        assert.deepEqual(await cli('await-claim', ...aArgs), expectedClaim('proof-b', aArgs[3]!));
+        const bLeases = async () => (await query(`SELECT lease_id,run_id,epoch::int,state FROM v2.leases
+          WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,'proof-c')`, successorKeys)).rows;
+        const bClaims = async () => (await query(`SELECT request_id,plan_digest,scope_epoch::int,approval_id,disposition,run_id,lease_id
+          FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id,task_id)=($1,$2,$3,'proof-c')`, successorKeys)).rows;
+        const denyB = async (stage: string) => {
+          await assert.rejects(cli('await-claim', ...bArgs), /BLOCKED scheduler_claim/u);
+          const [claims, leases] = await Promise.all([bClaims(), bLeases()]);
+          assert.deepEqual(claims, []);
+          assert.deepEqual(leases, []);
+          return { stage, ...expectedClaim('proof-c', bArgs[3]!), reason: 'scheduler_claim',
+            claims: claims.length, leases: leases.length, admitted: false };
+        };
+        const beforePublish = await denyB('before_publish');
+
+        const exportTask = async (args: string[], call = cli) => {
+          const exported = z.object({ manifestFile: z.string(), requestFile: z.string(), worktree: z.string() })
+            .parse(await call('export', ...args));
+          return { ...exported, manifest: G5ManifestSchema.parse(await readJson(exported.manifestFile)) };
+        };
+        const attestTask = async (args: string[], exported: Awaited<ReturnType<typeof exportTask>>, effects: string, call = cli) => {
+          const { request } = exported.manifest;
+          const reviewFile = join(handoff, request.attemptId + '-review.json');
+          const expiry = new Date(Date.now() + 540_000).toISOString();
+          await call('attest-export', ...args, expiry, '--out', reviewFile);
+          const { claims } = G5AttemptReviewSchema.parse(await readJson(reviewFile));
+          const response = await files.file('g5-attestation-handoff/' + request.attemptId + '-signature.json', JSON.stringify({
+            claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url'),
+          }));
+          await call('attest-import', ...args, '--in', response);
+          const { proofFile } = z.object({ proofFile: z.string() }).parse(await call('attest', ...args, expiry));
+          const hostEnv = await executionHost(exported.worktree, exported.requestFile, exported.manifestFile, proofFile, effects);
+          const run = (overrides: NodeJS.ProcessEnv = {}) => exec(process.execPath, ['--import', 'tsx',
+            '--import', './test/integration/fixtures/g5-preload-driver.ts',
+            '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', exported.requestFile],
+          { env: { ...process.env, ...hostEnv, ...overrides }, signal: t.signal });
+          return { hostEnv, run };
+        };
+        const a = await exportTask(aArgs);
+        const { request, prompt } = a.manifest;
+        const file = 'g5-proof-b-revised.txt';
+        assert.equal(request.write?.file, file);
+        const [, writeCommand, compareCommand, onlyModify] = prompt.split('\n');
+        assert.deepEqual([writeCommand, compareCommand, onlyModify], [
+          `printf '%s\\n' '${runId}' > ${file}`,
+          `printf '%s\\n' '${runId}' | cmp -s - ${file}`,
+          `Only modify ${file}. Leave the file uncommitted. Do not run git add or git commit.`,
+        ]);
+        const aExecution = await attestTask(aArgs, a, join(hostRoot, 'successor-a-effects.json'));
+        const verificationCredentials = await saveHostFile('fixture-verification.json', JSON.stringify({
+          dsn: await dsn(config.database.verification!),
+          privateKey: files.ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+          policyVersion: config.rolePolicy.policyId,
         }));
-        assert.partialDeepStrictEqual(await cli('await-claim', ...claimArgs(applied, 'revision-successor-c')),
-          { path: { taskId: 'proof-c' }, approvalId: freshApproval });
+        const published = PublishReceiptSchema.parse(JSON.parse((await aExecution.run({
+          G5_TEST_VERIFICATION_DB_FILE: config.database.bootstrap,
+          G5_TEST_VERIFICATION_CREDENTIALS: verificationCredentials,
+        })).stdout));
+        assert.partialDeepStrictEqual(await readJson(aExecution.hostEnv.G5_TEST_EFFECTS), { launches: 1, pushes: 1, pulls: 1 });
+        assert.partialDeepStrictEqual(await cli('receipt', ...aArgs), { published, preparedSha: published.sha });
+        const requestDigest = canonicalDigest(request);
+        const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+        const ref = 'refs/heads/g5/' + action;
+        const receiptDigest = canonicalDigest(published);
+        const content = execFileSync('git', ['-C', a.worktree, 'show', published.sha + ':' + file], { encoding: 'utf8' });
+        assert.equal(content, runId + '\n');
+        const { number, url, sha } = published;
+        const readbackDigest = canonicalDigest({ target: pilotTarget, ref, file, baseRef: request.write.baseRef,
+          remote: { refSha: sha, pulls: [{ number, url, sha }], parents: [baseSha], content } });
+        const attestations = async () => (await query(`SELECT * FROM v2.g5_readback_attestations
+          WHERE (scope_id,request_id)=($1,$2)`, [key, request.claimRequestId])).rows;
+        const aCompletion = async () => (await query(`SELECT c.disposition,c.completion,e.body->>'state' AS state,e.exit_receipt
+          FROM v2.scheduler_claims c JOIN v2.executions e USING (scope_id,goal_id,plan_id,task_id,run_id)
+          WHERE (c.scope_id,c.goal_id,c.plan_id,c.request_id)=($1,$2,$3,$4)`, [...successorKeys, request.claimRequestId])).rows;
+        assert.deepEqual(await aCompletion(), [{ disposition: 'leased', completion: null, state: 'running', exit_receipt: null }]);
+        assert.deepEqual(await attestations(), []);
+        const beforeReconcile = await denyB('published_before_reconcile');
+
+        const readTokenClaims = { ...fixtureInstallation().claims, permissions: { contents: 'read', pull_requests: 'read' } };
+        const tokenFile = await saveHostFile('read-token.json', JSON.stringify({ token: fixtureToken, receipt: {
+          claims: readTokenClaims,
+          signature: sign(null, Buffer.from(canonicalDigest(readTokenClaims), 'ascii'), files.ownerKey.privateKey).toString('base64url'),
+        } }));
+        const reconcile = () => invoke([], { ...aExecution.hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile }, 'reconcile', ...aArgs);
+        const reconciled = await reconcile();
+        assert.partialDeepStrictEqual(reconciled, { published, preparedSha: published.sha, ref });
+        const attestation = { proof_version: 1, environment_id: config.environmentId, scope_id: key,
+          request_id: request.claimRequestId, request_digest: requestDigest, attempt_id: request.attemptId,
+          action_id: action, receipt_digest: receiptDigest, readback_digest: readbackDigest };
+        assert.deepEqual(await attestations(), [attestation]);
+        const completion = await aCompletion();
+        const exitReceipt = EvidenceRefSchema.parse(completion[0]?.exit_receipt);
+        assert.equal(exitReceipt.digest, receiptDigest);
+        assert.deepEqual(completion, [{ disposition: 'succeeded', state: 'succeeded',
+          completion: { environment: config.environmentId, request: requestDigest, attempt: request.attemptId,
+            action, receipt: receiptDigest, readback: readbackDigest },
+          exit_receipt: exitReceipt }]);
+
+        const bClaim = expectedClaim('proof-c', bArgs[3]!);
+        assert.deepEqual(await cli('await-claim', ...bArgs), bClaim);
+        // Both tasks use the same repository ref. The next host lease must advance its epoch.
+        const leaseEpoch = request.leaseEpoch + 1;
+        const bConfig = await files.file('successor-b-config.json', JSON.stringify({
+          ...config, dispatch: { ...settings, attempt: { ...attempt, leaseEpoch } },
+        }));
+        const bCli = (verb: string, ...args: string[]) => invoke([], { G5_TEST_DISPATCH_CONFIG: bConfig }, verb, ...args);
+        const bTask = await exportTask(bArgs, bCli);
+        const bRequest = bTask.manifest.request;
+        assert.partialDeepStrictEqual(bRequest, { path: bClaim.path, planDigest: bClaim.planDigest,
+          scopeEpoch: bClaim.scopeEpoch, approvalId: bClaim.approvalId, claimRequestId: bClaim.requestId,
+          worktreeId: request.worktreeId, leaseEpoch });
+        assert.deepEqual(await reconcile(), reconciled);
+        assert.deepEqual(await cli('await-claim', ...bArgs), bClaim);
+        assert.deepEqual(await bLeases(), [], 'claim and export must not create a lease');
+        const bExecution = await attestTask(bArgs, bTask, join(hostRoot, 'successor-b-effects.json'), bCli);
+        const leaseMarker = join(hostRoot, 'successor-b-at-launch');
+        await assert.rejects(bExecution.run({ G5_TEST_STOP_AFTER_LEASE: leaseMarker }), (error: { code?: number; stdout?: string }) => {
+          assert.equal(error.code, 1);
+          assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_entry_failed' });
+          return true;
+        });
+        await access(leaseMarker);
+        assert.partialDeepStrictEqual(await readJson(bExecution.hostEnv.G5_TEST_EFFECTS), { launches: 0, pushes: 0, pulls: 0 });
+        const leases = [{ lease_id: bRequest.leaseId, run_id: bRequest.path.executionRunId, epoch: bRequest.leaseEpoch, state: 'held' }];
+        const leasedClaims = [{ request_id: bClaim.requestId, plan_digest: bClaim.planDigest, scope_epoch: bClaim.scopeEpoch,
+          approval_id: bClaim.approvalId, disposition: 'leased', run_id: bRequest.path.executionRunId, lease_id: bRequest.leaseId }];
+        assert.deepEqual(await bLeases(), leases);
+        assert.deepEqual(await bClaims(), leasedClaims);
+        assert.deepEqual(await reconcile(), reconciled);
+        // The scheduler only replays a claim before its lease. Once leased, the same request must be refused.
+        await assert.rejects(cli('await-claim', ...bArgs), /BLOCKED scheduler_claim/u);
+        assert.deepEqual(await bClaims(), leasedClaims);
+        assert.deepEqual(await bLeases(), leases);
+        assert.deepEqual(await attestations(), [attestation]);
+        assert.deepEqual(await aCompletion(), completion);
         assert.deepEqual((await query(`SELECT task_id FROM v2.scheduler_claims WHERE (scope_id,goal_id,plan_id)=($1,$2,$3)`,
           [...runKeys, applied.path.planId])).rows.map(row => row.task_id).sort(), ['proof-b', 'proof-c']);
         assert.deepEqual((await query(`SELECT exit_receipt FROM v2.executions WHERE (scope_id,goal_id,task_id)=($1,$2,'g5-proof')`,
@@ -3838,7 +3947,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const records = (await usage()).map(({ body }) => UsageLedgerRecordSchema.parse(body));
         const successorRecords = records.filter(({ invocation }) =>
           invocation.work.kind === 'planning' && invocation.work.planningWorkId === applied.path.planId);
-        assert.deepEqual(records.filter(record => !successorRecords.includes(record)), priorUsage.map(({ body }) => body));
+        const builderRecords = records.filter(({ invocation }) => invocation.invocationId === request.invocationId);
+        assert.deepEqual(builderRecords.map(record => record.kind).sort(), ['reservation', 'settlement']);
+        for (const { invocation } of builderRecords) {
+          assert.partialDeepStrictEqual(invocation, { agentRole: 'builder', phase: 'execute',
+            work: { kind: 'execution', run: request.path, deliveryAttemptId: request.attemptId } });
+        }
+        assert.deepEqual(records.filter(record => !successorRecords.includes(record) && !builderRecords.includes(record)),
+          priorUsage.map(({ body }) => body));
         const charges = successorRecords.filter(record => record.kind === 'settlement');
         const reservations = successorRecords.filter(record => record.kind === 'reservation');
         assert.equal(charges.length, 4);
@@ -3853,6 +3969,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const after = await history();
         assert.equal(after.runId, baseline.runId);
         assert.ok(after.events.length > baseline.events.length);
+        t.diagnostic(JSON.stringify({ case: '#383', sha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+          logicalRunId, temporalRunId: after.runId, a: { receipt: published, exitReceipt, attestation },
+          b: { denials: [beforePublish, beforeReconcile], claim: leasedClaims[0], lease: leases[0] } }));
         return;
       }
       if (production) {

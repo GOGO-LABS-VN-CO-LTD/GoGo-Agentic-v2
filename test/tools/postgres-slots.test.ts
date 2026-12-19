@@ -59,6 +59,7 @@ const publicationCases = [
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-push',
   '#288 G5 publication via worker entry and Owner CLI: two-workers',
 ];
+const p09Case = '#507 P09 builder usage and terminal Owner report survive replay';
 const reconciliationCases = [
   ...telegramBindingCases,
   '#289 G5 attempt cancellation via Owner CLI and worker entry: before_launch',
@@ -123,7 +124,7 @@ void test('#480 CI matrix publishes the four PostgreSQL admission shards', () =>
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 13], ['c', 5]] as const;
+  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 10], ['b-recovery', 13], ['c', 5]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
@@ -158,7 +159,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
 
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 11, publicationCases],
-    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 9, reconciliationCases],
+    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 10, [...reconciliationCases, p09Case]],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 13, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
   ] as const) {
@@ -262,7 +263,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
   const requiredBySlot = {
     'a-entry': authorityCases['a-entry'],
     'b-publication': authorityCases['b-publication'],
-    'b-publication-reconcile': telegramBindingCases,
+    'b-publication-reconcile': [p09Case, ...telegramBindingCases],
     'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase],
   };
   assert.deepEqual(policy.roster.filter(gate => gate.kind === 'tap' && gate.slot.startsWith('integration-postgres-') && gate.requiredCases)

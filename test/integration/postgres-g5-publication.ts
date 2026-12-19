@@ -26,6 +26,13 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     await t.test('#384 G5 lost PR acknowledgement reconciles the original attempt',
       { skip: !optedIn, timeout: 240_000 }, t => g5PilotDispatchCase(t, false, false, undefined, 'lost-pull-ack'));
   }
+  if (group === 'reconcile') {
+    await t.test('#507 P09 builder usage and terminal Owner report survive replay',
+      { skip: !optedIn, timeout: 240_000 }, async child => {
+        const { g5P09TerminalReportCase } = await import('./g5-p09-terminal-report.ts');
+        await g5P09TerminalReportCase(child);
+      });
+  }
   if (group !== 'reconcile') {
     await t.test('#415/A-03 publication requires a bound publisher',
       { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'expired', 'A-03'));

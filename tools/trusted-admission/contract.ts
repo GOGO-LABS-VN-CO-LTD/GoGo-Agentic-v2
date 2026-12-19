@@ -87,6 +87,8 @@ const cancellationCases = ['before_launch', 'running', 'probe_lost', 'publish_di
   .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`);
 const publicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
   .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`);
+const p09TerminalReportCase = '#507 P09 builder usage and terminal Owner report survive replay';
+
 const caseLabels = {
   'integration-postgres-a-entry': [
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
@@ -114,6 +116,7 @@ const caseLabels = {
     ...cancellationCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
+    p09TerminalReportCase,
   ],
   'integration-postgres-b-recovery': [
     '#415/A-02 Owner quarantine resolution requires trusted proof',
@@ -166,7 +169,7 @@ const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts', 'postgres-persistence-fixture.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
-  'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
+  'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts', 'g5-p09-terminal-report.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
@@ -227,7 +230,7 @@ export const guestFailureSchema = guestFailure.extend({
       return (file === undefined || file === unknownEvidence || file === 'postgres.test.ts') &&
         protectedCaseLabel('integration-postgres-a-entry', name) === name;
     }
-    return slot === 'integration-postgres-b-publication' &&
+    return slot === 'integration-postgres-b-publication' && name !== p09TerminalReportCase &&
       (file === undefined || protectedFileLabel(slot, file) === file) &&
       protectedCaseLabel('integration-postgres-b-publication-reconcile', name) === name;
   }),

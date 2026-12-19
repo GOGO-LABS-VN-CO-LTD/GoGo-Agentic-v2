@@ -87,8 +87,9 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:publication:reconcile',
     title: 'PostgreSQL G5 publication reconciliation',
-    minimum: 9,
+    minimum: 10,
     requiredCases: [
+      '#507 P09 builder usage and terminal Owner report survive replay',
       '#351 G5 CLI Telegram binding and concurrent run conflict',
       '#351 G5 CLI Telegram binding and concurrent topic conflict',
     ],

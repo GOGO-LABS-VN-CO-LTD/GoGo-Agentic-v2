@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -35,9 +35,11 @@ import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
 import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../../src/contracts/scope.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
-import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
+import { ExecutionInventory } from '../../src/execution/internal/inventory.ts';
+import { PreparedPublishSchema, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
+import { InventoryStopAuthority, SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
-import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
+import { createLinkedWorktree, TrustedWorkspaceRegistry, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { Commands, CommandSchema, databaseTime, pilotRequestNamespace, workflowKey } from '../../src/persistence/commands.ts';
 import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
@@ -79,6 +81,9 @@ import { fixtureVerificationCredentials, seedPublishVerification } from './fixtu
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
+import {
+  assertQualificationDenials, assertQualificationHandoff, phasePins, qualificationEvidenceFiles, writeQualificationHandoff,
+} from './qualification-evidence.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
@@ -117,6 +122,12 @@ const readJson = async (path: string): Promise<unknown> => JSON.parse(await read
 export const slotAPublicationCases = ['push', 'pull', 'cancel-during-pull', 'revoke-during-pull'] as const;
 export const slotBPublicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull',
   'revoke-before-push', 'revoke-before-pull', 'read-after-push'] as const;
+export const qualificationPublicationCases = ['qualification-positive', 'qualification-empty-diff', 'qualification-outside-path'] as const;
+type QualificationPublication = typeof qualificationPublicationCases[number];
+
+function isQualificationPublication(value: string | undefined): value is QualificationPublication {
+  return qualificationPublicationCases.some(mode => mode === value);
+}
 
 function metadata(config: PilotConfig, task: PlanTask) {
   const { scope, environmentId } = config;
@@ -1243,12 +1254,13 @@ export function g5VerifierAuthorityCase(t: TestContext, loss: 'revoke' | 'expiry
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
   cancellation?: 'release-stopped' | 'release-empty-diff' | 'release-outside-path' | 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
-  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
+  publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash' | QualificationPublication, production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
   verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
   const prePublishRelease = cancellation === 'release-empty-diff' || cancellation === 'release-outside-path';
-  const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
+  const qualification = isQualificationPublication(publication) ? publication : undefined;
+  const runId = qualification ? 'pilot-' + qualification : legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs' || transitionMode === 'caller-legacy-resume';
@@ -4095,6 +4107,98 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const wrongRepository = await save('wrong-repository.json', JSON.stringify({ ...exported, repositoryId: hash }));
         await assert.rejects(runEntry({}, wrongRepository), denied('approval_required'));
         assert.partialDeepStrictEqual(await readJson(effects), { launches: 0, pushes: 0, pulls: 0 });
+        if (qualification) {
+          const approved = prepared.write;
+          assert.equal(approved.baseSha, baseSha);
+          const { taskId, executionRunId } = exported.path;
+          const runKeys = [...keys, taskId, executionRunId];
+          const actionId = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: approved.key });
+          const intents = async () => (await query(`SELECT action_id, body->>'sha' AS sha FROM v2.action_intents
+            WHERE (scope_id,goal_id,plan_id,task_id,run_id)=($1,$2,$3,$4,$5) AND body->>'kind'='g5_publish'`, runKeys)).rows;
+          const logicalEffects = async () => (await query(`SELECT DISTINCT logical_run_id FROM v2.g5_publish_effect_deliveries
+            WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id)=($1,$2,$3,$4,$5,$6)`, [...runKeys, actionId])).rows;
+          const remoteLog = join(hostRoot, 'qualification-remote.jsonl');
+          assert.deepEqual(await intents(), []);
+          if (qualification !== 'qualification-positive') {
+            const outcome = qualification === 'qualification-empty-diff'
+              ? { status: 'blocked', reason: 'publish_diff_denied' }
+              : { status: 'denied', reason: 'workspace_path_denied' };
+            await assert.rejects(runEntry({ G5_TEST_REMOTE_LOG: remoteLog,
+              G5_TEST_EMPTY_DIFF: qualification === 'qualification-empty-diff' ? '1' : '0',
+              G5_TEST_UNSAFE_DIFF: qualification === 'qualification-outside-path' ? '1' : '0',
+            }), (error: Error & { code?: number; stdout?: string }) => {
+              assert.equal(error.code, 1);
+              assert.deepEqual(JSON.parse(error.stdout ?? ''), outcome);
+              return true;
+            });
+            assert.deepEqual(await intents(), []);
+            assert.deepEqual(await logicalEffects(), []);
+            assert.deepEqual((await query(`SELECT l.state, c.verified_stop_digest IS NOT NULL AS verified
+              FROM v2.scheduler_claims c JOIN v2.leases l USING (scope_id,lease_id)
+              WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [key, path.goalId, requestId])).rows,
+            [{ state: 'released', verified: true }]);
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+            await assert.rejects(access(remoteLog), { code: 'ENOENT' });
+            subtest.diagnostic(JSON.stringify({ ...outcome, logicalRunId, executionRunId, actionId,
+              stop: 'verified_stopped', intents: 0, pushes: 0, prs: 0 }));
+            return;
+          }
+
+          const barrier = join(hostRoot, 'qualification-before-push');
+          const child = startEntry({ G5_TEST_REMOTE_LOG: remoteLog, G5_TEST_PUBLISH_STAGE: 'before-push',
+            G5_TEST_PUBLISH_BARRIER: barrier });
+          try {
+            await waitForMarker(subtest.signal, barrier + '.entered', stage => stage === 'before-push', child.outcome);
+            const ledger = new DatabaseSync(attempt.ledgerPath, { readOnly: true });
+            let preparation: z.infer<typeof PreparedPublishSchema>;
+            try {
+              const row = ledger.prepare('SELECT prepared, push_dispatched, pull_dispatched FROM g5_publish WHERE key=?').get(actionId);
+              assert.ok(row, 'publisher must have prepared the approved action');
+              assert.equal(row.push_dispatched, 0);
+              assert.equal(row.pull_dispatched, 0);
+              preparation = PreparedPublishSchema.parse(JSON.parse(String(row.prepared)));
+            } finally { ledger.close(); }
+            const { stop, sha: commit, root } = preparation;
+            assert.equal(root, worktree);
+            assert.ok(stop.outcome === 'verified_stopped');
+            assert.equal(stop.observation.hostProcesses, 0);
+            assert.equal(stop.identity.attemptId, exported.attemptId);
+            const { workspace } = manifest;
+            const registry = new TrustedWorkspaceRegistry([workspace]);
+            const stops = new InventoryStopAuthority(new ExecutionInventory(attempt.inventoryRoot));
+            const store = new SavedWorkStore(hostEnv.G5_ARTIFACT_ROOT, exported.path.scope, registry, stops);
+            const binding = { version: 1 as const, path: exported.path, repositoryId: workspace.repositoryId,
+              canonicalRef: workspace.canonicalRef, baseOid: workspace.baseOid, queueId: manifest.queueId,
+              worktreeId: workspace.worktreeId, sessionId: exported.sessionId, credentialRef: workspace.credentialRef,
+              leaseId: exported.leaseId, leaseEpoch: exported.leaseEpoch, allowedPathsDigest: workspace.allowedPathsDigest };
+            const saved = store.read(binding, exported.attemptId);
+            store.assertEvidence(binding, saved.evidenceRef, stop);
+            const manifestFile = join(hostEnv.G5_ARTIFACT_ROOT, saved.evidenceRef.evidenceId.slice('saved-work:'.length) + '.json');
+            const directory = await mkdtemp(join(tmpdir(), 'gogo-504-evidence-'));
+            const expected = phasePins({ sourceSha: sha, release: 'gogo-agentic-v2:' + sha, scenarioId: 'g5-p06-p07',
+              qualificationRunId: randomUUID(), logicalRunId, scopeDigest: canonicalDigest(exported.path.scope), environment: config.environmentId,
+              schemaVersion: 1, contractVersion: 1, fixtureProvenance: 'g5-builder-github-fixtures',
+              evidenceClass: 'synthetic' }, approved.file);
+            const intent = { action_id: actionId, sha: commit };
+            assert.deepEqual(await intents(), [intent]);
+            assert.deepEqual(await logicalEffects(), [{ logical_run_id: logicalRunId }]);
+            writeQualificationHandoff(directory, expected, { root, commit, manifestFile, approved, expectedBytes: Buffer.from(runId + '\n') });
+            assertQualificationDenials(directory, expected);
+            const records = assertQualificationHandoff(directory, expected);
+            assert.deepEqual(await intents(), [intent]);
+            await assert.rejects(access(remoteLog), { code: 'ENOENT' });
+            await writeFile(barrier + '.release', '');
+            assert.partialDeepStrictEqual(await child.outcome, { status: 'published', sha: commit });
+            assert.deepEqual(await intents(), [intent]);
+            assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 1, pulls: 1, sha: commit });
+            subtest.diagnostic(JSON.stringify({ directory, commit, baseSha, executionRunId, actionId, intents: 1, pushes: 1, prs: 1,
+              records, artifactsBase64: qualificationEvidenceFiles(directory) }));
+          } finally {
+            if (child.process.exitCode === null) child.process.kill();
+            await child.outcome.catch(() => undefined);
+          }
+          return;
+        }
         if (publication === 'usage-crash') {
           const barrier = join(hostRoot, 'usage-launch');
           const remote = { G5_TEST_REMOTE_LOG: join(hostRoot, 'usage-remote.jsonl') };
@@ -5078,6 +5182,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           git('update-ref', 'refs/heads/main', baseSha, published.sha);
         }
       });
+      if (qualification) return;
       const revoked = { path, revoked: prepared.builderGrants };
       assert.deepEqual(await cli('revoke', path.goalId, prepared.repositoryId), revoked);
       assert.deepEqual(await cli('revoke', path.goalId, prepared.repositoryId), revoked);

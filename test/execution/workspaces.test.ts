@@ -598,11 +598,11 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   assert.deepEqual(await restarted.publish(input), finished);
 });
 
-function publishReplayFixture(t: TestContext, logicalPublish = false) {
+function publishReplayFixture(t: TestContext, logicalPublish = false, epoch = 1) {
   const fixture = workspace('g5-publish-replay-');
   t.after(fixture.remove);
-  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
-  const stop = fixture.stop(bound, 'attempt-publish');
+  const { bound, root } = fixture.tree('source-run', 'goal-1', epoch);
+  const stop = fixture.stop(bound, epoch === 1 ? 'attempt-publish' : `attempt-publish-${epoch}`);
   writeFileSync(join(root, 'staged.txt'), 'approved bytes');
   const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
   const ledger = join(fixture.temporary, 'publish.sqlite');
@@ -691,7 +691,8 @@ function publishReplayFixture(t: TestContext, logicalPublish = false) {
 }
 
 void test('#504 offline qualification reads the real publisher preparation', async t => {
-  const { ledger, input, initial, root, artifacts } = publishReplayFixture(t, true);
+  const previous = publishReplayFixture(t, true);
+  const { ledger, input, initial, root, artifacts } = publishReplayFixture(t, true, 2);
   const publisher = new SandboxPublisher(ledger, () => Promise.resolve({
     readRef: ref => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : null),
     findPulls: () => Promise.resolve([]),
@@ -700,6 +701,12 @@ void test('#504 offline qualification reads the real publisher preparation', asy
   }));
   const logicalRunId = input.logical!.runId;
   const bytes = Buffer.from(logicalRunId + '\n');
+  assert.equal(previous.input.logical!.runId, logicalRunId);
+  writeFileSync(join(previous.root, previous.input.write.file), bytes);
+  const previousManifest = previous.input.store.captureForExecution(previous.input.binding, previous.input.attemptId,
+    previous.initial.stopped.receipt);
+  assert.ok('files' in previousManifest);
+  const previousFile = join(previous.artifacts, previousManifest.evidenceRef.evidenceId.slice('saved-work:'.length) + '.json');
   writeFileSync(join(root, input.write.file), bytes);
   assert.deepEqual(await publisher.publish(initial), { status: 'blocked', reason: 'g5_publish_verification_required' });
   const db = new DatabaseSync(ledger, { readOnly: true });
@@ -720,9 +727,20 @@ void test('#504 offline qualification reads the real publisher preparation', asy
   writeQualificationHandoff(directory, expected, { root, commit: sha, manifestFile, approved: input.write, expectedBytes: bytes });
   const { saved, prepared } = assertQualificationHandoff(directory, expected);
   assertQualificationDenials(directory, expected);
+  assert.deepEqual(previousManifest.files, manifest.files);
+  assert.notDeepEqual(previousManifest.binding, manifest.binding);
+  assert.notEqual(previousManifest.stop.identity.attemptId, manifest.stop.identity.attemptId);
+  const savedManifest = join(directory, 'saved-manifest.json');
+  const savedManifestBytes = readFileSync(savedManifest);
+  try {
+    writeFileSync(savedManifest, readFileSync(previousFile));
+    assert.throws(() => assertQualificationHandoff(directory, expected), /qualification saved manifest digest mismatch/u);
+  } finally { writeFileSync(savedManifest, savedManifestBytes); }
+  assert.deepEqual(assertQualificationHandoff(directory, expected), { saved, prepared });
   const missingDigest: Partial<typeof saved> = { ...saved };
   delete missingDigest.outputDigest;
-  for (const invalid of [missingDigest, { ...saved, extra: true }, { ...saved, evidenceClass: 'live' },
+  const missingManifestDigest = { ...saved, savedManifestDigest: undefined };
+  for (const invalid of [missingDigest, missingManifestDigest, { ...saved, extra: true }, { ...saved, evidenceClass: 'live' },
     { ...saved, sourceSha: '0'.repeat(40) }, { ...saved, release: 'previous' }, { ...saved, contractVersion: 2 },
     { ...saved, environment: 'other' }, { ...saved, logicalRunId: 'other' }, { ...saved, scenarioId: 'other' },
     { ...saved, scopeDigest: '0'.repeat(64) }, { ...saved, fixtureProvenance: 'g5-builder-github-fixtures' },

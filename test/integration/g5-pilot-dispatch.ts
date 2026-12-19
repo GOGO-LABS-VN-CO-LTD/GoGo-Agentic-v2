@@ -4182,9 +4182,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const intent = { action_id: actionId, sha: commit };
             assert.deepEqual(await intents(), [intent]);
             assert.deepEqual(await logicalEffects(), [{ logical_run_id: logicalRunId }]);
+            assert.throws(() => assertQualificationHandoff(directory, expected), {
+              code: 'ERR_ASSERTION', message: 'missing P06 qualification packet after publisher prepared its commit',
+            });
+            subtest.diagnostic(`P06 packet missing after publisher prepared ${commit}`);
             writeQualificationHandoff(directory, expected, { root, commit, manifestFile, approved, expectedBytes: Buffer.from(runId + '\n') });
-            assertQualificationDenials(directory, expected);
             const records = assertQualificationHandoff(directory, expected);
+            assertQualificationDenials(directory, expected);
             assert.deepEqual(await intents(), [intent]);
             await assert.rejects(access(remoteLog), { code: 'ENOENT' });
             await writeFile(barrier + '.release', '');

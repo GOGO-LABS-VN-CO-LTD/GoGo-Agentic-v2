@@ -32,28 +32,35 @@ const pinsSchema = z.strictObject({
   outputArtifact: artifactRef,
 });
 
-export const PhaseEvidenceSchema = pinsSchema.extend({ inputDigest: digest, outputDigest: digest });
+const evidenceSchema = pinsSchema.extend({ inputDigest: digest, outputDigest: digest });
+export const PhaseEvidenceSchema = z.discriminatedUnion('phaseId', [
+  evidenceSchema.extend({ phaseId: z.literal('P06'), savedManifestDigest: digest }),
+  evidenceSchema.extend({ phaseId: z.literal('P07') }),
+]);
 type PhasePins = z.infer<typeof pinsSchema>;
 type HandoffPins = Omit<PhasePins, 'phaseId' | 'inputArtifact' | 'outputArtifact'>;
 
-function artifactBytes(directory: string, ref: z.infer<typeof artifactRef>): Buffer {
+function readArtifact(directory: string, ref: z.infer<typeof artifactRef>) {
   const bytes = readFileSync(join(directory, ref.file));
-  if (ref.kind === 'bytes') return bytes;
+  if (ref.kind === 'bytes') return { bytes };
   const manifest = SavedWorkManifestSchema.parse(JSON.parse(bytes.toString('utf8')));
   const [file] = manifest.files;
   assert.ok(manifest.files.length === 1 && file?.path === ref.path && file.bytes !== null,
     'saved manifest must contain exactly the approved file');
   const payload = Buffer.from(file.bytes, 'base64');
   assert.equal(sha256(payload), file.digest, 'saved manifest file digest mismatch');
-  return payload;
+  return { bytes: payload, manifestDigest: sha256(bytes) };
 }
 
 export function assertPhaseEvidence(record: unknown, expected: PhasePins, artifacts: string) {
-  const { inputDigest, outputDigest, ...observed } = PhaseEvidenceSchema.parse(record);
+  const parsed = PhaseEvidenceSchema.parse(record);
+  const { inputDigest, outputDigest, savedManifestDigest, ...observed } = { savedManifestDigest: undefined, ...parsed };
   assert.deepEqual(observed, expected, 'qualification evidence pins mismatch');
-  assert.equal(sha256(artifactBytes(artifacts, observed.inputArtifact)), inputDigest, 'qualification input digest mismatch');
-  assert.equal(sha256(artifactBytes(artifacts, observed.outputArtifact)), outputDigest, 'qualification output digest mismatch');
-  return { inputDigest, outputDigest, ...observed };
+  assert.equal(sha256(readArtifact(artifacts, observed.inputArtifact).bytes), inputDigest, 'qualification input digest mismatch');
+  const output = readArtifact(artifacts, observed.outputArtifact);
+  assert.equal(output.manifestDigest, savedManifestDigest, 'qualification saved manifest digest mismatch');
+  assert.equal(sha256(output.bytes), outputDigest, 'qualification output digest mismatch');
+  return parsed;
 }
 
 export function phasePins(pins: HandoffPins, path: string): { P06: PhasePins; P07: PhasePins } {
@@ -96,17 +103,18 @@ export function writeQualificationHandoff(directory: string, expected: ReturnTyp
   const blob = git('cat-file', 'blob', commit + ':' + approved.file);
   assert.deepEqual(blob, expectedBytes, 'prepared Git blob differs from approved proof bytes');
   copyFileSync(manifestFile, join(directory, 'saved-manifest.json'));
-  assert.deepEqual(artifactBytes(directory, expected.P06.outputArtifact), expectedBytes,
-    'saved manifest differs from approved proof bytes');
+  const saved = readArtifact(directory, expected.P06.outputArtifact);
+  assert.deepEqual(saved.bytes, expectedBytes, 'saved manifest differs from approved proof bytes');
+  assert.ok(saved.manifestDigest, 'P06 output must reference the saved manifest');
   writeFileSync(join(directory, 'approved-input.json'), canonicalize(1, approved));
   writeFileSync(join(directory, 'prepared-blob'), blob);
-  writeFileSync(join(directory, 'prepared-commit'), git('cat-file', 'commit', commit));
-  for (const pins of [expected.P06, expected.P07]) {
-    writeFileSync(join(directory, pins.phaseId.toLowerCase() + '.json'), JSON.stringify({
-      ...pins, inputDigest: sha256(artifactBytes(directory, pins.inputArtifact)),
-      outputDigest: sha256(artifactBytes(directory, pins.outputArtifact)),
-    }));
-  }
+  const commitBytes = git('cat-file', 'commit', commit);
+  writeFileSync(join(directory, 'prepared-commit'), commitBytes);
+  writeFileSync(join(directory, 'p06.json'), JSON.stringify({ ...expected.P06,
+    inputDigest: sha256(readArtifact(directory, expected.P06.inputArtifact).bytes),
+    outputDigest: sha256(saved.bytes), savedManifestDigest: saved.manifestDigest }));
+  writeFileSync(join(directory, 'p07.json'), JSON.stringify({ ...expected.P07,
+    inputDigest: sha256(blob), outputDigest: sha256(commitBytes) }));
 }
 
 export function assertQualificationDenials(directory: string, expected: ReturnType<typeof phasePins>) {

@@ -417,7 +417,25 @@ void test('G5S1-F-09 usage is reported for Codex and Claude, and pending with a 
   ec.output = ok('');
   ec.running = false;
   ec.done?.(ec.output);
-  assert.deepEqual((await empty.lifecycle.finish(e)).usage, { status: 'pending', reason: 'not_reported' });
+  const emptyResult = await empty.lifecycle.finish(e);
+  assert.deepEqual(emptyResult.usage, { status: 'pending', reason: 'not_reported' });
+  assert.equal(Object.hasOwn(emptyResult, 'diagnostic'), false);
+  const builder = harness(t);
+  const process = await running(builder);
+  const container = builder.fake.containers.get(process.identity.containerId)!;
+  container.running = false;
+  container.done?.(ok([
+    { type: 'error', message: 'first failed tool' },
+    { type: 'item.completed', item: { type: 'command_execution', exit_code: 1, aggregated_output: 'private command output' } },
+    { type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', error: { message: 'last failed tool' } } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'first assistant message' } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'sk-fixturesentinel99\u001b ' + 'é'.repeat(600) } },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n{broken'));
+  const finished = await builder.lifecycle.finish(process);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(finished, 'diagnostic')?.value, {
+    finalAssistantMessage: '[redacted] ' + 'é'.repeat(506),
+    lastFailedToolError: 'last failed tool',
+  });
   const lost = harness(t);
   const l = await running(lost);
   const lc = lost.fake.containers.get(l.identity.containerId);
@@ -660,8 +678,14 @@ void test('F-03 one failed cancellation read leaves the attempt running until a 
 void test('#473 cancellation at the completion fence still stops without publishing', async t => {
   const h = harness(t);
   const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config, workspaceLauncher: {
-    stageG5: () => Promise.resolve({ args: [], mounts: [], cleanup: () => Promise.resolve(true) }),
-    verifyG5Container: () => Promise.resolve(true), recoverG5Credentials: () => Promise.resolve(true),
+    stageG5: () => Promise.resolve({ args: [], mounts: [], colimaWorktree: true as const, cleanup: () => Promise.resolve(true) }),
+    verifyG5Container: expectation => {
+      assert.equal(expectation.user, '502:1000');
+      assert.match(expectation.tmpfs!['/run/g5']!, /uid=502,gid=1000/);
+      assert.match(expectation.tmpfs!['/scratch']!, /uid=502,gid=1000/);
+      return Promise.resolve(true);
+    },
+    recoverG5Credentials: () => Promise.resolve(true),
   } });
   const ready = () => Promise.resolve();
   const started = await lifecycle.start({ ...fixtureAdmission(executionRequest()), check: ready }, {
@@ -672,6 +696,8 @@ void test('#473 cancellation at the completion fence still stops without publish
   const { process } = started;
   const container = h.fake.containers.get(process.identity.containerId);
   assert.ok(container);
+  assert.equal(container.createArgs[container.createArgs.indexOf('--user') + 1], '502:1000');
+  assert.ok(container.createArgs.includes(`type=bind,src=${h.dir},dst=/repo`));
   container.running = false;
   container.done?.(ok(''));
   const stopped = await lifecycle.supervise(process, undefined, () => Promise.resolve(false), () => {

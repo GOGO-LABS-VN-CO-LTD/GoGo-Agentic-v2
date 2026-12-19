@@ -17,6 +17,7 @@ import type { Sql } from '../../persistence/postgres.ts';
 import type { ExecutionSuccess } from '../index.ts';
 import { WorkflowProjectionLag } from '../policy.ts';
 import { githubPublishDeadline } from './github-publish.ts';
+import type { BuilderDiagnostic } from './process-lifecycle.ts';
 import type { MutationGuard, SavedWorkManifest, SavedWorkStore, StoppedDenialReason } from './saved-work.ts';
 import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
@@ -153,7 +154,7 @@ export class SandboxPublisher {
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     cancellation?: ReturnType<typeof attemptCancellation>;
     logical?: { runId: string; request: ExecutionRequest; approvedInputDigest: string; approvalPolicyVersion: string };
-    stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean };
+    stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean; diagnostic?: BuilderDiagnostic };
   }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
     const { write, target, binding, attemptId, leases, store, assertApproval, runSql, stopped, cancellation } = input;
@@ -214,7 +215,7 @@ export class SandboxPublisher {
       await leases.recordStop(binding, stop, () => {
         // This runs under the same lease fence as preparation and dispatch.
         if (!preparedAbsent && this.#read(ledgerKey)) throw new Error('publish_recovery_required');
-        return store.recordExecutionDenial(binding, attemptId, stop, reason).evidenceRef;
+        return store.recordExecutionDenial(binding, attemptId, stop, reason, undefined, stopped?.diagnostic).evidenceRef;
       });
       const denial = store.readDiffDenial(binding, attemptId);
       if (!denial || denial.reason !== reason) throw new Error('execution_denial_missing');
@@ -425,10 +426,10 @@ export class SandboxPublisher {
             let observed: string | undefined;
             try { observed = worktreeGitLink(stopped.root); } catch { /* An unreadable link cannot prove identity. */ }
             if (observed !== stopped.gitLink) {
-              return store.recordExecutionDenial(binding, attemptId, stop, 'worktree_identity_changed').evidenceRef;
+              return store.recordExecutionDenial(binding, attemptId, stop, 'worktree_identity_changed', undefined, stopped?.diagnostic).evidenceRef;
             }
           }
-          return store.captureForExecution(binding, attemptId, stop).evidenceRef;
+          return store.captureForExecution(binding, attemptId, stop, false, stopped?.diagnostic).evidenceRef;
         });
       }
       return { status: 'blocked' as const, reason: 'execution_attempt_cancelled' };
@@ -444,7 +445,7 @@ export class SandboxPublisher {
             || !branchPresent && (latest.pushDispatched
               || cancellation && ((attempt && !attempt.fenced) || await readDispatch(sql)))) return false;
         const denial = store.recordExecutionDenial(binding, attemptId, current.stop, reason,
-          branchPresent ? 'branch_present' : 'no_dispatch');
+          branchPresent ? 'branch_present' : 'no_dispatch', stopped?.diagnostic);
         if (!branchPresent && attempt) await appendReceipt(sql, 'absent', denial.evidenceRef.digest);
         // Lease release fences an observed branch without a PR as unknown.
         return true;
@@ -536,7 +537,8 @@ export class SandboxPublisher {
             try { observed = worktreeGitLink(root); } catch { /* An unreadable link cannot prove identity. */ }
             if (gitLink !== observed) throw new PublishDenied('worktree_identity_changed');
           }
-          const saved = store.captureForExecution(binding, attemptId, receipt);
+          if (input.logical && !existsSync(this.ledgerPath)) this.#ledger(() => undefined);
+          const saved = store.captureForExecution(binding, attemptId, receipt, false, stopped.diagnostic);
           if ('status' in saved) throw new PublishDenied(saved.reason);
           if (publishReady === false || receipt.observation.exitCode !== 0) throw new PublishDenied('execution_failed');
           await assertApproval(sql);

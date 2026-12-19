@@ -513,7 +513,7 @@ void test('#288 Owner cancel replay returns reconciled publish with the original
   assert.deepEqual(await pilot.cancel(command), { ...recovery, status: 'published' });
 });
 
-async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay') {
+async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay' | 'empty-diff') {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
@@ -549,6 +549,8 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     capability: { ...agent.capability, action: 'append', purpose: 'metering',
       resource: builderUsageResource(usagePath, billingAccountId, costCenterId) } };
   const revokeAtStop = mode === 'revoked-submit' || mode === 'revoked-replay';
+  const emptyDiff = mode === 'empty-diff';
+  const ledgerPath = emptyDiff ? join(workerRoot, 'publish.sqlite') : attempt.ledgerPath;
   const grant = mode === 'invalid' ? manifest.agentGrant : ref(usageGrant);
   const committedMetering: string[][] = [];
   let metering: string[] = [];
@@ -600,7 +602,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     prompt: manifest.prompt, timeoutMs: manifest.timeoutMs, target: pilotTarget,
     usageBinding: { path: usagePath, billingAccountId, costCenterId, grant },
     inventoryRoot: join(workerRoot, 'inventory'), artifactRoot: join(workerRoot, 'artifacts'),
-    ledgerPath: attempt.ledgerPath, stopAuthorityKey,
+    ledgerPath, stopAuthorityKey,
     createLifecycle(inventory) {
       const lifecycle = new ProcessLifecycle(fake.client, slots, inventory,
         { image, bootId: attempt.bootId, hostId: attempt.hostId, daemonId: attempt.daemonId, limits, processProbe: () => 0,
@@ -613,26 +615,31 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
           const container = fake.containers.get(args[0].identity.containerId);
           assert.ok(container?.running && !container.gated);
           assert.deepEqual([...ledger.keys()], ['reservation'], 'builder reservation must exist before workload release');
-          writeFileSync(join(worktree, write.file), 'pilot output\n');
+          if (!emptyDiff) writeFileSync(join(worktree, write.file), 'pilot output\n');
           const [process, signal, readCancellation, ...completionFence] = args;
           assert.ok(readCancellation);
           const stopped = await lifecycle.supervise(process, signal, async () => {
             const polled = await readCancellation();
             assert.equal(polled, false);
-            if (!revokeAtStop) {
+            if (!revokeAtStop && !emptyDiff) {
               assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'cancelled', attemptId: request.attemptId });
             }
             container.running = false;
             container.exitCode = 0;
-            container.done?.({ code: 0, output: '', interrupted: false });
+            const output = emptyDiff ? [
+              { type: 'item.completed', item: { type: 'command_execution', exit_code: 1, aggregated_output: 'private fixture output' } },
+              { type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', error: { message: 'permission denied' } } },
+              { type: 'item.completed', item: { type: 'agent_message', text: 'sk-p499offlinesentinel12' } },
+            ].map(event => JSON.stringify(event)).join('\n') : '';
+            container.done?.({ code: 0, output, interrupted: false });
             await process.exited;
             return polled;
           }, ...completionFence);
           const record = inventory.read(process.identity.slotNonce);
           assert.ok(record);
-          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop);
+          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop || emptyDiff);
           naturalCompletion = !('trigger' in stopped);
-          assert.equal(naturalCompletion, revokeAtStop);
+          assert.equal(naturalCompletion, revokeAtStop || emptyDiff);
           assert.partialDeepStrictEqual(stopped.result, { outcome: 'verified_stopped',
             identity: args[0].identity, observation: { exited: true, removed: true, hostProcesses: 0 } });
           if (mode === 'revoked-replay') throw new Error('interrupted_after_stop');
@@ -656,7 +663,57 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     assert.equal(fake.calls.filter(call => call[0] === 'start').length, 0);
     return;
   }
-  const blocked = { status: 'blocked', reason: 'execution_attempt_cancelled' };
+  if (emptyDiff) {
+    const outcome = { status: 'blocked', reason: 'publish_diff_denied' };
+    assert.deepEqual(await submitExecution(request), outcome);
+    assert.equal(pilot.leaseState(), 'released');
+    const artifactRoot = join(workerRoot, 'artifacts');
+    const inventoryRoot = join(workerRoot, 'inventory');
+    const name = (await fs.readdir(artifactRoot)).find(file => file.endsWith('.denied.json'));
+    assert.ok(name);
+    const artifactFile = join(artifactRoot, name);
+    const original = await fs.readFile(artifactFile, 'utf8');
+    assert.partialDeepStrictEqual(JSON.parse(original), { diagnostic: {
+      finalAssistantMessage: '[redacted]', lastFailedToolError: 'permission denied',
+    } });
+    assert.doesNotMatch(original, /p499offlinesentinel|private fixture output|command_execution/u);
+    assert.deepEqual(await submitExecution(request), outcome);
+    assert.equal(await fs.readFile(artifactFile, 'utf8'), original);
+    assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
+
+    const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write?.key });
+    const sourceSnapshot = (ledgerPath: string) => snapshotStoppedClaim(dirname(manifestFile), inventoryRoot, artifactRoot, ledgerPath);
+    const movedLedger = join(workerRoot, 'other.sqlite');
+    await fs.rename(ledgerPath, movedLedger);
+    try {
+      await assert.rejects(sourceSnapshot(ledgerPath), blocked('release_stopped_publication'));
+      await assert.rejects(sourceSnapshot(movedLedger), blocked('release_stopped_publication'));
+    } finally { await fs.rename(movedLedger, ledgerPath); }
+    const publishLedger = new DatabaseSync(ledgerPath);
+    try {
+      publishLedger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
+        .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
+      await assert.rejects(sourceSnapshot(ledgerPath), blocked('release_stopped_publication'));
+      assert.equal(pilot.leaseState(), 'released');
+      assert.equal(await fs.readFile(artifactFile, 'utf8'), original);
+    } finally {
+      publishLedger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
+      publishLedger.close();
+    }
+    const snapshot = await sourceSnapshot(ledgerPath);
+    t.after(() => rmSync(snapshot.directory, { recursive: true, force: true }));
+    const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim',
+      owner: config.identities.owner.subject, environmentId: config.environmentId, policyDigest: config.policyDigest,
+      scopeEpoch: request.scopeEpoch, path: request.path, requestId: request.claimRequestId, attemptId: request.attemptId,
+      leaseId: request.leaseId, leaseEpoch: request.leaseEpoch, requestDigest: snapshot.requestDigest,
+      evidenceDigest: snapshot.evidenceDigest, publicationProofDigest: snapshot.publicationProofDigest, expiresAt: now });
+    assert.partialDeepStrictEqual(await readStoppedClaim(config, {
+      ...dispatch, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') },
+    }, claims), { workerSession: request.sessionId,
+      prePublishAction: action });
+    return;
+  }
+  const cancelledOutcome = { status: 'blocked', reason: 'execution_attempt_cancelled' };
   if (revokeAtStop) {
     if (mode === 'revoked-replay') {
       await assert.rejects(submitExecution(request), /interrupted_after_stop/);
@@ -680,13 +737,13 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   const outcome = await submitExecution(request);
   t.diagnostic(JSON.stringify({ outcome, ledger: [...ledger.keys()], pushes }));
   assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
-  assert.deepEqual(outcome, blocked);
+  assert.deepEqual(outcome, cancelledOutcome);
   assert.equal(naturalCompletion, false);
   assert.equal(pilot.leaseState(), 'released');
   const settled = ledger.get('settlement');
   assert.partialDeepStrictEqual(settled, { outcome: 'lost_response', raw: [{ source: 'unavailable', reason: 'pending_reconciliation' }],
     cost: { kind: 'unknown', reason: 'pending_reconciliation' } });
-  assert.deepEqual(await submitExecution(request), blocked);
+  assert.deepEqual(await submitExecution(request), cancelledOutcome);
   assert.equal(ledger.size, 2);
   assert.deepEqual(ledger.get('settlement'), settled);
   assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
@@ -703,6 +760,9 @@ void test('#411 F-01 builder records allow receipts and G5 cancellation prevents
   t => verifyBuilderUsage(t, 'valid'));
 void test('#411 F-02 denied builder usage leaves no launch or usage and releases the lease on submit and replay',
   t => verifyBuilderUsage(t, 'invalid'));
+
+void test('#499 an empty diff keeps a redacted diagnostic through execution replay and stopped handoff',
+  t => verifyBuilderUsage(t, 'empty-diff'));
 
 void test('#383 Astra F-01 exports the verified execution base under the original plan digest', async t => {
   const pilot = fixture(t, 'ordered');
@@ -1095,7 +1155,7 @@ void test('F-06 the exported manifest enforces workspace_path_denied', async t =
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
-  const { request, workspace, queueId } = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const { request, workspace, queueId, prompt } = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
   const { path, repositoryId, worktreeId, sessionId, leaseId, leaseEpoch } = request;
   const { canonicalRef, baseOid, credentialRef, allowedPathsDigest } = workspace;
   const binding = { version: 1 as const, path, repositoryId, worktreeId, sessionId, leaseId, leaseEpoch,
@@ -1103,6 +1163,18 @@ void test('F-06 the exported manifest enforces workspace_path_denied', async t =
   const registry = new TrustedWorkspaceRegistry([workspace]);
   assert.equal(registry.assertPath(path.scope, binding, write.file), join(worktree, write.file));
   assert.throws(() => registry.assertPath(path.scope, binding, 'package.json'), /workspace_path_denied/u);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' });
+  const head = git('rev-parse', 'HEAD');
+  const index = git('ls-files', '--stage');
+  const commands = prompt.split('\n').filter(line => line.startsWith('printf '));
+  assert.equal(commands.length, 2);
+  assert.match(commands[1]!, /\| cmp -s - g5-proof\.txt$/u);
+  assert.match(prompt, /uncommitted/u);
+  execFileSync('/bin/sh', ['-ec', commands.join('\n')], { cwd: worktree });
+  assert.equal(readFileSync(join(worktree, write.file), 'utf8'), dispatch.runId + '\n');
+  assert.equal(git('status', '--porcelain'), '?? g5-proof.txt\n');
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('ls-files', '--stage'), index);
 });
 
 void test('F-02 attests the exported manifest, reaches the entry broker, and binds the worker session', async t => {

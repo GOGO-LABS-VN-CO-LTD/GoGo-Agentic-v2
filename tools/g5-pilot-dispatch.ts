@@ -89,6 +89,16 @@ export async function assertPilotBuilderBudget(sql: Sql, path: PlanPath, rootWin
   }
 }
 
+function proofFilePrompt(runId: string) {
+  const literal = "'" + runId.replaceAll("'", "'\\''") + "'";
+  return [
+    'Run these commands in the workspace:',
+    `printf '%s\\n' ${literal} > g5-proof.txt`,
+    `printf '%s\\n' ${literal} | cmp -s - g5-proof.txt`,
+    'Only modify g5-proof.txt. Leave the file uncommitted. Do not run git add or git commit.',
+  ].join('\n');
+}
+
 export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string): PlanPath {
   const { scope } = config;
   const goalId = 'g5-' + canonicalDigest({ scope, runId });
@@ -926,7 +936,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         workspace: { ...workspace, baseOid: write.baseSha },
         subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
         queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
-        prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to ' + write.file + '. Do not modify other files.',
+        prompt: proofFilePrompt(settings.runId),
       });
     };
     if (handover) {

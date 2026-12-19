@@ -587,23 +587,54 @@ bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
 [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
 
-### Bàn giao stop khi execution thất bại
+### Gắn probe ghi worktree vào pilot prep
 
-Khi attempt trả `execution_failed`, quiesce inventory writer rồi chạy dưới
-`gogo-exec` với manifest và request đã nhận trong bước handover.
+Chạy installer trên bản staging của kit host trước khi chạy
+`g5-run-pilot-prep.sh`. Installer thêm lệnh
+`workspace-write` vào `g5-prep-host.sh` và gọi lệnh đó sau canary, kể cả khi
+canary dùng cache. Kit installer đưa helper lên host và đối chiếu checksum
+cùng những file prep khác.
+
+```sh
+node --import tsx deploy/g5/host/g5-stage-prep-worktree-write.ts "$G5_KIT_STAGING"
+```
+
+Pin workload image được build từ release có `G5_COLIMA_WORKTREE_USER`.
+G5 builder trên macOS chạy với UID/GID guest `502:1000`, trùng owner của
+worktree `0700`. Quyền ghi đến từ owner mode hiện có. Host giữ nguyên ACL
+và mode. Builder dùng umask `077`, root filesystem read-only, bỏ capabilities
+và chỉ bind RW worktree riêng. Credential file giữ mode `0600` theo owner
+mới trên tmpfs read-only của builder. Probe dùng cùng identity và mount modes,
+với nonce làm dữ liệu thử cho credential mount.
+Đọc `workspace-write.txt` trong log prep. Receipt ghi release SHA, daemon ID,
+workload image digest, UID/GID và kết quả `cmp` sau khi cả `gogo-runtime`
+và `gogo-exec` đọc đúng bytes từ host và probe xác minh cleanup.
+Để qualify trên Colima, kiểm qua prep với bind chỉ host user ghi được.
+Prep phải fail và dọn probe. Chạy lại qua prep với mount hợp lệ và kiểm
+receipt trước khi mở pilot gate.
+
+### Bàn giao stopped claim sau denial
+
+Khi attempt trả `blocked/execution_failed`, `blocked/publish_diff_denied` hoặc
+`denied/workspace_path_denied`, quiesce inventory và ledger writer rồi chạy
+dưới `gogo-exec` với manifest và request đã nhận trong bước handover.
+Hai denial trước publish cần SQLite ledger gốc, đọc theo đúng publication key.
 
 ```sh
 node --import tsx tools/g5-stopped-snapshot.ts \
-  "${G5_STOPPED_MANIFEST_DIRECTORY:?thư mục handover đã nhận}" "$G5_INVENTORY_ROOT" "$G5_ARTIFACT_ROOT"
+  "${G5_STOPPED_MANIFEST_DIRECTORY:?thư mục handover đã nhận}" "$G5_INVENTORY_ROOT" "$G5_ARTIFACT_ROOT" "$G5_LEDGER_PATH"
 ```
 
-Lệnh in `directory`, `requestDigest` và `evidenceDigest`. Admin đọc hai file
-trong `inventory/` và `artifacts/` bằng tài khoản nguồn. Tạo thư mục đích mới
-cho `gogo-runtime` và ghi file bằng tài khoản nhận, giữ nguyên tên file và
+Lệnh in `directory`, `requestDigest`, `evidenceDigest` và, với hai denial trước
+publish, `publicationProofDigest`. Đọc diagnostic đã lọc từ denial artifact nếu
+có. Admin đọc các file trong `inventory/` và `artifacts/` bằng tài khoản nguồn,
+gồm `artifacts/pre-publish.json` khi có publication proof. Tạo thư mục đích
+mới cho `gogo-runtime` và ghi file bằng tài khoản nhận, giữ nguyên tên file,
 thư mục con, mode 0700 cho thư mục và 0600 cho file. Đặt
 `dispatch.attempt.inventoryRoot` thành thư mục `inventory/` đích và
 `dispatch.attempt.artifactRoot` nếu có thành thư mục `artifacts/` cùng cấp.
-Dùng hai digest để đối chiếu claim trước khi Owner ký `release-stopped-claim`.
+Đối chiếu các digest với claim trước khi Owner ký `release-stopped-claim`.
+Với hai denial trước publish, thêm `publicationProofDigest` vào claims ký.
 Retry cùng proof sau khi release commit đọc lại receipt trong PostgreSQL.
 
 `close-unadmitted-goal` cần control worker của deployment đang chạy, với

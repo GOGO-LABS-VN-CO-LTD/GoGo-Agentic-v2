@@ -955,6 +955,7 @@ void test('G5 workspace: trusted helper reads conflict stages from a linked work
 
 for (const [scenario, reason, state] of [
   ['no_change', 'publish_diff_denied', 'released'],
+  ['outside_grant', 'workspace_path_denied', 'released'],
   ['symlink_at_grant', 'workspace_symlink_denied', 'released'],
   ['dir_at_grant', 'saved_work_non_file', 'released'],
   ['identity_changed', 'worktree_identity_changed', 'stop_unconfirmed'],
@@ -979,7 +980,8 @@ for (const [scenario, reason, state] of [
       writeFileSync(join(file, 'nested'), 'outside the file grant');
     } else if (scenario === 'identity_changed') {
       renameSync(join(root, '.git'), join(root, '.git.moved'));
-    } else if (scenario !== 'no_change') writeFileSync(file, 'approved bytes');
+    } else if (scenario === 'outside_grant') writeFileSync(join(root, 'outside.txt'), 'outside the file grant');
+    else if (scenario !== 'no_change') writeFileSync(file, 'approved bytes');
 
     // Model the SQL lease row and clock while running the real claim, mutation and stop code.
     const claim = (binding: WorkspaceBinding): LeaseClaim => ({
@@ -1045,6 +1047,7 @@ for (const [scenario, reason, state] of [
     const leases = new WorkspaceLeaseCoordinator({ run: (_context, _request, work) => runSql(work) },
       { principal: { scope: gogo } } as ConstructorParameters<typeof WorkspaceLeaseCoordinator>[1], fixture.authority, store);
     let approvals = 0;
+    const diagnostic = { finalAssistantMessage: 'Builder done', lastFailedToolError: 'Permission denied' };
     const input = {
       binding: bound, store, attemptId: stop.identity.attemptId, leases,
       write: { key: 'change-1', file: 'staged.txt', baseSha: bound.baseOid, baseRef: bound.canonicalRef },
@@ -1054,7 +1057,7 @@ for (const [scenario, reason, state] of [
         return scenario === 'approval_revoked' || (scenario === 'approval_revoked_after_push' && approvals === 3)
           ? Promise.reject(new PolicyDenied('fixture-denial')) : Promise.resolve();
       },
-      runSql, stopped: { root, receipt: stop, gitLink, publishReady: scenario !== 'execution_failed' },
+      runSql, stopped: { root, receipt: stop, gitLink, publishReady: scenario !== 'execution_failed', diagnostic },
     };
     const ledger = join(fixture.temporary, 'publish.sqlite');
     let branch: string | null = null;
@@ -1073,16 +1076,19 @@ for (const [scenario, reason, state] of [
         createPull: () => assert.fail('unexpected PR'),
       });
     };
-    const result = { status: 'blocked', reason };
+    const result = { status: scenario === 'outside_grant' ? 'denied' : 'blocked', reason };
     assert.deepEqual(await new SandboxPublisher(ledger, connect).publish(input), result);
     assert.equal(lease.state, state);
     const evidence = store.readDiffDenial(bound, input.attemptId);
     assert.ok(evidence);
     assert.equal(evidence.disposition, state === 'released' ? undefined : 'quarantined');
+    assert.deepEqual(Object.getOwnPropertyDescriptor(evidence, 'diagnostic')?.value, diagnostic);
     store.assertEvidence(bound, evidence.evidenceRef, stop);
     assert.throws(() => store.assertEvidence(bound, evidence.evidenceRef, stopped(bound, input.attemptId)),
       /foreign_saved_work_evidence/);
-    assert.deepEqual(await new SandboxPublisher(ledger, () => assert.fail('terminal retry read remote')).publish(input), result);
+    const stoppedReplay = { root, receipt: stop, gitLink, publishReady: input.stopped.publishReady };
+    assert.deepEqual(await new SandboxPublisher(ledger, () => assert.fail('terminal retry read remote')).publish({ ...input, stopped: stoppedReplay }), result);
+    assert.deepEqual(store.readDiffDenial(bound, input.attemptId)?.evidenceRef, evidence.evidenceRef);
     assert.equal(pushes, scenario === 'approval_revoked_after_push' ? 1 : 0);
     assert.equal(effectReceipt?.status, scenario === 'approval_revoked_after_push' ? 'unknown'
       : scenario === 'base_changed' ? 'absent' : undefined);

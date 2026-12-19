@@ -556,6 +556,7 @@ export type PreparedLaunch = {
 export type G5CredentialStage = {
   args: string[];
   mounts: ContainerExpectation['mounts'];
+  colimaWorktree?: true;
   cleanup(): Promise<boolean>;
 };
 
@@ -680,7 +681,8 @@ export class DockerLauncher {
       ? base && observed?.Config.User === '0:0' && credentialMount[0]?.RW === true
         && exactStrings(observed.Config.Entrypoint, ['node'])
         && exactStrings(observed.Config.Cmd, ['--disable-warning=ExperimentalWarning',
-          '--experimental-strip-types', entry, 'credential-write', record.source === 'claude_token' ? 'provider-token' : 'provider-auth'])
+          '--experimental-strip-types', entry, 'credential-write', record.source === 'claude_token' ? 'provider-token' : 'provider-auth',
+          ...(record.colimaWorktree ? ['colima'] : [])])
         && isolated && mounts.length === 1 && exactCapabilities(observed.HostConfig.CapAdd, ['CHOWN'])
       : base && observed?.Config.User === `${AGENT_UID}:${AGENT_UID}` && credentialMount[0]?.RW === false
         && (kind === 'agent' || exactStrings(observed.Config.Entrypoint, ['node']))
@@ -852,6 +854,7 @@ export class DockerLauncher {
     const criticMode = critic ? critic.mode ?? 'provider' : undefined;
     const canary = criticMode === 'canary';
     const tree = critic ? undefined : await exactPath(treeInput);
+    const colimaWorktree = Boolean(g5 && process.platform === 'darwin');
     const configuredBinding = this.config.credentialBindings?.[turn.tenant]?.[provider];
     const g5Binding = this.config.g5Credential;
     const binding = g5 ? (g5Binding?.tenant === turn.tenant && g5Binding.credentialRef === g5.credentialRef
@@ -941,11 +944,13 @@ export class DockerLauncher {
       await checkLease(signal);
       signal.throwIfAborted();
     };
+    const credentialWrite = ['credential-write', login.name, ...(colimaWorktree ? ['colima'] : [])];
     const provision = async (token: EffectFenceToken, signal: AbortSignal, checkLease: (signal: AbortSignal) => Promise<void>) => {
       delivery = this.inventory.write({ version: 1, revision: 0, slotNonce: turn.nonce, attemptId: token.attemptId,
         leaseId: token.leaseId, leaseEpoch: token.leaseEpoch, tenant: turn.tenant, request: turn.request,
         daemonId: this.config.daemonId, provider, source: login.source, sourceBytes: login.auth.size, imageId: image,
         volumeName, holderName, helperName, holderId: null, helperId: null, agentId: null, agentCommand: command, phase: 'intent',
+        ...(colimaWorktree && { colimaWorktree: true as const }),
         dispatched: { volume: false, holder: false, helper: false, agent: false },
         verifiedRemoval: { agent: false, helper: false, holder: false, volume: false }, updatedAt: new Date().toISOString() }, true);
       if (await this.#volume(volumeName)) throw failed('credential_volume_exists', undefined, 'identity_unverified');
@@ -987,14 +992,14 @@ export class DockerLauncher {
       const helperCreate = await this.docker(['create', '--interactive', '--name', helperName, ...labels, ...controls,
         '--network=none', '--user', '0:0', '--cap-add=CHOWN',
         '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},volume-nocopy`,
-        '--entrypoint', 'node', image, ...runtime.slice(1), 'credential-write', login.name],
+        '--entrypoint', 'node', image, ...runtime.slice(1), ...credentialWrite],
       { signal, timeout: DOCKER_CREATE_MS });
       const helperId = containerId.parse(successful(helperCreate));
       update({ helperId, phase: 'helper_created' });
       const helper = await this.#inspect(helperId);
       const helperChecks = containerMismatches(helper, { id: helperId, image, name: helperName,
         labels: { 'gogo.v2.turn': turn.nonce, 'gogo.v2.attempt': token.attemptId }, user: '0:0', entrypoint: ['node'],
-        command: [...runtime.slice(1), 'credential-write', login.name], running: false, networkMode: 'none', capAdd: ['CHOWN'], memory: 0,
+        command: [...runtime.slice(1), ...credentialWrite], running: false, networkMode: 'none', capAdd: ['CHOWN'], memory: 0,
         mounts: [{ type: 'volume', name: volumeName, destination: CREDENTIAL_DIRECTORY, rw: true }] });
       if (helperChecks.length) throw failed(mismatchMessage('credential_helper_unverified', helperChecks), undefined, 'identity_unverified');
       const sourceBefore = await login.handle.stat();
@@ -1176,6 +1181,7 @@ export class DockerLauncher {
         throw error;
       }
       return {
+        ...(colimaWorktree && { colimaWorktree: true as const }),
         args: ['--mount', `type=volume,src=${sidecar},dst=/run/egress,readonly,volume-nocopy`,
           '--mount', `type=volume,src=${volumeName},dst=${CREDENTIAL_DIRECTORY},readonly,volume-nocopy`],
         mounts: [{ type: 'volume', name: sidecar, destination: '/run/egress', rw: false },

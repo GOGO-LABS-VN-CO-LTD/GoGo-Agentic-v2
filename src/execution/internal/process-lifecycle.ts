@@ -15,6 +15,7 @@ import { scopeKey } from '../../persistence/postgres.ts';
 import { controls, dockerInspectAbsentOutput, dockerObjectAbsent } from '../../launcher/docker.ts';
 import type { ContainerExpectation, DockerClient, DockerLauncher, G5CredentialStage } from '../../launcher/docker.ts';
 import type { ProviderSlots, Turn } from '../../launcher/slots.ts';
+import { G5_COLIMA_WORKTREE_USER } from '../../launcher/pins.ts';
 import { readCli } from '../../reasoning/receipt.ts';
 import { WorkflowProjectionLag } from '../policy.ts';
 import type { Admission } from '../policy.ts';
@@ -64,7 +65,12 @@ export type StartOutcome = { kind: 'busy' } | { kind: 'running'; process: Runnin
 type UnavailableUsage = Extract<RawUsage, { source: 'unavailable' }>;
 export type Usage = { status: 'reported'; raw: Exclude<RawUsage, UnavailableUsage> }
   | { status: 'pending'; reason: UnavailableUsage['reason'] };
-export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage };
+const diagnosticText = z.string().min(1).refine(text => Buffer.byteLength(text) <= 1024 && !hasControl(text));
+export const BuilderDiagnosticSchema = z.strictObject({
+  finalAssistantMessage: diagnosticText.optional(), lastFailedToolError: diagnosticText.optional(),
+}).refine(value => value.finalAssistantMessage !== undefined || value.lastFailedToolError !== undefined);
+export type BuilderDiagnostic = z.infer<typeof BuilderDiagnosticSchema>;
+export type Finished = { result: StopResult; output: string; stderr: string; usage: Usage; diagnostic?: BuilderDiagnostic };
 type CompletionFence = (recordCompletion: () => void) => Promise<void>;
 
 const inspectSchema = z.array(z.object({
@@ -92,6 +98,48 @@ const secrets = [
 // Stored output never carries provider credentials or bearer material.
 export function redactOutput(text: string): string {
   return secrets.reduce((value, pattern) => value.replace(pattern, '[redacted]'), redactGithubTokens(text));
+}
+
+const controlCharacters = /[\p{Cc}\p{Cf}]/gu;
+function hasControl(text: string) {
+  return text.search(controlCharacters) !== -1;
+}
+function diagnosticTextFrom(text: string): string | undefined {
+  // Preserve token boundaries on the first pass and catch tokens split by format controls on the second.
+  const bytes = Buffer.from(redactOutput(redactOutput(text).replace(controlCharacters, '')).trim());
+  let end = Math.min(bytes.length, 1024);
+  // Drop the trailing partial UTF-8 character.
+  while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString() || undefined;
+}
+
+const builderEvent = z.object({
+  type: z.literal('item.completed'),
+  item: z.object({ type: z.string(), text: z.string().optional(), status: z.string().optional(),
+    exit_code: z.int().nullable().optional(), error: z.object({ message: z.string() }).nullable().optional() }),
+});
+function builderDiagnostic(output: string): BuilderDiagnostic | undefined {
+  let finalAssistantMessage: string | undefined;
+  let lastFailedToolError: string | undefined;
+  for (const line of output.split('\n')) {
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { continue; }
+    const event = builderEvent.safeParse(value);
+    if (!event.success) continue;
+    const { item } = event.data;
+    if (item.type === 'agent_message' && item.text) finalAssistantMessage = item.text;
+    if ((item.type === 'mcp_tool_call' || item.type === 'collab_tool_call') && item.status === 'failed' && item.error?.message) {
+      lastFailedToolError = item.error.message;
+    }
+    if (item.type === 'command_execution' && item.exit_code) {
+      lastFailedToolError = item.error?.message ?? `Command exited with code ${item.exit_code}`;
+    }
+  }
+  finalAssistantMessage = finalAssistantMessage && diagnosticTextFrom(finalAssistantMessage);
+  lastFailedToolError = lastFailedToolError && diagnosticTextFrom(lastFailedToolError);
+  if (finalAssistantMessage || lastFailedToolError) return {
+    ...(finalAssistantMessage && { finalAssistantMessage }), ...(lastFailedToolError && { lastFailedToolError }),
+  };
 }
 
 // Reuse the CLI receipt parser: Claude final result and Codex completed-turn usage, or a pending
@@ -275,9 +323,6 @@ export class ProcessLifecycle {
     // Admission is checked again immediately before each dispatch.
     if (!admission.active()) return { kind: 'ended', result: await this.#neverStarted(record, null) };
     const limits = this.#limits;
-    const scratch = `rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=256m`;
-    const tmpfs = { '/run/g5': `rw,nosuid,nodev,noexec,uid=${SUPERVISOR_UID},gid=${SUPERVISOR_UID},mode=0700,size=1m`,
-      '/tmp': 'rw,nosuid,nodev,noexec,size=16m', ...(workspace && { '/scratch': scratch }) };
     record = this.#advanceHeld(record, { phase: 'intent' });
     let credentials: G5CredentialStage | undefined;
     if (workspace && launcher) {
@@ -296,11 +341,16 @@ export class ProcessLifecycle {
         return { kind: 'ended', result: await this.#neverStarted(record, null) };
       }
     }
+    const { uid, gid } = credentials?.colimaWorktree ? G5_COLIMA_WORKTREE_USER : { uid: SUPERVISOR_UID, gid: SUPERVISOR_UID };
+    const user = `${uid}:${gid}`;
+    const privateTmpfs = `rw,nosuid,nodev,noexec,uid=${uid},gid=${gid},mode=0700`;
+    const tmpfs = { '/run/g5': `${privateTmpfs},size=1m`, '/tmp': 'rw,nosuid,nodev,noexec,size=16m',
+      ...(workspace && { '/scratch': `${privateTmpfs},size=256m` }) };
     const command = ['run', '--gate-timeout-ms', String(limits.startMs), '--', ...(workspace ? g5Agent : []), ...argv];
-    const workspaceArgs = workspace && credentials ? ['--user', `${SUPERVISOR_UID}:${SUPERVISOR_UID}`, '--workdir=/repo',
+    const workspaceArgs = workspace && credentials ? ['--user', user, '--workdir=/repo',
       '--mount', `type=bind,src=${workspace.root},dst=/repo`, ...credentials.args] : [];
     const expectation = (id: string, running: boolean): ContainerExpectation => ({ id, image: this.config.image, name,
-      labels: { [SLOT_LABEL]: nonce, [ATTEMPT_LABEL]: request.attemptId }, user: `${SUPERVISOR_UID}:${SUPERVISOR_UID}`,
+      labels: { [SLOT_LABEL]: nonce, [ATTEMPT_LABEL]: request.attemptId }, user,
       entrypoint: supervisor, command, running, networkMode: 'none', workdir: '/repo', memory: 512 * 1024 * 1024,
       tmpfs, mounts: [{ type: 'bind', source: workspace!.root, destination: '/repo', rw: true }, ...credentials!.mounts] });
     let createDispatched = false;
@@ -572,7 +622,9 @@ export class ProcessLifecycle {
     const result = await this.#terminate(this.#record(running.identity), running.identity, 'TERM',
       !attach.interrupted && attach.code === 0, withCompletion,
       raw.source === 'codex_turn_completed' || raw.source === 'unavailable' ? raw : undefined);
-    return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''), usage };
+    const diagnostic = running.identity.provider === 'codex' ? builderDiagnostic(output) : undefined;
+    return { result, output: redactOutput(output), stderr: redactOutput(attach.interrupted ? '' : attach.stderr ?? ''), usage,
+      ...(diagnostic && { diagnostic }) };
   }
 
   // Liveness and run deadline supervision. A supervisor the kernel reports stopped or missing for

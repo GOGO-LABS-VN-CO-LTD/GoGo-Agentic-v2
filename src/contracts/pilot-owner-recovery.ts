@@ -10,9 +10,10 @@ export const ReleaseStoppedClaimClaims = z.strictObject({
   attemptId: digest, requestId: id, requestDigest: digest, leaseId: id, leaseEpoch: revision.min(1),
   // The scheduler's digest covers both the verified stop receipt and the saved denial evidence ref.
   evidenceDigest: digest,
+  publicationProofDigest: digest.optional(),
 });
 
-export const StoppedClaimReleaseReceipt = ReleaseStoppedClaimClaims.omit({ expiresAt: true }).extend({
+export const StoppedClaimReleaseReceipt = ReleaseStoppedClaimClaims.omit({ expiresAt: true, publicationProofDigest: true }).extend({
   status: z.literal('cancelled'), proofDigest: digest, from: z.literal('leased'), to: z.literal('cancelled'),
 });
 

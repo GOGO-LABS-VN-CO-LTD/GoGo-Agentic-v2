@@ -1242,11 +1242,12 @@ export function g5VerifierAuthorityCase(t: TestContext, loss: 'revoke' | 'expiry
 }
 
 export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, missingPin = false,
-  cancellation?: 'release-stopped' | 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
+  cancellation?: 'release-stopped' | 'release-empty-diff' | 'release-outside-path' | 'before_launch' | 'running' | 'probe_lost' | 'publish_dispatched' | 'stop_before_cancel',
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
   verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
+  const prePublishRelease = cancellation === 'release-empty-diff' || cancellation === 'release-outside-path';
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
@@ -1367,7 +1368,7 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const nextRunId = runId + '-next';
     const nextPath = pilotPlanPath(config, nextRunId);
     const nextGrants = planner === 'windows' ? goalGrants(nextPath, '-next') : undefined;
-    const releasePeerGrants = cancellation === 'release-stopped' ? goalGrants(nextPath, '-next') : undefined;
+    const releasePeerGrants = (cancellation === 'release-stopped' || prePublishRelease) ? goalGrants(nextPath, '-next') : undefined;
     const critic = planner === 'resume' || planner === 'old-goal' ? pilotCriticCases['critic-pass']
       : planner && planner in pilotCriticCases ? pilotCriticCases[planner as keyof typeof pilotCriticCases] : undefined;
     const plannerBrain = 'g5-pilot-planning';
@@ -4555,12 +4556,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const claimEvidence = async () => (await query(
             'SELECT disposition,verified_stop_digest IS NOT NULL AS verified FROM v2.scheduler_claims WHERE (scope_id,request_id)=($1,$2)',
             [key, requestId])).rows;
-          if (cancellation === 'release-stopped') {
+          if (cancellation === 'release-stopped' || prePublishRelease) {
+            const reason = cancellation === 'release-empty-diff' ? 'publish_diff_denied'
+              : cancellation === 'release-outside-path' ? 'workspace_path_denied' : 'execution_failed';
+            const status = cancellation === 'release-outside-path' ? 'denied' : 'blocked';
             const failed = (error: Error & { stdout?: string }) => {
-              assert.partialDeepStrictEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_failed' });
+              assert.partialDeepStrictEqual(JSON.parse(error.stdout ?? ''), { status, reason });
               return true;
             };
-            await assert.rejects(runEntry({ G5_TEST_EXECUTION_FAILED: '1' }), failed);
+            await assert.rejects(runEntry(prePublishRelease ? {
+              G5_TEST_EMPTY_DIFF: cancellation === 'release-empty-diff' ? '1' : '0',
+              G5_TEST_UNSAFE_DIFF: cancellation === 'release-outside-path' ? '1' : '0', G5_TEST_DIAGNOSTIC: '1',
+            } : { G5_TEST_EXECUTION_FAILED: '1' }), failed);
             assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
             const { rows: [stopped] } = await query(`SELECT c.verified_stop_digest,l.state FROM v2.scheduler_claims c
               JOIN v2.leases l USING (scope_id,lease_id) WHERE (c.scope_id,c.request_id)=($1,$2)`, [key, requestId]);
@@ -4602,21 +4609,116 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               return;
             }
 
+            const denialDirectory = join(tenantRoot, 'artifacts');
+            let publicationProofDigest: string | undefined;
+            let prePublishConfig: string | undefined;
+            if (prePublishRelease) {
+              const denialName = (await readdir(denialDirectory)).find(name => name.endsWith('.denied.json'));
+              assert.ok(denialName);
+              const denialFile = join(denialDirectory, denialName);
+              const original = await readFile(denialFile, 'utf8');
+              const artifact = z.object({ diagnostic: z.strictObject({
+                finalAssistantMessage: z.string(), lastFailedToolError: z.literal('fixture final tool error'),
+              }) }).parse(JSON.parse(original));
+              assert.equal(artifact.diagnostic.finalAssistantMessage,
+                'fixture final [redacted] ' + 'é'.repeat(499));
+              assert.ok(!/p499sentinel|fixture-private-output|command_execution|\u001b/u.test(original));
+              await assert.rejects(runEntry(), failed);
+              assert.equal(await readFile(denialFile, 'utf8'), original);
+              assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+
+              const snapshotArgs = [dirname(manifestFile), attempt.inventoryRoot, denialDirectory, attempt.ledgerPath] as const;
+              const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
+              // A discarded preparation still proves there was a publication attempt for this key.
+              const ledger = new DatabaseSync(attempt.ledgerPath);
+              try {
+                ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
+                  .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
+                await assert.rejects(snapshotStoppedClaim(...snapshotArgs), /BLOCKED release_stopped_publication/u);
+                assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+              } finally {
+                ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
+                ledger.close();
+              }
+              const snapshot = await snapshotStoppedClaim(...snapshotArgs);
+              subtest.after(() => rm(snapshot.directory, { recursive: true, force: true }));
+              assert.equal(snapshot.evidenceDigest, stopped?.verified_stop_digest);
+              publicationProofDigest = digest.parse(snapshot.publicationProofDigest);
+              prePublishConfig = await files.file('release-runtime-custody.json', JSON.stringify({ ...config,
+                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') } },
+              }));
+
+              // Run the commands from the exported manifest in a disposable linked worktree.
+              const promptTree = join(tenantRoot, 'prompt-worktree');
+              execFileSync('git', ['-C', worktree, 'worktree', 'add', '--detach', promptTree, exported.write.baseSha]);
+              try {
+                const git = (...args: string[]) => execFileSync('git', args, { cwd: promptTree, encoding: 'utf8' });
+                const head = git('rev-parse', 'HEAD');
+                const index = git('ls-files', '--stage');
+                const commands = manifest.prompt.split('\n').filter(line => line.startsWith('printf '));
+                assert.equal(commands.length, 2);
+                assert.match(commands[1]!, /\| cmp -s - g5-proof\.txt$/u);
+                assert.match(manifest.prompt, /uncommitted/u);
+                execFileSync('/bin/sh', ['-ec', commands.join('\n')], { cwd: promptTree });
+                assert.equal(await readFile(join(promptTree, 'g5-proof.txt'), 'utf8'), runId + '\n');
+                assert.equal(git('status', '--porcelain'), '?? g5-proof.txt\n');
+                assert.equal(git('rev-parse', 'HEAD'), head);
+                assert.equal(git('ls-files', '--stage'), index);
+              } finally { execFileSync('git', ['-C', worktree, 'worktree', 'remove', '--force', promptTree]); }
+            }
+
             const claims = { version: 1, action: 'release-stopped-claim', path: exported.path, owner: owner.subject,
               environmentId: config.environmentId, policyDigest: config.policyDigest, scopeEpoch: exported.scopeEpoch,
               attemptId: exported.attemptId, requestId, requestDigest: canonicalDigest(exported),
               leaseId: exported.leaseId, leaseEpoch: exported.leaseEpoch, evidenceDigest: digest.parse(stopped?.verified_stop_digest),
+              ...(publicationProofDigest && { publicationProofDigest }),
               expiresAt: new Date(Date.now() + 180_000).toISOString() };
             const proofFile = async (name: string, input: typeof claims) => files.file(name, JSON.stringify({
               claims: input, signature: sign(null, Buffer.from(canonicalize(1, input)), files.ownerKey.privateKey).toString('base64url'),
             }));
             const file = await proofFile('release-stopped.json', claims);
+            if (prePublishRelease) {
+              const releaseRuntime = (proof = file) => invoke([], { G5_TEST_DISPATCH_CONFIG: prePublishConfig },
+                'release-stopped-claim', path.goalId, proof);
+              const wrong = await proofFile('release-wrong-publication.json', { ...claims, publicationProofDigest: '0'.repeat(64) });
+              await assert.rejects(releaseRuntime(wrong), /BLOCKED release_stopped_publication/u);
+
+              const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
+              const effect = [key, path.goalId, exported.path.planId, exported.path.taskId, exported.path.executionRunId, action];
+              const intent = { version: 1, kind: 'g5_publish', intent: canonicalDigest(effect), sha: exported.write?.baseSha };
+              await restoreTurnFixture(`INSERT INTO v2.action_intents (scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
+                VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...effect, { ...intent, path: exported.path, logicalActionId: action, state: 'recorded' }]);
+              await restoreTurnFixture(`INSERT INTO v2.delivery_attempts
+                (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,true)`, [...effect, exported.attemptId, intent, exported.leaseId, exported.leaseEpoch]);
+              await restoreTurnFixture(`INSERT INTO v2.effect_receipts
+                (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,status,evidence_id,evidence_revision,evidence_digest)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,1,'absent',$7,1,$8)`, [...effect, exported.attemptId, canonicalDigest(intent)]);
+              try {
+                await assert.rejects(releaseRuntime(), /BLOCKED release_stopped_ineligible/u);
+                assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
+                assert.equal((await query('SELECT 1 FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rowCount, 0);
+              } finally {
+                for (const table of ['effect_receipts', 'delivery_attempts', 'action_intents']) {
+                  await restoreTurnFixture(`DELETE FROM v2.${table} WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id)=($1,$2,$3,$4,$5,$6)`, effect);
+                }
+              }
+              const receipt = await releaseRuntime();
+              assert.partialDeepStrictEqual(receipt, { action: claims.action, evidenceDigest: claims.evidenceDigest,
+                attemptId: claims.attemptId, from: 'leased', to: 'cancelled' });
+              assert.deepEqual(await releaseRuntime(), receipt);
+              assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
+              assert.partialDeepStrictEqual(await runCard(), { status: 'signature_required', approvalId });
+              const { rows: [oldGoal] } = await query('SELECT admission_open,workflow_phase FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2',
+                [key, path.goalId]);
+              assert.deepEqual(oldGoal, { admission_open: true, workflow_phase: 'executing' });
+              return;
+            }
             const wrong = await proofFile('release-stopped-mismatched.json', { ...claims, evidenceDigest: '0'.repeat(64) });
             await assert.rejects(cli('release-stopped-claim', path.goalId, wrong), /BLOCKED release_stopped_evidence/u);
             const wrongScope = await proofFile('release-stopped-foreign.json', { ...claims,
               path: { ...claims.path, scope: { ...claims.path.scope, productId: 'foreign-product' } } });
             await assert.rejects(cli('release-stopped-claim', path.goalId, wrongScope), /BLOCKED owner_recovery_binding/u);
-            const denialDirectory = join(tenantRoot, 'artifacts');
             const denialName = (await readdir(denialDirectory)).find(name => name.endsWith('.denied.json'));
             assert.ok(denialName);
             const denialPath = join(denialDirectory, denialName);

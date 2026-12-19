@@ -25,9 +25,13 @@ export async function getUpdates(transport: TelegramBotTransport, offset: number
   return { state: 'success', updates: body.result } as const;
 }
 
+const sentMessage = z.object({ ok: z.literal(true), result: z.object({ message_id: z.int() }) });
+
 export async function sendTopicReply(transport: TelegramBotTransport, chatId: string, topicId: string, text: string) {
   const response = await transport({ method: 'sendMessage', body: { chat_id: chatId, message_thread_id: Number(topicId), text } });
-  if (response.status !== 200 || !z.object({ ok: z.literal(true), result: z.object({ message_id: z.int() }) }).safeParse(response.body).success) {
+  const parsed = sentMessage.safeParse(response.body);
+  if (response.status !== 200 || !parsed.success) {
     throw new Error('telegram_reply_unconfirmed');
   }
+  return parsed.data.result.message_id;
 }

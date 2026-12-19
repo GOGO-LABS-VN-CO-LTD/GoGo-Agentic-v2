@@ -1147,6 +1147,44 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
+  await t.test('#508 Telegram Owner decisions replay and deliver the completed Run', async suite => {
+    const name = 'v2_telegram_owner_decisions';
+    const { db, caseJournal } = await telegramDatabase(suite, name);
+    const fixture = await reviewFixture('qt-owner-decisions', [], plan.tasks, db, caseJournal);
+    const foreign = await reviewFixture('qt-foreign-run', [], plan.tasks, db, caseJournal);
+    const card = await foreign.reviews.open(foreign.telegram, foreign.target);
+    const callbackData = card.buttons.find(button => button.kind === 'reject')!.callbackData;
+    fixture.policy.reconcileLifecycle = (_context, target, command) => Promise.resolve(
+      target.goalId === fixture.target.goalId && command.kind === 'complete' && command.evidence.digest === evidence.digest);
+    const project = (sequence: number) => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState);
+    const { telegramOwnerDecisionCase } = await import('./telegram-long-poll.ts');
+    await telegramOwnerDecisionCase(suite, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+      foreign: { target: foreign.target, callbackData },
+      async project(sequence) {
+        await project(sequence);
+        return fixture.orderState.phase;
+      },
+      async successor(approvalId, revision, parent) {
+        const { prepared } = await fixture.successor(approvalId, revision, parent);
+        await project(revision + 1);
+        return prepared;
+      },
+      async finish(approvalId, revision) {
+        const proof = await project(revision);
+        const admitted = await fixture.commands.ordered(contexts.admission, { ...commandFields('qt-admit', revision),
+          path: fixture.target, kind: 'admit_plan', approvalId }, proof);
+        await project(admitted.sequence);
+        assert.equal(fixture.orderState.phase, 'executing');
+        const verified = await fixture.commands.execute(fixture.cli, { ...commandFields('qt-verify', admitted.sequence),
+          path: fixture.target, kind: 'goal_control', control: { kind: 'verify' } });
+        await project(verified.sequence);
+        assert.equal(fixture.orderState.phase, 'verifying');
+        return fixture.commands.execute(fixture.cli, { ...commandFields('qt-complete', verified.sequence),
+          path: fixture.target, kind: 'goal_control', control: { kind: 'complete', evidence } });
+      },
+    });
+  });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

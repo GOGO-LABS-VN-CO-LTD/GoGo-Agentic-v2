@@ -73,6 +73,16 @@ const replayReviewInput = z.union([
 ]);
 type ReplayReviewInput = z.infer<typeof replayReviewInput>;
 
+const requestChangesLabel = 'Request changes';
+
+function replayResponse(ticket: ReviewTicket, token: string): ReviewResponse | undefined {
+  const button = ticket.buttons.find(button => button.token === token);
+  if (button?.kind === 'approve' || button?.kind === 'reject') return { kind: button.kind };
+  // The button submits the displayed request without any additional Owner notes.
+  if (button?.kind === 'request_changes') return { kind: button.kind, text: requestChangesLabel };
+}
+
+
 export class OwnerReview {
   constructor(private readonly broker: ConnectionBroker, private readonly ingress: Pick<GoalIngress, 'submit'>,
     private readonly policy: IngressPolicy,
@@ -167,7 +177,7 @@ export class OwnerReview {
   }
 
   // Only these facts about a fresh poll update are terminal. A missing, answered
-  // or stale ticket, a button other than approve, and opening a completed or
+  // or stale ticket, an unsupported button, and opening a completed or
   // cancelled Goal can be discarded. Authorization and command failures propagate.
   async #pollReview(context: TenantContext, path: GoalPath, input: ReplayReviewInput, commandId: string):
     Promise<{ ignored: 'rejected' } | { ticket: ReviewTicket } | null> {
@@ -191,7 +201,7 @@ export class OwnerReview {
       const ticket = ReviewTicket.parse(row.body);
       if (!this.#ticketBound(context, ticket) || ticket.scopeEpoch !== head.scope_epoch
           || (ticket.plan?.path.planId ?? null) !== head.plan_id
-          || !ticket.buttons.some(button => button.token === token && button.kind === 'approve')
+          || !replayResponse(ticket, token)
           || !await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision)) return { ignored: 'rejected' };
       const digest = head.plan_id ? planDigest((await loadPlan(sql, context, path, head)).plan) : null;
       return digest === (ticket.plan?.digest ?? null) ? { ticket } : { ignored: 'rejected' };
@@ -207,7 +217,18 @@ export class OwnerReview {
     const correlationId = canonicalDigest({ path, telegram, session: context.sessionId, epoch: context.scopeEpoch, input, commandId });
     const candidate = poll && !poll.redelivery ? await this.#pollReview(context, path, input, commandId) : null;
     if (candidate && 'ignored' in candidate) return candidate;
-    await this.authorizeTelegram(context, path, opening ? 'telegram.command.goal-review' : 'telegram.command.goal-approve');
+    // Consumed tickets still identify the operation for authorization on redelivery.
+    let operation: Extract<OperationId, `telegram.command.${string}`> = 'telegram.command.goal-review';
+    if (!opening) {
+      const [reviewId, token] = input.callbackData;
+      const ticket = candidate?.ticket ?? await this.broker.run(context, access, async sql => {
+        const row = await this.#ticketRow(sql, path, reviewId);
+        return row && ReviewTicket.parse(row.body);
+      });
+      const response = ticket && replayResponse(ticket, token);
+      operation = response ? telegramResponseOperation[response.kind] : 'telegram.command.goal-approve';
+    }
+    await this.authorizeTelegram(context, path, operation);
     const saved = () => this.broker.run(context, access, async sql => {
       if (!await this.#matchesGoalOwner(sql, context, path)) return deny('goal_owner_required');
       const row = (await sql.query('SELECT body FROM v2.inbox WHERE scope_id=$1 AND command_id=$2',
@@ -233,10 +254,9 @@ export class OwnerReview {
       }
       const [reviewId, token] = input.callbackData;
       ticket = candidate?.ticket ?? await this.#ticket(context, path, reviewId);
-      const button = ticket.buttons.find(candidate => candidate.token === token);
-      if (button?.kind !== 'approve') return deny('owner_review_binding_mismatch');
+      const response = replayResponse(ticket, token) ?? deny('owner_review_binding_mismatch');
       responseValidated = true;
-      return await this.#submitResponse(context, path, ticket, token, { kind: button.kind }, { commandId, correlationId, ...(poll && { poll }) });
+      return await this.#submitResponse(context, path, ticket, token, response, { commandId, correlationId, ...(poll && { poll }) });
     } catch (error) {
       const committed = await saved();
       if (committed) return committed;
@@ -288,7 +308,7 @@ export class OwnerReview {
       if (canonicalDigest(question) !== ticket.question.digest) return deny('owner_review_binding_mismatch');
     }
     const labels = { approve: ticket.plan?.taskId ? 'Approve high-risk task' : 'Approve', reject: 'Reject',
-      request_changes: 'Request changes', question: 'Ask a question', answer: 'Answer', answer_text: 'Reply', run: 'Run' };
+      request_changes: requestChangesLabel, question: 'Ask a question', answer: 'Answer', answer_text: 'Reply', run: 'Run' };
     return { reviewId: ticket.reviewId, taskId: ticket.plan?.taskId ?? null,
       confirmationDigest: ticket.plan?.confirmationDigest ?? null, expiresAt: ticket.expiresAt, status, question,
       buttons: ticket.buttons.map(button => ({

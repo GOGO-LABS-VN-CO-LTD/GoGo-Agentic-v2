@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import { recordOwnerDecision } from '../../src/contracts/admission.ts';
-import { planDigest } from '../../src/contracts/digests.ts';
+import { planBytes, planDigest } from '../../src/contracts/digests.ts';
 import { reviewButtons, reviewFacts } from '../../src/planning/owner-review.ts';
 import { gogoGoal, telegramReview } from '../../src/planning/review-ingress.ts';
 import type { TelegramReviewGateway } from '../../src/planning/review-ingress.ts';
@@ -10,6 +10,18 @@ import { address, RecordingTelegram, replaySession } from '../fixtures/telegram-
 import { authenticate, decisionAuthority, end, epoch, gogo, now, owner, personal, planAuthority, planPath, session } from '../contracts/fixtures.ts';
 import type { Callback } from '../../src/contracts/domain.ts';
 import { independentCritique } from '../fixtures/critique.ts';
+
+import { telegramOnce } from '../../src/entry/telegram.ts';
+import { sendTopicReply } from '../../src/telegram/get-updates.ts';
+import { Commands } from '../../src/persistence/commands.ts';
+import type { Command } from '../../src/persistence/commands.ts';
+import { PolicyGate } from '../../src/persistence/policy.ts';
+import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
+import type { Connection } from '../../src/persistence/postgres.ts';
+import { fixtureDeployment } from '../integration/pg-fixture.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { v1ReviewCallback, v1ReviewRef } from '../fixtures/telegram-review.ts';
 
 const path = { scope: gogo, goalId: planPath.goalId };
 const cli = authenticate('owner');
@@ -109,4 +121,76 @@ void test('V2-011 a model worker using the Owner subject and session still canno
     taskId: null, executionRunId: null, subject: owner, sessionId: cli.sessionId, expiresAt: end, planDigest: digest,
     scopeEpoch: epoch, expectedRevision: live.revision };
   assert.throws(() => recordOwnerDecision(worker, callback, decisionAuthority(live, callback)), /current_owner_required/);
+});
+
+void test('#508 telegramOnce submits both Owner replan buttons', async t => {
+  const context = replaySession(cli, path)(address);
+  const buttons = reviewButtons(undefined, null, null, false);
+  const card = { reviewId: ticket, owner, sessionId: context.sessionId, membershipEpoch: epoch,
+    telegram: address, commandRevision: 3, scopeEpoch: plan.scopeEpoch, expiresAt: end, runApprovalId: null, question: null,
+    plan: { path: plan.path, digest, revision: plan.revision, manifestDigest: digest, confirmationDigest: digest, taskId: null },
+    buttons };
+  const goal = { version: 1, path, environmentId: fixtureDeployment.environmentId, objective: 'Review the plan',
+    owner, phase: 'awaiting_approval', workflowSequence: 3, projectionLag: 0, createdAt: now };
+  const connection: Connection = {
+    release() {},
+    query(statement, parameters) {
+      const rows = statement.startsWith('SELECT pg_try_advisory_lock') ? [{ acquired: true }]
+        : statement.includes('v2.resolve_principal') ? [{ scope_id: scopeKey(gogo), actor_id: owner.actorId,
+          principal_id: owner.principalId, role: parameters?.[0] === 'worker' ? 'service' : 'owner', epoch }]
+        : statement.includes('v2.policy_facts') ? [{ environment_id: fixtureDeployment.environmentId,
+          policy_digest: rolePolicyDigest(fixtureDeployment.rolePolicy) }]
+        : statement.includes('v2.lock_open_gate') ? [{ ready: true }]
+        : statement.includes('v2.telegram_poll_operator') ? [{ allowed: true }]
+        : statement.includes('RETURNING next_offset') ? [{ next_offset: 0, epoch: '1', generation: '0' }]
+        : statement.includes('v2.finish_telegram_poll') ? [{ finished: true }]
+        : statement.includes('FROM v2.telegram_bindings') ? [{ binding_id: 'fixture-topic', goal_id: path.goalId, review_ref: v1ReviewRef }]
+        : statement.includes('FROM v2.goals') ? [{ owner_actor: owner.actorId, owner_id: owner.principalId }]
+        : statement.includes('FROM v2.goal_heads') ? [{ revision: 3, sequence: 3, scope_epoch: plan.scopeEpoch,
+          plan_id: plan.path.planId, admission_open: false, workflow_phase: 'awaiting_approval' }]
+        : statement.includes('FROM v2.owner_reviews') ? [{ body: card }]
+        : statement.includes('FROM v2.plan_versions') ? [{ plan, goal, digest, canonical_bytes: planBytes(plan) }]
+        : [];
+      return Promise.resolve({ rows, rowCount: rows.length || Number(statement.startsWith('UPDATE v2.telegram_polls')) });
+    },
+  };
+  const operations: string[] = [];
+  t.mock.method(PolicyGate.prototype, 'authorize', () => Promise.resolve());
+  const submitted: Command[] = [];
+  t.mock.method(Commands.prototype, 'executeTelegramReview', (_context: unknown, command: Command) => {
+    submitted.push(command);
+    return Promise.resolve({ eventId: command.eventId });
+  });
+  for (const kind of ['reject', 'request_changes'] as const) {
+    const token = buttons.find(button => button.kind === kind)!.token;
+    const update = { ...v1ReviewCallback, callback_query: { ...v1ReviewCallback.callback_query, data: ticket + '.' + token } };
+    const result = await telegramOnce({ pool: { connect: () => Promise.resolve(connection), end: () => Promise.resolve() },
+      journal: { head: () => Promise.resolve({ sequence: 0, hash: '0'.repeat(64) }) },
+      deployment: { ...fixtureDeployment, telegramProduct: gogo },
+      bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
+      senderSessionId: context.sessionId, pollOperator: { externalId: 'fixture', sessionId: 'fixture' },
+      authority: { verifyReviewTopic: () => Promise.resolve(true),
+        resolvePlanDigests: () => assert.fail('unexpected live plan authority'),
+        resolveDecision: () => assert.fail('unexpected approval authority'),
+        resolveReplan: () => assert.fail('unexpected replan authority'),
+      }, intake: emptyGoalIntake,
+      transportForBot: () => () => Promise.resolve({ status: 200, body: { ok: true, result: [update] } }),
+      grant: (_context, { operation }) => {
+        operations.push(operation);
+        return Promise.resolve({ grantId: 'fixture', revision: 1, revokeEpoch: 0 });
+      },
+    });
+    assert.equal(result.dispositions[0]?.disposition, 'command', kind);
+    const command = submitted.at(-1);
+    assert.ok(command?.kind === 'respond_owner_review');
+    assert.equal(command.response.kind, kind);
+    assert.equal(command.planDigest, digest);
+  }
+  assert.deepEqual(operations, ['telegram.command.goal-reject', 'telegram.command.goal-request-changes']);
+});
+
+void test('#508 Telegram sendMessage returns the confirmed message ID', async () => {
+  assert.equal(await sendTopicReply(() => Promise.resolve({
+    status: 200, body: { ok: true, result: { message_id: 123 } },
+  }), address.chatId, address.topicId, 'Goal cancelled'), 123);
 });

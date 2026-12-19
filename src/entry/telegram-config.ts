@@ -25,6 +25,7 @@ export type TelegramOnceConfig = {
   senderSessionId: string;
   pollOperator: Pick<AuthenticatedIdentity, 'externalId' | 'sessionId'>;
   resetOwner?: TelegramAddress;
+  reportOwner?: TelegramAddress;
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;

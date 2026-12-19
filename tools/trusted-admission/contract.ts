@@ -98,6 +98,7 @@ const caseLabels = {
     '#454/A-01 caller grant receipts require the pilot provision login',
     '#454/A-02 create predecessor migration preserves historical caller receipts',
   ],
+  'integration-postgres-a': ['#508 Telegram Owner decisions replay and deliver the completed Run'],
   // Stored schema-v1 canonical decisions still carry this slot.
   'integration-postgres-b': [...cancellationCases, ...publicationCases],
   'integration-postgres-b-publication': [

@@ -23,11 +23,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { decodeTimeoutType, defaultPayloadConverter, TimeoutType } from '@temporalio/common';
 import type { TestContext } from 'node:test';
+import type { TelegramAddress } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import type { Anchor, Snapshot, Step } from '../../src/temporal/workflows/protocol.ts';
 import type { WorkflowHandle } from '@temporalio/client';
 import type { WorkflowTestTiming } from '../../src/temporal/workflows/timing.ts';
 import { goalKey, workflowKey } from '../../src/persistence/commands.ts';
+import type { CommandAuthority } from '../../src/persistence/commands.ts';
+import { ReviewTicket } from '../../src/planning/owner-review.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { Effects } from '../../src/persistence/effects.ts';
 import { postgresPool, scopeKey, withConnection } from '../../src/persistence/postgres.ts';
@@ -35,8 +38,8 @@ import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { controlActivities, reasoningActivities } from '../../src/temporal/activities.ts';
 import { opaqueWorkflowId, workflowQueues } from '../../src/temporal/wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, REDRIVE_SIGNAL, STATE_QUERY, WORKFLOW_TYPE, WAKE_SIGNAL, reduce } from '../../src/temporal/workflows/protocol.ts';
-import { gogo, owner, evidence, hash, model, planAuthority, productB } from '../contracts/fixtures.ts';
-import { challenger, fixtureAuthor, fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
+import { gogo, owner, evidence, hash, model, planAuthority, productB, grantAuthority, ownerGrant, planningMetadata } from '../contracts/fixtures.ts';
+import { challenger, fixtureAuthor, fixtureReview, fixtureReviewFor, seedPlanCritique } from '../fixtures/critique.ts';
 import {
   approvalPath, dependencies, environmentId, fields, fixtureCallback, fixturePlan, goalFor, markers, namespace, scanHistory,
   pathFor, question, retryScope, seedFixture,
@@ -314,6 +317,119 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
         phase: 'cancelled', workflowSequence: finished.event.sequence, projectionLag: 0,
       });
     });
+    // A real Workflow projection releases the report for the same logical Run.
+    const reportPath = pathFor('telegram-terminal');
+    const { fixtureDeployment, provision, seedFixtureIdentity, storeGrant } = await import('./pg-fixture.ts');
+    const { seedTelegramBinding, seedTelegramPollOperator, seedTelegramReviewGrants } = await import('./telegram-long-poll.ts');
+    const { address, replaySession, v1ReviewCallback, v1ReviewCommand, v1ReviewRef } = await import('../fixtures/telegram-review.ts');
+    const { LegacyCommandsFixture } = await import('../fixtures/legacy-ingress.ts');
+    const { telegramOnce, telegramReport } = await import('../../src/entry/telegram.ts');
+    const { emptyGoalIntake } = await import('../fixtures/goal-artifacts.ts');
+    const journal = { head: () => Promise.resolve(genesis) };
+    const planPath = { ...reportPath, planId: 'telegram-terminal-plan' };
+    const reportTasks = fixturePlan.tasks.map(task => ({ ...task, path: { ...planPath, taskId: task.path.taskId } }));
+    const reportPlan = { ...fixturePlan, path: planPath, tasks: reportTasks,
+      planning: planningMetadata({ ...fixturePlan, tasks: reportTasks }, fixtureDeployment.environmentId) };
+    const approvalGrant = { ...ownerGrant, kind: 'direct' as const, grantId: 'telegram-terminal-approval',
+      expiresAt: '2999-01-01T00:00:00Z',
+      capability: { ...ownerGrant.capability, resource: { ...planPath, kind: 'approval' as const, taskId: null, resourceId: planPath.planId } } };
+    const reportAuthority: CommandAuthority = {
+      reviewTelegramProduct: gogo,
+      verifyReviewTopic: (_context, path, sender: TelegramAddress) =>
+        Promise.resolve(path.goalId === reportPath.goalId && canonicalDigest(sender) === canonicalDigest(address)),
+      resolvePlanDigests: () => Promise.resolve({ effectiveConfigDigest: hash, grantSnapshotDigest: hash, budgetPolicyDigest: hash,
+        review: fixtureReviewFor(reportPlan) }),
+      resolveDecision: () => assert.fail('unexpected direct decision'),
+      resolveReplan: () => assert.fail('unexpected replan'),
+      authorizeReviewDecision: () => Promise.resolve({
+        grants: { ...grantAuthority([approvalGrant]), denyWatermark: 0, replayedDenyWatermark: 0 },
+        authorization: { capability: approvalGrant.capability,
+          grant: { grantId: approvalGrant.grantId, revision: approvalGrant.revision, revokeEpoch: approvalGrant.revokeEpoch } },
+      }),
+      authorizeAdmission: () => Promise.resolve(approvalGrant),
+      reviewExecution: () => Promise.resolve('eligible'),
+      reconcileLifecycle: (_context, path, input) => Promise.resolve(
+        path.goalId === reportPath.goalId && input.kind === 'complete' && input.evidence.digest === evidence.digest),
+    };
+    await provision(admin, async sql => {
+      await sql.query("UPDATE v2.memberships SET purposes=array_append(purposes,'owner-review') WHERE scope_id=$1 AND principal_id=$2",
+        [scopeKey(gogo), owner.principalId]);
+      await seedFixtureIdentity(sql, replaySession(ownerContext, reportPath)(address));
+      await seedTelegramPollOperator(sql, ownerContext);
+      await seedTelegramBinding(sql, 'terminal-topic', reportPath, v1ReviewRef);
+      await storeGrant(sql, approvalGrant, ownerContext);
+    });
+    const telegramConfig = {
+      pool, journal, deployment: { ...fixtureDeployment, telegramProduct: gogo },
+      bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
+      senderSessionId: replaySession(ownerContext, reportPath)(address).sessionId,
+      pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
+      reportOwner: address, authority: reportAuthority, intake: emptyGoalIntake,
+      grant: (_context: unknown, { operation }: { operation: string }) =>
+        Promise.resolve({ grantId: 'telegram-long-poll/' + operation, revision: 1, revokeEpoch: 0 }),
+    };
+    const reportCommands = new LegacyCommandsFixture(broker, reportAuthority);
+    const reportIngress = new GoalIngress(broker, reportCommands, client, fixtureDeployment.environmentId);
+    const reportOrder = new GoalOrder(broker, workerContext, gogo, reportCommands);
+    const connection = await NativeConnection.connect({ address: endpoint.address });
+    try {
+      const reportWorker = await Worker.create(timedControlOptions({ connection, namespace, environmentId: fixtureDeployment.environmentId,
+        scope: gogo, buildId: 'telegram-terminal', order: reportOrder, notifyWorkflow: () => assert.fail('unexpected workflow notice') }));
+      await reportWorker.runUntil(async () => {
+        const goal = { ...goalFor(reportPath), environmentId: fixtureDeployment.environmentId };
+        await reportIngress.submit(ownerContext, { ...fields(reportPath, 'create', 0), kind: 'create_goal', goal });
+        const run = client.workflow.getHandle(opaqueWorkflowId(workflowKey(goal.environmentId, reportPath)));
+        await stateAt(run, state => state.cursor.sequence === 1);
+        const runId = (await run.describe()).runId;
+        await seedPlanCritique(admin, ownerContext, reportPlan);
+        await reportIngress.submit(ownerContext, { ...fields(reportPath, 'plan', 1), kind: 'publish_plan', plan: reportPlan });
+        await seedTelegramReviewGrants(admin, reportPath, reportPlan, ownerContext);
+        await stateAt(run, state => state.phase === 'awaiting_approval' && state.cursor.sequence === 2);
+        const poll = (update: unknown) => telegramOnce({ ...telegramConfig,
+          transportForBot: () => request => {
+            assert.equal(request.method, 'getUpdates');
+            return Promise.resolve({ status: 200, body: { ok: true, result: [update] } });
+          },
+        });
+        const opened = await poll(v1ReviewCommand);
+        assert.equal(opened.dispositions[0]?.disposition, 'command');
+        await stateAt(run, state => state.cursor.sequence === 3);
+        const { rows: [review] } = await withConnection(admin, sql => sql.query(
+          'SELECT body FROM v2.owner_reviews WHERE (scope_id,goal_id,sequence)=($1,$2,3)', [...goalKey(reportPath)]));
+        const ticket = ReviewTicket.parse(review?.body);
+        assert.equal(ticket.plan?.digest, planDigest(reportPlan));
+        const button = ticket.buttons.find(button => button.kind === 'approve');
+        assert.ok(button);
+        const approved = await poll({ ...v1ReviewCallback, callback_query: { ...v1ReviewCallback.callback_query,
+          data: ticket.reviewId + '.' + button.token } });
+        assert.equal(approved.dispositions[0]?.disposition, 'command');
+        const executing = await stateAt(run, state => state.phase === 'executing');
+        const verified = await reportIngress.submit(ownerContext, { ...fields(reportPath, 'verify', executing.cursor.sequence),
+          kind: 'goal_control', control: { kind: 'verify' } });
+        await stateAt(run, state => state.phase === 'verifying' && state.cursor.sequence === verified.event.sequence);
+        const { event } = await reportIngress.submit(ownerContext, { ...fields(reportPath, 'finish', verified.event.sequence),
+          kind: 'goal_control', control: { kind: 'complete', evidence } });
+        await run.result();
+        assert.equal((await run.describe()).runId, runId);
+        assert.equal(await telegramReport({ ...telegramConfig,
+          transportForBot: () => request => {
+            assert.deepEqual(request, { method: 'sendMessage',
+              body: { chat_id: address.chatId, message_thread_id: Number(address.topicId), text: 'Goal completed' } });
+            return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 509 } } });
+          },
+        }), true);
+        const { rows: [receipt] } = await withConnection(admin, sql => sql.query(`SELECT o.telegram_receipt,s.phase,
+          s.lineage = h.workflow_lineage AS same_run FROM v2.outbox o JOIN v2.workflow_steps s USING (scope_id,goal_id,sequence)
+          JOIN v2.goal_heads h USING (scope_id,goal_id) WHERE (o.scope_id,o.goal_id,o.event_id)=($1,$2,$3)`,
+        [...goalKey(reportPath), event.eventId]));
+        assert.deepEqual(receipt, { telegram_receipt: { chatId: address.chatId, topicId: address.topicId, messageId: 509 },
+          phase: 'completed', same_run: true });
+        st.diagnostic(JSON.stringify({ approvalEventId: approved.dispositions[0]?.eventId,
+          terminalEventId: canonicalDigest(event.eventId), messageId: 509 }));
+      });
+    } finally {
+      await connection.close();
+    }
     assert.deepEqual(resumed.wait, initial.wait);
     assert.equal((await handle(waitPath).describe()).runId, runId);
     assert.deepEqual((await create(waitPath)).event, created.event);

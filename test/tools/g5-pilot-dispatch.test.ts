@@ -13,7 +13,7 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -28,7 +28,6 @@ import type { UsageLedgerRecord } from '../../src/contracts/usage.ts';
 import { ExecutionRequestSchema, sandboxPublishArguments, stopEvidence } from '../../src/contracts/execution.ts';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { promisify } from 'node:util';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
 import { pilotBudgetDigest } from '../../src/reasoning/routes.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
@@ -51,19 +50,20 @@ import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStopped
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
-import { waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
+import { closeRecoveryFaultEnv, launchPilotWrapper, waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
-void test('#509/497 recovery admission wait preserves an early await-claim exit', { timeout: 40_000 }, async t => {
+void test('#509/497 recovery admission wait preserves an early await-claim wrapper exit', { timeout: 40_000 }, async t => {
   const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
+  const entry = await fs.realpath('src/entry/g5-pilot-dispatch-preload.ts');
+  const env = { ...process.env, G5_DISPATCH_PRELOAD: entry, G5_DISPATCH_PRELOAD_SHA256: sha256(await fs.readFile(entry)),
+    ...await closeRecoveryFaultEnv() };
   await fault.rejects(waitForCloseRecoveryAdmission(t.signal, signal => {
-    const child = promisify(execFile)(process.execPath, ['--import', 'tsx', ...fault.preload,
-      'test/integration/g5-pilot-cli.ts', 'fixture-pin', 'await-claim', '/dev/null', 'pilot-goal', 'digest', '1', 'close-unadmitted-poll'],
-    { signal });
+    const child = launchPilotWrapper('await-claim', '/dev/null', ['pilot-goal', 'digest', '1', 'close-unadmitted-poll'], { env, signal });
     fault.observe(child.child);
     return child;
   }, () => Promise.resolve(false)));

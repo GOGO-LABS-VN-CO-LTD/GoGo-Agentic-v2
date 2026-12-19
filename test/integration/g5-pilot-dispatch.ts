@@ -78,13 +78,24 @@ import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-t
 import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
-import { closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
+import { closeExitPreload, closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
 const preload = 'test/integration/g5-pilot-dispatch-preload.ts';
 const productionPreload = './src/entry/g5-pilot-dispatch-preload.ts';
 const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
+
+export function launchPilotWrapper(verb: string, configPath: string, args: string[], options: {
+  env: NodeJS.ProcessEnv; signal: AbortSignal;
+}) {
+  return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
+}
+
+export async function closeRecoveryFaultEnv(): Promise<NodeJS.ProcessEnv> {
+  const services = await realpath(closeExitPreload);
+  return { G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) };
+}
 
 // The test-only patch also runs on the pinned baseline. Keep its #327 preload
 // active when the production planning module is absent.
@@ -1476,8 +1487,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     }
     let activePlannerProcess: ReturnType<typeof exec>['child'] | undefined;
     let lostAckWatch: ReturnType<typeof watchLostAck> | undefined;
-    const invokeWithSignal = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
-      verb: string, ...args: string[]) => {
+    const invokeObserved = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
+      observe: ReturnType<typeof closeExitProbe>['observe'] | undefined, verb: string, ...args: string[]) => {
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
       const callerConfig = workerProof ? await files.file('worker-cancel-config.json', JSON.stringify({
         ...config, identities: { ...config.identities, owner: { ...config.identities.owner, proofFile: workerProof } },
@@ -1485,8 +1496,9 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       const options = { env: { ...env, ...wrapperEnv, ...extraEnv }, signal };
       if (production) {
         assert.deepEqual(extraPreload, []);
-        const child = exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, callerConfig, ...args], options);
+        const child = launchPilotWrapper(verb, callerConfig, args, options);
         if (extraEnv.G5_TEST_PLANNER_CONFIG) activePlannerProcess = child.child;
+        observe?.(child.child);
         const result = await child;
         if (extraEnv.G5_TEST_CROSS_WINDOW) assert.ok(result.stderr.split(/\r?\n/u).includes(
           'fixture_cross_window_denied ' + extraEnv.G5_TEST_RESERVATION_WINDOW + ' → ' + extraEnv.G5_TEST_CROSS_WINDOW));
@@ -1496,9 +1508,12 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         'test/integration/g5-pilot-cli.ts', files.testPinPath, verb, callerConfig, ...args],
       { ...options, ...(lostAckWatch && { killSignal: 'SIGKILL' as const }) });
       lostAckWatch?.track(child.child);
+      observe?.(child.child);
       const result = await child;
       return JSON.parse(result.stdout) as unknown;
     };
+    const invokeWithSignal = (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
+      verb: string, ...args: string[]) => invokeObserved(signal, extraPreload, extraEnv, undefined, verb, ...args);
     const invoke = invokeWithSignal.bind(null, t.signal);
     const cli = (verb: string, ...args: string[]) => invoke([], {}, verb, ...args);
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
@@ -2311,16 +2326,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             // run-card wakes the workflow and can schedule recoveryAdmit after projecting approval.
             assert.equal(await admissionActivities(), 0);
             const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
-            await fault.rejects(waitForCloseRecoveryAdmission(t.signal, signal => {
-              const child = exec(process.execPath, ['--import', 'tsx', ...fault.preload,
-                'test/integration/g5-pilot-cli.ts', files.testPinPath, 'await-claim', configPath, ...claimArgs], { env, signal });
-              fault.observe(child.child);
-              return child;
-            }, admissionReady));
+            const faultEnv = await closeRecoveryFaultEnv();
+            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal,
+              signal => invokeObserved(signal, [], probe ? faultEnv : {}, probe?.observe, 'await-claim', ...claimArgs), admissionReady);
+            await fault.rejects(awaitAdmission(fault));
             assert.equal(await admissionActivities(), 0);
             await projectApproval();
-            await waitForCloseRecoveryAdmission(t.signal,
-              signal => invokeWithSignal(signal, [], {}, 'await-claim', ...claimArgs), admissionReady);
+            await awaitAdmission();
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
               FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));

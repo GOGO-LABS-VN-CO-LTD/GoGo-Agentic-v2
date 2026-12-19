@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import type { TestContext } from 'node:test';
 
+export const closeExitPreload = 'test/integration/fixtures/g5-close-early-exit-preload.ts';
+
 export function closeExitProbe(t: TestContext, code: 71 | 72, sentinel: string) {
   let exitedAt: number | undefined;
   return {
-    preload: ['--import', './test/integration/fixtures/g5-close-early-exit-preload.ts'],
-    observe(child: ChildProcess) {
+    preload: ['--import', './' + closeExitPreload],
+    observe(this: void, child: ChildProcess) {
       child.once('exit', () => { exitedAt = performance.now(); });
     },
     async rejects(caller: Promise<unknown>) {

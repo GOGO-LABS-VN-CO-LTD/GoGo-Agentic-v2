@@ -78,6 +78,7 @@ import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-t
 import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
+import { closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -477,7 +478,8 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
     revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void> }) => Promise<void>,
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
-  closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>) => Promise<void>,
+  closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>,
+    projectApproval: () => Promise<void>) => Promise<void>,
   authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant }) {
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
@@ -556,19 +558,22 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     const beforeProjection = await projectedSequence();
     t.diagnostic(`queued approval sequence=${authorizedAt}, workflow_sequence before run-card=${beforeProjection}`);
     assert.ok(beforeProjection < authorizedAt, 'queued approval must still be pending projection before run-card');
-    assert.deepEqual(await runCard(), {
-      status: 'queued', reason: 'route_busy', approvalId, planDigest: prepared.planDigest,
-    });
-    assert.ok(await projectedSequence() >= authorizedAt, 'run-card must project the queued approval before returning');
-    assert.deepEqual(await runCardWithoutRoute(path.goalId, approvalId), {
-      status: 'blocked', reason: 'execution_readiness_blocked', approvalId, planDigest: prepared.planDigest,
-    });
-    assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
+    const projectApproval = async () => {
+      assert.deepEqual(await runCard(), {
+        status: 'queued', reason: 'route_busy', approvalId, planDigest: prepared.planDigest,
+      });
+      assert.ok(await projectedSequence() >= authorizedAt, 'run-card must project the queued approval before returning');
+      assert.deepEqual(await runCardWithoutRoute(path.goalId, approvalId), {
+        status: 'blocked', reason: 'execution_readiness_blocked', approvalId, planDigest: prepared.planDigest,
+      });
+      assert.partialDeepStrictEqual(await state(), { approvals: 1, runs: 1, claims: 0, admission_open: false });
+    };
     if (closeUnadmitted) {
-      try { await closeUnadmitted(approvalId, prepared.planDigest, state); }
+      try { await closeUnadmitted(approvalId, prepared.planDigest, state, projectApproval); }
       finally { await release(); }
       return;
     }
+    await projectApproval();
     await release();
     const { card: fresh } = z.object({
       status: z.literal('signature_required'), approvalId: z.literal(approvalId), card: cardSchema,
@@ -2289,28 +2294,33 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             correlationId: 'cancel-before-next-resume', kind: 'goal_control',
             control: { kind: 'cancel', confirmed: true, reason: evidence },
           }, config.environmentId);
-        }, admission === 'close-unadmitted' ? async (approvalId, digest, state) => {
+        }, admission === 'close-unadmitted' ? async (approvalId, digest, state, projectApproval) => {
           const connection = Connection.lazy({ address: temporal.frontendAddress });
           const client = new Client({ connection, namespace });
           const goalKey = workflowKey(config.environmentId, goalPath);
           const handle = client.workflow.getHandle(opaqueWorkflowId(goalKey));
           const admissionActivities = async () => (await handle.fetchHistory()).events?.filter(event =>
             event.activityTaskScheduledEventAttributes?.activityType?.name === 'recoveryAdmit').length ?? 0;
-          const pollAbort = new AbortController();
-          const polling = invokeWithSignal(AbortSignal.any([t.signal, pollAbort.signal]), [], {},
-            'await-claim', path.goalId, digest, String(reviewer.context.scopeEpoch), 'close-unadmitted-poll');
-          void polling.catch(() => undefined);
+          const claimArgs = [path.goalId, digest, String(reviewer.context.scopeEpoch), 'close-unadmitted-poll'];
+          const admissionReady = async () => {
+            const { rows } = await query(`SELECT 1 FROM v2.goal_heads
+              WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, keys.slice(0, 2));
+            return rows.length === 1 && await admissionActivities() > 0;
+          };
           try {
-            try {
-              await waitForCondition(AbortSignal.any([t.signal, AbortSignal.timeout(32_000)]), async () => {
-                const { rows } = await query(`SELECT 1 FROM v2.goal_heads
-                  WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, keys.slice(0, 2));
-                return rows.length === 1 && await admissionActivities() > 0;
-              }, 100);
-            } finally {
-              pollAbort.abort();
-              await Promise.allSettled([polling]);
-            }
+            // run-card wakes the workflow and can schedule recoveryAdmit after projecting approval.
+            assert.equal(await admissionActivities(), 0);
+            const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
+            await fault.rejects(waitForCloseRecoveryAdmission(t.signal, signal => {
+              const child = exec(process.execPath, ['--import', 'tsx', ...fault.preload,
+                'test/integration/g5-pilot-cli.ts', files.testPinPath, 'await-claim', configPath, ...claimArgs], { env, signal });
+              fault.observe(child.child);
+              return child;
+            }, admissionReady));
+            assert.equal(await admissionActivities(), 0);
+            await projectApproval();
+            await waitForCloseRecoveryAdmission(t.signal,
+              signal => invokeWithSignal(signal, [], {}, 'await-claim', ...claimArgs), admissionReady);
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
               FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
@@ -5218,6 +5228,20 @@ async function waitForMarker(signal: AbortSignal, file: string, matches: (value:
       return false;
     }
   }, 15, child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome))));
+}
+
+export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPolling: (signal: AbortSignal) => Promise<unknown>,
+  admissionReady: () => Promise<boolean>) {
+  const pollAbort = new AbortController();
+  const polling = startPolling(AbortSignal.any([signal, pollAbort.signal]));
+  void polling.catch(() => undefined);
+  try {
+    await waitForCondition(AbortSignal.any([signal, AbortSignal.timeout(32_000)]), admissionReady, 100,
+      polling.then(() => assert.fail('await-claim exited before recoveryAdmit')));
+  } finally {
+    pollAbort.abort();
+    await Promise.allSettled([polling]);
+  }
 }
 
 async function waitForCondition(signal: AbortSignal, check: () => Promise<boolean>, interval: number, earlyExit?: Promise<never>) {

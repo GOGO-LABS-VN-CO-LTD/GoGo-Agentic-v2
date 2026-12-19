@@ -34,6 +34,7 @@ import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { evidence } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import type { pilotFiles } from './g5-pilot.ts';
+import type { closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
 import { withPilotTopology } from './temporal-topology.ts';
 
@@ -63,6 +64,24 @@ export async function eventually<T>(signal: AbortSignal, work: () => Promise<T |
     if (value !== undefined) return value;
     await delay(75, undefined, { signal: until });
   }
+}
+
+export async function interruptAtCloseMarker(signal: AbortSignal, reached: string, run: ReturnType<typeof exec>,
+  verify: () => Promise<void>) {
+  const outcome = run.then(() => assert.fail('close returned before the activity barrier'), (error: unknown) => error);
+  try {
+    await eventually(signal, async () => {
+      await Promise.race([outcome.then(error => { throw error; }), delay(0)]);
+      return access(reached).then(() => true, () => undefined);
+    });
+    await verify();
+  } catch (error) {
+    if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill('SIGKILL');
+    await Promise.allSettled([outcome]);
+    throw error;
+  }
+  run.child.kill('SIGKILL');
+  assertCrashSignal(await outcome);
 }
 
 export function preplanCase(t: TestContext, work: (fixture: Awaited<ReturnType<typeof preplanFixture>>) => Promise<void>) {
@@ -206,11 +225,12 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       execArgv: ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preplan-close-preload.ts'],
       env: {},
     };
-    const launch = (input = closeFile, barrier?: string, queryFixture?: string) => exec(process.execPath, [...preload.execArgv,
-      'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-preplan-goal', configFile, goalId, input], {
-      signal: t.signal, env: { ...process.env, ...preload.env, ...productionEnv, G5_PILOT_WINDOW: undefined,
-        G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_QUERY: queryFixture, G5_TEST_PREPLAN_GOAL: goal },
-    });
+    const launch = (input = closeFile, barrier?: string, queryFixture?: string, extraPreload: string[] = []) =>
+      exec(process.execPath, [...preload.execArgv, ...extraPreload,
+        'test/integration/g5-pilot-cli.ts', files.testPinPath, 'close-preplan-goal', configFile, goalId, input], {
+        signal: t.signal, env: { ...process.env, ...preload.env, ...productionEnv, G5_PILOT_WINDOW: undefined,
+          G5_TEST_PREPLAN_GRANT: grantFile, G5_TEST_PREPLAN_BARRIER: barrier, G5_TEST_PREPLAN_QUERY: queryFixture, G5_TEST_PREPLAN_GOAL: goal },
+      });
     const close = async (input?: string) => JSON.parse((await launch(input)).stdout) as unknown;
     const closeWithDelayedPoll = async ({ releaseAfterMs, mismatchUnderLock, onDenial }: {
       releaseAfterMs?: number; mismatchUnderLock?: boolean; onDenial?: (elapsedMs: number) => void;
@@ -311,22 +331,13 @@ export async function preplanFixture(t: TestContext, config: PilotConfig, files:
       kind: 'goal_control', control: { kind: 'start_reasoning' }, commandId: 'reason-' + goalId,
       eventId: 'reason-' + goalId, correlationId: 'reason-' + goalId, path, expectedRevision,
     });
-    const interrupt = async (sequence: number, after: boolean, verify: () => Promise<void>) => {
+    const interrupt = async (sequence: number, after: boolean, verify: () => Promise<void>,
+      fault?: ReturnType<typeof closeExitProbe>) => {
       const reached = join(files.directory, `${runId}-${sequence}-${after}.reached`);
       const barrier = await files.file(runId + '.barrier.json', JSON.stringify({ sequence, after, reached }));
-      const run = launch(closeFile, barrier);
-      const outcome = run.then(() => assert.fail('close returned before the activity barrier'), (error: unknown) => error);
-      try {
-        await eventually(t.signal, async () => {
-          await Promise.race([outcome.then(error => { throw error; }), delay(0)]);
-          return access(reached).then(() => true, () => undefined);
-        });
-        await verify();
-      } finally {
-        run.child.kill('SIGKILL');
-        const error = await outcome;
-        assertCrashSignal(error);
-      }
+      const run = launch(closeFile, barrier, undefined, fault?.preload);
+      fault?.observe(run.child);
+      await interruptAtCloseMarker(t.signal, reached, run, verify);
     };
     const assertClosed = async (initialClose: () => Promise<unknown> = close) => {
       const terminal = { status: 'cancelled', goalId, sequence: 3, lineage: claims.lineage, proofDigest };

@@ -972,8 +972,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const previous = stored?.manifest;
     if (previous) {
       if (readback && previous.request.write) write = { ...write, baseSha: previous.request.write.baseSha };
-      requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
-        config.rolePolicy.policyId, stored.legacy)), 'attempt_manifest_binding');
+      const expected = buildManifest(previous.request.approvalId, config.rolePolicy.policyId, stored.legacy);
+      // Readback can reconcile an attempt exported before the proof-file prompt changed.
+      if (readback) {
+        const priorPrompt = 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to '
+          + write.file + '. Do not modify other files.';
+        if (previous.prompt === priorPrompt) expected.prompt = priorPrompt;
+      }
+      requirePilot(canonicalDigest(previous) === canonicalDigest(expected), 'attempt_manifest_binding');
       if (readback) {
         const boundReadback = <T>(read: (sql: Sql) => Promise<T>) => permitted('attempt_receipt', () =>
           db.run(context, executionRead, async sql => {

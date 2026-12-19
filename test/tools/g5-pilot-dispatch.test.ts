@@ -915,7 +915,20 @@ for (const [scenario, title] of [
     const pilot = fixture(t, 'ordered');
     await pilot.claim();
     const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
-    const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+    const manifestBytes = readFileSync(manifestFile, 'utf8');
+    const manifest = G5ManifestSchema.parse(JSON.parse(manifestBytes));
+    if (scenario === 'confirmed') {
+      t.after(() => writeFileSync(manifestFile, manifestBytes));
+      const previous = { ...manifest, prompt: 'Write exactly ' + JSON.stringify(dispatch.runId)
+        + ' followed by a newline to g5-proof.txt. Do not modify other files.' };
+      const save = (value: typeof previous) => writeFileSync(manifestFile, JSON.stringify(value));
+      save({ ...previous, queueId: 'other-queue' });
+      await assert.rejects(pilot.attemptFor(manifest.request.claimRequestId, 'reconcile'), blocked('attempt_manifest_binding'));
+      save({ ...previous, prompt: previous.prompt + ' modified' });
+      await assert.rejects(pilot.attemptFor(manifest.request.claimRequestId, 'reconcile'), blocked('attempt_manifest_binding'));
+      save(previous);
+      await assert.rejects(pilot.attemptFor(manifest.request.claimRequestId, 'attest', now), blocked('attempt_manifest_binding'));
+    }
     const legacyId = (kind: string) => canonicalDigest({ task: taskPath, kind: 'g5-pilot-' + kind });
     const { claimRequestId, ...fields } = manifest.request;
     assert.ok(claimRequestId);

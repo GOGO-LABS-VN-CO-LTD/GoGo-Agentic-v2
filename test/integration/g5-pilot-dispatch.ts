@@ -4634,7 +4634,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               try {
                 ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
                   .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
-                await assert.rejects(snapshotStoppedClaim(...snapshotArgs), /BLOCKED release_stopped_publication/u);
+                await assert.rejects(snapshotStoppedClaim(...snapshotArgs),
+                  (error: unknown) => error instanceof PilotBlocked && error.message === 'release_stopped_publication');
                 assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
               } finally {
                 ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);

@@ -190,8 +190,8 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
 }
 
 export function pilotDispatchWorkspacePaths(hostRoot: string, prePublishRelease: boolean) {
-  const tenantRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
-  return { tenantRoot, worktreeRoot: join(tenantRoot, 'work', 'worktrees'), workspaceFile: join(tenantRoot, 'workspace.json') };
+  const stateRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
+  return { stateRoot, tenantRoot: hostRoot, worktreeRoot: join(hostRoot, 'work', 'worktrees'), workspaceFile: join(hostRoot, 'workspace.json') };
 }
 
 export async function readDispatchProbeWorkspace(tenantRoot: string) {
@@ -229,6 +229,7 @@ export async function setupChild(path: string) {
     const credentials = { externalId: config.identities.worker.externalId, sessionId: request.sessionId };
     const auth = await verifiedIdentity(config, 'worker');
     const unreachable = () => assert.fail('effect reached before durable scheduler claim');
+    const attempt = config.dispatch!.attempt!;
     configureExecution({ pool: observed, policy: config, journal, credentials,
       verify: input => {
         assert.deepEqual(input, credentials);
@@ -240,8 +241,8 @@ export async function setupChild(path: string) {
       approvalGrantPolicyVersion: config.rolePolicy.policyId, prompt: 'Write g5-proof.txt', timeoutMs: 60_000,
       target: pilotTarget, connect: unreachable,
       createLifecycle: () => ({ start: unreachable, supervise: unreachable, reconcileFinished: unreachable }),
-      inventoryRoot: join(config.dispatch!.tenantRoot, 'inventory'), artifactRoot: join(config.dispatch!.tenantRoot, 'artifacts'),
-      ledgerPath: join(config.dispatch!.tenantRoot, 'publish.sqlite') });
+      inventoryRoot: attempt.inventoryRoot, artifactRoot: attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts'),
+      ledgerPath: attempt.ledgerPath });
     return;
   }
 
@@ -1292,12 +1293,12 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     } finally { await conn.close(); }
 
     const hostRoot = await realpath(files.directory);
-    const { tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, prePublishRelease);
-    if (prePublishRelease) provisionPublishState(tenantRoot);
+    const { stateRoot, tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, prePublishRelease);
+    if (prePublishRelease) provisionPublishState(stateRoot);
     const repository = join(tenantRoot, 'repository');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
-    for (const dir of [repository, worktreeRoot, handoff, join(tenantRoot, 'inventory'), join(tenantRoot, 'artifacts'),
-      join(tenantRoot, 'notices'), join(tenantRoot, 'credentials'), join(hostRoot, '.codex')]) {
+    for (const dir of [repository, worktreeRoot, handoff, join(stateRoot, 'inventory'), join(stateRoot, 'artifacts'),
+      join(tenantRoot, 'notices'), join(stateRoot, 'credentials'), join(hostRoot, '.codex')]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
     const git = (...args: string[]) => execFileSync('git', ['-C', repository, ...args], {
@@ -1316,8 +1317,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const signingKeyFile = join(ownerDirectory, 'attempt-issuer.key');
     await writeFile(signingKeyFile, signing.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
-      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(tenantRoot, 'inventory'),
-      ledgerPath: join(tenantRoot, 'publish.sqlite') };
+      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(stateRoot, 'inventory'),
+      ledgerPath: join(stateRoot, 'publish.sqlite') };
     const createdAt = Date.now();
     const settings = { runId, createdAt: new Date(createdAt).toISOString(),
       grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(), attempt,
@@ -1752,8 +1753,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
           G5_STOP_AUTHORITY_KEY: await saveHostFile('stop-authority.key', stopAuthorityKey),
           G5_USAGE_BINDING_PATH: await saveHostFile('builder-usage.json', JSON.stringify(usageBinding)),
-          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
-          G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
+          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(stateRoot, 'artifacts'),
+          G5_SLOT_PATH: join(stateRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(stateRoot, 'credentials'),
           G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
           G5_DOCKER_BINARY: join(hostRoot, 'fixture-docker'), G5_COLIMA_BINARY: join(hostRoot, 'fixture-colima'),
           G5_HOST_ID: attempt.hostId, G5_DAEMON_ID: attempt.daemonId, G5_BOOT_ID: attempt.bootId, G5_EGRESS_PREFIX: 'g5-fixture',
@@ -4619,7 +4620,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               return;
             }
 
-            const denialDirectory = join(tenantRoot, 'artifacts');
+            const denialDirectory = join(stateRoot, 'artifacts');
             let publicationProofDigest: string | undefined;
             let prePublishConfig: string | undefined;
             if (prePublishRelease) {
@@ -4641,7 +4642,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               const snapshotSource = () => exec(process.execPath, ['--import', 'tsx', 'tools/g5-stopped-snapshot.ts',
                 ...snapshotArgs], { signal: subtest.signal });
-              const provenance = join(tenantRoot, '.publish-ledger.json');
+              const provenance = join(stateRoot, '.publish-ledger.json');
               await rename(provenance, provenance + '.offline');
               try {
                 await assert.rejects(snapshotSource(), /release_stopped_publication/u);

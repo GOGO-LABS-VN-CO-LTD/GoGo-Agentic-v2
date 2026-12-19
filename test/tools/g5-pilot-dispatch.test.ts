@@ -914,8 +914,10 @@ void test('#502 an out-of-scope diff leaves the first-run ledger absent through 
 void test('#502 recovery fixture keeps the linked worktree and child manifest under the executor tenant', async t => {
   const hostRoot = await fs.mkdtemp(join(root, 'recovery-workspace-'));
   t.after(() => fs.rm(hostRoot, { recursive: true, force: true }));
-  const { tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, true);
-  await fs.mkdir(tenantRoot, { mode: 0o700 });
+  const { stateRoot, tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, true);
+  assert.equal(worktreeRoot, join(hostRoot, 'work', 'worktrees'));
+  assert.equal(stateRoot, join(hostRoot, 'executor-state'));
+  provisionPublishState(stateRoot);
   const spec = workspaceEntry({ scope: path.scope, repository, ref: write.baseRef, tenantRoot, worktreeRoot,
     credentialRef: dispatch.credentialRef, allowedPaths: [write.file] });
   await t.test('links the worktree under the tenant', child => {

@@ -13,6 +13,8 @@ import { NativeConnection, Worker } from '@temporalio/worker';
 import pg from 'pg';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
+import { pilotOwnerRecoveryBytes } from '../../src/contracts/pilot-owner-recovery.ts';
+import type { PilotOwnerRecoveryClaims } from '../../src/contracts/pilot-owner-recovery.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { sandboxPublishArguments } from '../../src/contracts/execution.ts';
 import { g5PilotEnvironment } from '../../src/entry/g5-attempt-contracts.ts';
@@ -42,7 +44,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { workspaceEntry } from '../../src/execution/internal/worktrees.ts';
-import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch } from '../../tools/g5-pilot-dispatch.ts';
+import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget, runPilotDispatch, runPilotOwnerRecovery } from '../../tools/g5-pilot-dispatch.ts';
 
 // Keep the real metering methods available while the other pilot operations use the fixture.
 const checkIn = Reflect.get(PolicyGate.prototype, 'checkIn');
@@ -235,8 +237,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let missingCancelBinding: 'goal' | 'claim' | 'execution' | undefined;
   const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
   let responses = 0;
-  const runDecision = { ...decision, reviewId: randomUUID() };
-  const runTicket = { ...ticket, reviewId: runDecision.reviewId, runApprovalId: approval.approvalId,
+  const runDecision = { ...decision, reviewId: randomUUID(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const runTicket = { ...ticket, reviewId: runDecision.reviewId, expiresAt: runDecision.expiresAt, runApprovalId: approval.approvalId,
     buttons: [{ ...button, kind: 'run' }] };
   let cancellation: Record<string, unknown> | undefined;
   let publishDisposition: 'unknown' | 'confirmed' | undefined;
@@ -798,6 +800,11 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
       t.after(() => { remoteState = 'published'; });
     },
     observePublish: (status: typeof publishDisposition) => { publishDisposition = status; },
+    ownerRecovery(claims: PilotOwnerRecoveryClaims) {
+      const signature = sign(null, pilotOwnerRecoveryBytes(claims), ownerKey.privateKey).toString('base64url');
+      return runPilotOwnerRecovery({ ...deployment, dispatch: { ...dispatch, attempt } }, host, claims.action,
+        claims.path.goalId, { claims, signature });
+    },
     sql, pool, journal, leaseState: () => lease?.state,
     cancel: (command: string[]) => runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host, command),
     changeSession: () => { workerSession = { ...workerContext, sessionId: 'different-worker-session' }; },
@@ -806,6 +813,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
       ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),
     runDecision,
+    commitRunApproval() { sequence++; },
     async runCli() {
       const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
       const claims = { channel: 'cli', subject: owner, externalId: config.identities.owner.externalId,
@@ -813,25 +821,38 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         sessionId: ownerContext.sessionId, expiresAt: runDecision.expiresAt };
       const signature = sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), ownerKey.privateKey).toString('base64url');
       const proofFile = await files.file('dispatch-owner.json', JSON.stringify({ claims, signature }));
+      const workerClaims = { ...claims, channel: 'worker', subject: worker, externalId: config.identities.worker.externalId,
+        sessionId: workerContext.sessionId };
+      const workerProof = await files.file('dispatch-worker.json', JSON.stringify({ claims: workerClaims,
+        signature: sign(null, Buffer.from(canonicalDigest(workerClaims), 'ascii'), files.workerKey.privateKey).toString('base64url'),
+      }));
       const { database, custody, inventory } = files.config;
       const file = await files.file('dispatch-config.json', JSON.stringify({ ...deployment, database, custody, inventory,
-        identities: { ...deployment.identities, owner: { ...deployment.identities.owner, proofFile } } }));
+        identities: { owner: { ...deployment.identities.owner, proofFile },
+          worker: { ...deployment.identities.worker, proofFile: workerProof, publicKeyFile: files.config.identities.worker.publicKeyFile } } }));
       await new FileDenialJournal(custody.directory, custody.witness, await readFile(custody.keyFile)).initialize();
-      t.mock.method(pg.Pool.prototype, 'connect', () => Promise.resolve(Object.assign(new EventEmitter(), {
-        release() {},
-        query(statement: string, args?: unknown[]) {
-          const member = { scope_id: scopeKey(gogo), actor_id: owner.actorId, principal_id: owner.principalId,
-            role: 'owner', epoch, active: true, purposes: ['command', 'owner-review'], privileges: ['command', 'goal_read'],
-            environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
-          const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
-            : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
-              pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
-            : statement.includes('v2.lock_open_gate(') ? [{ ready: true }]
-            : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
-            : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
-          return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
-        },
-      })));
+      t.mock.method(pg.Pool.prototype, 'connect', () => {
+        let actor = owner;
+        return Promise.resolve(Object.assign(new EventEmitter(), {
+          release() {},
+          query(statement: string, args?: unknown[]) {
+            if (statement.includes('v2.resolve_principal(')) actor = args?.[0] === 'worker' ? worker : owner;
+            if (statement.startsWith("SELECT set_config('v2.actor'")) actor = args?.[0] === worker.actorId ? worker : owner;
+            const member = { scope_id: scopeKey(gogo), actor_id: actor.actorId, principal_id: actor.principalId,
+              role: actor === worker ? 'service' : 'owner', epoch, active: true,
+              purposes: actor === worker ? ['command', 'execution', 'dispatch', 'jobs'] : ['command', 'owner-review'],
+              privileges: actor === worker ? ['command', 'dispatch', 'jobs'] : ['command', 'goal_read'],
+              environment_id: config.environmentId, policy_digest: deployment.policyDigest, now: new Date() };
+            const rows = statement.includes(' AS app_only') ? [{ app_only: true }]
+              : statement.includes('registry_incarnation') ? [{ is_open: true, sequence: genesis.sequence, hash: genesis.hash,
+                pending: false, restore_required: false, proof: randomUUID(), incarnation: '1' }]
+              : statement.includes('v2.lock_open_gate(') ? [{ ready: true }]
+              : statement.includes('v2.resolve_principal(') || statement.includes('v2.policy_facts()') ? [member]
+              : /^(?:BEGIN|COMMIT|ROLLBACK|SET LOCAL ROLE|SELECT set_config)/u.test(statement) ? [] : undefined;
+            return rows ? Promise.resolve({ rows, rowCount: rows.length }) : sql.query(statement, args);
+          },
+        }));
+      });
       return Object.assign((signature: string) => runPilotCli(
         ['run', file, runDecision.goalId, runDecision.reviewId, runDecision.planDigest, runDecision.expiresAt, signature],
         files.testPinPath), {

@@ -11,6 +11,9 @@ export const CUSTODY_CANARY_PROTOCOL = 'g5-custody-canary-v1\n';
 export const CUSTODY_CANARY_MAX_MS = 300_000;
 export const MAX_OUTPUT_BYTES = 256 * 1024;
 
+// Numeric owner of the private 0700 worktree as seen inside the Colima guest.
+export const G5_COLIMA_WORKTREE_OWNER = { uid: 502, gid: 1000 } as const;
+
 export const PROVIDER_HOSTS = {
   codex: ['chatgpt.com', 'auth.openai.com', 'api.openai.com'],
   claude: ['api.anthropic.com'],

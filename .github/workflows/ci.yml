@@ -49,10 +49,13 @@ jobs:
       checks: read
     outputs:
       skip: ${{ steps.lookup.outputs.skip }}
+      integration: ${{ steps.lookup.outputs.integration }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          # Pushed commit, up to 128 proof-history commits, and their common ancestor.
+          fetch-depth: 130
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -84,7 +87,7 @@ jobs:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     outputs:
       v2: ${{ steps.classify.outputs.v2 }}
-      integration: ${{ steps.classify.outputs.integration }}
+      integration: ${{ steps.push-scope.outputs.integration || steps.classify.outputs.integration }}
       v2_matrix: ${{ steps.matrix.outputs.v2_matrix }}
       integration_matrix: ${{ steps.matrix.outputs.integration_matrix }}
     steps:
@@ -115,6 +118,10 @@ jobs:
             exit 0
           fi
           printf 'v2=true\nintegration=true\n' >> "$GITHUB_OUTPUT"
+      - name: Apply admitted develop push scope
+        id: push-scope
+        if: needs.admitted-tree.result == 'success' && needs.admitted-tree.outputs.integration == 'false'
+        run: printf 'integration=false\n' >> "$GITHUB_OUTPUT"
       - name: Load V2 and integration shards
         id: matrix
         if: steps.classify.outputs.v2 != 'false' || steps.classify.outputs.integration != 'false'
@@ -513,7 +520,10 @@ jobs:
       (github.base_ref != 'develop' && (github.event.action == 'ready_for_review' || github.event.action == 'converted_to_draft'))) &&
       'legacy-integration-inactive' || 'integration' }}
     # Skip inactive lanes. Still verify failed scopes and successful scopes with no shards.
-    if: ${{ always() && needs.scope.result != 'skipped' }}
+    if: >-
+      ${{ always() && needs.scope.result != 'skipped' &&
+      (github.event_name != 'push' || github.ref != 'refs/heads/develop' ||
+      needs.scope.result != 'success' || needs.scope.outputs.integration != 'false') }}
     needs: [scope, receipts, integration-suite-linux]
     # The Actions API token stays on an ephemeral runner with the protected roster.
     runs-on: ${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}

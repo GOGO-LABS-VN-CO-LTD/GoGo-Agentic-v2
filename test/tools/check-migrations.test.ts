@@ -94,6 +94,11 @@ void test('#424 the real registry exposes the latest cut and derived slices', ()
   assert.equal(tail[0], '0065_run_checkpoints.sql');
   assert.equal(tail.at(-1), migrations.at(-1));
   assert.throws(() => migrationsFrom('9999_missing.sql' as (typeof migrations)[number]), /unknown migration/u);
+  // #499 F-01: 0093 removed CREATE, so 0094 needs it only for the ownership transfer.
+  const migration = (name: string) => readFileSync(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
+  assert.match(migration('0093_g5_owner_recovery.sql'), /REVOKE CREATE ON SCHEMA v2 FROM v2_policy;\s*$/u);
+  assert.match(migration('0094_g5_pre_publish_release.sql'),
+    /GRANT CREATE ON SCHEMA v2 TO v2_policy;\s*ALTER FUNCTION v2\.release_stopped_claim\(text,jsonb,v2\.digest,v2\.digest\) OWNER TO v2_policy;\s*REVOKE CREATE ON SCHEMA v2 FROM v2_policy;/u);
 });
 
 void test('#424 recovery/064 upgrade rejects an extra history row before 0065', () => {

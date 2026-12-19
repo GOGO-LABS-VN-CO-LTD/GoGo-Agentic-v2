@@ -19,7 +19,7 @@ import { g5EffectiveBase } from '../persistence/replan.ts';
 import type { ExecutionOutcome } from './index.ts';
 import { withEntryStage, withEntryStageSync } from './internal/entry-diagnostic.ts';
 import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
-import { ExecutionInventory, type InventoryRecord } from './internal/inventory.ts';
+import { ExecutionInventory, type BuilderDiagnostic, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
@@ -332,18 +332,18 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         await lifecycle.reconcileFinished(prior.slotNonce);
         prior = inventory.read(prior.slotNonce) ?? undefined;
       }
-      const recordLocalStop = (receipt: StopResult, link: string | undefined) => leases.recordStop(bound, receipt,
+      const recordLocalStop = (receipt: StopResult, link: string | undefined, diagnostic?: BuilderDiagnostic) => leases.recordStop(bound, receipt,
         receipt.outcome === 'verified_stopped' ? () => {
           let observed: string | undefined;
           try { observed = worktreeGitLink(root); } catch { /* An unreadable link cannot prove identity. */ }
           if (!observed || link !== observed) {
-            return store.recordExecutionDenial(bound, expected.attemptId, receipt, 'worktree_identity_changed').evidenceRef;
+            return store.recordExecutionDenial(bound, expected.attemptId, receipt, 'worktree_identity_changed', undefined, diagnostic).evidenceRef;
           }
-          return store.captureForExecution(bound, expected.attemptId, receipt, true).evidenceRef;
+          return store.captureForExecution(bound, expected.attemptId, receipt, true, diagnostic).evidenceRef;
         } : undefined);
       // A supervisor stopped before gate release has no result to publish. Replay only closes its lease.
       if (prior?.gateProjectionLag && prior.phase === 'released' && prior.stop) {
-        await recordLocalStop(prior.stop, prior.worktreeGitLink);
+        await recordLocalStop(prior.stop, prior.worktreeGitLink, prior.exitObserved?.diagnostic);
         await usage.settle(prior);
         return { status: 'blocked', reason: 'execution_attempt_finished' };
       }
@@ -358,14 +358,16 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
           await usage.settle(record);
         } catch (error) {
           if (error instanceof PolicyDenied && record?.phase === 'released' && record.stop?.outcome === 'verified_stopped') {
-            await recordLocalStop(record.stop, record.worktreeGitLink);
+            await recordLocalStop(record.stop, record.worktreeGitLink, record.exitObserved?.diagnostic);
           }
           throw error;
         }
       };
       await settleBeforePublish(prior);
+      const priorDiagnostic = prior?.exitObserved?.diagnostic;
       const existing = await withEntryStage('publish.reconcile', () => publisher.publish(prior?.phase === 'released' && prior.stop?.outcome === 'verified_stopped'
-        ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true } }
+        ? { ...publish, stopped: { root, receipt: prior.stop, gitLink: prior.worktreeGitLink ?? '', publishReady: prior.publishReady === true,
+          ...(priorDiagnostic && { diagnostic: priorDiagnostic }) } }
         : publish, 'reconcile'));
       if (existing) return existing;
       if (await isCancelled(context)) {
@@ -455,8 +457,10 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         return receipt.outcome === 'never_started' && await isCancelled(context)
           ? cancelled : { status: 'blocked', reason: receipt.outcome };
       }
-      await settleBeforePublish(recordedAttempt());
-      const stopped = { root, receipt, gitLink, publishReady: completed };
+      const recorded = recordedAttempt();
+      await settleBeforePublish(recorded);
+      const diagnostic = recorded?.exitObserved?.diagnostic;
+      const stopped = { root, receipt, gitLink, publishReady: completed, ...(diagnostic && { diagnostic }) };
       const published = await withEntryStage('publish.reconcile', () => publisher.publish({ ...publish, stopped }, 'reconcile'));
       if (!published) throw new Error('publish_missing');
       return published;

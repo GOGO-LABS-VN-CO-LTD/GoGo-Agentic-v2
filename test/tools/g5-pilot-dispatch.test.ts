@@ -1,3 +1,5 @@
+import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
+import { CloseUnadmittedGoalClaims, ReleaseStoppedClaimClaims } from '../../src/contracts/pilot-owner-recovery.ts';
 import { decisions, generate } from './g5-config-fixture.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
@@ -41,8 +43,10 @@ import { PolicyAdmin, PolicyDenied } from '../../src/persistence/policy.ts';
 import { ConnectionBroker, scopeKey, transaction } from '../../src/persistence/postgres.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
+import { workflowQueues } from '../../src/temporal/wire.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
-import { isolationFor, preparedPilotCandidate } from '../../tools/g5-pilot-attempt.ts';
+import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
@@ -50,6 +54,121 @@ import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('#497 reads a stopped denial from runtime custody outside the execution tenant root', async t => {
+  const pilot = fixture(t, 'ordered');
+  await pilot.claim();
+  const { manifestFile } = z.object({ manifestFile: z.string() }).parse(await pilot.attempt('export'));
+  const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const { request, workspace, queueId } = manifest;
+  const { path, invocationId, attemptId, sessionId, provider } = request;
+  const { hostId, bootId, daemonId } = attempt;
+  const slotNonce = randomUUID();
+  const containerId = 'c'.repeat(64);
+  const receiptRoot = root + '-runtime-receipt';
+  t.after(() => rmSync(receiptRoot, { recursive: true, force: true }));
+  const inventoryRoot = join(receiptRoot, 'inventory');
+  const artifacts = join(receiptRoot, 'artifacts');
+  for (const directory of [inventoryRoot, artifacts]) mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const identity = { version: 1, path, provider, slotNonce, invocationId, attemptId, sessionId, hostId,
+    bootId, daemonId, containerId, imageId: 'sha256:' + 'a'.repeat(64), startedAt: start, pid: 1, pgid: 1, processStart: '1' };
+  const observation = { attemptId, slotNonce, daemonId, containerId, exited: true, removed: true, everStarted: true,
+    exitCode: 1, hostProcesses: 0 };
+  const stop = { version: 1, outcome: 'verified_stopped', identity, requestedSignal: 'none', signalDelivery: 'not_requested',
+    killed: false, observation, evidence: stopEvidence(observation), recordedAt: now };
+  const record = { version: 1, slotNonce, phase: 'released', issue: 1, path, provider, tenant: canonicalDigest(gogo),
+    request: invocationId, attemptId, invocationId, sessionId, hostId, bootId, daemonId,
+    containerName: 'g5-' + slotNonce, containerId, identity, stop, updatedAt: now, exitObserved: null, startDispatched: true };
+  writeFileSync(join(inventoryRoot, slotNonce + '.json'), JSON.stringify(record), { mode: 0o600 });
+
+  const executionArtifacts = join(root, 'failed-artifacts');
+  const binding = { version: 1 as const, path, repositoryId, canonicalRef: workspace.canonicalRef,
+    baseOid: workspace.baseOid, queueId, worktreeId: request.worktreeId, sessionId, credentialRef: workspace.credentialRef,
+    leaseId: request.leaseId, leaseEpoch: request.leaseEpoch, allowedPathsDigest: workspace.allowedPathsDigest };
+  const source = new SavedWorkStore(executionArtifacts, gogo, new TrustedWorkspaceRegistry([workspace]),
+    { assertCurrent: () => undefined });
+  const denial = source.recordExecutionDenial(binding, attemptId, InventoryRecordSchema.parse(record).stop!, 'execution_failed');
+  const [name] = await fs.readdir(executionArtifacts);
+  const imported = join(artifacts, name!);
+  writeFileSync(imported, readFileSync(join(executionArtifacts, name!)), { mode: 0o600 });
+  const settings = { ...dispatch, attempt: { ...attempt, inventoryRoot } };
+  const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim', path, owner: config.identities.owner.subject,
+    environmentId: config.environmentId, policyDigest: config.policyDigest, scopeEpoch: request.scopeEpoch, attemptId,
+    requestId: request.claimRequestId, requestDigest: canonicalDigest(request), leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
+    evidenceDigest: canonicalDigest({ receipt: stop, evidence: denial.evidenceRef }), expiresAt: now });
+  const read = () => readStoppedClaim(config, settings, claims);
+  assert.partialDeepStrictEqual(await read(), { workerSession: sessionId, worktreeId: request.worktreeId });
+  const snapshot = await snapshotStoppedClaim(dirname(manifestFile), inventoryRoot, executionArtifacts);
+  t.after(() => rmSync(snapshot.directory, { recursive: true, force: true }));
+  assert.equal(snapshot.requestDigest, claims.requestDigest);
+  assert.equal(snapshot.evidenceDigest, claims.evidenceDigest);
+  assert.partialDeepStrictEqual(await readStoppedClaim(config, {
+    ...settings, attempt: { ...settings.attempt, inventoryRoot: join(snapshot.directory, 'inventory') },
+  }, claims), { workerSession: sessionId });
+  await fs.chmod(imported, 0o644);
+  await assert.rejects(read(), blocked('attempt_file_custody'));
+});
+
+void test('#497 a committed release receipt survives missing custody', async t => {
+  const pilot = fixture(t, 'ordered');
+  const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim',
+    path: { ...taskPath, executionRunId: 'missing-run' }, owner: config.identities.owner.subject,
+    environmentId: config.environmentId, policyDigest: config.policyDigest, scopeEpoch: epoch, attemptId: 'a'.repeat(64),
+    requestId: 'missing-custody', requestDigest: 'b'.repeat(64), leaseId: 'missing-lease', leaseEpoch: 1,
+    evidenceDigest: 'c'.repeat(64), expiresAt: start });
+  const saved: Partial<typeof claims> = { ...claims };
+  delete saved.expiresAt;
+  let lookedUp = false;
+  t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
+    work({ query: (_query, values) => {
+      const [scope, payload, proofDigest, attestation] = values!;
+      assert.equal(scope, scopeKey(path.scope));
+      assert.deepEqual((payload as { claims: unknown }).claims, claims);
+      assert.equal(attestation, null);
+      lookedUp = true;
+      return Promise.resolve({ rowCount: 1, rows: [{ receipt: { ...saved, proofDigest, status: 'cancelled', from: 'leased', to: 'cancelled' } }] });
+    } }));
+  assert.partialDeepStrictEqual(await pilot.ownerRecovery(claims), { status: 'cancelled', requestId: claims.requestId });
+  assert.equal(lookedUp, true);
+});
+
+void test('#497 close leaves the shared control queue to the running Goal worker', async t => {
+  const pilot = fixture(t, 'ordered');
+  const target = { scope: path.scope, goalId: path.goalId };
+  const lineage = randomUUID();
+  const evidence = { evidenceId: 'close-reason', revision: 1, digest: 'd'.repeat(64) };
+  const claims = CloseUnadmittedGoalClaims.parse({ version: 1, action: 'close-unadmitted-goal', path: target,
+    owner: config.identities.owner.subject, environmentId: config.environmentId, policyDigest: config.policyDigest,
+    scopeEpoch: epoch, workflowKey: workflowKey(config.environmentId, target), lineage, generation: 0,
+    revision: 5, cursor: { sequence: 5, token: 'e'.repeat(64) }, planId: path.planId, planDigest: planDigest(plan),
+    approvalId: approval.approvalId, reason: evidence, evidence, expiresAt: now });
+  let projected = claims.revision;
+  let closeDigest: string | undefined;
+  const queued: string[] = [];
+  t.mock.method(GoalIngress.prototype, 'submit', (_context: TenantContext, input: unknown) => {
+    const command = z.object({ correlationId: z.string(), control: z.object({ kind: z.string() }) }).parse(input);
+    queued.push(command.control.kind);
+    closeDigest = command.correlationId;
+    // Model readback after the independently running worker projects the event.
+    projected++;
+    return Promise.resolve(undefined);
+  });
+  const query = pilot.sql.query.bind(pilot.sql);
+  t.mock.method(pilot.sql, 'query', async (statement: string, parameters: unknown[]) => {
+    const result = await query(statement, parameters);
+    if (!statement.includes('SELECT h.* FROM v2.goal_heads')) return result;
+    return { rows: [{ ...result.rows[0], workflow_lineage: lineage, workflow_key: claims.workflowKey,
+      sequence: projected, workflow_sequence: projected, preplan_close_digest: closeDigest, recovery_generation: 0,
+      workflow_phase: projected === 7 ? 'cancelled' : projected === 6 ? 'cancelling' : 'awaiting_approval' }] };
+  });
+  t.mock.method(WorkflowClient.prototype, 'getHandle', () => ({ describe: () => Promise.resolve({
+    runId: lineage, type: WORKFLOW_TYPE, taskQueue: workflowQueues(config.environmentId, path.scope).control,
+    status: { name: projected === 7 ? 'COMPLETED' : 'RUNNING' },
+  }) }));
+  t.mock.method(NativeConnection, 'connect', () => assert.fail('close started a shared-queue poller'));
+  assert.deepEqual(await pilot.ownerRecovery(claims), { status: 'cancelled', lineage, sequence: 7 });
+  assert.deepEqual(queued, ['cancel', 'finish_cancel']);
+});
 
 void test('#381 concurrent prepare reads the immutable candidate as soon as publication becomes visible', async t => {
   const candidate = { plan, canonicalBytes: planBytes(plan), digest: planDigest(plan) };
@@ -394,7 +513,7 @@ void test('#288 Owner cancel replay returns reconciled publish with the original
   assert.deepEqual(await pilot.cancel(command), { ...recovery, status: 'published' });
 });
 
-async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay') {
+async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay' | 'empty-diff') {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
@@ -430,6 +549,8 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     capability: { ...agent.capability, action: 'append', purpose: 'metering',
       resource: builderUsageResource(usagePath, billingAccountId, costCenterId) } };
   const revokeAtStop = mode === 'revoked-submit' || mode === 'revoked-replay';
+  const emptyDiff = mode === 'empty-diff';
+  const ledgerPath = emptyDiff ? join(workerRoot, 'publish.sqlite') : attempt.ledgerPath;
   const grant = mode === 'invalid' ? manifest.agentGrant : ref(usageGrant);
   const committedMetering: string[][] = [];
   let metering: string[] = [];
@@ -481,7 +602,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     prompt: manifest.prompt, timeoutMs: manifest.timeoutMs, target: pilotTarget,
     usageBinding: { path: usagePath, billingAccountId, costCenterId, grant },
     inventoryRoot: join(workerRoot, 'inventory'), artifactRoot: join(workerRoot, 'artifacts'),
-    ledgerPath: attempt.ledgerPath, stopAuthorityKey,
+    ledgerPath, stopAuthorityKey,
     createLifecycle(inventory) {
       const lifecycle = new ProcessLifecycle(fake.client, slots, inventory,
         { image, bootId: attempt.bootId, hostId: attempt.hostId, daemonId: attempt.daemonId, limits, processProbe: () => 0,
@@ -494,29 +615,34 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
           const container = fake.containers.get(args[0].identity.containerId);
           assert.ok(container?.running && !container.gated);
           assert.deepEqual([...ledger.keys()], ['reservation'], 'builder reservation must exist before workload release');
-          writeFileSync(join(worktree, write.file), 'pilot output\n');
+          if (!emptyDiff) writeFileSync(join(worktree, write.file), 'pilot output\n');
           const [process, signal, readCancellation, ...completionFence] = args;
           assert.ok(readCancellation);
           const stopped = await lifecycle.supervise(process, signal, async () => {
             const polled = await readCancellation();
             assert.equal(polled, false);
-            if (!revokeAtStop) {
+            if (!revokeAtStop && !emptyDiff) {
               assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'cancelled', attemptId: request.attemptId });
             }
             container.running = false;
             container.exitCode = 0;
-            container.done?.({ code: 0, output: '', interrupted: false });
+            const output = emptyDiff ? [
+              { type: 'item.completed', item: { type: 'command_execution', exit_code: 1, aggregated_output: 'private fixture output' } },
+              { type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', error: { message: 'permission denied' } } },
+              { type: 'item.completed', item: { type: 'agent_message', text: 'sk-p499offlinesentinel12' } },
+            ].map(event => JSON.stringify(event)).join('\n') : '';
+            container.done?.({ code: 0, output, interrupted: false });
             await process.exited;
             return polled;
           }, ...completionFence);
           const record = inventory.read(process.identity.slotNonce);
           assert.ok(record);
-          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop);
+          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop || emptyDiff);
           naturalCompletion = !('trigger' in stopped);
-          assert.equal(naturalCompletion, revokeAtStop);
+          assert.equal(naturalCompletion, revokeAtStop || emptyDiff);
           assert.partialDeepStrictEqual(stopped.result, { outcome: 'verified_stopped',
             identity: args[0].identity, observation: { exited: true, removed: true, hostProcesses: 0 } });
-          if (mode === 'revoked-replay') throw new Error('interrupted_after_stop');
+          if (mode === 'revoked-replay' || emptyDiff) throw new Error('interrupted_after_stop');
           return stopped;
         },
       };
@@ -537,7 +663,61 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     assert.equal(fake.calls.filter(call => call[0] === 'start').length, 0);
     return;
   }
-  const blocked = { status: 'blocked', reason: 'execution_attempt_cancelled' };
+  if (emptyDiff) {
+    const outcome = { status: 'blocked', reason: 'publish_diff_denied' };
+    const artifactRoot = join(workerRoot, 'artifacts');
+    const inventoryRoot = join(workerRoot, 'inventory');
+    await assert.rejects(submitExecution(request), /interrupted_after_stop/);
+    assert.equal(pilot.leaseState(), 'held');
+    assert.equal((await fs.readdir(artifactRoot)).some(file => file.endsWith('.denied.json')), false);
+    assert.deepEqual(await submitExecution(request), outcome);
+    assert.equal(pilot.leaseState(), 'released');
+    assert.equal(fake.calls.filter(call => call[0] === 'start').length, 1);
+    const name = (await fs.readdir(artifactRoot)).find(file => file.endsWith('.denied.json'));
+    assert.ok(name);
+    const artifactFile = join(artifactRoot, name);
+    const original = await fs.readFile(artifactFile, 'utf8');
+    assert.partialDeepStrictEqual(JSON.parse(original), { diagnostic: {
+      finalAssistantMessage: '[redacted]', lastFailedToolError: 'permission denied',
+    } });
+    assert.doesNotMatch(original, /p499offlinesentinel|private fixture output|command_execution/u);
+    assert.deepEqual(await submitExecution(request), outcome);
+    assert.equal(await fs.readFile(artifactFile, 'utf8'), original);
+    assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
+
+    const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write?.key });
+    const sourceSnapshot = (ledgerPath: string) => snapshotStoppedClaim(dirname(manifestFile), inventoryRoot, artifactRoot, ledgerPath);
+    const movedLedger = join(workerRoot, 'other.sqlite');
+    await fs.rename(ledgerPath, movedLedger);
+    try {
+      await assert.rejects(sourceSnapshot(ledgerPath), blocked('release_stopped_publication'));
+      await assert.rejects(sourceSnapshot(movedLedger), blocked('release_stopped_publication'));
+    } finally { await fs.rename(movedLedger, ledgerPath); }
+    const publishLedger = new DatabaseSync(ledgerPath);
+    try {
+      publishLedger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
+        .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
+      await assert.rejects(sourceSnapshot(ledgerPath), blocked('release_stopped_publication'));
+      assert.equal(pilot.leaseState(), 'released');
+      assert.equal(await fs.readFile(artifactFile, 'utf8'), original);
+    } finally {
+      publishLedger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
+      publishLedger.close();
+    }
+    const snapshot = await sourceSnapshot(ledgerPath);
+    t.after(() => rmSync(snapshot.directory, { recursive: true, force: true }));
+    const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim',
+      owner: config.identities.owner.subject, environmentId: config.environmentId, policyDigest: config.policyDigest,
+      scopeEpoch: request.scopeEpoch, path: request.path, requestId: request.claimRequestId, attemptId: request.attemptId,
+      leaseId: request.leaseId, leaseEpoch: request.leaseEpoch, requestDigest: snapshot.requestDigest,
+      evidenceDigest: snapshot.evidenceDigest, publicationProofDigest: snapshot.publicationProofDigest, expiresAt: now });
+    assert.partialDeepStrictEqual(await readStoppedClaim(config, {
+      ...dispatch, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') },
+    }, claims), { workerSession: request.sessionId,
+      prePublishAction: action });
+    return;
+  }
+  const cancelledOutcome = { status: 'blocked', reason: 'execution_attempt_cancelled' };
   if (revokeAtStop) {
     if (mode === 'revoked-replay') {
       await assert.rejects(submitExecution(request), /interrupted_after_stop/);
@@ -561,13 +741,13 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   const outcome = await submitExecution(request);
   t.diagnostic(JSON.stringify({ outcome, ledger: [...ledger.keys()], pushes }));
   assert.deepEqual(committedMetering.filter(events => events.length), [['allow', 'reservation'], ['allow', 'settlement']]);
-  assert.deepEqual(outcome, blocked);
+  assert.deepEqual(outcome, cancelledOutcome);
   assert.equal(naturalCompletion, false);
   assert.equal(pilot.leaseState(), 'released');
   const settled = ledger.get('settlement');
   assert.partialDeepStrictEqual(settled, { outcome: 'lost_response', raw: [{ source: 'unavailable', reason: 'pending_reconciliation' }],
     cost: { kind: 'unknown', reason: 'pending_reconciliation' } });
-  assert.deepEqual(await submitExecution(request), blocked);
+  assert.deepEqual(await submitExecution(request), cancelledOutcome);
   assert.equal(ledger.size, 2);
   assert.deepEqual(ledger.get('settlement'), settled);
   assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
@@ -584,6 +764,9 @@ void test('#411 F-01 builder records allow receipts and G5 cancellation prevents
   t => verifyBuilderUsage(t, 'valid'));
 void test('#411 F-02 denied builder usage leaves no launch or usage and releases the lease on submit and replay',
   t => verifyBuilderUsage(t, 'invalid'));
+
+void test('#499 an empty diff keeps a redacted diagnostic through execution replay and stopped handoff',
+  t => verifyBuilderUsage(t, 'empty-diff'));
 
 void test('#383 Astra F-01 exports the verified execution base under the original plan digest', async t => {
   const pilot = fixture(t, 'ordered');
@@ -732,7 +915,20 @@ for (const [scenario, title] of [
     const pilot = fixture(t, 'ordered');
     await pilot.claim();
     const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
-    const manifest = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+    const manifestBytes = readFileSync(manifestFile, 'utf8');
+    const manifest = G5ManifestSchema.parse(JSON.parse(manifestBytes));
+    if (scenario === 'confirmed') {
+      t.after(() => writeFileSync(manifestFile, manifestBytes));
+      const previous = { ...manifest, prompt: 'Write exactly ' + JSON.stringify(dispatch.runId)
+        + ' followed by a newline to g5-proof.txt. Do not modify other files.' };
+      const save = (value: typeof previous) => writeFileSync(manifestFile, JSON.stringify(value));
+      save({ ...previous, queueId: 'other-queue' });
+      await assert.rejects(pilot.attemptFor(manifest.request.claimRequestId, 'reconcile'), blocked('attempt_manifest_binding'));
+      save({ ...previous, prompt: previous.prompt + ' modified' });
+      await assert.rejects(pilot.attemptFor(manifest.request.claimRequestId, 'reconcile'), blocked('attempt_manifest_binding'));
+      save(previous);
+      await assert.rejects(pilot.attemptFor(manifest.request.claimRequestId, 'attest', now), blocked('attempt_manifest_binding'));
+    }
     const legacyId = (kind: string) => canonicalDigest({ task: taskPath, kind: 'g5-pilot-' + kind });
     const { claimRequestId, ...fields } = manifest.request;
     assert.ok(claimRequestId);
@@ -976,7 +1172,7 @@ void test('F-06 the exported manifest enforces workspace_path_denied', async t =
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
-  const { request, workspace, queueId } = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
+  const { request, workspace, queueId, prompt } = G5ManifestSchema.parse(JSON.parse(readFileSync(manifestFile, 'utf8')));
   const { path, repositoryId, worktreeId, sessionId, leaseId, leaseEpoch } = request;
   const { canonicalRef, baseOid, credentialRef, allowedPathsDigest } = workspace;
   const binding = { version: 1 as const, path, repositoryId, worktreeId, sessionId, leaseId, leaseEpoch,
@@ -984,6 +1180,18 @@ void test('F-06 the exported manifest enforces workspace_path_denied', async t =
   const registry = new TrustedWorkspaceRegistry([workspace]);
   assert.equal(registry.assertPath(path.scope, binding, write.file), join(worktree, write.file));
   assert.throws(() => registry.assertPath(path.scope, binding, 'package.json'), /workspace_path_denied/u);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' });
+  const head = git('rev-parse', 'HEAD');
+  const index = git('ls-files', '--stage');
+  const commands = prompt.split('\n').filter(line => line.startsWith('printf '));
+  assert.equal(commands.length, 2);
+  assert.match(commands[1]!, /\| cmp -s - g5-proof\.txt$/u);
+  assert.match(prompt, /uncommitted/u);
+  execFileSync('/bin/sh', ['-ec', commands.join('\n')], { cwd: worktree });
+  assert.equal(readFileSync(join(worktree, write.file), 'utf8'), dispatch.runId + '\n');
+  assert.equal(git('status', '--porcelain'), '?? g5-proof.txt\n');
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('ls-files', '--stage'), index);
 });
 
 void test('F-02 attests the exported manifest, reaches the entry broker, and binds the worker session', async t => {
@@ -1654,13 +1862,32 @@ void test('#365 pilot dispatch rejects an Approve signature for a Run card', asy
   assert.equal(pilot.responses(), 0);
 });
 
-void test('F-04 pilot CLI retrieves a Run card for the committed approval and reports confirmation', async t => {
+void test('#491 pilot CLI projects a committed approval before opening a Run card', async t => {
   const pilot = fixture(t, 'run');
   const run = await pilot.runCli();
-  const open = t.mock.method(OwnerReview.prototype, 'open', () => Promise.resolve({
-    reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
-    buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+  pilot.commitRunApproval();
+  const wake = t.mock.method(GoalIngress.prototype, 'wake', (context: TenantContext, target: unknown) => {
+    assert.equal(context.channel, 'worker');
+    assert.deepEqual(target, { scope: path.scope, goalId: path.goalId });
+    return Promise.resolve('sent');
+  });
+  t.mock.method(NativeConnection, 'connect', () => Promise.resolve({ close: () => Promise.resolve() }));
+  const poller = t.mock.method(Worker, 'create', () => Promise.resolve({
+    runUntil<T>(work: () => Promise<T>) {
+      assert.equal(wake.mock.callCount(), 1);
+      pilot.projectRenewals();
+      return work();
+    },
   }));
+  const open = t.mock.method(OwnerReview.prototype, 'open', (context: TenantContext) => {
+    assert.equal(context.channel, 'cli');
+    const { sequence, workflowSequence } = pilot.renewalHead();
+    assert.equal(workflowSequence, sequence, 'Run card opens before approval projection');
+    return Promise.resolve({
+      reviewId: pilot.runDecision.reviewId, confirmationDigest: approval.planDigest,
+      buttons: [{ kind: 'run', label: 'Run', callbackData: pilot.runDecision.reviewId + '.' + button.token }],
+    });
+  });
   await assert.rejects(run.card('other-approval'), blocked('pilot_run_approval_binding'));
   assert.partialDeepStrictEqual(await run.card(), {
     status: 'signature_required', approvalId: approval.approvalId,
@@ -1669,6 +1896,8 @@ void test('F-04 pilot CLI retrieves a Run card for the committed approval and re
   await assert.rejects(run(signed(pilot.runDecision)), blocked('owner_approval_signature'));
   await run(signed({ ...pilot.runDecision, action: 'run' }));
   assert.deepEqual(await run.card(), { status: 'confirmed', approvalId: approval.approvalId });
+  assert.equal(wake.mock.callCount(), 1);
+  assert.equal(poller.mock.callCount(), 1);
   assert.equal(open.mock.callCount(), 1);
   assert.equal(pilot.claimCount(), 0);
 });

@@ -3,10 +3,11 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { env, execPath } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -417,7 +418,26 @@ void test('G5S1-F-09 usage is reported for Codex and Claude, and pending with a 
   ec.output = ok('');
   ec.running = false;
   ec.done?.(ec.output);
-  assert.deepEqual((await empty.lifecycle.finish(e)).usage, { status: 'pending', reason: 'not_reported' });
+  const emptyResult = await empty.lifecycle.finish(e);
+  assert.deepEqual(emptyResult.usage, { status: 'pending', reason: 'not_reported' });
+  assert.equal(Object.hasOwn(emptyResult, 'diagnostic'), false);
+  const builder = harness(t);
+  const process = await running(builder);
+  const container = builder.fake.containers.get(process.identity.containerId)!;
+  container.running = false;
+  container.done?.(ok([
+    { type: 'error', message: 'first failed tool' },
+    { type: 'item.completed', item: { type: 'command_execution', exit_code: 1, aggregated_output: 'private command output' } },
+    { type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', error: { message: 'last failed tool' } } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'first assistant message' } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'sk-fixturesentinel99\u001b ' + 'é'.repeat(600) } },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n{broken'));
+  const finished = await builder.lifecycle.finish(process);
+  assert.deepEqual(finished.diagnostic, {
+    finalAssistantMessage: '[redacted] ' + 'é'.repeat(506),
+    lastFailedToolError: 'last failed tool',
+  });
+  assert.equal(builder.inventory.read(process.identity.slotNonce)?.exitObserved?.diagnostic, undefined);
   const lost = harness(t);
   const l = await running(lost);
   const lc = lost.fake.containers.get(l.identity.containerId);
@@ -427,7 +447,7 @@ void test('G5S1-F-09 usage is reported for Codex and Claude, and pending with a 
   assert.deepEqual((await lost.lifecycle.finish(l)).usage, { status: 'pending', reason: 'lost_response' });
 });
 
-void test('G5 builder keeps only the Codex usage receipt when stop recovery crosses a worker restart', async t => {
+void test('G5 builder keeps usage and redacted diagnostics when stop recovery crosses a worker restart', async t => {
   const faults = { rmAckLost: true };
   const h = harness(t, faults);
   const config = { ...h.config, workspaceLauncher: {
@@ -446,7 +466,8 @@ void test('G5 builder keeps only the Codex usage receipt when stop recovery cros
   assert.ok(container);
   container.running = false;
   const output = [
-    '{"type":"item.completed","item":{"type":"agent_message","text":"private workload output"}}',
+    '{"type":"item.completed","item":{"type":"command_execution","exit_code":0,"aggregated_output":"private workload output"}}',
+    '{"type":"item.completed","item":{"type":"agent_message","text":"Finished sk-fixture123456"}}',
     '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}',
   ].join('\n');
   container.done?.(ok(output));
@@ -456,10 +477,11 @@ void test('G5 builder keeps only the Codex usage receipt when stop recovery cros
   faults.rmAckLost = false;
   assert.deepEqual((await restarted.reconcile()).map(result => result.outcome), ['verified_stopped']);
   const record = h.inventory.read(identity.slotNonce);
-  assert.partialDeepStrictEqual(record, { phase: 'released', exitObserved: { usage: {
-    source: 'codex_turn_completed', eventId: request.invocationId, usage: { input_tokens: 100, output_tokens: 20 },
-  } } });
-  assert.doesNotMatch(JSON.stringify(record), /private workload output/u);
+  assert.partialDeepStrictEqual(record, { phase: 'released', exitObserved: {
+    usage: { source: 'codex_turn_completed', eventId: request.invocationId, usage: { input_tokens: 100, output_tokens: 20 } },
+    diagnostic: { finalAssistantMessage: 'Finished [redacted]' },
+  } });
+  assert.doesNotMatch(JSON.stringify(record), /private workload output|sk-fixture123456/u);
 });
 
 void test('G5S1 Q4 a lost signal result followed by an absent container is not proof', async t => {
@@ -657,11 +679,20 @@ void test('F-03 one failed cancellation read leaves the attempt running until a 
   assert.equal(reads, 2);
 });
 
-void test('#473 cancellation at the completion fence still stops without publishing', async t => {
-  const h = harness(t);
-  const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config, workspaceLauncher: {
-    stageG5: () => Promise.resolve({ args: [], mounts: [], cleanup: () => Promise.resolve(true) }),
-    verifyG5Container: () => Promise.resolve(true), recoverG5Credentials: () => Promise.resolve(true),
+void test('#499 F-02 prep probes the actual builder identity and mounts before #473 completion fencing', async t => {
+  const daemonId = randomUUID();
+  const h = harness(t, { daemonId });
+  const mountArgs = (login: string, egress: string) => [
+    `type=volume,src=${egress},dst=/run/egress,readonly,volume-nocopy`,
+    `type=volume,src=${login},dst=/run/turn-login,readonly,volume-nocopy`,
+  ];
+  const lifecycle = new ProcessLifecycle(h.fake.client, h.slots, h.inventory, { ...h.config, daemonId, workspaceLauncher: {
+    stageG5: () => Promise.resolve({ args: mountArgs('builder-login', 'builder-egress').flatMap(mount => ['--mount', mount]),
+      mounts: [{ type: 'volume', name: 'builder-login', destination: '/run/turn-login', rw: false },
+        { type: 'volume', name: 'builder-egress', destination: '/run/egress', rw: false }],
+      colimaWorktree: true as const, cleanup: () => Promise.resolve(true) }),
+    verifyG5Container: () => Promise.resolve(true),
+    recoverG5Credentials: () => Promise.resolve(true),
   } });
   const ready = () => Promise.resolve();
   const started = await lifecycle.start({ ...fixtureAdmission(executionRequest()), check: ready }, {
@@ -669,17 +700,75 @@ void test('#473 cancellation at the completion fence still stops without publish
       assertHeld: ready, withHeld: work => work() },
   });
   assert.ok(started.kind === 'running');
-  const { process } = started;
-  const container = h.fake.containers.get(process.identity.containerId);
+  const { process: runningProcess } = started;
+  const container = h.fake.containers.get(runningProcess.identity.containerId);
   assert.ok(container);
+  const kit = join(h.dir, 'kit');
+  mkdirSync(kit);
+  writeFileSync(join(kit, 'g5-prep-host.sh'), '\ncanary-launch)\n');
+  writeFileSync(join(kit, 'g5-run-pilot-prep.sh'), 'g5-prep-db.mjs "${pilot_runners[@]}")\nstage "Credential provider · nhập ẩn qua TTY"\n');
+  childProcess.execFileSync(execPath, ['--import', 'tsx', 'deploy/g5/host/g5-stage-prep-worktree-write.ts', kit]);
+  const fixture = join(kit, 'fixture.sh');
+  const base = 'a'.repeat(40);
+  const dir = childProcess.execFileSync('pwd', ['-P'], { cwd: h.dir, encoding: 'utf8' }).trim();
+  writeFileSync(fixture, `
+id() { printf '0\\n'; }
+uuidgen() { printf 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\\n'; }
+stat() { printf 'gogo-runtime:700\\n'; }
+sudo() {
+  shift 2
+  case "$1:$2" in
+    git:-C)
+      case "$4 $5" in
+        'rev-parse refs/heads/main') printf '%s\\n' "$base" ;;
+        'worktree remove') rm -rf -- "$7" ;;
+      esac ;;
+    /bin/bash:-c) mkdir "$6" ;;
+    cmp:-s) command "$@" ;;
+    /opt/homebrew/bin/docker:--host)
+      shift 3
+      case "$1:$2" in
+        info:--format) printf '%s\\n' "$daemon" ;;
+        image:inspect) printf '%s\\n' "$image" ;;
+        run:--init)
+          printf '%s\\n' "$@" >&2
+          shift
+          while [[ $# -gt 0 && $1 != --user ]]; do shift; done
+          [[ $# -gt 1 && $2 == "$PROBE_WORKTREE_OWNER" ]] || return 1
+          printf '%s\\n' "$nonce" > "$root/$marker" ;;
+      esac ;;
+  esac
+  return 0
+}
+`);
+  const helper = 'g5-probe-worktree-write.sh';
+  const probe = (writable: boolean, script = join(kit, helper)) => childProcess.spawnSync('/bin/bash', [script,
+    base, daemonId, h.config.image, dir, dir, base], {
+    encoding: 'utf8', env: { ...env, BASH_ENV: fixture, PROBE_WORKTREE_OWNER: writable ? '502:1000' : '10001:10001' },
+  });
+  const refused = probe(false);
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, '');
+  const checked = probe(true);
+  assert.equal(checked.status, 0, checked.stderr);
+  const probeArgs = checked.stderr.trim().split('\n');
+  const options = (args: string[], flag: string) => args.flatMap((arg, index) => arg === flag ? [args[index + 1]!] : []).sort();
+  const builderArgs = container.createArgs;
+  assert.equal(options(builderArgs, '--user').length, 1);
+  assert.deepEqual(options(probeArgs, '--user'), options(builderArgs, '--user'));
+  assert.deepEqual(options(probeArgs, '--tmpfs'), options(builderArgs, '--tmpfs'));
+  const mountShape = (args: string[]) => options(args, '--mount').map(mount => mount.replace(/,src=[^,]+/u, '')).sort();
+  assert.deepEqual(mountShape(probeArgs), mountShape(builderArgs));
+  assert.match(probe(true, join('deploy/g5/host', helper)).stderr, /missing staged builder identity/u);
+  assert.ok(container.createArgs.includes(`type=bind,src=${h.dir},dst=/repo`));
   container.running = false;
   container.done?.(ok(''));
-  const stopped = await lifecycle.supervise(process, undefined, () => Promise.resolve(false), () => {
+  const stopped = await lifecycle.supervise(runningProcess, undefined, () => Promise.resolve(false), () => {
     throw new AttemptCancelled();
   });
   assert.ok('trigger' in stopped && stopped.trigger === 'cancel');
   assert.equal(stopped.result.outcome, 'verified_stopped');
-  assert.equal(h.inventory.read(process.identity.slotNonce)?.publishReady, undefined);
+  assert.equal(h.inventory.read(runningProcess.identity.slotNonce)?.publishReady, undefined);
 });
 
 void test('F-03 cancellation polling fails closed after three consecutive read errors', async t => {

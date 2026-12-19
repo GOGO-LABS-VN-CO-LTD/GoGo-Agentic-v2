@@ -1,6 +1,5 @@
-import { v2UnitShard } from '../ci-shards.ts';
 import { contextSchema, gateCommand, controllerEvent, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
-  rosterDigest, selectRoster } from './contract.ts';
+  rosterDigest, selectRoster, unitExpectation } from './contract.ts';
 import { pilotCasesForGate } from './temporal-pilot.ts';
 import type { Context, Evidence, ResultManifest } from './contract.ts';
 
@@ -36,7 +35,7 @@ export function requireObservation(observation: Proof['observation'], gate: Gate
   if (observation.kind === 'check') {
     if (!observation.checkPassed || !observation.buildPassed) throw new Error('V2 must pass check and build');
   } else if (gate.kind === 'tap') {
-    const unit = v2UnitShard(gate.slot);
+    const unit = unitExpectation(gate);
     const conditionalPassed = observation.conditionalPassed ?? 0;
     if (unit && environment === 'guest' && conditionalPassed !== unit.conditionalCases.length) {
       throw new Error(`V2 unit observation is missing required guest passes for ${gate.slot}`);
@@ -46,10 +45,13 @@ export function requireObservation(observation: Proof['observation'], gate: Gate
       throw new Error(`Suite observation: raise ${gate.slot} minimum ${gate.minimum} -> ${counted}`);
     }
     if (unit) {
+      const skipped = observation.skipped + conditionalPassed;
+      if (skipped !== unit.skipped) {
+        throw new Error(`V2 unit observation for ${gate.slot}: skipped ${unit.skipped} -> ${skipped}`);
+      }
       if (observation.title !== gate.title || observation.minimum !== gate.minimum ||
           observation.suiteCount !== 0 || observation.suitePassed ||
           counted !== gate.minimum || conditionalPassed > unit.conditionalCases.length ||
-          observation.skipped + conditionalPassed !== unit.skipped ||
           observation.tests !== observation.directPassed + observation.skipped ||
           observation.failed !== 0 || observation.todo !== 0 ||
           observation.requiredCase !== undefined || observation.requiredCases !== undefined) {

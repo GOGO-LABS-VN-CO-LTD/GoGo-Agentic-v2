@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import manifest from '../../package.json' with { type: 'json' };
-import { critiqueNames, critiqueASlot, critiqueBSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerNames,
+import { closeUnadmittedName, critiqueNames, critiqueASlot, critiqueBSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerNames,
   pilotNamesFor, pilotSlots, telegramTransitionName, transitionCloseNames, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { protectedPilotCases } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { integrationShards, v2UnitShard } from '../../tools/ci-shards.ts';
@@ -77,6 +77,8 @@ void test('#478 dispatch-planner files fit the guest deadline at observed TA dur
     ['#331 G5 credential and switch refusals happen before provider start', 35],
     ['#331 G5 restart settles a retained authenticated planner response once', 48],
     ['#374 G5 prepare grants a fresh turn to an old Goal', 41],
+    // #497 budget before the first CI measurement, including the replacement poller.
+    [closeUnadmittedName, 150],
   ]);
   const command = manifest.scripts['test:temporal-pilot-planner-only:it'];
   const deadlineMs = Number(/--test-timeout=(\d+)/u.exec(command)?.[1]);
@@ -139,7 +141,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   for (const script of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
     assert.deepEqual(testFiles(script).filter(file => files.includes(file)), files);
   }
-  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [dispatchPlannerSlot, 16], [transitionCloseSlot, 13], [critiqueASlot, 12], [critiqueBSlot, 13]] as const) {
+  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [dispatchPlannerSlot, 17], [transitionCloseSlot, 13], [critiqueASlot, 12], [critiqueBSlot, 13]] as const) {
     const shard = integrationShards.find(entry => entry.name === slot);
     const gate = policy.roster.find(entry => entry.slot === slot);
     assert.ok(shard?.kind === 'temporal' && gate?.kind === 'tap');
@@ -165,7 +167,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
     '#244 Temporal schema resume and frontend readiness',
     suite,
   ]);
-  assert.deepEqual(names(dispatchPlanner).sort(), [...historicalDispatchPlannerNames].sort());
+  assert.deepEqual(names(dispatchPlanner).sort(), [...historicalDispatchPlannerNames, closeUnadmittedName].sort());
   const activeNames = pilotSlots.flatMap(slot => {
     const gate = policy.roster.find(row => row.slot === slot);
     assert.ok(gate?.kind === 'tap');
@@ -174,7 +176,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
     assert.deepEqual(registered, gate.pilotCases?.toSorted());
     return registered;
   }).sort();
-  const legacyNames = [...historicalDispatchPlannerNames, telegramTransitionName, ...critiqueNames].sort();
+  const legacyNames = [...historicalDispatchPlannerNames, telegramTransitionName, closeUnadmittedName, ...critiqueNames].sort();
   assert.deepEqual(activeNames, legacyNames);
   assert.deepEqual(policy.roster.flatMap(gate => gate.pilotCases?.includes(telegramTransitionName) ? [gate.slot] : []),
     [transitionCloseSlot]);
@@ -214,7 +216,7 @@ void test('#458 CI matrix CLI publishes the four pilot slots with their protecte
   const overlap = testFiles(manifest.scripts[source.script]).filter(file => destinationFiles.includes(file));
   assert.equal(overlap.length, 0, `Files shared by both pilot slots: ${overlap.join(', ')}`);
   assert.equal(include.filter(({ name }) => name === transitionCloseSlot).length, 1);
-  const expected = [['dispatch-planner', 16], ['transition-close', 13], ['critique-a', 12], ['critique-b', 13]] as const;
+  const expected = [['dispatch-planner', 17], ['transition-close', 13], ['critique-a', 12], ['critique-b', 13]] as const;
   const slots = expected.map(([suffix]) => `integration-temporal-pilot-${suffix}`);
   assert.deepEqual(include.filter(({ name }) => slots.some(slot => slot === name)).map(({ name }) => name), slots);
   for (const [suffix, minimum] of expected) {

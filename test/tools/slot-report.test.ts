@@ -31,12 +31,20 @@ const casesFor = (gate: Gate, count: number) => {
 
 void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
+  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1009, '#497 unit A coverage');
+  assert.ok(tapGate('integration-v2-unit-b').minimum >= 1604, '#497 unit B coverage');
 });
 
 void test('#426 registry drift is reported per field', () => {
   const gate = tapGate('integration-postgres-a');
   const drifted = { ...policy, roster: policy.roster.map(entry => entry.slot === gate.slot ? { ...gate, minimum: gate.minimum + 1 } : entry) };
   assert.ok(registryProblems(drifted, integrationShards).some(problem => /integration-postgres-a minimum differs/u.test(problem)));
+  const unit = tapGate('integration-v2-unit-b');
+  const unitDrift = { ...policy, roster: policy.roster.map(entry => entry.slot === unit.slot
+    ? { ...unit, skipped: 60, conditionalCases: [] } : entry) };
+  assert.deepEqual(registryProblems(unitDrift, integrationShards).map(problem => problem.split(' differs:')[0]), [
+    `${unit.slot} skipped`, `${unit.slot} conditionalCases`,
+  ]);
   const extra = { ...policy, roster: [...policy.roster, { ...gate, slot: 'integration-unsharded' }] };
   assert.ok(registryProblems(extra, integrationShards).some(problem => /integration-unsharded is in policy\.json but not in ci-shards\.ts/u.test(problem)));
   const missing = { ...policy, roster: policy.roster.filter(entry => entry.slot !== gate.slot) };
@@ -106,18 +114,20 @@ void test('#426 the measured count equals what the admission gate observes', () 
 });
 
 void test('#354 both unit rosters cover the added cases and report stale minimums', () => {
-  for (const [slot, previous, minimum, skipped] of [
-    ['integration-v2-unit-a', 1005, 1006, 50],
-    ['integration-v2-unit-b', 1602, 1605, 59],
+  for (const [slot, previous, minimum] of [
+    ['integration-v2-unit-a', [1003, 1011], 1012],
+    ['integration-v2-unit-b', [1610], 1613],
   ] as const) {
     const gate = tapGate(slot);
     const unit = v2UnitShard(slot)!;
     assert.ok(unit.minimum >= minimum, slot);
-    const tap = unitTap(unit, 0, skipped);
-    const stale = slotReport({ ...gate, minimum: previous }, tap);
-    assert.deepEqual(stale.edits, [
-      `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${slot} minimum ${previous} -> ${unit.minimum}`,
-    ]);
+    const tap = unitTap(unit, 0);
+    for (const baseline of previous) {
+      const stale = slotReport({ ...gate, minimum: baseline }, tap);
+      assert.deepEqual(stale.edits, [
+        `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${slot} minimum ${baseline} -> ${unit.minimum}`,
+      ]);
+    }
     const current = slotReport(gate, tap);
     assert.deepEqual([...current.problems, ...current.edits], []);
   }
@@ -185,6 +195,18 @@ void test('#426 CI fails a slot whose minimum is below the observed cases (Owner
     assert.equal(raised.status, 3);
     assert.match(raised.stderr, new RegExp(`raise ${gate.slot} minimum ${gate.minimum} -> ${gate.minimum + 1}`, 'u'));
     assert.equal(run(gate.minimum - 1).status, 1);
+    const unit = v2UnitShard('integration-v2-unit-a')!;
+    const file = join(directory, 'unit.tap');
+    const extraSkips = unit.skipped + 3;
+    for (const [minimum, skipped] of [[unit.minimum, extraSkips], [unit.minimum, unit.skipped - 3],
+      [unit.minimum - 1, extraSkips], [unit.minimum + 1, extraSkips]] as const) {
+      writeFileSync(file, unitTap({ ...unit, minimum, skipped }));
+      const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/slot-report.ts', unit.name, file], { encoding: 'utf8' });
+      assert.ifError(result.error);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, new RegExp(`${unit.name}: .*skipped ${unit.skipped} -> ${skipped}`, 'u'));
+      if (minimum !== unit.minimum) assert.match(result.stderr, new RegExp(`minimum ${unit.minimum} -> ${minimum}`, 'u'));
+    }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

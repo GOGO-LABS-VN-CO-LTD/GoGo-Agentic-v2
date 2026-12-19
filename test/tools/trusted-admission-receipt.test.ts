@@ -55,7 +55,9 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
     proofs: roster.map((gate, index) => {
       const unit = v2UnitShard(gate.slot);
       const pilot = pilotNamesFor(gate.slot);
-      const tap = unit ? unitTap(unit) : pilot ? pilotTap(pilot) : undefined;
+      const tap = unit && gate.kind === 'tap'
+        ? unitTap({ ...unit, skipped: gate.skipped ?? unit.skipped, conditionalCases: gate.conditionalCases ?? unit.conditionalCases })
+        : pilot ? pilotTap(pilot) : undefined;
       return {
         ...executorAttempt, slot: gate.slot, jobId: 1000 + index, gateStep: 4, gateVersion: policy.gateVersion,
         inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
@@ -227,6 +229,7 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
     assert.deepEqual(pilotCases?.toSorted(), pilotNamesFor(shard.name)?.toSorted());
     assert.deepEqual(gate, {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
+      ...(shard.kind === 'unit' ? { skipped: shard.skipped, conditionalCases: shard.conditionalCases } : {}),
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
       ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
     });
@@ -381,6 +384,17 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
   }
+
+  const [unit] = v2UnitShards;
+  const policy = policySchema.parse({ ...f.context.policy, roster: f.context.policy.roster.map(gate =>
+    gate.slot === unit.name ? { ...gate, skipped: unit.skipped + 3, conditionalCases: [] } : gate) });
+  const changed = fixture('v2', policy);
+  assert.equal(verifyReceipt(changed.context, changed.evidence).verifiedJobs.length, 3);
+  const gate = changed.request.roster.find(entry => entry.slot === unit.name)!;
+  const proof = changed.result.proofs.find(entry => entry.slot === unit.name)!;
+  proof.observation = observeSuite(gate, unitTap(unit));
+  changed.repackResult();
+  assert.throws(() => verifyReceipt(changed.context, changed.evidence), /skipped/);
 });
 
 for (const slot of ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication-reconcile',

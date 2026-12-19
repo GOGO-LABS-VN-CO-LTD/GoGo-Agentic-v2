@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { critiqueANames, critiqueASlot, critiqueBNames, critiqueBSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
-  historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
+  historicalDispatchPlannerNames, historicalTransitionCloseGate, legacyDispatchPlannerOnlyNames, pilotSlots, transitionCloseNames,
   transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { v2UnitShard, v2UnitShards, verificationShard } from '../../tools/ci-shards.ts';
@@ -421,7 +421,10 @@ void test('#458 guest-like runs the protected 28-case script against the planner
   execFileSync('git', ['clone', '--quiet', fixture, candidate]);
   const policyFile = 'tools/trusted-admission/policy.json';
   const policy = policySchema.parse(JSON.parse(readFileSync(join(repository, policyFile), 'utf8')));
-  const roster = policy.roster.map(gate => gate.slot === transitionCloseSlot ? historicalTransitionCloseGate : gate);
+  const roster = policy.roster.map(gate => gate.slot === transitionCloseSlot ? historicalTransitionCloseGate
+    : gate.slot === dispatchPlannerSlot ? {
+      ...gate, minimum: legacyDispatchPlannerOnlyNames.length, pilotCases: [...legacyDispatchPlannerOnlyNames],
+    } : gate);
   writeFileSync(join(candidate, policyFile), JSON.stringify({ ...policy, roster }));
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-am', 'Propose planner cutover'], { cwd: candidate });

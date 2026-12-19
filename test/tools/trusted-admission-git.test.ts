@@ -5,13 +5,15 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { v2UnitShards } from '../../tools/ci-shards.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
-import { critiqueANames, critiqueASlot, dispatchPlannerOnlyNames, historicalDispatchPlannerGate,
+import { critiqueANames, critiqueASlot, legacyDispatchPlannerOnlyNames, historicalDispatchPlannerGate,
   historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotTap, pilotSlots, transitionCloseNames } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -507,7 +509,10 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.deepEqual(protectedPolicy.roster.find(gate => gate.slot === destination.slot), {
     ...destination, minimum: 13, pilotCases: [...transitionCloseNames],
   });
-  const split = protectedPolicy.roster.map(gate => gate.slot === destination.slot ? destination : gate);
+  const historicalPlanner = { ...source, script: 'test:temporal-pilot-planner-only:it', minimum: 16,
+    pilotCases: [...legacyDispatchPlannerOnlyNames] };
+  const split = protectedPolicy.roster.map(gate => gate.slot === destination.slot ? destination
+    : gate.slot === source.slot ? historicalPlanner : gate);
   const staged = split.map(gate => gate.slot === source.slot ? source : gate);
   const original = staged.filter(gate => gate.slot !== destination.slot);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: original }));
@@ -518,9 +523,6 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.deepEqual(staging.policy.roster, original);
   assert.throws(() => requireUnchangedPolicy(staging.evaluation), /policy changed/);
 
-  assert.deepEqual(split.find(gate => gate.slot === source.slot), {
-    ...source, script: 'test:temporal-pilot-planner-only:it', minimum: 16, pilotCases: [...dispatchPlannerOnlyNames],
-  });
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split }));
   const splitHead = snapshot('Propose 16 + 12', stagedHead);
   assert.throws(() => inspect(dir, 'develop', base, splitHead, base), /minimum must be at least 28/);
@@ -531,12 +533,12 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => requireUnchangedPolicy(proposal.evaluation), /policy changed/);
   const activeSource = proposal.policy.roster.find(gate => gate.slot === source.slot)!;
   requireObservation(observeSuite(activeSource, pilotTap(historicalDispatchPlannerNames)), activeSource);
-  assert.throws(() => observeSuite(activeSource, pilotTap(dispatchPlannerOnlyNames)), /every expected top-level case/);
+  assert.throws(() => observeSuite(activeSource, pilotTap(legacyDispatchPlannerOnlyNames)), /every expected top-level case/);
 
   const merged = inspect(dir, 'develop', splitHead, splitHead, splitHead);
   assert.deepEqual(merged.policy.roster, split);
   for (const gate of merged.policy.roster) {
-    if (gate.slot === source.slot) requireObservation(observeSuite(gate, pilotTap(dispatchPlannerOnlyNames)), gate);
+    if (gate.slot === source.slot) requireObservation(observeSuite(gate, pilotTap(legacyDispatchPlannerOnlyNames)), gate);
     if (gate.slot === destination.slot) requireObservation(observeSuite(gate, pilotTap(splitCases)), gate);
   }
 
@@ -548,7 +550,7 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   requireObservation(observeSuite(telegramGate, pilotTap(transitionCloseNames)), telegramGate);
   assert.throws(() => observeSuite(telegramGate, pilotTap(splitCases)), /every expected top-level case/);
 
-  const missing = dispatchPlannerOnlyNames.slice(1);
+  const missing = legacyDispatchPlannerOnlyNames.slice(1);
   for (const [reason, pilotCases] of [
     ['Missing original case', missing],
     ['Replacement case', [...missing, 'G5 pilot dispatches a replacement RUN']],
@@ -612,4 +614,47 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   assert.deepEqual(request.roster.map(({ slot }) => slot), ['v2', ...unitSlots]);
   assert.deepEqual(request.roster.map(gate => [gate.slot === 'v2' ? 'v2-verify' : gate.slot, gateCommand(gate, request.roster)]),
     matrix.include.map(({ name, script }) => [name, script]));
+
+  const [a, b] = v2UnitShards;
+  for (const shard of [a, b]) {
+    const gate = request.roster.find(entry => entry.slot === shard.name);
+    assert.ok(gate?.kind === 'tap');
+    assert.equal(gate.skipped, shard.skipped, `${shard.name} request must bind skipped`);
+    assert.deepEqual(gate.conditionalCases, shard.conditionalCases, `${shard.name} request must bind conditionalCases`);
+    const changedSkips = request.roster.map(entry => entry === gate ? { ...gate, skipped: shard.skipped + 1 } : entry);
+    assert.notEqual(rosterDigest(changedSkips), request.binding.rosterDigest);
+  }
+  const proposedA = { ...a, skipped: a.skipped + 3 };
+  const proposedB = { ...b, conditionalCases: [...b.conditionalCases, 'New admission guest case'] };
+  const withCounts = [proposedA, proposedB];
+  const propose = (conditionalCases: readonly string[]) => {
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate => {
+      const unit = withCounts.find(entry => entry.name === gate.slot);
+      return unit ? { ...gate, skipped: unit.skipped,
+        conditionalCases: unit.name === b.name ? conditionalCases : unit.conditionalCases } : gate;
+    }) }));
+    return snapshot('Propose unit expectations', base);
+  };
+  const updated = inspect(dir, 'develop', base, propose(proposedB.conditionalCases), base);
+  assert.throws(() => requireUnchangedPolicy(updated.evaluation), /Owner approval.*proposed digest/);
+  assert.notEqual(updated.evaluation.proposedDigest, updated.evaluation.policyDigest);
+  const nextRequest = executorRequest({ ...updated.evaluation, repositoryId: 1, pullRequest: 489 }, updated.policy,
+    request.controller, request.nonce);
+  assert.notEqual(nextRequest.binding.rosterDigest, request.binding.rosterDigest);
+  assert.equal(nextRequest.binding.rosterDigest, rosterDigest(nextRequest.roster));
+  const gateA = nextRequest.roster.find(gate => gate.slot === a.name);
+  const gateB = nextRequest.roster.find(gate => gate.slot === b.name);
+  assert.ok(gateA?.kind === 'tap' && gateB?.kind === 'tap');
+  assert.equal(gateA.skipped, proposedA.skipped);
+  assert.deepEqual(gateB.conditionalCases, proposedB.conditionalCases);
+  requireObservation(observeSuite(gateA, unitTap(proposedA)), gateA);
+  assert.throws(() => requireObservation(observeSuite(gateA, unitTap(a)), gateA), /skipped/);
+  requireObservation(observeSuite(gateB, unitTap(proposedB)), gateB);
+  for (const tap of [
+    unitTap(proposedB, 2),
+    unitTap(proposedB).replace(b.conditionalCases[0], b.conditionalCases[1]),
+  ]) {
+    assert.throws(() => requireObservation(observeSuite(gateB, tap), gateB), /guest passes/);
+  }
+  assert.throws(() => inspect(dir, 'develop', base, propose(b.conditionalCases.slice(1)), base), /protected conditional case/);
 });

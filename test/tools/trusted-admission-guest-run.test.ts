@@ -1,10 +1,13 @@
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { mock, test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShards } from '../../tools/ci-shards.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
+import { executorRequest, failureReceiptSchema, hash, policyPath, policySchema, rosterDigest } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 
@@ -97,6 +100,40 @@ void test('GOGO-470 curl failures log validated metrics and preserve the subproc
 });
 
 void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the seed attached', t => {
+  const unit = v2UnitShards[0];
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8')));
+  const destination = mkdtempSync(join(tmpdir(), 'admission-host-rejection-'));
+  t.after(() => rmSync(destination, { recursive: true, force: true }));
+  const policyDigest = hash('policy');
+  const request = executorRequest({
+    target: 'develop', repositoryId: 1, pullRequest: 493, baseSha: head, mergeBaseSha: head, candidateSha: head,
+    policySha: head, policyVersion: policy.version, policyDigest, targetDigest: policyDigest, proposedDigest: policyDigest,
+    policyChanged: false, scope: 'full', rosterDigest: rosterDigest(policy.roster),
+  }, policy, { runId: 1, attempt: 1 }, hash('nonce'));
+  const record = {
+    slot: unit.name, executor: { runId: 2, attempt: 3 }, checkRunId: 4, nonce: request.nonce,
+    requestArtifact: { ...request.controller, artifactId: 5, contentDigest: hash(JSON.stringify(request)) },
+  };
+  const unexpectedSkips = unit.skipped + 3;
+  const gateUrl = new URL('../../tools/trusted-admission/gate.ts', import.meta.url);
+  const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { readFileSync } from 'node:fs';
+    import { runGate } from ${JSON.stringify(gateUrl.href)};
+    const { request, record, guest } = JSON.parse(readFileSync(0, 'utf8'));
+    runGate(process.argv[1], () => ({ request, slot: record.slot, record }), () => guest);
+  `, destination], { encoding: 'utf8', input: JSON.stringify({ request, record,
+    guest: { head, status: `admission-v1 ${head} 0\n`, tap: unitTap({ ...unit, skipped: unexpectedSkips }) },
+  }) });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(existsSync(join(destination, 'manifest.json')), false);
+  const { slot, ...binding } = record;
+  const failure = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
+  assert.deepEqual(failure, { schemaVersion: 1, ...binding, measuredSha: head, diagnostic: {
+    slot, kind: 'host-rejection', reason: 'observation',
+    counts: { directPassed: unit.minimum, skipped: unexpectedSkips, conditionalPassed: 0, failed: 0, todo: 0 },
+  } });
+
   const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });
   assert.deepEqual(runGuest(image('standalone image'), input), { status: `admission-v1 ${head} 0\n`, tap: 'TAP fixture\n' });
   assert.equal(readFileSync(tools.seen('boot'), 'utf8'), String(0o400));

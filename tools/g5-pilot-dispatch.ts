@@ -5,6 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, planBytes, planDigest } from '../src/contracts/digests.ts';
+import { SignedPilotOwnerRecovery, StoppedClaimReleaseReceipt, verifyPilotOwnerRecovery } from '../src/contracts/pilot-owner-recovery.ts';
+import type { PilotOwnerRecoveryClaims } from '../src/contracts/pilot-owner-recovery.ts';
 import { GoalStateSchema } from '../src/contracts/domain.ts';
 import type { Approval, PlanTask, PlanVersion } from '../src/contracts/domain.ts';
 import { daemonIdSchema, sandboxPublishArguments } from '../src/contracts/execution.ts';
@@ -23,20 +25,20 @@ import { pilotGrantExpiry, signedPilotGrant, verifyPilotGrant } from './g5-pilot
 import type { CommandAuthority } from '../src/persistence/commands.ts';
 import { PilotTurnInProgress } from '../src/persistence/effects.ts';
 import { ingestPilotVerification } from '../src/persistence/g5-verification.ts';
-import { readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
+import { g5OwnerSpkiDigest, readG5OwnerKey, verifyG5OwnerApproval } from '../src/persistence/g5-owner-key.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../src/persistence/ingress-policy.ts';
 import { Recovery } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { verifyPilotPlanningCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { PolicyAdmin, PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
-import { ConnectionBroker, scopeKey, withConnection } from '../src/persistence/postgres.ts';
+import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
 import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
-import { GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
+import { describePreplanExecution, GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../src/temporal/wire.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
 import { goalEdges } from '../src/temporal/workflows/goal-edges.ts';
@@ -54,7 +56,7 @@ export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePi
 const pilotAttemptSchema = z.strictObject({
   queueId: id, leaseEpoch: revision.min(1),
   workerProofPublicKey: z.string().refine(isAbsolute),
-  inventoryRoot: z.string().refine(isAbsolute), ledgerPath: z.string().refine(isAbsolute),
+  inventoryRoot: z.string().refine(isAbsolute), artifactRoot: z.string().refine(isAbsolute).optional(), ledgerPath: z.string().refine(isAbsolute),
   hostId: id, bootId: z.uuid(), daemonId: daemonIdSchema,
 });
 
@@ -85,6 +87,16 @@ export async function assertPilotBuilderBudget(sql: Sql, path: PlanPath, rootWin
       && latest.authorized_cap_ref === approved
       && (latest.window_id === original.window_id || Number(latest.generation) > 0), 'pilot_grant_cost_center');
   }
+}
+
+function proofFilePrompt(runId: string) {
+  const literal = "'" + runId.replaceAll("'", "'\\''") + "'";
+  return [
+    'Run these commands in the workspace:',
+    `printf '%s\\n' ${literal} > g5-proof.txt`,
+    `printf '%s\\n' ${literal} | cmp -s - g5-proof.txt`,
+    'Only modify g5-proof.txt. Leave the file uncommitted. Do not run git add or git commit.',
+  ].join('\n');
 }
 
 export function pilotPlanPath(config: Pick<PilotConfig, 'scope'>, runId: string): PlanPath {
@@ -126,6 +138,164 @@ function requireClaimGrant(reason: string, check: () => Promise<void>) {
       throw error;
     }
   });
+}
+
+function waitForTerminalRun(client: Client, workflowId: string, runId: string, deadline: number) {
+  return permitted('terminal_workflow_pending', () => client.connection.withDeadline(deadline,
+    () => client.workflow.getHandle(workflowId, runId).result())).catch((error: unknown) => {
+    if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
+    throw error;
+  });
+}
+
+export async function runPilotOwnerRecovery(config: PilotConfig, host: Host, action: PilotOwnerRecoveryClaims['action'],
+  goalId: string, input: unknown) {
+  const proof = SignedPilotOwnerRecovery.safeParse(input).data;
+  const settings = config.dispatch;
+  requirePilot(settings, 'dispatch_config');
+  assertPilotWindowHint(settings.runId, process.env.G5_PILOT_WINDOW);
+  const plan = pilotPlanPath(config, settings.runId);
+  const path = { scope: plan.scope, goalId };
+  requirePilot(proof && proof.claims.action === action && goalId === plan.goalId && sameGoal(proof.claims.path, path)
+    && proof.claims.environmentId === config.environmentId && proof.claims.policyDigest === config.policyDigest
+    && sameSubject(proof.claims.owner, config.identities.owner.subject), 'owner_recovery_binding');
+  const { claims } = proof;
+  const key = await withConnection(host.observer, sql => readG5OwnerKey(sql, config.environmentId));
+  requirePilot(verifyPilotOwnerRecovery(proof, key), 'owner_recovery_signature');
+  const owner = await host.resolve('owner');
+  requirePilot(owner.context.channel === 'cli' && owner.context.principal.role === 'owner'
+    && sameScope(owner.context.principal.scope, path.scope)
+    && sameSubject(owner.context.principal.subject, claims.owner)
+    && owner.context.scopeEpoch === claims.scopeEpoch, 'owner_recovery_session');
+
+  const proofDigest = canonicalDigest(proof);
+  const boundOwner = { ownerSession: owner.context.sessionId, ownerKeyDigest: g5OwnerSpkiDigest(key) };
+  const commandDb = new ConnectionBroker(await host.control(), host.journal, true, config);
+  async function attest(payload: unknown) {
+    requirePilot(host.provision, 'owner_recovery_provision');
+    return withConnection(await host.provision(), conn => transaction(conn, async sql => {
+      await sql.query('SET LOCAL ROLE v2_provision');
+      const { rows } = await sql.query('SELECT v2.preplan_close_attestation($1,$2) AS tag', [payload, proofDigest]);
+      return digest.parse(rows[0]?.tag);
+    }));
+  }
+  if (claims.action === 'release-stopped-claim') {
+    const bound = { claims, ...boundOwner };
+    const release = (payload: typeof bound, tag: string | null) => commandDb.run(owner.context, executionRead, async sql => {
+      const { rows } = await sql.query('SELECT v2.release_stopped_claim($1,$2,$3,$4) AS receipt',
+        [scopeKey(path.scope), payload, proofDigest, tag]);
+      const receipt: unknown = rows[0]?.receipt;
+      requirePilot(receipt !== 'conflict', 'release_stopped_conflict');
+      return receipt == null ? undefined : StoppedClaimReleaseReceipt.parse(receipt);
+    });
+    const saved = await release(bound, null);
+    if (saved) return saved;
+    const { readStoppedClaim } = await import('./g5-pilot-attempt.ts');
+    let facts: Awaited<ReturnType<typeof readStoppedClaim>>;
+    try {
+      facts = await permitted('release_stopped_custody', () => readStoppedClaim(config, settings, claims));
+    } catch (error) {
+      // A concurrent release can commit before its caller retires the snapshot.
+      const committed = await release(bound, null);
+      if (committed) return committed;
+      throw error;
+    }
+    const payload = { ...bound, ...facts };
+    const receipt = await release(payload, await attest(payload));
+    requirePilot(receipt, 'release_stopped_ineligible');
+    return receipt;
+  }
+  const payload = { claims, ...boundOwner, policyId: config.rolePolicy.policyId };
+  return closeUnadmittedGoal(claims, proofDigest, config, owner, commandDb, payload, () => attest(payload));
+}
+
+async function closeUnadmittedGoal(claims: Extract<PilotOwnerRecoveryClaims, { action: 'close-unadmitted-goal' }>,
+  proofDigest: string, config: PilotConfig, owner: Identity, commandDb: ConnectionBroker,
+  payload: { claims: typeof claims; ownerSession: string; ownerKeyDigest: string; policyId: string }, attest: () => Promise<string>) {
+  const { path } = claims;
+  const settings = config.dispatch!;
+  requirePilot(claims.workflowKey === workflowKey(config.environmentId, path)
+    && claims.revision === claims.cursor.sequence, 'close_unadmitted_binding');
+  const noIntake = () => Promise.reject(new Error('close_unadmitted_control_only'));
+  // The proof supplies authority for exactly these two commands. No caller grant lookup is needed.
+  const policy = { gate: new PolicyGate(owner.broker), grant: () => Promise.resolve(undefined) };
+  const command = (control: { kind: 'cancel'; confirmed: true; reason: typeof claims.reason }
+    | { kind: 'finish_cancel'; evidence: typeof claims.evidence }, expectedRevision: number) => {
+    const commandId = canonicalDigest({ proofDigest, operation: control.kind });
+    return CommandSchema.parse({ kind: 'goal_control', control, path, commandId, eventId: commandId,
+      correlationId: proofDigest, expectedRevision });
+  };
+  const cancel = command({ kind: 'cancel', confirmed: true, reason: claims.reason }, claims.revision);
+  const finish = command({ kind: 'finish_cancel', evidence: claims.evidence }, claims.revision + 1);
+  const cancelHash = canonicalDigest(cancel);
+  const finishHash = canonicalDigest(finish);
+  const db = owner.broker.transactions;
+  const connection = Connection.lazy({ address: config.temporal.frontendAddress, connectTimeout: '4 seconds' });
+  const client = new Client({ connection, namespace: settings.namespace });
+  const describe = () => permitted('close_unadmitted_lineage',
+    () => describePreplanExecution(client, config.environmentId, path, claims.lineage));
+  const authority = {
+    resolvePlanDigests: noIntake, resolveDecision: noIntake, resolveReplan: noIntake,
+    authorizePreplanCancel: () => Promise.resolve(false),
+    reconcileLifecycle: (context, target, control, { commandId }) => Promise.resolve(context === owner.context
+      && sameGoal(target, path) && commandId === finish.commandId && control.kind === 'finish_cancel'),
+    async resolvePreplanCloseGrant(context, candidate, { sql }) {
+      if (context !== owner.context) return;
+      const hash = canonicalDigest(candidate);
+      requirePilot(hash === cancelHash || hash === finishHash, 'close_unadmitted_command');
+      const { rows } = await sql.query('SELECT v2.authorize_unadmitted_close($1,$2,$3,$4,$5) AS grant',
+        [scopeKey(path.scope), payload, proofDigest, await attest(), hash === cancelHash]);
+      const grant = GrantRefSchema.safeParse(rows[0]?.grant).data;
+      requirePilot(grant, 'close_unadmitted_ineligible');
+      return { grant, ...(hash === cancelHash && { cancelGuardDone: true as const }) };
+    },
+  } satisfies CommandAuthority;
+  const commands = new Commands(commandDb, policy, undefined, authority);
+  const ingress = new GoalIngress(db, commands, client, config.environmentId, policy);
+  const observe = () => db.run(owner.context, commandRead, async sql => {
+    const head = await readGoalHead(sql, path, config.environmentId);
+    requirePilot(head.workflow_lineage === claims.lineage && head.recovery_generation === claims.generation,
+      'close_unadmitted_lineage');
+    requirePilot(!head.preplan_close_digest || head.preplan_close_digest === proofDigest, 'close_unadmitted_conflict');
+    return head;
+  });
+  const terminal = (head: Awaited<ReturnType<typeof observe>>) =>
+    head.preplan_close_digest === proofDigest && head.workflow_phase === 'cancelled'
+      && head.workflow_sequence === claims.cursor.sequence + 2 && head.sequence === head.workflow_sequence
+      ? { status: 'cancelled' as const, sequence: head.sequence, lineage: claims.lineage } : undefined;
+  try {
+    const initial = await observe();
+    if ((await describe()).status.name === 'COMPLETED') {
+      const closed = terminal(await observe());
+      requirePilot(closed, 'close_unadmitted_lineage');
+      return closed;
+    }
+    if (!initial.preplan_close_digest) await permitted('close_unadmitted_cancel', () => ingress.submit(owner.context, cancel));
+    // The deployment's control worker owns the shared queue. This command only
+    // submits the signed events and waits for their durable projection.
+    const deadline = Date.now() + 35_000;
+    while (Date.now() < deadline) {
+      const head = await observe();
+      if (head.preplan_close_digest === proofDigest && head.workflow_phase === 'cancelling'
+          && head.sequence === claims.revision + 1 && head.workflow_sequence === head.sequence) {
+        await permitted('close_unadmitted_finish', () => ingress.submit(owner.context, finish));
+      } else {
+        const result = terminal(head);
+        if (result) {
+          const run = await describe();
+          if (run.status.name === 'RUNNING') {
+            await ingress.wake(owner.context, path);
+            await waitForTerminalRun(client, run.workflowId, run.runId, deadline);
+            requirePilot((await describe()).status.name === 'COMPLETED', 'terminal_workflow_pending');
+          }
+          return result;
+        }
+        if (head.workflow_sequence < head.sequence) await ingress.wake(owner.context, path);
+      }
+      await delay(150);
+    }
+    throw new PilotBlocked('terminal_workflow_pending');
+  } finally { await connection.close(); }
 }
 
 export async function runPilotDispatch(config: PilotConfig, host: Host, args: string[]) {
@@ -184,7 +354,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   const finalize = verb === 'finalize' || verb === 'abandon';
   const quarantineVerb = verb === 'quarantines' || verb === 'quarantine-reject' || verb === 'quarantine-adopt';
   const reason = verb === 'abandon' ? z.string().trim().min(1).max(512).parse(args[4]) : undefined;
-  const worker = workerOnly || verb === 'prepare' || verb === 'renew' || finalize ? await host.resolve('worker') : undefined;
+  let worker = workerOnly || verb === 'prepare' || verb === 'renew' || finalize ? await host.resolve('worker') : undefined;
   const principal = (owner ?? worker)!;
   const db = principal.broker.transactions;
   let controlTransactions: Promise<ConnectionBroker> | undefined;
@@ -430,8 +600,9 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
   // scoped 0060 and finance proofs independently of the Owner's command payload.
   async function lifecycleEvidence(disposition: 'complete' | 'abandon' | 'finish_cancel' = 'complete') {
     requirePilot(worker, 'completion_worker_unavailable');
+    const context = worker.context;
     const broker = await controlBroker();
-    return broker.run(worker.context, { ...executionRead, snapshot: true }, async sql => {
+    return broker.run(context, { ...executionRead, snapshot: true }, async sql => {
       const head = await readGoalHead(sql, goalPath, config.environmentId);
       const phase = GoalStateSchema.safeParse(head.workflow_phase).data;
       if (!phase || head.sequence !== head.workflow_sequence || head.intake_digest
@@ -440,7 +611,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const eligible = disposition === 'complete' ? ['executing', 'verifying'].includes(phase) && !head.workflow_needs_reconciliation
         : disposition === 'finish_cancel' ? phase === 'cancelling' : goalEdges[phase].includes('abandoned');
       if (!eligible) return;
-      const { plan } = await loadPlan(sql, worker.context, goalPath, head);
+      const { plan } = await loadPlan(sql, context, goalPath, head);
       if (plan.scopeEpoch !== head.scope_epoch) return;
       const approvedDigest = planDigest(plan);
       const approval = await latestPlanDecision(sql, path);
@@ -502,11 +673,21 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     });
   }
 
+  let runReview: { approvalId: string; planDigest: string; readiness?: 'eligible' | 'queued' | 'confirm_run' | 'blocked' } | undefined;
   const authority: CommandAuthority = {
     ...runtime.authority,
     resolvePlanDigests: runtime.authority.resolvePlanDigests,
     ...(runtime.authority.resolveRenewalDigests && { resolveRenewalDigests: runtime.authority.resolveRenewalDigests }),
-    reviewExecution: runtime.authority.reviewExecution,
+    reviewExecution: verb !== 'run-card' ? runtime.authority.reviewExecution : async (goal, plan, approval) => {
+      const review = runReview;
+      if (!review) return runtime.authority.reviewExecution(goal, plan, approval);
+      requirePilot(approval.approvalId === review.approvalId && planDigest(plan) === review.planDigest
+        && approval.planDigest === review.planDigest && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
+      // Report the authority result used to issue this review.
+      const readiness = await runtime.authority.reviewExecution(goal, plan, approval);
+      review.readiness = readiness;
+      return readiness;
+    },
     ...(runtime.authority.reviewExecutionAtDecision && {
       reviewExecutionAtDecision: runtime.authority.reviewExecutionAtDecision,
     }),
@@ -755,7 +936,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         workspace: { ...workspace, baseOid: write.baseSha },
         subject: context.principal.subject, agentId: settings.agentId, agentGrant: info.builderGrants[0],
         queueId: attempt.queueId, approvalGrantPolicyVersion, timeoutMs: 60_000,
-        prompt: 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to ' + write.file + '. Do not modify other files.',
+        prompt: proofFilePrompt(settings.runId),
       });
     };
     if (handover) {
@@ -791,8 +972,14 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     const previous = stored?.manifest;
     if (previous) {
       if (readback && previous.request.write) write = { ...write, baseSha: previous.request.write.baseSha };
-      requirePilot(canonicalDigest(previous) === canonicalDigest(buildManifest(previous.request.approvalId,
-        config.rolePolicy.policyId, stored.legacy)), 'attempt_manifest_binding');
+      const expected = buildManifest(previous.request.approvalId, config.rolePolicy.policyId, stored.legacy);
+      // Readback can reconcile an attempt exported before the proof-file prompt changed.
+      if (readback) {
+        const priorPrompt = 'Write exactly ' + JSON.stringify(settings.runId) + ' followed by a newline to '
+          + write.file + '. Do not modify other files.';
+        if (previous.prompt === priorPrompt) expected.prompt = priorPrompt;
+      }
+      requirePilot(canonicalDigest(previous) === canonicalDigest(expected), 'attempt_manifest_binding');
       if (readback) {
         const boundReadback = <T>(read: (sql: Sql) => Promise<T>) => permitted('attempt_receipt', () =>
           db.run(context, executionRead, async sql => {
@@ -1306,10 +1493,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
               namespace: settings.namespace, execution: { workflowId, runId }, maximumPageSize: 1,
             }))).history?.events?.[0]?.workflowExecutionStartedEventAttributes?.firstExecutionRunId;
         requirePilot(lineage && firstRunId === lineage, 'terminal_workflow_pending');
-        const close = () => beforeDeadline(() => client.workflow.getHandle(workflowId, runId).result()).catch((error: unknown) => {
-          if (error instanceof PilotBlocked && error.cause instanceof WorkflowFailedError) throw new PilotBlocked('terminal_workflow_abnormal');
-          throw error;
-        });
+        const close = () => waitForTerminalRun(client, workflowId, runId, deadline);
         await (polling ? close() : control(close, 'terminal_workflow_pending'));
         return result;
       };
@@ -1400,17 +1584,27 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
     path = plan.path;
     await requireCurrentBase(plan);
     const reviews = new OwnerReview(db, ingress, policy);
-    let runApprovalId: string | undefined;
     if (verb === 'run-card') {
       const approvalId = id.parse(reviewId);
+      const expectedDigest = planDigest(plan);
       const run = await db.run(owner!.context, commandRead, async sql => {
         const approval = await latestPlanDecision(sql, path);
         requirePilot(approval?.decision === 'approve' && approval.approvalId === approvalId
-          && approval.planDigest === planDigest(plan) && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
+          && approval.planDigest === expectedDigest && approval.scopeEpoch === plan.scopeEpoch, 'pilot_run_approval_binding');
         return runConfirmation(sql, approval);
       });
       if (!run.required || run.confirmed) return { status: run.confirmed ? 'confirmed' : 'not_required', approvalId };
-      runApprovalId = approvalId;
+      worker = await host.resolve('worker');
+      await membership(worker, ['command', 'execution', 'dispatch', 'jobs'], ['command', 'dispatch', 'jobs']);
+      const context = worker.context;
+      requirePilot(owner!.context.scopeEpoch === context.scopeEpoch, 'scope_epoch');
+      await ingress.wake(context, goalPath);
+      const projected = () => db.run(context, commandRead, async sql => {
+        const head = await readGoalHead(sql, goalPath, config.environmentId);
+        return head.sequence === head.workflow_sequence ? true : null;
+      });
+      if (!await projected()) await control(() => waitFor(projected, 'run_card_projection_pending'));
+      runReview = { approvalId, planDigest: expectedDigest };
     }
     if (verb === 'review' || verb === 'run-card') {
       const card = await gogoGoal(reviews, owner!.context, ['review', path.goalId]);
@@ -1418,9 +1612,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const buttons = card.buttons.map(({ kind, label, optionId }) => ({ kind, label, ...(optionId && { optionId }) }));
       const review = { ...card, buttons, ...info, path, taskPath: plan.tasks[0]!.path, planDigest: card.confirmationDigest,
         scopeEpoch: plan.scopeEpoch, task: plan.tasks[0], ...(plan.planning.replan && { tasks: plan.tasks }) };
-      if (!runApprovalId) return review;
-      requirePilot(buttons.some(({ kind }) => kind === 'run'), 'pilot_run_card_unavailable');
-      return { status: 'signature_required', approvalId: runApprovalId, card: review };
+      if (!runReview) return review;
+      const { approvalId, planDigest: expectedDigest, readiness } = runReview;
+      if (buttons.some(({ kind }) => kind === 'run')) return { status: 'signature_required', approvalId, card: review };
+      if (readiness === 'queued') return { status: 'queued', reason: 'route_busy', approvalId, planDigest: expectedDigest };
+      const reason = readiness === 'blocked' ? 'execution_readiness_blocked' : 'pilot_run_card_unavailable';
+      return { status: 'blocked', reason, approvalId, planDigest: expectedDigest };
     }
     if (verb === 'approve' || verb === 'run') {
       const [, , , , expiresAt, signature] = args;

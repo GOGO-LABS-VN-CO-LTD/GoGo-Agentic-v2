@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -9,7 +10,8 @@ import { canonicalDigest, sha256 } from '../src/contracts/digests.ts';
 import { AgentExecutionSchema, LeaseSchema, PlanVersionSchema } from '../src/contracts/domain.ts';
 import { ExecutionRequestSchema } from '../src/contracts/execution.ts';
 import type { ExecutionWrite } from '../src/contracts/execution.ts';
-import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameSubject } from '../src/contracts/scope.ts';
+import { digest, id, ExecutionIsolationSchema, sameGoal, samePlan, sameRun, sameScope, sameSubject } from '../src/contracts/scope.ts';
+import type { ReleaseStoppedClaimClaims } from '../src/contracts/pilot-owner-recovery.ts';
 import type { PlanPath, Scope, TaskPath } from '../src/contracts/scope.ts';
 import type { SchedulerRequest } from '../src/scheduler/claim.ts';
 import type { TenantContext } from '../src/contracts/identity.ts';
@@ -25,7 +27,8 @@ import type { IngressPolicy } from '../src/persistence/ingress-policy.ts';
 import { genesis } from '../src/persistence/journal.ts';
 import type { FileDenialJournal } from '../src/persistence/journal.ts';
 import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
-import { InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
+import { diffDenialFile, InventoryStopAuthority, parseDiffDenial } from '../src/execution/internal/saved-work.ts';
+import { ExecutionInventory, InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
@@ -157,6 +160,22 @@ export async function noPriorPublication(ledgerPath: string, write: ExecutionWri
   } catch { return false; }
 }
 
+async function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string) {
+  try {
+    const stat = await lstat(ledgerPath);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0
+      || stat.nlink !== 1 || await realpath(ledgerPath) !== ledgerPath) return false;
+    const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+    try {
+      ledger.exec('BEGIN');
+      return !ledger.prepare('SELECT 1 FROM g5_publish WHERE key IN (?,?)')
+        .get(action, publishDeliveryKey(action, attemptId)) && !hasLocalPublishConflict(ledger, action);
+    } finally { ledger.close(); }
+  } catch { return false; }
+}
+
+const stoppedPublicationFile = 'pre-publish.json';
+
 const handoverReceipt = z.strictObject({
   version: z.literal(1), checkpointDigest: digest, requestId: id, attemptId: id,
   manifestBytesDigest: digest, requestBytesDigest: digest, requestDigest: digest, journalHead: JournalHeadSchema,
@@ -268,6 +287,86 @@ async function readManifest(directory: string, rawManifest?: unknown) {
   requirePilot(canonicalDigest(ExecutionRequestSchema.parse(await readJson(join(directory, 'request.json')))) === canonicalDigest(manifest.request),
     'attempt_request_binding');
   return manifest;
+}
+
+export async function readStoppedClaim(config: PilotConfig, settings: Settings, claims: z.infer<typeof ReleaseStoppedClaimClaims>) {
+  const attempt = settings.attempt;
+  requirePilot(attempt, 'attempt_config');
+  const ids = attemptIds({ scope: claims.path.scope, requestId: claims.requestId });
+  const { directory } = paths(settings, claims.path.scope, claims.requestId);
+  await checkPaths(settings, directory, false);
+  const manifest = await readManifest(directory);
+  const { request } = manifest;
+  requirePilot(claims.attemptId === ids.attemptId && request.attemptId === ids.attemptId
+    && request.claimRequestId === claims.requestId && canonicalDigest(request) === claims.requestDigest
+    && sameRun(request.path, claims.path) && request.path.executionRunId === ids.executionRunId
+    && request.leaseId === claims.leaseId && request.leaseId === ids.leaseId && request.leaseEpoch === claims.leaseEpoch
+    && request.scopeEpoch === claims.scopeEpoch && manifest.queueId === attempt.queueId
+    && sameSubject(manifest.subject, config.identities.worker.subject), 'release_stopped_binding');
+  const artifactRoot = attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts');
+  const { evidenceDigest, publication } = await stoppedDenialEvidence(manifest, attempt.inventoryRoot, artifactRoot);
+  requirePilot(claims.evidenceDigest === evidenceDigest, 'release_stopped_evidence');
+  if (publication) {
+    const received = await readOptionalJson(join(artifactRoot, stoppedPublicationFile));
+    requirePilot(received !== undefined && canonicalDigest(received) === canonicalDigest(publication)
+      && claims.publicationProofDigest === canonicalDigest(publication), 'release_stopped_publication');
+  } else requirePilot(claims.publicationProofDigest === undefined, 'release_stopped_publication');
+  return { holder: manifest.subject, workerSession: request.sessionId, worktreeId: request.worktreeId,
+    approvalId: request.approvalId, planDigest: request.planDigest,
+    ...(publication && { prePublishAction: publication.action }) };
+}
+
+async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string, artifactRoot: string) {
+  await checkDirectory(artifactRoot);
+  const binding = bindingFor(manifest);
+  const { workspace } = manifest;
+  requirePilot(sameScope(workspace.scope, binding.path.scope) && workspace.repositoryId === binding.repositoryId
+    && workspace.worktreeId === binding.worktreeId, 'release_stopped_binding');
+  const { record, stop } = await readStoppedInventory(inventoryRoot, manifest);
+  new InventoryStopAuthority(new ExecutionInventory(inventoryRoot)).assertCurrent(binding, stop);
+  const { attemptId } = manifest.request;
+  const name = diffDenialFile(binding, attemptId);
+  const input = await readOptionalJson(join(artifactRoot, name));
+  const denial = input === undefined ? undefined : parseDiffDenial(binding, attemptId, input);
+  requirePilot(denial && denial.stopDigest === canonicalDigest(stop) && !denial.disposition, 'release_stopped_evidence');
+  const evidenceDigest = canonicalDigest({ receipt: stop, evidence: denial.evidenceRef });
+  if (denial.status === 'blocked' && denial.reason === 'execution_failed') return { name, input, record, evidenceDigest };
+  const { request } = manifest;
+  requirePilot((denial.status === 'blocked' && denial.reason === 'publish_diff_denied'
+    || denial.status === 'denied' && denial.reason === 'workspace_path_denied')
+    && denial.publishObservation !== 'branch_present' && request.write, 'release_stopped_evidence');
+  const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+  const publication = { version: 1, outcome: 'unprepared', action, attemptId, evidenceDigest,
+    requestDigest: canonicalDigest(request) };
+  return { name, input, record, evidenceDigest, publication };
+}
+
+export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string, ledgerPath?: string) {
+  await checkDirectory(manifestDirectory);
+  const manifest = await readManifest(manifestDirectory);
+  const { name, input, record, evidenceDigest, publication } = await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot);
+  if (publication) {
+    // The execution kit keeps these three stores under the same private state directory.
+    const state = dirname(inventoryRoot);
+    requirePilot(dirname(artifactRoot) === state && ledgerPath === join(state, 'publish.sqlite')
+      && await verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId),
+    'release_stopped_publication');
+  }
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'g5-stopped-'));
+  try {
+    const inventory = join(directory, 'inventory');
+    const artifacts = join(directory, 'artifacts');
+    await mkdir(inventory, { mode: 0o700 });
+    await mkdir(artifacts, { mode: 0o700 });
+    await writeOnce(inventory, join(inventory, record.slotNonce + '.json'), record);
+    await writeOnce(artifacts, join(artifacts, name), input);
+    if (publication) await writeOnce(artifacts, join(artifacts, stoppedPublicationFile), publication);
+    return { directory, requestDigest: canonicalDigest(manifest.request), evidenceDigest,
+      ...(publication && { publicationProofDigest: canonicalDigest(publication) }) };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export async function readAttempt(settings: Settings, scope: Scope, requestId: string, legacyReceiptGoalId?: string) {
@@ -563,20 +662,12 @@ export async function readReceipt(settings: { attempt?: ReceiptSettings | undefi
   return { ...receipt, published };
 }
 
-async function readHostPublication(settings: { attempt?: ReceiptSettings | undefined }, manifest: G5Manifest, target: PublishTarget) {
-  const attempt = settings.attempt;
-  requirePilot(attempt, 'attempt_config');
-  const { request } = manifest;
-  const { path, sessionId, invocationId, attemptId, write } = request;
-  requirePilot(write, 'receipt_write_binding');
-  const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
-  const binding = bindingFor(manifest);
-  const intent = canonicalDigest({ write, target, binding, attemptId });
-  const root = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(path.scope, binding).worktreeRoot;
-  await checkDirectory(attempt.inventoryRoot);
-  const records = (await Promise.all((await readdir(attempt.inventoryRoot)).filter(name => name.endsWith('.json')
+async function readStoppedInventory(inventoryRoot: string, { request }: G5Manifest) {
+  const { path, sessionId, invocationId, attemptId } = request;
+  await checkDirectory(inventoryRoot);
+  const records = (await Promise.all((await readdir(inventoryRoot)).filter(name => name.endsWith('.json')
     && z.uuid().safeParse(name.slice(0, -5)).success).map(async name => {
-    const record = InventoryRecordSchema.parse(await readJson(join(attempt.inventoryRoot, name)));
+    const record = InventoryRecordSchema.parse(await readJson(join(inventoryRoot, name)));
     requirePilot(name === record.slotNonce + '.json', 'inventory_slot_binding');
     return record;
   }))).filter(record => sameRun(record.path, path));
@@ -591,9 +682,25 @@ async function readHostPublication(settings: { attempt?: ReceiptSettings | undef
   requirePilot(sameRun(identity.path, path) && identity.attemptId === attemptId && identity.sessionId === sessionId
     && identity.invocationId === invocationId && identity.slotNonce === record.slotNonce
     && identity.containerId === record.containerId && identity.hostId === record.hostId
-    && identity.bootId === record.bootId && identity.daemonId === record.daemonId
-    && record.hostId === attempt.hostId && record.bootId === attempt.bootId && record.daemonId === attempt.daemonId,
+    && identity.bootId === record.bootId && identity.daemonId === record.daemonId,
   'inventory_host_binding');
+
+  return { record, stop, identity };
+}
+
+async function readHostPublication(settings: { attempt?: ReceiptSettings | undefined }, manifest: G5Manifest, target: PublishTarget) {
+  const attempt = settings.attempt;
+  requirePilot(attempt, 'attempt_config');
+  const { request } = manifest;
+  const { path, attemptId, write } = request;
+  requirePilot(write, 'receipt_write_binding');
+  const key = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+  const binding = bindingFor(manifest);
+  const intent = canonicalDigest({ write, target, binding, attemptId });
+  const root = new TrustedWorkspaceRegistry([manifest.workspace]).authorizeFor(path.scope, binding).worktreeRoot;
+  const { record, stop, identity } = await readStoppedInventory(attempt.inventoryRoot, manifest);
+  requirePilot(record.hostId === attempt.hostId && record.bootId === attempt.bootId && record.daemonId === attempt.daemonId,
+    'inventory_host_binding');
 
   const ledgerStat = await lstat(attempt.ledgerPath);
   requirePilot(ledgerStat.isFile() && ledgerStat.uid === process.getuid?.() && (ledgerStat.mode & 0o022) === 0

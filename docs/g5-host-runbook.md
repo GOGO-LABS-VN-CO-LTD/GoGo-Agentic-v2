@@ -587,6 +587,63 @@ bàn giao snapshot inventory và SQLite ledger cho `gogo-runtime` theo
 [checklist §4](g5-mac-mini-checklist.md#4-một-lượt-pilot-dương-tính).
 Dùng đường dẫn snapshot trong `dispatch.attempt`, tách khỏi state của preload.
 
+### Gắn probe ghi worktree vào pilot prep
+
+Chạy installer trên bản staging của kit host trước khi chạy
+`g5-run-pilot-prep.sh`. Installer thêm lệnh
+`workspace-write` vào `g5-prep-host.sh` và gọi lệnh đó sau canary, kể cả khi
+canary dùng cache. Kit installer đưa helper lên host và đối chiếu checksum
+cùng những file prep khác.
+
+```sh
+node --import tsx deploy/g5/host/g5-stage-prep-worktree-write.ts "$G5_KIT_STAGING"
+```
+
+Stage kit và pin workload image từ cùng release. Script stage dùng pin
+`G5_COLIMA_WORKTREE_OWNER` của builder. Probe chưa stage sẽ từ chối chạy.
+Colima trình bày worktree `0700` với owner `502:1000` trong guest. Builder
+và probe dùng identity của owner để ghi theo mode hiện có, với root filesystem
+read-only, không capabilities và chỉ bind RW worktree riêng. Host giữ ACL
+và mode. Probe tạo marker với umask `077`, dùng nonce thay cho credential thật
+trên mount read-only.
+Đọc `workspace-write.txt` trong log prep. Receipt ghi release SHA, daemon ID,
+workload image digest, UID/GID và kết quả `cmp` sau khi cả `gogo-runtime`
+và `gogo-exec` đọc đúng bytes từ host và probe xác minh cleanup.
+Để qualify trên Colima, kiểm qua prep với bind chỉ host user ghi được.
+Prep phải fail và dọn probe. Chạy lại qua prep với mount hợp lệ và kiểm
+receipt trước khi mở pilot gate.
+
+### Bàn giao stopped claim sau denial
+
+Khi attempt trả `blocked/execution_failed`, `blocked/publish_diff_denied` hoặc
+`denied/workspace_path_denied`, quiesce inventory và ledger writer rồi chạy
+dưới `gogo-exec` với manifest và request đã nhận trong bước handover.
+Hai denial trước publish cần SQLite ledger gốc, đọc theo đúng publication key.
+
+```sh
+node --import tsx tools/g5-stopped-snapshot.ts \
+  "${G5_STOPPED_MANIFEST_DIRECTORY:?thư mục handover đã nhận}" "$G5_INVENTORY_ROOT" "$G5_ARTIFACT_ROOT" "$G5_LEDGER_PATH"
+```
+
+Lệnh in `directory`, `requestDigest`, `evidenceDigest` và, với hai denial trước
+publish, `publicationProofDigest`. Đọc diagnostic đã lọc từ denial artifact nếu
+có. Admin đọc các file trong `inventory/` và `artifacts/` bằng tài khoản nguồn,
+gồm `artifacts/pre-publish.json` khi có publication proof. Tạo thư mục đích
+mới cho `gogo-runtime` và ghi file bằng tài khoản nhận, giữ nguyên tên file,
+thư mục con, mode 0700 cho thư mục và 0600 cho file. Đặt
+`dispatch.attempt.inventoryRoot` thành thư mục `inventory/` đích và
+`dispatch.attempt.artifactRoot` nếu có thành thư mục `artifacts/` cùng cấp.
+Đối chiếu các digest với claim trước khi Owner ký `release-stopped-claim`.
+Với hai denial trước publish, thêm `publicationProofDigest` vào claims ký.
+Retry cùng proof sau khi release commit đọc lại receipt trong PostgreSQL.
+
+`close-unadmitted-goal` cần control worker của deployment đang chạy, với
+authority cho các Goal dùng chung control queue. Lệnh close gửi cancel,
+finish và chờ workflow projection. Nếu worker gián đoạn, khôi phục worker
+rồi chạy lại cùng proof.
+
+### Đối soát publish
+
 `reconcile` đọc thêm ref, PR theo head/base, sole parent, danh sách file thay
 đổi và nội dung `g5-proof.txt` tại prepared SHA trên đúng GitHub installation
 và repository. Adapter dùng
@@ -987,6 +1044,8 @@ node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 Với deployment đang ở 0056, hoàn tất [gate 0056 → 0057](#nâng-cấp-0056--0057)
 trước khi chạy `commission` có 0057 trong migration registry.
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
+
+Telegram review feedback dùng migration [0098_telegram_review_feedback.sql](../migrations/0098_telegram_review_feedback.sql) trong default registry của `commission`.
 
 File `production.yaml` chứa credential của hai datastore. Chạy
 `deploy/g5/host/g5-host.sh start-temporal` theo

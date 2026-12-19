@@ -23,6 +23,7 @@ import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 import { publishQuarantined } from './publish-quarantine.ts';
+import { withPublishLedgerWrite } from './publish-ledger-lifecycle.ts';
 
 export type PublishTarget = Readonly<{ repositoryId: number; installationId: number; owner: string; repo: string }>;
 export type Pull = { number: number; url: string; sha: string };
@@ -115,13 +116,15 @@ export class SandboxPublisher {
   constructor(private readonly ledgerPath: string, private readonly connect: PublishConnection) {}
 
   #ledger<T>(work: (db: DatabaseSync) => T): T {
-    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-    const db = new DatabaseSync(this.ledgerPath);
-    try {
-      db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;
-        CREATE TABLE IF NOT EXISTS g5_publish (key TEXT PRIMARY KEY, prepared TEXT NOT NULL, receipt TEXT, push_dispatched INTEGER NOT NULL DEFAULT 0, pull_dispatched INTEGER NOT NULL DEFAULT 0)`);
-      return work(db);
-    } finally { db.close(); }
+    return withPublishLedgerWrite(this.ledgerPath, () => {
+      const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+      const db = new DatabaseSync(this.ledgerPath);
+      try {
+        db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;
+          CREATE TABLE IF NOT EXISTS g5_publish (key TEXT PRIMARY KEY, prepared TEXT NOT NULL, receipt TEXT, push_dispatched INTEGER NOT NULL DEFAULT 0, pull_dispatched INTEGER NOT NULL DEFAULT 0)`);
+        return work(db);
+      } finally { db.close(); }
+    });
   }
 
   #read(key: string) {
@@ -537,10 +540,14 @@ export class SandboxPublisher {
             try { observed = worktreeGitLink(root); } catch { /* An unreadable link cannot prove identity. */ }
             if (gitLink !== observed) throw new PublishDenied('worktree_identity_changed');
           }
-          if (input.logical && !existsSync(this.ledgerPath)) this.#ledger(() => undefined);
           const saved = store.captureForExecution(binding, attemptId, receipt, false, stopped.diagnostic);
-          if ('status' in saved) throw new PublishDenied(saved.reason);
-          if (publishReady === false || receipt.observation.exitCode !== 0) throw new PublishDenied('execution_failed');
+          if ('status' in saved || publishReady === false || receipt.observation.exitCode !== 0) {
+            const reason = 'status' in saved ? saved.reason : 'execution_failed';
+            if (reason !== 'workspace_path_denied' && input.logical && !existsSync(this.ledgerPath)) {
+              this.#ledger(() => undefined);
+            }
+            throw new PublishDenied(reason);
+          }
           await assertApproval(sql);
           const stopProof = cancellation?.proveStop(canonicalDigest({ receipt, evidence: saved.evidenceRef }));
           work = PreparedPublishSchema.parse({ intent, root, stop: receipt, stopProof,

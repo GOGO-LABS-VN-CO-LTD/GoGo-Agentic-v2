@@ -4,18 +4,20 @@ import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
-import { DomainDenial, ProductSchema, sameScope } from '../contracts/scope.ts';
+import { DomainDenial, ProductSchema, sameScope, sameSubject } from '../contracts/scope.ts';
 import type { GoalPath } from '../contracts/scope.ts';
-import { Commands } from '../persistence/commands.ts';
+import { Commands, deliverNext, goalKey, readGoalOwner } from '../persistence/commands.ts';
 import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { PrincipalBindingMissing } from '../persistence/principal-broker.ts';
-import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
+import { lockTelegramBinding, resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import { transactionIO } from '../persistence/postgres.ts';
+import type { Sql } from '../persistence/postgres.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
-import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
+import { getUpdates, sendTopicReply, TelegramSendRejected } from '../telegram/get-updates.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -32,6 +34,77 @@ export async function telegramReset(config: TelegramOnceConfig, request: Telegra
   if (address.botId !== ManagedTelegramBotSchema.parse(config.bot).botId) throw new Error('telegram_poll_reset_refused');
   const { principals, product } = telegramPrincipals(config);
   return resetTelegramPoll(principals.transactions, await principals.resolve(address, product), request);
+}
+
+export async function telegramReport(config: TelegramOnceConfig) {
+  const { pool, journal, deployment } = config;
+  const bot = Object.freeze(ManagedTelegramBotSchema.parse(config.bot));
+  const reportOwner = TelegramAddressSchema.safeParse(config.reportOwner);
+  if (!reportOwner.success || reportOwner.data.botId !== bot.botId) throw new Error('telegram_report_binding_mismatch');
+  const sender = reportOwner.data;
+  const { principals, product } = telegramPrincipals(config);
+  const operator = new PrincipalBroker(pool, journal, deployment, () => Promise.resolve({ ...config.pollOperator, channel: 'worker' }));
+  const lane = new TelegramPoll(pool, operator.transactions, await operator.resolve(undefined, product), bot.botId);
+  const binding = await lane.withBot(sql => resolveTelegramBinding(sql, deployment.environmentId, product, sender));
+  if (!binding) throw new Error('telegram_report_binding_mismatch');
+  const { path } = binding;
+  const context = await principals.resolve(sender, product);
+  const authorize = async (sql: Sql) => {
+    const goal = await readGoalOwner(sql, path);
+    if (context.principal.role !== 'owner' || !sameSubject(goal.owner, context.principal.subject)
+        || goal.environmentId !== deployment.environmentId
+        || (config.authority.reviewTelegramProduct && !sameScope(config.authority.reviewTelegramProduct, product))
+        || !await transactionIO(() => config.authority.verifyReviewTopic?.(context, path, sender) ?? Promise.resolve(false))) {
+      throw new Error('telegram_report_binding_mismatch');
+    }
+    await lockTelegramBinding(sql, binding, sender, path);
+  };
+  const broker = principals.transactions;
+  const access = { purpose: 'owner-review', action: 'read' } as const;
+  await broker.run(context, access, authorize);
+  const transport = config.transportForBot(bot);
+  return deliverNext(broker, context, path, async (event, claim) => {
+    const claimKey = [...goalKey(path), claim.eventId, claim.workerId, claim.fencingToken];
+    const phase = await broker.run(context, access, async sql => {
+      await authorize(sql);
+      const { rows: [projection] } = await sql.query(`SELECT s.phase
+        FROM v2.workflow_steps s JOIN v2.goal_heads h USING (scope_id,goal_id)
+        WHERE (s.scope_id,s.goal_id,s.sequence)=($1,$2,$3) AND s.lineage=h.workflow_lineage
+          AND s.sequence<=h.workflow_sequence AND s.phase=h.workflow_phase AND NOT h.workflow_fenced`,
+      [...goalKey(path), event.sequence]);
+      const phase = z.enum(['completed', 'cancelled', 'abandoned']).safeParse(projection?.phase);
+      if (!phase.success) throw new Error('telegram_report_not_projected');
+      // Commit before sending so a lost reply or process crash cannot cause a second send.
+      const started = await sql.query(`UPDATE v2.outbox SET telegram_send_started_at=clock_timestamp()
+        WHERE (scope_id,goal_id,event_id,claimant_id,claim_token)=($1,$2,$3,$4,$5)
+          AND delivery_channel='telegram-terminal' AND delivered_at IS NULL
+          AND telegram_send_started_at IS NULL AND claim_expires_at > clock_timestamp()`,
+      claimKey);
+      if (started.rowCount !== 1) throw new Error('telegram_report_claim_lost');
+      return phase.data;
+    });
+    const sendAttempt = new AbortController();
+    let transportStarted = false;
+    try {
+      const messageId = await broker.run(context, access, async sql => {
+        await authorize(sql);
+        return transactionIO(() => {
+          sendAttempt.signal.throwIfAborted();
+          transportStarted = true;
+          return sendTopicReply(transport, sender.chatId, sender.topicId, `Goal ${phase}`);
+        });
+      });
+      return { chatId: sender.chatId, topicId: sender.topicId, messageId };
+    } catch (error) {
+      // A disconnected broker may return while its authorization callback is still settling.
+      sendAttempt.abort();
+      if (transportStarted && !(error instanceof TelegramSendRejected)) throw new Error('telegram_report_send_unconfirmed');
+      await broker.run(context, access, sql => sql.query(`UPDATE v2.outbox SET telegram_send_started_at=NULL
+        WHERE (scope_id,goal_id,event_id,claimant_id,claim_token)=($1,$2,$3,$4,$5)
+          AND delivered_at IS NULL`, claimKey));
+      throw error;
+    }
+  }, 'telegram-terminal');
 }
 
 export async function telegramOnce(config: TelegramOnceConfig) {
@@ -122,7 +195,8 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         if (!replyTo) throw new Error('telegram_poll_binding_mismatch');
         await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         await lane.discard(update, 'reply');
-        dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
+        dispositions.push({ updateId, disposition: 'reply', eventId: null,
+          reply: 'code' in reply && reply.code === 'telegram_request_changes_text' ? { code: reply.code } : reply });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }
@@ -138,9 +212,10 @@ async function main() {
   const [command, ...args] = process.argv.slice(2);
   const reset = command === 'reset' ? resetArgs.safeParse(args) : undefined;
   if (reset && !reset.success) throw new Error('telegram_poll_reset_arguments');
-  if (!reset && (command !== 'once' || args.length)) throw new Error('telegram_once_required');
+  if (!reset && ((command !== 'once' && command !== 'report') || args.length)) throw new Error('telegram_once_required');
   const config = takeTelegramOnceConfig();
   try {
+    if (command === 'report') return { delivered: await telegramReport(config) };
     if (!reset) return await telegramOnce(config);
     const [expectedOffset, targetOffset, reason] = reset.data;
     return await telegramReset(config, { expectedOffset, targetOffset, reason });

@@ -97,7 +97,7 @@
     ok 47 - RetentionAndAclEpochProtectDerivedRows
             ok 1 - catalog rejects an outsider and replies to the bound sender without a domain effect
             ok 2 - missing ticket
-            ok 3 - live non-approve button
+            ok 3 - button requiring question text
             ok 4 - expired ticket followed by a live approval
             ok 5 - approve again with a new update ID
             ok 6 - different button on the answered card
@@ -557,4 +557,5 @@
         ok 3 - \#33/3.04 PG citation projection stays denied after one-document tombstone and stale reprovision
     ok 201 - Source revocation at PG citation replay
     ok 202 - \#35 memory-version preserves decision evidence through material replan and denies stale approval
+    ok 203 - \#508 Telegram Owner decisions replay and deliver the completed Run
 ok 1 - PostgreSQL + pgvector persistence and restore

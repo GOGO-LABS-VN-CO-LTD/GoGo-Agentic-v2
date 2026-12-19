@@ -1842,7 +1842,12 @@ export class Commands {
               AND newer.sequence>paused.sequence AND newer.sequence<=$3
               AND newer.workflow_control->>'kind' IN ('plan','material_replan','reject'))
           ORDER BY paused.sequence DESC LIMIT 1`, [...keys, head.workflow_sequence])).rows[0];
-        return { ...state, ...(control.kind === 'reasoned' && control.wait?.kind === 'question'
+        const telegramProduct = this.authority?.reviewTelegramProduct;
+        const telegramTerminal = telegramProduct && sameScope(telegramProduct, command.path.scope)
+          && (control.kind === 'complete' || control.kind === 'finish_cancel' || control.kind === 'abandon')
+          && (await sql.query('SELECT v2.has_telegram_goal_binding($1,$2) AS bound', keys)).rows[0]?.bound === true;
+        return { ...state, ...(telegramTerminal && { deliveryChannel: 'telegram-terminal' as const }),
+          ...(control.kind === 'reasoned' && control.wait?.kind === 'question'
           && this.#reviewNotice(command.path)),
           control: control.kind === 'resume' && resumeAdmission && resumeAdmission.phase === 'awaiting_approval' && resumeAdmission.approval_requested
             ? { ...control, kind: 'resume_admission' as const } : control,
@@ -1951,7 +1956,8 @@ export function currentOrder(head: z.infer<typeof HeadSchema>, proof: OrderedPro
 }
 
 export type OutboxClaim = { event: Event; workerId: string; fencingToken: string };
-type DeliveryChannel = 'events' | 'reasoning-notice' | 'workflow-notice' | 'owner-review';
+type DeliveryChannel = 'events' | 'reasoning-notice' | 'workflow-notice' | 'owner-review' | 'telegram-terminal';
+type TelegramDeliveryReceipt = { chatId: string; topicId: string; messageId: number };
 type DeliveryAck = { eventId: string; workerId: string; fencingToken: string };
 const outboxRequest = { purpose: 'jobs', action: 'read' } as const;
 export const recoveryDelivery = `(delivery_channel='workflow-notice' OR (delivery_channel='reasoning-notice' AND EXISTS (
@@ -1967,12 +1973,13 @@ export async function claimNext(broker: ConnectionBroker, context: TenantContext
   const fencingToken = randomUUID();
   const channel = options.channel === 'workflow-notice'
     ? `(${recoveryDelivery} AND $6='workflow-notice')` : 'delivery_channel=$6';
+  const sendNotStarted = options.channel === 'telegram-terminal' ? 'AND telegram_send_started_at IS NULL' : '';
   return broker.run(context, outboxRequest, async sql => {
     const result = await sql.query(`WITH candidate AS (
       SELECT scope_id, goal_id, sequence FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2 AND ${channel}
         AND sequence=(SELECT min(sequence) FROM v2.outbox WHERE scope_id=$1 AND goal_id=$2
           AND ${channel} AND delivered_at IS NULL)
-        AND delivered_at IS NULL AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
+        AND delivered_at IS NULL ${sendNotStarted} AND (claim_expires_at IS NULL OR claim_expires_at <= clock_timestamp())
       FOR UPDATE SKIP LOCKED
     ) UPDATE v2.outbox o SET claimant_id=$3, claim_token=$4,
       claim_expires_at=clock_timestamp() + $5::integer * interval '1 millisecond'
@@ -1984,7 +1991,7 @@ export async function claimNext(broker: ConnectionBroker, context: TenantContext
 }
 
 async function finishClaim(broker: ConnectionBroker, context: TenantContext, path: GoalPath, ack: DeliveryAck,
-  delivered: boolean): Promise<boolean> {
+  delivered: boolean, telegramReceipt?: TelegramDeliveryReceipt): Promise<boolean> {
   requireContext(context, path.scope, context.scopeEpoch);
   const keys = [...goalKey(path), id.parse(ack.eventId), id.parse(ack.workerId), z.uuid().parse(ack.fencingToken)];
   return broker.run(context, outboxRequest, async sql => {
@@ -1992,8 +1999,8 @@ async function finishClaim(broker: ConnectionBroker, context: TenantContext, pat
     const match = `scope_id=$1 AND goal_id=$2 AND event_id=$3 AND claimant_id=$4 AND claim_token=$5 AND delivered_at IS NULL`;
     if (!(await sql.query(`SELECT 1 FROM v2.outbox WHERE ${match} FOR UPDATE`, keys)).rowCount) return false;
     const result = await sql.query(`UPDATE v2.outbox SET delivered_at=CASE WHEN $6 THEN clock_timestamp() ELSE NULL END,
-      claimant_id=NULL, claim_token=NULL, claim_expires_at=NULL WHERE ${match} AND claim_expires_at > clock_timestamp()`,
-    [...keys, delivered]);
+      ${telegramReceipt ? 'telegram_receipt=$7,' : ''} claimant_id=NULL, claim_token=NULL, claim_expires_at=NULL
+      WHERE ${match} AND claim_expires_at > clock_timestamp()`, [...keys, delivered, ...(telegramReceipt ? [telegramReceipt] : [])]);
     return result.rowCount === 1;
   });
 }
@@ -2002,17 +2009,18 @@ export function ackDelivery(broker: ConnectionBroker, context: TenantContext, pa
   return finishClaim(broker, context, path, ack, true);
 }
 
-// The receiver deduplicates by the committed event ID, including after a lost reply.
+// Receivers that support deduplication use the committed event ID after a lost reply.
 export async function deliverNext(broker: ConnectionBroker, context: TenantContext, path: GoalPath,
-  deliver: (event: Event) => Promise<void>, channel: DeliveryChannel = 'events'): Promise<boolean> {
+  deliver: (event: Event, claim: DeliveryAck) => Promise<void | TelegramDeliveryReceipt>, channel: DeliveryChannel = 'events'): Promise<boolean> {
   const claim = await claimNext(broker, context, path, { workerId: randomUUID(), leaseMs: 30_000, channel });
   if (!claim) return false;
   const ack = { eventId: claim.event.eventId, workerId: claim.workerId, fencingToken: claim.fencingToken };
+  let receipt: void | TelegramDeliveryReceipt;
   try {
-    await deliver(claim.event);
+    receipt = await deliver(claim.event, ack);
   } catch (error) {
     await finishClaim(broker, context, path, ack, false).catch(() => false);
     throw error;
   }
-  return ackDelivery(broker, context, path, ack);
+  return finishClaim(broker, context, path, ack, true, receipt ?? undefined);
 }

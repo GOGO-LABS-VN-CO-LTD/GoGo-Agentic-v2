@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1011,
+    minimum: 1013,
     skipped: 47,
     gate: 'Run V2 unit A',
   },
@@ -64,7 +64,8 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
-    minimum: 202,
+    minimum: 203,
+    requiredCases: ['#508 Telegram Owner decisions replay and deliver the completed Run'],
     gate: 'Reject a skipped or empty integration run',
   },
   {

@@ -368,7 +368,10 @@ const recovery090Migrations = [...recovery089Migrations, '0090_goal_route_snapsh
 const recovery091Migrations = [...recovery090Migrations, '0091_pilot_telegram_binding.sql'] as const;
 const recovery092Migrations = [...recovery091Migrations, '0092_telegram_transition_checkpoint.sql'] as const;
 const recovery093Migrations = [...recovery092Migrations, '0093_g5_owner_recovery.sql'] as const;
-export const migrations = [...recovery093Migrations, '0094_g5_pre_publish_release.sql'] as const;
+const recovery094Migrations = [...recovery093Migrations, '0094_g5_pre_publish_release.sql'] as const;
+const recovery095Migrations = [...recovery094Migrations, '0095_telegram_terminal_receipt.sql'] as const;
+const recovery096Migrations = [...recovery095Migrations, '0096_telegram_terminal_send.sql'] as const;
+export const migrations = [...recovery096Migrations, '0097_telegram_terminal_backfill.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -614,6 +617,12 @@ const recovery092Manifest = new Map([...recovery091Manifest,
   ['0092_telegram_transition_checkpoint.sql', '32d0761a893c1c8b67a4cf881f878ae3e20633f8be08fa7462bfc65391d1bcf2']]);
 const recovery093Manifest = new Map([...recovery092Manifest,
   ['0093_g5_owner_recovery.sql', '757602f323c98711253eb7d3b563ca8c98abd37b8be9fd6c468f48118758b1fe']]);
+const recovery094Manifest = new Map([...recovery093Manifest,
+  ['0094_g5_pre_publish_release.sql', '88e8b8f284422ecf39a7545b4b22207593c7aee2d47719c9de6370b9f7305025']]);
+const recovery095Manifest = new Map([...recovery094Manifest,
+  ['0095_telegram_terminal_receipt.sql', '1c6d298e151cf083da8c003c034520ada56d51f52dd200dfeb5433237dc2f51e']]);
+const recovery096Manifest = new Map([...recovery095Manifest,
+  ['0096_telegram_terminal_send.sql', '1f3ecb29480bea4f7dbd26d1713eda26a417d39a5f0fce2b86397c4c42f21b75']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -671,8 +680,11 @@ const registryRecoveryCuts = {
   'recovery/091': { names: recovery091Migrations, manifest: recovery091Manifest, failure: 'recovery_091' },
   'recovery/092': { names: recovery092Migrations, manifest: recovery092Manifest, failure: 'recovery_092' },
   'recovery/093': { names: recovery093Migrations, manifest: recovery093Manifest, failure: 'recovery_093' },
-  'recovery/094': { names: migrations, manifest: new Map([...recovery093Manifest,
-    ['0094_g5_pre_publish_release.sql', '88e8b8f284422ecf39a7545b4b22207593c7aee2d47719c9de6370b9f7305025']]), failure: 'recovery_094' },
+  'recovery/094': { names: recovery094Migrations, manifest: recovery094Manifest, failure: 'recovery_094' },
+  'recovery/095': { names: recovery095Migrations, manifest: recovery095Manifest, failure: 'recovery_095' },
+  'recovery/096': { names: recovery096Migrations, manifest: recovery096Manifest, failure: 'recovery_096' },
+  'recovery/097': { names: migrations, manifest: new Map([...recovery096Manifest,
+    ['0097_telegram_terminal_backfill.sql', '0ba9960c8e924f928d410d16a3b3f1e7547a19e48a9cf3cfa39581f8593499b0']]), failure: 'recovery_097' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

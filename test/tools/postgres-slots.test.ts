@@ -46,6 +46,7 @@ const slotACases = [
   '#288 G5 publication via worker entry and Owner CLI: push',
   '#288 G5 publication via worker entry and Owner CLI: revoke-during-pull',
 ];
+const telegramOwnerDecisions = '#508 Telegram Owner decisions replay and deliver the completed Run';
 const telegramBindingCases = [
   '#351 G5 CLI Telegram binding and concurrent run conflict',
   '#351 G5 CLI Telegram binding and concurrent topic conflict',
@@ -123,7 +124,7 @@ void test('#480 CI matrix publishes the four PostgreSQL admission shards', () =>
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 13], ['c', 5]] as const;
+  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 13], ['c', 5]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
@@ -143,6 +144,14 @@ void test('#480 existing PostgreSQL package callers register only their assigned
   assert.deepEqual(a.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL + pgvector persistence and restore']);
   assert.deepEqual(publication.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(), [...publicationCases].sort());
+  const registrations = integrationShards.filter(shard => shard.kind === 'postgres').flatMap(shard => {
+    const entry = scripts[shard.script]?.split(' ').at(-1);
+    assert.ok(entry);
+    const source = readFileSync(new URL(entry, root), 'utf8');
+    return [...source.matchAll(/^  await t\.test\('([^']+)'/gm)]
+      .filter(([, name]) => name === telegramOwnerDecisions).map(() => shard.name);
+  });
+  assert.deepEqual(registrations, ['integration-postgres-a']);
 });
 
 void test('#409 package entries register each PostgreSQL case once in its assigned slot', () => {
@@ -261,6 +270,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   const requiredBySlot = {
     'a-entry': authorityCases['a-entry'],
+    a: [telegramOwnerDecisions],
     'b-publication': authorityCases['b-publication'],
     'b-publication-reconcile': telegramBindingCases,
     'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase],

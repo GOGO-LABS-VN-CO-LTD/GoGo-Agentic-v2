@@ -6,13 +6,17 @@ import { basename } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { telegramOnce } from '../../src/entry/telegram.ts';
-import { planDigest, sha256 } from '../../src/contracts/digests.ts';
+import { telegramOnce, telegramReport } from '../../src/entry/telegram.ts';
+import { canonicalDigest, planDigest, sha256 } from '../../src/contracts/digests.ts';
+import type { TelegramOnceConfig } from '../../src/entry/telegram-config.ts';
+import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { recordTrigger } from '../../src/persistence/replan.ts';
 import type { OwnerReview } from '../../src/planning/review-ingress.ts';
+import { ReviewTicket } from '../../src/planning/owner-review.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
-import type { PlanVersion } from '../../src/contracts/domain.ts';
+import { ApprovalSchema } from '../../src/contracts/domain.ts';
+import type { Event, PlanVersion } from '../../src/contracts/domain.ts';
 import type { TelegramAddress, TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath, Scope } from '../../src/contracts/scope.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
@@ -268,13 +272,11 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   const rejectedLedger = rejectedUpdates.map(({ update_id }) => ({
     update_id, disposition: 'rejected', goal_id: null, command_id: null, event_id: null,
   }));
-  const callbacks = ['reject', 'request_changes', 'question'].map((kind, index) => {
-    const button = fixture.buttons.find(candidate => candidate.kind === kind);
-    assert.ok(button, kind);
-    return { update_id: 98 + index, callback_query: { ...v1ReviewCallback.callback_query, data: button.callbackData } };
-  });
-  const callbackLedger = callbacks.map(({ update_id }) => ({ update_id, disposition: 'rejected',
-    goal_id: null, command_id: null, event_id: null }));
+  const question = fixture.buttons.find(candidate => candidate.kind === 'question');
+  assert.ok(question);
+  const unsupported = { update_id: 98, callback_query: { ...v1ReviewCallback.callback_query, data: question.callbackData } };
+  const callbackReceipt = { update_id: unsupported.update_id, disposition: 'rejected',
+    goal_id: null, command_id: null, event_id: null };
   const baseline = await readback();
   assert.deepEqual(baseline.counts, { checkpoints: 1, inbox: 3, outbox: 3 });
 
@@ -323,14 +325,14 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
 
   const retry = launch({ pause: true });
   await request(retry, 98);
-  retry.reply(success(...callbacks, ownerUpdate));
+  retry.reply(success(unsupported, ownerUpdate));
   assert.deepEqual(await retry.read(), { kind: 'after_commit' });
   const committed = await readback();
   const eventId = committed.receipts[0]?.event_id as string;
   assert.equal(typeof eventId, 'string');
   assert.deepEqual(committed, {
     poll: { state: 'ready', epoch: 4, next_offset: 102, confirmed_offset: 98 },
-    ledger: [...rejectedLedger, botReceipt, ...callbackLedger,
+    ledger: [...rejectedLedger, botReceipt, callbackReceipt,
       { update_id: 101, disposition: 'command', goal_id: target.goalId, command_id: ownerCommandId, event_id: eventId }],
     counts: { checkpoints: 2, inbox: 4, outbox: 4 },
     receipts: [{ goal_id: target.goalId, command_id: ownerCommandId, event_id: eventId,
@@ -556,7 +558,7 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
     assert.deepEqual(await effects(), before);
   });
   await rejected('missing ticket', callback(randomUUID() + '.' + approve.split('.')[1]!, offset));
-  await rejected('live non-approve button', callback(button(card.buttons, 'reject'), offset));
+  await rejected('button requiring question text', callback(button(card.buttons, 'question'), offset));
   await withConnection(admin, sql => sql.query(`UPDATE v2.owner_reviews SET body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))
     WHERE (scope_id,goal_id,review_id)=($1,$2,$3)`, [...keys, card.reviewId, '2000-01-01T00:00:00Z']));
   await blocked(open(offset), { message: 'workflow_order_required' });
@@ -591,6 +593,212 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
   }
 }
 
+export async function telegramOwnerDecisionCase(t: TestContext, fixture: {
+  admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext;
+  telegram: TenantContext; target: GoalPath; candidate: PlanVersion; policy: CommandAuthority;
+  foreign: { target: GoalPath; callbackData: string };
+  project(sequence: number): Promise<string>;
+  successor(approvalId: string | null, revision: number, parent: PlanVersion): Promise<PlanVersion>;
+  finish(approvalId: string, revision: number): Promise<Event>;
+}) {
+  const { admin, app, journal, owner, telegram, target, policy } = fixture;
+  const keys = [scopeKey(target.scope), target.goalId];
+  const bot: TelegramOnceConfig['bot'] = { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' };
+  await provision(admin, async sql => {
+    await seedTelegramPollOperator(sql, owner);
+    await seedTelegramBinding(sql, 'topic-301', target, v1ReviewRef);
+  });
+
+  const captured: Array<{ response: Parameters<NonNullable<CommandAuthority['captureReviewInput']>>[2]['response'];
+    reference: Awaited<ReturnType<NonNullable<CommandAuthority['captureReviewInput']>>> }> = [];
+  const capture = policy.captureReviewInput?.bind(policy);
+  assert.ok(capture);
+  const authority = { ...policy, async captureReviewInput(...args: Parameters<typeof capture>) {
+    const reference = await capture(...args);
+    captured.push({ response: args[2].response, reference });
+    return reference;
+  } };
+  let plan = fixture.candidate;
+  let offset = 0;
+  function config(transport: TelegramBotTransport, pool = app, receivingBot = bot): TelegramOnceConfig {
+    return { pool, journal, bot: receivingBot, deployment: { ...fixtureDeployment, telegramProduct: plan.path.scope },
+      senderSessionId: telegram.sessionId, authority, intake: emptyGoalIntake, reportOwner: address,
+      pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
+      transportForBot: () => transport,
+      grant: (_context, { operation }) => Promise.resolve({ grantId: plan.path.planId + '/' + operation, revision: 1, revokeEpoch: 0 }),
+    };
+  }
+  function run(update: unknown, pool = app, receivingBot = bot, replies: string[] = []) {
+    return telegramOnce(config(request => {
+      if (request.method === 'sendMessage') {
+        replies.push(request.body.text);
+        return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 507 } } });
+      }
+      return Promise.resolve(success(update));
+    }, pool, receivingBot));
+  }
+  const callback = (data: string, update_id: number) => ({ ...v1ReviewCallback, update_id,
+    callback_query: { ...v1ReviewCallback.callback_query, data } });
+  async function readback() {
+    return withConnection(admin, async sql => {
+      const { rows: decisions } = await sql.query(`SELECT r.body, r.sequence::int, u.event_id, u.update_id::int, o.workflow_control
+        FROM v2.owner_review_responses r JOIN v2.outbox o USING (scope_id,goal_id,sequence)
+        JOIN v2.inbox i USING (scope_id,goal_id,command_id,event_id)
+        JOIN v2.telegram_updates u USING (scope_id,goal_id,command_id,event_id)
+        WHERE (r.scope_id,r.goal_id)=($1,$2) ORDER BY r.sequence`, keys);
+      const { rows: [counts] } = await sql.query(`SELECT
+        (SELECT count(*)::int FROM v2.owner_review_responses WHERE (scope_id,goal_id)=($1,$2)) AS responses,
+        (SELECT count(*)::int FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2)) AS outbox,
+        (SELECT count(*)::int FROM v2.outbox WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='admitted') AS admissions,
+        (SELECT admission_open FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)) AS admitted`, keys);
+      return { decisions, counts };
+    });
+  }
+
+  let obsolete = '';
+  let approved: { id: string; sequence: number } | undefined;
+  for (const kind of ['reject', 'request_changes', 'approve'] as const) {
+    await seedTelegramReviewGrants(admin, target, plan, owner, plan.path.planId);
+    const opened = await run({ ...ownerUpdate, update_id: offset++ });
+    const openingId = opened.dispositions[0]?.eventId;
+    assert.ok(openingId);
+    const { rows: [row] } = await withConnection(admin, sql => sql.query(`SELECT r.body,r.sequence::int FROM v2.owner_reviews r
+      JOIN v2.outbox o USING (scope_id,goal_id,sequence) WHERE (r.scope_id,r.goal_id,o.event_id)=($1,$2,$3)`, [...keys, openingId]));
+    const ticket = ReviewTicket.parse(row?.body);
+    const sequence = Number(row?.sequence);
+    assert.equal(ticket.plan?.digest, planDigest(plan));
+    await fixture.project(sequence);
+    const button = (decision: string) => {
+      const selected = ticket.buttons.find(candidate => candidate.kind === decision);
+      assert.ok(selected);
+      return ticket.reviewId + '.' + selected.token;
+    };
+
+    if (kind === 'reject') {
+      const before = await readback();
+      assert.equal(before.counts?.responses, 0);
+      assert.equal(before.counts?.admissions, 0);
+      const first = callback(button('reject'), offset);
+      const q = first.callback_query;
+      const wrongBindings = [
+        { ...first, callback_query: { ...q, from: { ...q.from, id: q.from.id + 1 } } },
+        { ...first, callback_query: { ...q, message: { ...q.message, chat: { id: q.message.chat.id - 1 } } } },
+        { ...first, callback_query: { ...q, message: { ...q.message, message_thread_id: q.message.message_thread_id + 1 } } },
+        callback(fixture.foreign.callbackData, offset),
+      ];
+      for (const wrong of wrongBindings) {
+        const result = await run({ ...wrong, update_id: offset });
+        assert.deepEqual(result.dispositions, [{ updateId: offset++, disposition: 'rejected', eventId: null }]);
+      }
+      const wrongBot = await run(first, app, { ...bot, botId: '1002' });
+      assert.deepEqual(wrongBot.dispositions, [{ updateId: first.update_id, disposition: 'rejected', eventId: null }]);
+      assert.deepEqual(await readback(), before);
+      const other = await withConnection(admin, sql => sql.query(`SELECT 1 FROM v2.owner_review_responses
+        WHERE (scope_id,goal_id)=($1,$2) UNION ALL SELECT 1 FROM v2.outbox
+        WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind'='admitted'`, [keys[0], fixture.foreign.target.goalId]));
+      assert.equal(other.rowCount, 0);
+      obsolete = button('approve');
+    }
+    if (kind === 'approve') {
+      const before = await readback();
+      assert.deepEqual((await run(callback(obsolete, offset))).dispositions,
+        [{ updateId: offset++, disposition: 'rejected', eventId: null }]);
+      assert.deepEqual(await readback(), before);
+    }
+
+    const requestedText = 'Narrow the plan to the first task.\nKeep the rollback.';
+    if (kind === 'request_changes') {
+      const before = await readback();
+      const replies: string[] = [];
+      assert.equal((await run(callback(button(kind), offset++), app, bot, replies)).dispositions[0]?.disposition, 'reply');
+      assert.ok(replies[0]?.includes('/goal-request-changes@ProjectBot ' + button(kind)));
+      assert.deepEqual(await readback(), before);
+      assert.equal(captured.length, 0);
+    }
+    const update = kind === 'request_changes' ? { ...ownerUpdate, update_id: offset++, message: { ...ownerUpdate.message,
+      text: '/goal-request-changes@ProjectBot ' + button(kind) + ' ' + requestedText } } : callback(button(kind), offset++);
+    const eventId = telegramReviewCommandId(address.botId, update.update_id);
+    if (kind === 'reject') {
+      let disconnected = false;
+      const restarted: ConnectionPool = { end: () => Promise.resolve(), async connect() {
+        if (disconnected) throw new Error('fixture_poll_stopped_after_commit');
+        const connection = await app.connect();
+        let decision = false;
+        return { ...connection, async query(statement, params) {
+          const result = await connection.query(statement, params);
+          if (statement.includes('INSERT INTO v2.telegram_updates') && params?.[6] === eventId) decision = true;
+          if (decision && statement === 'COMMIT') {
+            disconnected = true;
+            throw new Error('fixture_poll_stopped_after_commit');
+          }
+          return result;
+        } };
+      } };
+      await assert.rejects(run(update, restarted), /fixture_poll_stopped_after_commit/);
+      assert.equal(disconnected, true);
+    } else {
+      assert.deepEqual((await run(update)).dispositions, [{ updateId: update.update_id, disposition: 'command', eventId }]);
+    }
+    const saved = await readback();
+    const decision = saved.decisions.at(-1);
+    assert.ok(decision);
+    assert.partialDeepStrictEqual(decision, { event_id: eventId, update_id: update.update_id, body: { kind },
+      workflow_control: { kind: kind === 'request_changes' ? 'material_replan' : kind } });
+    if (kind === 'request_changes') {
+      assert.deepEqual(captured.map(input => input.response), [{ kind, text: requestedText }]);
+      const source = captured[0]!.reference;
+      assert.partialDeepStrictEqual(decision, { body: { input: source } });
+      const { rows } = await withConnection(admin, sql => sql.query(`SELECT body FROM v2.replan_triggers
+        WHERE (scope_id,goal_id,plan_id)=($1,$2,$3) AND body->>'kind'='owner_constraint'`, [...keys, plan.path.planId]));
+      assert.equal(rows.length, 1);
+      assert.partialDeepStrictEqual(rows[0]?.body, { kind: 'owner_constraint', source });
+    }
+    assert.equal(saved.counts?.admissions, 0);
+    assert.equal(saved.counts?.admitted, false);
+    assert.deepEqual((await run(update)).dispositions, [{ updateId: update.update_id, disposition: 'command', eventId }]);
+    assert.deepEqual(await readback(), saved);
+    const decisionSequence = Number(decision.sequence);
+    const phase = await fixture.project(decisionSequence);
+    t.diagnostic(JSON.stringify({ kind, eventId, phase }));
+    if (kind === 'approve') {
+      const { rows: [approval] } = await withConnection(admin, sql => sql.query(
+        'SELECT body FROM v2.approvals WHERE (scope_id,goal_id,command_id)=($1,$2,$3)', [...keys, eventId]));
+      const exact = ApprovalSchema.parse(approval?.body);
+      assert.equal(exact.planDigest, planDigest(plan));
+      approved = { id: exact.approvalId, sequence: decisionSequence };
+    } else {
+      assert.equal(phase, 'replanning');
+      plan = await fixture.successor(kind === 'reject' ? eventId : null, decisionSequence, plan);
+    }
+  }
+
+  assert.ok(approved);
+  const terminal = await fixture.finish(approved.id, approved.sequence);
+  const sent: Array<Extract<Parameters<TelegramBotTransport>[0], { method: 'sendMessage' }>['body']> = [];
+  const delivery = config(request => {
+    assert.equal(request.method, 'sendMessage');
+    sent.push(request.body);
+    return sent.length === 1 ? Promise.reject(new Error('fixture_lost_send_reply'))
+      : Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 508 } } });
+  });
+  await assert.rejects(telegramReport(delivery), /telegram_report_not_projected/);
+  assert.equal(sent.length, 0);
+  assert.equal(await fixture.project(terminal.sequence), 'completed');
+  await assert.rejects(telegramReport(delivery), /telegram_report_send_unconfirmed/);
+  assert.equal(await telegramReport(delivery), false);
+  const { rows: [receipt] } = await withConnection(admin, sql => sql.query(`SELECT o.event_id,o.delivered_at,o.telegram_receipt,o.telegram_send_started_at,
+    s.phase, s.lineage = h.workflow_lineage AS same_run
+    FROM v2.outbox o JOIN v2.workflow_steps s USING (scope_id,goal_id,sequence)
+    JOIN v2.goal_heads h USING (scope_id,goal_id)
+    WHERE (o.scope_id,o.goal_id,o.event_id)=($1,$2,$3)`, [...keys, terminal.eventId]));
+  assert.ok(receipt?.telegram_send_started_at instanceof Date);
+  assert.deepEqual(sent, [{ chat_id: address.chatId, message_thread_id: Number(address.topicId), text: 'Goal completed' }]);
+  assert.partialDeepStrictEqual(receipt, { event_id: terminal.eventId, phase: 'completed', same_run: true,
+    delivered_at: null, telegram_receipt: null });
+  assert.equal((await readback()).counts?.admissions, 1);
+  t.diagnostic(JSON.stringify({ terminalEventId: canonicalDigest(terminal.eventId), sendState: 'unconfirmed' }));
+}
+
 export async function seedTelegramReviewGrants(admin: ConnectionPool, target: GoalPath, candidate: PlanVersion,
   owner: TenantContext, prefix = 'telegram-long-poll') {
   await provision(admin, async sql => {
@@ -599,6 +807,8 @@ export async function seedTelegramReviewGrants(admin: ConnectionPool, target: Go
       ['goal.read', 'read', goalResource(target)],
       ['telegram.command.goal-review', 'open', goalResource(target)],
       ['telegram.command.goal-approve', 'approve', goalResource(target)],
+      ['telegram.command.goal-reject', 'reject', goalResource(target)],
+      ['telegram.command.goal-request-changes', 'request_changes', goalResource(target)],
       ['owner_review.open', 'open', approval],
       ['owner_review.respond', 'respond', approval],
     ] as const) {

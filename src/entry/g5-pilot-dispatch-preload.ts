@@ -1,8 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { createPublicKey, randomUUID, verify } from 'node:crypto';
-import { constants } from 'node:fs';
-import { link, lstat, open, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { createPublicKey, verify } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, planDigest, sha256 } from '../contracts/digests.ts';
 import { ReplanCompletionSchema } from '../contracts/replan.ts';
@@ -18,6 +17,7 @@ import { scopeKey, transaction, withConnection } from '../persistence/postgres.t
 import { PlanCritic } from '../planning/critique.ts';
 import { PostgresCritiqueLedger } from '../planning/critique-ledger.ts';
 import { inside, PilotCustodyPlanSchema, privateBytes, readPilotCustodyPlan } from './g5-pilot-custody.ts';
+import { deliverNotice } from './g5-owner-notice.ts';
 import { relayPilotCritiqueNotices } from './g5-pilot-critique.ts';
 import { g5PilotEnvironment } from './g5-attempt-contracts.ts';
 import type { PilotCustodyHost, PilotDispatchHost, PilotDispatchPorts } from './g5-pilot-dispatch-config.ts';
@@ -56,21 +56,6 @@ function grantLookup(grants: z.infer<typeof PilotCustodyPlanSchema>['grants']): 
   };
 }
 
-async function acknowledgeNotice(inbox: string, name: string, contents: Buffer) {
-  const temporary = join(inbox, '.' + randomUUID());
-  const file = join(inbox, name + '.json');
-  try {
-    await writeFile(temporary, contents, { flag: 'wx', mode: 0o600, flush: true });
-    try { await link(temporary, file); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-  } finally { await rm(temporary, { force: true }); }
-  requirePilot((await privateBytes(file, false)).equals(contents), 'workflow_notice_conflict');
-  const directory = await open(inbox, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { await directory.sync(); } finally { await directory.close(); }
-}
-
 async function requireSandboxHost(host: PilotCustodyHost) {
   requirePilot(host.environmentId === g5PilotEnvironment, 'pilot_environment');
   await permitted('sandbox_repository', () => Promise.resolve().then(() => {
@@ -78,17 +63,6 @@ async function requireSandboxHost(host: PilotCustodyHost) {
       { encoding: 'utf8', timeout: 4_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     requirePilot(url === origin || url === origin + '.git', 'sandbox_repository');
   }));
-}
-
-async function deliverNotice(host: PilotCustodyHost, path: Pick<PilotCustodyHost['plan'], 'scope' | 'goalId'>, eventId: string, contents: unknown) {
-  const inbox = process.env.G5_OWNER_NOTICE_INBOX;
-  requirePilot(inbox && isAbsolute(inbox) && await permitted('workflow_notice_inbox', () => realpath(inbox)) === inbox && inside(host.tenantRoot, inbox)
-    && !inside(host.worktreeRoot, inbox) && !inside(inbox, host.worktreeRoot), 'workflow_notice_inbox');
-  const stat = await permitted('workflow_notice_inbox', () => lstat(inbox));
-  requirePilot(stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o7777) === 0o700,
-    'workflow_notice_inbox');
-  requirePilot(path.goalId === host.plan.goalId && scopeKey(path.scope) === scopeKey(host.plan.scope), 'workflow_notice_binding');
-  await acknowledgeNotice(inbox, canonicalDigest(eventId), Buffer.from(JSON.stringify(contents) + '\n'));
 }
 
 export async function readPilotCompletion(sql: Sql, observation: {

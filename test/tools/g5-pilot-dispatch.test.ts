@@ -3,10 +3,12 @@ import { CloseUnadmittedGoalClaims, ReleaseStoppedClaimClaims } from '../../src/
 import { decisions, generate } from './g5-config-fixture.ts';
 import { configSchema } from '../../tools/g5-pilot.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
+import { digest } from '../../src/contracts/scope.ts';
 import { GrantSchema, type Grant } from '../../src/contracts/expansion.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
-import { SandboxPublisher } from '../../src/execution/internal/publisher.ts';
+import { SandboxPublisher, publishDeliveryKey } from '../../src/execution/internal/publisher.ts';
+import { provisionPublishState, withPublishLedgerWrite } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
 import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -15,7 +17,7 @@ import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import nativeFs, { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -513,7 +515,7 @@ void test('#288 Owner cancel replay returns reconciled publish with the original
   assert.deepEqual(await pilot.cancel(command), { ...recovery, status: 'published' });
 });
 
-async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay' | 'empty-diff') {
+async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'revoked-submit' | 'revoked-replay' | 'empty-diff' | 'outside-path') {
   const pilot = fixture(t, 'ordered');
   await pilot.claim();
   const { manifestFile, worktree } = await pilot.attempt('export') as { manifestFile: string; worktree: string };
@@ -522,7 +524,12 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
   const command = ['cancel-attempt', path.goalId, request.attemptId, canonicalDigest(request), 'owner-cancel-running'];
   const workerRoot = join(root, 'worker-execution-' + mode);
   t.after(() => rmSync(join(worktree, write.file), { force: true }));
-  mkdirSync(workerRoot, { mode: 0o700 });
+  const emptyDiff = mode === 'empty-diff';
+  const outsidePath = mode === 'outside-path';
+  const prePublishDenial = emptyDiff || outsidePath;
+  if (prePublishDenial) provisionPublishState(workerRoot);
+  else mkdirSync(workerRoot, { mode: 0o700 });
+  t.after(() => rmSync(workerRoot, { recursive: true, force: true }));
   const slots = new ProviderSlots(join(workerRoot, 'slots.sqlite'));
   t.after(() => slots.close());
   const fake = daemon();
@@ -549,8 +556,7 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     capability: { ...agent.capability, action: 'append', purpose: 'metering',
       resource: builderUsageResource(usagePath, billingAccountId, costCenterId) } };
   const revokeAtStop = mode === 'revoked-submit' || mode === 'revoked-replay';
-  const emptyDiff = mode === 'empty-diff';
-  const ledgerPath = emptyDiff ? join(workerRoot, 'publish.sqlite') : attempt.ledgerPath;
+  const ledgerPath = prePublishDenial ? join(workerRoot, 'publish.sqlite') : attempt.ledgerPath;
   const grant = mode === 'invalid' ? manifest.agentGrant : ref(usageGrant);
   const committedMetering: string[][] = [];
   let metering: string[] = [];
@@ -616,17 +622,22 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
           assert.ok(container?.running && !container.gated);
           assert.deepEqual([...ledger.keys()], ['reservation'], 'builder reservation must exist before workload release');
           if (!emptyDiff) writeFileSync(join(worktree, write.file), 'pilot output\n');
+          if (outsidePath) {
+            const outside = join(worktree, 'package.json');
+            writeFileSync(outside, '{}\n', { flag: 'wx' });
+            t.after(() => rmSync(outside));
+          }
           const [process, signal, readCancellation, ...completionFence] = args;
           assert.ok(readCancellation);
           const stopped = await lifecycle.supervise(process, signal, async () => {
             const polled = await readCancellation();
             assert.equal(polled, false);
-            if (!revokeAtStop && !emptyDiff) {
+            if (!revokeAtStop && !prePublishDenial) {
               assert.partialDeepStrictEqual(await pilot.cancel(command), { status: 'cancelled', attemptId: request.attemptId });
             }
             container.running = false;
             container.exitCode = 0;
-            const output = emptyDiff ? [
+            const output = prePublishDenial ? [
               { type: 'item.completed', item: { type: 'command_execution', exit_code: 1, aggregated_output: 'private fixture output' } },
               { type: 'item.completed', item: { type: 'mcp_tool_call', status: 'failed', error: { message: 'permission denied' } } },
               { type: 'item.completed', item: { type: 'agent_message', text: 'sk-p499offlinesentinel12' } },
@@ -637,12 +648,12 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
           }, ...completionFence);
           const record = inventory.read(process.identity.slotNonce);
           assert.ok(record);
-          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop || emptyDiff);
+          assert.equal(record.publishReady === true || record.exitObserved?.publishReady === true, revokeAtStop || prePublishDenial);
           naturalCompletion = !('trigger' in stopped);
-          assert.equal(naturalCompletion, revokeAtStop || emptyDiff);
+          assert.equal(naturalCompletion, revokeAtStop || prePublishDenial);
           assert.partialDeepStrictEqual(stopped.result, { outcome: 'verified_stopped',
             identity: args[0].identity, observation: { exited: true, removed: true, hostProcesses: 0 } });
-          if (mode === 'revoked-replay' || emptyDiff) throw new Error('interrupted_after_stop');
+          if (mode === 'revoked-replay' || prePublishDenial) throw new Error('interrupted_after_stop');
           return stopped;
         },
       };
@@ -663,8 +674,9 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     assert.equal(fake.calls.filter(call => call[0] === 'start').length, 0);
     return;
   }
-  if (emptyDiff) {
-    const outcome = { status: 'blocked', reason: 'publish_diff_denied' };
+  if (prePublishDenial) {
+    const outcome = emptyDiff ? { status: 'blocked', reason: 'publish_diff_denied' }
+      : { status: 'denied', reason: 'workspace_path_denied' };
     const artifactRoot = join(workerRoot, 'artifacts');
     const inventoryRoot = join(workerRoot, 'inventory');
     await assert.rejects(submitExecution(request), /interrupted_after_stop/);
@@ -686,25 +698,18 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
     assert.deepEqual({ pushes, pulls }, { pushes: 0, pulls: 0 });
 
     const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write?.key });
-    const sourceSnapshot = (ledgerPath: string) => snapshotStoppedClaim(dirname(manifestFile), inventoryRoot, artifactRoot, ledgerPath);
-    const movedLedger = join(workerRoot, 'other.sqlite');
-    await fs.rename(ledgerPath, movedLedger);
-    try {
-      await assert.rejects(sourceSnapshot(ledgerPath), blocked('release_stopped_publication'));
-      await assert.rejects(sourceSnapshot(movedLedger), blocked('release_stopped_publication'));
-    } finally { await fs.rename(movedLedger, ledgerPath); }
-    const publishLedger = new DatabaseSync(ledgerPath);
-    try {
-      publishLedger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
-        .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
-      await assert.rejects(sourceSnapshot(ledgerPath), blocked('release_stopped_publication'));
-      assert.equal(pilot.leaseState(), 'released');
-      assert.equal(await fs.readFile(artifactFile, 'utf8'), original);
-    } finally {
-      publishLedger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
-      publishLedger.close();
-    }
-    const snapshot = await sourceSnapshot(ledgerPath);
+    await assert.rejects(fs.lstat(ledgerPath), { code: 'ENOENT' });
+    const sourceSnapshot = (source = ledgerPath) => {
+      const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/g5-stopped-snapshot.ts',
+        dirname(manifestFile), inventoryRoot, artifactRoot, source], { encoding: 'utf8' });
+      assert.ifError(result.error);
+      return result;
+    };
+    const result = sourceSnapshot();
+    assert.equal(result.status, 0, result.stderr);
+    const snapshot = z.object({ directory: z.string(), requestDigest: digest, evidenceDigest: digest,
+      publicationProofDigest: digest }).parse(JSON.parse(result.stdout));
+    await assert.rejects(fs.lstat(ledgerPath), { code: 'ENOENT' });
     t.after(() => rmSync(snapshot.directory, { recursive: true, force: true }));
     const claims = ReleaseStoppedClaimClaims.parse({ version: 1, action: 'release-stopped-claim',
       owner: config.identities.owner.subject, environmentId: config.environmentId, policyDigest: config.policyDigest,
@@ -715,6 +720,125 @@ async function verifyBuilderUsage(t: TestContext, mode: 'valid' | 'invalid' | 'r
       ...dispatch, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') },
     }, claims), { workerSession: request.sessionId,
       prePublishAction: action });
+    const rejectSnapshot = (source = ledgerPath) => {
+      const result = sourceSnapshot(source);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, /PilotBlocked.*release_stopped_publication/u);
+      assert.equal(pilot.leaseState(), 'released');
+    };
+    const proofRecord = join(workerRoot, '.publish-ledger.json');
+    await t.test('missing provenance cannot be provisioned on retry', async () => {
+      await fs.rename(proofRecord, proofRecord + '.offline');
+      try {
+        assert.throws(() => provisionPublishState(workerRoot), { code: 'EEXIST' });
+        rejectSnapshot();
+      } finally { await fs.rename(proofRecord + '.offline', proofRecord); }
+    });
+    await t.test('missing, symlinked or replaced state cannot reuse provenance', async () => {
+      const moved = workerRoot + '-offline';
+      await fs.rename(workerRoot, moved);
+      try {
+        rejectSnapshot();
+        await fs.symlink(moved, workerRoot);
+        rejectSnapshot();
+        await fs.unlink(workerRoot);
+        await fs.mkdir(workerRoot, { mode: 0o700 });
+        for (const name of ['inventory', 'artifacts', '.publish-ledger.json']) {
+          await fs.cp(join(moved, name), join(workerRoot, name), { recursive: true });
+        }
+        rejectSnapshot();
+      } finally {
+        await fs.rm(workerRoot, { recursive: true, force: true });
+        await fs.rename(moved, workerRoot);
+      }
+    });
+    if (outsidePath) {
+      await t.test('crash after invalidation leaves no publication proof', async () => {
+        const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+          import fs from 'node:fs';
+          import { syncBuiltinESMExports } from 'node:module';
+          import { withPublishLedgerWrite } from './src/execution/internal/publish-ledger-lifecycle.ts';
+          const path = process.argv[1];
+          const open = fs.openSync;
+          fs.openSync = (file, ...args) => {
+            if (file === path) process.kill(process.pid, 'SIGKILL');
+            return open(file, ...args);
+          };
+          syncBuiltinESMExports();
+          withPublishLedgerWrite(path, () => { throw new Error('ledger open must crash'); });
+        `, ledgerPath], { encoding: 'utf8' });
+        assert.ifError(child.error);
+        assert.equal(child.signal, 'SIGKILL', child.stderr);
+        await assert.rejects(fs.lstat(ledgerPath), { code: 'ENOENT' });
+        rejectSnapshot();
+        // Confirm the durable invalidation still denies after the stale lock is removed.
+        await fs.rmdir(join(workerRoot, '.publish-ledger.lock'));
+        rejectSnapshot();
+        assert.throws(() => withPublishLedgerWrite(ledgerPath, () => assert.fail('must not reopen')), /publish_ledger_custody/u);
+      });
+      return;
+    }
+
+    await t.test('original existing ledger is required and publication conflicts remain fenced', () => {
+      withPublishLedgerWrite(ledgerPath, () => seedEmptyPublishLedger(ledgerPath));
+      const valid = sourceSnapshot();
+      assert.equal(valid.status, 0, valid.stderr);
+      const current = z.object({ directory: z.string(), publicationProofDigest: digest }).parse(JSON.parse(valid.stdout));
+      t.after(() => rmSync(current.directory, { recursive: true, force: true }));
+      assert.equal(current.publicationProofDigest, snapshot.publicationProofDigest);
+
+      const ledger = new DatabaseSync(ledgerPath);
+      try {
+        for (const key of [action, publishDeliveryKey(action, request.attemptId)]) {
+          ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
+            .run(key, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
+          rejectSnapshot();
+          ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(key);
+        }
+        ledger.exec('CREATE TABLE g5_publish_conflicts (action_id TEXT PRIMARY KEY)');
+        ledger.prepare('INSERT INTO g5_publish_conflicts VALUES (?)').run(action);
+        rejectSnapshot();
+        ledger.prepare('DELETE FROM g5_publish_conflicts WHERE action_id=?').run(action);
+      } finally { ledger.close(); }
+    });
+
+    await t.test('wrong ledger custody never produces proof', async () => {
+      const moved = join(workerRoot, 'other.sqlite');
+      await fs.chmod(ledgerPath, 0o644);
+      try { rejectSnapshot(); }
+      finally { await fs.chmod(ledgerPath, 0o600); }
+
+      const stat = nativeFs.lstatSync;
+      const wrongOwner = t.mock.method(nativeFs, 'lstatSync', (...args: Parameters<typeof stat>) => {
+        const value = stat(...args);
+        if (args[0] === ledgerPath && value) {
+          Object.assign(value, { uid: typeof value.uid === 'bigint' ? value.uid + 1n : value.uid + 1 });
+        }
+        return value;
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(snapshotStoppedClaim(dirname(manifestFile), inventoryRoot, artifactRoot, ledgerPath),
+          blocked('release_stopped_publication'));
+      } finally { wrongOwner.mock.restore(); syncBuiltinESMExports(); }
+
+      await fs.rename(ledgerPath, moved);
+      rejectSnapshot();
+      rejectSnapshot(moved);
+      seedEmptyPublishLedger(ledgerPath);
+      await fs.chmod(ledgerPath, 0o600);
+      rejectSnapshot();
+      await fs.unlink(ledgerPath);
+      await fs.symlink(moved, ledgerPath);
+      rejectSnapshot();
+      await fs.unlink(ledgerPath);
+      await fs.rename(moved, ledgerPath);
+      await fs.unlink(ledgerPath);
+      rejectSnapshot();
+      assert.throws(() => withPublishLedgerWrite(ledgerPath, () => assert.fail('must not recreate ledger')), /publish_ledger_custody/u);
+      assert.equal(await fs.readFile(artifactFile, 'utf8'), original);
+    });
     return;
   }
   const cancelledOutcome = { status: 'blocked', reason: 'execution_attempt_cancelled' };
@@ -767,6 +891,9 @@ void test('#411 F-02 denied builder usage leaves no launch or usage and releases
 
 void test('#499 an empty diff keeps a redacted diagnostic through execution replay and stopped handoff',
   t => verifyBuilderUsage(t, 'empty-diff'));
+
+void test('#502 an out-of-scope diff leaves the first-run ledger absent through stopped handoff',
+  t => verifyBuilderUsage(t, 'outside-path'));
 
 void test('#383 Astra F-01 exports the verified execution base under the original plan digest', async t => {
   const pilot = fixture(t, 'ordered');

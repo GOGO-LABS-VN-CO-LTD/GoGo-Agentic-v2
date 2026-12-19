@@ -30,6 +30,7 @@ import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { diffDenialFile, InventoryStopAuthority, parseDiffDenial } from '../src/execution/internal/saved-work.ts';
 import { ExecutionInventory, InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
+import { verifyPublishLedger } from '../src/execution/internal/publish-ledger-lifecycle.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
@@ -160,18 +161,15 @@ export async function noPriorPublication(ledgerPath: string, write: ExecutionWri
   } catch { return false; }
 }
 
-async function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string) {
-  try {
-    const stat = await lstat(ledgerPath);
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0
-      || stat.nlink !== 1 || await realpath(ledgerPath) !== ledgerPath) return false;
+function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string, stoppedAt: string) {
+  return verifyPublishLedger(ledgerPath, stoppedAt, () => {
     const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
     try {
       ledger.exec('BEGIN');
       return !ledger.prepare('SELECT 1 FROM g5_publish WHERE key IN (?,?)')
         .get(action, publishDeliveryKey(action, attemptId)) && !hasLocalPublishConflict(ledger, action);
     } finally { ledger.close(); }
-  } catch { return false; }
+  });
 }
 
 const stoppedPublicationFile = 'pre-publish.json';
@@ -338,19 +336,29 @@ async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string
   const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
   const publication = { version: 1, outcome: 'unprepared', action, attemptId, evidenceDigest,
     requestDigest: canonicalDigest(request) };
-  return { name, input, record, evidenceDigest, publication };
+  return { name, input, record, evidenceDigest, publication, stoppedAt: stop.recordedAt };
 }
 
 export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string, ledgerPath?: string) {
-  await checkDirectory(manifestDirectory);
-  const manifest = await readManifest(manifestDirectory);
-  const { name, input, record, evidenceDigest, publication } = await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot);
+  // The execution kit keeps these three stores under the same private state directory.
+  const state = dirname(inventoryRoot);
+  const stateLedger = dirname(artifactRoot) === state && ledgerPath === join(state, 'publish.sqlite');
+  const readSource = async () => {
+    await checkDirectory(manifestDirectory);
+    const manifest = await readManifest(manifestDirectory);
+    return { ...await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot), requestDigest: canonicalDigest(manifest.request) };
+  };
+  const { name, input, record, evidenceDigest, publication, stoppedAt, requestDigest } = await readSource().catch(async (error: unknown) => {
+    if (stateLedger) {
+      await checkDirectory(state).catch((cause: unknown) => {
+        throw new PilotBlocked('release_stopped_publication', { cause });
+      });
+    }
+    throw error;
+  });
   if (publication) {
-    // The execution kit keeps these three stores under the same private state directory.
-    const state = dirname(inventoryRoot);
-    requirePilot(dirname(artifactRoot) === state && ledgerPath === join(state, 'publish.sqlite')
-      && await verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId),
-    'release_stopped_publication');
+    requirePilot(stateLedger && verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId, stoppedAt),
+      'release_stopped_publication');
   }
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'g5-stopped-'));
   try {
@@ -361,7 +369,7 @@ export async function snapshotStoppedClaim(manifestDirectory: string, inventoryR
     await writeOnce(inventory, join(inventory, record.slotNonce + '.json'), record);
     await writeOnce(artifacts, join(artifacts, name), input);
     if (publication) await writeOnce(artifacts, join(artifacts, stoppedPublicationFile), publication);
-    return { directory, requestDigest: canonicalDigest(manifest.request), evidenceDigest,
+    return { directory, requestDigest, evidenceDigest,
       ...(publication && { publicationProofDigest: canonicalDigest(publication) }) };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });

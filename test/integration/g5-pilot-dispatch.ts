@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -60,6 +60,7 @@ import { taskInputDigest } from '../../src/planning/replan.ts';
 import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
 import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
+import { provisionPublishState } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
 import { isolationFor, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, loadRouteRegistry, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
@@ -1282,7 +1283,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     } finally { await conn.close(); }
 
     const hostRoot = await realpath(files.directory);
-    const tenantRoot = hostRoot;
+    const tenantRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
+    if (prePublishRelease) provisionPublishState(tenantRoot);
     const repository = join(tenantRoot, 'repository');
     const worktreeRoot = join(hostRoot, 'work', 'worktrees');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
@@ -4628,25 +4630,33 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
 
               const snapshotArgs = [dirname(manifestFile), attempt.inventoryRoot, denialDirectory, attempt.ledgerPath] as const;
-              const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
-              // A discarded preparation still proves there was a publication attempt for this key.
-              const ledger = new DatabaseSync(attempt.ledgerPath);
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
+              const snapshotSource = () => exec(process.execPath, ['--import', 'tsx', 'tools/g5-stopped-snapshot.ts',
+                ...snapshotArgs], { signal: subtest.signal });
+              const provenance = join(tenantRoot, '.publish-ledger.json');
+              await rename(provenance, provenance + '.offline');
               try {
-                ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
-                  .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
-                await assert.rejects(snapshotStoppedClaim(...snapshotArgs),
-                  (error: unknown) => error instanceof PilotBlocked && error.message === 'release_stopped_publication');
+                await assert.rejects(snapshotSource(), /release_stopped_publication/u);
                 assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
-              } finally {
-                ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
-                ledger.close();
-              }
-              const snapshot = await snapshotStoppedClaim(...snapshotArgs);
+              } finally { await rename(provenance + '.offline', provenance); }
+
+              const { stdout } = await snapshotSource();
+              const snapshot = z.object({ directory: z.string(), requestDigest: digest, evidenceDigest: digest,
+                publicationProofDigest: digest }).parse(JSON.parse(stdout));
+              assert.equal(snapshot.requestDigest, canonicalDigest(exported));
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               subtest.after(() => rm(snapshot.directory, { recursive: true, force: true }));
               assert.equal(snapshot.evidenceDigest, stopped?.verified_stop_digest);
-              publicationProofDigest = digest.parse(snapshot.publicationProofDigest);
+              publicationProofDigest = snapshot.publicationProofDigest;
+              const runtimeRoot = await mkdtemp(join(hostRoot, 'runtime-custody-'));
+              const runtimeInventory = join(runtimeRoot, 'inventory');
+              const runtimeArtifacts = join(runtimeRoot, 'artifacts');
+              await Promise.all([
+                cp(join(snapshot.directory, 'inventory'), runtimeInventory, { recursive: true }),
+                cp(join(snapshot.directory, 'artifacts'), runtimeArtifacts, { recursive: true }),
+              ]);
               prePublishConfig = await files.file('release-runtime-custody.json', JSON.stringify({ ...config,
-                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') } },
+                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: runtimeInventory, artifactRoot: runtimeArtifacts } },
               }));
 
               // Run the commands from the exported manifest in a disposable linked worktree.
@@ -4708,6 +4718,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.partialDeepStrictEqual(receipt, { action: claims.action, evidenceDigest: claims.evidenceDigest,
                 attemptId: claims.attemptId, from: 'leased', to: 'cancelled' });
               assert.deepEqual(await releaseRuntime(), receipt);
+              assert.deepEqual((await query('SELECT receipt FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rows,
+                [{ receipt }]);
+              assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
               assert.partialDeepStrictEqual(await runCard(), { status: 'signature_required', approvalId });
               const { rows: [oldGoal] } = await query('SELECT admission_open,workflow_phase FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2',

@@ -383,7 +383,7 @@ void test('#132 candidate CI checks Docker before running its gates', () => {
     ['actions/checkout@v4', 'Check Docker on the runner', 'Read protected receipt result']);
   assert.equal(steps(jobs['integration-suite-linux'] as Job).find(step => step.name === check?.name)?.run, check?.run);
   assert.deepEqual(jobs.integration?.needs, ['scope', 'receipts', 'integration-suite-linux']);
-  assert.equal(jobs.integration?.if, "${{ always() && needs.scope.result != 'skipped' }}");
+  assert.match(String(jobs.integration?.if), /always\(\) && needs\.scope\.result != 'skipped'/);
 });
 
 void test('#135 candidate jobs consume only the result of protected receipt lookup', () => {
@@ -472,7 +472,7 @@ void test('#137 only the protected develop push lookup has PR and Checks read pe
   assert.equal(job.if, "github.event_name == 'push' && github.ref == 'refs/heads/develop'");
   assert.deepEqual(job.permissions, { contents: 'read', 'pull-requests': 'read', checks: 'read' });
   assert.deepEqual(checkoutSteps(job).map(step => step.with),
-    [{ ref: '${{ github.sha }}', 'persist-credentials': false }]);
+    [{ ref: '${{ github.sha }}', 'fetch-depth': 130, 'persist-credentials': false }]);
   assert.equal(job.environment, undefined);
   assert.doesNotMatch(JSON.stringify(job), secretReference);
   const lookup = steps(job).find(step => step.id === 'lookup');

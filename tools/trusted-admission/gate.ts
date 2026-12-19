@@ -4,9 +4,11 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { digest, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unknownEvidence as unknown } from './contract.ts';
-import type { GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
+import { requirePostgresACases } from '../postgres-a-baseline.ts';
+import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unitExpectation, unknownEvidence as unknown } from './contract.ts';
+import type { FailureReceipt, GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
+import { encodedStderrLimit, formatGuestFailure } from './diagnostics.ts';
 import { fetchObjects, git } from './github.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, observePilotSlot, pilotCasesForGate, protectedPilotCases } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
@@ -14,6 +16,7 @@ import { requireObservation } from './verify.ts';
 type Gate = Policy['roster'][number];
 type Observation = ResultManifest['proofs'][number]['observation'];
 const maxTap = 8 * 1024 * 1024;
+const guestStderrFile = 'gate-stderr';
 
 export function parseGuestFailure(status: string) {
   const match = /^admission-v1 ([0-9a-f]{40}|unknown) fail:([a-z]+):([1-9][0-9]{0,2})\r?\n$/.exec(status);
@@ -133,8 +136,63 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   };
 }
 
-export function observeSuite(gate: Gate, tap: string): Observation {
-  if (gate.kind === 'check') return { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true };
+function observeUnitTap(lines: string[], conditionalCases: readonly string[]) {
+  const counts = { pass: 0, fail: 0, skipped: 0, todo: 0, suites: 0 };
+  const scopes = [{ records: 0, planned: false }];
+  const conditional = new Map<string, boolean>();
+  const invalid = 'V2 unit TAP case records do not match their plan';
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    const plan = /^((?: {4})*)1\.\.(\d+)$/.exec(line);
+    const record = /^((?: {4})*)(ok|not ok) ([1-9]\d*) - (.+)$/.exec(line);
+    if (!plan && !record) {
+      if (/^\s*(?:Bail out!|(?:ok|not ok)(?:\s|$)|1\.\.)/i.test(line)) throw new Error(invalid);
+      continue;
+    }
+    const indent = (plan ?? record)?.[1] ?? '';
+    const depth = indent.length / 4;
+    if (depth === scopes.length && !scopes.at(-1)?.planned) scopes.push({ records: 0, planned: false });
+    const scope = scopes[depth];
+    if (!scope || scope.planned) throw new Error(invalid);
+    // Node closes a nested plan immediately before emitting its parent result.
+    if (depth < scopes.length - 1) {
+      if (!record || depth !== scopes.length - 2 || !scopes.at(-1)?.planned) throw new Error(invalid);
+      scopes.pop();
+    }
+    if (plan) {
+      if (Number(plan[2]) !== scope.records) throw new Error(invalid);
+      scope.planned = true;
+      continue;
+    }
+    if (!record || Number(record[3]) !== ++scope.records) throw new Error(invalid);
+    const label = record[4] ?? '';
+    // Only try the first character of each whitespace run.
+    const directive = /(?<![ \t])[ \t]+#[ \t]*(SKIP|TODO)(?:[ \t]|$)/i.exec(label);
+    const outcome = directive?.[1]?.toUpperCase() === 'TODO' ? 'todo'
+      : directive ? 'skipped' : record[2] === 'ok' ? 'pass' : 'fail';
+    const name = label.slice(0, directive?.index ?? label.length).replaceAll('\\#', '#');
+    const diagnosticIndent = indent + '  ';
+    let suite = false;
+    if (lines[index + 1] === diagnosticIndent + '---') {
+      const yamlEnd = diagnosticIndent + '...';
+      while (++index < lines.length && lines[index] !== yamlEnd) {
+        if (lines[index] === diagnosticIndent + "type: 'suite'") suite = true;
+      }
+      if (index === lines.length) throw new Error(invalid);
+    }
+    if (suite && outcome === 'fail') throw new Error('V2 unit TAP has a failed suite');
+    // Suite results occupy plan positions but do not contribute to Node's test totals.
+    counts[suite ? 'suites' : outcome]++;
+    if (depth === 0 && conditionalCases.includes(name)) {
+      conditional.set(name, !conditional.has(name) && !suite && outcome === 'pass');
+    }
+  }
+  if (scopes.length !== 1 || !scopes[0]?.planned) throw new Error(invalid);
+  return { ...counts, conditionalPassed: [...conditional.values()].filter(Boolean).length };
+}
+
+export function observeSuite(gate: Gate, tap: string, command = gate.script): Observation {
+  if (gate.kind === 'check') return { kind: 'check', script: command, checkPassed: true, buildPassed: true };
   const pilotCases = pilotCasesForGate(gate);
   if (pilotCases) {
     return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
@@ -148,6 +206,22 @@ export function observeSuite(gate: Gate, tap: string): Observation {
     });
     return z.number().int().nonnegative().parse(matches.length === 1 ? matches[0] : undefined);
   };
+  const unit = unitExpectation(gate);
+  if (unit) {
+    const tests = summary('tests');
+    const passed = summary('pass');
+    const failed = summary('fail');
+    const skipped = summary('skipped');
+    const todo = summary('todo');
+    const records = observeUnitTap(lines, unit.conditionalCases);
+    if (summary('cancelled') !== 0 || tests !== passed + failed + skipped + todo ||
+        passed !== records.pass || failed !== records.fail || skipped !== records.skipped ||
+        todo !== records.todo || summary('suites') !== records.suites) {
+      throw new Error('V2 unit TAP has cancellations or an inconsistent summary');
+    }
+    return { kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+      suiteCount: 0, suitePassed: false, tests, directPassed: passed, failed, skipped, todo, conditionalPassed: records.conditionalPassed };
+  }
   const unescape = (entry: string) => entry.replaceAll('\\#', '#');
   let suiteCount = 0;
   let suitePassed = false;
@@ -201,18 +275,22 @@ export function observeSuite(gate: Gate, tap: string): Observation {
     ...(gate.requiredCases && { requiredCases: gate.requiredCases.filter(label => requiredCases.get(label) === 1) }) };
 }
 
-export function guestResult(head: string, gate: Gate, status: string, tap: string,
-  options?: { requireG5Measurements: boolean }): Observation {
-  const measurements = options?.requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
+function requireGuestSuccess(head: string, status: string, requireG5Measurements?: boolean) {
+  const measurements = requireG5Measurements ? ' g5-fixture=ok g5-residue=ok' : '';
   const receipt = `admission-v1 ${head} 0${measurements}`;
   if (status !== receipt + '\n' && status !== receipt + '\r\n') {
-    if (options?.requireG5Measurements) {
+    if (requireG5Measurements) {
       throw new Error('Guest supervisor did not confirm G5 fixture and residue at the requested SHA');
     }
     throw new Error('Guest supervisor did not confirm successful execution at the requested SHA');
   }
-  const observation = observeSuite(gate, tap);
-  requireObservation(observation, gate);
+}
+
+export function guestResult(head: string, gate: Gate, status: string, tap: string,
+  options?: { requireG5Measurements?: boolean; command?: string }): Observation {
+  requireGuestSuccess(head, status, options?.requireG5Measurements);
+  const observation = observeSuite(gate, tap, options?.command);
+  requireObservation(observation, gate, options?.command);
   return observation;
 }
 
@@ -253,6 +331,7 @@ export function captureGuestTapBuffer(directory: string, timeout = guestTimeout,
     '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
     '-drive', 'file=guest.qcow2,if=virtio,format=qcow2', '-cdrom', 'seed.iso',
     '-serial', 'null', '-serial', 'file:status', '-serial', 'stdio',
+    '-serial', `file:${guestStderrFile}`,
   ], options);
   const qemuElapsedMs = Math.floor(performance.now() - started);
   const exitStatus = Number.isInteger(result.status) ? result.status : null;
@@ -310,6 +389,26 @@ export const systemHost: GuestHost = {
   boot: captureGuestTapBuffer,
 };
 
+function reportDownloadFailure(error: unknown) {
+  const { status, stdout, code } = (error ?? {}) as { status?: unknown; stdout?: unknown; code?: unknown };
+  const curlExit = typeof status === 'number' && Number.isInteger(status) ? status : unknown;
+  const outcome = curlExit === 28 ? 'timeout' : code === 'ETIMEDOUT' ? 'host-timeout' :
+    curlExit === unknown ? 'process-error' : 'nonzero-exit';
+  const metrics = Buffer.isBuffer(stdout) && stdout.length <= 128 ? stdout.toString() : '';
+  const [, http = unknown, seconds = unknown, bytes = unknown] = /^(\d{3}) (\d{1,9}(?:\.\d{1,9})?) (\d{1,16})\r?\n$/.exec(metrics) ?? [];
+  console.error(`Admission image download: outcome=${outcome} curlExit=${curlExit} httpStatus=${http} timeSeconds=${seconds} bytesReceived=${bytes}`);
+}
+
+function readGuestStderr(directory: string) {
+  try {
+    const encoded = boundedText(join(directory, guestStderrFile), encodedStderrLimit).replace(/[\r\n]/g, '');
+    if (encoded.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return Buffer.from(encoded, 'base64');
+  } catch {
+    // Missing or oversized diagnostics cannot affect the slot's result.
+  }
+  return undefined;
+}
+
 // Shared by per-PR admission and the image smoke: download, verify and boot one pinned image.
 export function runGuest(image: GuestImage, input: GuestInput, host: GuestHost = systemHost) {
   const { status, tap } = runGuestCapture(image, input, host);
@@ -335,7 +434,7 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
     try { return host.run(tool, args, { cwd: directory, timeout }); }
     finally { hostLeft -= Math.max(0, now() - commandStarted); }
   };
-  let result: { status: string; tap: ReturnType<GuestHost['boot']> };
+  let result: { status: string; tap: ReturnType<GuestHost['boot']>; stderr?: Buffer | undefined };
   try {
     const seed = join(directory, 'seed');
     mkdirSync(seed);
@@ -345,13 +444,20 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
     if (input.g5FixtureImage) writeFileSync(join(seed, 'g5-fixture-image'), `${input.g5FixtureImage}\n`);
     if (input.telegramProcessTrace) writeFileSync(join(seed, 'telegram-process-trace'), '');
     copyFileSync(new URL('./guest.sh', import.meta.url), join(seed, 'guest.sh'));
+    copyFileSync(new URL('./guest-stderr.ts', import.meta.url), join(seed, 'guest-stderr.ts'));
     // Only the seed is attached. No host filesystem, command files, socket, credentials or NIC.
     runHost('xorriso', ['-as', 'mkisofs', '-quiet', '-r', '-J', '-V', 'ADMISSION', '-o', 'seed.iso', seed]);
     const download = ['--fail', '--silent', '--show-error', '--proto', '=https', '--max-filesize', '4294967296',
-      '--max-time', String(downloadMaxTime), '--output', 'guest.qcow2', '--url', image.url];
+      '--max-time', String(downloadMaxTime), '--write-out', '%{http_code} %{time_total} %{size_download}\n',
+      '--output', 'guest.qcow2', '--url', image.url];
     // Self-acceptance links a local image. Per-PR admission downloads it under a separate timeout.
-    if (shared) runHost('curl', download);
-    else host.run('curl', download, { cwd: directory, timeout: downloadTimeout });
+    try {
+      if (shared) runHost('curl', download);
+      else host.run('curl', download, { cwd: directory, timeout: downloadTimeout });
+    } catch (error) {
+      reportDownloadFailure(error);
+      throw error;
+    }
     if (runHost('sha256sum', ['guest.qcow2']).toString().split(/\s/, 1)[0] !== image.sha256) {
       throw new Error('Admission guest image digest mismatch');
     }
@@ -370,7 +476,10 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
       if (qemuBudget) qemuBudget.remainingMs -= bootMs;
     }
     if (qemuBudget && qemuBudget.remainingMs < 0) throw new Error('Admission guest QEMU deadline exceeded');
-    result = { status: boundedText(join(directory, 'status'), 512), tap };
+    const status = boundedText(join(directory, 'status'), 512);
+    result = { status, tap };
+    const failure = parseGuestFailure(status);
+    if (failure?.head === input.head && failure.step === 'gate') result.stderr = readGuestStderr(directory);
   } finally {
     rmSync(directory, { recursive: true, force: true });
     if (shared) shared.remainingMs -= Math.max(0, now() - started - bootMs);
@@ -398,7 +507,7 @@ function readGuest(request: RequestManifest, gate: Gate) {
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
   const { head, pack } = preparePack(request, needsCallerReissueBase(gate.script) ? callerReissueBaseSha : undefined);
-  return { head, ...runGuestCapture(image, { head, pack, script: gate.script }) };
+  return { head, ...runGuestCapture(image, { head, pack, script: gateCommand(gate, request.roster) }) };
 }
 
 function reportPilotDurations(gate: Gate, tap: string) {
@@ -413,22 +522,45 @@ function reportPilotDurations(gate: Gate, tap: string) {
   }
 }
 
-function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest) {
-  const { head, status, tap } = read(request, gate);
+function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest): { measuredSha: string } &
+  ({ observation: Observation; diagnostic?: never } | { diagnostic: FailureReceipt['diagnostic']; observation?: never }) {
+  const { head, status, tap, stderr } = read(request, gate);
   const failure = parseGuestFailure(status);
   if (head !== request.binding.candidateSha) throw new Error('Gate measured a different PR head');
   const tapBytes = Buffer.isBuffer(tap) ? tap.length : Buffer.byteLength(tap);
   const text = tap.toString();
   if (failure?.head === head) {
     const { step, exit } = failure;
-    if (step === 'gate') reportPilotDurations(gate, text);
+    if (step === 'gate') {
+      console.error(formatGuestFailure(gate.slot, exit, text, stderr));
+      reportPilotDurations(gate, text);
+    }
     const details: ReturnType<typeof tapFailure> = step === 'gate' && gate.kind === 'tap' ? tapFailure(gate, text, tapBytes) : {
       ordinal: unknown, name: unknown, failureType: unknown, pass: unknown, fail: unknown, skip: unknown, tapBytes: unknown,
     };
     const diagnostic: GuestFailure['diagnostic'] = { slot: gate.slot, step, exit, ...details };
     return { measuredSha: head, diagnostic };
   }
-  const observation = guestResult(head, gate, status, text);
+  requireGuestSuccess(head, status);
+  const command = gateCommand(gate, request.roster);
+  let observation: Observation | undefined;
+  try {
+    observation = observeSuite(gate, text, command);
+    requireObservation(observation, gate, command);
+  } catch {
+    const counts = observation?.kind === 'tap' && observation.conditionalPassed !== undefined ? {
+      directPassed: observation.directPassed, skipped: observation.skipped,
+      conditionalPassed: observation.conditionalPassed, failed: observation.failed, todo: observation.todo,
+    } : undefined;
+    return { measuredSha: head, diagnostic: { slot: gate.slot, kind: 'host-rejection',
+      reason: observation ? 'observation' : 'tap', ...(counts && { counts }) } };
+  }
+  try {
+    requirePostgresACases(gate.slot, text, true);
+  } catch {
+    // Baseline diagnostics can include untrusted TAP labels.
+    return { measuredSha: head, diagnostic: { slot: gate.slot, kind: 'host-rejection', reason: 'postgres-case-multiset' } };
+  }
   reportPilotDurations(gate, text);
   return { measuredSha: head, observation };
 }
@@ -446,6 +578,11 @@ export function runGate(destinationArg: string | undefined, input = gateInput, r
         const { executor, requestArtifact, nonce, checkRunId } = record;
         writeGateFailure(destination, { schemaVersion, executor, requestArtifact, nonce, checkRunId,
           measuredSha: result.measuredSha, diagnostic: result.diagnostic });
+        if ('kind' in result.diagnostic) {
+          const message = result.diagnostic.reason === 'postgres-case-multiset'
+            ? 'PostgreSQL A TAP case multiset differs from the guest baseline' : 'Host rejected guest observation';
+          throw new Error(`${message} ${JSON.stringify(result.diagnostic)}`);
+        }
         const { step, exit } = result.diagnostic;
         const details = step === 'gate' && gate.kind === 'tap' ? ` ${JSON.stringify(result.diagnostic)}` : '';
         throw new Error(`slot=${slot} step=${step} exit=${exit}${details}`);

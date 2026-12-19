@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { integrationShards, v2UnitShard, v2UnitShards, v2Shards } from '../../tools/ci-shards.ts';
 import { findCiReceipt } from '../../tools/find-ci-receipt.ts';
-import { failureReceiptSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { failureReceiptSchema, gateCommand, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { Context, Evidence, RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
-import { guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueSlot, dispatchPlannerSlot, pilotNamesFor, pilotReportsFor, pilotSlots, pilotTap, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { guestResult, observeSuite } from '../../tools/trusted-admission/gate.ts';
+import { critiqueASlot, critiqueBSlot, dispatchPlannerSlot, pilotNamesFor, pilotReportsFor, pilotSlots, pilotTap, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
 import { verifyReceipt } from '../../tools/trusted-admission/verify.ts';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -51,20 +52,29 @@ function fixture(scope: Context['binding']['scope'] = 'full', policy = policySch
   const executorAttempt = { runId: executor.runId, attempt: executor.attempt };
   const result: ResultManifest = {
     schemaVersion, controllerArtifact: requestPayload.artifact, nonce: request.nonce, executor: executorAttempt,
-    proofs: roster.map((gate, index) => ({
-      ...executorAttempt, slot: gate.slot, jobId: 1000 + index, gateStep: 4, gateVersion: policy.gateVersion,
-      inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
-      executed: true, exitCode: 0, gateConclusion: 'success',
-      observation: gate.kind === 'check' ? { kind: 'check', script: gate.script, checkPassed: true, buildPassed: true } :
-        pilotNamesFor(gate.slot)
-          ? guestResult(binding.candidateSha, gate, `admission-v1 ${binding.candidateSha} 0\n`, pilotTap(pilotNamesFor(gate.slot)))
-          : {
-          kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum, suiteCount: 1, suitePassed: true,
-          tests: gate.minimum + 2, directPassed: gate.minimum, failed: 0, skipped: 0, todo: 0,
-          ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
-          ...(gate.requiredCases && { requiredCases: gate.requiredCases }),
-        },
-    })),
+    proofs: roster.map((gate, index) => {
+      const unit = v2UnitShard(gate.slot);
+      const pilot = pilotNamesFor(gate.slot);
+      const tap = unit && gate.kind === 'tap'
+        ? unitTap({ ...unit, skipped: gate.skipped ?? unit.skipped, conditionalCases: gate.conditionalCases ?? unit.conditionalCases })
+        : pilot ? pilotTap(pilot) : undefined;
+      return {
+        ...executorAttempt, slot: gate.slot, jobId: 1000 + index, gateStep: 4, gateVersion: policy.gateVersion,
+        inputDigest: requestPayload.artifact.contentDigest, measuredSha: binding.candidateSha,
+        executed: true, exitCode: 0, gateConclusion: 'success',
+        observation: gate.kind === 'check' ? { kind: 'check', script: gateCommand(gate, roster), checkPassed: true, buildPassed: true } :
+          tap !== undefined
+            ? guestResult(binding.candidateSha, gate, `admission-v1 ${binding.candidateSha} 0\n`, tap)
+            : {
+              kind: 'tap', script: gate.script, title: gate.title, minimum: gate.minimum,
+              suiteCount: 1, suitePassed: true,
+              tests: gate.minimum + 2, directPassed: gate.minimum,
+              failed: 0, skipped: 0, todo: 0,
+              ...(gate.requiredCase ? { requiredCase: gate.requiredCase } : {}),
+              ...(gate.requiredCases && { requiredCases: gate.requiredCases }),
+            },
+      };
+    }),
   };
   const successfulRun = { repositoryId: binding.repositoryId, status: 'completed', conclusion: 'success' };
   const jobs = result.proofs.map(proof => ({
@@ -106,7 +116,7 @@ function retainEvidenceJobs(f: Fixture, slots: readonly string[]) {
 
 async function legacyLookup(f: Fixture, shard?: string): Promise<number | null> {
   const candidate = f.context.binding.candidateSha;
-  const gate = integrationShards.find(entry => entry.name === shard)?.gate ?? 'Verify and build V2';
+  const gate = [...v2Shards, ...integrationShards].find(entry => entry.name === shard)?.gate ?? 'Verify and build V2';
   // The fixture only projects display labels to the old API contract. Numeric
   // job/step bindings, checkout measurement and wrapper results are unavailable there.
   const mockFetch: typeof fetch = input => {
@@ -211,13 +221,15 @@ void test('C4 binds the current PR target/base, candidate, policy, roster and bo
 
 void test('TA1-F-01 reviewed policy matches the integration shard registry', () => {
   const gates = fixture().context.policy.roster.filter(gate => gate.kind === 'tap');
-  assert.deepEqual(gates.map(({ slot }) => slot), integrationShards.map(({ name }) => name));
-  for (const shard of integrationShards) {
+  const shards = [...v2UnitShards, ...integrationShards];
+  assert.deepEqual(gates.map(({ slot }) => slot), shards.map(({ name }) => name));
+  for (const shard of shards) {
     if (shard.kind === 'launcher') continue;
     const { pilotCases, ...gate } = gates.find(({ slot }) => slot === shard.name)!;
     assert.deepEqual(pilotCases?.toSorted(), pilotNamesFor(shard.name)?.toSorted());
     assert.deepEqual(gate, {
       slot: shard.name, kind: 'tap', script: shard.script, title: shard.title, minimum: shard.minimum,
+      ...(shard.kind === 'unit' ? { skipped: shard.skipped, conditionalCases: shard.conditionalCases } : {}),
       ...('requiredCase' in shard ? { requiredCase: shard.requiredCase } : {}),
       ...('requiredCases' in shard ? { requiredCases: shard.requiredCases } : {}),
     });
@@ -225,10 +237,11 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
 });
 
 void test('TA1-F-01 rejects a full run missing a PostgreSQL, Brain, lifecycle or pilot slot', t => {
-  for (const missing of ['integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-temporal-brain',
+  for (const missing of ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-temporal-brain',
     'integration-temporal-lifecycle', ...pilotSlots]) {
     const f = fixture();
-    const successfulSlots = ['v2', ...integrationShards.filter(({ name }) => name !== missing).map(({ name }) => name)];
+    const successfulSlots = f.request.roster.filter(({ slot }) => slot !== missing).map(({ slot }) => slot);
     retainEvidenceJobs(f, successfulSlots);
     assert.deepEqual(f.result.proofs.map(({ slot }) => slot), successfulSlots);
     t.diagnostic(`missingSlot=${missing}`);
@@ -309,7 +322,7 @@ void test('M1 pagination verifies all pages and rejects missing final pages or d
 
 void test('M2 rejects a successful display step without the policy minimum', async t => {
   const f = fixture();
-  const observation = f.result.proofs[1]?.observation;
+  const observation = f.result.proofs.find(proof => proof.slot === 'integration-postgres-a')?.observation;
   assert.ok(observation?.kind === 'tap');
   observation.directPassed = 41;
   f.repackResult();
@@ -325,6 +338,13 @@ void test('M2 requires the assigned job and step, actual execution, correct suit
     f => { f.result.proofs[1]!.executed = false; },
     f => { f.result.proofs[1]!.exitCode = 1; },
     f => { f.result.proofs[1]!.gateConclusion = 'skipped'; },
+    f => {
+      const unit = v2UnitShards[1];
+      const gate = f.request.roster.find(gate => gate.slot === unit.name);
+      const proof = f.result.proofs.find(proof => proof.slot === unit.name);
+      assert.ok(gate && proof);
+      proof.observation = observeSuite(gate, unitTap(unit, 0));
+    },
     f => {
       const observation = f.result.proofs[1]?.observation;
       assert.ok(observation?.kind === 'tap');
@@ -345,7 +365,7 @@ void test('M2 requires the assigned job and step, actual execution, correct suit
     const f = fixture();
     change(f);
     f.repackResult();
-    assert.throws(() => verifyReceipt(f.context, f.evidence), /execution proof|gate|suite observation|build/i);
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /execution proof|gate|observation|build/i);
   }
 });
 
@@ -353,19 +373,32 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const f = fixture();
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
-    'v2', 'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
+    'v2', 'integration-v2-unit-a', 'integration-v2-unit-b', 'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
-  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, 15);
-  for (const [scope, expected] of [['v2', ['v2']], ['none', []]] as const) {
+  assert.equal(new Set(verifiedJobs.map(({ jobId }) => jobId)).size, verifiedJobs.length);
+  for (const [scope, expected] of [['v2', ['v2', 'integration-v2-unit-a', 'integration-v2-unit-b']], ['none', []]] as const) {
     const reduced = fixture(scope);
     assert.deepEqual(verifyReceipt(reduced.context, reduced.evidence).verifiedJobs.map(({ slot }) => slot), expected);
   }
+
+  const [unit] = v2UnitShards;
+  const policy = policySchema.parse({ ...f.context.policy, roster: f.context.policy.roster.map(gate =>
+    gate.slot === unit.name ? { ...gate, skipped: 50, conditionalCases: [] } : gate) });
+  const changed = fixture('v2', policy);
+  assert.equal(verifyReceipt(changed.context, changed.evidence).verifiedJobs.length, 3);
+  const gate = changed.request.roster.find(entry => entry.slot === unit.name)!;
+  const proof = changed.result.proofs.find(entry => entry.slot === unit.name)!;
+  proof.observation = observeSuite(gate, unitTap(unit));
+  changed.repackResult();
+  assert.throws(() => verifyReceipt(changed.context, changed.evidence), /skipped/);
 });
 
-for (const slot of ['integration-postgres-a', dispatchPlannerSlot, transitionCloseSlot]) {
+for (const slot of ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication-reconcile',
+  dispatchPlannerSlot, transitionCloseSlot]) {
   void test(`#426 verifyReceipt requires the exact roster minimum for ${slot}`, () => {
     const f = fixture();
     const gate = f.request.roster.find(entry => entry.slot === slot);
@@ -435,7 +468,7 @@ void test('#405 verifyReceipt enforces slot-specific Temporal observations', () 
     ['integration-temporal-lifecycle', (observation: { directPassed: number }) => { observation.directPassed = 38; }],
     [dispatchPlannerSlot, (observation: { directPassed: number }) => { observation.directPassed = 12; }],
     [transitionCloseSlot, (observation: { directPassed: number }) => { observation.directPassed = 11; }],
-    [critiqueSlot, (observation: { directPassed: number }) => { observation.directPassed = 19; }],
+    [critiqueASlot, (observation: { directPassed: number }) => { observation.directPassed = 11; }],
     ...pilotSlots.map(slot => [slot, (observation: { suiteCount: number }) => { observation.suiteCount = 1; }] as const),
   ] as const) {
     const f = fixture();
@@ -522,4 +555,46 @@ void test('#320 a bound guest failure receipt cannot substitute for a success ma
   const text = JSON.stringify(failure);
   f.evidence.result = { text, artifact: { ...f.evidence.result.artifact, contentDigest: hash(text) } };
   assert.throws(() => verifyReceipt(f.context, f.evidence), /proofs/);
+});
+
+void test('#489 V2-only receipts reject absent, duplicated and legacy proofs', () => {
+  const full = fixture('v2');
+  assert.equal(verifyReceipt(full.context, full.evidence).verifiedJobs.length, 3);
+  for (const change of [
+    (result: ResultManifest) => { result.proofs.pop(); },
+    (result: ResultManifest) => { result.proofs[2] = result.proofs[1]!; },
+    (result: ResultManifest) => { result.proofs[0]!.observation.script = 'check'; },
+  ]) {
+    const f = fixture('v2');
+    change(f.result);
+    f.repackResult();
+    assert.throws(() => verifyReceipt(f.context, f.evidence), /proof count|observation differs/i);
+  }
+});
+
+void test('#489 CI receipt reuse binds the V2 shard, candidate SHA, attempt and successful gate', async () => {
+  const candidate = sha('3');
+  for (const shard of v2Shards) {
+    const gate = { name: `${shard.gate} (${candidate})`, conclusion: 'success' };
+    const job = { name: String(shard.name), run_attempt: 2, conclusion: 'success', steps: [gate] };
+    const lookup = (jobs: (typeof job)[], head = candidate) =>
+      findCiReceipt('https://api.example.invalid', 'example/repo', 'fixture', candidate, input => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (url.pathname.endsWith('/runs')) {
+          return Promise.resolve(Response.json({ workflow_runs: [{
+            id: 200, run_attempt: 2, path: '.github/workflows/ci.yml', head_sha: head,
+            status: 'completed', conclusion: 'success',
+          }] }));
+        }
+        assert.match(url.pathname, /\/attempts\/2\/jobs$/);
+        return Promise.resolve(Response.json({ jobs }));
+      }, shard.name);
+    assert.equal(await lookup([job]), 200);
+    assert.equal(await lookup([job, job]), null);
+    assert.equal(await lookup([job], sha('4')), null);
+    assert.equal(await lookup([{ ...job, run_attempt: 1 }]), null);
+    assert.equal(await lookup([{ ...job, steps: [{ ...gate, conclusion: 'skipped' }] }]), null);
+    assert.equal(await lookup([{ ...job, name: 'v2', steps: [{ ...gate, name: `Verify and build V2 (${candidate})` }] }]), null);
+    assert.equal(await lookup([{ ...job, steps: [{ ...gate, name: `${shard.gate} (${sha('4')})` }] }]), null);
+  }
 });

@@ -6,18 +6,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { critiqueNames, critiqueSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
-  historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotSlots, transitionCloseNames,
+import { critiqueANames, critiqueASlot, critiqueBNames, critiqueBSlot, dispatchPlannerOnlyNames, dispatchPlannerSlot, historicalDispatchPlannerGate,
+  historicalDispatchPlannerNames, historicalTransitionCloseGate, legacyDispatchPlannerOnlyNames, pilotSlots, transitionCloseNames,
   transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
+import { v2UnitShard, v2UnitShards, verificationShard } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
-const guestSlots = ['integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'];
+const guestSlots = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+  'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
+  'integration-launcher', 'integration-g5-stop'];
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
-function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
+function guestLikeFixture(t: TestContext, beforePlannerCutover = false, splitV2 = false) {
   const bin = mkdtempSync(join(tmpdir(), 'guest-like-test-'));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   // The v2 slot runs this test against a read-only, root-owned repository.
@@ -28,13 +32,14 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
     'tools/trusted-admission/guest-image/inputs.lock.json']) {
     copyFileSync(join(repository, path), join(fixture, path));
   }
-  if (beforePlannerCutover) {
+  if (!splitV2 || beforePlannerCutover) {
     const file = join(fixture, 'tools/trusted-admission/policy.json');
     const policy = policySchema.parse(JSON.parse(readFileSync(file, 'utf8')));
-    const historicalGates = [historicalDispatchPlannerGate, historicalTransitionCloseGate];
-    writeFileSync(file, JSON.stringify({ ...policy, roster: policy.roster.map(
+    const historicalGates = beforePlannerCutover ? [historicalDispatchPlannerGate, historicalTransitionCloseGate] : [];
+    const roster = policy.roster.filter(gate => splitV2 || !v2UnitShard(gate.slot)).map(
       gate => historicalGates.find(historical => historical.slot === gate.slot) ?? gate,
-    ) }));
+    );
+    writeFileSync(file, JSON.stringify({ ...policy, roster }));
   }
   execFileSync('git', ['add', '.'], { cwd: fixture });
   const tree = execFileSync('git', ['write-tree'], { cwd: fixture, encoding: 'utf8' }).trim();
@@ -51,7 +56,13 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false) {
   mkdirSync(temp);
   mkdirSync(probe);
   const executable = (path: string, script: string) => writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  executable(join(bin, 'npm'), 'test "$*" = "--ignore-scripts run --silent check" && printf "check invoked\\n"');
+  executable(join(bin, 'npm'), [
+    'case "$4" in',
+    'check|check:verify) printf "check invoked\\n" ;;',
+    ...v2UnitShards.map(shard => `${shard.script}) cat <<'UNIT_TAP'\n${unitTap(shard, 0)}UNIT_TAP\n;;`),
+    '*) exit 1 ;;',
+    'esac',
+  ].join('\n'));
   executable(join(bin, 'node'), 'exec "' + process.execPath + '" "$@"');
   executable(join(bin, 'chmod'), 'if [ "$GUEST_TEST_TAP" = shim ]; then shift; /bin/chmod 0600 "$@"; else /bin/chmod "$@"; fi');
   executable(join(probe, 'readlink'), 'test "$1" = /proc/self/ns/net && printf "net:[1234]\\n"');
@@ -156,7 +167,8 @@ if (args[0] === 'exec' && args[2] === 'sh' && args.at(-1).includes('/sys/class/n
   shell(args.slice(3), { PATH: join(bin, 'probe') + ':' + process.env.PATH });
 }
 const script = args.at(-1);
-if (args[0] === 'run' && script === 'check') {
+if (args[0] === 'run' && (script === 'check' || script === 'check:verify' || script.startsWith('test:v2:'))) {
+  if (!args.includes('--network=none')) process.exit(42);
   console.log('run argv ' + JSON.stringify(args));
   const command = args.indexOf('sh', args.indexOf('-i'));
   if (command === -1) console.log('check invoked');
@@ -185,9 +197,10 @@ if (args[0] === 'run' && gate) {
     [historicalDispatchPlannerGate.script]: historicalDispatchPlannerNames,
     'test:temporal-pilot-planner-only:it': dispatchPlannerOnlyNames,
     'test:temporal-pilot-transition-close:it': transitionCloseNames,
-    'test:temporal-pilot-critique:it': critiqueNames,
+    'test:temporal-pilot-critique-a:it': critiqueANames,
+    'test:temporal-pilot-critique-b:it': critiqueBNames,
   })}[script];
-  if (gate.slot === '${critiqueSlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
+  if (gate.slot === '${critiqueASlot}' && process.env.GUEST_TEST_TAP === 'extra-case') protectedNames.push('new critique case');
   const source = 'const {test} = require("node:test");' + (protectedNames
     ? protectedNames.map(name => 'test(' + JSON.stringify(name) + ', () => {});').join('')
     : 'test(' + JSON.stringify(gate.title) + ', async t => {' + cases + '});');
@@ -268,7 +281,7 @@ if (g5) {
 }
 assert.equal(existsSync('seed/telegram-process-trace'), script === 'test:it:a');
 const postgresA = gate.slot === 'integration-postgres-a';
-if (postgresA && scenario === 'disk-changed') {
+if (gate.slot === 'integration-postgres-a-entry' && scenario === 'disk-changed') {
   chmodSync('guest.qcow2', 0o600);
   writeFileSync('guest.qcow2', 'changed between boots');
   chmodSync('guest.qcow2', 0o400);
@@ -351,7 +364,7 @@ void test('#454 Guest-like blocks the legacy caller case when its pinned base is
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-m', 'Include the legacy caller case'], { cwd: candidate });
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
-  const result = run('full', '', '', critiqueSlot, candidate, head);
+  const result = run('full', '', '', critiqueBSlot, candidate, head);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /BLOCKED: preparation failed.*046e8b4b23d93e7529cef0b09687e3b91e30aa96/u);
 });
@@ -364,16 +377,16 @@ void test('#426 Guest-like grades recovery and pilot TAP against the candidate i
   const policy = policySchema.parse(JSON.parse(readFileSync(policyFile, 'utf8')));
   const recoverySlot = 'integration-postgres-b-recovery';
   for (const gate of policy.roster) {
-    if (gate.kind !== 'tap' || (gate.slot !== recoverySlot && gate.slot !== critiqueSlot)) continue;
+    if (gate.kind !== 'tap' || (gate.slot !== recoverySlot && gate.slot !== critiqueASlot)) continue;
     gate.minimum++;
     gate.script = 'untrusted-command';
-    if (gate.slot === critiqueSlot) gate.pilotCases?.push('new critique case');
+    if (gate.slot === critiqueASlot) gate.pilotCases?.push('new critique case');
   }
   writeFileSync(policyFile, JSON.stringify(policy));
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-am', 'Raise TAP expectations'], { cwd: candidate });
   const proposal = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: candidate, encoding: 'utf8' }).trim();
-  for (const slot of [recoverySlot, critiqueSlot]) await t.test(slot, () => {
+  for (const slot of [recoverySlot, critiqueASlot]) await t.test(slot, () => {
     const increased = run('extra-case', '', 'true', slot, candidate, proposal);
     assert.equal(increased.status, 0, increased.stderr);
     assert.ok(increased.stdout.includes(slot + ' PASS'));
@@ -408,7 +421,10 @@ void test('#458 guest-like runs the protected 28-case script against the planner
   execFileSync('git', ['clone', '--quiet', fixture, candidate]);
   const policyFile = 'tools/trusted-admission/policy.json';
   const policy = policySchema.parse(JSON.parse(readFileSync(join(repository, policyFile), 'utf8')));
-  const roster = policy.roster.map(gate => gate.slot === transitionCloseSlot ? historicalTransitionCloseGate : gate);
+  const roster = policy.roster.map(gate => gate.slot === transitionCloseSlot ? historicalTransitionCloseGate
+    : gate.slot === dispatchPlannerSlot ? {
+      ...gate, minimum: legacyDispatchPlannerOnlyNames.length, pilotCases: [...legacyDispatchPlannerOnlyNames],
+    } : gate);
   writeFileSync(join(candidate, policyFile), JSON.stringify({ ...policy, roster }));
   execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-am', 'Propose planner cutover'], { cwd: candidate });
@@ -425,8 +441,8 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   await t.test('a second VM exits during startup on a reused runner but each matrix leg boots once', () => {
     const shared = run('runner-reuse', '', 'true');
     assert.equal(shared.status, 1);
-    assert.match(shared.stdout, /^integration-postgres-a PASS$/m);
-    assert.match(shared.stderr, /integration-postgres-b-publication.*stderr=second QEMU exited during startup/);
+    assert.match(shared.stdout, /^integration-postgres-a-entry PASS$/m);
+    assert.match(shared.stderr, /integration-postgres-a.*stderr=second QEMU exited during startup/);
     const independent = run('runner-reuse', '', 'true', 'integration-postgres-b-publication');
     assert.equal(independent.status, 0, independent.stderr);
     assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-postgres-b-publication']);
@@ -451,20 +467,22 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.deepEqual([...full.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot), ['v2', ...daemonSlots]);
     for (const slot of guestSlots) assert.ok(!full.stdout.includes(`[${slot}] run argv`), slot);
   });
-  await t.test('guest-like runs the full fifteen-slot TA roster with six pinned offline VM callers', () => {
+  await t.test('guest-like runs the full eighteen-slot TA roster with eight pinned offline VM callers', () => {
     const result = run('full-roster', '', 'true');
     assert.equal(result.status, 0, result.stderr);
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 15);
+    assert.equal(roster.length, 18);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
     assert.deepEqual([...result.stdout.matchAll(/^\[(integration-\S+)\] # script (\S+)$/gm)]
       .map(([, slot, script]) => [slot, script]), [
+      ['integration-postgres-a-entry', 'test:it:a:entry'],
       ['integration-postgres-a', 'test:it:a'],
       ['integration-postgres-b-publication', 'test:it:b:publication'],
+      ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile'],
       ['integration-postgres-b-recovery', 'test:it:b:recovery'],
       ['integration-postgres-c', 'test:it:c'],
       ['integration-launcher', 'test:launcher:it'],
@@ -476,7 +494,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 15\/15 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 18\/18 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -496,7 +514,8 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     for (const [slot, script] of [
       [dispatchPlannerSlot, 'test:temporal-pilot-planner-only:it'],
       [transitionCloseSlot, 'test:temporal-pilot-transition-close:it'],
-      [critiqueSlot, 'test:temporal-pilot-critique:it'],
+      [critiqueASlot, 'test:temporal-pilot-critique-a:it'],
+      [critiqueBSlot, 'test:temporal-pilot-critique-b:it'],
     ] as const) {
       const result = run('full', '', '', slot);
       assert.equal(result.status, 0, result.stderr);
@@ -558,11 +577,12 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
   await t.test('changing the shared qcow2 after one boot blocks the remaining boots', () => {
     const result = run('disk-changed', '', 'true');
     assert.equal(result.status, 1, result.stderr);
-    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres-a', ...guestSlots.slice(1).map(() => 'sha256')]);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'sha256', 'boot integration-postgres-a-entry',
+      ...guestSlots.slice(1).map(() => 'sha256')]);
     assert.deepEqual([...result.stderr.matchAll(/^(\S+) BLOCKED: Admission guest image digest mismatch$/gm)]
       .map(([, slot]) => slot), guestSlots.slice(1));
     assert.deepEqual([...result.stdout.matchAll(/^(\S+) PASS$/gm)].map(([, slot]) => slot),
-      ['v2', 'integration-postgres-a', ...daemonSlots]);
+      ['v2', 'integration-postgres-a-entry', ...daemonSlots]);
     assert.deepEqual(readdirSync(temp), []);
   });
   for (const [scenario, slot, diagnostic] of [
@@ -709,4 +729,24 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       assert.doesNotMatch(result.stdout, /^\[integration-/m);
     });
   }
+});
+
+void test('#489 guest-like preflights and runs split V2 slots without the integration daemon', t => {
+  const { run, slotArgs } = guestLikeFixture(t, false, true);
+  const result = run('full', '', 'true');
+  assert.equal(result.status, 0, result.stderr);
+  const expected = new Map<string, string>([
+    ['v2', verificationShard.script],
+    ...v2UnitShards.map(({ name, script }) => [name, script] as const),
+  ]);
+  const slots = slotArgs(result.stdout).filter(({ slot }) => expected.has(slot));
+  assert.deepEqual(slots.map(({ slot, args }) => [slot, args.at(-1)]), [...expected]);
+  for (const { slot, args } of slots) {
+    assert.ok(args.includes('--network=none'), slot);
+    assert.ok(args.includes('/tmp:rw,exec,nosuid,nodev,uid=1000,gid=1000,mode=0700'), slot);
+    assert.ok(!args.some(arg => arg.includes('dst=/run/user/1000')), slot);
+    assert.ok(result.stdout.includes(`[${slot}] swc transform PASS\n`), slot);
+    assert.ok(result.stdout.includes(`\n${slot} PASS\n`), slot);
+  }
+  assert.match(result.stdout, /^guest-like 20\/20 slots PASS$/m);
 });

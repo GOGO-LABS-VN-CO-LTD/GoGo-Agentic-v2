@@ -28,6 +28,12 @@ work=$(mktemp -d /var/tmp/admission.XXXXXXXX)
 step=port
 "$runuser" -u admission -- test ! -w /dev/ttyS1
 exec 3>/dev/ttyS1
+# The optional diagnostic port writes to a host file. Restrict access before running candidate code.
+stderr_port=/dev/ttyS3
+if ! { [[ -e "$stderr_port" ]] && chmod 0600 "$stderr_port" &&
+    "$runuser" -u admission -- test ! -w "$stderr_port"; }; then
+  stderr_port=
+fi
 step=seed
 read -r head < "$seed/head"
 read -r command < "$seed/command"
@@ -35,12 +41,15 @@ read -r command < "$seed/command"
 [[ "$head" =~ ^[0-9a-f]{40}$ && "$command" =~ ^[a-z][a-z0-9:-]*$ ]] || exit 1
 status_head=$head
 
+admission_command=(
+  "$runuser" -u admission -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/admission
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null NPM_CONFIG_IGNORE_SCRIPTS=true
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$work"
+  XDG_RUNTIME_DIR=/run/user/1000 DOCKER_HOST=unix:///run/user/1000/docker.sock
+  V2_DOCKER_HOST=unix:///run/user/1000/docker.sock TESTCONTAINERS_RYUK_DISABLED=true
+)
 as_admission() {
-  "$runuser" -u admission -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/admission \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null NPM_CONFIG_IGNORE_SCRIPTS=true \
-    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$work" \
-    XDG_RUNTIME_DIR=/run/user/1000 DOCKER_HOST=unix:///run/user/1000/docker.sock \
-    V2_DOCKER_HOST=unix:///run/user/1000/docker.sock TESTCONTAINERS_RYUK_DISABLED=true "$@" 3>&-
+  "${admission_command[@]}" "$@" 3>&-
 }
 
 # Keep Git metadata and source under supervisor ownership throughout. Reject
@@ -141,7 +150,11 @@ gate_args=(npm --ignore-scripts run --silent "$command")
 if [[ "$command" == test:it:a && -f "$seed/telegram-process-trace" ]]; then
   gate_args=(V2_TELEGRAM_PROCESS_TRACE=1 "${gate_args[@]}")
 fi
-as_admission "${gate_args[@]}" >/dev/ttyS2 2>/dev/null || suite_status=$?
+if [[ -n "$stderr_port" ]]; then
+  node "$seed/guest-stderr.ts" "$stderr_port" "${admission_command[@]}" "${gate_args[@]}" >/dev/ttyS2 2>/dev/null 3>&- || suite_status=$?
+else
+  as_admission "${gate_args[@]}" >/dev/ttyS2 2>/dev/null || suite_status=$?
+fi
 if [[ -f "$seed/g5-fixture-image" ]]; then
   step=residue
   g5_clean || exit 1

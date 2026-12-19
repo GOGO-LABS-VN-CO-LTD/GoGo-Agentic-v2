@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs, { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { digest, policySchema, sha } from '../contract.ts';
+import { digest, gateCommand, policySchema, sha } from '../contract.ts';
 import type { Policy } from '../contract.ts';
 import { guestResult, parseGuestFailure, runGuest, systemHost } from '../gate.ts';
 import type { GuestHost, GuestImage, GuestInput } from '../gate.ts';
@@ -68,16 +68,17 @@ export function acceptImage(
   };
   return roster.map(gate => {
     const started = now();
+    const script = gateCommand(gate, roster);
     let tap: string | undefined;
     let status: string | undefined;
     try {
-      const result = run(image, { ...input, script: gate.script }, acceptanceHost);
+      const result = run(image, { ...input, script }, acceptanceHost);
       tap = result.tap;
       status = result.status;
-      guestResult(input.head, gate, result.status, result.tap);
-      return { slot: gate.slot, script: gate.script, passed: true, seconds: Math.round((now() - started) / 1000), tap };
+      guestResult(input.head, gate, result.status, result.tap, { command: script });
+      return { slot: gate.slot, script, passed: true, seconds: Math.round((now() - started) / 1000), tap };
     } catch (error) {
-      return { slot: gate.slot, script: gate.script, passed: false, seconds: Math.round((now() - started) / 1000),
+      return { slot: gate.slot, script, passed: false, seconds: Math.round((now() - started) / 1000),
         error: safeMessage(error), ...(status === undefined ? {} : { status: diagnosticStatus(input.head, status) }),
         ...(tap === undefined ? {} : { tap }) };
     }

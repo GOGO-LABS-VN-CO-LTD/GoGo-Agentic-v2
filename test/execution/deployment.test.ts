@@ -353,6 +353,7 @@ config.configureExecutionDeployment(deployment)
       } else {
         const mount = await stage();
         try {
+          assert.equal(mount.colimaWorktree, process.platform === 'darwin' ? true : undefined);
           assert.equal(launcher.inventory.read(turn.nonce)?.phase, 'helper_removed');
           assert.equal(launcher.inventory.read(turn.nonce)?.sourceBytes, 2);
           assert.ok(mount.mounts.some(value => value.name === 'v2-login-' + turn.nonce && !value.rw));

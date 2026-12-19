@@ -1,5 +1,5 @@
-import { contextSchema, controllerEvent, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
-  rosterDigest, selectRoster } from './contract.ts';
+import { contextSchema, gateCommand, controllerEvent, evidenceSchema, hash, requestManifestSchema, resultManifestSchema,
+  rosterDigest, selectRoster, unitExpectation } from './contract.ts';
 import { pilotCasesForGate } from './temporal-pilot.ts';
 import type { Context, Evidence, ResultManifest } from './contract.ts';
 
@@ -27,20 +27,42 @@ function artifactContent(payload: Evidence['request'], expected: AttemptId): unk
   return JSON.parse(payload.text);
 }
 
-export function requireObservation(observation: Proof['observation'], gate: Gate): void {
-  if (gate.kind !== observation.kind || gate.script !== observation.script) {
+export function requireObservation(observation: Proof['observation'], gate: Gate, command = gate.script,
+  environment: 'guest' | 'host' = 'guest'): void {
+  if (gate.kind !== observation.kind || command !== observation.script) {
     throw new Error(`Observation differs from policy for ${gate.slot}`);
   }
   if (observation.kind === 'check') {
     if (!observation.checkPassed || !observation.buildPassed) throw new Error('V2 must pass check and build');
   } else if (gate.kind === 'tap') {
-    if (observation.directPassed > gate.minimum) {
-      throw new Error(`Suite observation: raise ${gate.slot} minimum ${gate.minimum} -> ${observation.directPassed}`);
+    const unit = unitExpectation(gate);
+    const conditionalPassed = observation.conditionalPassed ?? 0;
+    if (unit && environment === 'guest' && conditionalPassed !== unit.conditionalCases.length) {
+      throw new Error(`V2 unit observation is missing required guest passes for ${gate.slot}`);
+    }
+    const counted = observation.directPassed - conditionalPassed;
+    if (counted > gate.minimum) {
+      throw new Error(`Suite observation: raise ${gate.slot} minimum ${gate.minimum} -> ${counted}`);
+    }
+    if (unit) {
+      const skipped = observation.skipped + conditionalPassed;
+      if (skipped !== unit.skipped) {
+        throw new Error(`V2 unit observation for ${gate.slot}: skipped ${unit.skipped} -> ${skipped}`);
+      }
+      if (observation.title !== gate.title || observation.minimum !== gate.minimum ||
+          observation.suiteCount !== 0 || observation.suitePassed ||
+          counted !== gate.minimum || conditionalPassed > unit.conditionalCases.length ||
+          observation.tests !== observation.directPassed + observation.skipped ||
+          observation.failed !== 0 || observation.todo !== 0 ||
+          observation.requiredCase !== undefined || observation.requiredCases !== undefined) {
+        throw new Error(`V2 unit observation did not satisfy the policy for ${gate.slot}`);
+      }
+      return;
     }
     const validSuite = pilotCasesForGate(gate)
       ? observation.suiteCount === 0 && !observation.suitePassed && observation.minimum === gate.minimum
       : observation.suiteCount === 1 && observation.suitePassed;
-    if (observation.title !== gate.title || (observation.minimum !== undefined && observation.minimum !== gate.minimum) ||
+    if (observation.conditionalPassed !== undefined || observation.title !== gate.title || (observation.minimum !== undefined && observation.minimum !== gate.minimum) ||
         !validSuite || observation.directPassed !== gate.minimum || observation.tests < observation.directPassed ||
         observation.failed !== 0 || observation.skipped !== 0 || observation.todo !== 0 ||
         observation.requiredCase !== gate.requiredCase ||
@@ -125,7 +147,7 @@ export function verifyReceipt(trustedContext: unknown, collectedEvidence: unknow
     if (!proof.executed || proof.exitCode !== 0 || proof.gateConclusion !== 'success') {
       throw new Error(`Gate did not execute successfully for ${gate.slot}`);
     }
-    requireObservation(proof.observation, gate);
+    requireObservation(proof.observation, gate, gateCommand(gate, roster));
     jobs.delete(proof.jobId);
     return { slot: gate.slot, jobId: proof.jobId, gateStep: proof.gateStep };
   });

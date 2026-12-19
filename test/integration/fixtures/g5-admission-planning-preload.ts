@@ -16,7 +16,9 @@ const gate = process.env.G5_PILOT_GATE_FILE;
 const modelTrace = process.env.G5_TEST_ADMISSION_MODEL_TRACE;
 if (!home || !gate) throw new Error('missing_admission_fixture');
 pilotPlanningHostIO(mock, gate, home, join(home, '.colima', 'g5rt', 'docker.sock'));
-pilotExecutionProbeIO(mock, () => process.env.G5_DAEMON_ID);
+// G5_DAEMON_ID is part of the effective config digest. A test that needs an unreachable route overrides only
+// the daemon the probe reports, so the approved plan binding stays current.
+pilotExecutionProbeIO(mock, () => process.env.G5_TEST_EXECUTION_DAEMON ?? process.env.G5_DAEMON_ID);
 
 if (process.env.G5_TEST_BLOCKED_CAUSE === '1') {
   // Diagnostic only: the CLI prints a refusal without its cause. Report each cause chain once on stderr.

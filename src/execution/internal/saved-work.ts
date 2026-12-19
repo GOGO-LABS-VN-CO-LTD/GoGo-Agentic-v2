@@ -11,6 +11,8 @@ import { StopResultSchema } from '../../contracts/execution.ts';
 import type { StopResult } from '../../contracts/execution.ts';
 import { EvidenceRefSchema, digest, id, version } from '../../contracts/scope.ts';
 import type { EvidenceRef, Scope } from '../../contracts/scope.ts';
+import { BuilderDiagnosticSchema } from './inventory.ts';
+import type { BuilderDiagnostic } from './inventory.ts';
 import type { ExecutionInventory } from './inventory.ts';
 import { TrustedWorkspaceRegistry, WorkspaceBindingSchema, trustedIndexPath } from './worktrees.ts';
 import type { WorkspaceBinding, WorkspaceManifestEntry } from './worktrees.ts';
@@ -40,8 +42,24 @@ const stoppedDenialReason = z.enum(['workspace_path_denied', 'workspace_symlink_
 export type StoppedDenialReason = z.infer<typeof stoppedDenialReason>;
 const diffDenialSchema = z.strictObject({ version, status: z.enum(['denied', 'blocked']),
   reason: stoppedDenialReason, bindingDigest: digest, stopDigest: digest,
+  diagnostic: BuilderDiagnosticSchema.optional(),
   disposition: z.literal('quarantined').optional(), publishObservation: z.enum(['no_dispatch', 'branch_present']).optional() });
 type DiffDenial = z.infer<typeof diffDenialSchema> & { evidenceRef: EvidenceRef };
+
+function savedWorkKey(binding: WorkspaceBinding, artifactId: string): string {
+  return sha(Buffer.from(canonicalDigest({ path: binding.path, artifactId: id.parse(artifactId) }), 'utf8'));
+}
+
+export function diffDenialFile(binding: WorkspaceBinding, attemptId: string): string {
+  return `${savedWorkKey(binding, attemptId)}.denied.json`;
+}
+
+export function parseDiffDenial(binding: WorkspaceBinding, attemptId: string, input: unknown): DiffDenial {
+  const denial = diffDenialSchema.parse(input);
+  if (denial.bindingDigest !== canonicalDigest(binding)) throw new Error('foreign_saved_work_evidence');
+  const key = savedWorkKey(binding, attemptId);
+  return { ...denial, evidenceRef: { evidenceId: `denied-diff:${key}`, revision: 0, digest: canonicalDigest(denial) } };
+}
 
 // Re-reads the authoritative holder, state and database-clock expiry on the transaction that holds the fence.
 export interface MutationGuard {
@@ -297,7 +315,7 @@ export class SavedWorkStore {
   }
 
   #artifactKey(binding: WorkspaceBinding, artifactId: string): string {
-    return sha(Buffer.from(canonicalDigest({ path: binding.path, artifactId: id.parse(artifactId) }), 'utf8'));
+    return savedWorkKey(binding, artifactId);
   }
 
   #contained(name: string): string {
@@ -382,17 +400,14 @@ export class SavedWorkStore {
   }
 
   readDiffDenial(binding: WorkspaceBinding, attemptId: string): DiffDenial | undefined {
-    const key = this.#artifactKey(binding, attemptId);
-    const file = this.#contained(`${key}.denied.json`);
+    const file = this.#contained(diffDenialFile(binding, attemptId));
     if (!existsSync(file)) return undefined;
     this.#entry(binding, false);
-    const denial = diffDenialSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
-    if (denial.bindingDigest !== canonicalDigest(binding)) throw new Error('foreign_saved_work_evidence');
-    return { ...denial, evidenceRef: { evidenceId: `denied-diff:${key}`, revision: 0, digest: canonicalDigest(denial) } };
+    return parseDiffDenial(binding, attemptId, JSON.parse(readFileSync(file, 'utf8')));
   }
 
   recordExecutionDenial(binding: WorkspaceBinding, attemptId: string, stop: StopResult, reason: StoppedDenialReason,
-    publishObservation?: DiffDenial['publishObservation']): DiffDenial {
+    publishObservation?: DiffDenial['publishObservation'], diagnostic?: BuilderDiagnostic): DiffDenial {
     if (stop.outcome !== 'verified_stopped' || stop.identity.attemptId !== attemptId) {
       throw new Error('saved_work_foreign_stop_receipt');
     }
@@ -409,13 +424,12 @@ export class SavedWorkStore {
     const denial = diffDenialSchema.parse({ version: 1, status: reason === 'workspace_path_denied' ? 'denied' : 'blocked', reason,
       bindingDigest: canonicalDigest(binding), stopDigest: canonicalDigest(stop),
       ...(reason === 'worktree_identity_changed' && { disposition: 'quarantined' }),
-      ...(publishObservation && { publishObservation }) });
-    const key = this.#artifactKey(binding, attemptId);
-    writeAtomic(this.#contained(`${key}.denied.json`), Buffer.from(JSON.stringify(denial), 'utf8'));
+      ...(publishObservation && { publishObservation }), ...(diagnostic && { diagnostic }) });
+    writeAtomic(this.#contained(diffDenialFile(binding, attemptId)), Buffer.from(JSON.stringify(denial), 'utf8'));
     return this.readDiffDenial(binding, attemptId)!;
   }
 
-  captureForExecution(binding: WorkspaceBinding, attemptId: string, stop: StopResult, reuseSaved = false): SavedWorkManifest | DiffDenial {
+  captureForExecution(binding: WorkspaceBinding, attemptId: string, stop: StopResult, reuseSaved = false, diagnostic?: BuilderDiagnostic): SavedWorkManifest | DiffDenial {
     if (stop.outcome !== 'verified_stopped' || stop.identity.attemptId !== attemptId) {
       throw new Error('saved_work_foreign_stop_receipt');
     }
@@ -438,7 +452,7 @@ export class SavedWorkStore {
           && reason !== 'saved_work_non_file' && reason !== 'saved_work_base_changed' && reason !== 'saved_work_index_entry_invalid') {
         throw error;
       }
-      return this.recordExecutionDenial(binding, attemptId, stop, reason);
+      return this.recordExecutionDenial(binding, attemptId, stop, reason, undefined, diagnostic);
     }
   }
 

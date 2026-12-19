@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { pilotCasesBySlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
+import { v2UnitShard, verificationShard } from '../ci-shards.ts';
+import { pilotCasesBySlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
   temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
@@ -23,8 +24,14 @@ const checkGate = z.strictObject({
 const tapGate = z.strictObject({
   slot: slot.refine(value => value !== 'v2'), kind: z.literal('tap'), script,
   title: label, minimum: id, requiredCase: label.optional(), requiredCases: z.array(label).min(1).optional(),
+  skipped: count.optional(),
+  conditionalCases: z.array(label).refine(names => new Set(names).size === names.length, 'Duplicate conditional case').optional(),
   pilotCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate pilot case').optional(),
-});
+}).refine(({ slot, skipped, conditionalCases, pilotCases }) =>
+  (skipped === undefined && conditionalCases === undefined) ||
+  (v2UnitShard(slot) !== undefined && skipped !== undefined && conditionalCases !== undefined &&
+    skipped >= conditionalCases.length && pilotCases === undefined),
+  'Unit skip expectations require both skipped and conditionalCases on a V2 unit slot');
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 export const policySchema = z.strictObject({
   version: id,
@@ -66,7 +73,7 @@ export const observationSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('tap'), script, title: label, minimum: id.optional(), suiteCount: count, suitePassed: z.boolean(),
     tests: count, directPassed: count, failed: count, skipped: count, todo: count,
-    requiredCase: label.optional(), requiredCases: z.array(label).optional(),
+    requiredCase: label.optional(), requiredCases: z.array(label).optional(), conditionalPassed: count.optional(),
   }),
 ]);
 export const supervisorStep = z.enum([
@@ -76,14 +83,12 @@ export const testFailureType = z.enum(['testCodeFailure', 'hookFailed', 'testTim
 export const unknownEvidence = 'unknown';
 const unknown = z.literal(unknownEvidence);
 // Protected case labels. A candidate can select a label by exact match, never supply its text.
-const legacyPostgresBCases = [
-  ...['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
-    .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`),
-  ...['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
-    .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`),
-];
+const cancellationCases = ['before_launch', 'running', 'probe_lost', 'publish_dispatched', 'stop_before_cancel']
+  .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`);
+const publicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
+  .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`);
 const caseLabels = {
-  'integration-postgres-a': [
+  'integration-postgres-a-entry': [
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
     '#415/A-01 dispatched pilot turns keep their slot',
     '#415/A-04 authenticated pre-start readback controls critic retirement',
@@ -94,16 +99,19 @@ const caseLabels = {
     '#454/A-02 create predecessor migration preserves historical caller receipts',
   ],
   // Stored schema-v1 canonical decisions still carry this slot.
-  'integration-postgres-b': legacyPostgresBCases,
+  'integration-postgres-b': [...cancellationCases, ...publicationCases],
   'integration-postgres-b-publication': [
     '#415/A-03 publication requires a bound publisher',
     '#415/A-06 publication evidence requires the independent reader',
     '#443/A1 provisioning login cannot write verifier receipts',
     '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
     '#443/A1 verifier ingest serializes with production revoke',
+    ...publicationCases,
+  ],
+  'integration-postgres-b-publication-reconcile': [
     '#351 G5 CLI Telegram binding and concurrent run conflict',
     '#351 G5 CLI Telegram binding and concurrent topic conflict',
-    ...legacyPostgresBCases,
+    ...cancellationCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
   ],
@@ -111,6 +119,8 @@ const caseLabels = {
     '#415/A-02 Owner quarantine resolution requires trusted proof',
     '#415/A-05 abandon decision belongs to its Owner command',
     '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+    '#497 Owner releases a stopped claim after caller grant expiry',
+    '#499 Owner releases pre-publish denials with zero publication effects',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',
@@ -155,25 +165,33 @@ const transitionCloseFiles = [
 ];
 
 const fileLabels = {
-  'integration-postgres-a': ['postgres.test.ts'],
+  'integration-postgres-a-entry': ['postgres-a-entry.test.ts', 'postgres-persistence-fixture.ts'],
+  'integration-postgres-a': ['postgres.test.ts', 'postgres-persistence-fixture.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
+  'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-planner.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts', 'temporal-pilot-planner.test.ts',
     ...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
-    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts',
+    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts',
     'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
   ],
   [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
+  [temporalPilotCritiqueASlot]: ['temporal-pilot-critique.test.ts'],
+  [temporalPilotCritiqueBSlot]: [
+    'temporal-pilot-critique-recovery.test.ts', 'temporal-pilot-role-routes.test.ts',
+    'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
+    'temporal-pilot-caller-reissue-legacy.test.ts',
+  ],
   [temporalPilotCritiqueSlot]: [
-    'temporal-pilot-critique.test.ts',
+    'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-caller-reissue-legacy.test.ts',
   ],
@@ -195,13 +213,34 @@ const failureDiagnostic = z.strictObject({
   failureType: testFailureType.or(unknown),
   pass: count.or(unknown), fail: count.or(unknown), skip: count.or(unknown),
   tapBytes: count.max(8 * 1024 * 1024).or(unknown),
-}).refine(({ slot, file, name }) =>
-  (file === undefined || protectedFileLabel(slot, file) === file) &&
-  (protectedCaseLabel(slot, name) === name || name === file));
-export const guestFailureSchema = z.strictObject({
-  executor: attempt, checkRunId: id, diagnostic: failureDiagnostic,
 });
-export const failureReceiptSchema = guestFailureSchema.extend({
+function currentFailureLabel({ slot, file, name }: z.infer<typeof failureDiagnostic>) {
+  return (file === undefined || protectedFileLabel(slot, file) === file) &&
+    (protectedCaseLabel(slot, name) === name || name === file);
+}
+const guestFailure = z.strictObject({
+  executor: attempt, checkRunId: id, diagnostic: failureDiagnostic.refine(currentFailureLabel),
+});
+export const guestFailureSchema = guestFailure.extend({
+  // Stored canonical decisions issued before #480 still carry the original slot labels.
+  diagnostic: failureDiagnostic.refine(diagnostic => {
+    if (currentFailureLabel(diagnostic)) return true;
+    const { slot, name, file } = diagnostic;
+    if (slot === 'integration-postgres-a') {
+      return (file === undefined || file === unknownEvidence || file === 'postgres.test.ts') &&
+        protectedCaseLabel('integration-postgres-a-entry', name) === name;
+    }
+    return slot === 'integration-postgres-b-publication' &&
+      (file === undefined || protectedFileLabel(slot, file) === file) &&
+      protectedCaseLabel('integration-postgres-b-publication-reconcile', name) === name;
+  }),
+});
+const hostRejection = z.strictObject({
+  slot, kind: z.literal('host-rejection'), reason: z.enum(['tap', 'observation', 'postgres-case-multiset']),
+  counts: z.strictObject({ directPassed: count, skipped: count, conditionalPassed: count, failed: count, todo: count }).optional(),
+});
+export const failureReceiptSchema = guestFailure.extend({
+  diagnostic: z.union([failureDiagnostic.refine(currentFailureLabel), hostRejection]),
   schemaVersion: z.literal(schemaVersion), requestArtifact: artifact, nonce: digest, measuredSha: sha,
 });
 export type GuestFailure = z.infer<typeof guestFailureSchema>;
@@ -276,9 +315,28 @@ export function hash(bytes: string | Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+export function unitExpectation(gate: Extract<Policy['roster'][number], { kind: 'tap' }>) {
+  const legacy = v2UnitShard(gate.slot);
+  if (!legacy) return undefined;
+  // Legacy request and policy blobs retain their original digest during rollout.
+  return { skipped: gate.skipped ?? legacy.skipped, conditionalCases: gate.conditionalCases ?? legacy.conditionalCases };
+}
+
 export function selectRoster(policy: Policy, scope: Evaluation['scope']): Policy['roster'] {
   if (scope === 'none') return [];
-  return scope === 'v2' ? policy.roster.slice(0, 1) : policy.roster;
+  return scope === 'v2' ? policy.roster.filter(gate => gate.kind === 'check' || v2UnitShard(gate.slot)) : policy.roster;
+}
+
+/** Only the protected roster can opt into split dispatch. The base still calls the full check. */
+export function gateCommand(gate: Policy['roster'][number], roster: Policy['roster']): string {
+  return gate.kind === 'check' && roster.some(entry => v2UnitShard(entry.slot)) ? verificationShard.script : gate.script;
+}
+
+export function executorRequest(binding: RequestManifest['binding'], policy: Policy,
+  controller: RequestManifest['controller'], nonce: string): RequestManifest {
+  return requestManifestSchema.parse({
+    schemaVersion, binding, roster: selectRoster(policy, binding.scope), controller, nonce,
+  });
 }
 
 export function rosterDigest(roster: Policy['roster']): string {
@@ -294,7 +352,7 @@ export function requireProtectedPolicy(evaluation: Pick<Evaluation, 'targetDiges
 }
 
 /**
- * A candidate that proposes a policy change runs protected commands with monotonic proposed TAP expectations. Only the S3
+ * A candidate that proposes a policy change runs protected commands with guarded proposed TAP expectations. Only the S3
  * publisher may admit it, and only with an Owner approval bound to the exact proposed digest.
  */
 export function policyUnchanged(evaluation: Evaluation): boolean {

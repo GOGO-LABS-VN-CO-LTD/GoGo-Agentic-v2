@@ -1,10 +1,13 @@
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { hash } from '../../tools/trusted-admission/contract.ts';
+import { v2UnitShards } from '../../tools/ci-shards.ts';
+import { unitTap } from './unit-tap-fixtures.ts';
+import { executorRequest, failureReceiptSchema, hash, policyPath, policySchema, rosterDigest } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 
@@ -37,7 +40,7 @@ void test('GOGO-82 T1 the image download has its own limit above the default hos
 });
 
 // Fake host tools on PATH drive the real execFileSync/spawnSync paths without network, ISO tools or a VM.
-function fakeTools(t: TestContext, { content, info }: { content: string; info: object }) {
+function fakeTools(t: TestContext, { content, info, curlFailure = [] }: { content: string; info: object; curlFailure?: string[] }) {
   const dir = mkdtempSync(join(tmpdir(), 'admission-guest-run-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'bin');
@@ -53,7 +56,7 @@ function fakeTools(t: TestContext, { content, info }: { content: string; info: o
     `for (const file of fs.readdirSync(seed)) fs.copyFileSync(path.join(seed, file), path.join(${JSON.stringify(seen)}, 'seed-' + file));`,
     "fs.writeFileSync(args[args.indexOf('-o') + 1], 'iso');",
   ]);
-  tool('curl', [`fs.writeFileSync(args[args.indexOf('--output') + 1], ${JSON.stringify(content)});`]);
+  tool('curl', [`fs.writeFileSync(args[args.indexOf('--output') + 1], ${JSON.stringify(content)});`, ...curlFailure]);
   tool('sha256sum', [
     "const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(args[0])).digest('hex');",
     "console.log(digest + '  ' + args[0]);",
@@ -72,7 +75,64 @@ function fakeTools(t: TestContext, { content, info }: { content: string; info: o
 
 const qcow2 = { format: 'qcow2', 'virtual-size': 25769803776 };
 
+void test('GOGO-470 curl failures log validated metrics and preserve the subprocess error', async t => {
+  for (const [exit, outcome, metrics, expected] of [
+    [28, 'timeout', '200 300.001234 32768\n', 'httpStatus=200 timeSeconds=300.001234 bytesReceived=32768'],
+    [22, 'nonzero-exit', '503 0.013579 0\n', 'httpStatus=503 timeSeconds=0.013579 bytesReceived=0'],
+    [56, 'nonzero-exit', '200 1.2 fake-token\n', 'httpStatus=unknown timeSeconds=unknown bytesReceived=unknown'],
+  ] as const) {
+    await t.test(`curl exit ${exit}`, t => {
+      const report = mock.method(console, 'error', () => {});
+      t.after(() => report.mock.restore());
+      const tools = fakeTools(t, { content: 'partial', info: qcow2, curlFailure: [
+        "if (!args.includes('--write-out')) process.exit(" + exit + ');',
+        `process.stdout.write(${JSON.stringify(metrics)});`,
+        'console.error("private curl stderr");',
+        `process.exit(${exit});`,
+      ] });
+      assert.throws(() => runGuest(image('unused'), input), { status: exit });
+      assert.equal(report.mock.callCount(), 1);
+      assert.equal(report.mock.calls[0]?.arguments[0], `Admission image download: outcome=${outcome} curlExit=${exit} ${expected}`);
+      assert.equal(tools.inspected(), false);
+      assert.equal(tools.booted(), false);
+    });
+  }
+});
+
 void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the seed attached', t => {
+  const unit = v2UnitShards[0];
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8')));
+  const destination = mkdtempSync(join(tmpdir(), 'admission-host-rejection-'));
+  t.after(() => rmSync(destination, { recursive: true, force: true }));
+  const policyDigest = hash('policy');
+  const request = executorRequest({
+    target: 'develop', repositoryId: 1, pullRequest: 493, baseSha: head, mergeBaseSha: head, candidateSha: head,
+    policySha: head, policyVersion: policy.version, policyDigest, targetDigest: policyDigest, proposedDigest: policyDigest,
+    policyChanged: false, scope: 'full', rosterDigest: rosterDigest(policy.roster),
+  }, policy, { runId: 1, attempt: 1 }, hash('nonce'));
+  const record = {
+    slot: unit.name, executor: { runId: 2, attempt: 3 }, checkRunId: 4, nonce: request.nonce,
+    requestArtifact: { ...request.controller, artifactId: 5, contentDigest: hash(JSON.stringify(request)) },
+  };
+  const gateUrl = new URL('../../tools/trusted-admission/gate.ts', import.meta.url);
+  const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { readFileSync } from 'node:fs';
+    import { runGate } from ${JSON.stringify(gateUrl.href)};
+    const { request, record, guest } = JSON.parse(readFileSync(0, 'utf8'));
+    runGate(process.argv[1], () => ({ request, slot: record.slot, record }), () => guest);
+  `, destination], { encoding: 'utf8', input: JSON.stringify({ request, record,
+    guest: { head, status: `admission-v1 ${head} 0\n`, tap: unitTap({ ...unit, skipped: 50 }) },
+  }) });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(existsSync(join(destination, 'manifest.json')), false);
+  const { slot, ...binding } = record;
+  const failure = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
+  assert.deepEqual(failure, { schemaVersion: 1, ...binding, measuredSha: head, diagnostic: {
+    slot, kind: 'host-rejection', reason: 'observation',
+    counts: { directPassed: unit.minimum, skipped: 50, conditionalPassed: 0, failed: 0, todo: 0 },
+  } });
+
   const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });
   assert.deepEqual(runGuest(image('standalone image'), input), { status: `admission-v1 ${head} 0\n`, tap: 'TAP fixture\n' });
   assert.equal(readFileSync(tools.seen('boot'), 'utf8'), String(0o400));
@@ -81,6 +141,8 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
   assert.equal(readFileSync(tools.seen('seed-candidate.pack'), 'utf8'), 'candidate pack bytes');
   assert.equal(readFileSync(tools.seen('seed-guest.sh'), 'utf8'),
     readFileSync(new URL('../../tools/trusted-admission/guest.sh', import.meta.url), 'utf8'));
+  assert.equal(readFileSync(tools.seen('seed-guest-stderr.ts'), 'utf8'),
+    readFileSync(new URL('../../tools/trusted-admission/guest-stderr.ts', import.meta.url), 'utf8'));
 });
 
 void test('GOGO-82 T5 runGuest refuses an image whose sha256 differs from the pin before inspecting or booting it', t => {

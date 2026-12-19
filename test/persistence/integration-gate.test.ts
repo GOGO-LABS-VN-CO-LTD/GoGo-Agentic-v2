@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
-import { integrationShards } from '../../tools/ci-shards.ts';
+import { integrationShards, v2Shards } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
-import { critiqueSlot, dispatchPlannerSlot, pilotReportsFor, transitionCloseSlot } from '../tools/temporal-tap-fixtures.ts';
+import { critiqueASlot, critiqueBSlot, dispatchPlannerSlot, pilotReportsFor, transitionCloseSlot } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
 
 void test('CI builds its integration matrix from the shard registry', async t => {
@@ -32,14 +32,24 @@ void test('CI builds its integration matrix from the shard registry', async t =>
 
   const directory = await mkdtemp(join(tmpdir(), 'integration-gate-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const output = join(directory, 'github-output');
   const script = join(import.meta.dirname, '../../tools/ci-shards.ts');
-  const result = spawnSync(process.execPath, [script], {
-    encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output },
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(output, 'utf8'), `integration_matrix=${JSON.stringify({ include: integrationShards })}\n`);
+  for (const [runner, expected] of [['', 'ubuntu-24.04'], ['blacksmith-4vcpu-ubuntu-2604', 'blacksmith-4vcpu-ubuntu-2604']] as const) {
+    const output = join(directory, expected);
+    const result = spawnSync(process.execPath, [script], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, INTEGRATION_RUNNER: runner },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const emitted = await readFile(output, 'utf8');
+    assert.match(emitted, /^integration_matrix=.+$/m);
+    const matrix = JSON.parse(/^integration_matrix=(.+)$/m.exec(emitted)![1]!) as { include: Array<{ name: string; runner: string }> };
+    for (const shard of matrix.include) assert.equal(shard.runner, expected, shard.name);
+    assert.deepEqual(matrix.include, integrationShards.map(shard => ({ ...shard, runner: expected })));
+  }
+
+  const { jobs } = parse(workflow) as { jobs: Record<string, { 'runs-on': string }> };
+  const matrixStep = jobSteps(workflow, 'scope').find(step => step.id === 'matrix');
+  assert.equal(matrixStep?.env?.INTEGRATION_RUNNER, jobs['integration-suite-linux']?.['runs-on']);
 });
 
 type WorkflowStep = { name?: string; id?: string; uses?: string; if?: string; env?: Record<string, string>; run?: string; 'continue-on-error'?: boolean };
@@ -76,7 +86,7 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
   };
   const valid = await run(headCheck.run, head.stdout.trim());
   assert.equal(valid.result.status, 0, valid.result.stderr);
-  assert.match(valid.output, /^integration_matrix=.+\n$/);
+  assert.match(valid.output, /^integration_matrix=.+$/m);
   const invalid = await run(headCheck.run, stale);
   assert.equal(invalid.result.status, 1);
   assert.match(invalid.result.stdout, /Scope checkout does not match candidate SHA/);
@@ -86,14 +96,14 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
   assert.equal(mutant.output, valid.output);
 });
 
-void test('#132 every integration shard runs on Blacksmith', () => {
+void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
-    'integration-postgres-a', 'integration-postgres-b-publication', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueSlot, 'integration-temporal-workflow',
+    'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
+    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
-  for (const shard of integrationShards) assert.equal(shard.runner, 'blacksmith', shard.name);
 });
 
 void test('#426 a failed counted gate still schedules the slot report', async () => {
@@ -127,6 +137,27 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
       const direct = Array.from({ length: count }, (_, i) => `    ok ${i + 1} - ${required[i] ?? 'database case ' + (i + 1)}${caseSuffix}\n`);
       return `# Subtest: ${title}\n${direct.join('')}    1..${count}\n${outcome}\n`;
     };
+    let fullSuite = fixture(minimum) + summary;
+    const regressions = [];
+    if (name === 'integration-postgres-a' || name === 'integration-postgres-a-entry') {
+      const suffix = name === 'integration-postgres-a' ? 'a' : 'a-entry';
+      const baseline = await readFile(new URL(`tools/postgres-a-baseline/${suffix}.tap`, root), 'utf8');
+      const rows = baseline.trimEnd().split('\n').filter(line => !line.includes('#391 RootlessKit'));
+      const suite = rows.pop();
+      const parentStart = rows.findLastIndex(line => line.startsWith('ok ')) + 1;
+      rows.splice(parentStart, 0, `# Subtest: ${title}`);
+      fullSuite = [...rows, `    1..${minimum}`, suite, summary].join('\n');
+      if (suffix === 'a') {
+        regressions.push(
+          { label: 'duplicate replaces a direct case at the same minimum',
+            log: fullSuite.replace('F-01 committed verify blocks claim and admission while the projection lags',
+              '\\#21/1.01 approval gates claim and replacement invalidates admission'), passes: false },
+          { label: 'duplicate replaces a nested case under the same parent',
+            log: fullSuite.replace('F-02 PG same-scope extra destination Goal without intake appears in receipt',
+              'F-01 PG missing current plan preserves history and admission stays closed'), passes: false },
+        );
+      }
+    }
     const cases = [
       { label: 'helper only', log: helper + summary, passes: false },
       { label: 'one missing database case', log: fixture(minimum - 1) + summary, passes: false },
@@ -134,7 +165,8 @@ void test('E-07 CI requires a successful named PostgreSQL suite for each slot', 
       { label: 'skipped database cases', log: fixture(minimum, undefined, ' # SKIP') + summary, passes: false },
       { label: 'TODO database cases', log: fixture(minimum, undefined, ' # TODO') + summary, passes: false },
       { label: 'failed suite', log: fixture(minimum, `not ok 2 - ${title}`) + summary, passes: false },
-      { label: 'full suite', log: fixture(minimum) + summary, passes: true },
+      { label: 'full suite', log: fullSuite, passes: true },
+      ...regressions,
       ...required.map(label => ({ label: 'omitted ' + label, log: fixture(minimum).replace(label, 'extra unrelated case') + summary, passes: false })),
     ];
     for (const { label, log, passes } of cases) {
@@ -156,7 +188,9 @@ void test('CI requires direct Temporal cases in each slot', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const matrix = workflow.split('\n  integration-suite-linux:\n')[1]?.split('\n  integration:\n')[0];
   assert.ok(matrix);
-  assert.ok(matrix.includes('runs-on: blacksmith-4vcpu-ubuntu-2604'));
+  const { jobs } = parse(workflow) as { jobs: Record<string, { 'runs-on': string }> };
+  assert.equal(jobs['integration-suite-linux']?.['runs-on'],
+    "${{ vars.V2_RUNNER == 'blacksmith-4vcpu-ubuntu-2604' && 'blacksmith-4vcpu-ubuntu-2604' || 'ubuntu-24.04' }}");
   const heading = '      - name: Temporal integration (${{ env.CANDIDATE_SHA }})\n        id: temporal-gate\n';
   const step = matrix.split(heading)[1]?.split('\n      - name:')[0];
   assert.ok(step, 'expected Temporal gate step');
@@ -175,7 +209,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
+    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueASlot, critiqueBSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
   // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
   // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
   const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');
@@ -192,7 +226,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +
       Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case\n`).join('') +
       `${outcome}\n# tests ${count + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
-    const cases = (name === dispatchPlannerSlot || name === critiqueSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
+    const cases = (name === dispatchPlannerSlot || name === critiqueASlot || name === critiqueBSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
       { label: 'full suite', log: report(minimum), passes: true },
       { label: 'helper and nested cases do not replace a direct case', log: report(minimum - 1), passes: false },
       { label: 'wrong suite', log: report(minimum).replaceAll(title, 'Other suite'), passes: false },
@@ -355,7 +389,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     return result;
   };
   const fullGate = resultGate + '\n' + roster.run;
-  const firstRun = [scope, { ...passed('v2'), steps: [] }, ...complete];
+  const firstRun = [scope, { ...passed('v2'), steps: [] }, ...v2Shards.map(shardJob), ...complete];
   const pass = (result: SpawnSyncReturns<string>) => assert.equal(result.status, 0, result.stderr);
   const fail = (result: SpawnSyncReturns<string>, reason: RegExp) => {
     assert.equal(result.status, 1, result.stdout + result.stderr);
@@ -396,12 +430,45 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   const dispatchPlanner = integrationShards.find(({ name }) => name === dispatchPlannerSlot);
   assert.ok(publication && dispatchPlanner);
   const protectedShards = [
-    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && name !== dispatchPlannerSlot && name !== critiqueSlot),
+    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && name !== dispatchPlannerSlot && name !== critiqueASlot && name !== critiqueBSlot),
     { name: 'integration-postgres-b', gate: publication.gate },
     { name: 'integration-temporal-pilot', gate: dispatchPlanner.gate },
   ];
   const useRegistry = (registry: typeof protectedShards) => fullGate.replace(
     "import { integrationShards } from './tools/ci-shards.ts';", `const integrationShards = ${JSON.stringify(registry)};`);
+  await t.test('#489 both critique jobs inherit the protected gate during rollout', () => {
+    const legacy = { name: 'integration-temporal-pilot-critique', gate: dispatchPlanner.gate };
+    const previous = [...integrationShards.filter(({ name }) => name !== critiqueASlot && name !== critiqueBSlot), legacy];
+    const gate = useRegistry(previous);
+    pass(run(gate, [firstRun]));
+    for (const slot of [critiqueASlot, critiqueBSlot]) {
+      const include = integrationShards.filter(({ name }) => name !== slot);
+      fail(run(gate, [firstRun.filter(job => job.name !== slot)], { matrix: { include } }),
+        new RegExp(`Missing integration shards: ${slot}`));
+      const forged = { name: slot, gate: 'Different gate' };
+      fail(run(gate, [firstRun.map(job => job.name === slot ? shardJob(forged) : job)], {
+        matrix: { include: integrationShards.map(shard => shard.name === slot ? forged : shard) },
+      }), new RegExp(`Missing successful gate for ${slot}`));
+    }
+    fail(run(gate, [[scope, ...previous.map(shardJob)]], { matrix: { include: previous } }),
+      /Unexpected legacy shard: integration-temporal-pilot-critique/);
+  });
+  await t.test('#480 requires both PostgreSQL companions with the previous and current protected registries', () => {
+    const companions = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
+    const beforeSplit = useRegistry(integrationShards.filter(({ name }) => !companions.includes(name)));
+    for (const gate of [beforeSplit, fullGate]) {
+      pass(run(gate, [firstRun]));
+      for (const slot of companions) {
+        const matrix = { include: integrationShards.filter(({ name }) => name !== slot) };
+        fail(run(gate, [firstRun.filter(job => job.name !== slot)], { matrix }),
+          new RegExp(`Missing integration shards: ${slot}`));
+        const wrongGate = { name: slot, gate: 'Different gate' };
+        fail(run(gate, [firstRun.map(job => job.name === slot ? shardJob(wrongGate) : job)], {
+          matrix: { include: integrationShards.map(shard => shard.name === slot ? wrongGate : shard) },
+        }), new RegExp(`Missing successful gate for ${slot}`));
+      }
+    }
+  });
   await t.test('#458 checks the new pilot job against the protected gate on the transition PR', () => {
     const previous = integrationShards.filter(shard => shard.name !== transitionCloseSlot);
     const base = useRegistry(previous);
@@ -421,7 +488,7 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   await t.test('#420 both replacements inherit the exact gate from each old protected slot', () => {
     const protectedGate = useRegistry(protectedShards);
     pass(run(protectedGate, [firstRun]));
-    for (const slot of [publication.name, 'integration-postgres-b-recovery', dispatchPlannerSlot, critiqueSlot]) {
+    for (const slot of [publication.name, 'integration-postgres-b-recovery', dispatchPlannerSlot, critiqueASlot, critiqueBSlot]) {
       const missingShard = integrationShards.filter(({ name }) => name !== slot);
       fail(run(protectedGate, [firstRun.filter(job => job.name !== slot)], { matrix: { include: missingShard } }),
         new RegExp(`Missing integration shards: ${slot}`));
@@ -496,4 +563,42 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     const renamed = { matrix: { include: [...removed.matrix.include, { name: brain.name, gate: surplus.gate }] } };
     fail(run(fullGate, [[scope, ...missing, { ...brain, steps: ninth.steps }]], renamed), /Missing successful gate for integration-temporal-brain/);
   });
+});
+
+void test('#489 CI V2 aggregate requires every exact-head shard gate once', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const aggregate = jobSteps(workflow, 'v2').find(step => step.name === 'Verify the full V2 shard roster')?.run;
+  assert.ok(aggregate);
+  const script = /^node --input-type=module <<'NODE'\n([\s\S]+)\nNODE\s*$/.exec(aggregate)?.[1];
+  assert.ok(script);
+  const candidate = 'a'.repeat(40);
+  const passed = { status: 'completed', conclusion: 'success' };
+  const jobs = [
+    ['scope', 'Classify PR paths'],
+    ['v2-verify', 'Verify V2 guards and build'],
+    ['integration-v2-unit-a', 'Run V2 unit A'],
+    ['integration-v2-unit-b', 'Run V2 unit B'],
+  ].map(([name, label], index) => ({
+    name, id: index + 1, run_id: 42, run_attempt: 1, ...passed,
+    steps: [{ name: `${label} (${candidate})`, ...passed }],
+  }));
+  const run = (list: typeof jobs) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const jobs = ${JSON.stringify(list)};
+    globalThis.setTimeout = callback => callback();
+    globalThis.fetch = async url => Response.json(url.includes('/attempts/')
+      ? { jobs, total_count: jobs.length } : jobs.find(job => url.endsWith('/' + job.id)));
+    ${script}
+  `], {
+    encoding: 'utf8', env: {
+      ...process.env, CANDIDATE_SHA: candidate, GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_API_URL: 'https://api.example.invalid', GITHUB_REPOSITORY: 'example/repo',
+      REUSED: '{}', SCOPE_RESULT: 'success', SHARDS_RESULT: 'success',
+    },
+  });
+  assert.equal(run(jobs).status, 0);
+  assert.match(run(jobs.slice(0, -1)).stderr, /Missing or unsuccessful V2 shard: integration-v2-unit-b/);
+  assert.match(run([...jobs, jobs[2]!]).stderr, /Duplicate V2 job: integration-v2-unit-a/);
+  assert.match(run(jobs.map(job => job.name === 'v2-verify' ? {
+    ...job, steps: [{ name: `Verify and build V2 (${candidate})`, ...passed }],
+  } : job)).stderr, /Missing successful V2 gate: v2-verify/);
 });

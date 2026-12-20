@@ -4,22 +4,25 @@ on:
     branches: [develop, master]
     types: [opened, reopened, synchronize, converted_to_draft, labeled]
   workflow_dispatch:
-    inputs: &guest_inputs
-      candidate_sha:
+    inputs:
+      candidate_sha: &required_sha
         required: true
         type: string
-      trusted_sha:
-        required: true
-        type: string
-      image_pins_sha256:
-        required: true
-        type: string
-      postgres_split_timing:
+      trusted_sha: *required_sha
+      image_pins_sha256: *required_sha
+      postgres_split_timing: &postgres_split_timing
         description: Measure only the four split PostgreSQL slots. Use the same protected develop SHA for both inputs.
         type: boolean
         default: false
+      temporal_vm_slot:
+        description: Run one Temporal pilot slot in KVM.
+        type: string
   workflow_call:
-    inputs: *guest_inputs
+    inputs:
+      candidate_sha: *required_sha
+      trusted_sha: *required_sha
+      image_pins_sha256: *required_sha
+      postgres_split_timing: *postgres_split_timing
 permissions:
   contents: read
 jobs:
@@ -34,7 +37,9 @@ jobs:
       fail-fast: false
       matrix:
         group: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.postgres_split_timing &&
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.temporal_vm_slot &&
+          format('[{0}]', toJSON(inputs.temporal_vm_slot)) ||
+          github.event_name == 'workflow_dispatch' && inputs.postgres_split_timing &&
           '["integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile"]' ||
           '["containers","integration-postgres-a-entry","integration-postgres-a","integration-postgres-b-publication","integration-postgres-b-publication-reconcile","integration-postgres-b-recovery","integration-postgres-c","integration-launcher","integration-g5-stop","integration-temporal-pilot-dispatch-planner","integration-temporal-pilot-transition-close","integration-temporal-pilot-critique-a","integration-temporal-pilot-critique-b"]') }}
     timeout-minutes: 110
@@ -43,6 +48,7 @@ jobs:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || inputs.candidate_sha }}
       TRUSTED_SHA: ${{ github.event_name == 'pull_request_target' && github.sha || inputs.trusted_sha }}
       POSTGRES_SPLIT_TIMING: ${{ github.event_name == 'workflow_dispatch' && inputs.postgres_split_timing }}
+      TEMPORAL_VM_SLOT: ${{ github.event_name == 'workflow_dispatch' && inputs.temporal_vm_slot || '' }}
       # Both repository variables must be approved digest references. The daemon image supplies
       # rootless DinD at UID 1000, and the runtime supplies the locked Node/npm plus Git, Bash and OpenSSL.
       GUEST_LIKE_DAEMON_IMAGE: ${{ vars.CI_GUEST_LIKE_DAEMON_IMAGE }}
@@ -98,6 +104,36 @@ jobs:
         run: |
           group=$GUEST_LIKE_GROUP
           kvm=true
+          if [[ -n "$TEMPORAL_VM_SLOT" ]]; then
+            if [[ "$POSTGRES_SPLIT_TIMING" == true || "$group" != "$TEMPORAL_VM_SLOT" ]]; then
+              echo 'Select exactly one Temporal VM slot without PostgreSQL split timing' >&2
+              exit 1
+            fi
+            test -f protected/tools/ci-guest-like-vm.ts || {
+              echo 'Selected protected harness does not support Temporal VM slots' >&2
+              exit 1
+            }
+            node --input-type=module - "$group" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import * as harness from './protected/tools/ci-guest-like-vm.ts';
+          const slot = process.argv[2];
+          if (!harness.supportsTemporalVmSlot) {
+            console.error('Selected protected harness does not support Temporal VM slots');
+            process.exit(1);
+          }
+          if (!harness.supportsTemporalVmSlot(slot)) {
+            console.error('Select exactly one supported Temporal VM slot');
+            process.exit(1);
+          }
+          const { roster } = JSON.parse(readFileSync('protected/tools/trusted-admission/policy.json', 'utf8'));
+          if (!roster.some(gate => gate.slot === slot && gate.kind === 'tap')) {
+            console.error('Temporal VM slot is missing from the protected roster');
+            process.exit(1);
+          }
+          NODE
+            printf 'run=true\ngroup=%s\nkvm=true\n' "$group" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "$POSTGRES_SPLIT_TIMING" == true ]]; then
             test -f protected/tools/postgres-split-timing.ts
             grep -Fq "\"$group\"" protected/tools/trusted-admission/policy.json
@@ -173,7 +209,7 @@ jobs:
             exit
           fi
           node protected/tools/ci-guest-like.ts protected candidate "$CANDIDATE_SHA" || {
-            if [[ "${GUEST_LIKE_GROUP:-}" == integration-* && "$GUEST_LIKE_GROUP" != integration-temporal-pilot-* ]]; then
+            if [[ -n "$TEMPORAL_VM_SLOT" || ( "${GUEST_LIKE_GROUP:-}" == integration-* && "$GUEST_LIKE_GROUP" != integration-temporal-pilot-* ) ]]; then
               id || true
               getfacl -p /dev/kvm || true
               grep -E '^(MemAvailable|SwapFree):' /proc/meminfo || true

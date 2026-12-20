@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
-import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { critiqueBSlot, pilotSlots, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { v2UnitShard } from '../../tools/ci-shards.ts';
 import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 
@@ -35,7 +35,7 @@ const workflow = (name: string) => parse(readFileSync(new URL(`.github/workflows
 const timedGroups = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
   'integration-postgres-b-publication-reconcile'];
 
-void test('guest-like runs for opted-in drafts and has a standalone dispatch path', () => {
+void test('guest-like runs for opted-in drafts and has a standalone dispatch path', t => {
   const definition = workflow('ci-guest-like');
   const job = definition.jobs['guest-like'];
   assert.ok(job);
@@ -43,16 +43,18 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   assert.deepEqual(definition.on.pull_request_target.types, actions);
   assert.deepEqual(definition.on.workflow_call.inputs.candidate_sha, { required: true, type: 'string' });
   const required = { required: true, type: 'string' };
-  const { postgres_split_timing: timing, ...pins } = definition.on.workflow_dispatch.inputs;
+  const { postgres_split_timing: timing, temporal_vm_slot: temporalVmSlot, ...pins } = definition.on.workflow_dispatch.inputs;
   assert.deepEqual(pins, {
     candidate_sha: required, trusted_sha: required, image_pins_sha256: required,
   });
   assert.equal((timing as { default: boolean }).default, false);
   const strategy = job.strategy as { 'fail-fast': boolean; matrix: { group: string } };
   assert.equal(strategy['fail-fast'], false);
-  const groups = (event_name: string, postgres_split_timing: boolean) => runInNewContext(
+  const groups = (event_name: string, postgres_split_timing: boolean, temporal_vm_slot = '') => runInNewContext(
     strategy.matrix.group.trim().slice(3, -2),
-    { github: { event_name }, inputs: { postgres_split_timing }, fromJSON: JSON.parse }, { timeout: 100 },
+    { github: { event_name }, inputs: { postgres_split_timing, temporal_vm_slot }, fromJSON: JSON.parse,
+      toJSON: JSON.stringify, format: (template: string, value: string) => template.replace('{0}', () => value) },
+    { timeout: 100 },
   ) as unknown;
   const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-c',
     'integration-launcher', 'integration-g5-stop', 'integration-temporal-pilot-dispatch-planner', transitionCloseSlot,
@@ -71,7 +73,8 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   const dispatch = { event_name: 'workflow_dispatch', ref: 'refs/heads/develop', ref_protected: true };
   assert.equal(runs(dispatch, { candidate_sha: 'candidate', trusted_sha: 'protected' }), true);
   assert.equal(runs({ ...dispatch, ref: 'refs/heads/fixture' },
-    { candidate_sha: 'candidate', trusted_sha: 'protected' }), false);
+    { candidate_sha: 'candidate', trusted_sha: 'protected', temporal_vm_slot: critiqueBSlot }), false);
+  assert.equal(runs({ ...dispatch, ref_protected: false }, { temporal_vm_slot: critiqueBSlot }), false);
   for (const action of actions) {
     for (const [draft, labels, expected] of [
       [true, [{ name: 'ci:integration' }], true], [false, [{ name: 'ci:integration' }], false], [true, [], false],
@@ -97,6 +100,45 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
   for (const { needs } of Object.values(ci.jobs)) {
     assert.ok(![needs ?? []].flat().includes('guest-like'));
   }
+  assert.deepEqual(groups('workflow_dispatch', false, critiqueBSlot), [critiqueBSlot]);
+  for (const slot of pilotSlots) assert.deepEqual(groups('workflow_dispatch', false, slot), [slot]);
+  assert.deepEqual(groups('pull_request_target', false, critiqueBSlot), standard);
+  assert.deepEqual(temporalVmSlot, {
+    description: 'Run one Temporal pilot slot in KVM.', type: 'string',
+  });
+  assert.ok(!('temporal_vm_slot' in definition.on.workflow_call.inputs));
+  const step = job.steps.find(step => step.id === 'group');
+  assert.ok(step?.run);
+  const select = step.run;
+  const directory = mkdtempSync(join(tmpdir(), 'guest-like-pilot-workflow-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const tools = join(directory, 'protected/tools');
+  const admission = join(tools, 'trusted-admission');
+  mkdirSync(admission, { recursive: true });
+  const policyPath = join(admission, 'policy.json');
+  const policy = readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8');
+  writeFileSync(policyPath, policy);
+  const vm = join(tools, 'ci-guest-like-vm.ts');
+  const output = join(directory, 'out');
+  const run = (slot: string, timing = 'false') => {
+    writeFileSync(output, '');
+    const result = spawnSync('bash', ['-ec', select], { cwd: directory, encoding: 'utf8', env: {
+      PATH: process.env.PATH, GUEST_LIKE_GROUP: slot, TEMPORAL_VM_SLOT: slot,
+      POSTGRES_SPLIT_TIMING: timing, GITHUB_OUTPUT: output,
+    } });
+    return { status: result.status, stderr: result.stderr, output: readFileSync(output, 'utf8') };
+  };
+  writeFileSync(vm, `export const supportsTemporalVmSlot = slot => ${JSON.stringify(pilotSlots)}.includes(slot);`);
+  for (const slot of pilotSlots) assert.deepEqual(run(slot), { status: 0, stderr: '', output: `run=true\ngroup=${slot}\nkvm=true\n` });
+  for (const result of [run('integration-temporal-pilot-unknown'), run(pilotSlots.join(',')), run(critiqueBSlot, 'true')]) {
+    assert.equal(result.status, 1);
+    assert.equal(result.output, '');
+  }
+  writeFileSync(policyPath, JSON.stringify({ roster: [] }));
+  assert.match(run(critiqueBSlot).stderr, /protected roster/);
+  writeFileSync(policyPath, policy);
+  writeFileSync(vm, 'export const vmSlots = new Set();');
+  assert.match(run(critiqueBSlot).stderr, /protected harness.*does not support/);
 });
 
 void test('F-01 candidate changes cannot select the executed harness or TAP parser', t => {

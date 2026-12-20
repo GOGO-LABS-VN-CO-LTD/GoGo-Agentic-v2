@@ -2,6 +2,16 @@ import { execFileSync } from 'node:child_process';
 import type { Policy } from './trusted-admission/contract.ts';
 import { captureGuestTapBuffer, guestResult, parseGuestFailure, runGuest } from './trusted-admission/gate.ts';
 import type { GuestHost, GuestImage } from './trusted-admission/gate.ts';
+import { temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot,
+  temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
+
+const temporalVmSlots = new Set<string>([
+  temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot,
+]);
+
+export function supportsTemporalVmSlot(slot: string) {
+  return temporalVmSlots.has(slot);
+}
 
 export const vmSlots = new Set<string>([
   'integration-postgres-a-entry', 'integration-postgres-a',
@@ -10,7 +20,7 @@ export const vmSlots = new Set<string>([
 ]);
 
 export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { image: GuestImage; host: GuestHost } | { error: unknown },
-  candidate: string, head: string, fixtureImage: string) {
+  candidate: string, head: string, fixtureImage: string, base?: string) {
   const g5 = gate.slot === 'integration-g5-stop';
   const started = performance.now();
   let bootAttempted = false;
@@ -21,7 +31,7 @@ export function runGuestSlot(gate: Policy['roster'][number], getGuest: () => { i
 
     // Pack the depth-one staged checkout, which can already be owned by root.
     const pack = execFileSync('git', ['-c', `safe.directory=${candidate}`, 'pack-objects', '--stdout', '--revs'], {
-      cwd: candidate, input: `${head}\n`, maxBuffer: 64 * 1024 * 1024,
+      cwd: candidate, input: [head, ...(base ? [base] : [])].join('\n') + '\n', maxBuffer: 64 * 1024 * 1024,
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
     });
     const { tap, status } = runGuest(image, {

@@ -32,7 +32,11 @@ const casesFor = (gate: Gate, count: number) => {
 void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
   assert.ok(tapGate('integration-v2-unit-a').minimum >= 1009, '#497 unit A coverage');
-  assert.ok(tapGate('integration-v2-unit-b').minimum >= 1604, '#497 unit B coverage');
+  const unitB = v2UnitShard('integration-v2-unit-b')!;
+  const gateB = tapGate(unitB.name);
+  // #521 CI measured 1695 passes with both guest-only cases skipped.
+  const lost = slotReport(gateB, unitTap({ ...unitB, minimum: 1694 }, 0));
+  assert.ok(lost.problems.includes(`minimum ${gateB.minimum} -> 1694`));
 });
 
 void test('#426 registry drift is reported per field', () => {
@@ -175,7 +179,7 @@ void test('#426 a counted shard that loses its minimum is reported; only the lau
 void test('#426 CI fails a slot whose minimum is below the observed cases (Owner 2026-12-10)', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   assert.match(workflow, /- name: Slot minimum covers every observed case[\s\S]*?node --import tsx tools\/slot-report\.ts "\$SLOT" "\$log"/u);
-  const gate = tapGate('integration-postgres-b-recovery');
+  const gate = tapGate('integration-postgres-b-recovery-b');
   const directory = mkdtempSync(join(tmpdir(), 'slot-report-'));
   const run = (count: number) => {
     const file = join(directory, `${count}.tap`);

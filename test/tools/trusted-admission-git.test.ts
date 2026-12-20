@@ -14,7 +14,7 @@ import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admissi
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
 import { requireObservation } from '../../tools/trusted-admission/verify.ts';
 import { critiqueANames, critiqueASlot, legacyDispatchPlannerOnlyNames, historicalDispatchPlannerGate,
-  historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotTap, pilotSlots, transitionCloseNames } from './temporal-tap-fixtures.ts';
+  historicalDispatchPlannerNames, historicalTransitionCloseGate, pilotTap, pilotSlots, previousDispatchPlannerGate, previousTransitionCloseGate } from './temporal-tap-fixtures.ts';
 
 const root = resolve(import.meta.dirname, '../..');
 const policyBytes = readFileSync(join(root, policyPath));
@@ -247,12 +247,12 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write(policyPath, policyBytes);
   const proposed = snapshot('Proposed Temporal pilot slots', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 16);
+  assert.equal(shadow.policy.roster.length, 17);
   assert.equal(shadow.policy.roster.some(gate => pilotSlots.some(slot => slot === gate.slot)), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 20);
+  assert.equal(active.policy.roster.length, 23);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -362,7 +362,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 20);
+  assert.equal(inspected.policy.roster.length, 23);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -466,8 +466,35 @@ void test('#426 inspect rejects a lower recovery minimum before approval', t => 
   const { dir, write, snapshot } = newRepo(t);
   const base = snapshot('Protected policy');
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate =>
-    gate.kind === 'tap' && gate.slot === 'integration-postgres-b-recovery' ? { ...gate, minimum: gate.minimum - 1 } : gate) }));
+    gate.kind === 'tap' && gate.slot === 'integration-postgres-b-recovery-a' ? { ...gate, minimum: gate.minimum - 1 } : gate) }));
   assert.throws(() => inspect(dir, 'develop', base, snapshot('Lower minimum', base), base), /minimum/);
+});
+
+void test('#521 protected parents reject the candidate split before approval', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  // The parent gates use the protected a053650 policy values and commands.
+  const parents = [{
+    slot: 'integration-postgres-b-recovery', kind: 'tap', script: 'test:it:b:recovery',
+    title: 'PostgreSQL G5 recovery', minimum: 13,
+    requiredCases: [
+      '#415/A-02 Owner quarantine resolution requires trusted proof',
+      '#415/A-05 abandon decision belongs to its Owner command',
+      '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+      '#497 Owner releases a stopped claim after caller grant expiry',
+      '#499 Owner releases pre-publish denials with zero publication effects',
+    ],
+  }, previousDispatchPlannerGate, previousTransitionCloseGate] as const;
+  const otherGates = protectedPolicy.roster.filter(gate => !parents.some(parent => gate.slot.startsWith(parent.slot + '-')));
+  // Each protected parent is checked first once, so the first rejection cannot mask the other two.
+  for (const parent of parents) {
+    const roster = [...otherGates, parent, ...parents.filter(gate => gate !== parent)];
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster }));
+    const base = snapshot('Protected parent roster');
+    write(policyPath, policyBytes);
+    const candidate = snapshot('Propose six children', base);
+    assert.throws(() => inspect(dir, 'develop', base, candidate, base),
+      new RegExp(`Proposed ${parent.slot} minimum must be at least ${parent.minimum}`));
+  }
 });
 
 for (const removing of [false, true]) {
@@ -506,13 +533,12 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   const source = historicalDispatchPlannerGate;
   const destination = historicalTransitionCloseGate;
   const splitCases = destination.pilotCases;
-  assert.deepEqual(protectedPolicy.roster.find(gate => gate.slot === destination.slot), {
-    ...destination, minimum: 13, pilotCases: [...transitionCloseNames],
+  const historicalPlanner = { ...previousDispatchPlannerGate, minimum: 16, pilotCases: [...legacyDispatchPlannerOnlyNames] };
+  const split = protectedPolicy.roster.flatMap(gate => {
+    if (gate.slot === source.slot + '-a') return [historicalPlanner];
+    if (gate.slot === destination.slot + '-a') return [destination];
+    return gate.slot === source.slot + '-b' || gate.slot === destination.slot + '-b' ? [] : [gate];
   });
-  const historicalPlanner = { ...source, script: 'test:temporal-pilot-planner-only:it', minimum: 16,
-    pilotCases: [...legacyDispatchPlannerOnlyNames] };
-  const split = protectedPolicy.roster.map(gate => gate.slot === destination.slot ? destination
-    : gate.slot === source.slot ? historicalPlanner : gate);
   const staged = split.map(gate => gate.slot === source.slot ? source : gate);
   const original = staged.filter(gate => gate.slot !== destination.slot);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: original }));
@@ -542,12 +568,13 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
     if (gate.slot === destination.slot) requireObservation(observeSuite(gate, pilotTap(splitCases)), gate);
   }
 
-  write(policyPath, policyBytes);
+  const telegramRoster = split.map(gate => gate.slot === destination.slot ? previousTransitionCloseGate : gate);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: telegramRoster }));
   const telegramHead = snapshot('Add Telegram transition coverage', splitHead);
   const telegram = inspect(dir, 'develop', telegramHead, telegramHead, telegramHead);
-  assert.deepEqual(telegram.policy.roster, protectedPolicy.roster);
+  assert.deepEqual(telegram.policy.roster, telegramRoster);
   const telegramGate = telegram.policy.roster.find(gate => gate.slot === destination.slot)!;
-  requireObservation(observeSuite(telegramGate, pilotTap(transitionCloseNames)), telegramGate);
+  requireObservation(observeSuite(telegramGate, pilotTap(previousTransitionCloseGate.pilotCases)), telegramGate);
   assert.throws(() => observeSuite(telegramGate, pilotTap(splitCases)), /every expected top-level case/);
 
   const missing = legacyDispatchPlannerOnlyNames.slice(1);
@@ -596,7 +623,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   const shadow = inspect(dir, 'develop', previous, base, previous);
   const oldRequest = executorRequest({ ...shadow.evaluation, repositoryId: 1, pullRequest: 489 }, shadow.policy,
     { runId: 19, attempt: 1 }, 'a'.repeat(64));
-  assert.equal(oldRequest.roster.length, 18);
+  assert.equal(oldRequest.roster.length, 21);
   assert.ok(oldRequest.roster.every(gate => !unitSlots.includes(gate.slot)));
   assert.equal(gateCommand(oldRequest.roster[0]!, oldRequest.roster), 'check');
 

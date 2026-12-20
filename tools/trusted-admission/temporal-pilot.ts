@@ -4,6 +4,8 @@ import policy from './policy.json' with { type: 'json' };
 export const temporalPilotSlot = 'integration-temporal-pilot';
 export const temporalPilotDispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const temporalPilotTransitionCloseSlot = 'integration-temporal-pilot-transition-close';
+export const temporalPilotDispatchPlannerSlots = [`${temporalPilotDispatchPlannerSlot}-a`, `${temporalPilotDispatchPlannerSlot}-b`] as const;
+export const temporalPilotTransitionCloseSlots = [`${temporalPilotTransitionCloseSlot}-a`, `${temporalPilotTransitionCloseSlot}-b`] as const;
 export const temporalPilotCritiqueSlot = 'integration-temporal-pilot-critique';
 export const temporalPilotCritiqueASlot = 'integration-temporal-pilot-critique-a';
 export const temporalPilotCritiqueBSlot = 'integration-temporal-pilot-critique-b';
@@ -18,8 +20,10 @@ function policyCases(slot: string): string[] {
   if (!cases) throw new Error(`Missing protected pilot cases for ${slot}`);
   return cases;
 }
-const dispatchPlannerCases = policyCases(temporalPilotDispatchPlannerSlot);
-const transitionCloseCases = policyCases(temporalPilotTransitionCloseSlot);
+const [dispatchPlannerA, dispatchPlannerB] = temporalPilotDispatchPlannerSlots;
+const [transitionCloseA, transitionCloseB] = temporalPilotTransitionCloseSlots;
+const dispatchPlannerCases = [...policyCases(dispatchPlannerA), ...policyCases(dispatchPlannerB)];
+const transitionCloseCases = [...policyCases(transitionCloseA), ...policyCases(transitionCloseB)];
 const critiqueA = policyCases(temporalPilotCritiqueASlot);
 const critiqueB = policyCases(temporalPilotCritiqueBSlot);
 const critiqueCases = [...critiqueA, ...critiqueB];
@@ -28,6 +32,10 @@ export const pilotCasesBySlot = {
   [temporalPilotSlot]: [...new Set([...dispatchPlannerCases, ...transitionCloseCases, ...critiqueCases])],
   [temporalPilotDispatchPlannerSlot]: dispatchPlannerCases,
   [temporalPilotTransitionCloseSlot]: transitionCloseCases,
+  [dispatchPlannerA]: policyCases(dispatchPlannerA),
+  [dispatchPlannerB]: policyCases(dispatchPlannerB),
+  [transitionCloseA]: policyCases(transitionCloseA),
+  [transitionCloseB]: policyCases(transitionCloseB),
   [temporalPilotCritiqueASlot]: critiqueA,
   [temporalPilotCritiqueBSlot]: critiqueB,
   [temporalPilotCritiqueSlot]: critiqueCases,

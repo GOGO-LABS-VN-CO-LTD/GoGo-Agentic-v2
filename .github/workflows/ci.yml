@@ -423,7 +423,7 @@ jobs:
           set -o pipefail
           npm run "$TEMPORAL_SCRIPT" 2>&1 | tee temporal-integration.log
           case "$TEMPORAL_SLOT" in
-            integration-temporal-pilot|integration-temporal-pilot-dispatch-planner|integration-temporal-pilot-transition-close|integration-temporal-pilot-critique|integration-temporal-pilot-critique-a|integration-temporal-pilot-critique-b)
+            integration-temporal-pilot|integration-temporal-pilot-*)
               node tools/trusted-admission/temporal-pilot.ts temporal-integration.log "$TEMPORAL_MINIMUM" "$TEMPORAL_SLOT"
               exit
               ;;
@@ -588,18 +588,28 @@ jobs:
               for (const slot of replacements) expected.set(slot, gate);
             }
           };
+          const recovery = 'integration-postgres-b-recovery';
+          const dispatchPlanner = 'integration-temporal-pilot-dispatch-planner';
+          const transitionClose = 'integration-temporal-pilot-transition-close';
+          // The protected roster can still supply parent gates, but the matrix must run the children.
+          for (const parent of [recovery, dispatchPlanner, transitionClose]) {
+            if (matrixNames.has(parent)) throw new Error(`Unexpected legacy shard: ${parent}`);
+          }
+          const children = slot => [`${slot}-a`, `${slot}-b`];
+          const selectedSlots = slot => children(slot).some(child => matrixNames.has(child) || expected.has(child))
+            ? children(slot) : [slot];
           const postgresCompanions = [
             ['integration-postgres-a', 'integration-postgres-a-entry'],
             ['integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile'],
           ];
           const postgresB = 'integration-postgres-b';
-          const postgresSplit = ['integration-postgres-b-publication', 'integration-postgres-b-recovery'];
+          const postgresSplit = ['integration-postgres-b-publication', ...selectedSlots(recovery)];
           const postgresSlots = ['integration-postgres-a', 'integration-postgres-c',
             ...(postgresSplit.some(slot => matrixNames.has(slot)) || postgresSplit.some(slot => expected.has(slot))
               ? postgresSplit : [postgresB])];
           const legacyPostgresGate = expected.has('integration-postgres');
           if (matrixNames.has('integration-postgres')) {
-            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit,
+            if (!legacyPostgresGate || [postgresB, ...postgresSlots, ...postgresSplit, ...children(recovery),
               ...postgresCompanions.map(([, companion]) => companion)].some(slot => matrixNames.has(slot))) {
               throw new Error('Unexpected legacy PostgreSQL shard');
             }
@@ -612,6 +622,7 @@ jobs:
             }
             replaceShard('integration-postgres', postgresSlots);
             replaceShard(postgresB, postgresSplit);
+            replaceShard(recovery, children(recovery));
             // Require each new companion while the protected checkout still has the old roster.
             for (const [previous, companion] of postgresCompanions) {
               const gate = expected.get(previous);
@@ -622,19 +633,20 @@ jobs:
             }
           }
           replaceShard('integration-temporal-pilot',
-            ['integration-temporal-pilot-dispatch-planner', 'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
+            [...selectedSlots(dispatchPlanner), 'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
           if (matrixNames.has('integration-temporal-pilot-critique')) {
             throw new Error('Unexpected legacy shard: integration-temporal-pilot-critique');
           }
           replaceShard('integration-temporal-pilot-critique',
             ['integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b']);
           // Require the new slot during rollout even if scope emits the old matrix.
-          const transitionClose = 'integration-temporal-pilot-transition-close';
-          if (!expected.has(transitionClose)) {
-            const gate = expected.get('integration-temporal-pilot-dispatch-planner');
+          if (![transitionClose, ...children(transitionClose)].some(slot => expected.has(slot))) {
+            const gate = expected.get(dispatchPlanner) || expected.get(children(dispatchPlanner)[0]);
             if (!gate) throw new Error('Missing protected pilot dispatch and planner gate');
             expected.set(transitionClose, gate);
           }
+          replaceShard(dispatchPlanner, children(dispatchPlanner));
+          replaceShard(transitionClose, children(transitionClose));
           for (const { name, gate } of matrix) {
             if (!expected.has(name)) {
               if (typeof gate !== 'string' || !gate.trim()) throw new Error(`Missing gate for shard: ${name}`);

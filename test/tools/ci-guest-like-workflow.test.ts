@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { guestInstallArgs, guestSlotArgs } from '../../tools/ci-guest-like.ts';
-import { transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { dispatchPlannerSlot, dispatchPlannerSlots, transitionCloseSlot, transitionCloseSlots } from './temporal-tap-fixtures.ts';
 import { v2UnitShard } from '../../tools/ci-shards.ts';
 import { gateCommand, policySchema } from '../../tools/trusted-admission/contract.ts';
 
@@ -54,8 +54,8 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     strategy.matrix.group.trim().slice(3, -2),
     { github: { event_name }, inputs: { postgres_split_timing }, fromJSON: JSON.parse }, { timeout: 100 },
   ) as unknown;
-  const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-launcher', 'integration-g5-stop', 'integration-temporal-pilot-dispatch-planner', transitionCloseSlot,
+  const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery-a', 'integration-postgres-b-recovery-b', 'integration-postgres-c',
+    'integration-launcher', 'integration-g5-stop', ...dispatchPlannerSlots, ...transitionCloseSlots,
     'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b'];
   assert.deepEqual(groups('workflow_dispatch', true), timedGroups);
   assert.deepEqual(groups('workflow_dispatch', false), standard);
@@ -136,21 +136,31 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b' }] }));
   assert.equal(execute('integration-launcher', 'true'), expected + ' integration-launcher');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b');
-  assert.equal(execute('integration-postgres-b-recovery'), '');
+  assert.equal(execute('integration-postgres-b-recovery-a'), '');
   assert.equal(execute('integration-temporal-pilot-critique-b'), '');
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }] }));
   assert.equal(execute('containers', 'false'), expected + ' containers');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b-publication');
-  assert.equal(execute('integration-postgres-b-recovery', 'true'), expected + ' integration-postgres-b-recovery');
   assert.equal(execute('integration-temporal-pilot-critique-b', 'false'), expected + ' integration-temporal-pilot-critique-b');
-  assert.equal(execute(transitionCloseSlot), '');
+  assert.equal(execute(transitionCloseSlots[0]), '');
   const newSlots = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
   for (const slot of newSlots) assert.equal(execute(slot), '');
   writeFileSync(policy, JSON.stringify({ roster: ['integration-postgres-a', 'integration-postgres-b-publication',
     ...newSlots].map(slot => ({ slot })) }));
   for (const slot of newSlots) assert.equal(execute(slot, 'true'), `${expected} ${slot}`);
-  writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }, { slot: transitionCloseSlot }] }));
-  assert.equal(execute(transitionCloseSlot, 'false'), expected + ' ' + transitionCloseSlot);
+  const parents = [['integration-postgres-b-recovery', 'true'], [dispatchPlannerSlot, 'false'], [transitionCloseSlot, 'false']] as const;
+  const setPolicy = (slots: string[]) => writeFileSync(policy, JSON.stringify({
+    roster: ['integration-postgres-b-publication', ...slots].map(slot => ({ slot })),
+  }));
+  setPolicy(parents.map(([parent]) => parent));
+  for (const [parent, kvm] of parents) {
+    assert.equal(execute(parent + '-a', kvm), expected + ' ' + parent);
+    assert.equal(execute(parent + '-b'), '');
+  }
+  setPolicy(parents.flatMap(([parent]) => [parent + '-a', parent + '-b']));
+  for (const [parent, kvm] of parents) {
+    for (const suffix of ['-a', '-b']) assert.equal(execute(parent + suffix, kvm), expected + ' ' + parent + suffix);
+  }
   assert.ok(job.steps.some(step => step.run?.includes('npm --prefix protected ci --ignore-scripts')));
 });
 
@@ -368,7 +378,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gateCommand(gate, roster)));
-  assert.equal(slots.length, 19);
+  assert.equal(slots.length, 22);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {

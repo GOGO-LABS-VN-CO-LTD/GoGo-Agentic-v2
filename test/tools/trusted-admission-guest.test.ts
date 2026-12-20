@@ -10,7 +10,7 @@ import { slotReport } from '../../tools/slot-report.ts';
 import { failureReceiptSchema, guestFailureSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
 import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
-import { critiqueASlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
+import { critiqueASlot, dispatchPlannerSlots, transitionCloseSlots } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
 
@@ -498,8 +498,8 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const admissionFile = 'postgres-g5-admission.test.ts';
   const ready = '#365 production dispatch and planning: ready';
   const window = '#372 G5 pilot launcher manifests bind each run to its G3 window';
-  const recoverySlot = 'integration-postgres-b-recovery';
-  const recoveryTitle = 'PostgreSQL G5 recovery';
+  const recoverySlot = 'integration-postgres-b-recovery-b';
+  const recoveryTitle = 'PostgreSQL G5 recovery B';
   const recoveryFile = 'postgres-g5-recovery.ts';
   const recoveryCase = '#384 G5 lost push acknowledgement runs only the pending pull';
   const entryFile = 'postgres-a-entry.test.ts';
@@ -515,6 +515,7 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
     [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
     [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],
+    ['integration-postgres-b-recovery-a', 'PostgreSQL G5 recovery A', recoveryFile, recoveryCase, recoveryFile, 'unknown'],
     [pgSlot, pgTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
     [pgSlot, pgTitle, admissionFile, ready, 'unknown', 'unknown'],
@@ -536,7 +537,7 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
 void test('#454 reports duration_ms for each protected pilot case when the slot fails', t => {
   const dir = scratch(t);
   const head = 'b'.repeat(40);
-  const gate = gateFixtureInput(head, dispatchPlannerSlot).request.roster.find(gate => gate.slot === dispatchPlannerSlot);
+  const gate = gateFixtureInput(head, dispatchPlannerSlots[0]).request.roster.find(gate => gate.slot === dispatchPlannerSlots[0]);
   assert.ok(gate?.kind === 'tap');
   const name = gate.pilotCases?.find(name => name !== plannerCase);
   assert.ok(name);
@@ -546,7 +547,7 @@ void test('#454 reports duration_ms for each protected pilot case when the slot 
     record('ok', 3, 'PrivateCaseLabel', '42'), '1..3', '# pass 2', '# fail 1', '# skipped 0', ''].join('\n');
   const result = runGateFixture(dir, join(dir, 'record'), head, { tap },
     '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: fixture.tap })',
-    dispatchPlannerSlot);
+    dispatchPlannerSlots[0]);
   assert.equal(result.status, 1);
   assert.deepEqual(result.stdout.trim().split('\n'), [
     'not ok ' + name + ' duration_ms=71001.25', 'ok ' + plannerCase + ' duration_ms=12000',
@@ -566,12 +567,12 @@ void test('#458 the transition-close failure receipt identifies readiness and me
   const destination = join(dir, 'record');
   const result = runGateFixture(dir, destination, 'b'.repeat(40), { tap },
     '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\n`, tap: fixture.tap })',
-    transitionCloseSlot);
+    transitionCloseSlots[0]);
   assert.equal(result.status, 1);
   assert.equal(result.stdout.trim(), `not ok ${readiness} duration_ms=9758`);
   const { diagnostic } = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
   assert.ok('step' in diagnostic);
-  assert.deepEqual([diagnostic.slot, diagnostic.file, diagnostic.name], [transitionCloseSlot, file, readiness]);
+  assert.deepEqual([diagnostic.slot, diagnostic.file, diagnostic.name], [transitionCloseSlots[0], file, readiness]);
   assert.ok(!result.stderr.includes(plannerCase));
 });
 
@@ -593,9 +594,9 @@ void test('#405 reports the first failed pilot case within the pilot slot', t =>
     '  ...',
     '1..2', '# pass 0', '# fail 2', '# skipped 0', '',
   ].join('\n');
-  const { diagnostic, output } = slotFailure(t, tap, dispatchPlannerSlot);
+  const { diagnostic, output } = slotFailure(t, tap, dispatchPlannerSlots[0]);
   assert.deepEqual(diagnostic, {
-    slot: dispatchPlannerSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerCase,
+    slot: dispatchPlannerSlots[0], step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerCase,
     failureType: 'testCodeFailure', pass: 0, fail: 2, skip: 0, tapBytes: Buffer.byteLength(tap),
   });
   assert.doesNotMatch(output, /\/guest\/checkout|PlannerErrorCanary|TAP version 13/);
@@ -603,17 +604,19 @@ void test('#405 reports the first failed pilot case within the pilot slot', t =>
 
 void test('#405 pilot diagnostics are bound to the pilot slot', t => {
   const name = '#383 G5 material revision preserves the logical run and requires fresh approval';
-  const file = 'temporal-pilot-dispatch-policy.test.ts';
+  const file = 'temporal-pilot-dispatch-recovery.test.ts';
   const tap = `TAP version 13\nnot ok 1 - \\${name}\n  ---\n  location: '/guest/${file}:4:6'\n  ...\n`;
-  const pilot = slotFailure(t, tap, dispatchPlannerSlot).diagnostic;
+  const pilot = slotFailure(t, tap, dispatchPlannerSlots[1]).diagnostic;
   assert.deepEqual([pilot.file, pilot.name], [file, name]);
+  const sibling = slotFailure(t, tap, dispatchPlannerSlots[0]).diagnostic;
+  assert.deepEqual([sibling.file, sibling.name], ['unknown', 'unknown']);
   const critique = slotFailure(t, tap, critiqueASlot).diagnostic;
   assert.deepEqual([critique.file, critique.name], ['unknown', 'unknown']);
   const critiqueFile = 'temporal-pilot-critique.test.ts';
   const critiqueTap = tap.replace(file, critiqueFile).replace(name, criticCase);
   const critiqueOwn = slotFailure(t, critiqueTap, critiqueASlot).diagnostic;
   assert.deepEqual([critiqueOwn.file, critiqueOwn.name], [critiqueFile, criticCase]);
-  const dispatch = slotFailure(t, critiqueTap, dispatchPlannerSlot).diagnostic;
+  const dispatch = slotFailure(t, critiqueTap, dispatchPlannerSlots[0]).diagnostic;
   assert.deepEqual([dispatch.file, dispatch.name], ['unknown', 'unknown']);
   const lifecycle = slotFailure(t, tap).diagnostic;
   assert.deepEqual([lifecycle.file, lifecycle.name], ['unknown', 'unknown']);
@@ -692,13 +695,13 @@ void test('#344 reports Node file timeout and cancellation from the direct diagn
       '  ...',
       '1..1', '# tests 1', '# suites 0', '# pass 0', '# fail 0', '# cancelled 1', '# skipped 0', '# todo 0', '',
     ].join('\n');
-    const { diagnostic, output } = slotFailure(t, tap, dispatchPlannerSlot);
+    const { diagnostic, output } = slotFailure(t, tap, dispatchPlannerSlots[0]);
     assert.deepEqual(diagnostic, {
-      slot: dispatchPlannerSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
+      slot: dispatchPlannerSlots[0], step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
       failureType, pass: 0, fail: 0, skip: 0, tapBytes: Buffer.byteLength(tap),
     });
     assert.doesNotMatch(output, /\/guest\/checkout|ERR_TEST_FAILURE|test timed out after|did not finish/);
-    const ambiguous = slotFailure(t, tap.replace(error, `Guest message: ${error}`), dispatchPlannerSlot);
+    const ambiguous = slotFailure(t, tap.replace(error, `Guest message: ${error}`), dispatchPlannerSlots[0]);
     assert.equal(ambiguous.diagnostic.failureType, 'unknown');
     assert.doesNotMatch(ambiguous.output, /Guest message/);
   }
@@ -706,14 +709,14 @@ void test('#344 reports Node file timeout and cancellation from the direct diagn
 
 void test('#344 F-01 reports a protected file result without location and rejects conflicts', t => {
   const tap = `TAP version 13\nnot ok 1 - ${plannerFile}\n`;
-  const { diagnostic } = slotFailure(t, tap, dispatchPlannerSlot);
+  const { diagnostic } = slotFailure(t, tap, dispatchPlannerSlots[0]);
   assert.deepEqual(diagnostic, {
-    slot: dispatchPlannerSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
+    slot: dispatchPlannerSlots[0], step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerFile,
     failureType: 'unknown', pass: 'unknown', fail: 'unknown', skip: 'unknown', tapBytes: Buffer.byteLength(tap),
   });
 
   for (const location of ['/guest/temporal.test.ts:1:1', '/guest/unprotected.test.ts:1:1', 'malformed']) {
-    const conflict = slotFailure(t, tap + `  ---\n  location: '${location}'\n  ...\n`, dispatchPlannerSlot);
+    const conflict = slotFailure(t, tap + `  ---\n  location: '${location}'\n  ...\n`, dispatchPlannerSlots[0]);
     assert.equal(conflict.diagnostic.file, 'unknown', location);
     assert.equal(conflict.diagnostic.name, 'unknown', location);
   }
@@ -776,7 +779,7 @@ void test('#344 withholds ambiguous, unprotected and partial diagnostic fields',
     },
   ];
   for (const { tap, ordinal, name } of cases) {
-    const { diagnostic, output } = slotFailure(t, 'TAP version 13\n' + tap, dispatchPlannerSlot);
+    const { diagnostic, output } = slotFailure(t, 'TAP version 13\n' + tap, dispatchPlannerSlots[0]);
     assert.deepEqual({ file: diagnostic.file, ordinal: diagnostic.ordinal, name: diagnostic.name, type: diagnostic.failureType },
       { file: 'unknown', ordinal, name, type: 'unknown' });
     assert.doesNotMatch(output, /7293851046|SecretAlpha|SecretPath|FakeYamlCase|\x1b|X{20}|TAP version 13|\/guest\//);

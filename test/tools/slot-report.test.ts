@@ -31,7 +31,7 @@ const casesFor = (gate: Gate, count: number) => {
 
 void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
-  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1014, '#523 unit A includes the staged partitions regression');
+  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1017, '#523 staged partitions and #456 query cancellation regressions');
   assert.ok(tapGate('integration-v2-unit-b').minimum >= 1604, '#497 unit B coverage');
 });
 

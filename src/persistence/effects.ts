@@ -745,9 +745,9 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
 
   const checkLease = async (lifetime: AbortSignal, dispatch = false, onDispatchWrite?: () => void) => {
     lifetime.throwIfAborted();
-    if (dispatch) await input.beforeStart?.(lifetime);
     const current = await checkWorkflow(lifetime, lease.deadline);
     if (current.digest !== fenceDigest || current.generation !== generation) return deny('pilot_planning_fence');
+    if (dispatch) await input.beforeStart?.(lifetime);
     await broker.run(context, access, async sql => {
       if (dispatch) {
         await lockFence(sql);

@@ -220,7 +220,9 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   await assert.rejects(run(), /fixture provider started/u);
   assert.equal(starts, 1);
 
-  async function checkFinalFence(scenario: 'deadline then match' | 'moved' | 'deadline until expiry', replan: boolean) {
+  async function checkFinalFence(
+    scenario: 'deadline then match' | 'brief changed during retry' | 'moved' | 'deadline until expiry', replan: boolean,
+  ) {
     const route = ROUTES.challenger;
     const tool = launcherTool(route.provider);
     const capability = { ...registered.capability, capabilityId: tool.capabilityId,
@@ -231,8 +233,11 @@ void test('pilot planner cannot start the provider while Temporal replays past t
       requested: { provider: route.provider, model: route.model, family: route.family } };
     const phase = replan ? 'replanning' : 'intake';
     const parent = { planId: 'parent', revision: 1, digest: hash };
+    const briefMoved = new Error('sandbox_base_moved');
+    let briefCurrent = true;
     let final = false;
     let finalQueries = 0;
+    let queriesAfterAbort = 0;
     let dispatchWrites = 0;
     let retireWrites = 0;
     let settlement: unknown;
@@ -242,11 +247,14 @@ void test('pilot planner cannot start the provider while Temporal replays past t
       withDeadline: (_deadline: number, work: () => Promise<unknown>) => work(),
       withAbortSignal: (signal: AbortSignal, work: () => Promise<unknown>) => { rpcSignal = signal; return work(); },
       workflowService: { queryWorkflow: () => {
+        if (rpcSignal?.aborted) queriesAfterAbort++;
         assert.equal(locked, false, 'Temporal query must run outside the Goal lock');
         if (final) {
-          assert.equal(rpcSignal?.aborted ?? false, false, 'queried after abort');
           finalQueries++;
-          if (scenario === 'deadline until expiry' || (scenario === 'deadline then match' && finalQueries === 1)) {
+          if (scenario === 'brief changed during retry' && finalQueries === 1) briefCurrent = false;
+          if (scenario === 'deadline until expiry' || (
+            (scenario === 'deadline then match' || scenario === 'brief changed during retry') && finalQueries === 1
+          )) {
             return Promise.reject(Object.assign(new Error('deadline'), { code: status.DEADLINE_EXCEEDED, details: 'deadline' }));
           }
         }
@@ -299,6 +307,7 @@ void test('pilot planner cannot start the provider while Temporal replays past t
     const result = await runPilotCriticActivity({ ...input, broker, invocation: criticInvocation,
       ...(replan && { parent }),
       check: (head, bound) => check(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!, bound),
+      beforeStart: () => briefCurrent ? Promise.resolve() : Promise.reject(briefMoved),
     }, binding, {
       async start(launchFence, signal) {
         assert.equal(launchFence.attemptId, criticInvocation.invocationId);
@@ -308,12 +317,20 @@ void test('pilot planner cannot start the provider while Temporal replays past t
       },
       cleanup: () => Promise.resolve(true), didStart: () => false,
     }, () => Promise.resolve());
+    assert.equal(queriesAfterAbort, 0, 'queried after abort');
     if (scenario === 'deadline then match') {
       assert.equal(dispatchWrites, 1, 'beforeDispatch must recover on the same attempt');
       assert.equal(finalQueries, 2);
       return;
     }
     assert.equal(dispatchWrites, 0);
+    if (scenario === 'brief changed during retry') {
+      assert.equal(finalQueries, 2);
+      assert.equal(result.error, briefMoved);
+      assert.equal(result.stopped, true);
+      assert.partialDeepStrictEqual(result.observation, { neverStarted: true, startFenceDenied: true });
+      return;
+    }
     if (scenario === 'deadline until expiry') assert(finalQueries > 1, 'retry through the persisted lease');
     const readbackBinding = { ...binding, invocationId: criticInvocation.invocationId, fenceDigest: result.lease.fenceDigest };
     const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.alloc(32, 71)));
@@ -340,6 +357,7 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   const fenceFailures: unknown[] = [];
   for (const [scenario, replan] of [
     ['deadline then match', false], ['deadline then match', true],
+    ['brief changed during retry', false], ['brief changed during retry', true],
     ['moved', false], ['deadline until expiry', false],
   ] as const) {
     const name = `#527 ${replan ? 'replan' : 'planning'} final fence: ${scenario}`;

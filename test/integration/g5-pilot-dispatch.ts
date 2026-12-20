@@ -145,6 +145,13 @@ const receipt = z.object({ taskPath: TaskPathSchema, planDigest: digest, scopeEp
   repositoryId: id, write: z.object({ key: id, file: z.literal('g5-proof.txt'), baseRef: z.literal('refs/heads/main'),
     baseSha: z.string() }), builderGrants: z.array(z.object({ grantId: id, revision, revokeEpoch: revision })).length(2) });
 
+export async function prepareCriticRetry(prepare: (override: NodeJS.ProcessEnv) => Promise<unknown>, author: unknown) {
+  const result = await prepare({ G5_TEST_PILOT_CRITIC: 'pass' });
+  if (result instanceof Error) throw result;
+  assert.equal(receipt.parse(result).planDigest, z.object({ planDigest: digest }).parse(author).planDigest);
+  return result;
+}
+
 const requestIdentity = z.object({ goalId: id, logicalRunId: id, legacyPilotRunId: id, createReceipt: EventSchema });
 
 // RUN-1 shape: the statements release 8956a1f committed for the pilot Goal create, in its owner session.
@@ -2835,13 +2842,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               WHERE c.scope_id=$1 AND u.kind='settlement' ORDER BY c.started_at`, [key])).rows;
             const [absent] = await readAttempts();
             assert.partialDeepStrictEqual(absent, { slot: 'ba', dispatch_state: 'absent', outcome: 'failed' });
-            result = await prepare({ G5_TEST_PILOT_CRITIC: 'pass' });
-            assert.equal(receipt.parse(result).planDigest,
-              z.object({ planDigest: digest }).parse(turn.author).planDigest);
+            result = await prepareCriticRetry(prepare, turn.author);
             effects = await readEffects();
             assert.deepEqual(effects, { rows: [{ turns: 5, charges: 5, verdicts: 4, notices: 1, reservations: 5 }],
               trace: 'ba\narchitecture\nqa\nsecurity\n' });
-            assert.deepEqual(await prepare(), result);
+            const replay = await prepare();
+            if (replay instanceof Error) throw replay;
+            assert.deepEqual(replay, result);
             const attempts = await readAttempts();
             assert.deepEqual(attempts[0], absent);
             assert.deepEqual(attempts.slice(1).map(row => [row.slot, Number(row.attempt), row.outcome]), [

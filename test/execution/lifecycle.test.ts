@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -730,6 +730,7 @@ sudo() {
       case "$1:$2" in
         info:--format) printf '%s\\n' "$daemon" ;;
         image:inspect) printf '%s\\n' "$image" ;;
+        run:--interactive) cat > "$PROBE_WRITER_INPUT" || return 1 ;;
         run:--init)
           printf '%s\\n' "$@" >&2
           shift
@@ -744,13 +745,14 @@ sudo() {
   const helper = 'g5-probe-worktree-write.sh';
   const probe = (writable: boolean, script = join(kit, helper)) => childProcess.spawnSync('/bin/bash', [script,
     base, daemonId, h.config.image, dir, dir, base], {
-    encoding: 'utf8', env: { ...env, BASH_ENV: fixture, PROBE_WORKTREE_OWNER: writable ? '502:1000' : '10001:10001' },
+    encoding: 'utf8', env: { ...env, BASH_ENV: fixture, PROBE_WRITER_INPUT: join(kit, 'writer-input'), PROBE_WORKTREE_OWNER: writable ? '502:1000' : '10001:10001' },
   });
   const refused = probe(false);
   assert.equal(refused.status, 1);
   assert.equal(refused.stdout, '');
   const checked = probe(true);
   assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(readFileSync(join(kit, 'writer-input'), 'utf8'), 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n');
   const probeArgs = checked.stderr.trim().split('\n');
   const options = (args: string[], flag: string) => args.flatMap((arg, index) => arg === flag ? [args[index + 1]!] : []).sort();
   const builderArgs = container.createArgs;

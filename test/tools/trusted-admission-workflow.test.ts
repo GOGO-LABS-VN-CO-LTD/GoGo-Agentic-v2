@@ -1323,14 +1323,14 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   const slot = 'integration-postgres-b-publication';
   const expectedAssertion = (actual: number) =>
     `#288 G5 publication via worker entry and Owner CLI: two-workers: error=rows mismatch [redacted] ${actual} !== 2 expected=2 actual=${actual}`;
-  const runFailure = (manifest: RequestManifest, runId: number, actual: number) => {
+  const runFailure = (manifest: RequestManifest, runId: number, actual: number | string) => {
     const destination = mkdtempSync(join(tmpdir(), 'ta-failure-receipt-'));
     try {
       const reporter = spawnSync(process.execPath, ['--test-reporter=tap', '--input-type=module', '-e', `
         import assert from 'node:assert/strict';
         import { test } from 'node:test';
         test('#288 G5 publication via worker entry and Owner CLI: two-workers',
-          () => assert.strictEqual(${actual}, 2, 'rows mismatch ghp_PublishFixture'));
+          () => assert.strictEqual(${JSON.stringify(actual)}, 2, 'rows mismatch ghp_PublishFixture'));
         test('LaterCaseCanary', () => assert.strictEqual(9, 2, 'LaterErrorCanary'));
       `], { env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', timeout: 15_000 });
       assert.ifError(reporter.error);
@@ -1398,13 +1398,32 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   assert.partialDeepStrictEqual(secondSummary.guestFailure?.diagnostic, { firstAssertion: expectedAssertion(3) });
   assert.deepEqual(secondSummary.guestFailure?.diagnostic, secondFailure.diagnostic);
   const firstExecutor = { ...executorRun, display_title };
+  for (const [reason, patch] of [
+    ['missing case and ordinal', { name: 'unknown', ordinal: 'unknown' }],
+    ['unknown case', { name: 'unknown' }],
+    ['unknown ordinal', { ordinal: 'unknown' }],
+    ['non-gate step', { step: 'install' }],
+    ['case from another slot', { name: '#415/A-02 Owner quarantine resolution requires trusted proof' }],
+  ] as const) {
+    const invalid = { ...failure, diagnostic: { ...(failure.diagnostic as object), firstAssertion: 'rows mismatch', ...patch } };
+    assert.equal(await complete(full, firstExecutor, realController, invalid, first), 'denied');
+    assert.equal(checkSummary(first, subject.candidateSha).guestFailure, undefined, `F-02 ${reason}`);
+  }
+  const pathFailure = runFailure(full, firstExecutor.id, '/Users/Shared/Client Alpha/report.csv');
+  const pathFixture = appCheckFixture(subject, approvalPolicy, () => new Date('2026-11-22T00:00:00.000Z'));
+  assert.equal(await complete(full, firstExecutor, realController, pathFailure, pathFixture), 'denied');
+  const pathSummary = checkSummary(pathFixture, subject.candidateSha);
+  const pathAssertion = "#288 G5 publication via worker entry and Owner CLI: two-workers: error=rows mismatch [redacted] + actual - expected + '[redacted]' - 2 expected=2 actual=[redacted]";
+  assert.partialDeepStrictEqual(pathFailure.diagnostic, { firstAssertion: pathAssertion }, 'F-01 failure manifest');
+  assert.partialDeepStrictEqual(pathSummary.guestFailure?.diagnostic, { firstAssertion: pathAssertion }, 'F-01 check summary');
+  assert.doesNotMatch(JSON.stringify([pathFailure, pathSummary]), /\/Users\/Shared|Client Alpha|Alpha\/report\.csv/);
   for (const invalid of [
     undefined, secondFailure, { ...failure, measuredSha: secondHead },
     { ...failure, executor: { runId: secondExecutor.id, attempt: 1 } },
     { ...failure, executor: { runId: executorRun.id, attempt: 2 } },
     { ...failure, nonce: hash('another request') }, { ...failure, checkRunId: 701 },
     { ...failure, diagnostic: { ...(failure.diagnostic as object), slot: 'integration-postgres-a' } },
-    ...[5, 'first\nsecond', 'x '.repeat(151), 'secret ghp_Fixture123', 'error café'].map(firstAssertion =>
+    ...[5, 'first\nsecond', 'x '.repeat(151), 'secret ghp_Fixture123', 'error café', '/Users/Shared/Client Alpha/report.csv'].map(firstAssertion =>
       ({ ...failure, diagnostic: { ...(failure.diagnostic as object), firstAssertion } })),
   ]) {
     assert.equal(await complete(full, firstExecutor, realController, invalid, first), 'denied');

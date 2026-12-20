@@ -208,7 +208,8 @@ export function redactAssertionSecrets(value: string) {
   return value
     .replace(/(?<![\w+.-])[a-z][a-z\d+.-]*:\/\/[^\s/@<>"'\x60]+@[^\s<>"'\x60]+/gi, '[redacted]')
     .replace(/(["'])(?:file:\/\/|[a-z]:[\\/]|\\\\|\/)[^\r\n]*?\1/gi, '$1[redacted]$1')
-    .replace(/(?:\bfile:\/\/|\b[a-z]:[\\/]|\\\\|(?<![\w.:/\\])\/)[^\s<>"'\x60,;()[\]{}]+/gi, '[redacted]')
+    // YAML decoding can remove path quotes. An unquoted path has no reliable end before the line break.
+    .replace(/(?:\bfile:\/\/|\b[a-z]:[\\/]|\\\\|(?<![\w.:/\\])\/)[^\r\n]*/gi, '[redacted]')
     .replace(/(?<![\w-])eyJ[\w-]*(?:\.[\w-]*){2,}/g, '[redacted]')
     .replace(/(?:gh[psou]_|sk-)[a-z\d._-]+/gi, '[redacted]')
     .replace(/[a-z\d+/_-]{20,}={0,2}/gi, '[redacted]');
@@ -223,7 +224,10 @@ const failureDiagnostic = z.strictObject({
   tapBytes: count.max(8 * 1024 * 1024).or(unknown),
   firstAssertion: z.string().min(1).max(firstAssertionLimit)
     .refine(value => !/[^\x20-\x7e]/u.test(value) && redactAssertionSecrets(value) === value).optional(),
-});
+}).refine(({ slot, step, ordinal, name, file, firstAssertion }) =>
+  firstAssertion === undefined || (step === 'gate' && ordinal !== unknownEvidence && name !== unknownEvidence &&
+    (protectedCaseLabel(slot, name) === name || (name === file && protectedFileLabel(slot, name) === name))),
+  { path: ['firstAssertion'] });
 function currentFailureLabel({ slot, file, name }: z.infer<typeof failureDiagnostic>) {
   return (file === undefined || protectedFileLabel(slot, file) === file) &&
     (protectedCaseLabel(slot, name) === name || name === file);

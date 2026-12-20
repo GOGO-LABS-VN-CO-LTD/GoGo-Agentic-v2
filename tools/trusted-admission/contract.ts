@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { v2UnitShard, verificationShard } from '../ci-shards.ts';
 import { pilotCasesBySlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot, temporalPilotDispatchPlannerSlot, temporalPilotSlot,
-  temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
+  temporalPilotDispatchPlannerSlots, temporalPilotTransitionCloseSlot, temporalPilotTransitionCloseSlots } from './temporal-pilot.ts';
 
 export const schemaVersion = 1;
 export const policyPath = 'tools/trusted-admission/policy.json';
@@ -87,6 +87,24 @@ const cancellationCases = ['before_launch', 'running', 'probe_lost', 'publish_di
   .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`);
 const publicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
   .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`);
+const recoveryACases = [
+  '#415/A-02 Owner quarantine resolution requires trusted proof',
+  '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+  '#497 Owner releases a stopped claim after caller grant expiry',
+  '#379 all three expired grants renew through SQL completion',
+  '#379 Temporal authorization fence rejects renewal without writes',
+  '#379 root revocation blocks export, claim and SQL completion',
+];
+const recoveryBCases = [
+  '#415/A-05 abandon decision belongs to its Owner command',
+  '#499 Owner releases pre-publish denials with zero publication effects',
+  '#384 G5 lost push acknowledgement runs only the pending pull',
+  '#384 G5 prepare without delivery recovers one successor',
+  '#380 C07 successor preserves the run budget and late settlement',
+  '#380 C21 overlapping windows and shared account reservations',
+  '#382 G5 pre-lease resume after signed renewal and competing commands',
+];
+
 const caseLabels = {
   'integration-postgres-a-entry': [
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
@@ -115,21 +133,9 @@ const caseLabels = {
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
   ],
-  'integration-postgres-b-recovery': [
-    '#415/A-02 Owner quarantine resolution requires trusted proof',
-    '#415/A-05 abandon decision belongs to its Owner command',
-    '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
-    '#497 Owner releases a stopped claim after caller grant expiry',
-    '#499 Owner releases pre-publish denials with zero publication effects',
-    '#384 G5 lost push acknowledgement runs only the pending pull',
-    '#384 G5 prepare without delivery recovers one successor',
-    '#379 all three expired grants renew through SQL completion',
-    '#379 Temporal authorization fence rejects renewal without writes',
-    '#379 root revocation blocks export, claim and SQL completion',
-    '#380 C07 successor preserves the run budget and late settlement',
-    '#380 C21 overlapping windows and shared account reservations',
-    '#382 G5 pre-lease resume after signed renewal and competing commands',
-  ],
+  'integration-postgres-b-recovery': [...recoveryACases, ...recoveryBCases],
+  'integration-postgres-b-recovery-a': recoveryACases,
+  'integration-postgres-b-recovery-b': recoveryBCases,
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
@@ -148,18 +154,24 @@ export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
 }
 
-const transitionCloseFiles = [
+const dispatchPlannerAFiles = ['temporal-pilot-dispatch.test.ts', 'temporal-pilot-planner.test.ts'];
+const dispatchPlannerBFiles = ['temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts'];
+const transitionCloseAFiles = [
   'temporal-pilot-deployment-transition.test.ts',
   'temporal-pilot-verifier-revoke.test.ts',
-  'temporal-pilot-verifier-expiry.test.ts',
   'temporal-pilot-preplan-close-proof.test.ts',
+  'temporal-pilot-preplan-close-readiness.test.ts',
+];
+const transitionCloseBFiles = [
+  'temporal-pilot-verifier-expiry.test.ts',
   'temporal-pilot-preplan-close-race.test.ts',
   'temporal-pilot-preplan-close-retry-cancel.test.ts',
   'temporal-pilot-preplan-close-retry-finish.test.ts',
   'temporal-pilot-preplan-close-transition.test.ts',
   'temporal-pilot-preplan-close-work.test.ts',
-  'temporal-pilot-preplan-close-readiness.test.ts',
+  'temporal-pilot-telegram-policy-transition.test.ts',
 ];
+const transitionCloseFiles = [...transitionCloseAFiles, ...transitionCloseBFiles];
 
 const fileLabels = {
   'integration-postgres-a-entry': ['postgres-a-entry.test.ts', 'postgres-persistence-fixture.ts'],
@@ -168,19 +180,24 @@ const fileLabels = {
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
+  'integration-postgres-b-recovery-a': ['postgres-g5-recovery-a.test.ts', 'postgres-g5-recovery.ts'],
+  'integration-postgres-b-recovery-b': ['postgres-g5-recovery-b.test.ts', 'postgres-g5-recovery.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts', 'temporal-pilot-planner.test.ts',
-    ...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts',
+    ...dispatchPlannerAFiles, ...dispatchPlannerBFiles, ...transitionCloseFiles,
     'temporal-pilot-caller-reissue.test.ts', 'temporal-pilot-caller-reissue-proofs.test.ts',
     'temporal-pilot-caller-reissue-legacy.test.ts', 'temporal-pilot-critique.test.ts', 'temporal-pilot-critique-recovery.test.ts',
   ],
   [temporalPilotDispatchPlannerSlot]: [
-    'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts',
-    'temporal-pilot-planner.test.ts', ...transitionCloseFiles,
+    ...dispatchPlannerAFiles, ...dispatchPlannerBFiles,
+    ...transitionCloseFiles.filter(file => file !== 'temporal-pilot-telegram-policy-transition.test.ts'),
   ],
-  [temporalPilotTransitionCloseSlot]: [...transitionCloseFiles, 'temporal-pilot-telegram-policy-transition.test.ts'],
+  [temporalPilotTransitionCloseSlot]: transitionCloseFiles,
+  [temporalPilotDispatchPlannerSlots[0]]: dispatchPlannerAFiles,
+  [temporalPilotDispatchPlannerSlots[1]]: dispatchPlannerBFiles,
+  [temporalPilotTransitionCloseSlots[0]]: transitionCloseAFiles,
+  [temporalPilotTransitionCloseSlots[1]]: transitionCloseBFiles,
   [temporalPilotCritiqueASlot]: ['temporal-pilot-critique.test.ts'],
   [temporalPilotCritiqueBSlot]: [
     'temporal-pilot-critique-recovery.test.ts', 'temporal-pilot-role-routes.test.ts',

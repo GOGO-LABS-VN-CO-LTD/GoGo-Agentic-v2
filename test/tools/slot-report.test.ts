@@ -175,7 +175,7 @@ void test('#426 a counted shard that loses its minimum is reported; only the lau
 void test('#426 CI fails a slot whose minimum is below the observed cases (Owner 2026-12-10)', () => {
   const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   assert.match(workflow, /- name: Slot minimum covers every observed case[\s\S]*?node --import tsx tools\/slot-report\.ts "\$SLOT" "\$log"/u);
-  const gate = tapGate('integration-postgres-b-recovery');
+  const gate = tapGate('integration-postgres-b-recovery-b');
   const directory = mkdtempSync(join(tmpdir(), 'slot-report-'));
   const run = (count: number) => {
     const file = join(directory, `${count}.tap`);

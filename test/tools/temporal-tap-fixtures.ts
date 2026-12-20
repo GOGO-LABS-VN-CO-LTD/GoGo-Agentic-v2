@@ -1,6 +1,8 @@
 // Independent roster for the Temporal integration file registrations.
 export const dispatchPlannerSlot = 'integration-temporal-pilot-dispatch-planner';
 export const transitionCloseSlot = 'integration-temporal-pilot-transition-close';
+export const dispatchPlannerSlots = [`${dispatchPlannerSlot}-a`, `${dispatchPlannerSlot}-b`] as const;
+export const transitionCloseSlots = [`${transitionCloseSlot}-a`, `${transitionCloseSlot}-b`] as const;
 export const critiqueASlot = 'integration-temporal-pilot-critique-a';
 export const critiqueBSlot = 'integration-temporal-pilot-critique-b';
 
@@ -47,14 +49,22 @@ const legacyTransitionCloseNames = [
 export const telegramTransitionName = '#350 Telegram cutover preserves history and resumes one committed checkpoint';
 export const transitionCloseNames = [telegramTransitionName, ...legacyTransitionCloseNames] as const;
 export const historicalTransitionCloseGate = {
-  slot: transitionCloseSlot, kind: 'tap', script: 'test:temporal-pilot-transition-close:it',
+  slot: transitionCloseSlot, kind: 'tap' as const, script: 'test:temporal-pilot-transition-close:it',
   title: 'Temporal G5 pilot transition and close', minimum: 12, pilotCases: [...legacyTransitionCloseNames],
-} as const;
+};
 export const historicalDispatchPlannerNames = [...legacyDispatchPlannerOnlyNames, ...legacyTransitionCloseNames] as const;
 export const historicalDispatchPlannerGate = {
   slot: dispatchPlannerSlot, kind: 'tap', script: 'test:temporal-pilot-dispatch-planner:it',
   title: 'Temporal G5 pilot dispatch and planner', minimum: 28, pilotCases: [...historicalDispatchPlannerNames],
 } as const;
+
+export const previousDispatchPlannerGate = {
+  ...historicalDispatchPlannerGate, script: 'test:temporal-pilot-planner-only:it', minimum: 17,
+  pilotCases: [...dispatchPlannerOnlyNames],
+};
+export const previousTransitionCloseGate = {
+  ...historicalTransitionCloseGate, minimum: 13, pilotCases: [...transitionCloseNames],
+};
 
 export const critiqueANames = [
   '#332 G5 prepare through pinned shell and durable critic fences: critic-closed',
@@ -89,15 +99,21 @@ export const critiqueBNames = [
 export const critiqueNames = [...critiqueANames, ...critiqueBNames] as const;
 const legacyPilotNames = [...historicalDispatchPlannerNames, telegramTransitionName, ...critiqueNames];
 const pilotNamesBySlot = {
-  [dispatchPlannerSlot]: dispatchPlannerOnlyNames,
-  [transitionCloseSlot]: transitionCloseNames,
+  [dispatchPlannerSlots[0]]: [dispatchPlannerOnlyNames[0]!, dispatchPlannerOnlyNames[1]!, dispatchPlannerOnlyNames[3]!,
+    ...dispatchPlannerOnlyNames.slice(10)] as const,
+  [dispatchPlannerSlots[1]]: [dispatchPlannerOnlyNames[2]!, ...dispatchPlannerOnlyNames.slice(4, 10)] as const,
+  [transitionCloseSlots[0]]: [transitionCloseNames[1], transitionCloseNames[2], transitionCloseNames[3],
+    transitionCloseNames[5], ...transitionCloseNames.slice(11)] as const,
+  [transitionCloseSlots[1]]: [transitionCloseNames[0], transitionCloseNames[4], ...transitionCloseNames.slice(6, 11)] as const,
   [critiqueASlot]: critiqueANames,
   [critiqueBSlot]: critiqueBNames,
 };
-export const pilotSlots = [dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot] as const;
+export const pilotSlots = [...dispatchPlannerSlots, ...transitionCloseSlots, critiqueASlot, critiqueBSlot] as const;
 
 export function pilotNamesFor(slot: string): readonly string[] | undefined {
   if (slot === 'integration-temporal-pilot') return legacyPilotNames;
+  if (slot === dispatchPlannerSlot) return dispatchPlannerOnlyNames;
+  if (slot === transitionCloseSlot) return transitionCloseNames;
   return Object.entries(pilotNamesBySlot).find(([key]) => key === slot)?.[1];
 }
 

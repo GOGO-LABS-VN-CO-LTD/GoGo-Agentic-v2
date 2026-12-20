@@ -8,8 +8,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'yaml';
 import { integrationShards, v2Shards } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
-import { critiqueASlot, critiqueBSlot, dispatchPlannerSlot, pilotReportsFor, transitionCloseSlot } from '../tools/temporal-tap-fixtures.ts';
+import { critiqueASlot, critiqueBSlot, dispatchPlannerSlot, dispatchPlannerSlots, pilotReportsFor, pilotSlots, transitionCloseSlot, transitionCloseSlots } from '../tools/temporal-tap-fixtures.ts';
 import { deniedRPCs } from '../integration/br20-rpc.ts';
+
+const recoverySlots = ['integration-postgres-b-recovery-a', 'integration-postgres-b-recovery-b'] as const;
+const splitSlots = [...recoverySlots, ...dispatchPlannerSlots, ...transitionCloseSlots] as const;
 
 void test('CI builds its integration matrix from the shard registry', async t => {
   const workflow = await readFile(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
@@ -43,6 +46,11 @@ void test('CI builds its integration matrix from the shard registry', async t =>
     const emitted = await readFile(output, 'utf8');
     assert.match(emitted, /^integration_matrix=.+$/m);
     const matrix = JSON.parse(/^integration_matrix=(.+)$/m.exec(emitted)![1]!) as { include: Array<{ name: string; runner: string }> };
+    const splitParents = ['integration-postgres-b-recovery', dispatchPlannerSlot, transitionCloseSlot];
+    assert.deepEqual(
+      matrix.include.map(shard => shard.name).filter(name => splitParents.some(parent => name.startsWith(parent))),
+      splitParents.flatMap(parent => [parent + '-a', parent + '-b']),
+    );
     for (const shard of matrix.include) assert.equal(shard.runner, expected, shard.name);
     assert.deepEqual(matrix.include, integrationShards.map(shard => ({ ...shard, runner: expected })));
   }
@@ -99,8 +107,8 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
     'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
-    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
+    'integration-postgres-b-publication-reconcile', ...recoverySlots, 'integration-postgres-c',
+    'integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
@@ -209,7 +217,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
 
   const temporalShards = integrationShards.filter(shard => shard.kind === 'temporal');
   assert.deepEqual(temporalShards.map(shard => shard.name).sort(),
-    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', critiqueASlot, critiqueBSlot, dispatchPlannerSlot, transitionCloseSlot, 'integration-temporal-workflow']);
+    ['integration-temporal-br20', 'integration-temporal-brain', 'integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow'].sort());
   // BR-20: one direct probe subtest per design §2 full method; the suite asserts that coverage itself,
   // so the shard minimum is exactly that count and only the BR-20 file runs in that shard.
   const br20 = temporalShards.find(shard => shard.name === 'integration-temporal-br20');
@@ -226,7 +234,7 @@ void test('CI requires direct Temporal cases in each slot', async t => {
       `ok 1 - container builder\n# Subtest: ${title}\n        ok 1 - nested case\n` +
       Array.from({ length: count }, (_, i) => `    ok ${i + 1} - direct case\n`).join('') +
       `${outcome}\n# tests ${count + 3}\n# fail 0\n# skipped 0\n# todo 0\n`;
-    const cases = (name === dispatchPlannerSlot || name === critiqueASlot || name === critiqueBSlot || name === transitionCloseSlot) ? pilotReportsFor(name) : [
+    const cases = pilotSlots.some(slot => slot === name) ? pilotReportsFor(name as typeof pilotSlots[number]) : [
       { label: 'full suite', log: report(minimum), passes: true },
       { label: 'helper and nested cases do not replace a direct case', log: report(minimum - 1), passes: false },
       { label: 'wrong suite', log: report(minimum).replaceAll(title, 'Other suite'), passes: false },
@@ -427,10 +435,10 @@ void test('#135 integration rejects a missing named shard even when the matrix s
 
   const postgresC = 'integration-postgres-c';
   const publication = integrationShards.find(({ name }) => name === 'integration-postgres-b-publication');
-  const dispatchPlanner = integrationShards.find(({ name }) => name === dispatchPlannerSlot);
+  const dispatchPlanner = integrationShards.find(({ name }) => name === dispatchPlannerSlots[0]);
   assert.ok(publication && dispatchPlanner);
   const protectedShards = [
-    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && name !== dispatchPlannerSlot && name !== critiqueASlot && name !== critiqueBSlot),
+    ...integrationShards.filter(({ name }) => !name.startsWith('integration-postgres-b-') && !dispatchPlannerSlots.some(slot => slot === name) && name !== critiqueASlot && name !== critiqueBSlot),
     { name: 'integration-postgres-b', gate: publication.gate },
     { name: 'integration-temporal-pilot', gate: dispatchPlanner.gate },
   ];
@@ -469,26 +477,46 @@ void test('#135 integration rejects a missing named shard even when the matrix s
       }
     }
   });
-  await t.test('#458 checks the new pilot job against the protected gate on the transition PR', () => {
-    const previous = integrationShards.filter(shard => shard.name !== transitionCloseSlot);
+  await t.test('#458 checks the new pilot job against the protected dispatch gate', () => {
+    const legacyDispatch = { name: dispatchPlannerSlot, gate: dispatchPlanner.gate };
+    const transitionClose = { name: transitionCloseSlot, gate: dispatchPlanner.gate };
+    const previous = [...integrationShards.filter(shard =>
+      ![...dispatchPlannerSlots, ...transitionCloseSlots].some(slot => slot === shard.name)), legacyDispatch];
+    const candidate = [...previous, transitionClose];
     const base = useRegistry(previous);
-    const withoutJob = firstRun.filter(job => job.name !== transitionCloseSlot);
-    fail(run(base, [withoutJob]), new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
+    const jobs = [scope, ...candidate.map(shardJob)];
+    const withoutJob = jobs.filter(job => job.name !== transitionCloseSlot);
+    fail(run(base, [withoutJob], { matrix: { include: candidate } }), new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
     const forgedGate = { name: transitionCloseSlot, gate: 'Different gate' };
     fail(run(base, [[...withoutJob, shardJob(forgedGate)]], {
       matrix: { include: [...previous, forgedGate] },
     }), new RegExp(`Missing successful gate for ${transitionCloseSlot}`));
-    pass(run(base, [firstRun]));
+    pass(run(base, [jobs], { matrix: { include: candidate } }));
     fail(run(base, [withoutJob], { matrix: { include: previous } }),
       new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
-    fail(run(fullGate, [withoutJob], { matrix: { include: previous } }),
-      new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
+  });
+  await t.test('#521 aggregate requires both jobs in each split with protected parent or child gates', () => {
+    const previous = useRegistry([
+      ...integrationShards.filter(shard => !splitSlots.some(slot => slot === shard.name)),
+      { name: 'integration-postgres-b-recovery', gate: publication.gate },
+      { name: dispatchPlannerSlot, gate: dispatchPlanner.gate },
+      { name: transitionCloseSlot, gate: dispatchPlanner.gate },
+    ]);
+    for (const workflowGate of [previous, fullGate]) {
+      pass(run(workflowGate, [firstRun]));
+      for (const slot of splitSlots) {
+        const jobs = firstRun.filter(job => job.name !== slot);
+        const include = integrationShards.filter(shard => shard.name !== slot);
+        fail(run(workflowGate, [jobs]), new RegExp(`Missing integration shards: ${slot}`));
+        fail(run(workflowGate, [jobs], { matrix: { include } }), new RegExp(`Missing integration shards: ${slot}`));
+      }
+    }
   });
   const preSplitShards = protectedShards.filter(({ name }) => name !== postgresC);
   await t.test('#420 both replacements inherit the exact gate from each old protected slot', () => {
     const protectedGate = useRegistry(protectedShards);
     pass(run(protectedGate, [firstRun]));
-    for (const slot of [publication.name, 'integration-postgres-b-recovery', dispatchPlannerSlot, critiqueASlot, critiqueBSlot]) {
+    for (const slot of [publication.name, ...recoverySlots, ...dispatchPlannerSlots, critiqueASlot, critiqueBSlot]) {
       const missingShard = integrationShards.filter(({ name }) => name !== slot);
       fail(run(protectedGate, [firstRun.filter(job => job.name !== slot)], { matrix: { include: missingShard } }),
         new RegExp(`Missing integration shards: ${slot}`));

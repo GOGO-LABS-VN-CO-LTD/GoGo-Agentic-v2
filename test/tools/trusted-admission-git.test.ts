@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { v2UnitShards } from '../../tools/ci-shards.ts';
+import { integrationShards, v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
@@ -503,8 +503,8 @@ void test('#426 a new pilot slot enforces its named roster only after merge', t 
 
 void test('#458 inspect keeps the protected pilot roster through both proposals', t => {
   const { dir, write, snapshot } = newRepo(t);
-  const source = historicalDispatchPlannerGate;
-  const destination = historicalTransitionCloseGate;
+  const source = { ...historicalDispatchPlannerGate, pilotCases: [...historicalDispatchPlannerGate.pilotCases] };
+  const destination = { ...historicalTransitionCloseGate, pilotCases: [...historicalTransitionCloseGate.pilotCases] };
   const splitCases = destination.pilotCases;
   assert.deepEqual(protectedPolicy.roster.find(gate => gate.slot === destination.slot), {
     ...destination, minimum: 13, pilotCases: [...transitionCloseNames],
@@ -528,7 +528,7 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => inspect(dir, 'develop', base, splitHead, base), /minimum must be at least 28/);
   const proposal = inspect(dir, 'develop', stagedHead, splitHead, stagedHead);
   assert.deepEqual(proposal.policy.roster, staged);
-  assert.equal(proposal.evaluation.rosterDigest, rosterDigest(proposal.policy.roster));
+  assert.equal(proposal.evaluation.rosterDigest, rosterDigest(staged));
   assert.notEqual(proposal.evaluation.proposedDigest, proposal.evaluation.policyDigest);
   assert.throws(() => requireUnchangedPolicy(proposal.evaluation), /policy changed/);
   const activeSource = proposal.policy.roster.find(gate => gate.slot === source.slot)!;
@@ -570,6 +570,10 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Changed destination command', stagedHead), stagedHead),
     /minimum must be at least 28/);
   write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
+    gate.slot === source.slot ? { ...gate, script: source.script } : gate) }));
+  assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Changed retained planner command', stagedHead), stagedHead),
+    /Proposed integration-temporal-pilot-dispatch-planner minimum must be at least 28/);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster: split.map(gate =>
     gate.slot === source.slot ? { ...gate, minimum: 15 } : gate) }));
   assert.throws(() => inspect(dir, 'develop', stagedHead, snapshot('Lower source minimum', stagedHead), stagedHead),
     /minimum must be at least 28/);
@@ -586,7 +590,7 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
 });
 
 void test('#523 inspect accepts the staged partitions and runs the protected parent roster', t => {
-  const { dir, write, snapshot } = newRepo(t);
+  const { dir, git, write, snapshot, reset } = newRepo(t);
   const base = snapshot('Protected roster before #522');
   type TapGate = Extract<(typeof protectedPolicy.roster)[number], { kind: 'tap' }>;
   // Freeze the #522 proposal from eb70727 independently of the protected registry.
@@ -702,6 +706,41 @@ void test('#523 inspect accepts the staged partitions and runs the protected par
   assert.deepEqual(selected, protectedPolicy.roster);
   assert.equal(evaluation.rosterDigest, rosterDigest(protectedPolicy.roster));
   assert.ok(destinations.every(destination => !selected.some(gate => gate.slot === destination.slot)));
+  assert.ok(destinations.every(destination => !integrationShards.some(shard => shard.name === destination.slot)));
+
+  // Run inspect from isolated protected checkouts while keeping the candidate declaration and roster identical.
+  const registryPath = 'tools/ci-shards.ts';
+  const declaredRegistry = readFileSync(join(root, registryPath), 'utf8');
+  const undeclaredRegistry = declaredRegistry.replace('export const protectedIntegrationSplits', 'const allSplits') +
+    "\nexport const protectedIntegrationSplits = allSplits.filter(({ destinations: [child] }) => child.splitFrom !== 'integration-postgres-b-recovery');\n";
+  reset(base);
+  write(registryPath, undeclaredRegistry);
+  const undeclared = snapshot('Protected registry before staging PostgreSQL', base);
+  write(registryPath, declaredRegistry);
+  const declared = snapshot('Protected registry stages PostgreSQL', undeclared);
+  write(policyPath, JSON.stringify({ ...protectedPolicy, roster }));
+  const candidate = snapshot('Candidate declares and proposes the same partitions', undeclared);
+  const checkout = join(dir, '.git/protected-runtime');
+  cpSync(join(root, 'tools'), join(checkout, 'tools'), { recursive: true });
+  writeFileSync(join(checkout, 'package.json'), '{"type":"module"}');
+  symlinkSync(join(root, 'node_modules'), join(checkout, 'node_modules'));
+  function inspectFromCheckout(control: string) {
+    writeFileSync(join(checkout, registryPath), git('show', `${control}:${registryPath}`));
+    return spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', `
+      import { inspect } from './tools/trusted-admission/inspect.ts';
+      const [dir, base, candidate] = process.argv.slice(1);
+      console.log(JSON.stringify(inspect(dir, 'develop', base, candidate, base)));
+    `, dir, control, candidate], { cwd: checkout, encoding: 'utf8' });
+  }
+  const candidateOnly = inspectFromCheckout(undeclared);
+  assert.equal(candidateOnly.status, 1, candidateOnly.error?.message);
+  assert.match(candidateOnly.stderr, /Proposed integration-postgres-b-recovery minimum must be at least 13/);
+  const protectedDeclaration = inspectFromCheckout(declared);
+  assert.equal(protectedDeclaration.status, 0, protectedDeclaration.stderr);
+  const inspected = JSON.parse(protectedDeclaration.stdout) as ReturnType<typeof inspect>;
+  assert.deepEqual(inspected.policy.roster, protectedPolicy.roster);
+  assert.equal(inspected.evaluation.rosterDigest, rosterDigest(protectedPolicy.roster));
+  reset(base);
 
   for (const [first, second] of partitions) {
     const parentSlot = first.slot.slice(0, -2);

@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1013,
+    minimum: 1015,
     skipped: 47,
     gate: 'Run V2 unit A',
   },
@@ -212,14 +212,79 @@ export const integrationShards = [
   },
 ] as const;
 
-// #523 lets trusted admission review these #522 destinations while the protected parent slots still run.
-export const stagedIntegrationPartitions = [
+type SplitChild = {
+  slot: string;
+  kind: 'tap';
+  splitFrom: string;
+  requiresActive?: true;
+  script: string;
+  title: string;
+  minimum: number;
+} & ({ pilotCases: readonly string[]; requiredCases?: never } |
+  { requiredCases: readonly string[]; pilotCases?: never });
+
+// Each entry declares one partition of a protected parent. Keep these out of the CI matrix.
+export const protectedIntegrationSplits: readonly { destinations: readonly [SplitChild, SplitChild, ...SplitChild[]] }[] = [
+  // #458 kept the planner slot ID and staged transition-close before lowering its minimum.
   {
-    parent: 'integration-postgres-b-recovery',
+    destinations: [
+      {
+        slot: 'integration-temporal-pilot-dispatch-planner',
+        kind: 'tap',
+        splitFrom: 'integration-temporal-pilot-dispatch-planner',
+        script: 'test:temporal-pilot-planner-only:it',
+        title: 'Temporal G5 pilot dispatch and planner',
+        minimum: 16,
+        pilotCases: [
+          '#245 G5 approved pilot task reaches durable dispatchability',
+          '#327 production dispatch preload keeps the off-host attempt bound through replay',
+          '#382 Temporal replacement worker recovers claim and custody receipts',
+          '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
+          '#383 G5 material revision preserves the logical run and requires fresh approval',
+          '#383 G5 unrelated base movement preserves the approved revision',
+          '#383 G5 forged base refresh cannot move the publish base',
+          'F-06 G5 exported manifest denies out-of-scope workload changes',
+          'G5 worker proof is denied on an upgraded deployment before explicit commission',
+          '#331 G5 prepare binds a loopback planner settlement before critique',
+          '#331 G5 Owner approval rejects a revoked planner grant snapshot',
+          '#331 G5 restart retains an ambiguous planner reservation without a second call',
+          '#331 G5 rejects a different served model before candidate custody',
+          '#331 G5 credential and switch refusals happen before provider start',
+          '#331 G5 restart settles a retained authenticated planner response once',
+          '#374 G5 prepare grants a fresh turn to an old Goal',
+        ],
+      },
+      {
+        slot: 'integration-temporal-pilot-transition-close',
+        kind: 'tap',
+        splitFrom: 'integration-temporal-pilot-dispatch-planner',
+        requiresActive: true,
+        script: 'test:temporal-pilot-transition-close:it',
+        title: 'Temporal G5 pilot transition and close',
+        minimum: 12,
+        pilotCases: [
+          '#441 Owner transition preserves and completes the original pilot RUN',
+          '#441 Owner transition rejects drift and serializes receipt commits',
+          '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
+          '#443 G5 publish denies an expired verifier until the same tuple is signed again',
+          '#450 pre-plan close rejects invalid Owner proof and Temporal lineage',
+          '#450 start_reasoning and pre-plan cancel serialize under the Goal lock',
+          '#450 retry resumes a committed cancel before projection',
+          '#450 retry waits for Temporal completion after finish_cancel commits',
+          '#450 closes the old Goal before transitioning the approved RUN',
+          '#450 pre-plan close refuses durable work and recovery at both steps',
+          '#450 pre-plan cancel waits for a slow worker with an expired grant',
+          '#450 pre-plan cancel times out when the worker never polls',
+        ],
+      },
+    ],
+  },
+  {
     destinations: [
       {
         slot: 'integration-postgres-b-recovery-a',
         kind: 'tap',
+        splitFrom: 'integration-postgres-b-recovery',
         script: 'test:it:b:recovery:a',
         title: 'PostgreSQL G5 recovery A',
         minimum: 6,
@@ -232,6 +297,7 @@ export const stagedIntegrationPartitions = [
       {
         slot: 'integration-postgres-b-recovery-b',
         kind: 'tap',
+        splitFrom: 'integration-postgres-b-recovery',
         script: 'test:it:b:recovery:b',
         title: 'PostgreSQL G5 recovery B',
         minimum: 7,
@@ -243,11 +309,11 @@ export const stagedIntegrationPartitions = [
     ],
   },
   {
-    parent: 'integration-temporal-pilot-dispatch-planner',
     destinations: [
       {
         slot: 'integration-temporal-pilot-dispatch-planner-a',
         kind: 'tap',
+        splitFrom: 'integration-temporal-pilot-dispatch-planner',
         script: 'test:temporal-pilot-dispatch-planner-a:it',
         title: 'Temporal G5 pilot dispatch and planner A',
         minimum: 10,
@@ -267,6 +333,7 @@ export const stagedIntegrationPartitions = [
       {
         slot: 'integration-temporal-pilot-dispatch-planner-b',
         kind: 'tap',
+        splitFrom: 'integration-temporal-pilot-dispatch-planner',
         script: 'test:temporal-pilot-dispatch-planner-b:it',
         title: 'Temporal G5 pilot dispatch and planner B',
         minimum: 7,
@@ -283,11 +350,11 @@ export const stagedIntegrationPartitions = [
     ],
   },
   {
-    parent: 'integration-temporal-pilot-transition-close',
     destinations: [
       {
         slot: 'integration-temporal-pilot-transition-close-a',
         kind: 'tap',
+        splitFrom: 'integration-temporal-pilot-transition-close',
         script: 'test:temporal-pilot-transition-close-a:it',
         title: 'Temporal G5 pilot transition and close A',
         minimum: 6,
@@ -303,6 +370,7 @@ export const stagedIntegrationPartitions = [
       {
         slot: 'integration-temporal-pilot-transition-close-b',
         kind: 'tap',
+        splitFrom: 'integration-temporal-pilot-transition-close',
         script: 'test:temporal-pilot-transition-close-b:it',
         title: 'Temporal G5 pilot transition and close B',
         minimum: 7,
@@ -318,7 +386,7 @@ export const stagedIntegrationPartitions = [
       },
     ],
   },
-] as const;
+];
 
 if (import.meta.main) {
   const { GITHUB_OUTPUT, INTEGRATION_RUNNER } = process.env;

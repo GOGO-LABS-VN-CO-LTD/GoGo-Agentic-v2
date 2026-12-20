@@ -49,11 +49,25 @@ import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
+import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
+import { closeRecoveryFaultEnv, launchPilotWrapper, waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('#509/497 recovery admission wait preserves an early await-claim wrapper exit', { timeout: 40_000 }, async t => {
+  const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
+  const entry = await fs.realpath('src/entry/g5-pilot-dispatch-preload.ts');
+  const env = { ...process.env, G5_DISPATCH_PRELOAD: entry, G5_DISPATCH_PRELOAD_SHA256: sha256(await fs.readFile(entry)),
+    ...await closeRecoveryFaultEnv() };
+  await fault.rejects(waitForCloseRecoveryAdmission(t.signal, signal => {
+    const child = launchPilotWrapper('await-claim', '/dev/null', ['pilot-goal', 'digest', '1', 'close-unadmitted-poll'], { env, signal });
+    fault.observe(child.child);
+    return child;
+  }, () => Promise.resolve(false)));
+});
 
 void test('#497 reads a stopped denial from runtime custody outside the execution tenant root', async t => {
   const pilot = fixture(t, 'ordered');

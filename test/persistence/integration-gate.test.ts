@@ -479,28 +479,32 @@ void test('#135 integration rejects a missing named shard even when the matrix s
   });
   await t.test('#458 checks the new pilot job against the protected dispatch gate', () => {
     const legacyDispatch = { name: dispatchPlannerSlot, gate: dispatchPlanner.gate };
-    const transitionClose = { name: transitionCloseSlot, gate: dispatchPlanner.gate };
     const previous = [...integrationShards.filter(shard =>
       ![...dispatchPlannerSlots, ...transitionCloseSlots].some(slot => slot === shard.name)), legacyDispatch];
-    const candidate = [...previous, transitionClose];
     const base = useRegistry(previous);
+    const candidate = integrationShards;
     const jobs = [scope, ...candidate.map(shardJob)];
-    const withoutJob = jobs.filter(job => job.name !== transitionCloseSlot);
-    fail(run(base, [withoutJob], { matrix: { include: candidate } }), new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
-    const forgedGate = { name: transitionCloseSlot, gate: 'Different gate' };
+    const missingSlot = transitionCloseSlots[0];
+    const withoutJob = jobs.filter(job => job.name !== missingSlot);
+    fail(run(base, [withoutJob]), new RegExp(`Missing integration shards: ${missingSlot}`));
+    const forgedGate = { name: missingSlot, gate: 'Different gate' };
     fail(run(base, [[...withoutJob, shardJob(forgedGate)]], {
-      matrix: { include: [...previous, forgedGate] },
-    }), new RegExp(`Missing successful gate for ${transitionCloseSlot}`));
-    pass(run(base, [jobs], { matrix: { include: candidate } }));
-    fail(run(base, [withoutJob], { matrix: { include: previous } }),
-      new RegExp(`Missing integration shards: ${transitionCloseSlot}`));
+      matrix: { include: candidate.map(shard => shard.name === missingSlot ? forgedGate : shard) },
+    }), new RegExp(`Missing successful gate for ${missingSlot}`));
+    pass(run(base, [jobs]));
+    const withoutPair = candidate.filter(shard => !transitionCloseSlots.some(slot => slot === shard.name));
+    fail(run(base, [[scope, ...withoutPair.map(shardJob)]], { matrix: { include: withoutPair } }),
+      new RegExp(`Missing integration shards: ${transitionCloseSlots.join(', ')}`));
   });
-  await t.test('#521 aggregate requires both jobs in each split with protected parent or child gates', () => {
+  await t.test('#521 aggregate requires both jobs in each split with protected parent or child gates', async t => {
+    const splitParents = [
+      { name: 'integration-postgres-b-recovery', gate: publication.gate, slots: recoverySlots },
+      { name: dispatchPlannerSlot, gate: dispatchPlanner.gate, slots: dispatchPlannerSlots },
+      { name: transitionCloseSlot, gate: dispatchPlanner.gate, slots: transitionCloseSlots },
+    ];
     const previous = useRegistry([
       ...integrationShards.filter(shard => !splitSlots.some(slot => slot === shard.name)),
-      { name: 'integration-postgres-b-recovery', gate: publication.gate },
-      { name: dispatchPlannerSlot, gate: dispatchPlanner.gate },
-      { name: transitionCloseSlot, gate: dispatchPlanner.gate },
+      ...splitParents.map(({ name, gate }) => ({ name, gate })),
     ]);
     for (const workflowGate of [previous, fullGate]) {
       pass(run(workflowGate, [firstRun]));
@@ -510,6 +514,16 @@ void test('#135 integration rejects a missing named shard even when the matrix s
         fail(run(workflowGate, [jobs]), new RegExp(`Missing integration shards: ${slot}`));
         fail(run(workflowGate, [jobs], { matrix: { include } }), new RegExp(`Missing integration shards: ${slot}`));
       }
+    }
+    for (const { name, gate, slots } of splitParents) {
+      await t.test(`rejects replacing both children with a successful ${name}`, () => {
+        const parent = { name, gate };
+        const include = [...integrationShards.filter(shard => !slots.some(slot => slot === shard.name)), parent];
+        const jobs = [scope, ...include.map(shardJob)];
+        for (const workflowGate of [previous, fullGate]) {
+          fail(run(workflowGate, [jobs], { matrix: { include } }), new RegExp(`Unexpected legacy shard: ${name}`));
+        }
+      });
     }
   });
   const preSplitShards = protectedShards.filter(({ name }) => name !== postgresC);

@@ -591,6 +591,10 @@ jobs:
           const recovery = 'integration-postgres-b-recovery';
           const dispatchPlanner = 'integration-temporal-pilot-dispatch-planner';
           const transitionClose = 'integration-temporal-pilot-transition-close';
+          // The protected roster can still supply parent gates, but the matrix must run the children.
+          for (const parent of [recovery, dispatchPlanner, transitionClose]) {
+            if (matrixNames.has(parent)) throw new Error(`Unexpected legacy shard: ${parent}`);
+          }
           const children = slot => [`${slot}-a`, `${slot}-b`];
           const selectedSlots = slot => children(slot).some(child => matrixNames.has(child) || expected.has(child))
             ? children(slot) : [slot];

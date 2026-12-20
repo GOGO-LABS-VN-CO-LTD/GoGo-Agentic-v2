@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { Event } from '../contracts/domain.ts';
-import { WorkflowClient, WorkflowExecutionAlreadyStartedError } from '@temporalio/client';
+import { QueryRejectedError, WorkflowClient, WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError } from '@temporalio/client';
 import type { Client } from '@temporalio/client';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -282,15 +282,18 @@ export type PilotFenceQuery = { signal: AbortSignal; deadline?: number };
 export type PilotWorkflowFence = (goal: string, lineage: string, sequence: number, token: string,
   bound: PilotFenceQuery) => Promise<PilotFenceResult>;
 
+const closedWorkflow = Symbol();
+
 async function queryPilotSnapshot(client: Client, query: () => Promise<unknown>, bound: PilotFenceQuery) {
   const { deadline = Infinity, signal } = bound;
   const now = performance.now();
   const end = Math.min(now + 2_000, deadline);
   if (signal.aborted || now >= end) return undefined;
   const result = await untilAborted(client.connection.withAbortSignal(signal, () =>
-    client.connection.withDeadline(Date.now() + Math.floor(end - now), query)), signal).catch(() => undefined);
+    client.connection.withDeadline(Date.now() + Math.floor(end - now), query)), signal).catch((error: unknown) =>
+    error instanceof QueryRejectedError || error instanceof WorkflowNotFoundError ? closedWorkflow : undefined);
   if (signal.aborted || performance.now() >= end) return undefined;
-  return snapshotSchema.safeParse(result).data;
+  return result === closedWorkflow ? closedWorkflow : snapshotSchema.safeParse(result).data;
 }
 
 // Fresh-goal planning uses the committed create cursor as its Temporal fence.
@@ -312,6 +315,7 @@ export function pilotPlanningFence(client: Client, created: Event, environmentId
     if (!state || ('signal' in bound && (bound.signal.aborted || performance.now() >= (bound.deadline ?? Infinity)))) {
       return 'indeterminate';
     }
+    if (state === closedWorkflow) return 'moved';
     return state.goal === goal && state.lineage === lineage && state.phase === 'intake'
       && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
       && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
@@ -324,11 +328,13 @@ export function pilotPlanningFence(client: Client, created: Event, environmentId
 }
 
 export function pilotReplanFence(client: Client, key: string): PilotWorkflowFence {
+  const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection, queryRejectCondition: 'NOT_OPEN' });
   return async (goal, lineage, sequence, token, bound) => {
     if (goal !== key) return 'moved';
     const state = await queryPilotSnapshot(client,
-      () => client.workflow.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY), bound);
+      () => workflows.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY), bound);
     if (!state || bound.signal.aborted || performance.now() >= (bound.deadline ?? Infinity)) return 'indeterminate';
+    if (state === closedWorkflow) return 'moved';
     return state.goal === goal && state.lineage === lineage && state.phase === 'replanning'
       && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
       && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough

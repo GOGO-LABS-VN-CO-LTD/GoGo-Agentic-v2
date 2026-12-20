@@ -26,6 +26,7 @@ export type PilotPlanRequest = {
   revision: number;
   signal: AbortSignal;
   workflowFence: PilotWorkflowFence;
+  projectionDeadline?: number;
   successor?: PlanVersion;
 };
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;

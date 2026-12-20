@@ -4,15 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { resultManifestSchema, type ResultManifest } from './trusted-admission/contract.ts';
-import { hostGateName } from './trusted-admission/control.ts';
+import { gateJob, hostGateName, jobRecordSchema, suiteSlot } from './trusted-admission/control.ts';
 import { guestTimeout } from './trusted-admission/gate.ts';
-import { numericId } from './trusted-admission/github.ts';
+import { jobSchema, numericId } from './trusted-admission/github.ts';
 
 const executorWorkflow = 'trusted-admission-executor.yml';
 const budgetMs = guestTimeout * 0.7;
 const runList = z.array(z.object({ databaseId: numericId, attempt: numericId }));
-type Proof = ResultManifest['proofs'][number];
-type Timing = { elapsedMs: number; proof: Proof };
+const jobPages = z.array(z.object({ jobs: z.array(jobSchema) }));
+type SlotJob = Pick<ResultManifest['proofs'][number], 'slot' | 'runId' | 'attempt' | 'jobId'>;
+type Timing = { elapsedMs: number; job: SlotJob };
 type SlotBudget = { samples: number; max?: Timing };
 
 function gh(...args: string[]): string | undefined {
@@ -24,27 +25,62 @@ function gh(...args: string[]): string | undefined {
   return result.status === 0 ? result.stdout : undefined;
 }
 
-function readReceipt(runId: number, attempt: number) {
+function downloadManifest(runId: number, name: string): unknown {
   const directory = mkdtempSync(join(tmpdir(), 'ta-slot-budget-'));
   try {
-    const downloaded = gh('run', 'download', String(runId), '--name', `admission-result-${attempt}`, '--dir', directory);
+    const downloaded = gh('run', 'download', String(runId), '--name', name, '--dir', directory);
     if (downloaded === undefined) return undefined;
-    const receipt = resultManifestSchema.parse(JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8')));
-    if (receipt.executor.runId !== runId || receipt.executor.attempt !== attempt ||
-        receipt.proofs.some(proof => proof.runId !== runId || proof.attempt !== attempt ||
-          !proof.executed || proof.exitCode !== 0 || proof.gateConclusion !== 'success') ||
-        new Set(receipt.proofs.map(proof => proof.slot)).size !== receipt.proofs.length ||
-        new Set(receipt.proofs.map(proof => proof.jobId)).size !== receipt.proofs.length) {
-      throw new Error(`Executor receipt does not match run=${runId} attempt=${attempt}`);
-    }
-    return receipt;
+    return JSON.parse(readFileSync(join(directory, 'manifest.json'), 'utf8'));
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-function jobTiming(proof: Proof): number | undefined {
-  const { runId, attempt, jobId, slot } = proof;
+function readReceipt(runId: number, attempt: number) {
+  const manifest = downloadManifest(runId, `admission-result-${attempt}`);
+  if (manifest === undefined) return undefined;
+  const receipt = resultManifestSchema.parse(manifest);
+  if (receipt.executor.runId !== runId || receipt.executor.attempt !== attempt ||
+      receipt.proofs.some(proof => proof.runId !== runId || proof.attempt !== attempt ||
+        !proof.executed || proof.exitCode !== 0 || proof.gateConclusion !== 'success') ||
+      new Set(receipt.proofs.map(proof => proof.slot)).size !== receipt.proofs.length ||
+      new Set(receipt.proofs.map(proof => proof.jobId)).size !== receipt.proofs.length) {
+    throw new Error(`Executor receipt does not match run=${runId} attempt=${attempt}`);
+  }
+  return receipt;
+}
+
+function readSlotJobs(runId: number, attempt: number): SlotJob[] {
+  // Collect is skipped when a sibling slot fails, even if this job uploaded its receipt.
+  const listing = gh('api', `repos/{owner}/{repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`,
+    '--paginate', '--slurp');
+  if (listing === undefined) return [];
+  const jobs = jobPages.parse(JSON.parse(listing)).flatMap(page => page.jobs);
+  const slots: SlotJob[] = [];
+  for (const job of jobs) {
+    const slot = suiteSlot.exec(job.name ?? '')?.[1];
+    if (!slot || slot === 'none' || job.run_id !== runId ||
+        (job.run_attempt !== undefined && job.run_attempt !== attempt) ||
+        job.status !== 'completed' || job.conclusion !== 'success') continue;
+    try {
+      gateJob(jobs, job, slot);
+    } catch {
+      continue;
+    }
+    const manifest = downloadManifest(runId, `admission-job-${attempt}-${slot}`);
+    if (manifest === undefined) continue;
+    const receipt = jobRecordSchema.parse(manifest);
+    if (receipt.executor.runId !== runId || receipt.executor.attempt !== attempt || receipt.slot !== slot ||
+        !job.check_run_url.endsWith(`/check-runs/${receipt.checkRunId}`) ||
+        receipt.measuredSha === null || receipt.observation === null) {
+      throw new Error(`Slot receipt does not match ${slot} run=${runId} attempt=${attempt} job=${job.id}`);
+    }
+    slots.push({ slot, runId, attempt, jobId: job.id });
+  }
+  return slots;
+}
+
+function jobTiming({ runId, attempt, jobId, slot }: SlotJob): number | undefined {
   const log = gh('run', 'view', String(runId), '--attempt', String(attempt), '--job', String(jobId), '--log');
   const prefix = `Admission / ${slot}\t${hostGateName}\t`;
   for (const line of log?.split(/\r?\n/) ?? []) {
@@ -67,20 +103,20 @@ function main(args: string[]) {
   const slots = new Map<string, SlotBudget>();
   for (const { databaseId: runId, attempt } of runs) {
     const receipt = readReceipt(runId, attempt);
-    if (!receipt) {
+    const jobs = receipt?.proofs ?? readSlotJobs(runId, attempt);
+    if (!receipt && jobs.length === 0) {
       console.warn(`run=${runId} attempt=${attempt} NO DATA (receipt unavailable)`);
-      continue;
     }
-    for (const proof of receipt.proofs) {
-      const budget = slots.get(proof.slot) ?? { samples: 0 };
-      slots.set(proof.slot, budget);
-      const elapsedMs = jobTiming(proof);
+    for (const job of jobs) {
+      const budget = slots.get(job.slot) ?? { samples: 0 };
+      slots.set(job.slot, budget);
+      const elapsedMs = jobTiming(job);
       if (elapsedMs === undefined) {
-        console.warn(`${proof.slot} run=${runId} attempt=${attempt} job=${proof.jobId} NO DATA (timing unavailable)`);
+        console.warn(`${job.slot} run=${runId} attempt=${attempt} job=${job.jobId} NO DATA (timing unavailable)`);
         continue;
       }
       budget.samples++;
-      if (!budget.max || elapsedMs > budget.max.elapsedMs) budget.max = { elapsedMs, proof };
+      if (!budget.max || elapsedMs > budget.max.elapsedMs) budget.max = { elapsedMs, job };
     }
   }
 
@@ -90,7 +126,7 @@ function main(args: string[]) {
       console.log(`${slot} samples=0 p-max=NO DATA`);
       continue;
     }
-    const { elapsedMs, proof: { runId, attempt, jobId } } = max;
+    const { elapsedMs, job: { runId, attempt, jobId } } = max;
     console.log(`${slot} samples=${samples} p-max=${elapsedMs} ms run=${runId} attempt=${attempt} job=${jobId} overBudget=${elapsedMs > budgetMs ? 'yes' : 'no'}`);
   }
   if (slots.size === 0) console.log('NO DATA');

@@ -13,12 +13,13 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
 import { DatabaseSync } from 'node:sqlite';
 import { Connection, TerminatedFailure, WorkflowClient, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
@@ -50,7 +51,7 @@ import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStopped
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
-import { closeRecoveryFaultEnv, launchPilotWrapper, waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
+import { closeRecoveryFaultEnv, launchPilotWrapper, prepareCriticRetry, waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
@@ -67,6 +68,27 @@ void test('#509/497 recovery admission wait preserves an early await-claim wrapp
     fault.observe(child.child);
     return child;
   }, () => Promise.resolve(false)));
+});
+
+void test('#517 critic prestart retry preserves the prepare child rejection', async () => {
+  const code = 73;
+  const stderr = 'S517_CRITIC_RETRY\n';
+  let original: unknown;
+  await assert.rejects(prepareCriticRetry(async override => {
+    assert.deepEqual(override, { G5_TEST_PILOT_CRITIC: 'pass' });
+    return promisify(execFile)(process.execPath, [
+      '-e', 'process.stderr.write(process.argv[1]); process.exitCode = Number(process.argv[2]);', stderr, String(code),
+    ]).catch((error: unknown) => {
+      original = error;
+      return error;
+    });
+  }, { planDigest: 'a'.repeat(64) }), (actual: unknown) => {
+    assert.strictEqual(actual, original);
+    assert.ok(actual instanceof Error && 'code' in actual && 'stderr' in actual);
+    assert.equal(actual.code, code);
+    assert.equal(actual.stderr, stderr);
+    return true;
+  });
 });
 
 void test('#497 reads a stopped denial from runtime custody outside the execution tenant root', async t => {

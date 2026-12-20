@@ -68,7 +68,7 @@ export function hostGateStep(job: Pick<Job, 'steps'>, conclusion: 'success' | 'f
 }
 const attempt = z.strictObject({ runId: numericId, attempt: numericId });
 const artifact = attempt.extend({ artifactId: numericId, contentDigest: z.string().regex(/^[0-9a-f]{64}$/) });
-const jobRecordSchema = z.strictObject({
+export const jobRecordSchema = z.strictObject({
   executor: attempt, requestArtifact: artifact, nonce: z.string().regex(/^[0-9a-f]{64}$/),
   checkRunId: numericId, slot: z.string(), measuredSha: sha.nullable(), observation: observationSchema.nullable(),
 });
@@ -645,7 +645,7 @@ function requestSubject(request: RequestManifest) {
 }
 
 const suiteJobs = (jobs: Job[], slot: string) => jobs.filter(job => job.name === `Admission / ${slot}`);
-const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
+export const suiteSlot = /^Admission \/ ([a-z0-9][a-z0-9-]{0,63})$/;
 
 export type FailedSuiteJob = { slot: string; runId: number; attempt: number; jobId: number };
 

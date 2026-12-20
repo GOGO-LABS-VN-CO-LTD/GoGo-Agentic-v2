@@ -11,6 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { Client, Connection } from '@temporalio/client';
+import { decodeTimeoutType, defaultPayloadConverter, TimeoutType } from '@temporalio/common';
+import type { Payload } from '@temporalio/common';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
@@ -43,6 +45,7 @@ import { Commands, CommandSchema, databaseTime, pilotRequestNamespace, workflowK
 import { PolicyDenied, PolicyGate } from '../../src/persistence/policy.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
+import { anchorSchema } from '../../src/temporal/workflows/schema.ts';
 import { normalizeCliUsage, UsageLedgerRecordSchema } from '../../src/contracts/usage.ts';
 import { goalResource, ingressRequest, operationRegistry } from '../../src/persistence/ingress-policy.ts';
 import { PolicyAdmin } from '../../src/persistence/policy.ts';
@@ -87,7 +90,7 @@ const productionPreload = './src/entry/g5-pilot-dispatch-preload.ts';
 const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
 
 export function launchPilotWrapper(verb: string, configPath: string, args: string[], options: {
-  env: NodeJS.ProcessEnv; signal: AbortSignal;
+  env: NodeJS.ProcessEnv; signal: AbortSignal | undefined;
 }) {
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
 }
@@ -441,7 +444,7 @@ export const pilotCriticCases = {
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
-  | 'transition' | 'close-unadmitted';
+  | 'transition' | 'close-unadmitted' | 'close-unadmitted-admit-first';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
@@ -490,7 +493,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void> }) => Promise<void>,
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
   closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>,
-    projectApproval: () => Promise<void>) => Promise<void>,
+    projectApproval?: () => Promise<void>) => Promise<void>,
   authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant }) {
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
@@ -562,6 +565,10 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   const requestId = 'pilot-admission-claim';
   const claim = () => cli('await-claim', path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId);
   const runCard = () => cli('run-card', path.goalId, approvalId);
+  if (closeUnadmitted && mode === 'close-unadmitted-admit-first') {
+    await closeUnadmitted(approvalId, prepared.planDigest, state);
+    return;
+  }
   let authorizedAt = approved.event.sequence;
   if (release) {
     const projectedSequence = async () => revision.parse((await query(`SELECT workflow_sequence::int
@@ -1487,7 +1494,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     }
     let activePlannerProcess: ReturnType<typeof exec>['child'] | undefined;
     let lostAckWatch: ReturnType<typeof watchLostAck> | undefined;
-    const invokeObserved = async (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
+    const invokeObserved = async (signal: AbortSignal | undefined, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
       observe: ReturnType<typeof closeExitProbe>['observe'] | undefined, verb: string, ...args: string[]) => {
       const workerProof = extraEnv.G5_TEST_CANCEL_WORKER_PROOF;
       const callerConfig = workerProof ? await files.file('worker-cancel-config.json', JSON.stringify({
@@ -2309,34 +2316,158 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             correlationId: 'cancel-before-next-resume', kind: 'goal_control',
             control: { kind: 'cancel', confirmed: true, reason: evidence },
           }, config.environmentId);
-        }, admission === 'close-unadmitted' ? async (approvalId, digest, state, projectApproval) => {
+        }, (admission === 'close-unadmitted' || admission === 'close-unadmitted-admit-first')
+          ? async (approvalId, digest, state, projectApproval) => {
+          const admitFirst = admission === 'close-unadmitted-admit-first';
           const connection = Connection.lazy({ address: temporal.frontendAddress });
           const client = new Client({ connection, namespace });
           const goalKey = workflowKey(config.environmentId, goalPath);
           const handle = client.workflow.getHandle(opaqueWorkflowId(goalKey));
-          const admissionActivities = async () => (await handle.fetchHistory()).events?.filter(event =>
-            event.activityTaskScheduledEventAttributes?.activityType?.name === 'recoveryAdmit').length ?? 0;
+          const history = (signal: AbortSignal = t.signal) =>
+            connection.withAbortSignal(signal, async () => (await handle.fetchHistory()).events ?? []);
+          type History = Awaited<ReturnType<typeof history>>;
+          const admissions = (events: History) => events.filter(event =>
+            event.activityTaskScheduledEventAttributes?.activityType?.name === 'recoveryAdmit');
+          const admissionActivities = async () => admissions(await history()).length;
+          const eventId = (event: History[number]) => BigInt(event.eventId!.toString());
+          const decode = (payloads: Payload[] | null | undefined): unknown => {
+            if (payloads?.length !== 1) return;
+            try { return defaultPayloadConverter.fromPayload(payloads[0]!); }
+            catch { return undefined; }
+          };
+          const cursorSequence = (event: History[number]) => anchorSchema.safeParse(
+            decode(event.activityTaskScheduledEventAttributes?.input?.payloads)).data?.cursor.sequence;
+          const resultSchema = z.object({ kind: z.enum(['advanced', 'applied', 'awaiting_authorization',
+            'authorization_expired', 'disposition_required', 'integrity_failure']) });
+          const resultKind = (event: History[number]) => resultSchema.safeParse(
+            decode(event.activityTaskCompletedEventAttributes?.result?.payloads)).data?.kind;
+          const timeoutType = (event: History[number]) => decodeTimeoutType(
+            event.activityTaskTimedOutEventAttributes?.failure?.timeoutFailureInfo?.timeoutType);
+          const terminalAttributes = (event: History[number]) => event.activityTaskCompletedEventAttributes
+            ?? event.activityTaskTimedOutEventAttributes ?? event.activityTaskFailedEventAttributes ?? event.activityTaskCanceledEventAttributes;
+          const closeOutbox = async () => (await query(`SELECT workflow_control->>'kind' AS kind FROM v2.outbox
+            WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind' IN ('cancel','finish_cancel','admitted')
+            ORDER BY sequence`, keys.slice(0, 2))).rows;
+          const assertCloseOutbox = async (kinds: string[]) =>
+            assert.deepEqual(await closeOutbox(), kinds.map(kind => ({ kind })), 'close outbox contains unexpected control events');
           const claimArgs = [path.goalId, digest, String(reviewer.context.scopeEpoch), 'close-unadmitted-poll'];
           const admissionReady = async () => {
             const { rows } = await query(`SELECT 1 FROM v2.goal_heads
               WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, keys.slice(0, 2));
             return rows.length === 1 && await admissionActivities() > 0;
           };
+          const marker = join(hostRoot, 'recovery-admit-entered');
+          let pinned: bigint | undefined;
+          const waitForPinnedAdmit = async () => {
+            const services = await realpath('test/integration/fixtures/g5-close-admission-pin.ts');
+            const pinEnv = { G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)),
+              G5_TEST_CLOSE_ADMISSION_MARKER: marker };
+            let exit: Promise<NodeJS.Signals | null> | undefined;
+            await waitForCloseRecoveryAdmission(t.signal, signal => invokeObserved(undefined, [], pinEnv, started => {
+              // AbortSignal on execFile sends SIGTERM, which lets a Temporal worker shut down gracefully.
+              const kill = () => { started.kill('SIGKILL'); };
+              exit = new Promise(resolve => started.once('exit', (_code, exitSignal) => {
+                signal.removeEventListener('abort', kill);
+                resolve(exitSignal);
+              }));
+              signal.addEventListener('abort', kill, { once: true });
+              if (signal.aborted) kill();
+            }, 'await-claim', ...claimArgs), async signal => {
+              const activityId = await readFile(marker, 'utf8').catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== 'ENOENT') throw error;
+                return undefined;
+              });
+              if (!activityId) return false;
+              const scheduled = admissions(await history(signal)).find(event =>
+                event.activityTaskScheduledEventAttributes?.activityId === activityId);
+              if (!scheduled) return false;
+              pinned = eventId(scheduled);
+              return true;
+            });
+            assert.equal(await exit, 'SIGKILL');
+          };
+          const historyAfterTimeout = async () => {
+            assert.ok(pinned !== undefined);
+            const scheduledEventId = pinned.toString();
+            const signal = AbortSignal.any([t.signal, AbortSignal.timeout(65_000)]);
+            let events: History = [];
+            try {
+              await waitForCondition(signal, async () => {
+                events = await history(signal);
+                return events.some(event => event.activityTaskTimedOutEventAttributes?.scheduledEventId?.toString() === scheduledEventId
+                  && timeoutType(event) === TimeoutType.SCHEDULE_TO_CLOSE);
+              }, 100);
+            } catch (error) {
+              describeAdmits(events);
+              throw error;
+            }
+            return events;
+          };
+          function describeAdmits(events: History, baseline?: bigint) {
+            const scheduled = admissions(events).filter(event => eventId(event) === pinned
+              || (baseline !== undefined && eventId(event) > baseline));
+            const ids = new Set(scheduled.map(event => eventId(event).toString()));
+            const trace = events.flatMap<Record<string, string | number | undefined>>(event => {
+              const id = eventId(event).toString();
+              if (ids.has(id)) return [{ eventId: id, type: 'ActivityTaskScheduled', cursorSequence: cursorSequence(event) }];
+              const scheduledEventId = (event.activityTaskStartedEventAttributes ?? terminalAttributes(event))?.scheduledEventId?.toString();
+              if (!scheduledEventId || !ids.has(scheduledEventId)) return [];
+              const type = event.activityTaskStartedEventAttributes ? 'ActivityTaskStarted'
+                : event.activityTaskCompletedEventAttributes ? 'ActivityTaskCompleted'
+                  : event.activityTaskTimedOutEventAttributes ? 'ActivityTaskTimedOut'
+                    : event.activityTaskFailedEventAttributes ? 'ActivityTaskFailed' : 'ActivityTaskCanceled';
+              return [{ eventId: id, type, scheduledEventId, timeoutType: timeoutType(event), resultKind: resultKind(event) }];
+            });
+            t.diagnostic('recoveryAdmit history ' + JSON.stringify({ baseline: baseline?.toString() ?? null, trace }));
+          }
+          const assertRetriedAdmits = (events: History, baseline: bigint, sequence: number, cancelSequence: number) => {
+            const retries = admissions(events).filter(event => eventId(event) > baseline);
+            assert.ok(retries.length > 0, 'no recoveryAdmit retry scheduled after the timeout baseline');
+            for (const scheduled of retries) {
+              const id = eventId(scheduled).toString();
+              const cursor = cursorSequence(scheduled);
+              assert.equal(cursor, sequence, 'recoveryAdmit retry must use the pre-cancel cursor');
+              assert.ok(cursor < cancelSequence, 'recoveryAdmit retry cursor reached the cancel revision');
+              const terminal = events.filter(event => terminalAttributes(event)?.scheduledEventId?.toString() === id);
+              assert.equal(terminal.length, 1, 'recoveryAdmit retry must have exactly one terminal event');
+              const [completed] = terminal;
+              assert.ok(completed?.activityTaskCompletedEventAttributes, 'recoveryAdmit retry must complete');
+              assert.equal(resultKind(completed), 'advanced', 'recoveryAdmit retry result');
+            }
+          };
           try {
             // run-card wakes the workflow and can schedule recoveryAdmit after projecting approval.
             assert.equal(await admissionActivities(), 0);
             const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
             const faultEnv = await closeRecoveryFaultEnv();
-            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal,
-              signal => invokeObserved(signal, [], probe ? faultEnv : {}, probe?.observe, 'await-claim', ...claimArgs), admissionReady);
-            await fault.rejects(awaitAdmission(fault));
+            await fault.rejects(waitForCloseRecoveryAdmission(t.signal,
+              signal => invokeObserved(signal, [], faultEnv, fault.observe, 'await-claim', ...claimArgs), admissionReady));
             assert.equal(await admissionActivities(), 0);
-            await projectApproval();
-            await awaitAdmission();
+            if (!admitFirst) {
+              assert.ok(projectApproval);
+              await projectApproval();
+            }
+            await waitForPinnedAdmit();
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
               FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
             assert.ok(row);
+            if (admitFirst) {
+              const timedOut = await historyAfterTimeout();
+              const baseline = eventId(timedOut.at(-1)!);
+              const sequence = revision.parse(Number(row.workflow_sequence));
+              // Run the same driver retry with an eligible approval and no committed cancel.
+              await assertCloseOutbox([]);
+              await cli('await-claim', ...claimArgs);
+              const events = await history();
+              describeAdmits(events, baseline);
+              assert.throws(() => assertRetriedAdmits(events, baseline, sequence, Number(row.revision) + 1),
+                { code: 'ERR_ASSERTION', actual: 'applied', expected: 'advanced' });
+              assert.deepEqual(await closeOutbox(), [{ kind: 'admitted' }]);
+              await assert.rejects(assertCloseOutbox([]), { code: 'ERR_ASSERTION', actual: [{ kind: 'admitted' }], expected: [] });
+              t.diagnostic('negative control: retry result assertion rejected applied; close outbox assertion rejected committed admitted');
+              return;
+            }
             const lineage = z.uuid().parse(row.workflow_lineage);
             const base = { version: 1 as const, environmentId: config.environmentId, path: goalPath, owner: owner.subject,
               workflowKey: goalKey, lineage, generation: Number(row.recovery_generation), reason: evidence, evidence };
@@ -2352,11 +2483,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await query(`UPDATE v2.grants SET expires_at=$3::timestamptz,
               body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
             [key, callerGrants['goal.control.owner']!.grantId, expired]);
-            if (process.env.V2_P497_BASELINE === '1') {
-              assert.equal((await query("SELECT to_regclass('v2.stopped_claim_releases') AS migration", [])).rows[0]?.migration, null);
-              return;
-            }
-
             const claims = { ...base, action: 'close-unadmitted-goal', planId: path.planId, planDigest: digest, approvalId,
               policyDigest: config.policyDigest, scopeEpoch: Number(row.scope_epoch), revision: Number(row.revision),
               cursor: { sequence: Number(row.workflow_sequence), token: row.workflow_token },
@@ -2394,21 +2520,28 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
               [key, saved.grant_id, saved.expires_at.toISOString()]);
             }));
-            const admissionsBeforeFinish = await admissionActivities();
+            const timedOut = await historyAfterTimeout();
+            const baseline = eventId(timedOut.at(-1)!);
             const closed = await withCloseControl(async () => {
               await interruptClose('finish_cancel');
               return close();
             });
             assert.deepEqual(closed, { status: 'cancelled', sequence: claims.revision + 2, lineage });
             assert.equal((await handle.describe()).status.name, 'COMPLETED');
-            assert.equal(await admissionActivities(), admissionsBeforeFinish);
+            const events = await history();
+            describeAdmits(events, baseline);
+            assertRetriedAdmits(events, baseline, claims.cursor.sequence, claims.revision + 1);
+            if (process.env.V2_P509_MODE === 'count-baseline') {
+              const before = admissions(timedOut).length;
+              const after = admissions(events).length;
+              assert.equal(after, before + 1, 'count regression must reproduce exactly one extra Scheduled event');
+              assert.equal(after, before);
+            }
             const completed = (await handle.fetchHistory()).events?.filter(event => event.workflowExecutionCompletedEventAttributes);
             assert.equal(completed?.length, 1);
             assert.deepEqual(await close(), closed);
             assert.partialDeepStrictEqual(await state(), { workflow_phase: 'cancelled', claims: 0, admission_open: false });
-            assert.deepEqual((await query(`SELECT workflow_control->>'kind' AS kind FROM v2.outbox
-              WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind' IN ('cancel','finish_cancel','admitted')
-              ORDER BY sequence`, keys.slice(0, 2))).rows, [{ kind: 'cancel' }, { kind: 'finish_cancel' }]);
+            await assertCloseOutbox(['cancel', 'finish_cancel']);
           } finally { await connection.close(); }
         } : undefined, authority);
         return;
@@ -5243,12 +5376,13 @@ async function waitForMarker(signal: AbortSignal, file: string, matches: (value:
 }
 
 export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPolling: (signal: AbortSignal) => Promise<unknown>,
-  admissionReady: () => Promise<boolean>) {
+  admissionReady: (signal: AbortSignal) => Promise<boolean>) {
   const pollAbort = new AbortController();
   const polling = startPolling(AbortSignal.any([signal, pollAbort.signal]));
   void polling.catch(() => undefined);
   try {
-    await waitForCondition(AbortSignal.any([signal, AbortSignal.timeout(32_000)]), admissionReady, 100,
+    const wait = AbortSignal.any([signal, AbortSignal.timeout(32_000)]);
+    await waitForCondition(wait, () => admissionReady(wait), 100,
       polling.then(() => assert.fail('await-claim exited before recoveryAdmit')));
   } finally {
     pollAbort.abort();

@@ -24,8 +24,9 @@ export const legacyDispatchPlannerOnlyNames = [
 ] as const;
 
 export const closeUnadmittedName = '#497 Owner closes an approved Goal before admission';
+export const closeAdmissionFenceName = '#509 close admission fence rejects an applied retry and committed admission';
 export const dispatchPlannerOnlyNames = [
-  ...legacyDispatchPlannerOnlyNames.slice(0, 5), closeUnadmittedName,
+  ...legacyDispatchPlannerOnlyNames.slice(0, 5), closeUnadmittedName, closeAdmissionFenceName,
   ...legacyDispatchPlannerOnlyNames.slice(5),
 ] as const;
 

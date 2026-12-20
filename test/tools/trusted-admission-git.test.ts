@@ -585,6 +585,163 @@ void test('#458 inspect keeps the protected pilot roster through both proposals'
   assert.throws(() => inspect(dir, 'develop', grown, splitHead, grown), /minimum must be at least 29/);
 });
 
+void test('#523 inspect accepts the staged partitions and runs the protected parent roster', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  const base = snapshot('Protected roster before #522');
+  type TapGate = Extract<(typeof protectedPolicy.roster)[number], { kind: 'tap' }>;
+  // Freeze the #522 proposal from eb70727 independently of the protected registry.
+  const partitions: [TapGate, TapGate][] = [
+    [
+      {
+        slot: 'integration-postgres-b-recovery-a',
+        kind: 'tap',
+        script: 'test:it:b:recovery:a',
+        title: 'PostgreSQL G5 recovery A',
+        minimum: 6,
+        requiredCases: [
+          '#415/A-02 Owner quarantine resolution requires trusted proof',
+          '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+          '#497 Owner releases a stopped claim after caller grant expiry',
+        ],
+      },
+      {
+        slot: 'integration-postgres-b-recovery-b',
+        kind: 'tap',
+        script: 'test:it:b:recovery:b',
+        title: 'PostgreSQL G5 recovery B',
+        minimum: 7,
+        requiredCases: [
+          '#415/A-05 abandon decision belongs to its Owner command',
+          '#499 Owner releases pre-publish denials with zero publication effects',
+        ],
+      },
+    ],
+    [
+      {
+        slot: 'integration-temporal-pilot-dispatch-planner-a',
+        kind: 'tap',
+        script: 'test:temporal-pilot-dispatch-planner-a:it',
+        title: 'Temporal G5 pilot dispatch and planner A',
+        minimum: 10,
+        pilotCases: [
+          '#245 G5 approved pilot task reaches durable dispatchability',
+          '#327 production dispatch preload keeps the off-host attempt bound through replay',
+          '#384 G5 terminal policy projects abandon and cancellation through the Goal worker',
+          '#331 G5 prepare binds a loopback planner settlement before critique',
+          '#331 G5 Owner approval rejects a revoked planner grant snapshot',
+          '#331 G5 restart retains an ambiguous planner reservation without a second call',
+          '#331 G5 rejects a different served model before candidate custody',
+          '#331 G5 credential and switch refusals happen before provider start',
+          '#331 G5 restart settles a retained authenticated planner response once',
+          '#374 G5 prepare grants a fresh turn to an old Goal',
+        ],
+      },
+      {
+        slot: 'integration-temporal-pilot-dispatch-planner-b',
+        kind: 'tap',
+        script: 'test:temporal-pilot-dispatch-planner-b:it',
+        title: 'Temporal G5 pilot dispatch and planner B',
+        minimum: 7,
+        pilotCases: [
+          '#382 Temporal replacement worker recovers claim and custody receipts',
+          '#383 G5 material revision preserves the logical run and requires fresh approval',
+          '#497 Owner closes an approved Goal before admission',
+          '#383 G5 unrelated base movement preserves the approved revision',
+          '#383 G5 forged base refresh cannot move the publish base',
+          'F-06 G5 exported manifest denies out-of-scope workload changes',
+          'G5 worker proof is denied on an upgraded deployment before explicit commission',
+        ],
+      },
+    ],
+    [
+      {
+        slot: 'integration-temporal-pilot-transition-close-a',
+        kind: 'tap',
+        script: 'test:temporal-pilot-transition-close-a:it',
+        title: 'Temporal G5 pilot transition and close A',
+        minimum: 6,
+        pilotCases: [
+          '#441 Owner transition preserves and completes the original pilot RUN',
+          '#441 Owner transition rejects drift and serializes receipt commits',
+          '#443 G5 publish denies a revoked verifier until the same tuple is signed again',
+          '#450 pre-plan close rejects invalid Owner proof and Temporal lineage',
+          '#450 pre-plan cancel waits for a slow worker with an expired grant',
+          '#450 pre-plan cancel times out when the worker never polls',
+        ],
+      },
+      {
+        slot: 'integration-temporal-pilot-transition-close-b',
+        kind: 'tap',
+        script: 'test:temporal-pilot-transition-close-b:it',
+        title: 'Temporal G5 pilot transition and close B',
+        minimum: 7,
+        pilotCases: [
+          '#350 Telegram cutover preserves history and resumes one committed checkpoint',
+          '#443 G5 publish denies an expired verifier until the same tuple is signed again',
+          '#450 start_reasoning and pre-plan cancel serialize under the Goal lock',
+          '#450 retry resumes a committed cancel before projection',
+          '#450 retry waits for Temporal completion after finish_cancel commits',
+          '#450 closes the old Goal before transitioning the approved RUN',
+          '#450 pre-plan close refuses durable work and recovery at both steps',
+        ],
+      },
+    ],
+  ];
+  const destinations = partitions.flat();
+  const roster = protectedPolicy.roster.flatMap(gate =>
+    partitions.find(([first]) => first.slot === `${gate.slot}-a`) ?? [gate]);
+  function inspectProposal(reason: string, proposedRoster: typeof roster, protectedBase = base) {
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: proposedRoster }));
+    return inspect(dir, 'develop', protectedBase, snapshot(reason, protectedBase), protectedBase);
+  }
+
+  const { evaluation, policy } = inspectProposal('Propose the three #522 partitions', roster);
+  assert.equal(evaluation.scope, 'full');
+  assert.equal(evaluation.policyChanged, true);
+  const selected = selectRoster(policy, evaluation.scope);
+  assert.deepEqual(selected, protectedPolicy.roster);
+  assert.equal(evaluation.rosterDigest, rosterDigest(protectedPolicy.roster));
+  assert.ok(destinations.every(destination => !selected.some(gate => gate.slot === destination.slot)));
+
+  for (const [first, second] of partitions) {
+    const parentSlot = first.slot.slice(0, -2);
+    const parent = protectedPolicy.roster.find(gate => gate.slot === parentSlot);
+    assert.ok(parent?.kind === 'tap');
+    const error = new RegExp(`Proposed ${parentSlot} minimum must be at least ${parent.minimum}$`);
+    const field = first.requiredCases !== undefined ? 'requiredCases' : 'pilotCases';
+    const firstCases = first[field]!;
+    const secondCases = second[field]!;
+    for (const [reason, a, b] of [
+      ['Lower combined minimum', { ...first, minimum: first.minimum - 1 }, second],
+      ['Redistribute the minimum', { ...first, minimum: first.minimum - 1 }, { ...second, minimum: second.minimum + 1 }],
+      ['Omit a case', { ...first, [field]: firstCases.slice(1) }, second],
+      ['Swap cases', { ...first, [field]: [secondCases[0], ...firstCases.slice(1)] },
+        { ...second, [field]: [firstCases[0], ...secondCases.slice(1)] }],
+      ['Rename a destination', { ...first, slot: `${first.slot}-renamed` }, second],
+      ['Change the destination script', { ...first, script: parent.script }, second],
+      ['Change the destination title', { ...first, title: parent.title }, second],
+    ] satisfies [string, TapGate, TapGate][]) {
+      const modified = roster.map(gate => gate.slot === first.slot ? a : gate.slot === second.slot ? b : gate);
+      assert.throws(() => inspectProposal(reason, modified), error, `${parentSlot}: ${reason}`);
+    }
+
+    const loweredParent = { ...parent, minimum: parent.minimum - 1 };
+    assert.throws(() => inspectProposal('Retain the source at a lower minimum', [...roster, loweredParent]), error);
+
+    const strongerParent = { ...parent, minimum: parent.minimum + 1 };
+    write(policyPath, JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate =>
+      gate.slot === parentSlot ? strongerParent : gate) }));
+    const strongerBase = snapshot('Raise the protected parent minimum before cutover', base);
+    assert.throws(() => inspectProposal('Propose a stale partition', roster, strongerBase),
+      new RegExp(`Proposed ${parentSlot} minimum must be at least ${strongerParent.minimum}$`));
+  }
+
+  const lowered = roster.map(gate =>
+    gate.kind === 'tap' && gate.slot === critiqueASlot ? { ...gate, minimum: 11 } : gate);
+  assert.throws(() => inspectProposal('Lower the unrelated critique minimum', lowered),
+    /Proposed integration-temporal-pilot-critique-a minimum must be at least 12/);
+});
+
 void test('#489 inspect binds a V2-only executor request to every V2 slot', t => {
   const { dir, write, snapshot } = newRepo(t);
   const unitSlots = ['integration-v2-unit-a', 'integration-v2-unit-b'];

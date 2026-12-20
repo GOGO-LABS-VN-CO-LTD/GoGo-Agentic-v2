@@ -206,7 +206,7 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
       const matches = await pilotPlanningFence(client, created, config.environmentId)(
         claims.workflowKey, claims.lineage, claims.createCursor.sequence, claims.createCursor.token,
         { runId: execution.runId, generation: claims.generation, readState: query => readState(query, false) });
-      requirePilot(matches, 'snapshot_mismatch');
+      requirePilot(matches === 'match', 'snapshot_mismatch');
     } else {
       requirePilot(await readyToFinish(execution, head.workflow_token, false), 'snapshot_mismatch');
     }

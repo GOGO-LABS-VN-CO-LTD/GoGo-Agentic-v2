@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { RouteBinding } from '../reasoning/routes.ts';
 import { requirePlanCritique } from '../planning/critique-ledger.ts';
 import { z } from 'zod';
@@ -29,6 +30,7 @@ import { ingressRequest } from './ingress-policy.ts';
 import type { IngressPolicy } from './ingress-policy.ts';
 import { PolicyProofDenied } from './policy.ts';
 import type { PolicyGate } from './policy.ts';
+import type { PilotFenceQuery, PilotFenceResult } from '../temporal/ingress.ts';
 import type { DispatchPhase, GoalRef, Turn } from '../temporal/workflows/protocol.ts';
 
 type Observation = Exclude<z.infer<typeof RemoteObservationSchema>, { kind: 'dispatch' }>;
@@ -506,7 +508,7 @@ type PilotStart = {
   broker: Pick<ConnectionBroker, 'run'>; policy: EffectsPolicy; context: TenantContext;
   path: import('../contracts/scope.ts').PlanPath; taskId: string; revision: number; envelopeDigest: string;
   manifestDigest: string; invocation: UsageInvocation; window: string; signal: AbortSignal;
-  check: (head: EffectReadout['head']) => Promise<boolean>;
+  check: (head: EffectReadout['head'], bound: PilotFenceQuery) => Promise<PilotFenceResult>;
   recheck: (sql: Sql, signal: AbortSignal, window: string) => Promise<void>;
   beforeStart?: (signal: AbortSignal) => Promise<void>;
   parent?: PlanVersion['planning']['parent'];
@@ -514,6 +516,10 @@ type PilotStart = {
 };
 type PilotCriticBinding = { planDigest: string; turnId: string; slot: string; requestDigest: string;
   route?: import('../reasoning/routes.ts').CriticModel };
+
+export class PilotFenceIndeterminate extends DomainDenial {
+  constructor() { super('pilot_planning_fence'); }
+}
 
 export class PilotTurnInProgress extends DomainDenial {
   constructor(readonly retryAfterMs: number) {
@@ -571,14 +577,26 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
     return canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
       sequence: head.workflow_sequence, token: head.workflow_token });
   };
-  const checkWorkflow = async (lifetime: AbortSignal) => {
+  const checkWorkflow = async (lifetime: AbortSignal, deadline?: number) => {
     const head = await broker.run(context, access, async sql => {
       const result = await sql.query('SELECT * FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2', [...keys]);
       return HeadSchema.parse({ ...result.rows[0], workflow_wait: null });
     }, lifetime);
     const digest = fence(head);
-    if (!await input.check(head)) return deny('pilot_planning_fence');
-    return { digest, generation: head.recovery_generation };
+    const current = { digest, generation: head.recovery_generation };
+    const bound = { signal: lifetime, ...(deadline !== undefined && { deadline }) };
+    while (!lifetime.aborted && (deadline === undefined || performance.now() < deadline)) {
+      const result = await input.check(head, bound);
+      if (lifetime.aborted || (deadline !== undefined && performance.now() >= deadline)) break;
+      if (result === 'match') return current;
+      if (result === 'moved') return deny('pilot_planning_fence');
+      if (deadline === undefined) break;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await delay(Math.min(150, remaining), undefined, { signal: lifetime })
+        .catch(() => { throw new PilotFenceIndeterminate(); });
+    }
+    throw new PilotFenceIndeterminate();
   };
   const lookup = await ingressRequest(policy, context, operation, resource, purpose, {
     correlationId: seed.invocationId, expectedRevision: revision, approval: { path, taskId, planDigest: envelopeDigest },
@@ -728,7 +746,7 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
   const checkLease = async (lifetime: AbortSignal, dispatch = false, onDispatchWrite?: () => void) => {
     lifetime.throwIfAborted();
     if (dispatch) await input.beforeStart?.(lifetime);
-    const current = await checkWorkflow(lifetime);
+    const current = await checkWorkflow(lifetime, lease.deadline);
     if (current.digest !== fenceDigest || current.generation !== generation) return deny('pilot_planning_fence');
     await broker.run(context, access, async sql => {
       if (dispatch) {
@@ -742,12 +760,16 @@ async function startPilotRead(input: PilotStart, critic?: PilotCriticBinding) {
         AND EXISTS (SELECT 1 FROM v2.reasoning_windows w JOIN v2.g3_reservations r USING (scope_id,window_id)
           WHERE (w.scope_id,w.window_id,r.invocation_id)=($1,$5,$2)
             AND w.lane='g3' AND clock_timestamp() >= w.starts_at AND clock_timestamp() < w.ends_at)`;
+      lifetime.throwIfAborted();
+      if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
       if (dispatch) onDispatchWrite?.();
       const result = await sql.query(dispatch
         ? `UPDATE ${table} SET dispatch_state='dispatched' ${live} AND dispatch_state='pending' RETURNING 1`
         : `SELECT 1 FROM ${table} ${live} AND dispatch_state IN ('pending','dispatched')`, bindings);
       if (result.rowCount !== 1) return deny('pilot_planning_deadline');
     }, lifetime);
+    lifetime.throwIfAborted();
+    if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
   };
   return { ...lease, fenceDigest, checkLease };
 }

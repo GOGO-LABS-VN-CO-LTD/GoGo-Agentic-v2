@@ -15,7 +15,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { PrincipalBroker } from '../persistence/policy.ts';
 import type { CheckWorkflowDispatch } from '../persistence/effects.ts';
 import { readRunCheckpoint } from '../persistence/run-checkpoint.ts';
-import { scopeKey } from '../persistence/postgres.ts';
+import { scopeKey, untilAborted } from '../persistence/postgres.ts';
 import type { ConnectionBroker } from '../persistence/postgres.ts';
 import { bindGoal } from './store.ts';
 import { ensureEnvelope, opaqueWorkflowId, project, workflowQueues } from './wire.ts';
@@ -276,6 +276,23 @@ export function preplanWorkflowHasNoRecovery(state: Snapshot, generation: number
       : generation === 0);
 }
 
+export type PilotFenceResult = 'match' | 'moved' | 'indeterminate';
+// The optional deadline uses the caller's monotonic clock (performance.now()).
+export type PilotFenceQuery = { signal: AbortSignal; deadline?: number };
+export type PilotWorkflowFence = (goal: string, lineage: string, sequence: number, token: string,
+  bound: PilotFenceQuery) => Promise<PilotFenceResult>;
+
+async function queryPilotSnapshot(client: Client, query: () => Promise<unknown>, bound: PilotFenceQuery) {
+  const { deadline = Infinity, signal } = bound;
+  const now = performance.now();
+  const end = Math.min(now + 2_000, deadline);
+  if (signal.aborted || now >= end) return undefined;
+  const result = await untilAborted(client.connection.withAbortSignal(signal, () =>
+    client.connection.withDeadline(Date.now() + Math.floor(end - now), query)), signal).catch(() => undefined);
+  if (signal.aborted || performance.now() >= end) return undefined;
+  return snapshotSchema.safeParse(result).data;
+}
+
 // Fresh-goal planning uses the committed create cursor as its Temporal fence.
 export function pilotPlanningFence(client: Client, created: Event, environmentId: string) {
   const workflows = new WorkflowClient({ ...client.workflow.options, connection: client.connection,
@@ -283,37 +300,41 @@ export function pilotPlanningFence(client: Client, created: Event, environmentId
   const pending = project(created, { kind: 'create' });
   const key = workflowKey(environmentId, created.path);
   return async (goal: string, lineage: string, sequence: number, token: string,
-    preplan?: { runId: string; generation: number; readState?: (query: () => Promise<unknown>) => Promise<unknown> }) => {
+    bound: PilotFenceQuery | { runId: string; generation: number;
+      readState: (query: () => Promise<unknown>) => Promise<unknown> }): Promise<PilotFenceResult> => {
     if (goal !== key || sequence !== pending.sequence || sequence !== 1
         || token !== canonicalDigest({ ref: { goal, lineage }, before: { sequence: 0, token: null },
-          pending, phase: 'intake', wait: null, admission: false })) return false;
+          pending, phase: 'intake', wait: null, admission: false })) return 'moved';
+    const preplan = 'readState' in bound ? bound : undefined;
     const query = () => workflows.getHandle(opaqueWorkflowId(goal), preplan?.runId ?? lineage).query<unknown>(STATE_QUERY);
-    const result = preplan?.readState ? await preplan.readState(query)
-      : await client.connection.withDeadline(Date.now() + 2_000, query).catch(() => null);
-    const state = snapshotSchema.safeParse(result).data;
-    return state?.goal === goal && state.lineage === lineage && state.phase === 'intake'
+    const state = 'readState' in bound ? snapshotSchema.safeParse(await bound.readState(query)).data
+      : await queryPilotSnapshot(client, query, bound);
+    if (!state || ('signal' in bound && (bound.signal.aborted || performance.now() >= (bound.deadline ?? Infinity)))) {
+      return 'indeterminate';
+    }
+    return state.goal === goal && state.lineage === lineage && state.phase === 'intake'
       && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
       && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
       && !state.wait && !state.reasoning && !state.approvedReasoning && !state.reasoningTrigger
       && (!preplan || preplanWorkflowHasNoRecovery(state, preplan.generation))
       && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
         && !state.recovery.readback && !state.recovery.through && !state.recovery.afterNotice
-        && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation));
+        && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation)) ? 'match' : 'moved';
   };
 }
 
-export function pilotReplanFence(client: Client, key: string) {
-  return async (goal: string, lineage: string, sequence: number, token: string) => {
-    if (goal !== key) return false;
-    const result = await client.connection.withDeadline(Date.now() + 2_000, () =>
-      client.workflow.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY)).catch(() => null);
-    const state = snapshotSchema.safeParse(result).data;
-    return state?.goal === goal && state.lineage === lineage && state.phase === 'replanning'
+export function pilotReplanFence(client: Client, key: string): PilotWorkflowFence {
+  return async (goal, lineage, sequence, token, bound) => {
+    if (goal !== key) return 'moved';
+    const state = await queryPilotSnapshot(client,
+      () => client.workflow.getHandle(opaqueWorkflowId(goal), lineage).query<unknown>(STATE_QUERY), bound);
+    if (!state || bound.signal.aborted || performance.now() >= (bound.deadline ?? Infinity)) return 'indeterminate';
+    return state.goal === goal && state.lineage === lineage && state.phase === 'replanning'
       && state.cursor.sequence === sequence && state.cursor.token === token && !state.admission && !state.pending
       && !state.fence && !state.blocked && !state.stallPending && !state.reconciliationPending && !state.recoveryThrough
       && !state.wait && !state.reasoning && !state.approvedReasoning && !state.reasoningTrigger
       && (!state.recovery || (state.recovery.kind === 'Active' && !state.recovery.cancelIntent && !state.recovery.incident
-        && !state.recovery.readback && !state.recovery.through && !state.recovery.turn && !state.recovery.cleanup
-        && !state.recovery.reasonOperation));
+        && !state.recovery.readback && !state.recovery.through && !state.recovery.afterNotice
+        && !state.recovery.turn && !state.recovery.cleanup && !state.recovery.reasonOperation)) ? 'match' : 'moved';
   };
 }

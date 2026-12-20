@@ -546,7 +546,7 @@ export async function runPilotPlannerActivity(input: Parameters<typeof import('.
 export async function runPilotCriticActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[0],
   binding: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[1], launch: PreparedLaunch,
   checkStart: (signal: AbortSignal, dispatch: boolean) => Promise<void>) {
-  const { startPilotCritic } = await import('../persistence/effects.ts');
+  const { startPilotCritic, PilotFenceIndeterminate } = await import('../persistence/effects.ts');
   const lease = await startPilotCritic(input, binding).catch(async (error: unknown) => {
     await launch.cleanup().catch(() => false);
     throw error;
@@ -564,7 +564,9 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
       await lease.checkLease(signal, dispatch, () => { dispatchAttempted = true; });
     }
     catch (error) {
-      startFenceDenied = true;
+      const cancelled = signal.aborted && (error === signal.reason
+        || (error instanceof Error && error.message === 'pilot_planning_deadline'));
+      if (!(error instanceof PilotFenceIndeterminate) && !cancelled) startFenceDenied = true;
       throw error;
     }
     signal.throwIfAborted();

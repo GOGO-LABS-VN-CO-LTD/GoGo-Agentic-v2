@@ -83,7 +83,7 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
     const invocationId = canonicalDigest({ path, turnId, phase: 'critique' });
     const head = await input.broker.run(context, { purpose: 'reason', action: 'read' },
       sql => readGoalHead(sql, goal, input.environmentId), signal);
-    requirePilot(await input.check(head), 'pilot_planning_fence');
+    requirePilot(await input.check(head, { signal }) === 'match' && !signal.aborted, 'pilot_planning_fence');
     const fenceDigest = canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
       sequence: head.workflow_sequence, token: head.workflow_token });
     return { slot, turnId, planDigest, requestDigest, invocationId, fenceDigest, route: request.route };

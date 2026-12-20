@@ -518,8 +518,8 @@ export function composePilotPlanning(host: PilotPlanningHost,
       await recheck(sql, request.signal);
       return head;
     }, request.signal);
-    requirePilot(await request.workflowFence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!),
-      'pilot_planning_fence');
+    requirePilot(await request.workflowFence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!,
+      { signal: request.signal }) === 'match' && !request.signal.aborted, 'pilot_planning_fence');
     await revalidateCandidateEvidence(context, candidate, evidence, collectorFor(context), request.signal);
     const settled = await store.settle();
     requirePilot(settled && settled.fenceDigest === canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
@@ -579,9 +579,9 @@ export function composePilotPlanning(host: PilotPlanningHost,
             window: windowId, signal: request.signal, recheck,
             ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
             beforeStart: checkExternal,
-            check: async head => Boolean(head.workflow_key
-              && head.workflow_lineage && head.workflow_token && await request.workflowFence(head.workflow_key,
-                head.workflow_lineage, head.workflow_sequence, head.workflow_token)) },
+            check: async (head, bound) => head.workflow_key && head.workflow_lineage && head.workflow_token
+              ? request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token, bound)
+              : 'moved' },
             api, text, signal => requirePilotStart(() => options.enabled(), signal));
           await store.observe(granted, { output: result.proposal === undefined ? null : z.json().parse(result.proposal),
             receipt: result.receipt, ...(result.billedUsd !== undefined && { billedUsd: result.billedUsd }) });
@@ -626,10 +626,11 @@ export function composePilotPlanning(host: PilotPlanningHost,
             path: target, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
             revision: request.revision, envelopeDigest, manifestDigest, window: windowId, recheck, beforeStart: checkExternal,
             ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
-            check: async current => current.revision === request.revision && current.workflow_phase === (successor ? 'replanning' : 'intake')
-              && Boolean(current.workflow_key && current.workflow_lineage && current.workflow_token
-              && await request.workflowFence(current.workflow_key, current.workflow_lineage,
-                current.workflow_sequence, current.workflow_token)),
+            check: async (current, bound) => current.revision === request.revision
+              && current.workflow_phase === (successor ? 'replanning' : 'intake')
+              && current.workflow_key && current.workflow_lineage && current.workflow_token
+              ? request.workflowFence(current.workflow_key, current.workflow_lineage, current.workflow_sequence, current.workflow_token, bound)
+              : 'moved',
             store, planDigest: candidate.digest, evidence: output.items,
             requests: critiqueRequests(candidate.plan, policy, requirements, evidence, manifestDigest),
             environmentId: host.environmentId, objective: 'Write one G5 proof file',

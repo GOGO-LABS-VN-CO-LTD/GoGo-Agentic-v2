@@ -264,7 +264,7 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
   issued = true;
   const launch = () => planning.planCandidate(context, {
     envelope: { plan: { ...plan, ...digests }, task, checks: plan.planning.checks, installationId: 'fixture-install' },
-    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve(true),
+    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve('match'),
   });
   await assert.rejects(launch(), /pilot_planner/u);
   assert.deepEqual(reserved, [successor.window_id]);

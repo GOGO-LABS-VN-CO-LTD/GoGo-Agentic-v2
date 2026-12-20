@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
 import { eventually, preplanCase, preplanOptions } from './g5-preplan-close.ts';
 
 void test('#450 retry resumes a committed cancel before projection', preplanOptions, t => preplanCase(t, async fixture => {
@@ -7,6 +8,13 @@ void test('#450 retry resumes a committed cancel before projection', preplanOpti
     await fixture.create('old-pilot-retry-cancel', true, {}),
     await fixture.create('other-pilot-for-close-grant'),
   ]);
+  const fault = closeExitProbe(t, 71, 'S509_PREMARKER');
+  let verified = false;
+  await fault.rejects(target.interrupt(2, false, () => {
+    verified = true;
+    return Promise.resolve();
+  }, fault));
+  assert.equal(verified, false);
   let initialIssuance: unknown;
   let cancel: unknown;
   await target.interrupt(2, false, async () => {

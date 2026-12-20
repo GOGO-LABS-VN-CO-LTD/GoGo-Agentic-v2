@@ -253,7 +253,8 @@ function runGateFixture(dir: string, destination: string, head: string, fixture:
     `runGate(process.argv[1], () => input, ${readGuest === undefined ? 'undefined' : `request => ${readGuest}`});`,
   ].join('\n'), destination], {
     cwd: dir, env: { ...process.env, PATH: `${join(dir, 'bin')}${delimiter}${inheritedPath}`,
-      GITHUB_REPOSITORY: 'fixture/admission', GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY_ID: '1', GH_TOKEN: 'fixture' },
+      GITHUB_REPOSITORY: 'fixture/admission', GITHUB_API_URL: 'https://api.github.com', GITHUB_REPOSITORY_ID: '1', GH_TOKEN: 'fixture',
+      TAP_FIXTURE_ENV: 'EnvCanary' },
     input: JSON.stringify({ input: gateFixtureInput(head, slot), fixture }), encoding: 'utf8', timeout: 15_000,
   });
 }
@@ -454,7 +455,7 @@ function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   const destination = join(dir, 'record');
   const head = 'b'.repeat(40);
   const result = runGateFixture(dir, destination, head, { tap },
-    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: Buffer.from(fixture.tap) })',
+    '({ head: request.binding.candidateSha, status: `admission-v1 ${request.binding.candidateSha} fail:gate:1\\n`, tap: Buffer.from(fixture.tap), stderr: Buffer.from("StderrCanary\\n") })',
     slot);
   assert.ifError(result.error);
   assert.equal(result.status, 1);
@@ -575,30 +576,64 @@ void test('#458 the transition-close failure receipt identifies readiness and me
   assert.ok(!result.stderr.includes(plannerCase));
 });
 
-void test('#405 reports the first failed pilot case within the pilot slot', t => {
+void test('#405 and #526 sanitize only the first failed pilot assertion within the pilot slot', t => {
+  const secrets = [
+    'AbCd0123456789aBcDeF', 'A+b/CdEfGhIjKlMnOp12',
+    'ghp_pFixture', 'ghs_sFixture', 'gho_oFixture', 'ghu_uFixture', 'sk-keyFixture',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sigFixture',
+    '/private/PathCanary', 'C:\\Users\\WinCanary', 'https://fixture:pass@host.test/UrlCanary',
+  ];
+  const crossing = 'ghp_' + 'CrossingSecret'.repeat(3);
+  const prefix = `${plannerCase}: error=rows mismatch second line ${secrets.map(() => '[redacted]').join(' ')} expected=2 actual=`;
+  const padding = 'a '.repeat(Math.floor((288 - prefix.length) / 2));
   const tap = [
     'TAP version 13',
+    '# StdoutCanary',
     `# Subtest: \\${plannerCase}`,
     `not ok 1 - \\${plannerCase}`,
     '  ---',
     `  location: '/guest/checkout/test/integration/${plannerFile}:4:6'`,
     "  failureType: 'testCodeFailure'",
-    "  error: 'PlannerErrorCanary'",
+    '  error: |-',
+    '    rows mismatch',
+    `    second line ${secrets.join(' ')}`,
+    '  code: ERR_ASSERTION',
+    '  expected: 2',
+    `  actual: "é\\t${padding}${crossing} more rows"`,
+    '  stack: StackCanary',
     '  ...',
     `# Subtest: \\${criticCase}`,
     `not ok 2 - \\${criticCase}`,
     '  ---',
     "  location: '/guest/checkout/test/integration/temporal-pilot-critique.test.ts:5:8'",
-    "  failureType: 'testTimeoutFailure'",
+    "  failureType: 'testCodeFailure'",
+    '  code: ERR_ASSERTION',
+    '  message: LaterCaseCanary',
     '  ...',
     '1..2', '# pass 0', '# fail 2', '# skipped 0', '',
   ].join('\n');
   const { diagnostic, output } = slotFailure(t, tap, dispatchPlannerSlot);
+  const expected = (prefix + padding + '[redacted] more rows').slice(0, 300);
+  assert.equal(expected.length, 300);
+  assert.ok(prefix.length + padding.length < 300 && prefix.length + padding.length + crossing.length > 300);
   assert.deepEqual(diagnostic, {
     slot: dispatchPlannerSlot, step: 'gate', exit: 1, file: plannerFile, ordinal: 1, name: plannerCase,
     failureType: 'testCodeFailure', pass: 0, fail: 2, skip: 0, tapBytes: Buffer.byteLength(tap),
+    firstAssertion: expected,
   });
-  assert.doesNotMatch(output, /\/guest\/checkout|PlannerErrorCanary|TAP version 13/);
+  for (const secret of [...secrets, 'Crossing', 'ghp_', 'UrlCanary', 'WinCanary', 'PathCanary']) {
+    assert.ok(!output.includes(secret), secret);
+  }
+  assert.doesNotMatch(output, /\/guest\/checkout|StdoutCanary|StderrCanary|EnvCanary|StackCanary|LaterCaseCanary|TAP version 13/);
+
+  const message = `not ok 1 - \\${plannerCase}\n  ---\n  message: |-\n    row count\n    differs\n  ...\n`;
+  assert.partialDeepStrictEqual(slotFailure(t, message, dispatchPlannerSlot).diagnostic,
+    { firstAssertion: `${plannerCase}: row count differs` });
+  for (const invalid of [message.replace('  ...\n', ''), message.replace(plannerCase, 'UnprotectedCanary')]) {
+    const following = message.replace('not ok 1', 'not ok 2');
+    const { diagnostic: ignored } = slotFailure(t, invalid + following, dispatchPlannerSlot);
+    assert.ok(!('firstAssertion' in ignored));
+  }
 });
 
 void test('#405 pilot diagnostics are bound to the pilot slot', t => {

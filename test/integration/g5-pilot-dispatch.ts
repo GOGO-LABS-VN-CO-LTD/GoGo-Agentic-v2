@@ -1230,11 +1230,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
 }
 
 export function g5PilotAdmissionCase(t: TestContext, mode: AdmissionCase, finding?: 'A-02' | 'A-03' | 'A-05' | 'A-06') {
-  const admitFirst = mode === 'close-unadmitted' && process.env.V2_P509_MODE === 'admit-first'
-    && process.env.V2_P497_BASELINE !== '1';
-  // Run the negative control in a fresh topology without adding startup time to the protected slot.
-  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false,
-    admitFirst ? 'close-unadmitted-admit-first' : mode, false, finding);
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, mode, false, finding);
 }
 
 export function g5PilotLegacyRequestCase(t: TestContext) {
@@ -2444,16 +2440,14 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(await admissionActivities(), 0);
             const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
             const faultEnv = await closeRecoveryFaultEnv();
-            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal,
-              signal => invokeObserved(signal, [], probe ? faultEnv : {}, probe?.observe, 'await-claim', ...claimArgs), admissionReady);
-            await fault.rejects(awaitAdmission(fault));
+            await fault.rejects(waitForCloseRecoveryAdmission(t.signal,
+              signal => invokeObserved(signal, [], faultEnv, fault.observe, 'await-claim', ...claimArgs), admissionReady));
             assert.equal(await admissionActivities(), 0);
             if (!admitFirst) {
               assert.ok(projectApproval);
               await projectApproval();
             }
-            if (process.env.V2_P497_BASELINE === '1') await awaitAdmission();
-            else await waitForPinnedAdmit();
+            await waitForPinnedAdmit();
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
               FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
@@ -2489,11 +2483,6 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await query(`UPDATE v2.grants SET expires_at=$3::timestamptz,
               body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
             [key, callerGrants['goal.control.owner']!.grantId, expired]);
-            if (process.env.V2_P497_BASELINE === '1') {
-              assert.equal((await query("SELECT to_regclass('v2.stopped_claim_releases') AS migration", [])).rows[0]?.migration, null);
-              return;
-            }
-
             const claims = { ...base, action: 'close-unadmitted-goal', planId: path.planId, planDigest: digest, approvalId,
               policyDigest: config.policyDigest, scopeEpoch: Number(row.scope_epoch), revision: Number(row.revision),
               cursor: { sequence: Number(row.workflow_sequence), token: row.workflow_token },

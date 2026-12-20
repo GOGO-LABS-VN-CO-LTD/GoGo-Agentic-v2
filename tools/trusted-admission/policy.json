@@ -18,7 +18,7 @@
       "script": "test:v2:b",
       "title": "V2 unit B",
       "minimum": 1610,
-      "skipped": 62,
+      "skipped": 63,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
         "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"
@@ -105,7 +105,7 @@
       "kind": "tap",
       "script": "test:temporal-pilot-planner-only:it",
       "title": "Temporal G5 pilot dispatch and planner",
-      "minimum": 17,
+      "minimum": 18,
       "pilotCases": [
         "#245 G5 approved pilot task reaches durable dispatchability",
         "#327 production dispatch preload keeps the off-host attempt bound through replay",
@@ -113,6 +113,7 @@
         "#384 G5 terminal policy projects abandon and cancellation through the Goal worker",
         "#383 G5 material revision preserves the logical run and requires fresh approval",
         "#497 Owner closes an approved Goal before admission",
+        "#509 close admission fence rejects an applied retry and committed admission",
         "#383 G5 unrelated base movement preserves the approved revision",
         "#383 G5 forged base refresh cannot move the publish base",
         "F-06 G5 exported manifest denies out-of-scope workload changes",

@@ -26,7 +26,7 @@ export const v2UnitShards = [
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
     minimum: 1610,
-    skipped: 62,
+    skipped: 63,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -130,7 +130,7 @@ export const integrationShards = [
     kind: 'temporal',
     script: 'test:temporal-pilot-planner-only:it',
     title: 'Temporal G5 pilot dispatch and planner',
-    minimum: 17,
+    minimum: 18,
     gate: temporalGate,
   },
   {

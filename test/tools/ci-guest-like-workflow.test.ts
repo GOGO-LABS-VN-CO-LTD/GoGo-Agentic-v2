@@ -35,7 +35,7 @@ const workflow = (name: string) => parse(readFileSync(new URL(`.github/workflows
 const timedGroups = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
   'integration-postgres-b-publication-reconcile'];
 
-void test('guest-like runs for opted-in drafts and has a standalone dispatch path', () => {
+void test('guest-like runs for opted-in drafts and has a standalone dispatch path', t => {
   const definition = workflow('ci-guest-like');
   const job = definition.jobs['guest-like'];
   assert.ok(job);
@@ -107,10 +107,7 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     description: 'Run one Temporal pilot slot in KVM.', type: 'string',
   });
   assert.ok(!('temporal_vm_slot' in definition.on.workflow_call.inputs));
-});
-
-void test('#518 the workflow requests KVM for exactly one supported protected Temporal slot', t => {
-  const step = workflow('ci-guest-like').jobs['guest-like']?.steps.find(step => step.id === 'group');
+  const step = job.steps.find(step => step.id === 'group');
   assert.ok(step?.run);
   const select = step.run;
   const directory = mkdtempSync(join(tmpdir(), 'guest-like-pilot-workflow-'));

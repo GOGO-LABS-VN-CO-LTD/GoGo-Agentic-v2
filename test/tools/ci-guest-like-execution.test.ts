@@ -379,12 +379,22 @@ require('node:module').syncBuiltinESMExports();`);
 }
 
 void test('#518 the CLI boots only the selected Temporal gate with its required Git objects', t => {
-  const { bin, fixture, run, guestEvents, slotArgs } = guestLikeFixture(t);
+  const { bin, fixture, run, guestEvents, slotArgs } = guestLikeFixture(t, false, true);
   const candidate = join(bin, 'pilot-candidate');
   execFileSync('git', ['clone', '--quiet', fixture, candidate]);
   const git = (...args: string[]) => execFileSync('git', args, { cwd: candidate, encoding: 'utf8', stdio: 'pipe' }).trim();
+  // Replay #503: the candidate raised unit A and retained the existing unit B minimum.
+  const policyPath = 'tools/trusted-admission/policy.json';
+  const policy = policySchema.parse(JSON.parse(readFileSync(join(candidate, policyPath), 'utf8')));
+  for (const [slot, minimum] of [['integration-v2-unit-a', 1024], ['integration-v2-unit-b', 1610]] as const) {
+    const gate = policy.roster.find(entry => entry.slot === slot);
+    assert.ok(gate?.kind === 'tap');
+    gate.minimum = minimum;
+  }
+  writeFileSync(join(candidate, policyPath), JSON.stringify(policy));
+  git('add', policyPath);
   git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
-    'commit', '--quiet', '--allow-empty', '-m', 'Temporal candidate');
+    'commit', '--quiet', '-m', 'Temporal candidate with updated unit A minimum');
   const head = git('rev-parse', 'HEAD');
   const execute = (slot: string, ready = 'true') => run('full', '', ready, slot, candidate, head, slot);
   const expectBoot = (slot: string, script: string) => {

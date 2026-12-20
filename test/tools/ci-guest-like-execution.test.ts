@@ -12,6 +12,7 @@ import { critiqueANames, critiqueASlot, critiqueBNames, critiqueBSlot, dispatchP
 import { unitTap } from './unit-tap-fixtures.ts';
 import { v2UnitShard, v2UnitShards, verificationShard } from '../../tools/ci-shards.ts';
 import { policySchema } from '../../tools/trusted-admission/contract.ts';
+import { callerReissueBaseSha } from '../../tools/trusted-admission/temporal-pilot.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
@@ -128,7 +129,7 @@ function guestLikeFixture(t: TestContext, beforePlannerCutover = false, splitV2 
   const command = join(bin, 'docker');
   writeFileSync(command, `#!${process.execPath}
 const { execFileSync, spawnSync } = require('node:child_process');
-const { readFileSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs');
+const { appendFileSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const args = process.argv.slice(2);
 const bin = __dirname;
@@ -141,6 +142,7 @@ function shell(shellArgs, env) {
 const mounts = args.filter((arg, index) => args[index - 1] === '--mount');
 const daemonSocketDir = mounts.find(mount => mount.endsWith(',dst=/ci-docker-socket'));
 if (args[0] === 'run' && args.includes('--privileged')) {
+  if (process.env.TEMPORAL_VM_SLOT) appendFileSync(join(bin, 'guest-events'), 'isolated daemon\\n');
   const sysctl = args.indexOf('--sysctl');
   if (sysctl === -1 || args[sysctl + 1] !== 'net.ipv4.ip_local_port_range=10000 32767') process.exit(45);
   if (!daemonSocketDir || !args.includes('unix:///ci-docker-socket/docker.sock') ||
@@ -225,7 +227,7 @@ if (args[0] === 'run' && gate) {
   executable(join(bin, 'qemu-img'), "printf '%s\\n' '{\"format\":\"qcow2\"}'");
   writeFileSync(join(bin, 'qemu-system-x86_64'), `#!${process.execPath}
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { appendFileSync, chmodSync, existsSync, readFileSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const head = readFileSync('seed/head', 'utf8').trim();
@@ -234,21 +236,44 @@ assert.equal(head, readFileSync(join(__dirname, 'expected-head'), 'utf8'));
 const packStdio = ['ignore', 'pipe', 'pipe'];
 execFileSync('git', ['index-pack', 'seed/candidate.pack'], { stdio: packStdio });
 const objects = execFileSync('git', ['verify-pack', '-v', 'seed/candidate.idx'], { encoding: 'utf8', stdio: packStdio });
-assert.ok(objects.startsWith(head + ' commit '), objects);
+assert.ok(objects.split('\\n').some(line => line.startsWith(head + ' commit ')), objects);
 const script = readFileSync('seed/command', 'utf8').trim();
 const roster = JSON.parse(readFileSync(join(__dirname, 'checkout/tools/trusted-admission/policy.json'))).roster;
 const gate = roster.find(gate => gate.script === script);
-assert.ok(${JSON.stringify(guestSlots)}.includes(gate?.slot), script);
+assert.ok(${JSON.stringify([...guestSlots, ...pilotSlots])}.includes(gate?.slot), script);
 const args = process.argv.slice(2);
 assert.equal(args[args.indexOf('-nic') + 1], 'none');
 assert.ok(args.includes('-snapshot'));
 assert.equal(args[args.indexOf('-drive') + 1], 'file=guest.qcow2,if=virtio,format=qcow2');
 assert.equal(statSync('guest.qcow2').mode & 0o777, 0o400);
 appendFileSync(join(__dirname, 'guest-events'), 'boot ' + gate.slot + '\\n');
+const pilotNames = ${JSON.stringify({
+    [dispatchPlannerSlot]: dispatchPlannerOnlyNames, [transitionCloseSlot]: transitionCloseNames,
+    [critiqueASlot]: critiqueANames, [critiqueBSlot]: critiqueBNames,
+  })}[gate.slot];
+const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
+if (pilotNames) {
+  const git = (args, input) => execFileSync('git', args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], input });
+  git(['init', '--quiet', '--template=', 'unpacked']);
+  git(['-C', 'unpacked', 'index-pack', '--stdin'], readFileSync('seed/candidate.pack'));
+  assert.equal(git(['-C', 'unpacked', 'cat-file', '-t', head]).trim(), 'commit');
+  if (gate.slot === '${critiqueBSlot}') {
+    assert.equal(git(['-C', 'unpacked', 'cat-file', '-t', '${callerReissueBaseSha}']).trim(), 'commit');
+  }
+  const names = scenario === 'pilot-short' ? pilotNames.slice(1) : pilotNames;
+  const source = 'const {test} = require("node:test");' + names.map(name => 'test(' + JSON.stringify(name) +
+    ', () => {' + (scenario === 'pilot-fail' && name.endsWith('critic-prestart-retry')
+      ? 'throw new Error("critic retry assertion");' : '') + '});').join('');
+  const result = spawnSync(process.execPath, ['--test-reporter=tap', '-e', source]);
+  assert.ok(result.status === 0 || result.status === 1);
+  writeFileSync('status', 'admission-v1 ' + head + (result.status === 0 ? ' 0\\n' : ' fail:gate:1\\n'));
+  console.log('# script ' + script);
+  process.stdout.write(result.stdout);
+  return;
+}
 const g5 = gate.slot === 'integration-g5-stop';
 const fixturePath = 'seed/g5-fixture-image';
 assert.equal(existsSync(fixturePath), g5);
-const scenario = readFileSync(join(__dirname, 'guest-scenario'), 'utf8');
 if (scenario === 'runner-reuse' && readFileSync(join(__dirname, 'guest-events'), 'utf8').split('boot ').length > 2) {
   writeFileSync(2, 'second QEMU exited during startup');
   process.exit(1);
@@ -332,7 +357,7 @@ cp.spawnSync = function(tool, args, options) {
 require('node:module').syncBuiltinESMExports();`);
   const eventsPath = join(bin, 'guest-events');
   const guestEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').filter(Boolean);
-  const run = (scenario: string, image = '', kvmReady = '', group = '', candidate = fixture, candidateHead = head) => {
+  const run = (scenario: string, image = '', kvmReady = '', group = '', candidate = fixture, candidateHead = head, temporalVmSlot = '') => {
     // Host tools receive only PATH and HOME.
     writeFileSync(join(bin, 'guest-scenario'), scenario);
     writeFileSync(join(bin, 'expected-head'), candidateHead);
@@ -341,7 +366,7 @@ require('node:module').syncBuiltinESMExports();`);
       cwd: repository, encoding: 'utf8', env: {
         ...process.env, ...(scenario === 'postgres-timeout' ? { NODE_OPTIONS: '--require=' + clock } : {}), PATH: `${bin}:${process.env.PATH}`,
         GUEST_LIKE_DAEMON_IMAGE: `docker@sha256:${'a'.repeat(64)}`, GUEST_TEST_TAP: scenario,
-        GUEST_LIKE_GROUP: group, GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady,
+        GUEST_LIKE_GROUP: group, GUEST_LIKE_RUNTIME_IMAGE: image, GUEST_LIKE_KVM_READY: kvmReady, TEMPORAL_VM_SLOT: temporalVmSlot,
       },
     });
   };
@@ -352,6 +377,56 @@ require('node:module').syncBuiltinESMExports();`);
     });
   return { bin, fixture, head, temp, guestPin, guestDigest, pinPath, guestEvents, run, slotArgs };
 }
+
+void test('#518 the CLI boots only the selected Temporal gate with its required Git objects', t => {
+  const { bin, fixture, run, guestEvents, slotArgs } = guestLikeFixture(t);
+  const candidate = join(bin, 'pilot-candidate');
+  execFileSync('git', ['clone', '--quiet', fixture, candidate]);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: candidate, encoding: 'utf8', stdio: 'pipe' }).trim();
+  git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--quiet', '--allow-empty', '-m', 'Temporal candidate');
+  const head = git('rev-parse', 'HEAD');
+  const execute = (slot: string, ready = 'true') => run('full', '', ready, slot, candidate, head, slot);
+  const expectBoot = (slot: string, script: string) => {
+    const result = execute(slot);
+    assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot ' + slot], result.stderr);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(slotArgs(result.stdout), []);
+    assert.match(result.stdout, new RegExp('^\\[' + slot + '\\] receipt admission-v1 ' + head + ' 0$', 'm'));
+    assert.ok(result.stdout.includes('[' + slot + '] # script ' + script + '\n'));
+    assert.ok(result.stdout.includes('[' + slot + '] TAP version 13\n'));
+  };
+  for (const [slot, script] of [
+    [dispatchPlannerSlot, 'test:temporal-pilot-planner-only:it'],
+    [transitionCloseSlot, 'test:temporal-pilot-transition-close:it'],
+    [critiqueASlot, 'test:temporal-pilot-critique-a:it'],
+  ] as const) expectBoot(slot, script);
+
+  const noKvm = execute(critiqueASlot, '');
+  assert.equal(noKvm.status, 1);
+  assert.match(noKvm.stderr, /KVM preparation did not complete/);
+  assert.deepEqual(guestEvents(), []);
+
+  const missingBase = execute(critiqueBSlot);
+  const missingBaseEvents = guestEvents();
+
+  const pack = readFileSync(join(repository, 'test/fixtures/caller-reissue-046e8b4.pack'));
+  execFileSync('git', ['index-pack', '--stdin'], { cwd: candidate, input: pack, stdio: ['pipe', 'pipe', 'pipe'] });
+  writeFileSync(join(candidate, '.git/shallow'), callerReissueBaseSha + '\n');
+  expectBoot(critiqueBSlot, 'test:temporal-pilot-critique-b:it');
+  assert.equal(missingBase.status, 1);
+  assert.ok(missingBase.stderr.includes('Missing pinned caller reissue base ' + callerReissueBaseSha));
+  assert.deepEqual(missingBaseEvents, []);
+
+  const short = run('pilot-short', '', 'true', critiqueBSlot, candidate, head, critiqueBSlot);
+  assert.equal(short.status, 1);
+  assert.match(short.stderr, /Temporal pilot TAP did not report every expected top-level case exactly once/);
+  const failure = run('pilot-fail', '', 'true', critiqueBSlot, candidate, head, critiqueBSlot);
+  assert.equal(failure.status, 1);
+  assert.match(failure.stdout, /^\[integration-temporal-pilot-critique-b\] not ok .*critic-prestart-retry$/m);
+  assert.match(failure.stdout, /^\[integration-temporal-pilot-critique-b\] .*critic retry assertion/m);
+  assert.match(failure.stderr, /guest supervisor step=gate exit=1/);
+});
 
 void test('#454 Guest-like blocks the legacy caller case when its pinned base is missing', t => {
   const { bin, fixture, run } = guestLikeFixture(t);

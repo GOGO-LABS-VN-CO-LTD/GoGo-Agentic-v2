@@ -13,7 +13,7 @@ import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-
 import { requireObservation } from './trusted-admission/verify.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
-import { runGuestSlot, vmSlots } from './ci-guest-like-vm.ts';
+import { runGuestSlot, supportsTemporalVmSlot, vmSlots } from './ci-guest-like-vm.ts';
 
 const checkout = '/checkout';
 const platform = 'linux/amd64';
@@ -385,10 +385,19 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   console.log(`candidate=${head} protected=${protectedHead} image=${image}`);
 
   const group = process.env.GUEST_LIKE_GROUP;
+  const temporalVmSlot = process.env.TEMPORAL_VM_SLOT;
+  if (temporalVmSlot) {
+    if (group !== temporalVmSlot || !supportsTemporalVmSlot(temporalVmSlot) || process.env.POSTGRES_SPLIT_TIMING === 'true') {
+      throw new Error('Select exactly one supported Temporal VM slot without PostgreSQL split timing');
+    }
+    if (!activePolicy.roster.some(gate => gate.slot === temporalVmSlot && gate.kind === 'tap')) {
+      throw new Error('Temporal VM slot is missing from the protected roster');
+    }
+  }
   const isolatedGroups = new Set<string>([temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot, temporalPilotCritiqueSlot, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot]);
   const groupedGate = fullRoster.find(gate => gate.slot === group && (vmSlots.has(group) || isolatedGroups.has(group)));
   if (group && group !== 'containers' && !groupedGate) throw new Error('Unknown guest-like group');
-  const vmGate = groupedGate && vmSlots.has(groupedGate.slot) ? groupedGate : undefined;
+  const vmGate = groupedGate && (temporalVmSlot || vmSlots.has(groupedGate.slot)) ? groupedGate : undefined;
   const roster = groupedGate ? [groupedGate] : fullRoster.filter(gate =>
     group !== 'containers' || (!vmSlots.has(gate.slot) && !isolatedGroups.has(gate.slot)));
   const work = mkdtempSync(join(realpathSync(tmpdir()), 'ci-guest-like-'));
@@ -399,8 +408,11 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   const daemonName = `guest-like-${randomUUID()}`;
   let daemonAttempted = false;
   try {
-    const includeCallerReissueBase = roster.some(gate => needsCallerReissueBase(gate.script))
-      && Boolean(git(candidate, ['ls-tree', head, '--', 'test/integration/temporal-pilot-caller-reissue-legacy.test.ts']));
+    const vmCallerReissueBase = temporalVmSlot && vmGate && needsCallerReissueBase(vmGate.script)
+      ? callerReissueBaseSha : undefined;
+    const includeCallerReissueBase = Boolean(vmCallerReissueBase) ||
+      (!temporalVmSlot && roster.some(gate => needsCallerReissueBase(gate.script)) &&
+        Boolean(git(candidate, ['ls-tree', head, '--', 'test/integration/temporal-pilot-caller-reissue-legacy.test.ts'])));
     if (includeCallerReissueBase) {
       try { git(candidate, ['cat-file', '-e', callerReissueBaseSha + '^{commit}']); }
       catch (cause) { throw new Error('Missing pinned caller reissue base ' + callerReissueBaseSha, { cause }); }
@@ -415,7 +427,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       const passed = runGuestSlot(vmGate, () => {
         if (process.env.GUEST_LIKE_KVM_READY !== 'true') throw new Error('KVM preparation did not complete');
         return { image: requireGuestImage(readJson(admission, 'guest-image.json')), host: systemHost };
-      }, config.source, head, nodeImage.ref);
+      }, config.source, head, nodeImage.ref, vmCallerReissueBase);
       if (!passed) process.exitCode = 1;
       return;
     }

@@ -936,12 +936,11 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       const resume = (command: string, env: NodeJS.ProcessEnv = {}) => readback(env, 'resume-claim', ...args, ...saved, command, ...proofArgs);
       if (mode === 'd1-legacy') {
         temporalRunId = (await describeRun()).runId;
-        if (baselineReadback) {
-          await assert.rejects(baselineReadback('reconcile', ...args), /BLOCKED publish_absence_unproven/u);
-          assert.deepEqual(await baselineReadback('resume-claim', ...args, ...saved, 'q544-baseline'), { status: 'reconcile_required' });
-          await denies();
-          t.diagnostic('13dc107: reconcile_required, zero absences and successions for predecessor ' + requestId);
-        }
+        assert.ok(baselineReadback, '13dc107 baseline is required');
+        await assert.rejects(baselineReadback('reconcile', ...args), /BLOCKED publish_absence_unproven/u);
+        assert.deepEqual(await baselineReadback('resume-claim', ...args, ...saved, 'q544-baseline'), { status: 'reconcile_required' });
+        await denies();
+        t.diagnostic('13dc107: reconcile_required, zero absences and successions for predecessor ' + requestId);
         await assert.rejects(readback({}, 'reconcile', ...args), /BLOCKED publish_absence_unproven/u);
         assert.deepEqual(await resume('q544-no-proof'), { status: 'reconcile_required' });
         await denies();
@@ -1556,35 +1555,22 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   t.diagnostic(`approve → ${queued ? 'Run → ' : ''}ordered admission → 1 claim (same requestId replay)`);
 }
 
-async function checkoutLegacyDenialRelease(t: TestContext) {
-  const staging = await realpath(await mkdtemp(join(tmpdir(), 'g5-legacy-denial-')));
+// Both CLI releases must also run in admission checkouts containing only the candidate HEAD.
+export async function checkoutLegacyRelease(t: TestContext, revision: 'ff4a29b' | '13dc107') {
+  const pins = {
+    ff4a29b: '1852d8b0ba31bb178fa47957080a450d7d2d81e1e2efbd0e06b3c5abefea6425',
+    '13dc107': 'cd60a0c3c55ccb9ff52fb6ec43031cdbcb41baa1f75fa2cad9713029c473d713',
+  };
+  const staging = await realpath(await mkdtemp(join(tmpdir(), 'g5-legacy-release-')));
   t.after(() => rm(staging, { recursive: true, force: true }));
-  const archive = new URL('../fixtures/g5-legacy-ff4a29b.tar.gz', import.meta.url);
-  // git archive ff4a29b, limited to the historical CLI, execution entry and their dependencies.
-  assert.equal(sha256(await readFile(archive)), '1852d8b0ba31bb178fa47957080a450d7d2d81e1e2efbd0e06b3c5abefea6425');
+  const archive = new URL('../fixtures/g5-legacy-' + revision + '.tar.gz', import.meta.url);
+  assert.equal(sha256(await readFile(archive)), pins[revision]);
   await exec('tar', ['-xzf', fileURLToPath(archive), '-C', staging], { signal: t.signal });
-  const release = join(staging, 'g5-ff4a29b');
+  const release = join(staging, 'g5-' + revision);
   assert.deepEqual(await readFile(join(release, 'package-lock.json')), await readFile('package-lock.json'));
-  await symlink(await realpath('node_modules'), join(release, 'node_modules'));
+  // The host preload resolves every dependency inside the physical release directory.
+  await cp(await realpath('node_modules'), join(release, 'node_modules'), { recursive: true, verbatimSymlinks: true });
   return release;
-}
-
-async function checkoutLegacyResumeBaseline(t: TestContext) {
-  const base = '13dc107ec8379873057050c4d55b6135510814f5';
-  try { await exec('git', ['cat-file', '-e', base + '^{commit}'], { signal: t.signal }); }
-  catch (error) {
-    if ((error as { code?: number }).code !== 128) throw error;
-    t.diagnostic('13dc107 baseline object unavailable in this checkout');
-    return undefined;
-  }
-  const staging = await realpath(await mkdtemp(join(tmpdir(), 'g5-legacy-resume-base-')));
-  t.after(() => rm(staging, { recursive: true, force: true }));
-  const archive = join(staging, 'baseline.tar');
-  await exec('git', ['archive', '--output=' + archive, base], { signal: t.signal });
-  await exec('tar', ['-xf', archive, '-C', staging], { signal: t.signal });
-  assert.deepEqual(await readFile(join(staging, 'package-lock.json')), await readFile('package-lock.json'));
-  await symlink(await realpath('node_modules'), join(staging, 'node_modules'));
-  return staging;
 }
 
 async function legacyEffectDenials(admin: ConnectionPool, query: PilotQuery,
@@ -1924,8 +1910,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     const invoke = invokeWithSignal.bind(null, t.signal);
     // The guest may have a shallow candidate checkout. Run the pinned release from the
     // immutable archive, with the same lockfile and an isolated writable release directory.
-    const historical = admission === 'd1-legacy' ? await checkoutLegacyDenialRelease(t) : undefined;
-    const resumeBaseline = historical && await checkoutLegacyResumeBaseline(t);
+    const historical = admission === 'd1-legacy' ? await checkoutLegacyRelease(t, 'ff4a29b') : undefined;
+    const resumeBaseline = historical && await checkoutLegacyRelease(t, '13dc107');
     const invokeRelease = async (release: string, extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) => {
       const entry = join(release, productionPreload);
       const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');

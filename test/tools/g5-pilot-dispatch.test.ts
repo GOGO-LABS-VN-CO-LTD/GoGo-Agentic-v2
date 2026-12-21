@@ -46,7 +46,7 @@ import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { WORKFLOW_TYPE } from '../../src/temporal/workflows/protocol.ts';
 import { workflowQueues } from '../../src/temporal/wire.ts';
 import { GoalIngress } from '../../src/temporal/ingress.ts';
-import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
+import { isolationFor, preparedPilotCandidate, readStoppedClaim, reconcilePublishAbsence, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
@@ -999,6 +999,8 @@ for (const [scenario, title] of [
       const saved = pilot.persistResumeCheckpoint();
       let observations = 0;
       let observation: unknown;
+      let stoppedForSuccessor = false;
+      let quarantines = 0;
       pilot.remoteState('absent');
       const originalQuery = pilot.sql.query.bind(pilot.sql);
       t.mock.method(pilot.sql, 'query', (statement: string, parameters?: unknown[]) => {
@@ -1007,20 +1009,33 @@ for (const [scenario, title] of [
         }
         return originalQuery(statement, parameters);
       });
-      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, options: { purpose: string }, work: (sql: Sql) => Promise<unknown>) =>
-        work(options.purpose === 'dispatch' ? pilot.sql : { query(statement, parameters) {
+      const controlSql: Sql = {
+        query(statement, parameters) {
           const answer = (rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
           if (statement.includes('FROM v2.action_intents')) return answer([{ absent: true }]);
           if (statement.includes('FROM v2.goal_heads')) return answer([{}]);
-          if (statement.includes('FROM v2.scheduler_claims')) return answer([{ disposition: 'leased', verified_stop_digest: verifiedStop }]);
+          if (statement.includes('FROM v2.scheduler_claims')) return answer([{
+            disposition: stoppedForSuccessor ? 'stopped_for_successor' : 'leased', verified_stop_digest: verifiedStop,
+          }]);
+          if (statement.includes('FROM v2.g5_publish_absences')) {
+            assert.deepEqual(parameters?.slice(-2), [requestId, observation]);
+            return answer([{}]);
+          }
           if (statement.includes('FROM v2.leases')) return answer([{ state: 'released' }]);
           if (statement.includes("SELECT task->>'baseRevision'")) return answer([{ base: write.baseSha }]);
           assert.match(statement, /v2.append_g5_publish_evidence/u);
+          if (parameters?.[0] === 'quarantine') {
+            quarantines++;
+            return answer([{}]);
+          }
           assert.equal(parameters?.[0], 'absence');
           observation = z.object({ observation_digest: z.string() }).parse(parameters?.[1]).observation_digest;
           observations++;
           return answer([{}]);
-        } }));
+        },
+      };
+      t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, options: { purpose: string }, work: (sql: Sql) => Promise<unknown>) =>
+        work(options.purpose === 'dispatch' ? pilot.sql : controlSql));
       const result = await pilot.resume(saved);
       assert.partialDeepStrictEqual(result, { status: 'resumed', resumeFrom: 'claim_successor', predecessorRequestId: requestId,
         checkpointDigest: saved, leaseEpoch: 2, admitted: true });
@@ -1050,6 +1065,16 @@ for (const [scenario, title] of [
         ref: 'refs/heads/g5/' + publishKey, observation: 'absent' });
       await assert.rejects(publish(preparedAbsence), /publish_key_conflict/u);
       assert.equal(await publish(observation), undefined);
+
+      stoppedForSuccessor = true;
+      const replay = (refSha: string | null) => reconcilePublishAbsence({ attempt }, manifest, pilotTarget,
+        () => Promise.resolve({ refSha, parents: refSha ? [write.baseSha] : [], content: refSha ? dispatch.runId + '\n' : '', pulls: [] }),
+        work => work(controlSql));
+      assert.partialDeepStrictEqual(await replay(null), { status: 'absent', observation });
+      // The successor has pushed the shared ref but has yet to open the PR.
+      await assert.rejects(replay(sha), blocked('publish_absence_unproven'));
+      assert.equal(quarantines, 0);
+      assert.equal(observations, 1);
       return;
     }
     const ledger = new DatabaseSync(attempt.ledgerPath);

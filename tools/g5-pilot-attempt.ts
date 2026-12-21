@@ -1035,16 +1035,17 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
     const logicalIntent = publishIntentDigest(write, target, request.planDigest, await approvedPublishInput(sql, request, target.repositoryId));
     observation = prePublishAbsenceDigest({ requestDigest, attemptId: request.attemptId, verifiedStopDigest,
       localIntent: intent, logicalIntent, target, ref });
-    if (!absent) {
-      await recordPublishEvidence(sql, manifest, 'quarantine', key, intent, undefined,
-        { evidence_digest: canonicalDigest({ logicalIntent, requestDigest, remote }) });
-      return;
-    }
+    // A stopped predecessor may replay its proof while the successor owns the shared ref.
     if (claim.disposition === 'stopped_for_successor') {
       const replay = await sql.query(`SELECT 1 FROM v2.g5_publish_absences
         WHERE (scope_id,goal_id,plan_id,task_id,request_id,observation_digest)=($1,$2,$3,$4,$5,$6)`,
       [...taskKey, request.claimRequestId, observation]);
       requirePilot(replay.rowCount === 1, 'publish_absence_unproven');
+      return;
+    }
+    if (!absent) {
+      await recordPublishEvidence(sql, manifest, 'quarantine', key, intent, undefined,
+        { evidence_digest: canonicalDigest({ logicalIntent, requestDigest, remote }) });
       return;
     }
     const { rows: [lease] } = await sql.query(`SELECT state FROM v2.leases

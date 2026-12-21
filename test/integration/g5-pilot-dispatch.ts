@@ -443,6 +443,7 @@ type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
   | 'transition' | 'close-unadmitted' | 'd1-missing-ledger' | 'd1-empty-ledger' | 'd1-revoked-root';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
+const usesD1Recovery = (mode: AdmissionCase) => mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
 async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
@@ -863,13 +864,14 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     assert.equal((await query('SELECT 1 FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 0);
     return;
   }
-  if (mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root') {
+  if (usesD1Recovery(mode)) {
     const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
     const ledgerPath = config.dispatch!.attempt!.ledgerPath;
     if (mode === 'd1-empty-ledger') seedEmptyPublishLedger(ledgerPath);
     const count = async (relation: string) => (await query(
       `SELECT 1 FROM v2.${relation} WHERE (scope_id,goal_id)=($1,$2)`, keys)).rowCount;
     const modelCalls = await readFile(modelTrace, 'utf8');
+    assert.deepEqual(modelCalls.trim().split('\n').toSorted(), ['critic', 'critic', 'critic', 'critic', 'planner']);
     const approvals = await count('approvals');
     const plans = await count('plan_versions');
     let predecessor: z.infer<typeof ExecutionRequestSchema> | undefined;
@@ -992,7 +994,10 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         WHERE (scope_id,goal_id)=($1,$2) ORDER BY disposition`, keys)).rows,
       [{ request_id: successor.requestId, disposition: 'active' }, { request_id: requestId, disposition: 'stopped_for_successor' }]);
     } });
-    if (mode === 'd1-revoked-root') return;
+    if (mode === 'd1-revoked-root') {
+      assert.equal(await readFile(modelTrace, 'utf8'), modelCalls);
+      return;
+    }
     assert.ok(predecessor && successor);
     const prior = predecessor;
     await complete([...args.slice(0, 3), successor.requestId], { async verifyPublish(next, sha) {
@@ -1624,7 +1629,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
-        ...((['expired', 'renewal-revoked', 'transition'].includes(admission) || usesClaimSuccessor(admission))
+        ...((['expired', 'renewal-revoked', 'transition'].includes(admission) || usesClaimSuccessor(admission) || usesD1Recovery(admission))
           && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
         ...(admission === 'transition' && { G5_TEST_BLOCKED_CAUSE: '1' }),
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,

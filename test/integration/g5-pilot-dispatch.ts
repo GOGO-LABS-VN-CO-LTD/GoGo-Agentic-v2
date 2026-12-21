@@ -2633,6 +2633,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await exerciseSameDeploymentCallerReissue(t, {
               config, request, path, approvalId, exactPlanDigest, logicalRunId, query, cli, file: files.file,
               baseCli: (release, verb, ...args) => releaseCli(release, configPath, verb, ...args),
+              restoreFixture: restoreTurnFixture,
               ownerKey: files.ownerKey, approvalGrantId: approval.grantId,
               pin: grants => approveCustody(approval, path, { ...callerGrants, ...grants }, undefined, undefined,
                 config.policyDigest, 'caller-reissue-from.json'),

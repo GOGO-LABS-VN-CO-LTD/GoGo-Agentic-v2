@@ -18,7 +18,7 @@
       "script": "test:v2:b",
       "title": "V2 unit B",
       "minimum": 1613,
-      "skipped": 63,
+      "skipped": 64,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
         "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"

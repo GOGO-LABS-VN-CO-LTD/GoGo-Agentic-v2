@@ -636,6 +636,8 @@ type SameDeploymentFixture = {
   query: (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
   cli: (verb: string, ...args: string[]) => Promise<unknown>;
   baseCli: (release: string, verb: string, ...args: string[]) => Promise<unknown>;
+  // Fixture only: undo a tamper that production roles cannot undo, with triggers off.
+  restoreFixture: (statement: string, params: unknown[]) => Promise<unknown>;
   file: (name: string, body: string | Buffer) => Promise<string>;
   ownerKey: ReturnType<typeof generateKeyPairSync>;
   approvalGrantId: string;
@@ -742,7 +744,9 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
     }
   };
   // RED on the base release: both callers hit the expired grants and nothing is issued. No skip when history is absent.
+  const checkoutStarted = Date.now();
   const base = await checkoutCallerReissueBase(t, process.cwd(), process.env.G5_TEST_SAME_DEPLOYMENT_BASE_RELEASE, sameDeploymentBase);
+  t.diagnostic(JSON.stringify({ baseCheckoutMs: Date.now() - checkoutStarted }));
   await verifyDenied(sameDeploymentBaseSha, (verb, ...args) => fixture.baseCli(base, verb, ...args));
   await verifyDenied('candidate-before-reissue', cli);
 
@@ -793,7 +797,11 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
 
   await query('UPDATE v2.goal_heads SET workflow_fenced=true,admission_open=false WHERE (scope_id,goal_id)=($1,$2)', [scope, goalId]);
   try { await reject(proof, 'caller_reissue_goal_head'); }
-  finally { await query('UPDATE v2.goal_heads SET workflow_fenced=false,admission_open=true WHERE (scope_id,goal_id)=($1,$2)', [scope, goalId]); }
+  // Only the admission worker may reopen a head. The fixture restores its own tamper without that guard.
+  finally {
+    await fixture.restoreFixture('UPDATE v2.goal_heads SET workflow_fenced=false,admission_open=true WHERE (scope_id,goal_id)=($1,$2)',
+      [scope, goalId]);
+  }
   await query('UPDATE v2.recovery_gate SET is_open=false WHERE singleton', []);
   try { await reject(proof, 'recovery_gate'); }
   finally { await query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton', []); }

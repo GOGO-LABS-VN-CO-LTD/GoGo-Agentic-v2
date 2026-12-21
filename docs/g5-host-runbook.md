@@ -842,6 +842,31 @@ hai successor `control/read` trong receipt cũ. Điền `priorReceiptDigest` b�
 SHA-256 của canonical JSON toàn bộ receipt cũ. Cả ba predecessor phải đã hết
 hạn tự nhiên. Proof hai grant cũ vẫn dùng được để đọc lại receipt đã commit.
 
+Với RUN giữ nguyên deployment, lưu decision ID nếu `renew` hoặc
+`resume-checkpoint` trả `grant_invalid_or_expired`. Áp dụng migration 0095
+rồi dùng claims có
+`mode: "same-deployment"` và `sourceCustodyDigest` bằng digest đầy đủ của
+custody nguồn đã được Owner duyệt độc lập. Bỏ trường `transitionReceiptId`.
+Trên runtime host, nạp `G5_APPROVED_CUSTODY_PLAN` và
+`G5_APPROVED_CUSTODY_DIGEST` từ pin nguồn đã duyệt trước khi gửi proof.
+Nếu thiếu pin độc lập, dừng tại B5. Cả ba grant body phải khớp PostgreSQL,
+approval và cả ba expiry phải có trước hoặc bằng `issuedAt` đã ký, và DB
+phải xác nhận environment chưa từng có transition receipt. Điều này vẫn áp
+dụng nếu deployment từng rời policy hiện tại rồi quay lại. Ký đủ environment,
+policy, Owner subject/epoch, plan path, RUN và logical RUN, workflow lineage,
+generation, plan digest, approval ID, ba predecessor ref, nonce và cửa sổ
+`issuedAt`–`expiresAt` tối đa 15 phút.
+
+Khi cấp tiếp từ ba successor, dùng plan TO đã pin làm custody nguồn, chờ cả
+ba grant hết hạn, rồi cung cấp `priorReceiptDigest` và file receipt trước.
+Dùng proof đã gửi và custody nguồn tương ứng khi đọc lại receipt qua replay.
+Successor của một receipt không bao giờ được dùng như grant gốc, ở cả hai
+mode. Proof thiếu `priorReceiptDigest` bị chặn với
+`caller_reissue_prior_receipt`, kể cả sau khi deployment đã chuyển policy.
+Sau install, kiểm `resume-checkpoint` trên cùng RUN. Root renewal vẫn cần
+proof `renew` riêng. Trạng thái pre-publish denial vẫn cần bằng chứng
+successor riêng của D1 trước khi resume live.
+
 Owner ký draft bằng `g5-owner-sign.ts reissue-caller-grants`. Trên runtime
 host, ghi receipt mới vào file riêng tư, rồi dùng plan nguồn đã pin để
 tạo proposal. Khi nối tiếp receipt hai grant, `SOURCE_PLAN` là file TO đang

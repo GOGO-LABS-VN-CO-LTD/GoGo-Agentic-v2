@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { containerIdSchema, daemonIdSchema, ExecutionProviderSchema, ProcessIdentitySchema, RequestedSignalSchema, SignalDeliverySchema, StopResultSchema } from '../../contracts/execution.ts';
 import { CodexTurnUsageSchema, UnavailableUsageSchema } from '../../contracts/usage.ts';
 import { digest, id, sameScope, RunPathSchema, timestamp, version } from '../../contracts/scope.ts';
+import { capturePublishStateDigest } from './publish-ledger-lifecycle.ts';
 
 const diagnosticText = z.string().min(1).refine(text => Buffer.byteLength(text) <= 1024 && !/[\p{Cc}\p{Cf}]/u.test(text));
 export const BuilderDiagnosticSchema = z.strictObject({
@@ -28,6 +29,8 @@ export const InventoryRecordSchema = z.strictObject({
   gateProjectionLag: z.literal(true).optional(),
   // Issue order of the attempt on this host, minted once inside the slot claim. Later writes copy it unchanged.
   issue: z.int().min(1).optional(),
+  // Bind stopped evidence to the ledger state observed before launch.
+  publishStateDigest: digest.optional(),
 }).refine(record => record.phase !== 'released' || record.stop?.outcome === 'verified_stopped'
   || record.stop?.outcome === 'never_started', 'release_requires_stop_proof')
   .refine(record => !record.publishReady || (record.worktreeGitLink && record.stop?.outcome === 'verified_stopped'
@@ -38,7 +41,7 @@ export type InventoryRecord = z.infer<typeof InventoryRecordSchema>;
 // file, fsynced, renamed and followed by a directory fsync, so a crash leaves the old or the new
 // record and an operator can read it with the control plane stopped.
 export class ExecutionInventory {
-  constructor(readonly directory: string) {
+  constructor(readonly directory: string, private readonly publishLedgerPath?: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
   }
 
@@ -64,9 +67,11 @@ export class ExecutionInventory {
   }
 
   write(input: InventoryRecord): InventoryRecord {
-    const record = InventoryRecordSchema.parse(input);
-    const prior = this.read(record.slotNonce);
-    if (prior && prior.issue !== record.issue) throw new Error('attempt_issue_immutable');
+    const prior = this.read(input.slotNonce);
+    if (prior && prior.issue !== input.issue) throw new Error('attempt_issue_immutable');
+    const publishStateDigest = !prior && input.phase === 'claimed' && this.publishLedgerPath
+      ? capturePublishStateDigest(this.publishLedgerPath) : prior?.publishStateDigest;
+    const record = InventoryRecordSchema.parse({ ...input, publishStateDigest });
     const temporary = join(this.directory, `.${record.slotNonce}.${randomUUID()}.tmp`);
     const descriptor = openSync(temporary, 'wx', 0o600);
     try {

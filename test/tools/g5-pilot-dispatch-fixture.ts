@@ -174,7 +174,7 @@ configurePilotDispatch({
 });
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance' | 'prepare',
-  policy = rolePolicy, pinKey = ownerKey.publicKey) {
+  policy = rolePolicy, pinKey = ownerKey.publicKey, attemptSettings = attempt) {
   let verifiedRevisionMarked = true;
   let verifiedRevision: string | undefined;
   let currentPlan: PlanVersion = plan;
@@ -642,7 +642,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     },
   };
   const attemptFor = (requestId: string, verb: string, ...args: string[]) =>
-    runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+    runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt: attemptSettings } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   // Use the real command path. `recordedBy` puts the proof's command ID in the ledger first.
   function signedLedgerRenewal(claims: z.infer<typeof RenewRunAuthorizationSchema>,

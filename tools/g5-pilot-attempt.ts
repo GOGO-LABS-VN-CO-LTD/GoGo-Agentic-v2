@@ -30,6 +30,7 @@ import { PolicyDenied, PolicyGate } from '../src/persistence/policy.ts';
 import { diffDenialFile, InventoryStopAuthority, parseDiffDenial } from '../src/execution/internal/saved-work.ts';
 import { ExecutionInventory, InventoryRecordSchema } from '../src/execution/internal/inventory.ts';
 import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, approvedPublishInput, hasLocalPublishConflict, publishDeliveryKey, prePublishAbsenceDigest, publishIntentDigest, publishQuarantined, type PublishTarget } from '../src/execution/internal/publisher.ts';
+import { verifyPublishLedger } from '../src/execution/internal/publish-ledger-lifecycle.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
@@ -160,18 +161,15 @@ export async function noPriorPublication(ledgerPath: string, write: ExecutionWri
   } catch { return false; }
 }
 
-async function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string) {
-  try {
-    const stat = await lstat(ledgerPath);
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0
-      || stat.nlink !== 1 || await realpath(ledgerPath) !== ledgerPath) return false;
+function verifyUnpreparedPublication(ledgerPath: string, action: string, attemptId: string, stateDigest: string | undefined) {
+  return verifyPublishLedger(ledgerPath, stateDigest, () => {
     const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
     try {
       ledger.exec('BEGIN');
       return !ledger.prepare('SELECT 1 FROM g5_publish WHERE key IN (?,?)')
         .get(action, publishDeliveryKey(action, attemptId)) && !hasLocalPublishConflict(ledger, action);
     } finally { ledger.close(); }
-  } catch { return false; }
+  });
 }
 
 const stoppedPublicationFile = 'pre-publish.json';
@@ -342,15 +340,25 @@ async function stoppedDenialEvidence(manifest: G5Manifest, inventoryRoot: string
 }
 
 export async function snapshotStoppedClaim(manifestDirectory: string, inventoryRoot: string, artifactRoot: string, ledgerPath?: string) {
-  await checkDirectory(manifestDirectory);
-  const manifest = await readManifest(manifestDirectory);
-  const { name, input, record, evidenceDigest, publication } = await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot);
+  // The execution kit keeps these three stores under the same private state directory.
+  const state = dirname(inventoryRoot);
+  const stateLedger = dirname(artifactRoot) === state && ledgerPath === join(state, 'publish.sqlite');
+  const readSource = async () => {
+    await checkDirectory(manifestDirectory);
+    const manifest = await readManifest(manifestDirectory);
+    return { ...await stoppedDenialEvidence(manifest, inventoryRoot, artifactRoot), requestDigest: canonicalDigest(manifest.request) };
+  };
+  const { name, input, record, evidenceDigest, publication, requestDigest } = await readSource().catch(async (error: unknown) => {
+    if (stateLedger) {
+      await checkDirectory(state).catch((cause: unknown) => {
+        throw new PilotBlocked('release_stopped_publication', { cause });
+      });
+    }
+    throw error;
+  });
   if (publication) {
-    // The execution kit keeps these three stores under the same private state directory.
-    const state = dirname(inventoryRoot);
-    requirePilot(dirname(artifactRoot) === state && ledgerPath === join(state, 'publish.sqlite')
-      && await verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId),
-    'release_stopped_publication');
+    requirePilot(stateLedger && verifyUnpreparedPublication(ledgerPath, publication.action, publication.attemptId,
+      record.publishStateDigest), 'release_stopped_publication');
   }
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'g5-stopped-'));
   try {
@@ -361,7 +369,7 @@ export async function snapshotStoppedClaim(manifestDirectory: string, inventoryR
     await writeOnce(inventory, join(inventory, record.slotNonce + '.json'), record);
     await writeOnce(artifacts, join(artifacts, name), input);
     if (publication) await writeOnce(artifacts, join(artifacts, stoppedPublicationFile), publication);
-    return { directory, requestDigest: canonicalDigest(manifest.request), evidenceDigest,
+    return { directory, requestDigest, evidenceDigest,
       ...(publication && { publicationProofDigest: canonicalDigest(publication) }) };
   } catch (error) {
     await rm(directory, { recursive: true, force: true });
@@ -1000,14 +1008,16 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
   requirePilot(write, 'receipt_write_binding');
   const { key, intent } = local;
   const artifactRoot = attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts');
+  const state = dirname(attempt.inventoryRoot);
+  requirePilot(dirname(artifactRoot) === state && attempt.ledgerPath === join(state, 'publish.sqlite'), 'publish_absence_unproven');
   const denial = async () => {
     const evidence = await stoppedDenialEvidence(manifest, attempt.inventoryRoot, artifactRoot);
     requirePilot(evidence.denial?.status === 'blocked' && evidence.denial.reason === 'publish_diff_denied'
       && evidence.publication?.action === key && evidence.record.hostId === attempt.hostId
       && evidence.record.bootId === attempt.bootId && evidence.record.daemonId === attempt.daemonId, 'release_stopped_evidence');
-    return evidence.evidenceDigest;
+    return evidence;
   };
-  const verifiedStopDigest = await denial();
+  const { evidenceDigest: verifiedStopDigest } = await denial();
   const requestDigest = canonicalDigest(request);
   const ref = 'refs/heads/g5/' + key;
   const remote = await readRemote(target, ref, write.file, write.baseSha,
@@ -1024,7 +1034,11 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
     const goal = await sql.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', taskKey.slice(0, 2));
     requirePilot(goal.rowCount === 1, 'receipt_scheduler_claim');
     const latest = await readHostPublication(settings, manifest, target, true);
-    requirePilot(!latest.row && await denial() === verifiedStopDigest, 'publish_absence_unproven');
+    const evidence = await denial();
+    // Competing resume callers must serialize the nonblocking ledger check.
+    requirePilot(!latest.row && evidence.evidenceDigest === verifiedStopDigest
+      && verifyUnpreparedPublication(attempt.ledgerPath, key, request.attemptId, evidence.record.publishStateDigest),
+    'publish_absence_unproven');
     const { rows: [claim] } = await sql.query(`SELECT disposition,verified_stop_digest FROM v2.scheduler_claims
       WHERE (scope_id,goal_id,plan_id,task_id,run_id,request_id,request_digest,attempt_id,session_id,worktree_id,lease_id,lease_epoch,approval_id,scope_epoch)=
         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)

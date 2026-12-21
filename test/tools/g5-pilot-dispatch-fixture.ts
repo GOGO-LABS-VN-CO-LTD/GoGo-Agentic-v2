@@ -612,7 +612,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     ...approvalGrant, capability: { ...approvalGrant.capability,
       resource: { ...target, kind: 'approval' as const, taskId: null, resourceId: target.planId } },
   }));
-  const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
+  const deployment: PilotConfig = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
     resolve(role) {
@@ -756,6 +756,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
     attemptFor, scheduler: new Scheduler(transactions), receiptRows, evidenceWrites,
+    pinLegacyDeploymentReceipt(value: string) { deployment.legacyDeploymentReceiptDigest = value; },
     useControlFixture() {
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
         work(sql));

@@ -56,7 +56,7 @@ import { assertBusyCriticRetries, closeRecoveryFaultEnv, launchPilotWrapper, pil
   waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
-import { legacyAbsenceProof } from '../fixtures/g5-legacy-absence.ts';
+import { legacyAbsenceProof, legacyReceiptBytes } from '../fixtures/g5-legacy-absence.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
@@ -1234,6 +1234,12 @@ for (const [scenario, title] of [
         logical_intent: publishIntentDigest(write, pilotTarget, request.planDigest, sandboxPublishArguments(write, pilotTarget.repositoryId)) });
       let stoppedForSuccessor = false;
       let quarantines = 0;
+      const effectTables = ['action_intents', 'delivery_attempts', 'effect_receipts', 'g5_publish_dispatches',
+        'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches', 'g5_publish_quarantines'];
+      const effects = new DatabaseSync(':memory:');
+      t.after(() => effects.close());
+      effects.exec("ATTACH ':memory:' AS v2");
+      for (const table of effectTables) effects.exec(`CREATE TABLE v2.${table} (scope_id, goal_id, task_id, action_id)`);
       pilot.remoteState('absent');
       const originalQuery = pilot.sql.query.bind(pilot.sql);
       t.mock.method(pilot.sql, 'query', (statement: string, parameters?: unknown[]) => {
@@ -1248,7 +1254,10 @@ for (const [scenario, title] of [
       const controlSql: Sql = {
         query(statement, parameters) {
           const answer = (rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
-          if (statement.includes('FROM v2.action_intents')) return answer([{ absent: true }]);
+          if (statement.startsWith('SELECT NOT (')) {
+            const bindings = Object.fromEntries((parameters ?? []).map((value, index) => ['$' + (index + 1), String(value)]));
+            return answer([{ absent: effects.prepare(statement).get(bindings)?.absent === 1 }]);
+          }
           if (statement.includes('FROM v2.goal_heads')) return answer([{ recovery_generation: 0 }]);
           if (statement.includes('FROM v2.scheduler_claims')) return answer([{
             disposition: stoppedForSuccessor ? 'stopped_for_successor' : 'leased', verified_stop_digest: verifiedStop,
@@ -1297,6 +1306,34 @@ for (const [scenario, title] of [
           assert.equal(observations, 0);
         }
         const proof = legacyAbsenceProof(manifest, proofInput, owner);
+        const receipt = join(config.custody.directory, 'legacy-deployment-' + attemptId + '.json');
+        const bytes = legacyReceiptBytes(proof.deployment);
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'missing original deployment receipt');
+        assert.equal(observations, 0);
+        writeFileSync(receipt, bytes, { mode: 0o600 });
+        t.after(() => rmSync(receipt, { force: true }));
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'missing independent pin');
+        pilot.pinLegacyDeploymentReceipt(proof.claims.deploymentDigest);
+        writeFileSync(receipt, Buffer.concat([bytes, Buffer.from('\n')]));
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'replacement receipt bytes');
+        assert.equal(observations, 0);
+        const otherReceipt = legacyReceiptBytes({ ...proof.deployment, requestDigest: canonicalDigest('another request') });
+        const otherPin = sha256(otherReceipt);
+        writeFileSync(receipt, otherReceipt);
+        pilot.pinLegacyDeploymentReceipt(otherPin);
+        assert.deepEqual(await resume(legacyAbsenceProof(manifest, proofInput, owner, { deploymentDigest: otherPin })),
+          { status: 'reconcile_required' }, 'pinned receipt of another request');
+        assert.equal(observations, 0);
+        writeFileSync(receipt, bytes);
+        pilot.pinLegacyDeploymentReceipt(sha256(bytes));
+        for (const table of effectTables) {
+          effects.prepare(`INSERT INTO v2.${table} VALUES (?, ?, ?, ?)`)
+            .run(scopeKey(request.path.scope), request.path.goalId, request.path.taskId, publishKey);
+          try {
+            assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, table);
+            assert.equal(observations, 0, table);
+          } finally { effects.exec(`DELETE FROM v2.${table}`); }
+        }
         for (const name of ['publish.sqlite-wal', '.publish-ledger.lock']) {
           const sidecar = join(stateRoot, name);
           await fs.symlink(proofFile, sidecar);

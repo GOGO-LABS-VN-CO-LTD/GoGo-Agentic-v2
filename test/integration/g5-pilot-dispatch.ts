@@ -36,7 +36,7 @@ import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
 import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../../src/contracts/scope.ts';
 import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
-import { legacyAbsenceProof } from '../fixtures/g5-legacy-absence.ts';
+import { legacyAbsenceProof, legacyDeploymentReceipt, legacyReceiptBytes } from '../fixtures/g5-legacy-absence.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
 import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
@@ -512,6 +512,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
     revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void>;
     prePublish?: (input: { request: z.infer<typeof ExecutionRequestSchema>; artifacts: string; manifestFile: string; requestFile: string;
+      deploymentReceipt?: string; baselineReadback?: (verb: string, ...args: string[]) => Promise<unknown>;
       readback: (env: NodeJS.ProcessEnv, verb: string, ...args: string[]) => Promise<unknown> }) => Promise<void>;
     verifyPublish?: (request: z.infer<typeof ExecutionRequestSchema>, sha: string) => Promise<void> }) => Promise<void>,
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
@@ -899,9 +900,15 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     const plans = await count('plan_versions');
     let predecessor: z.infer<typeof ExecutionRequestSchema> | undefined;
     let durableProof: string | undefined;
+    let temporalRunId: string | undefined;
+    const describeRun = async () => {
+      const connection = await Connection.connect({ address: config.temporal.frontendAddress });
+      try { return await new Client({ connection, namespace: config.dispatch!.namespace }).workflow.getHandle(identity.logicalRunId).describe(); }
+      finally { await connection.close(); }
+    };
     const d1Successor = admittedSuccessorSchema.extend({ leaseEpoch: revision });
     let successor: z.infer<typeof d1Successor> | undefined;
-    await complete(args, { async prePublish({ request, artifacts, manifestFile, requestFile, readback }) {
+    await complete(args, { async prePublish({ request, artifacts, manifestFile, requestFile, deploymentReceipt, baselineReadback, readback }) {
       predecessor = request;
       assert.ok(request.write);
       const { rows: [stopped] } = await query(`SELECT c.disposition,c.verified_stop_digest,l.state
@@ -928,6 +935,13 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       let proofArgs: string[] = [];
       const resume = (command: string, env: NodeJS.ProcessEnv = {}) => readback(env, 'resume-claim', ...args, ...saved, command, ...proofArgs);
       if (mode === 'd1-legacy') {
+        temporalRunId = (await describeRun()).runId;
+        if (baselineReadback) {
+          await assert.rejects(baselineReadback('reconcile', ...args), /BLOCKED publish_absence_unproven/u);
+          assert.deepEqual(await baselineReadback('resume-claim', ...args, ...saved, 'q544-baseline'), { status: 'reconcile_required' });
+          await denies();
+          t.diagnostic('13dc107: reconcile_required, zero absences and successions for predecessor ' + requestId);
+        }
         await assert.rejects(readback({}, 'reconcile', ...args), /BLOCKED publish_absence_unproven/u);
         assert.deepEqual(await resume('q544-no-proof'), { status: 'reconcile_required' });
         await denies();
@@ -965,9 +979,14 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         }
         await save(valid);
         const blocked = async (label: string, env?: NodeJS.ProcessEnv) => {
-          assert.deepEqual(await resume('q544-' + label, env), { status: 'reconcile_required' });
+          assert.deepEqual(await resume('q544-' + label, env), { status: 'reconcile_required' }, label);
           await denies();
+          assert.ok(!(await readdir(state)).some(name => name.startsWith('.legacy-publish-absence-')), label);
         };
+        assert.ok(deploymentReceipt);
+        await rename(deploymentReceipt, deploymentReceipt + '.offline');
+        try { await blocked('missing-original-deployment-receipt'); }
+        finally { await rename(deploymentReceipt + '.offline', deploymentReceipt); }
         const [manifestBytes, requestBytes] = await Promise.all([readFile(manifestFile), readFile(requestFile)]);
         try {
           for (const patch of [{ sessionId: 'other-session' }, { leaseEpoch: request.leaseEpoch + 1 }]) {
@@ -996,7 +1015,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
           await blocked('inventory-symlink');
         } finally { await rename(original.file + '.original', original.file); }
 
-        await legacyEffectDenials(query, manifest, identity.logicalRunId, blocked);
+        await legacyEffectDenials(admin, query, manifest, identity.logicalRunId, blocked);
         await blocked('readback-offline', { G5_TEST_D1_READBACK: 'offline' });
         await blocked('closed-pr', { G5_TEST_D1_READBACK: 'closed-pull' });
         assert.equal(await count('g5_publish_quarantines'), 1);
@@ -1160,6 +1179,11 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       assert.deepEqual(next.write, prior.write);
       assert.equal((await query(`SELECT 1 FROM v2.g5_verification_receipts WHERE (scope_id,goal_id,run_id,exact_revision)=($1,$2,$3,$4)`,
         [...keys, next.path.executionRunId, sha])).rowCount, 1);
+      if (temporalRunId) {
+        assert.equal((await describeRun()).runId, temporalRunId);
+        t.diagnostic(JSON.stringify({ temporalRunId, logicalRunId: identity.logicalRunId,
+          predecessorRequestId: requestId, successorRequestId: next.claimRequestId, leaseEpoch: next.leaseEpoch, publishedSha: sha }));
+      }
     } });
     assert.equal(await count('scheduler_claim_successions'), 1);
     assert.equal(await count('delivery_attempts'), 1);
@@ -1545,7 +1569,25 @@ async function checkoutLegacyDenialRelease(t: TestContext) {
   return release;
 }
 
-async function legacyEffectDenials(query: (statement: string, values: unknown[]) => ReturnType<Sql['query']>,
+async function checkoutLegacyResumeBaseline(t: TestContext) {
+  const base = '13dc107ec8379873057050c4d55b6135510814f5';
+  try { await exec('git', ['cat-file', '-e', base + '^{commit}'], { signal: t.signal }); }
+  catch (error) {
+    if ((error as { code?: number }).code !== 128) throw error;
+    t.diagnostic('13dc107 baseline object unavailable in this checkout');
+    return undefined;
+  }
+  const staging = await realpath(await mkdtemp(join(tmpdir(), 'g5-legacy-resume-base-')));
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  const archive = join(staging, 'baseline.tar');
+  await exec('git', ['archive', '--output=' + archive, base], { signal: t.signal });
+  await exec('tar', ['-xf', archive, '-C', staging], { signal: t.signal });
+  assert.deepEqual(await readFile(join(staging, 'package-lock.json')), await readFile('package-lock.json'));
+  await symlink(await realpath('node_modules'), join(staging, 'node_modules'));
+  return staging;
+}
+
+async function legacyEffectDenials(admin: ConnectionPool, query: PilotQuery,
   manifest: z.infer<typeof G5ManifestSchema>, logicalRunId: string, blocked: (label: string) => Promise<void>) {
   const { request } = manifest;
   assert.ok(request.write);
@@ -1558,39 +1600,32 @@ async function legacyEffectDenials(query: (statement: string, values: unknown[])
   const targetDigest = canonicalDigest({ repositoryId: pilotTarget.repositoryId, ref });
   const intent = publishIntentDigest(request.write, pilotTarget, request.planDigest,
     sandboxPublishArguments(request.write, pilotTarget.repositoryId));
-  const inserted: string[] = [];
-  const seed = async (table: string, columns: string, values: unknown[]) => {
-    const params = values.map((_, index) => '$' + (index + 1)).join(',');
-    assert.equal((await query(`INSERT INTO v2.${table} (${columns}) VALUES (${params})`, values)).rowCount, 1);
-    inserted.push(table);
+  const denyWithRow = async (table: string, columns: string, values: unknown[]) => {
+    // FK parents would mask the predicate under test. Only fixture insertion bypasses FK triggers.
+    await withConnection(admin, connection => transaction(connection, async sql => {
+      await sql.query('SET LOCAL session_replication_role=replica');
+      const params = values.map((_, index) => '$' + (index + 1)).join(',');
+      assert.equal((await sql.query(`INSERT INTO v2.${table} (${columns}) VALUES (${params})`, values)).rowCount, 1);
+    }));
+    try { await blocked(table); }
+    finally {
+      assert.equal((await query(`DELETE FROM v2.${table} WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`,
+        [scope, path.goalId, path.taskId, action])).rowCount, 1);
+    }
   };
   const deliveryColumns = 'scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id';
   const intentBody = { version: 1, kind: 'g5_publish', path, logicalActionId: action, state: 'recorded' };
-  try {
-    await seed('action_intents', 'scope_id,goal_id,plan_id,task_id,run_id,action_id,body', [...run, intentBody]);
-    await blocked('action_intents');
-    await seed('delivery_attempts', deliveryColumns + ',sequence,body,lease_id,lease_epoch,g5_publish_fenced',
-      [...attempt, 1, { kind: 'g5_publish', intent }, request.leaseId, request.leaseEpoch, true]);
-    await blocked('delivery_attempts');
-    await seed('effect_receipts', deliveryColumns + ',sequence,status,evidence_id,evidence_revision,evidence_digest',
-      [...attempt, 1, 'unknown', 'fixture-effect-receipt', 1, intent]);
-    await blocked('effect_receipts');
-    await seed('g5_publish_dispatches', deliveryColumns, attempt);
-    await blocked('g5_publish_dispatches');
-    await seed('g5_logical_publish_effects', 'scope_id,goal_id,logical_run_id,task_id,effect_kind,target_digest,intent_digest',
-      [scope, path.goalId, logicalRunId, path.taskId, 'push', targetDigest, intent]);
-    await seed('g5_publish_effect_deliveries', deliveryColumns + ',logical_run_id,effect_kind,target_digest,intent_digest',
-      [...attempt, logicalRunId, 'push', targetDigest, intent]);
-    await blocked('g5_publish_effect_deliveries');
-    await seed('g5_publish_effect_dispatches', deliveryColumns + ',effect_kind', [...attempt, 'push']);
-    await blocked('g5_publish_effect_dispatches');
-  } finally {
-    for (const table of inserted.reverse()) await query(`DELETE FROM v2.${table} WHERE (scope_id,goal_id)=($1,$2)`, run.slice(0, 2));
-  }
-  await seed('g5_publish_quarantines', 'scope_id,goal_id,task_id,action_id,evidence_digest',
+  await denyWithRow('action_intents', 'scope_id,goal_id,plan_id,task_id,run_id,action_id,body', [...run, intentBody]);
+  await denyWithRow('delivery_attempts', deliveryColumns + ',sequence,body,lease_id,lease_epoch,g5_publish_fenced',
+    [...attempt, 1, { kind: 'g5_publish', intent }, request.leaseId, request.leaseEpoch, true]);
+  await denyWithRow('effect_receipts', deliveryColumns + ',sequence,status,evidence_id,evidence_revision,evidence_digest',
+    [...attempt, 1, 'unknown', 'fixture-effect-receipt', 1, intent]);
+  await denyWithRow('g5_publish_dispatches', deliveryColumns, attempt);
+  await denyWithRow('g5_publish_effect_deliveries', deliveryColumns + ',logical_run_id,effect_kind,target_digest,intent_digest',
+    [...attempt, logicalRunId, 'push', targetDigest, intent]);
+  await denyWithRow('g5_publish_effect_dispatches', deliveryColumns + ',effect_kind', [...attempt, 'push']);
+  await denyWithRow('g5_publish_quarantines', 'scope_id,goal_id,task_id,action_id,evidence_digest',
     [scope, path.goalId, path.taskId, action, canonicalDigest('existing quarantine')]);
-  try { await blocked('g5_publish_quarantines'); }
-  finally { await query('DELETE FROM v2.g5_publish_quarantines WHERE (scope_id,goal_id)=($1,$2)', run.slice(0, 2)); }
 }
 
 export function g5PilotAdmissionCase(t: TestContext, mode: AdmissionCase, finding?: 'A-02' | 'A-03' | 'A-05' | 'A-06') {
@@ -1890,17 +1925,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     // The guest may have a shallow candidate checkout. Run the pinned release from the
     // immutable archive, with the same lockfile and an isolated writable release directory.
     const historical = admission === 'd1-legacy' ? await checkoutLegacyDenialRelease(t) : undefined;
-    const invokeHistorical = async (verb: string, ...args: string[]) => {
-      assert.ok(historical);
-      const entry = join(historical, productionPreload);
-      const services = join(historical, 'test/integration/fixtures/g5-admission-planning-preload.ts');
+    const resumeBaseline = historical && await checkoutLegacyResumeBaseline(t);
+    const invokeRelease = async (release: string, extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) => {
+      const entry = join(release, productionPreload);
+      const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
       const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], {
-        cwd: historical, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
+        cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, ...extraEnv, G5_DISPATCH_PRELOAD: entry,
           G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
           G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
       });
       return JSON.parse(stdout) as unknown;
     };
+    const invokeHistorical = (verb: string, ...args: string[]) => invokeRelease(historical!, {}, verb, ...args);
     const cli = (verb: string, ...args: string[]) => historical && verb === 'await-claim'
       ? invokeHistorical(verb, ...args) : invoke([], {}, verb, ...args);
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
@@ -2524,12 +2560,20 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             ...(admission === 'post-push-successor' && { G5_TEST_REMOTE_LOG: join(hostRoot, 'publish-remote.jsonl') }),
             ...overrides }, signal: t.signal });
           let readToken: Promise<string> | undefined;
-          const readback = async (env: NodeJS.ProcessEnv, verb: string, ...params: string[]) => {
+          const readbackEnv = async () => {
             const claims = { ...fixtureInstallation().claims, permissions: { contents: 'read', pull_requests: 'read' } };
             const tokenFile = await (readToken ??= saveHostFile('read-token.json', JSON.stringify({ token: fixtureToken, receipt: { claims,
               signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url') } })));
-            return invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile, ...env }, verb, ...params);
+            return { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile };
           };
+          const releaseReceipt = historical && hooks?.prePublish ? legacyReceiptBytes(legacyDeploymentReceipt(request, config)) : undefined;
+          const deploymentReceipt = releaseReceipt && join(config.custody.directory, 'legacy-deployment-' + request.attemptId + '.json');
+          const receiptConfig = deploymentReceipt && releaseReceipt ? await files.file('legacy-resume-config.json',
+            JSON.stringify({ ...config, legacyDeploymentReceiptDigest: sha256(releaseReceipt) })) : undefined;
+          if (deploymentReceipt && releaseReceipt) await writeFile(deploymentReceipt, releaseReceipt, { flag: 'wx', mode: 0o600 });
+          const readback = async (env: NodeJS.ProcessEnv, verb: string, ...params: string[]) => invoke([], {
+            ...await readbackEnv(), ...(receiptConfig && { G5_TEST_DISPATCH_CONFIG: receiptConfig }), ...env,
+          }, verb, ...params);
           const recover = () => readback({}, 'reconcile', ...args);
           if (hooks?.prePublish) {
             await assert.rejects(run({ G5_TEST_EMPTY_DIFF: '1' }), (error: Error & { stdout?: string }) => {
@@ -2538,7 +2582,11 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             });
             assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 1, pushes: 0, pulls: 0 });
             // Both concurrent readers use the same signed transport inputs.
-            await hooks.prePublish({ request, artifacts: hostEnv.G5_ARTIFACT_ROOT, manifestFile, requestFile, readback });
+            await hooks.prePublish({ request, artifacts: hostEnv.G5_ARTIFACT_ROOT, manifestFile, requestFile, readback,
+              ...(deploymentReceipt && { deploymentReceipt }),
+              ...(resumeBaseline && { baselineReadback: async (verb: string, ...params: string[]) =>
+                invokeRelease(resumeBaseline, await readbackEnv(), verb, ...params) }),
+            });
             return;
           }
           if (hooks?.losePush) {

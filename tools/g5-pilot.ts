@@ -57,6 +57,7 @@ export const configSchema = z.strictObject({
     verification: z.string().min(1).optional(), doctor: z.string().min(1),
   }),
   custody: z.strictObject({ directory: z.string().min(1), witness: z.string().min(1), keyFile: z.string().min(1) }),
+  legacyDeploymentReceiptDigest: digest.optional(),
   inventory: z.strictObject({ artifact: z.string().min(1), signature: z.string().min(1) }),
   temporal: temporalSchema,
   dispatch: pilotDispatchSchema.optional(),

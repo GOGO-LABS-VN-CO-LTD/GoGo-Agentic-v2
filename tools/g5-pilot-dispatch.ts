@@ -1,6 +1,6 @@
 import { runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { readFile } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
@@ -1030,6 +1030,10 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
           reconcilePublishAbsence(settings, previous, pilotTarget, readRemote, recordObservation,
             legacy && { ...legacy, environmentId: config.environmentId, policyDigest: config.policyDigest,
               logicalRunId: 'goal-' + workflowKey(config.environmentId, previous.request.path),
+              deploymentReceipt: config.legacyDeploymentReceiptDigest ? {
+                path: join(config.custody.directory, 'legacy-deployment-' + previous.request.attemptId + '.json'),
+                digest: config.legacyDeploymentReceiptDigest,
+              } : undefined,
               ownerKeyDigest: async () => g5OwnerSpkiDigest(await withConnection(await host.control(),
                 sql => readG5OwnerKey(sql, config.environmentId))),
               readManifest: async () => (await readAttempt(settings, path.scope, requestId)).manifest }));

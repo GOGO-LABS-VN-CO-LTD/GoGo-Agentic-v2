@@ -42,13 +42,20 @@ export function verifyLegacyProof(bytes: Buffer) {
   const { releaseSha, environmentId, policyDigest, attemptId, requestDigest } = proof.claims;
   const key = createPublicKey({ key: Buffer.from(proof.ownerSpki, 'base64url'), format: 'der', type: 'spki' });
   const keyDigest = g5OwnerSpkiDigest(key);
-  if (proof.claims.deploymentDigest !== canonicalDigest(proof.deployment)
-      || proof.claims.deploymentDigest !== canonicalDigest({ releaseSha, environmentId, policyDigest, attemptId, requestDigest })
+  if (canonicalDigest(proof.deployment) !== canonicalDigest({ releaseSha, environmentId, policyDigest, attemptId, requestDigest })
       || proof.claims.snapshotDigest !== canonicalDigest(proof.snapshot)
       || !verify(null, Buffer.from(canonicalDigest(proof.claims), 'ascii'), key, Buffer.from(proof.signature, 'base64url'))) {
     throw new Error('publish_absence_unproven');
   }
   return { ...proof, keyDigest, proofDigest: sha256(bytes) };
+}
+
+export function assertLegacyDeploymentReceipt(path: string, pinnedDigest: string, proof: ReturnType<typeof verifyLegacyProof>) {
+  const bytes = readLegacyProofBytes(path);
+  if (sha256(bytes) !== pinnedDigest || proof.claims.deploymentDigest !== pinnedDigest
+      || canonicalDigest(deploymentReceipt.parse(JSON.parse(bytes.toString('utf8')))) !== canonicalDigest(proof.deployment)) {
+    throw new Error('publish_absence_unproven');
+  }
 }
 
 export function assertLegacyState(ledger: string, stateDigest: string) {
@@ -62,8 +69,9 @@ export function assertLegacyState(ledger: string, stateDigest: string) {
   }
 }
 
-export function legacyObservation(prePublishAbsenceDigest: string, proofDigest: string) {
-  return canonicalDigest({ kind: 'legacy_pre_publish_absence_v1', prePublishAbsenceDigest, proofDigest });
+export function legacyObservation(prePublishAbsenceDigest: string, proof: ReturnType<typeof verifyLegacyProof>) {
+  return canonicalDigest({ kind: 'legacy_pre_publish_absence_v1', prePublishAbsenceDigest,
+    proofDigest: proof.proofDigest, deploymentDigest: proof.claims.deploymentDigest });
 }
 
 function proofPath(ledger: string, observation: string) {
@@ -74,7 +82,7 @@ export function readLegacyObservation(ledger: string, observation: string, absen
   const state = capturePublishStateDigest(ledger);
   if (!state) throw new Error('publish_absence_unproven');
   const proof = verifyLegacyProof(readLegacyProofBytes(proofPath(ledger, observation)));
-  if (proof.snapshot.stateDigest !== state || legacyObservation(absence, proof.proofDigest) !== observation) {
+  if (proof.snapshot.stateDigest !== state || legacyObservation(absence, proof) !== observation) {
     throw new Error('publish_absence_unproven');
   }
   return proof;

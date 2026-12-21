@@ -441,7 +441,7 @@ export const pilotCriticCases = {
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
-  | 'transition' | 'close-unadmitted';
+  | 'transition' | 'close-unadmitted' | 'd1-missing-ledger' | 'd1-empty-ledger' | 'd1-revoked-root';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
@@ -487,7 +487,10 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   grantId: string, modelTrace: string,
   recordInSql: (claims: z.infer<typeof RenewRunAuthorizationSchema>) => Promise<unknown>,
   complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
-    revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void> }) => Promise<void>,
+    revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void>;
+    prePublish?: (input: { request: z.infer<typeof ExecutionRequestSchema>; artifacts: string; manifestFile: string; requestFile: string;
+      readback: (env: NodeJS.ProcessEnv, verb: string, ...args: string[]) => Promise<unknown> }) => Promise<void>;
+    verifyPublish?: (request: z.infer<typeof ExecutionRequestSchema>, sha: string) => Promise<void> }) => Promise<void>,
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
   closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>,
     projectApproval: () => Promise<void>) => Promise<void>,
@@ -858,6 +861,154 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       [...keys, requestId])).rows, [{ disposition: 'abandoned' }]);
     assert.equal((await query('SELECT 1 FROM v2.executions WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 0);
     assert.equal((await query('SELECT 1 FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 0);
+    return;
+  }
+  if (mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root') {
+    const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
+    const ledgerPath = config.dispatch!.attempt!.ledgerPath;
+    if (mode === 'd1-empty-ledger') seedEmptyPublishLedger(ledgerPath);
+    const count = async (relation: string) => (await query(
+      `SELECT 1 FROM v2.${relation} WHERE (scope_id,goal_id)=($1,$2)`, keys)).rowCount;
+    const modelCalls = await readFile(modelTrace, 'utf8');
+    const approvals = await count('approvals');
+    const plans = await count('plan_versions');
+    let predecessor: z.infer<typeof ExecutionRequestSchema> | undefined;
+    const d1Successor = admittedSuccessorSchema.extend({ leaseEpoch: revision });
+    let successor: z.infer<typeof d1Successor> | undefined;
+    await complete(args, { async prePublish({ request, artifacts, manifestFile, requestFile, readback }) {
+      predecessor = request;
+      assert.ok(request.write);
+      const { rows: [stopped] } = await query(`SELECT c.disposition,c.verified_stop_digest,l.state
+        FROM v2.scheduler_claims c JOIN v2.leases l USING (scope_id,lease_id)
+        WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [...keys, requestId]);
+      assert.partialDeepStrictEqual(stopped, { disposition: 'leased', state: 'released' });
+      digest.parse(stopped?.verified_stop_digest);
+      if (mode === 'd1-empty-ledger') {
+        const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+        try { assert.equal(ledger.prepare('SELECT 1 FROM g5_publish').get(), undefined); }
+        finally { ledger.close(); }
+      } else await assert.rejects(readFile(ledgerPath), { code: 'ENOENT' });
+      const denies = async () => {
+        assert.equal(await count('scheduler_claim_successions'), 0);
+        assert.equal(await count('g5_publish_absences'), 0);
+      };
+      await denies();
+      const checkpoint = async () => {
+        const saved = z.object({ digest, manifest: z.object({ logicalRunId: id, requestRevision: revision,
+          planDigest: digest, approvalId: id, claimRequestId: id }), projection: z.object({ resumeDisposition: z.literal('reconcile_required') })
+        }).parse(await cli('resume-checkpoint', path.goalId));
+        const { rows: [head] } = await query('SELECT recovery_generation::int FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', keys);
+        assert.deepEqual(saved.manifest, { logicalRunId: identity.logicalRunId, requestRevision: 1,
+          planDigest: prepared.planDigest, approvalId, claimRequestId: requestId });
+        return [saved.digest, String(revision.parse(head?.recovery_generation))] as const;
+      };
+      const saved = await checkpoint();
+      const resume = (command: string, env: NodeJS.ProcessEnv = {}) => readback(env, 'resume-claim', ...args, ...saved, command);
+      if (mode === 'd1-empty-ledger') {
+        const name = (await readdir(artifacts)).find(name => name.endsWith('.denied.json'));
+        assert.ok(name);
+        const denial = join(artifacts, name);
+        const original = await readFile(denial);
+        const body = z.object({ reason: z.literal('publish_diff_denied') }).passthrough().parse(JSON.parse(original.toString()));
+        try {
+          for (const tampered of [{ ...body, publishObservation: 'no_dispatch' }, { ...body, bindingDigest: canonicalDigest('other binding') }]) {
+            await writeFile(denial, JSON.stringify(tampered));
+            assert.deepEqual(await resume('resume-tampered-denial'), { status: 'reconcile_required' });
+            await denies();
+          }
+        } finally { await writeFile(denial, original); }
+
+        const [manifestBytes, requestBytes] = await Promise.all([readFile(manifestFile), readFile(requestFile)]);
+        const manifest = G5ManifestSchema.parse(JSON.parse(manifestBytes.toString()));
+        try {
+          for (const patch of [{ attemptId: canonicalDigest('another attempt') }, { sessionId: 'another-session' },
+            { leaseEpoch: request.leaseEpoch + 1 }]) {
+            const altered = { ...request, ...patch };
+            await writeFile(requestFile, JSON.stringify(altered));
+            await writeFile(manifestFile, JSON.stringify({ ...manifest, request: altered }));
+            assert.deepEqual(await resume('resume-tampered-manifest'), { status: 'reconcile_required' });
+            await denies();
+          }
+        } finally {
+          await writeFile(requestFile, requestBytes);
+          await writeFile(manifestFile, manifestBytes);
+        }
+
+        const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+        const effect = [...keys, request.path.planId, request.path.taskId, request.path.executionRunId, action];
+        await query(`INSERT INTO v2.action_intents (scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...effect, { version: 1, kind: 'g5_publish',
+          path: request.path, logicalActionId: action, state: 'recorded' }]);
+        try {
+          assert.deepEqual(await resume('resume-with-effect'), { status: 'reconcile_required' });
+          await denies();
+        } finally { await query(`DELETE FROM v2.action_intents WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id)=($1,$2,$3,$4,$5,$6)`, effect); }
+
+        assert.deepEqual(await resume('resume-offline', { G5_TEST_D1_READBACK: 'offline' }), { status: 'reconcile_required' });
+        await denies();
+        assert.deepEqual(await resume('resume-closed-pr', { G5_TEST_D1_READBACK: 'closed-pull' }), { status: 'reconcile_required' });
+        await denies();
+        assert.equal(await count('g5_publish_quarantines'), 1);
+        await query('DELETE FROM v2.g5_publish_quarantines WHERE (scope_id,goal_id,action_id)=($1,$2,$3)', [...keys, action]);
+
+        const roots = [committed.authorization, ...prepared.builderGrants];
+        assert.equal(roots.length, 3);
+        for (const [index, root] of roots.entries()) {
+          const { rows: [original] } = await query(`SELECT expires_at, body->>'expiresAt' AS expiry
+            FROM v2.grants WHERE (scope_id,grant_id)=($1,$2)`, [keys[0], root.grantId]);
+          assert.ok(original);
+          try {
+            await expire([root.grantId]);
+            await assert.rejects(resume('resume-expired-root-' + index), /BLOCKED (approve\/owner-review|dispatch\/repository|use\/agent)/u);
+            assert.equal(await count('scheduler_claim_successions'), 0);
+          } finally {
+            await query(`UPDATE v2.grants SET expires_at=$3,body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))
+              WHERE (scope_id,grant_id)=($1,$2)`, [keys[0], root.grantId, original.expires_at, original.expiry]);
+          }
+
+        }
+      }
+      if (mode === 'd1-revoked-root') {
+        await cli('revoke', path.goalId, prepared.repositoryId);
+        await assert.rejects(resume('resume-revoked-root'), /BLOCKED dispatch\/repository/u);
+        assert.equal(await count('scheduler_claim_successions'), 0);
+        assert.equal(await count('g5_publish_effect_dispatches'), 0);
+        return;
+      }
+      // The same pre-reconcile digest is passed directly to both callers.
+      const [one, two] = await Promise.all([resume('d1-resume-a'), resume('d1-resume-b')]);
+      t.diagnostic(JSON.stringify({ beforeReconcile: saved, results: [one, two],
+        successions: await count('scheduler_claim_successions') }));
+      successor = d1Successor.parse(one);
+      assert.deepEqual(two, successor);
+      assert.deepEqual(await resume('d1-resume-replay'), successor);
+      assert.notEqual(successor.requestId, requestId);
+      assert.partialDeepStrictEqual(successor, { predecessorRequestId: requestId, checkpointDigest: saved[0],
+        logicalRunId: identity.logicalRunId, requestRevision: 1, leaseEpoch: request.leaseEpoch + 1,
+        claim: { path, approvalId, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch } });
+      assert.equal(await count('scheduler_claim_successions'), 1);
+      assert.equal(await count('g5_publish_absences'), 1);
+      assert.deepEqual((await query(`SELECT request_id,disposition FROM v2.scheduler_claims
+        WHERE (scope_id,goal_id)=($1,$2) ORDER BY disposition`, keys)).rows,
+      [{ request_id: successor.requestId, disposition: 'active' }, { request_id: requestId, disposition: 'stopped_for_successor' }]);
+    } });
+    if (mode === 'd1-revoked-root') return;
+    assert.ok(predecessor && successor);
+    const prior = predecessor;
+    await complete([...args.slice(0, 3), successor.requestId], { async verifyPublish(next, sha) {
+      assert.notEqual(next.attemptId, prior.attemptId);
+      assert.equal(next.leaseEpoch, prior.leaseEpoch + 1);
+      assert.deepEqual(next.write, prior.write);
+      assert.equal((await query(`SELECT 1 FROM v2.g5_verification_receipts WHERE (scope_id,goal_id,run_id,exact_revision)=($1,$2,$3,$4)`,
+        [...keys, next.path.executionRunId, sha])).rowCount, 1);
+    } });
+    assert.equal(await count('scheduler_claim_successions'), 1);
+    assert.equal(await count('delivery_attempts'), 1);
+    assert.equal(await count('effect_receipts'), 1);
+    assert.equal(await count('g5_publish_effect_dispatches'), 2);
+    assert.equal(await count('approvals'), approvals);
+    assert.equal(await count('plan_versions'), plans);
+    assert.equal(await readFile(modelTrace, 'utf8'), modelCalls);
     return;
   }
   if (mode === 'post-lease-successor' || mode === 'post-push-successor') {
@@ -2134,12 +2285,24 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           { env: { ...process.env, ...hostEnv,
             ...(admission === 'post-push-successor' && { G5_TEST_REMOTE_LOG: join(hostRoot, 'publish-remote.jsonl') }),
             ...overrides }, signal: t.signal });
-          const recover = async () => {
+          let readToken: Promise<string> | undefined;
+          const readback = async (env: NodeJS.ProcessEnv, verb: string, ...params: string[]) => {
             const claims = { ...fixtureInstallation().claims, permissions: { contents: 'read', pull_requests: 'read' } };
-            const tokenFile = await saveHostFile('read-token.json', JSON.stringify({ token: fixtureToken, receipt: { claims,
-              signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url') } }));
-            return invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile }, 'reconcile', ...args);
+            const tokenFile = await (readToken ??= saveHostFile('read-token.json', JSON.stringify({ token: fixtureToken, receipt: { claims,
+              signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url') } })));
+            return invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile, ...env }, verb, ...params);
           };
+          const recover = () => readback({}, 'reconcile', ...args);
+          if (hooks?.prePublish) {
+            await assert.rejects(run({ G5_TEST_EMPTY_DIFF: '1' }), (error: Error & { stdout?: string }) => {
+              assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'publish_diff_denied' });
+              return true;
+            });
+            assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 1, pushes: 0, pulls: 0 });
+            // Both concurrent readers use the same signed transport inputs.
+            await hooks.prePublish({ request, artifacts: hostEnv.G5_ARTIFACT_ROOT, manifestFile, requestFile, readback });
+            return;
+          }
           if (hooks?.losePush) {
             const barrier = join(hostRoot, 'publish-barrier');
             const hide = barrier + '.hidden';
@@ -2254,6 +2417,17 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 [key, path.goalId]);
               assert.deepEqual(rows, [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
             }
+          }
+          if (hooks?.verifyPublish) {
+            const { sha } = z.object({ sha: z.string() }).parse(await readJson(hostEnv.G5_TEST_EFFECTS));
+            assert.deepEqual(JSON.parse((await run()).stdout), published);
+            assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 2, pushes: 1, pulls: 1 });
+            assert.ok(request.write);
+            assert.equal(git('show', '-s', '--format=%P', sha).trim(), request.write.baseSha);
+            assert.equal(execFileSync('git', ['-C', worktree, 'show', sha + ':' + request.write.file], { encoding: 'utf8' }), runId + '\n');
+            assert.partialDeepStrictEqual(await recover(), { attemptId: request.attemptId, published: { number: 7, sha } });
+            await hooks.verifyPublish(request, sha);
+            return;
           }
           if (admission === 'post-lease-successor' || admission === 'post-push-successor') {
             assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 2, pushes: 1, pulls: 1 });

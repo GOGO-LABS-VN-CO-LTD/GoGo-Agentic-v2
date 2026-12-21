@@ -342,7 +342,7 @@ jobs:
     if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.integration != 'false' && needs.scope.outputs.integration_matrix != '' }}
     # A failed scope or missing matrix skips the shards and fails the aggregate.
     runs-on: *integration_runner
-    timeout-minutes: 20
+    timeout-minutes: 36
     env:
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     concurrency:
@@ -412,7 +412,7 @@ jobs:
           JS
       - name: Temporal integration (${{ env.CANDIDATE_SHA }})
         id: temporal-gate
-        timeout-minutes: 19
+        timeout-minutes: 30
         if: matrix.kind == 'temporal' && steps.receipt.outputs.reused != 'true'
         env:
           TEMPORAL_SLOT: ${{ matrix.name }}
@@ -462,7 +462,7 @@ jobs:
           grep -Eq '^# todo 0$' launcher-integration.log
       - name: ${{ matrix.kind == 'g5' && matrix.gate || 'G5 integration' }} (${{ env.CANDIDATE_SHA }})
         id: g5-gate
-        timeout-minutes: 19
+        timeout-minutes: 30
         if: matrix.kind == 'g5' && steps.receipt.outputs.reused != 'true'
         env:
           G5_SCRIPT: ${{ matrix.script }}

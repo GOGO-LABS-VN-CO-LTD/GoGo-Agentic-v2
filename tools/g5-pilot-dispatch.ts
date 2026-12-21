@@ -1014,7 +1014,7 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           const quarantined = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true, true));
           return permitted('remote_readback', () => observeAdoption(settings, previous, pilotTarget, quarantined, readRemote, recordObservation));
         }
-        const evidence = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true))
+        const evidence = await boundReadback(sql => readPublishEvidence(settings, previous, pilotTarget, sql, true, false, verb === 'reconcile'))
           .catch((error: unknown) => {
             if (error instanceof PilotBlocked && error.message === 'publish_ledger_receipt') return undefined;
             throw error;

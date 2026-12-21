@@ -15,6 +15,13 @@ void test('PostgreSQL G5 recovery', async t => {
       await child.test('empty diff', attempt => g5PilotDispatchCase(attempt, false, false, 'release-empty-diff'));
       await child.test('outside allowed path', attempt => g5PilotDispatchCase(attempt, false, false, 'release-outside-path'));
     });
+  await t.test('#538 G5 resumes the same run after pre-publish denial',
+    { skip: !optedIn, timeout: 480_000 }, async child => {
+      const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
+      await child.test('missing ledger and competing resume callers', t => g5PilotAdmissionCase(t, 'd1-missing-ledger'));
+      await child.test('existing empty ledger and conflicting evidence', t => g5PilotAdmissionCase(t, 'd1-empty-ledger'));
+      await child.test('revoked repository grant refuses a successor', t => g5PilotAdmissionCase(t, 'd1-revoked-root'));
+    });
   await t.test('#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     { skip: !optedIn, timeout: 240_000 }, async child => {
       const { g5EntryDiagnosticCase } = await import('./g5-entry.ts');

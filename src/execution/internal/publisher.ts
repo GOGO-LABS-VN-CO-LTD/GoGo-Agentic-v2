@@ -73,6 +73,11 @@ export function publishIntentDigest(write: ExecutionWrite, target: PublishTarget
     head: 'refs/heads/g5/' + action, files: [write.file] });
 }
 
+export function prePublishAbsenceDigest(proof: { requestDigest: string; attemptId: string; verifiedStopDigest: string;
+  localIntent: string; logicalIntent: string; target: PublishTarget; ref: string }) {
+  return canonicalDigest({ kind: 'g5-pre-publish-denial-absence', ...proof });
+}
+
 class PublishDenied extends Error {
   constructor(readonly reason: StoppedDenialReason) { super(reason); }
 }
@@ -132,6 +137,8 @@ export class SandboxPublisher {
     return this.#ledger(db => {
       const row = db.prepare('SELECT prepared, receipt, push_dispatched, pull_dispatched FROM g5_publish WHERE key=?').get(key);
       if (!row) return undefined;
+      if ((row.push_dispatched !== 0 && row.push_dispatched !== 1)
+          || (row.pull_dispatched !== 0 && row.pull_dispatched !== 1)) throw new Error('publish_key_conflict');
       const value = preparation.parse(JSON.parse(String(row.prepared)));
       const markers = { pushDispatched: row.push_dispatched === 1,
         pullDispatched: row.pull_dispatched === 1, receipt: row.receipt === null ? undefined : PublishReceiptSchema.parse(JSON.parse(String(row.receipt))) };
@@ -187,9 +194,14 @@ export class SandboxPublisher {
     const ownLedgerKey = publishDeliveryKey(key, attemptId);
     const historical = this.#read(key);
     const carried = logical && (await runSql(sql => sql.query(`SELECT s.successor_lease_epoch,a.attempt_id,a.local_intent,
-        COALESCE(p.logical_intent,a.logical_intent) AS logical_intent,p.head_sha,p.action_id
+        COALESCE(p.logical_intent,a.logical_intent) AS logical_intent,p.head_sha,p.action_id,
+        a.observation_digest,c.request_digest,c.verified_stop_digest
       FROM v2.scheduler_claim_successions s LEFT JOIN v2.g5_publish_absences a
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id)
+      LEFT JOIN v2.scheduler_claims c
+        ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.request_id,c.attempt_id,c.request_digest)=
+           (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id,a.attempt_id,a.request_digest)
+        AND c.disposition='stopped_for_successor'
       LEFT JOIN v2.g5_publish_pull_successors p
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(p.scope_id,p.goal_id,p.plan_id,p.task_id,p.request_id)
       WHERE (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)=($1,$2,$3,$4,$5)
@@ -200,9 +212,19 @@ export class SandboxPublisher {
       if (Number(carried.successor_lease_epoch) !== binding.leaseEpoch || carried.logical_intent !== logicalIntent
           || adoptedHead && carried.action_id !== key) throw new Error('publish_key_conflict');
       if (!adoptedHead) {
-        const predecessor = this.#read(publishDeliveryKey(key, String(carried.attempt_id))) ?? historical;
-        if (!predecessor || predecessor.value.intent !== carried.local_intent
-            || predecessor.pushDispatched || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+        const predecessorDelivery = this.#read(publishDeliveryKey(key, String(carried.attempt_id)));
+        const predecessor = predecessorDelivery ?? historical;
+        if (predecessorDelivery && historical) throw new Error('publish_key_conflict');
+        if (predecessor) {
+          if (predecessor.value.intent !== carried.local_intent || predecessor.pushDispatched
+              || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+        } else {
+          const proof = z.object({ request_digest: digest, attempt_id: digest, verified_stop_digest: digest,
+            local_intent: digest, logical_intent: digest }).safeParse(carried).data;
+          if (!proof || carried.observation_digest !== prePublishAbsenceDigest({ requestDigest: proof.request_digest,
+            attemptId: proof.attempt_id, verifiedStopDigest: proof.verified_stop_digest, localIntent: proof.local_intent,
+            logicalIntent: proof.logical_intent, target, ref })) throw new Error('publish_key_conflict');
+        }
       }
     }
     const prior = this.#read(ledgerKey);

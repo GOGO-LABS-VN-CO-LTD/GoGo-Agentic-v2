@@ -121,6 +121,7 @@ const caseLabels = {
     '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     '#497 Owner releases a stopped claim after caller grant expiry',
     '#499 Owner releases pre-publish denials with zero publication effects',
+    '#538 G5 resumes the same run after pre-publish denial',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',

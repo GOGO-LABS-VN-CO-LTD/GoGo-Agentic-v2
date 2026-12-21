@@ -323,7 +323,7 @@ if (args[0] === 'stat') {
 const spawn = cp.spawnSync;
 cp.spawnSync = function(tool, args, options) {
   if (tool === 'qemu-system-x86_64') {
-    require('node:assert/strict').equal(options.timeout, 1_080_000);
+    require('node:assert/strict').equal(options.timeout, 1_800_000);
     const script = require('node:fs').readFileSync(require('node:path').join(options.cwd, 'seed/command'), 'utf8').trim();
     if (script === 'test:it:a') return spawn(tool, args, { ...options, timeout: 300 });
   }
@@ -447,7 +447,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.equal(independent.status, 0, independent.stderr);
     assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-postgres-b-publication']);
   });
-  await t.test('postgres-a at the 18-minute deadline fails without a receipt and leaves B runnable', () => {
+  await t.test('postgres-a at the 30-minute deadline fails without a receipt and leaves B runnable', () => {
     const timeout = run('postgres-timeout', '', 'true', 'integration-postgres-a');
     assert.equal(timeout.status, 1);
     assert.match(timeout.stderr, /Admission QEMU: outcome=ETIMEDOUT .*signal=SIGKILL/);

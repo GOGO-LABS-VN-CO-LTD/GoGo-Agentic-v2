@@ -88,7 +88,7 @@ const productionPreload = './src/entry/g5-pilot-dispatch-preload.ts';
 const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
 
 export function launchPilotWrapper(verb: string, configPath: string, args: string[], options: {
-  env: NodeJS.ProcessEnv; signal: AbortSignal;
+  env: NodeJS.ProcessEnv; signal: AbortSignal; cwd?: string;
 }) {
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
 }
@@ -1705,6 +1705,15 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       verb: string, ...args: string[]) => invokeObserved(signal, extraPreload, extraEnv, undefined, verb, ...args);
     const invoke = invokeWithSignal.bind(null, t.signal);
     const cli = (verb: string, ...args: string[]) => invoke([], {}, verb, ...args);
+    const releaseCli = async (release: string, input: string, verb: string, ...args: string[]) => {
+      const entry = join(release, productionPreload);
+      const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
+      return (await launchPilotWrapper(verb, input, args, {
+        cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
+          G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
+          G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
+      })).stdout;
+    };
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
     const restoreTurnFixture = (statement: string, args: unknown[]) => withConnection(admin, connection =>
       transaction(connection, async sql => {
@@ -2116,16 +2125,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
                   files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
                 : await invoke([], transitionDispatchEnv(configFile), verb, ...args));
-          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb, async configFile => {
-            const entry = join(release, productionPreload);
-            const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
-            const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configFile, ...args], {
-              cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
-                G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
-                G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
-            });
-            return stdout;
-          });
+          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb,
+            configFile => releaseCli(release, configFile, verb, ...args));
           const replayCreate = async (successor: ReturnType<typeof callerGrantRef>) => {
             const { rows: [saved] } = await withConnection(clone, sql => sql.query(`SELECT i.request_hash, i.body AS event, g.body AS goal
               FROM v2.inbox i JOIN v2.goals g USING (scope_id, goal_id)
@@ -2631,6 +2632,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const before = await handle.describe();
             await exerciseSameDeploymentCallerReissue(t, {
               config, request, path, approvalId, exactPlanDigest, logicalRunId, query, cli, file: files.file,
+              baseCli: (release, verb, ...args) => releaseCli(release, configPath, verb, ...args),
               ownerKey: files.ownerKey, approvalGrantId: approval.grantId,
               pin: grants => approveCustody(approval, path, { ...callerGrants, ...grants }, undefined, undefined,
                 config.policyDigest, 'caller-reissue-from.json'),

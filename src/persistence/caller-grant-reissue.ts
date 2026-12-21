@@ -195,7 +195,8 @@ export async function reissueCallerGrants(pool: ConnectionPool, baseline: Caller
         requireReissue(original?.matches === true, 'caller_reissue_predecessor');
         for (const operation of legacyOperations) await readFrom(operation, prior.claims);
       }
-    } else if (sameDeployment) {
+    } else {
+      // A policy transition does not turn a reissued grant into an original grant.
       const { rowCount: successorCount } = await sql.query(`SELECT 1 FROM v2.caller_grant_reissue_receipts r
         CROSS JOIN LATERAL jsonb_each(r.body->'successors') AS successor(operation, ref)
         WHERE r.environment_id=$1 AND r.scope_id=$2 AND successor.ref->>'grantId'=ANY($3::text[])`,

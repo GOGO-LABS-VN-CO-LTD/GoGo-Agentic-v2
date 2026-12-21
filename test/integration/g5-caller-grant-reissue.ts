@@ -47,13 +47,19 @@ type ReissueFixture = TransitionFixture & {
   modelCalls(): Promise<string>;
 };
 
-export async function checkoutCallerReissueBase(t: TestContext, source: string, override?: string) {
+const legacyBasePack = 'caller-reissue-046e8b4.pack';
+export const sameDeploymentBaseSha = '13dc107ec8379873057050c4d55b6135510814f5';
+// The 13dc107 tree tracks the legacy pack. The candidate supplies that one blob, so it is not packed twice.
+export const sameDeploymentBase = { sha: sameDeploymentBaseSha, pack: 'caller-reissue-13dc107.pack', blobs: [legacyBasePack] };
+
+export async function checkoutCallerReissueBase(t: TestContext, source: string, override?: string,
+  base: { sha: string; pack: string; blobs?: string[] } = { sha: callerReissueBaseSha, pack: legacyBasePack }) {
   const git = async (cwd: string, ...args: string[]) => (await exec('git', ['--no-replace-objects', ...args],
     { cwd, signal: t.signal })).stdout.trim();
   try {
     if (override) {
       const release = await realpath(override);
-      assert.equal(await git(release, 'rev-parse', 'HEAD'), callerReissueBaseSha);
+      assert.equal(await git(release, 'rev-parse', 'HEAD'), base.sha);
       assert.equal(await git(release, 'status', '--porcelain', '--untracked-files=no'), '');
       return release;
     }
@@ -62,18 +68,20 @@ export async function checkoutCallerReissueBase(t: TestContext, source: string, 
     await git(release, 'init', '--quiet', '--template=');
     // The protected executor can ship only the candidate HEAD. Import the historical
     // commit and its complete tree into the private release, without fetching its history.
-    const pack = await readFile(new URL('../fixtures/caller-reissue-046e8b4.pack', import.meta.url));
-    execFileSync('git', ['index-pack', '--stdin'], { cwd: release, input: pack, stdio: ['pipe', 'pipe', 'pipe'] });
-    await writeFile(join(release, '.git', 'shallow'), callerReissueBaseSha + '\n');
-    await git(release, 'checkout', '--quiet', '--detach', callerReissueBaseSha);
-    assert.equal(await git(release, 'rev-parse', 'HEAD'), callerReissueBaseSha);
+    const fixture = (name: string) => readFile(new URL('../fixtures/' + name, import.meta.url));
+    const store = (args: string[], input: Buffer) => execFileSync('git', args, { cwd: release, input, stdio: ['pipe', 'pipe', 'pipe'] });
+    store(['index-pack', '--stdin'], await fixture(base.pack));
+    for (const name of base.blobs ?? []) store(['hash-object', '-w', '--stdin'], await fixture(name));
+    await writeFile(join(release, '.git', 'shallow'), base.sha + '\n');
+    await git(release, 'checkout', '--quiet', '--detach', base.sha);
+    assert.equal(await git(release, 'rev-parse', 'HEAD'), base.sha);
     const lock = (directory: string) => readFile(join(directory, 'package-lock.json'));
     assert.deepEqual(await lock(release), await lock(source), 'base checkout requires its own installed dependencies');
     await cp(await realpath(join(source, 'node_modules')), join(release, 'node_modules'),
       { recursive: true, verbatimSymlinks: true });
     return release;
   } catch (cause) {
-    throw new Error('caller_reissue_base_checkout: required Git commit ' + callerReissueBaseSha, { cause });
+    throw new Error('caller_reissue_base_checkout: required Git commit ' + base.sha, { cause });
   }
 }
 
@@ -627,6 +635,7 @@ type SameDeploymentFixture = {
   logicalRunId: string;
   query: (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
   cli: (verb: string, ...args: string[]) => Promise<unknown>;
+  baseCli: (release: string, verb: string, ...args: string[]) => Promise<unknown>;
   file: (name: string, body: string | Buffer) => Promise<string>;
   ownerKey: ReturnType<typeof generateKeyPairSync>;
   approvalGrantId: string;
@@ -646,7 +655,9 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
     (SELECT count(*)::int FROM v2.grant_epochs WHERE scope_id=$1) AS epochs,
     (SELECT count(*)::int FROM v2.caller_grant_reissue_receipts WHERE scope_id=$1) AS receipts,
     (SELECT count(*)::int FROM v2.run_renewals WHERE scope_id=$1) AS renewals,
-    (SELECT count(*)::int FROM v2.scheduler_claim_successions WHERE scope_id=$1) AS successions`, [scope])).rows[0];
+    (SELECT count(*)::int FROM v2.inbox WHERE scope_id=$1) AS inbox,
+    (SELECT count(*)::int FROM v2.deployment_transition_receipts WHERE environment_id=$2) AS transitions,
+    (SELECT count(*)::int FROM v2.scheduler_claim_successions WHERE scope_id=$1) AS successions`, [scope, config.environmentId])).rows[0];
   const state = async () => (await query(`SELECT c.disposition,c.verified_stop_digest,l.state
     FROM v2.scheduler_claims c JOIN v2.leases l USING (scope_id,lease_id)
     WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [scope, goalId, request.claimRequestId])).rows[0];
@@ -704,24 +715,36 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
   const fromBytes = await readFile(from.custodyPath);
   const use = (source: typeof from) => fixture.useCustody(source.custodyPath, source.checksum);
   const initial = await counts();
-  assert.partialDeepStrictEqual(initial, { receipts: 0, renewals: 0, successions: 0 });
+  assert.partialDeepStrictEqual(initial, { receipts: 0, renewals: 0, successions: 0, transitions: 0 });
   const predecessors = Object.fromEntries(operations.map(operation => [operation, callerGrantRef(grants[operation]!)]));
 
   await waitExpiry(expiresAt);
-  for (const [operation, invoke] of [
-    ['goal.control.owner', () => run('renew', renewal)],
-    ['goal.read', () => run('resume-checkpoint')],
-  ] as const) {
-    let decisionId: string | undefined;
-    await assert.rejects(invoke(), (error: { stderr?: string }) => {
-      decisionId = /^denied ([0-9a-f]{64})$/mu.exec(error.stderr ?? '')?.[1];
-      return decisionId !== undefined;
-    });
-    assert.deepEqual((await query('SELECT code,outcome,grant_id FROM v2.policy_decisions WHERE decision_id=$1', [decisionId])).rows,
-      [{ code: 'grant_invalid_or_expired', outcome: 'deny', grant_id: grants[operation]!.grantId }]);
-    t.diagnostic(JSON.stringify({ operation, decisionId, code: 'grant_invalid_or_expired' }));
-  }
-  assert.deepEqual(await counts(), initial);
+  const checkpoints = async () => (await query(`SELECT
+    (SELECT count(*)::int FROM v2.run_checkpoints WHERE (scope_id,goal_id)=($1,$2)) AS checkpoints,
+    (SELECT count(*)::int FROM v2.run_checkpoint_outbox WHERE (scope_id,goal_id)=($1,$2)) AS outbox`, [scope, goalId])).rows;
+  const checkpointBefore = await checkpoints();
+  const verifyDenied = async (release: string, invoke: SameDeploymentFixture['cli']) => {
+    for (const [operation, verb, args] of [
+      ['goal.control.owner', 'renew', [renewal]],
+      ['goal.read', 'resume-checkpoint', []],
+    ] as const) {
+      let decisionId: string | undefined;
+      await assert.rejects(invoke(verb, goalId, ...args), (error: { stderr?: string }) => {
+        decisionId = /^denied ([0-9a-f]{64})$/mu.exec(error.stderr ?? '')?.[1];
+        return decisionId !== undefined;
+      });
+      assert.deepEqual((await query('SELECT code,outcome,grant_id FROM v2.policy_decisions WHERE decision_id=$1', [decisionId])).rows,
+        [{ code: 'grant_invalid_or_expired', outcome: 'deny', grant_id: grants[operation]!.grantId }]);
+      assert.deepEqual(await counts(), initial);
+      assert.deepEqual(await checkpoints(), checkpointBefore);
+      assert.deepEqual(await state(), stopped);
+      t.diagnostic(JSON.stringify({ release, verb, operation, decisionId, code: 'grant_invalid_or_expired' }));
+    }
+  };
+  // RED on the base release: both callers hit the expired grants and nothing is issued. No skip when history is absent.
+  const base = await checkoutCallerReissueBase(t, process.cwd(), process.env.G5_TEST_SAME_DEPLOYMENT_BASE_RELEASE, sameDeploymentBase);
+  await verifyDenied(sameDeploymentBaseSha, (verb, ...args) => fixture.baseCli(base, verb, ...args));
+  await verifyDenied('candidate-before-reissue', cli);
 
   const claims = SameDeploymentCallerGrantReissueClaimsSchema.parse({
     version: 1, action: 'reissue-caller-grants', mode: 'same-deployment', environmentId: config.environmentId,
@@ -862,5 +885,14 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
   [config.environmentId, canonicalDigest('depart'), config.policyDigest, 'e'.repeat(64), canonicalDigest('return')]);
   fixture.useCustody(installed, proposed.planDigest);
   await reject(secondProof, 'caller_reissue_transition');
-  t.diagnostic(JSON.stringify({ base: '13dc107', logicalRunId: claims.logicalRunId, grants: 3, epochs: 3, receipts: 1 }));
+  // F-01, GREEN only on a real database: a transition proof cannot present reissued successors as original grants.
+  // The mocked A→B case in test/persistence/persistence.test.ts is the RED/GREEN pair.
+  await reject(await signer('reissue-caller-grants', 'transition-without-prior', {
+    version: 1, action: 'reissue-caller-grants', environmentId: config.environmentId, policyDigest: config.policyDigest,
+    transitionReceiptId: canonicalDigest('return'), owner: claims.owner, ownerEpoch: claims.ownerEpoch, path, runId: claims.runId,
+    logicalRunId: claims.logicalRunId, workflowLineage: claims.workflowLineage, expectedGeneration: revision.parse(current?.generation),
+    planDigest: claims.planDigest, approvalId, predecessors: second.successors, nonce: 'transition-without-prior',
+    ...await window(14 * 60_000),
+  }), 'caller_reissue_prior_receipt');
+  t.diagnostic(JSON.stringify({ logicalRunId: claims.logicalRunId, grants: 3, epochs: 3, receipts: 1 }));
 }

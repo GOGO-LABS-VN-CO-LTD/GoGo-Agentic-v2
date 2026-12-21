@@ -860,6 +860,9 @@ generation, plan digest, approval ID, ba predecessor ref, nonce và cửa sổ
 Khi cấp tiếp từ ba successor, dùng plan TO đã pin làm custody nguồn, chờ cả
 ba grant hết hạn, rồi cung cấp `priorReceiptDigest` và file receipt trước.
 Dùng proof đã gửi và custody nguồn tương ứng khi đọc lại receipt qua replay.
+Successor của một receipt không bao giờ được dùng như grant gốc, ở cả hai
+mode. Proof thiếu `priorReceiptDigest` bị chặn với
+`caller_reissue_prior_receipt`, kể cả sau khi deployment đã chuyển policy.
 Sau install, kiểm `resume-checkpoint` trên cùng RUN. Root renewal vẫn cần
 proof `renew` riêng. Trạng thái pre-publish denial vẫn cần bằng chứng
 successor riêng của D1 trước khi resume live.

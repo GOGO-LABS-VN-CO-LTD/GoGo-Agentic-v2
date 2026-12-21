@@ -93,6 +93,14 @@ export function launchPilotWrapper(verb: string, configPath: string, args: strin
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
 }
 
+export function assertBusyCriticRetries(retries: unknown[]) {
+  for (const result of retries) {
+    assert.ok(result instanceof Error, 'busy critic prepare unexpectedly succeeded');
+    if (!('code' in result && result.code === 1 && 'stderr' in result && typeof result.stderr === 'string'
+        && /(?:^|\n)BLOCKED (?:plan_critique|prepare_in_progress)\s*$/u.test(result.stderr))) throw result;
+  }
+}
+
 export async function closeRecoveryFaultEnv(): Promise<NodeJS.ProcessEnv> {
   const services = await realpath(closeExitPreload);
   return { G5_DISPATCH_SERVICES: services, G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) };
@@ -2895,7 +2903,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.deepEqual(await identity(), original);
           } else if (mode === 'busy') {
             const retries = await Promise.all([prepare(), prepare()]);
-            assert.ok(retries.every(value => /BLOCKED (plan_critique|prepare_in_progress)/u.test(String(value))));
+            assertBusyCriticRetries(retries);
           } else if (mode === 'lost') {
             await query('DROP TRIGGER test_fail_critic_readback ON v2.pilot_critic_turns', []);
             await expireCriticLease();

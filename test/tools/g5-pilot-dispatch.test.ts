@@ -52,13 +52,23 @@ import { isolationFor, preparedPilotCandidate, readStoppedClaim, snapshotStopped
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
-import { closeRecoveryFaultEnv, launchPilotWrapper, pilotDispatchWorkspacePaths, readDispatchProbeWorkspace,
+import { assertBusyCriticRetries, closeRecoveryFaultEnv, launchPilotWrapper, pilotDispatchWorkspacePaths, readDispatchProbeWorkspace,
   waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('concurrent busy critic retries preserve an unexpected prepare failure', () => {
+  const blocked = (reason: string) => Object.assign(new Error('prepare failed: BLOCKED ' + reason), { code: 1, stderr: 'BLOCKED ' + reason + '\n' });
+  const expected = blocked('plan_critique');
+  const unexpected = blocked('pilot_planning_fence');
+  assert.throws(() => assertBusyCriticRetries([expected, unexpected]), error => error === unexpected);
+  assert.throws(() => assertBusyCriticRetries([blocked('plan_critique_other'), expected]));
+  assert.throws(() => assertBusyCriticRetries([expected, { planDigest: 'unexpected success' }]));
+  assertBusyCriticRetries([expected, blocked('prepare_in_progress')]);
+});
 
 void test('#509/497 recovery admission wait preserves an early await-claim wrapper exit', { timeout: 40_000 }, async t => {
   const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');

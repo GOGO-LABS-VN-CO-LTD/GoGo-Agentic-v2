@@ -99,7 +99,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:recovery',
     title: 'PostgreSQL G5 recovery',
-    minimum: 14,
+    minimum: 15,
     requiredCases: [
       '#415/A-02 Owner quarantine resolution requires trusted proof',
       '#415/A-05 abandon decision belongs to its Owner command',
@@ -107,6 +107,7 @@ export const integrationShards = [
       '#497 Owner releases a stopped claim after caller grant expiry',
       '#499 Owner releases pre-publish denials with zero publication effects',
       '#538 G5 resumes the same run after pre-publish denial',
+      '#545 G5 reissues expired caller grants without a deployment transition',
     ],
     gate: 'Reject a skipped or empty integration run',
   },

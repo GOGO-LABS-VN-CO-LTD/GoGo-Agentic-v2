@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { cp, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,15 +10,22 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   callerGrantRef, callerGrantReissueBytes, CallerGrantReissueReceiptSchema, NewCallerGrantReissueReceiptSchema,
-  type CallerGrantReissueClaims,
+  callerGrantOperations, SameDeploymentCallerGrantReissueClaimsSchema,
+  type CallerGrant, type CallerGrantReissueClaims,
 } from '../../src/contracts/caller-grant-reissue.ts';
 import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import { EventSchema } from '../../src/contracts/domain.ts';
+import type { ExecutionRequest } from '../../src/contracts/execution.ts';
+import { GrantSchema } from '../../src/contracts/expansion.ts';
 import { SignedRunRenewalSchema } from '../../src/contracts/run-renewal.ts';
 import { digest, id, revision } from '../../src/contracts/scope.ts';
+import type { PlanPath } from '../../src/contracts/scope.ts';
 import { PilotCustodyPlanSchema } from '../../src/entry/g5-pilot-custody.ts';
+import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
 import { goalKey } from '../../src/persistence/commands.ts';
 import { transaction, withConnection } from '../../src/persistence/postgres.ts';
+import type { Sql } from '../../src/persistence/postgres.ts';
+import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import type { TransitionFixture } from './g5-deployment-transition.ts';
 import { pilotArtifactSigner } from './g5-pilot.ts';
@@ -609,4 +616,251 @@ export async function exerciseCallerGrantReissue(t: TestContext, fixture: Reissu
     grantSnapshotDigest: plan.grantSnapshotDigest, approvalId, status: resumed.status, admitted: resumed.admitted,
     logicalRunId, predecessorRequestId: predecessor, successorRequestId: resumed.requestId,
     rootsPreserved: fixture.rootIds, plannerCallsDelta: 0, criticCallsDelta: 0 }));
+}
+
+type SameDeploymentFixture = {
+  config: PilotConfig;
+  request: ExecutionRequest;
+  path: PlanPath;
+  approvalId: string;
+  exactPlanDigest: string;
+  logicalRunId: string;
+  query: (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
+  cli: (verb: string, ...args: string[]) => Promise<unknown>;
+  file: (name: string, body: string | Buffer) => Promise<string>;
+  ownerKey: ReturnType<typeof generateKeyPairSync>;
+  approvalGrantId: string;
+  pin(grants: Record<string, CallerGrant>): Promise<{ custodyPath: string; checksum: string }>;
+  useCustody(path: string, checksum: string): void;
+  revoke(grantId: string): Promise<void>;
+};
+
+export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixture: SameDeploymentFixture) {
+  const { config, request, path, approvalId, exactPlanDigest, query, cli, file, ownerKey } = fixture;
+  const settings = config.dispatch!;
+  const [scope, goalId] = goalKey(path);
+  const run = (verb: string, ...args: string[]) => cli(verb, goalId, ...args);
+  const operations = Object.keys(callerGrantOperations) as (keyof typeof callerGrantOperations)[];
+  const counts = async () => (await query(`SELECT
+    (SELECT count(*)::int FROM v2.grants WHERE scope_id=$1) AS grants,
+    (SELECT count(*)::int FROM v2.grant_epochs WHERE scope_id=$1) AS epochs,
+    (SELECT count(*)::int FROM v2.caller_grant_reissue_receipts WHERE scope_id=$1) AS receipts,
+    (SELECT count(*)::int FROM v2.run_renewals WHERE scope_id=$1) AS renewals,
+    (SELECT count(*)::int FROM v2.scheduler_claim_successions WHERE scope_id=$1) AS successions`, [scope])).rows[0];
+  const state = async () => (await query(`SELECT c.disposition,c.verified_stop_digest,l.state
+    FROM v2.scheduler_claims c JOIN v2.leases l USING (scope_id,lease_id)
+    WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [scope, goalId, request.claimRequestId])).rows[0];
+  const stopped = await state();
+  assert.partialDeepStrictEqual(stopped, { disposition: 'leased', state: 'released' });
+  digest.parse(stopped?.verified_stop_digest);
+  const inventoryRoot = settings.attempt!.inventoryRoot;
+  const [inventoryName, ...others] = (await readdir(inventoryRoot)).filter(name => name.endsWith('.json'));
+  assert.ok(inventoryName && others.length === 0);
+  const inventoryFile = join(inventoryRoot, inventoryName);
+  const legacyInventory = InventoryRecordSchema.parse(JSON.parse(await readFile(inventoryFile, 'utf8')));
+  delete legacyInventory.publishStateDigest;
+  assert.partialDeepStrictEqual(legacyInventory, { attemptId: request.attemptId, phase: 'released', stop: { outcome: 'verified_stopped' } });
+  await writeFile(inventoryFile, JSON.stringify(legacyInventory));
+  assert.equal((await query('SELECT 1 FROM v2.deployment_transition_receipts WHERE environment_id=$1', [config.environmentId])).rowCount, 0);
+
+  const key = await file('same-deployment-owner.key', ownerKey.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const pub = await file('same-deployment-owner.pub', ownerKey.publicKey.export({ type: 'spki', format: 'pem' }));
+  const signer = pilotArtifactSigner(dirname(key), key, pub, t.signal);
+  const now = async () => z.date().parse((await query('SELECT clock_timestamp() AS now', [])).rows[0]?.now);
+  const window = async (ttl: number) => {
+    const start = await now();
+    return { issuedAt: start.toISOString(), expiresAt: new Date(start.getTime() + ttl).toISOString() };
+  };
+  const waitExpiry = async (expiresAt: string) => {
+    while ((await now()).getTime() < Date.parse(expiresAt)) await delay(100, undefined, { signal: t.signal });
+  };
+  const { rows: [head] } = await query(`SELECT h.workflow_lineage,h.recovery_generation::int AS generation,
+    p.body->>'revision' AS plan_revision FROM v2.goal_heads h JOIN v2.plan_versions p USING (scope_id,goal_id,plan_id)
+    WHERE (scope_id,goal_id)=($1,$2)`, [scope, goalId]);
+  assert.equal(head?.plan_revision, '2');
+  const { rows } = await query(`SELECT body,issued_policy_digest FROM v2.grants
+    WHERE (scope_id,resource_id,resource_kind)=($1,$2,'goal') AND grant_id=ANY($3::text[])`,
+  [scope, goalId, ['pilot-create', 'pilot-control', 'pilot-read']]);
+  assert.equal(rows.length, 3);
+  assert.ok(rows.every(row => row.issued_policy_digest === null));
+  const original = rows.map(row => GrantSchema.parse(row.body));
+  const byAction = new Map(original.map(grant => [grant.capability.action, grant]));
+  const expiresAt = (await window(8_000)).expiresAt;
+  // Stage a historical custody snapshot with a short remaining lifetime, then let the DB clock expire it.
+  const grants = Object.fromEntries(operations.map(operation => {
+    const grant = byAction.get(callerGrantOperations[operation].action);
+    assert.ok(grant?.kind === 'direct');
+    return [operation, { ...grant, expiresAt }];
+  }));
+  const grantIds = Object.values(grants).map(grant => grant.grantId);
+  const setExpiry = (ids: string[], until: string) => query(`UPDATE v2.grants SET expires_at=$3::text::timestamptz,
+    body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE scope_id=$1 AND grant_id=ANY($2::text[])`, [scope, ids, until]);
+  assert.equal((await setExpiry(grantIds, expiresAt)).rowCount, 3);
+  const from = await fixture.pin(grants);
+  assert.equal((await setExpiry([fixture.approvalGrantId], (await now()).toISOString())).rowCount, 1);
+  const renewalDraft = await run('renew-export', 'approval', 'same-deployment-renewed-approval', 'same-deployment-renew',
+    'same-deployment-renew-nonce', '1200');
+  const renewal = await signer('renew', 'separate-renewal', renewalDraft);
+  const fromBytes = await readFile(from.custodyPath);
+  const use = (source: typeof from) => fixture.useCustody(source.custodyPath, source.checksum);
+  const initial = await counts();
+  assert.partialDeepStrictEqual(initial, { receipts: 0, renewals: 0, successions: 0 });
+  const predecessors = Object.fromEntries(operations.map(operation => [operation, callerGrantRef(grants[operation]!)]));
+
+  await waitExpiry(expiresAt);
+  for (const [operation, invoke] of [
+    ['goal.control.owner', () => run('renew', renewal)],
+    ['goal.read', () => run('resume-checkpoint')],
+  ] as const) {
+    let decisionId: string | undefined;
+    await assert.rejects(invoke(), (error: { stderr?: string }) => {
+      decisionId = /^denied ([0-9a-f]{64})$/mu.exec(error.stderr ?? '')?.[1];
+      return decisionId !== undefined;
+    });
+    assert.deepEqual((await query('SELECT code,outcome,grant_id FROM v2.policy_decisions WHERE decision_id=$1', [decisionId])).rows,
+      [{ code: 'grant_invalid_or_expired', outcome: 'deny', grant_id: grants[operation]!.grantId }]);
+    t.diagnostic(JSON.stringify({ operation, decisionId, code: 'grant_invalid_or_expired' }));
+  }
+  assert.deepEqual(await counts(), initial);
+
+  const claims = SameDeploymentCallerGrantReissueClaimsSchema.parse({
+    version: 1, action: 'reissue-caller-grants', mode: 'same-deployment', environmentId: config.environmentId,
+    policyDigest: config.policyDigest, sourceCustodyDigest: from.checksum, owner: config.identities.owner.subject,
+    ownerEpoch: config.identities.owner.epoch, path, runId: settings.runId, logicalRunId: fixture.logicalRunId,
+    workflowLineage: head?.workflow_lineage, expectedGeneration: head?.generation, planDigest: exactPlanDigest,
+    approvalId, predecessors, nonce: 'same-deployment-1', ...await window(14 * 60_000),
+  });
+  const signClaims = (draft: typeof claims) => signer('reissue-caller-grants', 'same-deployment', draft);
+  const submit = (proof: string) => run('reissue-caller-grants', proof);
+  const reject = async (proof: string, reason: string) => {
+    const before = await counts();
+    await assert.rejects(submit(proof), new RegExp('BLOCKED ' + reason, 'u'));
+    assert.deepEqual(await counts(), before);
+  };
+  const proof = await signClaims(claims);
+  const wrongSignature = sign(null, callerGrantReissueBytes(claims), generateKeyPairSync('ed25519').privateKey);
+  await reject(await file('caller-wrong-key.json', JSON.stringify({ claims, signature: wrongSignature.toString('base64url') })),
+    'caller_reissue_signature');
+  fixture.useCustody(from.custodyPath, 'f'.repeat(64));
+  await reject(proof, 'caller_reissue_custody');
+  use(from);
+  for (const [change, reason] of [
+    [{ ownerEpoch: claims.ownerEpoch + 1 }, 'caller_reissue_owner'],
+    [{ path: { ...path, goalId: 'different-goal' } }, 'caller_reissue_binding'],
+    [{ expectedGeneration: claims.expectedGeneration + 1 }, 'caller_reissue_goal_head'],
+    [{ approvalId: 'different-approval' }, 'caller_reissue_plan_approval'],
+  ] as const) await reject(await signClaims({ ...claims, ...change }), reason);
+  await reject(await signClaims({ ...claims, issuedAt: new Date(Date.parse(expiresAt) - 1).toISOString() }),
+    'caller_reissue_predecessor');
+  const expiredClaims = { ...claims, expiresAt: new Date(Date.parse(claims.issuedAt) + 1).toISOString() };
+  await reject(await file('caller-expired-proof.json', JSON.stringify({
+    claims: expiredClaims, signature: sign(null, callerGrantReissueBytes(expiredClaims), ownerKey.privateKey).toString('base64url'),
+  })), 'caller_reissue_expired');
+  const readGrant = grants['goal.read']!;
+  const altered = { ...readGrant, capability: { ...readGrant.capability, capabilityId: 'different-capability' } };
+  const alteredCustody = await fixture.pin({ ...grants, 'goal.read': altered });
+  try { await reject(await signClaims({ ...claims, sourceCustodyDigest: alteredCustody.checksum }), 'caller_reissue_predecessor'); }
+  finally { await writeFile(from.custodyPath, fromBytes); use(from); }
+
+  const policyDigest = (value: string | null) => query('UPDATE v2.grants SET issued_policy_digest=$3 WHERE (scope_id,grant_id)=($1,$2)',
+    [scope, readGrant.grantId, value]);
+  await policyDigest('f'.repeat(64));
+  try { await reject(proof, 'caller_reissue_predecessor'); }
+  finally { await policyDigest(null); }
+
+  await query('UPDATE v2.goal_heads SET workflow_fenced=true,admission_open=false WHERE (scope_id,goal_id)=($1,$2)', [scope, goalId]);
+  try { await reject(proof, 'caller_reissue_goal_head'); }
+  finally { await query('UPDATE v2.goal_heads SET workflow_fenced=false,admission_open=true WHERE (scope_id,goal_id)=($1,$2)', [scope, goalId]); }
+  await query('UPDATE v2.recovery_gate SET is_open=false WHERE singleton', []);
+  try { await reject(proof, 'recovery_gate'); }
+  finally { await query('UPDATE v2.recovery_gate SET is_open=true WHERE singleton', []); }
+
+  await query(`CREATE FUNCTION public.fail_same_deployment_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'fixture reissue receipt failure'; END $$;
+    CREATE TRIGGER fail_same_deployment_receipt BEFORE INSERT ON v2.caller_grant_reissue_receipts
+    FOR EACH ROW EXECUTE FUNCTION public.fail_same_deployment_receipt()`, []);
+  try { await reject(proof, 'caller_reissue_failed'); }
+  finally { await query('DROP TRIGGER fail_same_deployment_receipt ON v2.caller_grant_reissue_receipts', []); }
+
+  const firstProof = await signClaims({ ...claims, ...await window(30_000) });
+  const [one, two] = await Promise.all([submit(firstProof), submit(firstProof)]);
+  const receipt = NewCallerGrantReissueReceiptSchema.parse(one);
+  assert.deepEqual(two, receipt);
+  assert.deepEqual(await submit(firstProof), receipt);
+  const committed = await counts();
+  assert.deepEqual(committed, { ...initial, grants: Number(initial?.grants) + 3, epochs: Number(initial?.epochs) + 3, receipts: 1 });
+  assert.deepEqual((await query(`SELECT transition_receipt_id,body FROM v2.caller_grant_reissue_receipts WHERE scope_id=$1`, [scope])).rows,
+    [{ transition_receipt_id: null, body: receipt }]);
+  await reject(proof, 'caller_reissue_nonce_conflict');
+  await reject(await signClaims({ ...claims, nonce: 'spent-predecessors' }), 'caller_reissue_predecessor_spent');
+
+  const configFile = await file('same-deployment-config.json', JSON.stringify(config));
+  const receiptFile = await file('same-deployment-receipt.json', JSON.stringify(receipt));
+  const kit = (verb: string, ...args: string[]) => exec('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', verb,
+    configFile, from.custodyPath, from.checksum, receiptFile, ...args], { signal: t.signal });
+  const proposal = (await kit('propose')).stdout;
+  const proposed = PilotCustodyPlanSchema.parse(JSON.parse(proposal));
+  const source = PilotCustodyPlanSchema.parse(JSON.parse(fromBytes.toString('utf8')));
+  assert.deepEqual(proposed, { ...source, planDigest: proposed.planDigest, grants: { ...source.grants, ...receipt.grants } });
+  const review = async (proposal: string, checksum: string) => {
+    const proposalFile = await file('same-deployment-proposal.json', proposal);
+    const child = exec('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', 'review', proposalFile], { signal: t.signal });
+    child.child.stdin?.end(checksum + '\n');
+    const approved = (await child).stdout.trim();
+    assert.equal(approved, checksum);
+    return approved;
+  };
+  const approved = await review(proposal, proposed.planDigest);
+  const installed = join(dirname(from.custodyPath), 'plan-to-' + proposed.planDigest + '.json');
+  await assert.rejects(kit('install', 'e'.repeat(64)), /BLOCKED custody_owner_digest/u);
+  await assert.rejects(stat(installed), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(from.custodyPath), fromBytes);
+  await kit('install', approved);
+  fixture.useCustody(installed, proposed.planDigest);
+  const checkpoint = await run('resume-checkpoint');
+  assert.partialDeepStrictEqual(checkpoint, { manifest: { logicalRunId: claims.logicalRunId, planDigest: exactPlanDigest,
+    approvalId, claimRequestId: request.claimRequestId }, projection: { resumeDisposition: 'reconcile_required' } });
+  assert.deepEqual(await state(), stopped);
+  assert.deepEqual(await counts(), committed);
+
+  const next = { ...claims, nonce: 'same-deployment-2', predecessors: receipt.successors, sourceCustodyDigest: proposed.planDigest };
+  await reject(await signClaims(next), 'caller_reissue_prior_receipt');
+  await reject(await signClaims({ ...next, priorReceiptDigest: 'f'.repeat(64) }), 'caller_reissue_prior_receipt');
+  await waitExpiry(receipt.claims.expiresAt);
+  const chain = { ...next, priorReceiptDigest: canonicalDigest(receipt), ...await window(45_000) };
+  const secondProof = await signClaims(chain);
+  const second = NewCallerGrantReissueReceiptSchema.parse(await submit(secondProof));
+  assert.deepEqual(await counts(), { ...committed, grants: Number(committed?.grants) + 3, epochs: Number(committed?.epochs) + 3, receipts: 2 });
+
+  const secondFile = await file('same-deployment-second.json', JSON.stringify(second));
+  const installChain = (verb: string, ...args: string[]) => exec('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', verb,
+    configFile, installed, proposed.planDigest, secondFile, ...args], { signal: t.signal });
+  await assert.rejects(installChain('propose'), /BLOCKED custody_prior_receipt/u);
+  const nextOutput = (await installChain('propose', receiptFile)).stdout;
+  const nextProposal = PilotCustodyPlanSchema.parse(JSON.parse(nextOutput));
+  await installChain('install', await review(nextOutput, nextProposal.planDigest), receiptFile);
+  fixture.useCustody(join(dirname(installed), 'plan-to-' + nextProposal.planDigest + '.json'), nextProposal.planDigest);
+  await assert.rejects(run('renew', secondFile));
+  assert.equal((await counts())?.renewals, 0);
+  assert.partialDeepStrictEqual(z.object({ event: EventSchema }).parse(await run('renew', renewal)).event, { commandId: 'same-deployment-renew' });
+  assert.equal((await counts())?.renewals, 1);
+  assert.deepEqual(await state(), stopped);
+  await fixture.revoke(second.successors['goal.read'].grantId);
+  await waitExpiry(second.claims.expiresAt);
+  const { rows: [current] } = await query('SELECT recovery_generation::int AS generation FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)',
+    [scope, goalId]);
+  await reject(await signClaims({
+    ...chain, nonce: 'same-deployment-after-revoke', predecessors: second.successors,
+    priorReceiptDigest: canonicalDigest(second), sourceCustodyDigest: nextProposal.planDigest,
+    expectedGeneration: revision.parse(current?.generation), ...await window(14 * 60_000),
+  }), 'caller_reissue_predecessor');
+
+  // Demonstrate that a round trip to the same digest cannot restore same-deployment authority.
+  await query(`INSERT INTO v2.deployment_transition_receipts
+    (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES
+    ($1,'depart',$2,$3,$4),($1,'return',$5,$4,$3)`,
+  [config.environmentId, canonicalDigest('depart'), config.policyDigest, 'e'.repeat(64), canonicalDigest('return')]);
+  fixture.useCustody(installed, proposed.planDigest);
+  await reject(secondProof, 'caller_reissue_transition');
+  t.diagnostic(JSON.stringify({ base: '13dc107', logicalRunId: claims.logicalRunId, grants: 3, epochs: 3, receipts: 1 }));
 }

@@ -52,7 +52,7 @@ import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
 import { closeRecoveryFaultEnv, launchPilotWrapper, waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
-import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
@@ -987,6 +987,12 @@ for (const [scenario, title] of [
     const publishKey = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
     const published = { status: 'published', number: 1, url: 'https://example.invalid/pull/1', sha };
     if (scenario === 'pre-publish') {
+      seedEmptyPublishLedger(attempt.ledgerPath);
+      t.after(() => rmSync(attempt.ledgerPath, { force: true }));
+      await prepareD1RecoveryLedger(attempt.ledgerPath, 'd1-revoked-root');
+      await fs.access(attempt.ledgerPath);
+      await prepareD1RecoveryLedger(attempt.ledgerPath, 'd1-missing-ledger');
+      await assert.rejects(fs.access(attempt.ledgerPath), { code: 'ENOENT' });
       const artifacts = join(dirname(attempt.inventoryRoot), 'artifacts');
       mkdirSync(artifacts, { mode: 0o700 });
       t.after(() => rmSync(artifacts, { recursive: true, force: true }));

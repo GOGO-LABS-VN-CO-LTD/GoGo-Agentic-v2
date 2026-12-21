@@ -70,7 +70,7 @@ import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, materialCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
-import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
 import { provision, storeGrant } from './pg-fixture.ts';
@@ -885,11 +885,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
         WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [...keys, requestId]);
       assert.partialDeepStrictEqual(stopped, { disposition: 'leased', state: 'released' });
       digest.parse(stopped?.verified_stop_digest);
-      if (mode === 'd1-empty-ledger') {
-        const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
-        try { assert.equal(ledger.prepare('SELECT 1 FROM g5_publish').get(), undefined); }
-        finally { ledger.close(); }
-      } else await assert.rejects(readFile(ledgerPath), { code: 'ENOENT' });
+      await prepareD1RecoveryLedger(ledgerPath, mode);
       const denies = async () => {
         assert.equal(await count('scheduler_claim_successions'), 0);
         assert.equal(await count('g5_publish_absences'), 0);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
@@ -2533,12 +2533,16 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.equal(await admissionActivities(), 0);
             const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
             const faultEnv = await closeRecoveryFaultEnv();
-            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal,
-              signal => invokeObserved(signal, [], probe ? faultEnv : {}, probe?.observe, 'await-claim', ...claimArgs), admissionReady);
+            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal, signal => {
+              if (probe) return invokeObserved(signal, [], faultEnv, probe.observe, 'await-claim', ...claimArgs);
+              let stopped: Promise<void> | undefined;
+              return invokeObserved(signal, [], {}, child => { stopped = childClosed(child); }, 'await-claim', ...claimArgs)
+                .finally(() => stopped);
+            }, admissionReady);
             await fault.rejects(awaitAdmission(fault));
             assert.equal(await admissionActivities(), 0);
             await projectApproval();
-            // The worker is gone when awaitAdmission returns. If it left the timer first, let the next worker settle that work.
+            // The worker process has closed when awaitAdmission returns. If it left the timer first, let the next worker settle that work.
             for (let waits = 1; ; waits++) {
               await awaitAdmission();
               const stopped = closeAdmissionState(await history());
@@ -5508,6 +5512,20 @@ export function closeAdmissionState(events: readonly CloseHistoryEvent[]) {
   }).join(' ');
   return { admissions: [...scheduled.values()].filter(event => name(event) === 'recoveryAdmit').length,
     settled, parked: settled && Boolean(events.at(-1)?.timerStartedEventAttributes), tail };
+}
+
+/**
+ * #509: settles when the child process has closed. An aborted execFile rejects as soon as SIGTERM is sent, while the
+ * Temporal worker still drains accepted tasks (shutdownForceTime 30 s). A child still open after that is killed.
+ */
+export function childClosed(child: ChildProcess, forceMs = 35_000): Promise<void> {
+  return new Promise(resolve => {
+    const force = setTimeout(() => child.kill('SIGKILL'), forceMs);
+    child.once('close', () => {
+      clearTimeout(force);
+      resolve();
+    });
+  });
 }
 
 export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPolling: (signal: AbortSignal) => Promise<unknown>,

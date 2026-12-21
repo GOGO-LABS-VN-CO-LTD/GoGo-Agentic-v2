@@ -15,7 +15,9 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { promisify } from 'node:util';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import nativeFs, { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -52,7 +54,7 @@ import { isolationFor, preparedPilotCandidate, readStoppedClaim, reconcilePublis
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
-import { assertBusyCriticRetries, closeAdmissionState, closeRecoveryFaultEnv, launchPilotWrapper, pilotDispatchWorkspacePaths, readDispatchProbeWorkspace,
+import { assertBusyCriticRetries, childClosed, closeAdmissionState, closeRecoveryFaultEnv, launchPilotWrapper, pilotDispatchWorkspacePaths, readDispatchProbeWorkspace,
   waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
@@ -90,6 +92,25 @@ void test('#509/497 recovery admission wait preserves an early await-claim wrapp
   { admissions: 2, settled: false, parked: false });
   assert.match(closeAdmissionState([...admitted, timer]).tail, /^5:activityTaskScheduled\(poll\) .* 13:activityTaskCompleted 17:timerStarted$/u);
   assert.partialDeepStrictEqual(closeAdmissionState([]), { admissions: 0, settled: false, parked: false });
+  // An aborted execFile rejects while a draining worker is still alive; childClosed waits for the process itself.
+  const drain = new AbortController();
+  const draining = promisify(execFile)(process.execPath, ['-e',
+    'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 400)); console.log("up"); setInterval(() => {}, 1000);'],
+  { signal: drain.signal });
+  const closed = childClosed(draining.child);
+  await once(draining.child.stdout!, 'data');
+  drain.abort();
+  await assert.rejects(draining, { name: 'AbortError' });
+  assert.equal(draining.child.exitCode, null);
+  await closed;
+  assert.equal(draining.child.exitCode, 0);
+  const stuck = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); console.log("up"); setInterval(() => {}, 1000);'],
+    { stdio: ['ignore', 'pipe', 'ignore'] });
+  const forced = childClosed(stuck, 200);
+  await once(stuck.stdout, 'data');
+  stuck.kill('SIGTERM');
+  await forced;
+  assert.equal(stuck.signalCode, 'SIGKILL');
   const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
   const entry = await fs.realpath('src/entry/g5-pilot-dispatch-preload.ts');
   const env = { ...process.env, G5_DISPATCH_PRELOAD: entry, G5_DISPATCH_PRELOAD_SHA256: sha256(await fs.readFile(entry)),

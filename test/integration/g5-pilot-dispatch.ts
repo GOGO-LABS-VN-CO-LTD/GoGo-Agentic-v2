@@ -2536,18 +2536,24 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal, signal => {
               if (probe) return invokeObserved(signal, [], faultEnv, probe.observe, 'await-claim', ...claimArgs);
               let stopped: Promise<void> | undefined;
-              return invokeObserved(signal, [], {}, child => { stopped = childClosed(child); }, 'await-claim', ...claimArgs)
+              return invokeObserved(signal, [], {}, child => { stopped = childClosed(child, signal); }, 'await-claim', ...claimArgs)
                 .finally(() => stopped);
             }, admissionReady);
             await fault.rejects(awaitAdmission(fault));
             assert.equal(await admissionActivities(), 0);
             await projectApproval();
-            // The worker process has closed when awaitAdmission returns. If it left the timer first, let the next worker settle that work.
+            // The worker process has closed when awaitAdmission settles. If it left the timer first, the next worker
+            // settles that work. A wait that expires while Temporal or the workflow is still retrying an activity also
+            // goes to the next worker: the retry ends within two waits (see closeAdmissionWaitMs).
             for (let waits = 1; ; waits++) {
-              await awaitAdmission();
+              const expired = await awaitAdmission().then(() => undefined, (error: unknown) => {
+                if (!(error instanceof CloseAdmissionTimeout)) throw error;
+                return error;
+              });
               const stopped = closeAdmissionState(await history());
-              if (stopped.settled) break;
-              assert.ok(waits < 3, `#509 await-claim stopped ${waits} times with Goal work open: ${stopped.tail}`);
+              if (!expired && stopped.settled) break;
+              if (expired && !stopped.retrying) throw expired;
+              assert.ok(waits < closeAdmissionWaits, `#509 await-claim stopped ${waits} times with Goal work open: ${stopped.tail}`);
             }
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
@@ -5490,6 +5496,7 @@ interface CloseHistoryEvent {
  * settled: every activity is closed and the last closed one is a completed recoveryAdmit. No worker has anything
  * left to retry, so the next activity can only be a poll.
  * parked: settled, and the workflow has started the timer of its authorization wait.
+ * retrying: an activity is open, or the last closed one failed or timed out and the workflow will run it again.
  */
 export function closeAdmissionState(events: readonly CloseHistoryEvent[]) {
   const name = (event: CloseHistoryEvent | undefined) => event?.activityTaskScheduledEventAttributes?.activityType?.name;
@@ -5511,21 +5518,38 @@ export function closeAdmissionState(events: readonly CloseHistoryEvent[]) {
     return Number(event.eventId) + ':' + kind + (name(event) ? '(' + name(event) + ')' : '');
   }).join(' ');
   return { admissions: [...scheduled.values()].filter(event => name(event) === 'recoveryAdmit').length,
-    settled, parked: settled && Boolean(events.at(-1)?.timerStartedEventAttributes), tail };
+    settled, parked: settled && Boolean(events.at(-1)?.timerStartedEventAttributes),
+    retrying: open.size > 0 || last?.completed === false, tail };
 }
 
 /**
  * #509: settles when the child process has closed. An aborted execFile rejects as soon as SIGTERM is sent, while the
- * Temporal worker still drains accepted tasks (shutdownForceTime 30 s). A child still open after that is killed.
+ * Temporal worker still drains accepted tasks (shutdownForceTime 30 s). The force time starts when `stop` aborts,
+ * which is when execFile sends SIGTERM. A child still open after it is killed.
  */
-export function childClosed(child: ChildProcess, forceMs = 35_000): Promise<void> {
+export function childClosed(child: ChildProcess, stop: AbortSignal, forceMs = 35_000): Promise<void> {
   return new Promise(resolve => {
-    const force = setTimeout(() => child.kill('SIGKILL'), forceMs);
+    let force: NodeJS.Timeout | undefined;
+    const arm = () => { force = setTimeout(() => child.kill('SIGKILL'), forceMs); };
+    if (stop.aborted) arm();
+    else stop.addEventListener('abort', arm, { once: true });
     child.once('close', () => {
+      stop.removeEventListener('abort', arm);
       clearTimeout(force);
       resolve();
     });
   });
+}
+
+/**
+ * #509: one admission wait, and how many the close test allows. An activity left open by a stopped worker closes
+ * within scheduleToCloseTimeout (45 s). The workflow then retries it after at most transitionRetry.maxDelayMs (4 s),
+ * and that attempt ends within startToCloseTimeout (10 s). 59 s fits in the two waits after the first.
+ */
+export const closeAdmissionWaitMs = 32_000;
+export const closeAdmissionWaits = 3;
+export class CloseAdmissionTimeout extends Error {
+  constructor(cause: unknown) { super(`#509 admission was not ready after ${closeAdmissionWaitMs} ms`, { cause }); }
 }
 
 export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPolling: (signal: AbortSignal) => Promise<unknown>,
@@ -5533,9 +5557,14 @@ export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPo
   const pollAbort = new AbortController();
   const polling = startPolling(AbortSignal.any([signal, pollAbort.signal]));
   void polling.catch(() => undefined);
+  const bound = AbortSignal.timeout(closeAdmissionWaitMs);
   try {
-    await waitForCondition(AbortSignal.any([signal, AbortSignal.timeout(32_000)]), admissionReady, 100,
+    await waitForCondition(AbortSignal.any([signal, bound]), admissionReady, 100,
       polling.then(() => assert.fail('await-claim exited before recoveryAdmit')));
+  } catch (error) {
+    // Only the bound itself is a timeout. A caller abort or an early child exit keeps its own error.
+    if (!bound.aborted || signal.aborted || error instanceof assert.AssertionError) throw error;
+    throw new CloseAdmissionTimeout(error);
   } finally {
     pollAbort.abort();
     await Promise.allSettled([polling]);

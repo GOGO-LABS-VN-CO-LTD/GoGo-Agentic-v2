@@ -929,7 +929,9 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
   }
   const telegramDoctor = command === 'doctor' && args.length === 3 && args[2] === '--telegram-checkpoint';
   const bindLegacy = command === 'prepare' && args.length === 3 && args[2] === '--bind-legacy';
-  requireCheck(command && Object.hasOwn(lengths, command) && (args.length === lengths[command] || bindLegacy || telegramDoctor) && configPath, 'usage');
+  const legacyResume = command === 'resume-claim' && args.length === 11 && args[9] === '--legacy-proof' && args[10];
+  requireCheck(command && Object.hasOwn(lengths, command)
+    && (args.length === lengths[command] || bindLegacy || telegramDoctor || legacyResume) && configPath, 'usage');
   if (loopbackReadback) requireCheck(!productionUser && command === 'reconcile', 'test_loopback_readback');
   else requireCheck(testInventoryPinPath !== undefined || productionUser, 'runtime_user');
   if (telegramDoctor) await activeTelegramDirectory(dirname(configPath));

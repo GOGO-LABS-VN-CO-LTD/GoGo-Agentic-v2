@@ -33,6 +33,9 @@ import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, ap
 import { verifyPublishLedger } from '../src/execution/internal/publish-ledger-lifecycle.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
+import { assertLegacyState, legacyObservation, persistLegacyObservation, readLegacyObservation,
+  verifyLegacyProof } from '../src/execution/internal/legacy-publish-absence.ts';
+import type { ResumeClaim } from '../src/scheduler/claim.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
 import { JournalHeadSchema, scopeKey, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
@@ -1001,7 +1004,8 @@ async function releaseForReadback(sql: Sql, manifest: G5Manifest, runKey: readon
 }
 
 async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings | undefined }, manifest: G5Manifest,
-  target: PublishTarget, local: Awaited<ReturnType<typeof readHostPublication>>, readRemote: ControlReadback, writer: ObservationWriter) {
+  target: PublishTarget, local: Awaited<ReturnType<typeof readHostPublication>>, readRemote: ControlReadback,
+  writer: ObservationWriter, legacy?: LegacyResumeProof) {
   const attempt = settings.attempt!;
   const { request } = manifest;
   const { path, write } = request;
@@ -1017,7 +1021,15 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
       && evidence.record.bootId === attempt.bootId && evidence.record.daemonId === attempt.daemonId, 'release_stopped_evidence');
     return evidence;
   };
-  const { evidenceDigest: verifiedStopDigest } = await denial();
+  const original = await denial();
+  const { evidenceDigest: verifiedStopDigest } = original;
+  const legacyInventory = !Object.hasOwn(original.record, 'publishStateDigest');
+  const legacyProof = legacyInventory && legacy ? await permitted('publish_absence_unproven', async () => {
+    const proof = verifyLegacyProof(legacy.bytes);
+    requirePilot(proof.keyDigest === await legacy.ownerKeyDigest(), 'publish_absence_unproven');
+    return proof;
+  }) : undefined;
+  if (legacyInventory) requirePilot(legacyProof, 'publish_absence_unproven');
   const requestDigest = canonicalDigest(request);
   const ref = 'refs/heads/g5/' + key;
   const remote = await readRemote(target, ref, write.file, write.baseSha,
@@ -1031,14 +1043,30 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
   const runKey = [...taskKey, path.executionRunId];
   let observation: string | undefined;
   await writer(async sql => {
-    const goal = await sql.query('SELECT 1 FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', taskKey.slice(0, 2));
+    const goal = await sql.query('SELECT recovery_generation FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2) FOR UPDATE', taskKey.slice(0, 2));
     requirePilot(goal.rowCount === 1, 'receipt_scheduler_claim');
     const latest = await readHostPublication(settings, manifest, target, true);
     const evidence = await denial();
     // Competing resume callers must serialize the nonblocking ledger check.
-    requirePilot(!latest.row && evidence.evidenceDigest === verifiedStopDigest
-      && verifyUnpreparedPublication(attempt.ledgerPath, key, request.attemptId, evidence.record.publishStateDigest),
-    'publish_absence_unproven');
+    requirePilot(!latest.row && evidence.evidenceDigest === verifiedStopDigest, 'publish_absence_unproven');
+    if (legacy && legacyProof) await permitted('publish_absence_unproven', async () => {
+      const { claims, snapshot } = legacyProof;
+      requirePilot(!Object.hasOwn(evidence.record, 'publishStateDigest')
+        && claims.environmentId === legacy.environmentId && claims.policyDigest === legacy.policyDigest
+        && claims.goalId === path.goalId && claims.logicalRunId === legacy.logicalRunId
+        && claims.predecessorRequestId === request.claimRequestId && claims.requestDigest === requestDigest
+        && claims.attemptId === request.attemptId && claims.verifiedStopDigest === verifiedStopDigest
+        && claims.checkpointDigest === legacy.checkpointDigest && claims.generation === legacy.generation
+        && String(claims.generation) === String(goal.rows[0]?.recovery_generation)
+        && snapshot.inventoryDigest === canonicalDigest(evidence.record)
+        && snapshot.denialDigest === canonicalDigest(evidence.input)
+        && snapshot.manifestDigest === canonicalDigest(manifest), 'publish_absence_unproven');
+      assertLegacyState(attempt.ledgerPath, snapshot.stateDigest);
+      requirePilot(snapshot.manifestDigest === canonicalDigest(await legacy.readManifest())
+        && await legacy.verifyCheckpoint(), 'publish_absence_unproven');
+    });
+    else requirePilot(verifyUnpreparedPublication(attempt.ledgerPath, key, request.attemptId, evidence.record.publishStateDigest),
+      'publish_absence_unproven');
     const { rows: [claim] } = await sql.query(`SELECT disposition,verified_stop_digest FROM v2.scheduler_claims
       WHERE (scope_id,goal_id,plan_id,task_id,run_id,request_id,request_digest,attempt_id,session_id,worktree_id,lease_id,lease_epoch,approval_id,scope_epoch)=
         ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
@@ -1049,6 +1077,7 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
     const logicalIntent = publishIntentDigest(write, target, request.planDigest, await approvedPublishInput(sql, request, target.repositoryId));
     observation = prePublishAbsenceDigest({ requestDigest, attemptId: request.attemptId, verifiedStopDigest,
       localIntent: intent, logicalIntent, target, ref });
+    if (legacyProof) observation = legacyObservation(observation, legacyProof.proofDigest);
     // A stopped predecessor may replay its proof while the successor owns the shared ref.
     if (claim.disposition === 'stopped_for_successor') {
       const replay = await sql.query(`SELECT 1 FROM v2.g5_publish_absences
@@ -1086,6 +1115,8 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
       OR EXISTS (SELECT 1 FROM v2.g5_publish_quarantines WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4))
     ) AS absent`, [taskKey[0], path.goalId, path.taskId, key]);
     requirePilot(durable?.absent === true, 'publish_absence_unproven');
+    if (legacy && legacyProof) await permitted('publish_absence_unproven', () => Promise.resolve(
+      persistLegacyObservation(attempt.ledgerPath, observation!, legacyProof.snapshot.stateDigest, legacy.bytes)));
     await recordPublishEvidence(sql, manifest, 'absence', key, intent, undefined, {
       plan_id: path.planId, ...claimEvidence(manifest), attempt_id: request.attemptId, local_intent: intent,
       logical_intent: logicalIntent, observation_digest: observation,
@@ -1095,10 +1126,44 @@ async function reconcilePrePublishDenial(settings: { attempt?: ReceiptSettings |
   return { status: 'absent' as const, requestId: request.claimRequestId, ref, observation };
 }
 
+type LegacyResumeProof = {
+  bytes: Buffer; environmentId: string; policyDigest: string; logicalRunId: string; checkpointDigest: string; generation: number;
+  ownerKeyDigest: () => Promise<string>; verifyCheckpoint: () => Promise<boolean>; readManifest: () => Promise<G5Manifest>;
+};
+
+export async function validateResumeObservation(sql: Sql, resume: ResumeClaim, ledger: string, write: G5Manifest['request']['write'],
+  target: PublishTarget, deployment: { environmentId: string; policyDigest: string; logicalRunId: string }) {
+  const { path, predecessorRequestId, checkpointDigest, expectedGeneration } = resume;
+  if (!write) return false;
+  const { rows: [row] } = await sql.query(`SELECT a.observation_digest,a.request_digest,a.attempt_id,a.local_intent,a.logical_intent,
+      c.verified_stop_digest FROM v2.g5_publish_absences a LEFT JOIN v2.scheduler_claims c
+      USING (scope_id,goal_id,plan_id,task_id,request_id,request_digest,attempt_id)
+    WHERE (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id)=($1,$2,$3,$4,$5)`,
+  [scopeKey(path.scope), path.goalId, path.planId, path.taskId, predecessorRequestId]);
+  if (!row) return true; // A PR-only succession has its own database proof.
+  const ref = 'refs/heads/g5/' + canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+  const proof = z.object({ observation_digest: digest, request_digest: digest, attempt_id: digest, local_intent: digest,
+    logical_intent: digest, verified_stop_digest: digest }).safeParse(row).data;
+  if (!proof) return false;
+  const { request_digest: requestDigest, attempt_id: attemptId, verified_stop_digest: verifiedStopDigest,
+    local_intent: localIntent, logical_intent: logicalIntent, observation_digest: observation } = proof;
+  const absence = prePublishAbsenceDigest({ requestDigest, attemptId, verifiedStopDigest, localIntent, logicalIntent, target, ref });
+  if (observation === absence || observation === canonicalDigest({ intent: localIntent, requestDigest, target, ref, observation: 'absent' })) return true;
+  try {
+    const { claims, snapshot } = readLegacyObservation(ledger, observation, absence);
+    assertLegacyState(ledger, snapshot.stateDigest);
+    return claims.goalId === path.goalId && claims.predecessorRequestId === predecessorRequestId
+      && claims.requestDigest === requestDigest && claims.attemptId === attemptId && claims.verifiedStopDigest === verifiedStopDigest
+      && claims.checkpointDigest === checkpointDigest && claims.generation === expectedGeneration
+      && claims.environmentId === deployment.environmentId && claims.policyDigest === deployment.policyDigest
+      && claims.logicalRunId === deployment.logicalRunId;
+  } catch { return false; }
+}
+
 export async function reconcilePublishAbsence(settings: { attempt?: ReceiptSettings | undefined }, manifest: G5Manifest,
-  target: PublishTarget, readRemote: ControlReadback, writer: ObservationWriter) {
+  target: PublishTarget, readRemote: ControlReadback, writer: ObservationWriter, legacy?: LegacyResumeProof) {
   const local = await readHostPublication(settings, manifest, target, true);
-  if (!local.row) return reconcilePrePublishDenial(settings, manifest, target, local, readRemote, writer);
+  if (!local.row) return reconcilePrePublishDenial(settings, manifest, target, local, readRemote, writer, legacy);
   const { row, key, intent } = local;
   requirePilot(row?.prepared && row.receipt === null && row.push_dispatched === 0 && row.pull_dispatched === 0,
     'publish_ledger_receipt');

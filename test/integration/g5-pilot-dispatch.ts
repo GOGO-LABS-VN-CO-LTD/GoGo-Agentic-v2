@@ -2516,13 +2516,17 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const client = new Client({ connection, namespace });
           const goalKey = workflowKey(config.environmentId, goalPath);
           const handle = client.workflow.getHandle(opaqueWorkflowId(goalKey));
-          const admissionActivities = async () => (await handle.fetchHistory()).events?.filter(event =>
-            event.activityTaskScheduledEventAttributes?.activityType?.name === 'recoveryAdmit').length ?? 0;
+          const history = async () => (await handle.fetchHistory()).events ?? [];
+          const admissionActivities = async () => closeAdmissionState(await history()).admissions;
           const claimArgs = [path.goalId, digest, String(reviewer.context.scopeEpoch), 'close-unadmitted-poll'];
+          // Stop the await-claim worker only while the workflow waits on its authorization timer. A worker stopped
+          // with recoveryAdmit open leaves an activity that Temporal times out and the workflow schedules again.
           const admissionReady = async () => {
             const { rows } = await query(`SELECT 1 FROM v2.goal_heads
               WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, keys.slice(0, 2));
-            return rows.length === 1 && await admissionActivities() > 0;
+            if (rows.length !== 1) return false;
+            const { admissions, parked } = closeAdmissionState(await history());
+            return admissions > 0 && parked;
           };
           try {
             // run-card wakes the workflow and can schedule recoveryAdmit after projecting approval.
@@ -2534,7 +2538,13 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await fault.rejects(awaitAdmission(fault));
             assert.equal(await admissionActivities(), 0);
             await projectApproval();
-            await awaitAdmission();
+            // The worker is gone when awaitAdmission returns. If it left the timer first, let the next worker settle that work.
+            for (let waits = 1; ; waits++) {
+              await awaitAdmission();
+              const stopped = closeAdmissionState(await history());
+              if (stopped.settled) break;
+              assert.ok(waits < 3, `#509 await-claim stopped ${waits} times with Goal work open: ${stopped.tail}`);
+            }
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
               FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
@@ -2596,14 +2606,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
               [key, saved.grant_id, saved.expires_at.toISOString()]);
             }));
-            const admissionsBeforeFinish = await admissionActivities();
+            // No worker has run since the admission wait, so the first worker below polls the committed cancel first.
+            const beforeFinish = closeAdmissionState(await history());
+            assert.ok(beforeFinish.settled, '#509 Goal work is open before finish: ' + beforeFinish.tail);
+            const admissionsBeforeFinish = beforeFinish.admissions;
             const closed = await withCloseControl(async () => {
               await interruptClose('finish_cancel');
               return close();
             });
             assert.deepEqual(closed, { status: 'cancelled', sequence: claims.revision + 2, lineage });
             assert.equal((await handle.describe()).status.name, 'COMPLETED');
-            assert.equal(await admissionActivities(), admissionsBeforeFinish);
+            const afterFinish = closeAdmissionState(await history());
+            assert.equal(afterFinish.admissions, admissionsBeforeFinish, '#509 recoveryAdmit scheduled during finish: ' + afterFinish.tail);
             const completed = (await handle.fetchHistory()).events?.filter(event => event.workflowExecutionCompletedEventAttributes);
             assert.equal(completed?.length, 1);
             assert.deepEqual(await close(), closed);
@@ -5454,6 +5468,46 @@ async function waitForMarker(signal: AbortSignal, file: string, matches: (value:
       return false;
     }
   }, 15, child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome))));
+}
+
+interface CloseHistoryEvent {
+  eventId?: unknown;
+  timerStartedEventAttributes?: object | null;
+  timerFiredEventAttributes?: object | null;
+  activityTaskScheduledEventAttributes?: { activityType?: { name?: string | null } | null } | null;
+  activityTaskCompletedEventAttributes?: { scheduledEventId?: unknown } | null;
+  activityTaskFailedEventAttributes?: { scheduledEventId?: unknown } | null;
+  activityTaskTimedOutEventAttributes?: { scheduledEventId?: unknown } | null;
+  activityTaskCanceledEventAttributes?: { scheduledEventId?: unknown } | null;
+}
+
+/**
+ * #509: where the Goal workflow stands on admission, read from its history.
+ * settled: every activity is closed and the last closed one is a completed recoveryAdmit. No worker has anything
+ * left to retry, so the next activity can only be a poll.
+ * parked: settled, and the workflow has started the timer of its authorization wait.
+ */
+export function closeAdmissionState(events: readonly CloseHistoryEvent[]) {
+  const name = (event: CloseHistoryEvent | undefined) => event?.activityTaskScheduledEventAttributes?.activityType?.name;
+  const scheduled = new Map(events.filter(event => event.activityTaskScheduledEventAttributes)
+    .map(event => [Number(event.eventId), event]));
+  const closures = events.flatMap(event => {
+    const completed = event.activityTaskCompletedEventAttributes;
+    const closed = completed ?? event.activityTaskFailedEventAttributes ?? event.activityTaskTimedOutEventAttributes
+      ?? event.activityTaskCanceledEventAttributes;
+    return closed ? [{ scheduled: Number(closed.scheduledEventId), completed: Boolean(completed) }] : [];
+  });
+  const open = new Set(scheduled.keys());
+  for (const closure of closures) open.delete(closure.scheduled);
+  const last = closures.at(-1);
+  const settled = open.size === 0 && last?.completed === true && name(scheduled.get(last.scheduled)) === 'recoveryAdmit';
+  const tail = events.slice(-12).map(event => {
+    const kind = Object.entries(event).find(([key, value]) => key.endsWith('EventAttributes') && value != null)?.[0]
+      .replace(/EventAttributes$/u, '') ?? 'event';
+    return Number(event.eventId) + ':' + kind + (name(event) ? '(' + name(event) + ')' : '');
+  }).join(' ');
+  return { admissions: [...scheduled.values()].filter(event => name(event) === 'recoveryAdmit').length,
+    settled, parked: settled && Boolean(events.at(-1)?.timerStartedEventAttributes), tail };
 }
 
 export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPolling: (signal: AbortSignal) => Promise<unknown>,

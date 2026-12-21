@@ -91,7 +91,7 @@ const productionPreload = './src/entry/g5-pilot-dispatch-preload.ts';
 const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
 
 export function launchPilotWrapper(verb: string, configPath: string, args: string[], options: {
-  env: NodeJS.ProcessEnv; signal: AbortSignal;
+  env: NodeJS.ProcessEnv; signal: AbortSignal; cwd?: string;
 }) {
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
 }
@@ -463,9 +463,11 @@ export const pilotCriticCases = {
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
-  | 'transition' | 'close-unadmitted' | 'd1-missing-ledger' | 'd1-empty-ledger' | 'd1-revoked-root' | 'd1-legacy';
+  | 'transition' | 'close-unadmitted' | 'd1-missing-ledger' | 'd1-empty-ledger' | 'd1-revoked-root' | 'same-deployment-reissue'
+  | 'd1-legacy';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
-const usesD1Recovery = (mode: AdmissionCase) => mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root' || mode === 'd1-legacy';
+const usesD1Recovery = (mode: AdmissionCase) => mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root'
+  || mode === 'same-deployment-reissue' || mode === 'd1-legacy';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
 async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
@@ -518,7 +520,8 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
   closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>,
     projectApproval: () => Promise<void>) => Promise<void>,
-  authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant }) {
+  authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant },
+  reissue?: (request: z.infer<typeof ExecutionRequestSchema>, approvalId: string, planDigest: string, logicalRunId: string) => Promise<void>) {
   const { privateKey: ownerKey } = ownerKeys;
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
@@ -891,6 +894,14 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   if (usesD1Recovery(mode)) {
     const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
     const ledgerPath = config.dispatch!.attempt!.ledgerPath;
+    if (mode === 'same-deployment-reissue') {
+      assert.ok(reissue);
+      await complete(args, { async prePublish({ request }) {
+        await prepareD1RecoveryLedger(ledgerPath, 'd1-missing-ledger');
+        await reissue(request, approvalId, prepared.planDigest, identity.logicalRunId);
+      } });
+      return;
+    }
     if (mode !== 'd1-missing-ledger' && mode !== 'd1-legacy') withPublishLedgerWrite(ledgerPath, () => seedEmptyPublishLedger(ledgerPath));
     const count = async (relation: string) => (await query(
       `SELECT 1 FROM v2.${relation} WHERE (scope_id,goal_id)=($1,$2)`, keys)).rowCount;
@@ -1918,16 +1929,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     // immutable archive, with the same lockfile and an isolated writable release directory.
     const historical = admission === 'd1-legacy' ? await checkoutLegacyRelease(t, 'ff4a29b') : undefined;
     const resumeBaseline = historical && await checkoutLegacyRelease(t, '13dc107');
-    const invokeRelease = async (release: string, extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) => {
+    const launchRelease = async (release: string, input: string, extraEnv: NodeJS.ProcessEnv, verb: string, args: string[]) => {
       const entry = join(release, productionPreload);
       const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
-      const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], {
+      return (await launchPilotWrapper(verb, input, args, {
         cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, ...extraEnv, G5_DISPATCH_PRELOAD: entry,
           G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
           G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
-      });
-      return JSON.parse(stdout) as unknown;
+      })).stdout;
     };
+    const releaseCli = (release: string, input: string, verb: string, ...args: string[]) => launchRelease(release, input, {}, verb, args);
+    const invokeRelease = async (release: string, extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) =>
+      JSON.parse(await launchRelease(release, configPath, extraEnv, verb, args)) as unknown;
     const invokeHistorical = (verb: string, ...args: string[]) => invokeRelease(historical!, {}, verb, ...args);
     const cli = (verb: string, ...args: string[]) => historical && verb === 'await-claim'
       ? invokeHistorical(verb, ...args) : invoke([], {}, verb, ...args);
@@ -2342,16 +2355,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
                   files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
                 : await invoke([], transitionDispatchEnv(configFile), verb, ...args));
-          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb, async configFile => {
-            const entry = join(release, productionPreload);
-            const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
-            const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configFile, ...args], {
-              cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
-                G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
-                G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
-            });
-            return stdout;
-          });
+          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb,
+            configFile => releaseCli(release, configFile, verb, ...args));
           const replayCreate = async (successor: ReturnType<typeof callerGrantRef>) => {
             const { rows: [saved] } = await withConnection(clone, sql => sql.query(`SELECT i.request_hash, i.body AS event, g.body AS goal
               FROM v2.inbox i JOIN v2.goals g USING (scope_id, goal_id)
@@ -2862,7 +2867,31 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind' IN ('cancel','finish_cancel','admitted')
               ORDER BY sequence`, keys.slice(0, 2))).rows, [{ kind: 'cancel' }, { kind: 'finish_cancel' }]);
           } finally { await connection.close(); }
-        } : undefined, authority);
+        } : undefined, authority, admission === 'same-deployment-reissue' ? async (request, approvalId, exactPlanDigest, logicalRunId) => {
+          const { exerciseSameDeploymentCallerReissue } = await import('./g5-caller-grant-reissue.ts');
+          const recovery = postgresPool(await dsn(config.database.recovery!), 1);
+          const connection = Connection.lazy({ address: temporal.frontendAddress });
+          try {
+            const handle = new Client({ connection, namespace }).workflow.getHandle(logicalRunId);
+            const before = await handle.describe();
+            await exerciseSameDeploymentCallerReissue(t, {
+              config, request, path, approvalId, exactPlanDigest, logicalRunId, query, cli, file: files.file,
+              baseCli: (release, verb, ...args) => releaseCli(release, configPath, verb, ...args),
+              restoreFixture: restoreTurnFixture,
+              ownerKey: files.ownerKey, approvalGrantId: approval.grantId,
+              pin: grants => approveCustody(approval, path, { ...callerGrants, ...grants }, undefined, undefined,
+                config.policyDigest, 'caller-reissue-from.json'),
+              useCustody(custodyPath, checksum) {
+                env.G5_APPROVED_CUSTODY_PLAN = custodyPath;
+                env.G5_APPROVED_CUSTODY_DIGEST = checksum;
+              },
+              revoke: targetId => new Recovery(recovery, journal).apply({
+                kind: 'revoke_grant', scope: path.scope, targetId, commandId: 'revoke-reissued-caller',
+              }),
+            });
+            assert.equal((await handle.describe()).runId, before.runId);
+          } finally { await Promise.all([connection.close(), recovery.end()]); }
+        } : undefined);
         return;
       }
       if (production) {

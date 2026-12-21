@@ -22,6 +22,11 @@ void test('PostgreSQL G5 recovery', async t => {
       await child.test('existing empty ledger and conflicting evidence', t => g5PilotAdmissionCase(t, 'd1-empty-ledger'));
       await child.test('revoked repository grant refuses a successor', t => g5PilotAdmissionCase(t, 'd1-revoked-root'));
     });
+  await t.test('#545 G5 reissues expired caller grants without a deployment transition',
+    { skip: !optedIn, timeout: 480_000 }, async child => {
+      const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
+      await g5PilotAdmissionCase(child, 'same-deployment-reissue');
+    });
   await t.test('#544 G5 resumes a pre-#503 denial with Owner proof', { skip: !optedIn, timeout: 480_000 }, async child => {
     const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
     await g5PilotAdmissionCase(child, 'd1-legacy');

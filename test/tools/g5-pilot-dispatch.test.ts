@@ -8,7 +8,7 @@ import { GrantSchema, type Grant } from '../../src/contracts/expansion.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
 import { SandboxPublisher, publishDeliveryKey, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
-import { capturePublishStateDigest, provisionPublishState, withPublishLedgerWrite } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
+import { capturePublishStateDigest, provisionPublishState, verifyPublishLedger, withPublishLedgerWrite } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
 import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
@@ -934,6 +934,43 @@ void test('#499 an empty diff keeps a redacted diagnostic through execution repl
 
 void test('#502 an out-of-scope diff leaves the first-run ledger absent through stopped handoff',
   t => verifyBuilderUsage(t, 'outside-path'));
+
+for (const initial of ['missing', 'empty'] as const) {
+  void test('#538 execution preload opens the ' + initial + ' recovery ledger across host identities', async t => {
+    const home = await fs.realpath(await fs.mkdtemp(join(root, 'executor-home-')));
+    t.after(() => fs.rm(home, { recursive: true, force: true }));
+    const state = join(home, 'state');
+    provisionPublishState(state);
+    const ledger = join(state, 'publish.sqlite');
+    if (initial === 'empty') withPublishLedgerWrite(ledger, () => seedEmptyPublishLedger(ledger));
+    const binding = capturePublishStateDigest(ledger);
+    const open = () => spawnSync(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-preload-driver.ts',
+      '--input-type=module', '-e', `
+        import { withPublishLedgerWrite } from './src/execution/internal/publish-ledger-lifecycle.ts';
+        import { DatabaseSync } from 'node:sqlite';
+        withPublishLedgerWrite(process.env.G5_LEDGER_PATH, () => {
+          const db = new DatabaseSync(process.env.G5_LEDGER_PATH);
+          try { db.exec('CREATE TABLE IF NOT EXISTS successor (id INTEGER)'); } finally { db.close(); }
+        });
+      `], { encoding: 'utf8', env: { ...process.env, G5_TEST_ROOT: home, G5_TEST_EFFECTS: join(home, 'effects.json'),
+        G5_LEDGER_PATH: ledger } });
+    const result = open();
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(verifyPublishLedger(ledger, binding, () => {
+      const db = new DatabaseSync(ledger, { readOnly: true });
+      try { return !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='successor'").get(); }
+      finally { db.close(); }
+    }));
+    const record = join(state, '.publish-ledger.json');
+    const provenance = JSON.parse(await fs.readFile(record, 'utf8')) as { uid: number };
+    assert.equal(provenance.uid, process.getuid?.());
+    // A foreign on-disk owner must remain foreign even when its numeric UID is the simulated executor's.
+    await fs.writeFile(record, JSON.stringify({ ...provenance, uid: provenance.uid === 502 ? 503 : 502 }));
+    const foreign = open();
+    assert.equal(foreign.status, 1);
+    assert.match(foreign.stderr, /Error: publish_ledger_custody/u);
+  });
+}
 
 void test('#502 recovery fixture keeps the linked worktree and child manifest under the executor tenant', async t => {
   const hostRoot = await fs.mkdtemp(join(root, 'recovery-workspace-'));

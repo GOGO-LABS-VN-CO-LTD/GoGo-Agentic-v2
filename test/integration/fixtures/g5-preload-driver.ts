@@ -64,7 +64,8 @@ if (process.env.G5_TEST_OFFLINE_POSTGRES === '1') {
   }) as typeof pg.Pool.prototype.connect;
 }
 
-const operator = { ...os.userInfo(), uid: 502, username: 'gogo-exec', homedir: root };
+const runner = os.userInfo();
+const operator = { ...runner, uid: 502, username: 'gogo-exec', homedir: root };
 Object.defineProperty(os, 'userInfo', { value: () => operator });
 Object.defineProperty(process, 'getuid', { value: () => 502 });
 type CustodyNode = { uid: number; mode: number; writable: boolean; accessError?: string; aclReadError?: boolean;
@@ -95,6 +96,38 @@ Object.defineProperty(fs, 'lstatSync', { value: (path: fs.PathLike, options?: Pa
   const stat = originalStat(path, options);
   return stat && owner(path, stat);
 } });
+// The parent provisions and reconciles as the runner. Project its persisted UID
+// into the executor's view on reads and back to the runner's view on writes.
+const ledgerPath = process.env.G5_LEDGER_PATH;
+if (ledgerPath && runner.uid !== operator.uid) {
+  const record = join(dirname(ledgerPath), '.publish-ledger.json');
+  const temporaryPrefix = join(dirname(ledgerPath), '.publish-ledger-');
+  const descriptors = new Set<number>();
+  const { openSync, closeSync, readFileSync, writeFileSync } = fs;
+  fs.openSync = (path, flags, mode) => {
+    const fd = openSync(path, flags, mode);
+    if (path === record || typeof path === 'string' && path.startsWith(temporaryPrefix)) descriptors.add(fd);
+    return fd;
+  };
+  fs.closeSync = fd => {
+    descriptors.delete(fd);
+    closeSync(fd);
+  };
+  function translateUid(json: string) {
+    const body = JSON.parse(json) as { uid: number };
+    if (body.uid === runner.uid) return JSON.stringify({ ...body, uid: operator.uid });
+    if (body.uid === operator.uid) return JSON.stringify({ ...body, uid: runner.uid });
+    return json;
+  }
+  fs.readFileSync = ((file, options) => {
+    const data = readFileSync(file, options);
+    return typeof file === 'number' && descriptors.has(file) && typeof data === 'string'
+      ? translateUid(data) : data;
+  }) as typeof fs.readFileSync;
+  fs.writeFileSync = (file, data, options) => writeFileSync(file,
+    typeof file === 'number' && descriptors.has(file) && typeof data === 'string'
+      ? translateUid(data) : data, options);
+}
 const originalAsyncStat = fs.promises.lstat;
 let loginOpened = false;
 fs.promises.lstat = (async (path: fs.PathLike, options?: Parameters<typeof fs.promises.lstat>[1]) => {

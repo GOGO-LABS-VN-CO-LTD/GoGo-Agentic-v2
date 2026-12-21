@@ -1166,10 +1166,16 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       const proof = durableProof;
       const bytes = await readFile(proof);
       await rename(proof, proof + '.offline');
+      // The entry prints only the classified diagnostic. This code is set where the stored proof is refused.
+      const proofConflict = (error: Error & { stdout?: string; stderr?: string }) => {
+        assert.equal(error.stderr?.trim().split('\n').at(-1), '{"code":"G5_PUBLISH_PROOF_CONFLICT","at":"publish.reconcile"}');
+        assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_entry_failed' });
+        return true;
+      };
       try {
-        await assert.rejects(run(), /publish_key_conflict/u);
+        await assert.rejects(run(), proofConflict);
         await writeFile(proof, Buffer.concat([bytes, Buffer.from('\n')]), { mode: 0o600 });
-        await assert.rejects(run(), /publish_key_conflict/u);
+        await assert.rejects(run(), proofConflict);
         assert.equal(await count('g5_publish_effect_dispatches'), 0);
       } finally { await rename(proof + '.offline', proof); }
     }, async verifyPublish(next, sha) {

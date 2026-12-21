@@ -6,7 +6,7 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import { digest } from '../../src/contracts/scope.ts';
 import { GrantSchema, type Grant } from '../../src/contracts/expansion.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
-import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
+import { builderUsageResource, createExecutionBinding, executionEntryDiagnostic } from '../../src/execution/adapter.ts';
 import { SandboxPublisher, publishDeliveryKey, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { capturePublishStateDigest, provisionPublishState, verifyPublishLedger, withPublishLedgerWrite } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
 import { SavedWorkStore, diffDenialFile } from '../../src/execution/internal/saved-work.ts';
@@ -1378,16 +1378,25 @@ for (const [scenario, title] of [
       // A prepared absence uses the old digest and cannot authorize a missing ledger row.
       const preparedAbsence = canonicalDigest({ intent, requestDigest: canonicalDigest(request), target: pilotTarget,
         ref: 'refs/heads/g5/' + publishKey, observation: 'absent' });
-      await assert.rejects(publish(preparedAbsence), /publish_key_conflict/u);
+      await assert.rejects(publish(preparedAbsence), (error: Error) => {
+        assert.match(error.message, /publish_key_conflict/u);
+        assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_UNCLASSIFIED', at: 'execution.submit' });
+        return true;
+      });
       assert.equal(await publish(observation), undefined);
 
       if (legacyDenial) {
         const durableProof = join(stateRoot, '.legacy-publish-absence-' + digest.parse(observation) + '.json');
+        const proofConflict = (error: Error) => {
+          assert.match(error.message, /publish_key_conflict/u);
+          assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_PUBLISH_PROOF_CONFLICT', at: 'publish.reconcile' });
+          return true;
+        };
         await fs.rename(durableProof, durableProof + '.offline');
-        await assert.rejects(publish(observation), /publish_key_conflict/u);
+        await assert.rejects(publish(observation), proofConflict);
         await fs.rename(durableProof + '.offline', durableProof);
         await fs.appendFile(durableProof, '\n');
-        await assert.rejects(publish(observation), /publish_key_conflict/u);
+        await assert.rejects(publish(observation), proofConflict);
         return;
       }
 

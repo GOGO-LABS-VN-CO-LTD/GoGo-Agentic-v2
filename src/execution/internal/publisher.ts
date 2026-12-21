@@ -23,6 +23,7 @@ import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 import { publishQuarantined } from './publish-quarantine.ts';
+import { publishProofConflict } from './entry-diagnostic.ts';
 import { readLegacyObservation } from './legacy-publish-absence.ts';
 import { withPublishLedgerWrite } from './publish-ledger-lifecycle.ts';
 
@@ -240,7 +241,7 @@ export class SandboxPublisher {
                 || claims.attemptId !== predecessorAttempt || claims.verifiedStopDigest !== verifiedStopDigest
                 || claims.checkpointDigest !== carried.checkpoint_digest || String(claims.generation) !== String(carried.generation)
                 || Number(carried.predecessor_lease_epoch) + 1 !== binding.leaseEpoch) throw new Error('legacy_publish_binding');
-          } catch (cause) { throw new Error('publish_key_conflict', { cause }); }
+          } catch (cause) { throw publishProofConflict(cause); }
         }
       }
     }

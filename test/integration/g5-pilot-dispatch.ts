@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -60,6 +60,7 @@ import { taskInputDigest } from '../../src/planning/replan.ts';
 import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
 import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
+import { provisionPublishState } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
 import { isolationFor, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, loadRouteRegistry, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
@@ -90,6 +91,14 @@ export function launchPilotWrapper(verb: string, configPath: string, args: strin
   env: NodeJS.ProcessEnv; signal: AbortSignal;
 }) {
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
+}
+
+export function assertBusyCriticRetries(retries: unknown[]) {
+  for (const result of retries) {
+    assert.ok(result instanceof Error, 'busy critic prepare unexpectedly succeeded');
+    if (!('code' in result && result.code === 1 && 'stderr' in result && typeof result.stderr === 'string'
+        && /(?:^|\n)BLOCKED (?:plan_critique|prepare_in_progress)\s*$/u.test(result.stderr))) throw result;
+  }
 }
 
 export async function closeRecoveryFaultEnv(): Promise<NodeJS.ProcessEnv> {
@@ -200,6 +209,15 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
   });
 }
 
+export function pilotDispatchWorkspacePaths(hostRoot: string, prePublishRelease: boolean) {
+  const stateRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
+  return { stateRoot, tenantRoot: hostRoot, worktreeRoot: join(hostRoot, 'work', 'worktrees'), workspaceFile: join(hostRoot, 'workspace.json') };
+}
+
+export async function readDispatchProbeWorkspace(tenantRoot: string) {
+  return WorkspaceManifestEntrySchema.parse(await readJson(join(tenantRoot, 'workspace.json')));
+}
+
 export async function setupChild(path: string) {
   const fixture = fixtureFiles.parse(await readJson(path));
   const config = await readJson(process.env.G5_TEST_DISPATCH_CONFIG ?? fixture.configPath) as PilotConfig;
@@ -209,7 +227,7 @@ export async function setupChild(path: string) {
     const { readPilotSecret, verifiedIdentity } = await import('../../tools/g5-pilot.ts');
     const prepared = receipt.parse(await readJson(fixture.preparedFile));
     const request = ExecutionRequestSchema.parse(await readJson(requestPath));
-    const view = WorkspaceManifestEntrySchema.parse(await readJson(join(config.dispatch!.tenantRoot, 'workspace.json')));
+    const view = await readDispatchProbeWorkspace(config.dispatch!.tenantRoot);
     const pool = postgresPool(fixture.appDsn, 1, { allowExitOnIdle: true });
     process.once('beforeExit', () => { void pool.end(); });
     const journal = new FileDenialJournal(config.custody.directory, config.custody.witness,
@@ -231,6 +249,7 @@ export async function setupChild(path: string) {
     const credentials = { externalId: config.identities.worker.externalId, sessionId: request.sessionId };
     const auth = await verifiedIdentity(config, 'worker');
     const unreachable = () => assert.fail('effect reached before durable scheduler claim');
+    const attempt = config.dispatch!.attempt!;
     configureExecution({ pool: observed, policy: config, journal, credentials,
       verify: input => {
         assert.deepEqual(input, credentials);
@@ -242,8 +261,8 @@ export async function setupChild(path: string) {
       approvalGrantPolicyVersion: config.rolePolicy.policyId, prompt: 'Write g5-proof.txt', timeoutMs: 60_000,
       target: pilotTarget, connect: unreachable,
       createLifecycle: () => ({ start: unreachable, supervise: unreachable, reconcileFinished: unreachable }),
-      inventoryRoot: join(config.dispatch!.tenantRoot, 'inventory'), artifactRoot: join(config.dispatch!.tenantRoot, 'artifacts'),
-      ledgerPath: join(config.dispatch!.tenantRoot, 'publish.sqlite') });
+      inventoryRoot: attempt.inventoryRoot, artifactRoot: attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts'),
+      ledgerPath: attempt.ledgerPath });
     return;
   }
 
@@ -1298,12 +1317,12 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     } finally { await conn.close(); }
 
     const hostRoot = await realpath(files.directory);
-    const tenantRoot = hostRoot;
+    const { stateRoot, tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, prePublishRelease);
+    if (prePublishRelease) provisionPublishState(stateRoot);
     const repository = join(tenantRoot, 'repository');
-    const worktreeRoot = join(hostRoot, 'work', 'worktrees');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
-    for (const dir of [repository, worktreeRoot, handoff, join(tenantRoot, 'inventory'), join(tenantRoot, 'artifacts'),
-      join(tenantRoot, 'notices'), join(tenantRoot, 'credentials'), join(hostRoot, '.codex')]) {
+    for (const dir of [repository, worktreeRoot, handoff, join(stateRoot, 'inventory'), join(stateRoot, 'artifacts'),
+      join(tenantRoot, 'notices'), join(stateRoot, 'credentials'), join(hostRoot, '.codex')]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
     const git = (...args: string[]) => execFileSync('git', ['-C', repository, ...args], {
@@ -1322,8 +1341,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const signingKeyFile = join(ownerDirectory, 'attempt-issuer.key');
     await writeFile(signingKeyFile, signing.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
-      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(tenantRoot, 'inventory'),
-      ledgerPath: join(tenantRoot, 'publish.sqlite') };
+      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(stateRoot, 'inventory'),
+      ledgerPath: join(stateRoot, 'publish.sqlite') };
     const createdAt = Date.now();
     const settings = { runId, createdAt: new Date(createdAt).toISOString(),
       grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(), attempt,
@@ -1762,8 +1781,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
           G5_STOP_AUTHORITY_KEY: await saveHostFile('stop-authority.key', stopAuthorityKey),
           G5_USAGE_BINDING_PATH: await saveHostFile('builder-usage.json', JSON.stringify(usageBinding)),
-          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
-          G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
+          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(stateRoot, 'artifacts'),
+          G5_SLOT_PATH: join(stateRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(stateRoot, 'credentials'),
           G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
           G5_DOCKER_BINARY: join(hostRoot, 'fixture-docker'), G5_COLIMA_BINARY: join(hostRoot, 'fixture-colima'),
           G5_HOST_ID: attempt.hostId, G5_DAEMON_ID: attempt.daemonId, G5_BOOT_ID: attempt.bootId, G5_EGRESS_PREFIX: 'g5-fixture',
@@ -2884,7 +2903,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.deepEqual(await identity(), original);
           } else if (mode === 'busy') {
             const retries = await Promise.all([prepare(), prepare()]);
-            assert.ok(retries.every(value => /BLOCKED (plan_critique|prepare_in_progress)/u.test(String(value))));
+            assertBusyCriticRetries(retries);
           } else if (mode === 'lost') {
             await query('DROP TRIGGER test_fail_critic_readback ON v2.pilot_critic_turns', []);
             await expireCriticLease();
@@ -3066,7 +3085,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
         temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
       if (production) assert.equal(prepared.planDigest, critiquedDigest);
-      await files.file('prepared.json', JSON.stringify(prepared));
+      await writeFile(preparedFile, JSON.stringify(prepared), { mode: 0o600 });
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
       if (baseline) {
@@ -3928,7 +3947,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: isolation.queueId, credentialRef: spec.credentialRef,
         worktreeId: spec.worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
         allowedPathsDigest: spec.allowedPathsDigest });
-      await files.file('workspace.json', JSON.stringify(spec));
+      await writeFile(workspaceFile, JSON.stringify(spec), { mode: 0o600 });
       const requestFile = await files.file('execution-request.json', JSON.stringify(request));
       const awaitClaim = (attempt = requestId) => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch), attempt);
       let latestAttempt = requestId;
@@ -4631,7 +4650,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               return;
             }
 
-            const denialDirectory = join(tenantRoot, 'artifacts');
+            const denialDirectory = join(stateRoot, 'artifacts');
             let publicationProofDigest: string | undefined;
             let prePublishConfig: string | undefined;
             if (prePublishRelease) {
@@ -4650,25 +4669,33 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
 
               const snapshotArgs = [dirname(manifestFile), attempt.inventoryRoot, denialDirectory, attempt.ledgerPath] as const;
-              const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
-              // A discarded preparation still proves there was a publication attempt for this key.
-              const ledger = new DatabaseSync(attempt.ledgerPath);
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
+              const snapshotSource = () => exec(process.execPath, ['--import', 'tsx', 'tools/g5-stopped-snapshot.ts',
+                ...snapshotArgs], { signal: subtest.signal });
+              const provenance = join(stateRoot, '.publish-ledger.json');
+              await rename(provenance, provenance + '.offline');
               try {
-                ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
-                  .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
-                await assert.rejects(snapshotStoppedClaim(...snapshotArgs),
-                  (error: unknown) => error instanceof PilotBlocked && error.message === 'release_stopped_publication');
+                await assert.rejects(snapshotSource(), /release_stopped_publication/u);
                 assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
-              } finally {
-                ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
-                ledger.close();
-              }
-              const snapshot = await snapshotStoppedClaim(...snapshotArgs);
+              } finally { await rename(provenance + '.offline', provenance); }
+
+              const { stdout } = await snapshotSource();
+              const snapshot = z.object({ directory: z.string(), requestDigest: digest, evidenceDigest: digest,
+                publicationProofDigest: digest }).parse(JSON.parse(stdout));
+              assert.equal(snapshot.requestDigest, canonicalDigest(exported));
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               subtest.after(() => rm(snapshot.directory, { recursive: true, force: true }));
               assert.equal(snapshot.evidenceDigest, stopped?.verified_stop_digest);
-              publicationProofDigest = digest.parse(snapshot.publicationProofDigest);
+              publicationProofDigest = snapshot.publicationProofDigest;
+              const runtimeRoot = await mkdtemp(join(hostRoot, 'runtime-custody-'));
+              const runtimeInventory = join(runtimeRoot, 'inventory');
+              const runtimeArtifacts = join(runtimeRoot, 'artifacts');
+              await Promise.all([
+                cp(join(snapshot.directory, 'inventory'), runtimeInventory, { recursive: true }),
+                cp(join(snapshot.directory, 'artifacts'), runtimeArtifacts, { recursive: true }),
+              ]);
               prePublishConfig = await files.file('release-runtime-custody.json', JSON.stringify({ ...config,
-                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') } },
+                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: runtimeInventory, artifactRoot: runtimeArtifacts } },
               }));
 
               // Run the commands from the exported manifest in a disposable linked worktree.
@@ -4730,6 +4757,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.partialDeepStrictEqual(receipt, { action: claims.action, evidenceDigest: claims.evidenceDigest,
                 attemptId: claims.attemptId, from: 'leased', to: 'cancelled' });
               assert.deepEqual(await releaseRuntime(), receipt);
+              assert.deepEqual((await query('SELECT receipt FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rows,
+                [{ receipt }]);
+              assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
               assert.partialDeepStrictEqual(await runCard(), { status: 'signature_required', approvalId });
               const { rows: [oldGoal] } = await query('SELECT admission_open,workflow_phase FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2',

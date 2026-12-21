@@ -479,6 +479,24 @@ thiếu bằng giá trị release. Lấy `APPROVED_G5_WORKLOAD_IMAGE` và
 `APPROVED_G5_EGRESS_IMAGE` từ hồ sơ release đã duyệt để đối chiếu với cấu hình
 runtime. Giữ nội dung secret ngoài argv.
 
+Khi cài executor lần đầu, chạy một lần dưới `gogo-exec` từ checkout đã duyệt
+để tạo state riêng và ghi bằng chứng `publish.sqlite` chưa từng được tạo.
+Lệnh yêu cầu thư mục state mới hoàn toàn và trả lỗi nếu thư mục đã tồn tại.
+
+```sh
+umask 077
+S="$HOME/.local/state/gogo/g5"
+mkdir -p -m 700 "$(dirname "$S")"
+node --import tsx --input-type=module -e \
+  'import { provisionPublishState } from "./src/execution/internal/publish-ledger-lifecycle.ts"; provisionPublishState(process.argv[1]);' "$S"
+```
+
+Dùng state hiện hữu khi retry hoặc restart. Nếu state đã từng tồn tại nhưng
+bị mất hoặc thiếu bản ghi vòng đời, dừng stopped handoff và chuyển Owner
+đối soát. State cũ có thể tiếp tục xử lý các attempt thông thường. Để bật stopped handoff cho
+các attempt mới, quiesce state cũ, giữ nguyên ledger và inventory để đối
+soát, rồi provision state riêng mới sau khi Owner xác nhận cutover.
+
 ```sh
 set -eu
 umask 077
@@ -488,6 +506,7 @@ case "$(pwd -P)/" in "$HOME/work/"*) exit 1;; esac
 unset DOCKER_HOST DOCKER_CONTEXT NODE_OPTIONS
 C="$HOME/.config/gogo"
 S="$HOME/.local/state/gogo/g5"
+test -d "$S"
 mkdir -p -m 700 "$S/inventory" "$S/artifacts" "$S/credentials" "$S/evidence"
 export G5_DOCKER_BINARY="$(command -v docker)" G5_COLIMA_BINARY="$(command -v colima)"
 export G5_DOCKER_SOCKET="unix://$HOME/.colima/g5/docker.sock"
@@ -616,9 +635,21 @@ receipt trước khi mở pilot gate.
 ### Bàn giao stopped claim sau denial
 
 Khi attempt trả `blocked/execution_failed`, `blocked/publish_diff_denied` hoặc
-`denied/workspace_path_denied`, quiesce inventory và ledger writer rồi chạy
-dưới `gogo-exec` với manifest và request đã nhận trong bước handover.
-Hai denial trước publish cần SQLite ledger gốc, đọc theo đúng publication key.
+`denied/workspace_path_denied`, dừng launch và chờ mọi inventory writer và
+ledger writer thoát. Giữ trạng thái quiesce đến khi hoàn tất bàn giao và
+Owner release. Chạy dưới `gogo-exec` với manifest và request nhận trong bước
+handover. Với hai denial trước publish, snapshot chỉ chấp nhận state riêng
+mode 0700 có bản ghi vòng đời hợp lệ và khớp identity đã lưu trong inventory
+trước khi launch attempt. Inventory cũ thiếu identity này không cấp được
+publication proof. Ledger có thể vắng nếu bản ghi còn
+xác nhận chưa từng tạo. Khi ledger đã tạo, snapshot đọc ledger gốc mode
+0600 theo đúng publication key.
+
+Dừng ở `BLOCKED release_stopped_publication` khi custody thiếu hoặc mơ hồ,
+gồm state cũ, ledger bị xóa, di chuyển hoặc thay thế, symlink, sai owner hay
+mode, có dấu hiệu chuẩn bị publish hoặc conflict, hoặc writer gián đoạn
+trong lúc mở ledger lần đầu. Giữ claim và chuyển Owner đối soát state gốc.
+Giữ nguyên bản ghi vòng đời và lock còn sót để điều tra.
 
 ```sh
 node --import tsx tools/g5-stopped-snapshot.ts \

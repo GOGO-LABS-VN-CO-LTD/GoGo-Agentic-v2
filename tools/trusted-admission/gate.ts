@@ -4,12 +4,13 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { constants, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { requirePostgresACases } from '../postgres-a-baseline.ts';
-import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, supervisorStep, testFailureType, unitExpectation, unknownEvidence as unknown } from './contract.ts';
+import { postgresABaselinePath, requireAdmittedPostgresACases } from '../postgres-a-baseline.ts';
+import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, sha, supervisorStep, testFailureType, unitExpectation, unknownEvidence as unknown } from './contract.ts';
 import type { FailureReceipt, GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
 import { encodedStderrLimit, formatGuestFailure } from './diagnostics.ts';
 import { fetchObjects, git } from './github.ts';
+import { parseTree } from './inspect.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, observePilotSlot, pilotCasesForGate, protectedPilotCases } from './temporal-pilot.ts';
 import { requireObservation } from './verify.ts';
 
@@ -488,7 +489,30 @@ function runGuestCapture(image: GuestImage, input: GuestInput, host: GuestHost =
   return result;
 }
 
-function preparePack(request: RequestManifest, base?: string) {
+const candidateBaselineLimit = 1024 * 1024;
+const baselineDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * #554: read the candidate's PostgreSQL A baseline as data from the exact candidate commit. Only a regular blob is
+ * accepted. The blob is part of the candidate tree, so its OID is bound by the proposed policy digest. Any absent,
+ * linked, oversized or non-UTF-8 file yields undefined, which the gate rejects.
+ */
+export function readCandidateBaseline(directory: string, head: string, slot: string): string | undefined {
+  const path = postgresABaselinePath(slot);
+  if (!path) return undefined;
+  try {
+    const entries = parseTree(git(directory, ['ls-tree', '-z', '--full-tree', sha.parse(head), '--', path]));
+    const entry = entries.get(path);
+    if (entries.size !== 1 || entry?.mode !== '100644') return undefined;
+    const size = Number(git(directory, ['cat-file', '-s', entry.oid]).toString().trim());
+    if (!Number.isSafeInteger(size) || size > candidateBaselineLimit) return undefined;
+    return baselineDecoder.decode(git(directory, ['cat-file', 'blob', entry.oid], { maxBuffer: candidateBaselineLimit + 1 }));
+  } catch {
+    return undefined;
+  }
+}
+
+function preparePack(request: RequestManifest, slot: string, base?: string) {
   const directory = mkdtempSync(join(tmpdir(), 'admission-pack-'));
   try {
     fetchObjects(directory, request.binding.pullRequest, true, 'develop', base);
@@ -496,7 +520,7 @@ function preparePack(request: RequestManifest, base?: string) {
     if (head !== request.binding.candidateSha) throw new Error('Candidate SHA changed before execution');
     const pack = git(directory, ['pack-objects', '--stdout', '--revs'],
       { input: [head, ...(base ? [base] : [])].join('\n') + '\n', maxBuffer: 64 * 1024 * 1024 });
-    return { head, pack };
+    return { head, pack, baseline: readCandidateBaseline(directory, head, slot) };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -506,8 +530,9 @@ function readGuest(request: RequestManifest, gate: Gate) {
   const pin: unknown = JSON.parse(readFileSync(new URL('./guest-image.json', import.meta.url), 'utf8'));
   // Refuse an unpinned image before any candidate object is fetched.
   const image = requireGuestImage(pin);
-  const { head, pack } = preparePack(request, needsCallerReissueBase(gate.script) ? callerReissueBaseSha : undefined);
-  return { head, ...runGuestCapture(image, { head, pack, script: gateCommand(gate, request.roster) }) };
+  const { head, pack, baseline } = preparePack(request, gate.slot,
+    needsCallerReissueBase(gate.script) ? callerReissueBaseSha : undefined);
+  return { head, baseline, ...runGuestCapture(image, { head, pack, script: gateCommand(gate, request.roster) }) };
 }
 
 function reportPilotDurations(gate: Gate, tap: string) {
@@ -524,7 +549,7 @@ function reportPilotDurations(gate: Gate, tap: string) {
 
 function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGuest): { measuredSha: string } &
   ({ observation: Observation; diagnostic?: never } | { diagnostic: FailureReceipt['diagnostic']; observation?: never }) {
-  const { head, status, tap, stderr } = read(request, gate);
+  const { head, status, tap, stderr, baseline } = read(request, gate);
   const failure = parseGuestFailure(status);
   if (head !== request.binding.candidateSha) throw new Error('Gate measured a different PR head');
   const tapBytes = Buffer.isBuffer(tap) ? tap.length : Buffer.byteLength(tap);
@@ -556,7 +581,7 @@ function executeGuest(request: RequestManifest, gate: Gate, read: typeof readGue
       reason: observation ? 'observation' : 'tap', ...(counts && { counts }) } };
   }
   try {
-    requirePostgresACases(gate.slot, text, true);
+    requireAdmittedPostgresACases(gate.slot, text, baseline);
   } catch {
     // Baseline diagnostics can include untrusted TAP labels.
     return { measuredSha: head, diagnostic: { slot: gate.slot, kind: 'host-rejection', reason: 'postgres-case-multiset' } };

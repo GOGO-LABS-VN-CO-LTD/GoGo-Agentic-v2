@@ -22,6 +22,7 @@ import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usag
 import { ExecutionInventory, type BuilderDiagnostic, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
+import { installLegacyObservation, readLegacyProofInput } from './internal/legacy-publish-absence.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
 import { approvedPublishInput, SandboxPublisher } from './internal/publisher.ts';
@@ -482,3 +483,7 @@ export { sandboxGitHubReadback } from './internal/github-publish.ts';
 
 export { builderUsageResource, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
 export { executionEntryDiagnostic, type EntryFallback } from './internal/entry-diagnostic.ts';
+
+export function installLegacyPublishProof(ledger: string, observation: string, proofDigest: string, sourceFd: number) {
+  return installLegacyObservation(ledger, observation, proofDigest, readLegacyProofInput(sourceFd));
+}

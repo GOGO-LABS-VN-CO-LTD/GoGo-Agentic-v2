@@ -15,7 +15,13 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
 import { daemon, image, limits } from '../execution/fake-daemon.ts';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { msToNumber } from '@temporalio/common/time';
+import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
+import { activityDefaults } from '../../src/temporal/workflows/timing.ts';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import nativeFs, { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -52,7 +58,7 @@ import { isolationFor, preparedPilotCandidate, readStoppedClaim, reconcilePublis
 import { assertPilotBuilderBudget, pilotDispatchSchema, pilotTarget, PilotBlocked } from '../../tools/g5-pilot-dispatch.ts';
 import { epoch, gogo, model, now, start, worker } from '../contracts/fixtures.ts';
 import { closeExitProbe } from '../integration/fixtures/g5-close-exit-probe.ts';
-import { assertBusyCriticRetries, closeRecoveryFaultEnv, launchPilotWrapper, pilotDispatchWorkspacePaths, readDispatchProbeWorkspace,
+import { assertBusyCriticRetries, childClosed, closeAdmissionState, closeAdmissionWaitMs, closeAdmissionWaits, closeRecoveryFaultEnv, launchPilotWrapper, pilotDispatchWorkspacePaths, readDispatchProbeWorkspace,
   waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
@@ -72,6 +78,58 @@ void test('concurrent busy critic retries preserve an unexpected prepare failure
 });
 
 void test('#509/497 recovery admission wait preserves an early await-claim wrapper exit', { timeout: 40_000 }, async t => {
+  // #509: the worker may stop only when no Goal activity is left for Temporal to time out and retry.
+  const scheduled = (eventId: number, name: string) => ({ eventId, activityTaskScheduledEventAttributes: { activityType: { name } } });
+  const completed = (eventId: number, scheduledEventId: number) => ({ eventId, activityTaskCompletedEventAttributes: { scheduledEventId } });
+  const admitted = [scheduled(5, 'poll'), completed(7, 5), scheduled(11, 'recoveryAdmit'), completed(13, 11)];
+  const timer = { eventId: 17, timerStartedEventAttributes: {} };
+  assert.partialDeepStrictEqual(closeAdmissionState([...admitted, timer]), { admissions: 1, settled: true, parked: true, retrying: false });
+  // The timer fired and a wake arrived after the worker stopped: nothing is open, so the state stays settled.
+  assert.partialDeepStrictEqual(closeAdmissionState([...admitted, timer, { eventId: 18, timerFiredEventAttributes: {} }]),
+    { admissions: 1, settled: true, parked: false });
+  assert.partialDeepStrictEqual(closeAdmissionState([...admitted.slice(0, 3), timer]),
+    { admissions: 1, settled: false, parked: false, retrying: true });
+  // An idle poll reply the worker never consumed schedules recoveryAdmit as soon as the next worker starts.
+  assert.partialDeepStrictEqual(closeAdmissionState([...admitted, scheduled(21, 'poll'), completed(23, 21), timer]),
+    { admissions: 1, settled: false, parked: false, retrying: false });
+  // A timed-out recoveryAdmit is retried as a new activity after the backoff timer.
+  assert.partialDeepStrictEqual(closeAdmissionState([...admitted, scheduled(21, 'recoveryAdmit'),
+    { eventId: 23, activityTaskTimedOutEventAttributes: { scheduledEventId: 21 } }, { eventId: 27, timerStartedEventAttributes: {} }]),
+  { admissions: 2, settled: false, parked: false, retrying: true });
+  // The waits after the first cover the longest retry of an activity that a stopped worker left open.
+  const { startToCloseTimeout, scheduleToCloseTimeout } = activityDefaults.control;
+  assert.ok(msToNumber(scheduleToCloseTimeout) + transitionRetry.maxDelayMs + msToNumber(startToCloseTimeout)
+    <= (closeAdmissionWaits - 1) * closeAdmissionWaitMs);
+  assert.match(closeAdmissionState([...admitted, timer]).tail, /^5:activityTaskScheduled\(poll\) .* 13:activityTaskCompleted 17:timerStarted$/u);
+  assert.partialDeepStrictEqual(closeAdmissionState([]), { admissions: 0, settled: false, parked: false });
+  // An aborted execFile rejects while a draining worker is still alive; childClosed waits for the process itself.
+  const up = async (child: ChildProcess) => {
+    const [event] = await Promise.race([once(child.stdout!, 'data').then(() => ['up']), once(child, 'close').then(() => ['close'])]);
+    assert.equal(event, 'up', 'fixture child closed before it was ready');
+  };
+  const drain = new AbortController();
+  const draining = promisify(execFile)(process.execPath, ['-e',
+    'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 400)); console.log("up"); setInterval(() => {}, 1000);'],
+  { signal: drain.signal });
+  const closed = childClosed(draining.child, drain.signal);
+  await up(draining.child);
+  drain.abort();
+  await assert.rejects(draining, { name: 'AbortError' });
+  assert.equal(draining.child.exitCode, null);
+  await closed;
+  assert.equal(draining.child.exitCode, 0);
+  // The force time counts from the stop signal, not from launch: a worker that took long to get ready keeps its full drain.
+  const stuck = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); console.log("up"); setInterval(() => {}, 1000);'],
+    { stdio: ['ignore', 'pipe', 'ignore'] });
+  const stop = new AbortController();
+  const forced = childClosed(stuck, stop.signal, 200);
+  await up(stuck);
+  await delay(500);
+  assert.deepEqual([stuck.exitCode, stuck.signalCode], [null, null]);
+  stuck.kill('SIGTERM');
+  stop.abort();
+  await forced;
+  assert.equal(stuck.signalCode, 'SIGKILL');
   const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
   const entry = await fs.realpath('src/entry/g5-pilot-dispatch-preload.ts');
   const env = { ...process.env, G5_DISPATCH_PRELOAD: entry, G5_DISPATCH_PRELOAD_SHA256: sha256(await fs.readFile(entry)),
@@ -1358,7 +1416,32 @@ for (const [scenario, title] of [
       assert.deepEqual(await pilot.resume(saved), result);
       assert.equal(observations, 1);
 
-      const publisher = new SandboxPublisher(attemptSettings.ledgerPath, () => assert.fail('no remote effect before a successor stops'));
+      const executorState = join(root, 'd1-publisher-state');
+      const executorLedger = legacyDenial ? join(executorState, 'publish.sqlite') : attemptSettings.ledgerPath;
+      const publisher = new SandboxPublisher(executorLedger, () => assert.fail('no remote effect before a successor stops'));
+      const observed = digest.parse(observation);
+      const proofName = '.legacy-publish-absence-' + observed + '.json';
+      const executorProof = join(executorState, proofName);
+      const controlProof = join(stateRoot, proofName);
+      const install = (proofDigest: string, input: Buffer) => spawnSync(process.execPath,
+        ['--import', 'tsx', 'src/entry/execution.ts', 'install-legacy-proof', observed, proofDigest],
+        { input, encoding: 'utf8', env: { ...process.env, G5_LEDGER_PATH: executorLedger } });
+      if (legacyDenial) {
+        provisionPublishState(executorState);
+        t.after(() => rmSync(executorState, { recursive: true, force: true }));
+        assert.notEqual(capturePublishStateDigest(executorLedger), capturePublishStateDigest(attemptSettings.ledgerPath));
+        const bytes = await fs.readFile(controlProof);
+        const proofDigest = sha256(bytes);
+        const modified = Buffer.concat([bytes, Buffer.from('\n')]);
+        assert.equal(install(proofDigest, modified).status, 1);
+        await assert.rejects(fs.lstat(executorProof), { code: 'ENOENT' });
+        for (let replay = 0; replay < 2; replay++) {
+          const result = install(proofDigest, bytes);
+          assert.equal(result.status, 0, result.stderr);
+          assert.deepEqual(JSON.parse(result.stdout), { status: 'installed', observation: observed, proofDigest });
+        }
+        assert.deepEqual(await fs.readFile(executorProof), bytes);
+      }
       const successorId = admittedSuccessorSchema.parse(result).requestId;
       const nextBinding = { ...binding, leaseEpoch: 2 };
       const publish = (observationDigest: unknown) => publisher.publish({
@@ -1386,17 +1469,30 @@ for (const [scenario, title] of [
       assert.equal(await publish(observation), undefined);
 
       if (legacyDenial) {
-        const durableProof = join(stateRoot, '.legacy-publish-absence-' + digest.parse(observation) + '.json');
         const proofConflict = (error: Error) => {
           assert.match(error.message, /publish_key_conflict/u);
           assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_PUBLISH_PROOF_CONFLICT', at: 'publish.reconcile' });
           return true;
         };
-        await fs.rename(durableProof, durableProof + '.offline');
+        const bytes = await fs.readFile(controlProof);
+        await fs.unlink(executorProof);
         await assert.rejects(publish(observation), proofConflict);
-        await fs.rename(durableProof + '.offline', durableProof);
-        await fs.appendFile(durableProof, '\n');
+        const modified = Buffer.concat([bytes, Buffer.from('\n')]);
+        await fs.writeFile(executorProof, modified, { mode: 0o600 });
         await assert.rejects(publish(observation), proofConflict);
+        assert.equal(install(sha256(bytes), bytes).status, 1);
+        assert.deepEqual(await fs.readFile(executorProof), modified);
+        await fs.writeFile(executorProof, bytes);
+        await fs.chmod(executorProof, 0o644);
+        await assert.rejects(publish(observation), proofConflict);
+        await fs.unlink(executorProof);
+        await fs.symlink(controlProof, executorProof);
+        await assert.rejects(publish(observation), proofConflict);
+        assert.equal(install(sha256(bytes), bytes).status, 1);
+        await fs.unlink(executorProof);
+        const restored = install(sha256(bytes), bytes);
+        assert.equal(restored.status, 0, restored.stderr);
+        assert.equal(await publish(observation), undefined);
         return;
       }
 

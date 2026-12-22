@@ -41,6 +41,8 @@ export interface TelegramReplaySource {
   botId: string;
   botUsername: string;
   reviewRef?: string;
+  commands?: readonly string[];
+  authorizeCatalog?(context: TenantContext, path: GoalPath): Promise<void>;
   // Trusted GoGo product for catalog replies.
   catalogProduct?: Product;
   catalog?: {
@@ -85,6 +87,7 @@ export class TelegramReplay {
 
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
+    if (this.source.commands && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
     const readCommand = command === 'status' || command === 'team' ? command : undefined;
     const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
     const reviewPrefix = '/goal-review@' + this.source.botUsername + ' ';
@@ -131,6 +134,7 @@ export class TelegramReplay {
         return deny('review_topic_mismatch');
       }
       requireContext(context, product, context.scopeEpoch);
+      await this.source.authorizeCatalog?.(context, path);
       if (readCommand) {
         const catalog = this.#catalog;
         const role = catalog?.roster.roles.find(entry => entry.bot?.botId === address.data.botId);

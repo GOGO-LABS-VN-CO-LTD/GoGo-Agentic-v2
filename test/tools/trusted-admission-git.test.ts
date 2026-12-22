@@ -624,7 +624,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
     const changedSkips = request.roster.map(entry => entry === gate ? { ...gate, skipped: shard.skipped + 1 } : entry);
     assert.notEqual(rosterDigest(changedSkips), request.binding.rosterDigest);
   }
-  const proposedA = { ...a, skipped: 50 };
+  const proposedA = { ...a, skipped: a.skipped + 3 };
   const proposedB = { ...b, conditionalCases: [...b.conditionalCases, 'New admission guest case'] };
   const withCounts = [proposedA, proposedB];
   const propose = (conditionalCases: readonly string[]) => {
@@ -645,7 +645,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   const gateA = nextRequest.roster.find(gate => gate.slot === a.name);
   const gateB = nextRequest.roster.find(gate => gate.slot === b.name);
   assert.ok(gateA?.kind === 'tap' && gateB?.kind === 'tap');
-  assert.equal(gateA.skipped, 50);
+  assert.equal(gateA.skipped, proposedA.skipped);
   assert.deepEqual(gateB.conditionalCases, proposedB.conditionalCases);
   requireObservation(observeSuite(gateA, unitTap(proposedA)), gateA);
   assert.throws(() => requireObservation(observeSuite(gateA, unitTap(a)), gateA), /skipped/);

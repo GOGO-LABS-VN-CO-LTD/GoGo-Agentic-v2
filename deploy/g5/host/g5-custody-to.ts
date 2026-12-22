@@ -119,12 +119,18 @@ async function main(args: string[]) {
 
   const receipt = NewCallerGrantReissueReceiptSchema.parse(await privateJson(receiptFile));
   const { claims } = receipt;
+  const sameDeployment = 'mode' in claims;
+  const sourcePolicyMatches = from.policyDigest === config.policyDigest;
   requireCustody(canonicalDigest(claims) === receipt.proofDigest
     && claims.environmentId === config.environmentId && samePlan(claims.path, path) && claims.runId === settings.runId
     && sameSubject(claims.owner, config.identities.owner.subject) && claims.ownerEpoch === config.identities.owner.epoch
     && claims.policyDigest === config.policyDigest, 'custody_receipt_binding');
+  if (sameDeployment) {
+    requireCustody(sourcePolicyMatches && receipt.fromPolicyDigest === config.policyDigest
+      && claims.sourceCustodyDigest === pinnedFrom, 'custody_receipt_binding');
+  }
   if (claims.priorReceiptDigest) {
-    requireCustody(priorFile && from.policyDigest === config.policyDigest && receipt.fromPolicyDigest !== from.policyDigest,
+    requireCustody(priorFile && sourcePolicyMatches && (sameDeployment || receipt.fromPolicyDigest !== from.policyDigest),
       'custody_prior_receipt');
     const prior = CallerGrantReissueReceiptSchema.safeParse(await privateJson(priorFile)).data;
     const matchesInstalled = (operation: CallerGrantOperation, grant: CallerGrant) => {
@@ -137,7 +143,7 @@ async function main(args: string[]) {
       && (!isCurrentCallerGrantReissueReceipt(prior) || matchesInstalled('goal.create', prior.grants['goal.create'])),
     'custody_prior_receipt');
   } else {
-    requireCustody(!priorFile && from.policyDigest !== config.policyDigest && receipt.fromPolicyDigest === from.policyDigest,
+    requireCustody(!priorFile && (sameDeployment || (!sourcePolicyMatches && receipt.fromPolicyDigest === from.policyDigest)),
       'custody_receipt_binding');
   }
   const grants = { ...from.grants };
@@ -151,6 +157,11 @@ async function main(args: string[]) {
       && successor.revision === 1 && successor.revokeEpoch === 0
       && successor.policyVersion === config.rolePolicy.policyId && successor.issuedAt === receipt.committedAt
       && successor.expiresAt === claims.expiresAt
+      && (!sameDeployment || (Date.parse(predecessor.expiresAt) <= Date.parse(claims.issuedAt)
+        && Date.parse(claims.issuedAt) <= Date.parse(receipt.committedAt)
+        && Date.parse(receipt.committedAt) < Date.parse(claims.expiresAt)
+        && canonicalDigest({ ...predecessor, ...callerGrantRef(successor), issuedAt: successor.issuedAt, expiresAt: successor.expiresAt })
+          === canonicalDigest(successor)))
       && canonicalDigest(callerGrantRef(successor)) === canonicalDigest(receipt.successors[operation]), 'custody_receipt_grant');
     grants[operation] = successor;
   }

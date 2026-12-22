@@ -181,6 +181,18 @@ void test('PostgreSQL + pgvector admission entry', {
       await assert.rejects(insert('missing-epoch', 'missing'), { code: '23503' });
       await insert('current', 'create');
       await assert.rejects(insert('spent-create', 'create', 'create', true), { code: '23505' });
+      const mode = 'same-deployment';
+      const sameDeployment = { mode, claims: { mode, predecessors: {
+        ...refs('create'), 'goal.control.owner': { grantId: 'next-control' }, 'goal.read': { grantId: 'next-read' },
+      } }, grants: refs('create'), successors: refs('create') };
+      const insertMode = (transitionId: string | null, body: unknown) => query(`INSERT INTO v2.caller_grant_reissue_receipts
+        (environment_id,scope_id,goal_id,transition_receipt_id,nonce,proof_digest,predecessor_control,predecessor_read,predecessor_create,body)
+        VALUES ($1,$2,$3,$4,'new-mode',$5,'next-control','next-read','create',$6)`,
+      [goal.environmentId, scope, goal.path.goalId, transitionId, canonicalDigest('new-mode'), body]);
+      await assert.rejects(insertMode(null, { ...sameDeployment, mode: undefined }), { code: '23514' });
+      await assert.rejects(insertMode(null, { ...sameDeployment, claims: { ...sameDeployment.claims, transitionReceiptId: transition } }),
+        { code: '23514' });
+      await assert.rejects(insertMode(transition, sameDeployment), { code: '23514' });
       await migrate(db);
       assert.deepEqual((await read()).rows.map(row => [row.nonce, row.predecessor_create]), [['current', 'create'], ['legacy', null]]);
     }, true);

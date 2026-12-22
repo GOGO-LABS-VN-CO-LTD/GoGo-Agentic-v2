@@ -15,16 +15,17 @@ export type CallerGrantOperation = keyof typeof callerGrantOperations;
 const legacyRefs = z.strictObject({ 'goal.control.owner': GrantRefSchema, 'goal.read': GrantRefSchema });
 const currentRefs = legacyRefs.extend({ 'goal.create': GrantRefSchema });
 
-const claims = z.strictObject({
+const commonClaims = z.strictObject({
   version, action: z.literal('reissue-caller-grants'), environmentId: id, policyDigest: digest,
-  transitionReceiptId: digest, owner: SubjectSchema, ownerEpoch: revision, path: PlanPathSchema,
+  owner: SubjectSchema, ownerEpoch: revision, path: PlanPathSchema,
   runId: id, logicalRunId: id, workflowLineage: z.uuid(), expectedGeneration: revision, planDigest: digest,
   approvalId: id, nonce: id, issuedAt: timestamp, expiresAt: timestamp,
 });
+const claims = commonClaims.extend({ transitionReceiptId: digest });
 const legacyClaims = claims.extend({ predecessors: legacyRefs });
 const currentClaims = claims.extend({ predecessors: currentRefs, priorReceiptDigest: digest.optional() });
 
-function validWindow({ issuedAt, expiresAt }: z.infer<typeof claims>) {
+function validWindow({ issuedAt, expiresAt }: z.infer<typeof commonClaims>) {
   const ttl = Date.parse(expiresAt) - Date.parse(issuedAt);
   return ttl > 0 && ttl <= callerGrantReissueMaxTtlMs;
 }
@@ -34,10 +35,17 @@ function distinctPredecessors({ predecessors }: { predecessors: z.infer<typeof l
   return new Set(ids).size === ids.length;
 }
 
-export const NewCallerGrantReissueClaimsSchema = currentClaims
+const TransitionCallerGrantReissueClaimsSchema = currentClaims
   .refine(validWindow, 'caller_reissue_window').refine(distinctPredecessors, 'caller_reissue_predecessors');
 const LegacyCallerGrantReissueClaimsSchema = legacyClaims
   .refine(validWindow, 'caller_reissue_window').refine(distinctPredecessors, 'caller_reissue_predecessors');
+const sameDeploymentMode = z.literal('same-deployment');
+export const SameDeploymentCallerGrantReissueClaimsSchema = commonClaims.extend({
+  mode: sameDeploymentMode, sourceCustodyDigest: digest, predecessors: currentRefs, priorReceiptDigest: digest.optional(),
+}).refine(validWindow, 'caller_reissue_window').refine(distinctPredecessors, 'caller_reissue_predecessors');
+export const NewCallerGrantReissueClaimsSchema = z.union([
+  TransitionCallerGrantReissueClaimsSchema, SameDeploymentCallerGrantReissueClaimsSchema,
+]);
 export const CallerGrantReissueClaimsSchema = z.union([NewCallerGrantReissueClaimsSchema, LegacyCallerGrantReissueClaimsSchema]);
 
 export const SignedCallerGrantReissueSchema = z.strictObject({
@@ -60,9 +68,13 @@ const legacyGrants = z.strictObject({ 'goal.control.owner': directGrant, 'goal.r
 export const LegacyCallerGrantReissueReceiptSchema = receipt.extend({
   claims: LegacyCallerGrantReissueClaimsSchema, grants: legacyGrants, successors: legacyRefs,
 });
-export const NewCallerGrantReissueReceiptSchema = receipt.extend({
-  claims: NewCallerGrantReissueClaimsSchema, grants: legacyGrants.extend({ 'goal.create': directGrant }), successors: currentRefs,
+const currentReceipt = receipt.extend({
+  grants: legacyGrants.extend({ 'goal.create': directGrant }), successors: currentRefs,
 });
+export const NewCallerGrantReissueReceiptSchema = z.union([
+  currentReceipt.extend({ claims: TransitionCallerGrantReissueClaimsSchema }),
+  currentReceipt.extend({ mode: sameDeploymentMode, claims: SameDeploymentCallerGrantReissueClaimsSchema }),
+]);
 export const CallerGrantReissueReceiptSchema = z.union([NewCallerGrantReissueReceiptSchema, LegacyCallerGrantReissueReceiptSchema]);
 
 export type CallerGrantReissueReceipt = z.infer<typeof CallerGrantReissueReceiptSchema>;
@@ -86,7 +98,8 @@ export function matchesPriorCallerReceipt(
     && canonicalDigest(ref) === canonicalDigest(next.predecessors[operation]);
   return canonicalDigest(prior) === next.priorReceiptDigest && canonicalDigest(claims) === prior.proofDigest
     && prior.fromPolicyDigest === fromPolicyDigest && claims.environmentId === next.environmentId
-    && claims.policyDigest === next.policyDigest && claims.transitionReceiptId === next.transitionReceiptId
+    && claims.policyDigest === next.policyDigest
+    && ('mode' in next ? 'mode' in prior && 'mode' in claims : 'transitionReceiptId' in claims && claims.transitionReceiptId === next.transitionReceiptId)
     && sameSubject(claims.owner, next.owner) && claims.ownerEpoch === next.ownerEpoch && samePlan(claims.path, next.path)
     && claims.runId === next.runId && claims.logicalRunId === next.logicalRunId && claims.workflowLineage === next.workflowLineage
     && claims.expectedGeneration === next.expectedGeneration && claims.planDigest === next.planDigest && claims.approvalId === next.approvalId

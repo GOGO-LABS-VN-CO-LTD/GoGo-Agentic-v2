@@ -860,7 +860,39 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
   await waitExpiry(receipt.claims.expiresAt);
   const chain = { ...next, priorReceiptDigest: canonicalDigest(receipt), ...await window(45_000) };
   const secondProof = await signClaims(chain);
+  // #552: deployment history is judged in DB time against the source approval and the proof's three predecessor grants.
+  // source_at = LEAST(approval decidedAt, predecessor issued_at). 'source' rows sit at source_at + offset; 'between' rows
+  // sit strictly between the earliest predecessor grant and the approval.
+  const otherPolicy = 'e'.repeat(64);
+  const clearHistory = () => query('DELETE FROM v2.deployment_transition_receipts WHERE environment_id=$1', [config.environmentId]);
+  const seedHistory = async (refs: Record<string, { grantId: string }>, at: 'source' | 'between',
+    ...rows: (readonly [nonce: string, from: string, to: string, offset: string])[]) => {
+    for (const [nonce, fromPolicy, toPolicy, offset] of rows) {
+      const { rowCount } = await query(`INSERT INTO v2.deployment_transition_receipts
+        (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest,committed_at)
+        SELECT $1,$2,$3,$4,$5,CASE WHEN $11::boolean THEN s.issued_at+(s.decided_at-s.issued_at)/2
+          ELSE LEAST(s.decided_at,s.issued_at)+$10::interval END
+        FROM (SELECT (SELECT (body->>'decidedAt')::timestamptz FROM v2.approvals
+            WHERE (scope_id,goal_id,approval_id)=($6,$7,$8) AND task_id IS NULL AND body->>'decision'='approve') AS decided_at,
+          (SELECT min(issued_at) FROM v2.grants WHERE scope_id=$6 AND grant_id=ANY($9::text[])) AS issued_at,
+          (SELECT count(*)::int FROM v2.grants WHERE scope_id=$6 AND grant_id=ANY($9::text[])) AS n) s
+        WHERE s.decided_at IS NOT NULL AND s.n=3
+          AND (NOT $11::boolean OR s.decided_at-s.issued_at>=interval '2 microseconds')`,
+      [config.environmentId, nonce, canonicalDigest('fixture-' + nonce), fromPolicy, toPolicy, scope, goalId, approvalId,
+        Object.values(refs).map(ref => ref.grantId), offset, at === 'between']);
+      assert.equal(rowCount, 1, nonce);
+    }
+  };
+  // Pre-source B→A ending at the current policy: a fresh chained issuance succeeds with exact deltas.
+  await seedHistory(receipt.successors, 'source', ['pre-return', otherPolicy, config.policyDigest, '-1 microsecond']);
+  const seeded = await counts();
+  // `committed` carries transitions: 0 from `initial`; the seed adds exactly one.
+  assert.deepEqual(seeded, { ...committed, transitions: 1 });
   const second = NewCallerGrantReissueReceiptSchema.parse(await submit(secondProof));
+  assert.deepEqual(await counts(), { ...seeded, grants: Number(seeded?.grants) + 3, epochs: Number(seeded?.epochs) + 3, receipts: 2 });
+  assert.deepEqual((await query(`SELECT transition_receipt_id,body FROM v2.caller_grant_reissue_receipts
+    WHERE scope_id=$1 AND nonce=$2`, [scope, chain.nonce])).rows, [{ transition_receipt_id: null, body: second }]);
+  await clearHistory();
   assert.deepEqual(await counts(), { ...committed, grants: Number(committed?.grants) + 3, epochs: Number(committed?.epochs) + 3, receipts: 2 });
 
   const secondFile = await file('same-deployment-second.json', JSON.stringify(second));
@@ -886,6 +918,34 @@ export async function exerciseSameDeploymentCallerReissue(t: TestContext, fixtur
     expectedGeneration: revision.parse(current?.generation), ...await window(14 * 60_000),
   }), 'caller_reissue_predecessor');
 
+  // #552 replays bind the custody that secondProof was signed against. The transition predicate runs before the
+  // nonce lookup, so each saved proof is judged against the seeded history.
+  fixture.useCustody(installed, proposed.planDigest);
+  // Pre-source round trip A→B→A: replay returns the stored receipt and writes nothing.
+  await clearHistory();
+  await seedHistory(receipt.successors, 'source', ['pre-depart', config.policyDigest, otherPolicy, '-2 microseconds'],
+    ['pre-round-return', otherPolicy, config.policyDigest, '-1 microsecond']);
+  const replayed = await counts();
+  assert.deepEqual(await submit(secondProof), second);
+  assert.deepEqual(await counts(), replayed);
+  // Pre-source history whose latest receipt leaves the current policy: the predicate runs before the nonce lookup.
+  await clearHistory();
+  await seedHistory(receipt.successors, 'source', ['wrong-return', otherPolicy, config.policyDigest, '-2 microseconds'],
+    ['wrong-depart', config.policyDigest, otherPolicy, '-1 microsecond']);
+  await reject(secondProof, 'caller_reissue_transition');
+  // B→A after the source, and exactly at it: the boundary is `>=`.
+  for (const [nonce, offset] of [['after-return', '1 microsecond'], ['boundary-return', '0']] as const) {
+    await clearHistory();
+    await seedHistory(receipt.successors, 'source', [nonce, otherPolicy, config.policyDigest, offset]);
+    await reject(secondProof, 'caller_reissue_transition');
+  }
+  // The original predecessors were issued before the approval. B→A between the two still rejects the first proof.
+  await clearHistory();
+  await seedHistory(predecessors, 'between', ['between-return', otherPolicy, config.policyDigest, '0']);
+  use(from);
+  try { await reject(firstProof, 'caller_reissue_transition'); }
+  finally { fixture.useCustody(installed, proposed.planDigest); }
+  await clearHistory();
   // Demonstrate that a round trip to the same digest cannot restore same-deployment authority.
   await query(`INSERT INTO v2.deployment_transition_receipts
     (environment_id,nonce,receipt_id,from_policy_digest,to_policy_digest) VALUES

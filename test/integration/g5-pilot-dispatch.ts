@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -2757,6 +2757,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.ok(request.write);
             assert.equal(git('show', '-s', '--format=%P', sha).trim(), request.write.baseSha);
             assert.equal(execFileSync('git', ['-C', worktree, 'show', sha + ':' + request.write.file], { encoding: 'utf8' }), runId + '\n');
+            // Hand the closed successor ledger back to Control for reconciliation.
+            if (admission === 'd1-legacy') await copyFile(hostEnv.G5_LEDGER_PATH, attempt.ledgerPath);
             assert.partialDeepStrictEqual(await recover(), { attemptId: request.attemptId, published: { number: 7, sha } });
             await hooks.verifyPublish(request, sha);
             return;

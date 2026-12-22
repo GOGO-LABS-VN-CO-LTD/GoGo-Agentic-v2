@@ -1,4 +1,4 @@
-type Code = 'G5_UNCLASSIFIED' | 'G5_SLOT_BUSY' | 'G5_SLOT_CANTOPEN';
+type Code = 'G5_UNCLASSIFIED' | 'G5_SLOT_BUSY' | 'G5_SLOT_CANTOPEN' | 'G5_PUBLISH_PROOF_CONFLICT';
 export type EntryFallback = 'request.read' | 'deployment.compose' | 'execution.submit';
 type Stage = EntryFallback | 'authorize.resolve' | 'publish.reconcile' | 'lease.binding' | 'lease.worktree'
   | 'launch.start' | 'slots.claim' | 'slots.recordUnstarted' | 'inventory.write';
@@ -39,6 +39,11 @@ export async function withEntryStage<T>(at: Stage, work: () => Promise<T>): Prom
 
 export function withSlotStage<T>(at: SlotStage, work: () => T): T {
   try { return work(); } catch (error) { throw label(error, at, slotCode); }
+}
+
+// The call site names this refusal. No field of the cause can select the code.
+export function publishProofConflict(cause: unknown): Error {
+  return label(new Error('publish_key_conflict', { cause }), 'publish.reconcile', () => 'G5_PUBLISH_PROOF_CONFLICT');
 }
 
 export function executionEntryDiagnostic(error: unknown, at: EntryFallback): Diagnostic {

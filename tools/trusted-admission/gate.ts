@@ -307,8 +307,8 @@ function boundedText(file: string, limit: number) {
   return readFileSync(file, 'utf8');
 }
 
-// 18-minute guest cap per slot (Owner 2026-11-25).
-export const guestTimeout = 1_080_000;
+// 30-minute guest cap per slot (Owner Directive 2026-12-21 (#537)).
+export const guestTimeout = 1_800_000;
 
 export function captureGuestTap(directory: string, timeout = guestTimeout): string {
   return captureGuestTapBuffer(directory, timeout).toString('utf8');

@@ -481,6 +481,24 @@ thiếu bằng giá trị release. Lấy `APPROVED_G5_WORKLOAD_IMAGE` và
 `APPROVED_G5_EGRESS_IMAGE` từ hồ sơ release đã duyệt để đối chiếu với cấu hình
 runtime. Giữ nội dung secret ngoài argv.
 
+Khi cài executor lần đầu, chạy một lần dưới `gogo-exec` từ checkout đã duyệt
+để tạo state riêng và ghi bằng chứng `publish.sqlite` chưa từng được tạo.
+Lệnh yêu cầu thư mục state mới hoàn toàn và trả lỗi nếu thư mục đã tồn tại.
+
+```sh
+umask 077
+S="$HOME/.local/state/gogo/g5"
+mkdir -p -m 700 "$(dirname "$S")"
+node --import tsx --input-type=module -e \
+  'import { provisionPublishState } from "./src/execution/internal/publish-ledger-lifecycle.ts"; provisionPublishState(process.argv[1]);' "$S"
+```
+
+Dùng state hiện hữu khi retry hoặc restart. Nếu state đã từng tồn tại nhưng
+bị mất hoặc thiếu bản ghi vòng đời, dừng stopped handoff và chuyển Owner
+đối soát. State cũ có thể tiếp tục xử lý các attempt thông thường. Để bật stopped handoff cho
+các attempt mới, quiesce state cũ, giữ nguyên ledger và inventory để đối
+soát, rồi provision state riêng mới sau khi Owner xác nhận cutover.
+
 ```sh
 set -eu
 umask 077
@@ -490,6 +508,7 @@ case "$(pwd -P)/" in "$HOME/work/"*) exit 1;; esac
 unset DOCKER_HOST DOCKER_CONTEXT NODE_OPTIONS
 C="$HOME/.config/gogo"
 S="$HOME/.local/state/gogo/g5"
+test -d "$S"
 mkdir -p -m 700 "$S/inventory" "$S/artifacts" "$S/credentials" "$S/evidence"
 export G5_DOCKER_BINARY="$(command -v docker)" G5_COLIMA_BINARY="$(command -v colima)"
 export G5_DOCKER_SOCKET="unix://$HOME/.colima/g5/docker.sock"
@@ -618,9 +637,21 @@ receipt trước khi mở pilot gate.
 ### Bàn giao stopped claim sau denial
 
 Khi attempt trả `blocked/execution_failed`, `blocked/publish_diff_denied` hoặc
-`denied/workspace_path_denied`, quiesce inventory và ledger writer rồi chạy
-dưới `gogo-exec` với manifest và request đã nhận trong bước handover.
-Hai denial trước publish cần SQLite ledger gốc, đọc theo đúng publication key.
+`denied/workspace_path_denied`, dừng launch và chờ mọi inventory writer và
+ledger writer thoát. Giữ trạng thái quiesce đến khi hoàn tất bàn giao và
+Owner release. Chạy dưới `gogo-exec` với manifest và request nhận trong bước
+handover. Với hai denial trước publish, snapshot chỉ chấp nhận state riêng
+mode 0700 có bản ghi vòng đời hợp lệ và khớp identity đã lưu trong inventory
+trước khi launch attempt. Inventory cũ thiếu identity này không cấp được
+publication proof. Ledger có thể vắng nếu bản ghi còn
+xác nhận chưa từng tạo. Khi ledger đã tạo, snapshot đọc ledger gốc mode
+0600 theo đúng publication key.
+
+Dừng ở `BLOCKED release_stopped_publication` khi custody thiếu hoặc mơ hồ,
+gồm state cũ, ledger bị xóa, di chuyển hoặc thay thế, symlink, sai owner hay
+mode, có dấu hiệu chuẩn bị publish hoặc conflict, hoặc writer gián đoạn
+trong lúc mở ledger lần đầu. Giữ claim và chuyển Owner đối soát state gốc.
+Giữ nguyên bản ghi vòng đời và lock còn sót để điều tra.
 
 ```sh
 node --import tsx tools/g5-stopped-snapshot.ts \
@@ -746,6 +777,16 @@ gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
+### Resume claim bị từ chối trước #503
+
+Chỉ dùng `resume-claim --legacy-proof` khi có chứng từ triển khai gốc lúc claim
+của predecessor trên `ff4a29b52622e20a7dbb7e8d9e02270abd495824`. Operator giữ
+nguyên bytes JSON của chứng từ trong `custody.directory/legacy-deployment-<full-attempt-id>.json`
+với mode `0600`. Chứng từ phải chứa `releaseSha`, `environmentId`, `policyDigest`,
+`attemptId` và `requestDigest`. Pin SHA-256 của bytes gốc vào `legacyDeploymentReceiptDigest`
+trong config Control đã xác minh độc lập. Owner ký `deploymentDigest` bằng cùng digest.
+Nếu mất chứng từ gốc hoặc pin độc lập, giữ claim ở `reconcile_required`.
+
 ### Nâng cấp 0055 → 0056
 
 Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**
@@ -812,6 +853,31 @@ Nếu RUN đã cài custody TO từ receipt hai grant, lấy `goal.create` gốc
 hai successor `control/read` trong receipt cũ. Điền `priorReceiptDigest` bằng
 SHA-256 của canonical JSON toàn bộ receipt cũ. Cả ba predecessor phải đã hết
 hạn tự nhiên. Proof hai grant cũ vẫn dùng được để đọc lại receipt đã commit.
+
+Với RUN giữ nguyên deployment, lưu decision ID nếu `renew` hoặc
+`resume-checkpoint` trả `grant_invalid_or_expired`. Áp dụng migration 0095
+rồi dùng claims có
+`mode: "same-deployment"` và `sourceCustodyDigest` bằng digest đầy đủ của
+custody nguồn đã được Owner duyệt độc lập. Bỏ trường `transitionReceiptId`.
+Trên runtime host, nạp `G5_APPROVED_CUSTODY_PLAN` và
+`G5_APPROVED_CUSTODY_DIGEST` từ pin nguồn đã duyệt trước khi gửi proof.
+Nếu thiếu pin độc lập, dừng tại B5. Cả ba grant body phải khớp PostgreSQL,
+approval và cả ba expiry phải có trước hoặc bằng `issuedAt` đã ký, và DB
+phải xác nhận environment chưa từng có transition receipt. Điều này vẫn áp
+dụng nếu deployment từng rời policy hiện tại rồi quay lại. Ký đủ environment,
+policy, Owner subject/epoch, plan path, RUN và logical RUN, workflow lineage,
+generation, plan digest, approval ID, ba predecessor ref, nonce và cửa sổ
+`issuedAt`–`expiresAt` tối đa 15 phút.
+
+Khi cấp tiếp từ ba successor, dùng plan TO đã pin làm custody nguồn, chờ cả
+ba grant hết hạn, rồi cung cấp `priorReceiptDigest` và file receipt trước.
+Dùng proof đã gửi và custody nguồn tương ứng khi đọc lại receipt qua replay.
+Successor của một receipt không bao giờ được dùng như grant gốc, ở cả hai
+mode. Proof thiếu `priorReceiptDigest` bị chặn với
+`caller_reissue_prior_receipt`, kể cả sau khi deployment đã chuyển policy.
+Sau install, kiểm `resume-checkpoint` trên cùng RUN. Root renewal vẫn cần
+proof `renew` riêng. Trạng thái pre-publish denial vẫn cần bằng chứng
+successor riêng của D1 trước khi resume live.
 
 Owner ký draft bằng `g5-owner-sign.ts reissue-caller-grants`. Trên runtime
 host, ghi receipt mới vào file riêng tư, rồi dùng plan nguồn đã pin để

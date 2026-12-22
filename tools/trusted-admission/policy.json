@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1011,
+      "minimum": 1035,
       "skipped": 47,
       "conditionalCases": []
     },
@@ -17,8 +17,8 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1614,
-      "skipped": 62,
+      "minimum": 1618,
+      "skipped": 65,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
         "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"
@@ -78,13 +78,16 @@
       "kind": "tap",
       "script": "test:it:b:recovery",
       "title": "PostgreSQL G5 recovery",
-      "minimum": 13,
+      "minimum": 16,
       "requiredCases": [
         "#415/A-02 Owner quarantine resolution requires trusted proof",
         "#415/A-05 abandon decision belongs to its Owner command",
         "#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries",
         "#497 Owner releases a stopped claim after caller grant expiry",
-        "#499 Owner releases pre-publish denials with zero publication effects"
+        "#499 Owner releases pre-publish denials with zero publication effects",
+        "#538 G5 resumes the same run after pre-publish denial",
+        "#545 G5 reissues expired caller grants without a deployment transition",
+        "#544 G5 resumes a pre-#503 denial with Owner proof"
       ]
     },
     {

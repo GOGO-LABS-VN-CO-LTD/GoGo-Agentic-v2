@@ -369,7 +369,8 @@ const recovery091Migrations = [...recovery090Migrations, '0091_pilot_telegram_bi
 const recovery092Migrations = [...recovery091Migrations, '0092_telegram_transition_checkpoint.sql'] as const;
 const recovery093Migrations = [...recovery092Migrations, '0093_g5_owner_recovery.sql'] as const;
 const recovery094Migrations = [...recovery093Migrations, '0094_g5_pre_publish_release.sql'] as const;
-export const migrations = [...recovery094Migrations, '0099_telegram_catalog_read.sql'] as const;
+const recovery095Migrations = [...recovery094Migrations, '0095_g5_same_deployment_caller_reissue.sql'] as const;
+export const migrations = [...recovery095Migrations, '0099_telegram_catalog_read.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -617,6 +618,8 @@ const recovery093Manifest = new Map([...recovery092Manifest,
   ['0093_g5_owner_recovery.sql', '757602f323c98711253eb7d3b563ca8c98abd37b8be9fd6c468f48118758b1fe']]);
 const recovery094Manifest = new Map([...recovery093Manifest,
   ['0094_g5_pre_publish_release.sql', '88e8b8f284422ecf39a7545b4b22207593c7aee2d47719c9de6370b9f7305025']]);
+const recovery095Manifest = new Map([...recovery094Manifest,
+  ['0095_g5_same_deployment_caller_reissue.sql', 'ae1b00e0710652975d2647c96429f25b875366085e1de201f1e0297ca68b6594']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -675,7 +678,8 @@ const registryRecoveryCuts = {
   'recovery/092': { names: recovery092Migrations, manifest: recovery092Manifest, failure: 'recovery_092' },
   'recovery/093': { names: recovery093Migrations, manifest: recovery093Manifest, failure: 'recovery_093' },
   'recovery/094': { names: recovery094Migrations, manifest: recovery094Manifest, failure: 'recovery_094' },
-  'recovery/099': { names: migrations, manifest: new Map([...recovery094Manifest,
+  'recovery/095': { names: recovery095Migrations, manifest: recovery095Manifest, failure: 'recovery_095' },
+  'recovery/099': { names: migrations, manifest: new Map([...recovery095Manifest,
     ['0099_telegram_catalog_read.sql', 'c227f4a63f4823c2bb5e9ac404a30e588c2b56f3bbcc88305cf213de44e5fa8e']]), failure: 'recovery_099' },
 } as const;
 

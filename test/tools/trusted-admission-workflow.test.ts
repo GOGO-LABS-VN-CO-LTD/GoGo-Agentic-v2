@@ -1125,7 +1125,7 @@ void test('S2 unprivileged suite jobs have no secrets, environment, Actions cach
 void test('GOGO-82 T2 executor enables KVM in its own step before the host gate it binds', () => {
   const suite = workflowText('executor').split('\n  suite:\n')[1]?.split('\n  collect:\n')[0];
   assert.ok(suite);
-  assert.match(suite, /^    timeout-minutes: 36$/m);
+  assert.match(suite, /^    timeout-minutes: 45$/m);
   const steps = suite.split(/^ {6}- /m).slice(1);
   const kvm = steps.findIndex(step => step.startsWith('name: Enable KVM for the admission guest\n'));
   const host = steps.findIndex(step => step.startsWith('name: Admission host gate\n'));

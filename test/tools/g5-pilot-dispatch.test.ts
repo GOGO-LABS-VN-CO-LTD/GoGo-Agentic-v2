@@ -1358,7 +1358,32 @@ for (const [scenario, title] of [
       assert.deepEqual(await pilot.resume(saved), result);
       assert.equal(observations, 1);
 
-      const publisher = new SandboxPublisher(attemptSettings.ledgerPath, () => assert.fail('no remote effect before a successor stops'));
+      const executorState = join(root, 'd1-publisher-state');
+      const executorLedger = legacyDenial ? join(executorState, 'publish.sqlite') : attemptSettings.ledgerPath;
+      const publisher = new SandboxPublisher(executorLedger, () => assert.fail('no remote effect before a successor stops'));
+      const observed = digest.parse(observation);
+      const proofName = '.legacy-publish-absence-' + observed + '.json';
+      const executorProof = join(executorState, proofName);
+      const controlProof = join(stateRoot, proofName);
+      const install = (proofDigest: string, input: Buffer) => spawnSync(process.execPath,
+        ['--import', 'tsx', 'src/entry/execution.ts', 'install-legacy-proof', observed, proofDigest],
+        { input, encoding: 'utf8', env: { ...process.env, G5_LEDGER_PATH: executorLedger } });
+      if (legacyDenial) {
+        provisionPublishState(executorState);
+        t.after(() => rmSync(executorState, { recursive: true, force: true }));
+        assert.notEqual(capturePublishStateDigest(executorLedger), capturePublishStateDigest(attemptSettings.ledgerPath));
+        const bytes = await fs.readFile(controlProof);
+        const proofDigest = sha256(bytes);
+        const modified = Buffer.concat([bytes, Buffer.from('\n')]);
+        assert.equal(install(proofDigest, modified).status, 1);
+        await assert.rejects(fs.lstat(executorProof), { code: 'ENOENT' });
+        for (let replay = 0; replay < 2; replay++) {
+          const result = install(proofDigest, bytes);
+          assert.equal(result.status, 0, result.stderr);
+          assert.deepEqual(JSON.parse(result.stdout), { status: 'installed', observation: observed, proofDigest });
+        }
+        assert.deepEqual(await fs.readFile(executorProof), bytes);
+      }
       const successorId = admittedSuccessorSchema.parse(result).requestId;
       const nextBinding = { ...binding, leaseEpoch: 2 };
       const publish = (observationDigest: unknown) => publisher.publish({
@@ -1386,17 +1411,30 @@ for (const [scenario, title] of [
       assert.equal(await publish(observation), undefined);
 
       if (legacyDenial) {
-        const durableProof = join(stateRoot, '.legacy-publish-absence-' + digest.parse(observation) + '.json');
         const proofConflict = (error: Error) => {
           assert.match(error.message, /publish_key_conflict/u);
           assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_PUBLISH_PROOF_CONFLICT', at: 'publish.reconcile' });
           return true;
         };
-        await fs.rename(durableProof, durableProof + '.offline');
+        const bytes = await fs.readFile(controlProof);
+        await fs.unlink(executorProof);
         await assert.rejects(publish(observation), proofConflict);
-        await fs.rename(durableProof + '.offline', durableProof);
-        await fs.appendFile(durableProof, '\n');
+        const modified = Buffer.concat([bytes, Buffer.from('\n')]);
+        await fs.writeFile(executorProof, modified, { mode: 0o600 });
         await assert.rejects(publish(observation), proofConflict);
+        assert.equal(install(sha256(bytes), bytes).status, 1);
+        assert.deepEqual(await fs.readFile(executorProof), modified);
+        await fs.writeFile(executorProof, bytes);
+        await fs.chmod(executorProof, 0o644);
+        await assert.rejects(publish(observation), proofConflict);
+        await fs.unlink(executorProof);
+        await fs.symlink(controlProof, executorProof);
+        await assert.rejects(publish(observation), proofConflict);
+        assert.equal(install(sha256(bytes), bytes).status, 1);
+        await fs.unlink(executorProof);
+        const restored = install(sha256(bytes), bytes);
+        assert.equal(restored.status, 0, restored.stderr);
+        assert.equal(await publish(observation), undefined);
         return;
       }
 

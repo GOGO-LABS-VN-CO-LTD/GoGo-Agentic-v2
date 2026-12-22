@@ -24,7 +24,7 @@ import { worktreeGitLink } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 import { publishQuarantined } from './publish-quarantine.ts';
 import { publishProofConflict } from './entry-diagnostic.ts';
-import { readLegacyObservation } from './legacy-publish-absence.ts';
+import { readPublisherLegacyObservation } from './legacy-publish-absence.ts';
 import { withPublishLedgerWrite } from './publish-ledger-lifecycle.ts';
 
 export type PublishTarget = Readonly<{ repositoryId: number; installationId: number; owner: string; repo: string }>;
@@ -233,7 +233,7 @@ export class SandboxPublisher {
           if (predecessor) throw new Error('publish_key_conflict');
         } else {
           try {
-            const { claims } = readLegacyObservation(this.ledgerPath, observation, absence);
+            const { claims } = readPublisherLegacyObservation(this.ledgerPath, observation, absence);
             const deployment = logical.deployment;
             if (predecessor || claims.environmentId !== deployment?.environmentId || claims.policyDigest !== deployment.policyDigest
                 || claims.goalId !== path.goalId || claims.logicalRunId !== logical.runId || claims.logicalRunId !== carried.logical_run_id

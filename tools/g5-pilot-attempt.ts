@@ -33,7 +33,7 @@ import { DiscardedPublishSchema, PreparedPublishSchema, PublishReceiptSchema, ap
 import { verifyPublishLedger } from '../src/execution/internal/publish-ledger-lifecycle.ts';
 import { publishAdopted, publishAdoptionPending } from '../src/execution/internal/publish-quarantine.ts';
 import { ensureLinkedWorktree, TrustedWorkspaceRegistry, WorkspaceBindingSchema } from '../src/execution/internal/worktrees.ts';
-import { assertLegacyDeploymentReceipt, assertLegacyState, legacyObservation, persistLegacyObservation, readLegacyObservation,
+import { assertLegacyDeploymentReceipt, assertLegacyState, legacyObservation, persistLegacyObservation, readControlLegacyObservation,
   verifyLegacyProof } from '../src/execution/internal/legacy-publish-absence.ts';
 import type { ResumeClaim } from '../src/scheduler/claim.ts';
 import { parseG5WorkerPublicKey, requireG5WorkerKeyPin } from '../src/persistence/g5-owner-key.ts';
@@ -1153,7 +1153,7 @@ export async function validateResumeObservation(sql: Sql, resume: ResumeClaim, l
   const absence = prePublishAbsenceDigest({ requestDigest, attemptId, verifiedStopDigest, localIntent, logicalIntent, target, ref });
   if (observation === absence || observation === canonicalDigest({ intent: localIntent, requestDigest, target, ref, observation: 'absent' })) return true;
   try {
-    const { claims, snapshot } = readLegacyObservation(ledger, observation, absence);
+    const { claims, snapshot } = readControlLegacyObservation(ledger, observation, absence);
     assertLegacyState(ledger, snapshot.stateDigest);
     return claims.goalId === path.goalId && claims.predecessorRequestId === predecessorRequestId
       && claims.requestDigest === requestDigest && claims.attemptId === attemptId && claims.verifiedStopDigest === verifiedStopDigest

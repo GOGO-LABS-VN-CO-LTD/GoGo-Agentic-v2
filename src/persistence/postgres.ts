@@ -370,7 +370,7 @@ const recovery092Migrations = [...recovery091Migrations, '0092_telegram_transiti
 const recovery093Migrations = [...recovery092Migrations, '0093_g5_owner_recovery.sql'] as const;
 const recovery094Migrations = [...recovery093Migrations, '0094_g5_pre_publish_release.sql'] as const;
 const recovery095Migrations = [...recovery094Migrations, '0095_g5_same_deployment_caller_reissue.sql'] as const;
-export const migrations = [...recovery095Migrations, '0098_telegram_review_feedback.sql'] as const;
+export const migrations = [...recovery095Migrations, '0096_telegram_review_feedback.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -679,8 +679,8 @@ const registryRecoveryCuts = {
   'recovery/093': { names: recovery093Migrations, manifest: recovery093Manifest, failure: 'recovery_093' },
   'recovery/094': { names: recovery094Migrations, manifest: recovery094Manifest, failure: 'recovery_094' },
   'recovery/095': { names: recovery095Migrations, manifest: recovery095Manifest, failure: 'recovery_095' },
-  'recovery/098': { names: migrations, manifest: new Map([...recovery095Manifest,
-    ['0098_telegram_review_feedback.sql', '58928629420651a09a362c195a6c70f6e9b3594aa12ce3da45e14d9a482f7c51']]), failure: 'recovery_098' },
+  'recovery/096': { names: migrations, manifest: new Map([...recovery095Manifest,
+    ['0096_telegram_review_feedback.sql', '58928629420651a09a362c195a6c70f6e9b3594aa12ce3da45e14d9a482f7c51']]), failure: 'recovery_096' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

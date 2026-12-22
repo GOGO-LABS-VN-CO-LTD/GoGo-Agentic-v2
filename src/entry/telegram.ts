@@ -19,6 +19,21 @@ import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
+const pilotEnvelope = z.object({
+  callback_query: z.unknown().optional(),
+  message: z.object({
+    sender_chat: z.unknown().optional(), forward_origin: z.unknown().optional(),
+    forward_date: z.unknown().optional(), is_automatic_forward: z.unknown().optional(),
+  }).optional(),
+});
+
+function pilotRejects(envelope: unknown) {
+  const update = pilotEnvelope.safeParse(envelope).data;
+  const message = update?.message;
+  return !message || update.callback_query !== undefined || message.sender_chat !== undefined
+    || message.forward_origin !== undefined || message.forward_date !== undefined || message.is_automatic_forward === true;
+}
+
 function telegramPrincipals({ pool, journal, deployment, senderSessionId }: TelegramOnceConfig) {
   const product = ProductSchema.parse(deployment.telegramProduct);
   const principals = new PrincipalBroker(pool, journal, deployment, (sender: TelegramAddress) =>
@@ -35,13 +50,25 @@ export async function telegramReset(config: TelegramOnceConfig, request: Telegra
 }
 
 export async function telegramOnce(config: TelegramOnceConfig) {
-  const { pool, journal, deployment } = config;
+  const { pool, journal, deployment, host } = config;
+  await host?.gate();
   const bot = Object.freeze(ManagedTelegramBotSchema.parse(config.bot));
   const { principals, product } = telegramPrincipals(config);
   const broker = principals.transactions;
   const operator = new PrincipalBroker(pool, journal, deployment, () => Promise.resolve({ ...config.pollOperator, channel: 'worker' }));
   const lane = new TelegramPoll(pool, operator.transactions, await operator.resolve(undefined, product), bot.botId);
   const transport = config.transportForBot(bot);
+  const lookup = (sender: TelegramAddress) => lane.withBot(sql => resolveTelegramBinding(sql, deployment.environmentId, product, sender));
+  function matchesHost(binding: TelegramBinding) {
+    return !host || (binding.bindingId === host.binding.bindingId && binding.reviewRef === host.binding.reviewRef
+      && canonicalDigest(binding.path) === canonicalDigest(host.binding.path));
+  }
+  async function recheckHost() {
+    if (!host) return;
+    const binding = await lookup(host.binding.address);
+    if (!binding || !matchesHost(binding)) throw new Error('telegram_host_binding_lost');
+    await host.gate();
+  }
   const policy = { gate: new PolicyGate(principals, code => { throw new Error(code); }), grant: config.grant };
   const bindings = new WeakMap<TenantContext, TelegramBinding>();
   const hostProduct = config.authority.reviewTelegramProduct;
@@ -68,9 +95,15 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   }, policy, authority);
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
+    ...(host && { commands: ['goal-status'], authorizeCatalog: (context: TenantContext, path: GoalPath) =>
+      reviews.authorizeTelegram(context, path, 'telegram.command.goal-status') }),
     async resolve(sender) {
-      const binding = await lane.withBot(sql => resolveTelegramBinding(sql, deployment.environmentId, product, sender));
-      if (!binding) return null;
+      if (host && canonicalDigest(sender) !== canonicalDigest(host.binding.address)) return null;
+      const binding = await lookup(sender);
+      if (!binding || !matchesHost(binding)) {
+        if (host) throw new Error('telegram_host_binding_lost');
+        return null;
+      }
       const context = await principals.resolve(sender, product).catch((error: unknown) => {
         if (error instanceof PrincipalBindingMissing) return null;
         throw error;
@@ -80,8 +113,18 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return { context, path: binding.path, reviewRef: binding.reviewRef, binding };
     },
   });
+  await recheckHost();
+  await host?.verifyBot();
+  await recheckHost();
   return lane.run(async poll => {
     const { offset, epoch, generation } = poll;
+    if (host) {
+      try { await host.gate(); }
+      catch (error) {
+        await lane.finishRequest(poll, 'rejected');
+        throw error;
+      }
+    }
     const response = await getUpdates(transport, offset);
     await lane.finishRequest(poll, response.state);
     if (response.state !== 'success') throw new Error('telegram_poll_' + response.state);
@@ -93,25 +136,27 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       previous = updateId;
       const update = { botId: bot.botId, epoch, generation, updateId };
       const prior = await lane.readUpdate(update);
+      await recheckHost();
       if (prior && prior.disposition !== 'command') {
         dispositions.push({ updateId, disposition: prior.disposition, eventId: prior.event_id });
         continue;
       }
       if (!prior && updateId < offset) return lane.markCursorConflict(poll);
       topicDenied = false;
-      const result = await replay.dispatch(envelope, { ...update, redelivery: Boolean(prior) }).catch((error: unknown) => {
-        if (prior && (error instanceof TelegramSenderDenied
-            || (error instanceof DomainDenial && error.message === 'telegram_replay_binding_mismatch'))) {
-          return lane.markCursorConflict(poll);
-        }
-        // Keep the policy audit for an explicit host refusal. Missing policy, grant
-        // and infrastructure failures propagate and leave the cursor at this update.
-        if (!prior && (error instanceof TelegramSenderDenied || (topicDenied && (
-          error instanceof PolicyDenied && error.code === 'policy_sql_recheck_denied'
-          || error instanceof DomainDenial && error.message === 'review_topic_mismatch'
-        )))) return { ignored: 'rejected' } as const;
-        throw error;
-      });
+      const result = host && pilotRejects(envelope) ? { ignored: 'rejected' } as const
+        : await replay.dispatch(envelope, { ...update, redelivery: Boolean(prior) }).catch((error: unknown) => {
+          if (prior && (error instanceof TelegramSenderDenied
+              || (error instanceof DomainDenial && error.message === 'telegram_replay_binding_mismatch'))) {
+            return lane.markCursorConflict(poll);
+          }
+          // Keep the policy audit for an explicit host refusal. Missing policy, grant
+          // and infrastructure failures propagate and leave the cursor at this update.
+          if (!prior && (error instanceof TelegramSenderDenied || (topicDenied && (
+            error instanceof PolicyDenied && error.code === 'policy_sql_recheck_denied'
+            || error instanceof DomainDenial && error.message === 'review_topic_mismatch'
+          )))) return { ignored: 'rejected' } as const;
+          throw error;
+        });
       if ('ignored' in result) {
         if (prior) return lane.markCursorConflict(poll);
         await lane.discard(update, result.ignored);
@@ -125,6 +170,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         if (prior) return lane.markCursorConflict(poll);
         const { replyTo, ...reply } = result;
         if (!replyTo) throw new Error('telegram_poll_binding_mismatch');
+        await recheckHost();
         await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         await lane.discard(update, 'reply');
         dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
@@ -139,8 +185,8 @@ export async function telegramOnce(config: TelegramOnceConfig) {
 const resetOffset = z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative());
 const resetArgs = z.tuple([resetOffset, resetOffset, z.string().trim().min(1).max(512)]);
 
-async function main() {
-  const [command, ...args] = process.argv.slice(2);
+async function main(argv: readonly string[]) {
+  const [command, ...args] = argv;
   const reset = command === 'reset' ? resetArgs.safeParse(args) : undefined;
   if (reset && !reset.success) throw new Error('telegram_poll_reset_arguments');
   if (!reset && (command !== 'once' || args.length)) throw new Error('telegram_once_required');
@@ -154,13 +200,32 @@ async function main() {
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+const publicCodes = new Set([
+  'telegram_once_config_required', 'telegram_once_required', 'telegram_poll_reset_arguments',
+  'telegram_poll_reset_refused', 'telegram_poll_busy', 'telegram_poll_binding_mismatch',
+  'telegram_poll_operator_denied', 'telegram_poll_unresolved', 'telegram_poll_conflict',
+  'telegram_poll_rejected', 'telegram_poll_response_unresolved', 'telegram_poll_batch_order',
+  'telegram_poll_cursor_conflict', 'telegram_reply_unconfirmed', 'telegram_https_unresolved',
+  'telegram_gate_closed', 'telegram_host_binding_lost', 'telegram_bot_identity',
+]);
+
+export async function runTelegramCli(argv: readonly string[]): Promise<number> {
   try {
-    process.stdout.write(JSON.stringify(await main()) + '\n');
+    const result = await main(argv);
+    const output = 'dispositions' in result ? {
+      status: result.status, offset: result.offset,
+      dispositions: result.dispositions.map(({ updateId, disposition, eventId }) => ({ updateId, disposition, eventId })),
+    } : result;
+    process.stdout.write(JSON.stringify(output) + '\n');
+    return 0;
   } catch (error) {
     // Avoid emitting DB connection details, Bot API descriptions or raw updates.
-    const code = error instanceof Error && /^telegram_[a-z_]+$/.test(error.message) ? error.message : 'telegram_once_failed';
+    const code = error instanceof Error && publicCodes.has(error.message) ? error.message : 'telegram_once_failed';
     process.stdout.write(JSON.stringify({ status: 'blocked', code }) + '\n');
-    process.exitCode = 1;
+    return code === 'telegram_poll_busy' && argv[0] === 'once' ? 75 : 1;
   }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  process.exitCode = (await runTelegramCli(process.argv.slice(2))) === 0 ? 0 : 1;
 }

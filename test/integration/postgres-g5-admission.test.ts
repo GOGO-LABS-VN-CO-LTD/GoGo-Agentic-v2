@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { registerTelegramHostPollCases } from './telegram-host-poll.test.ts';
 
 const optedIn = process.env.V2_PG_IT === '1';
 
@@ -10,6 +11,7 @@ void test('PostgreSQL G5 ordered pilot admission', async t => {
   }
   await t.test('#372 G5 pilot launcher manifests bind each run to its G3 window', { skip: !optedIn, timeout: 240_000 },
     g5PilotWindowCase);
+  await registerTelegramHostPollCases(t, optedIn);
   await t.test('#354 feedback records both note types', { skip: !optedIn, timeout: 240_000 },
     t => g5PilotTelegramFeedbackCase(t, 'record'));
   await t.test('#354 feedback replay and rollback are atomic', { skip: !optedIn, timeout: 240_000 },

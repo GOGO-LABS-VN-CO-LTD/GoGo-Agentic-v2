@@ -1,4 +1,5 @@
--- Run in a transaction under the cluster bootstrap operator after checking migration history.
+-- Run in a transaction under the cluster bootstrap operator after checkDefaultMigrationHistory
+-- verifies the ledger against the release registry in src/persistence/postgres.ts.
 -- Login SCRAM verifiers arrive through a transaction-local parameter.
 DO $bootstrap$
 DECLARE

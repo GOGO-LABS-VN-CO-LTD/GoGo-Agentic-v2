@@ -442,13 +442,13 @@ void test('#408/#420/#426 pilot guest results bind every direct pass to a protec
   }
 });
 
-void test('#409 a PostgreSQL C receipt requires eight direct passes and the exact candidate SHA', () => {
+void test('#409 a PostgreSQL C receipt requires eleven direct passes and the exact candidate SHA', () => {
   const slot = 'integration-postgres-c';
   for (const [reason, mutate] of [
     [/Suite observation.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
       assert.ok(proof.observation.kind === 'tap');
-      assert.equal(proof.observation.directPassed, 8);
-      proof.observation.directPassed = 7;
+      assert.equal(proof.observation.directPassed, 11);
+      proof.observation.directPassed = 10;
     }],
     [/Execution proof binding mismatch.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
       proof.measuredSha = sha('f');

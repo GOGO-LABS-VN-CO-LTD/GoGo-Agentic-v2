@@ -1,6 +1,6 @@
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
-import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, fstatSync, renameSync,
-  rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, lstatSync, openSync, fstatSync, renameSync,
+  readSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../contracts/digests.ts';
@@ -27,14 +27,39 @@ const signedProof = z.strictObject({
   signature: z.string().regex(/^[A-Za-z0-9_-]{86}$/u),
 });
 
-export function readLegacyProofBytes(path: string) {
+const maxProofBytes = 16_384;
+
+export function readLegacyProofInput(fd: number) {
+  const bytes = Buffer.alloc(maxProofBytes + 1);
+  let size = 0;
+  while (size < bytes.length) {
+    const count = readSync(fd, bytes, size, bytes.length - size, null);
+    if (!count) return bytes.subarray(0, size);
+    size += count;
+  }
+  throw new Error('publish_absence_unproven');
+}
+
+function readProofFile(path: string, durable: boolean) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o600
-        || stat.nlink !== 1 || stat.size > 16_384) throw new Error('publish_absence_unproven');
-    return readFileSync(fd);
+    // The effective UID is the identity used for filesystem access.
+    if (!stat.isFile() || stat.uid !== process.geteuid?.() || (stat.mode & 0o7777) !== 0o600
+        || stat.nlink !== 1 || stat.size > maxProofBytes) throw new Error('publish_absence_unproven');
+    const bytes = readLegacyProofInput(fd);
+    if (durable) fsyncSync(fd);
+    return bytes;
   } finally { closeSync(fd); }
+}
+
+export function readLegacyProofBytes(path: string) {
+  return readProofFile(path, false);
+}
+
+function syncProofDirectory(path: string) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 export function verifyLegacyProof(bytes: Buffer) {
@@ -78,14 +103,46 @@ function proofPath(ledger: string, observation: string) {
   return join(dirname(ledger), '.legacy-publish-absence-' + digest.parse(observation) + '.json');
 }
 
-export function readLegacyObservation(ledger: string, observation: string, absence: string) {
-  const state = capturePublishStateDigest(ledger);
-  if (!state) throw new Error('publish_absence_unproven');
+export function readPublisherLegacyObservation(ledger: string, observation: string, absence: string) {
   const proof = verifyLegacyProof(readLegacyProofBytes(proofPath(ledger, observation)));
-  if (proof.snapshot.stateDigest !== state || legacyObservation(absence, proof) !== observation) {
+  if (legacyObservation(absence, proof) !== observation) throw new Error('publish_absence_unproven');
+  return proof;
+}
+
+export function readControlLegacyObservation(ledger: string, observation: string, absence: string) {
+  const proof = readPublisherLegacyObservation(ledger, observation, absence);
+  if (proof.snapshot.stateDigest !== capturePublishStateDigest(ledger)) throw new Error('publish_absence_unproven');
+  return proof;
+}
+
+export function installLegacyObservation(ledger: string, observation: string, admittedProofDigest: string, bytes: Buffer) {
+  const dir = dirname(ledger);
+  const path = proofPath(ledger, observation);
+  if (!capturePublishStateDigest(ledger) || bytes.length > maxProofBytes
+      || verifyLegacyProof(bytes).proofDigest !== digest.parse(admittedProofDigest)) {
     throw new Error('publish_absence_unproven');
   }
-  return proof;
+  let fd: number | undefined;
+  try { fd = openSync(path, 'wx', 0o600); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  if (fd !== undefined) {
+    try {
+      try {
+        writeFileSync(fd, bytes);
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      if (!bytes.equals(readLegacyProofBytes(path))) throw new Error('publish_absence_unproven');
+    } catch (error) {
+      rmSync(path, { force: true });
+      throw error;
+    }
+  } else if (!bytes.equals(readProofFile(path, true))) {
+    throw new Error('publish_absence_unproven');
+  }
+  syncProofDirectory(dir);
+  return { status: 'installed' as const, observation, proofDigest: admittedProofDigest };
 }
 
 // The caller holds the Goal lock. The file and directory are durable before PostgreSQL can reference it.
@@ -106,7 +163,6 @@ export function persistLegacyObservation(ledger: string, observation: string, st
       renameSync(temporary, path);
     } finally { rmSync(temporary, { force: true }); }
   }
-  const dir = openSync(dirname(ledger), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { fsyncSync(dir); } finally { closeSync(dir); }
+  syncProofDirectory(dirname(ledger));
   assertLegacyState(ledger, stateDigest);
 }

@@ -1,6 +1,6 @@
 import { runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { readFile } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client, Connection, WorkflowFailedError, WorkflowNotFoundError } from '@temporalio/client';
 import { z } from 'zod';
@@ -34,7 +34,8 @@ import { PolicyAdmin, PolicyDenied, PolicyGate } from '../src/persistence/policy
 import type { PrincipalBroker } from '../src/persistence/principal-broker.ts';
 import { ConnectionBroker, scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, Sql } from '../src/persistence/postgres.ts';
-import { commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
+import { readLegacyProofBytes } from '../src/execution/internal/legacy-publish-absence.ts';
+import { checkClaimCheckpoint, commitRunCheckpoint, readRunCheckpoint } from '../src/persistence/run-checkpoint.ts';
 import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
@@ -298,7 +299,13 @@ async function closeUnadmittedGoal(claims: Extract<PilotOwnerRecoveryClaims, { a
   } finally { await connection.close(); }
 }
 
-export async function runPilotDispatch(config: PilotConfig, host: Host, args: string[]) {
+export function runPilotDispatch(config: PilotConfig, host: Host, args: string[]) {
+  return dispatchPilot(config, host, args);
+}
+
+async function dispatchPilot(config: PilotConfig, host: Host, args: string[], legacy?: {
+  bytes: Buffer; checkpointDigest: string; generation: number; verifyCheckpoint: () => Promise<boolean>;
+}) {
   const [verb, goalId, reviewId, confirmation] = args;
   const settings = config.dispatch;
   requirePilot(settings, 'dispatch_config');
@@ -1020,7 +1027,16 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
             throw error;
           });
         if (!evidence) return permitted('remote_readback', () =>
-          reconcilePublishAbsence(settings, previous, pilotTarget, readRemote, recordObservation));
+          reconcilePublishAbsence(settings, previous, pilotTarget, readRemote, recordObservation,
+            legacy && { ...legacy, environmentId: config.environmentId, policyDigest: config.policyDigest,
+              logicalRunId: 'goal-' + workflowKey(config.environmentId, previous.request.path),
+              deploymentReceipt: config.legacyDeploymentReceiptDigest ? {
+                path: join(config.custody.directory, 'legacy-deployment-' + previous.request.attemptId + '.json'),
+                digest: config.legacyDeploymentReceiptDigest,
+              } : undefined,
+              ownerKeyDigest: async () => g5OwnerSpkiDigest(await withConnection(await host.control(),
+                sql => readG5OwnerKey(sql, config.environmentId))),
+              readManifest: async () => (await readAttempt(settings, path.scope, requestId)).manifest }));
         return permitted('remote_readback', () =>
           reconcileAttempt(settings, previous, pilotTarget, evidence, readRemote, config.environmentId, recordObservation));
       }
@@ -1410,10 +1426,12 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
       const request = ResumeClaimSchema.parse({ path: taskPath, planDigest: claim.planDigest, scopeEpoch: claim.scopeEpoch,
         predecessorRequestId: claim.requestId, checkpointDigest: args[5],
         expectedGeneration: z.string().regex(/^(0|[1-9][0-9]*)$/u).transform(Number).parse(args[6]), commandId: args[7] });
-      const { noPriorPublication } = await import('./g5-pilot-attempt.ts');
+      const { noPriorPublication, validateResumeObservation } = await import('./g5-pilot-attempt.ts');
+      requirePilot(args.length === 8 || args.length === 10 && args[8] === '--legacy-proof' && args[9], 'resume_claim_usage');
+      const ownerProof = args[9];
       const attempt = settings.attempt;
       requirePilot(attempt, 'attempt_config');
-      const { scheduler } = schedulerFor(request);
+      const { scheduler, checkClaimGrants } = schedulerFor(request);
       let result = await scheduler.resume(context, request, () => noPriorPublication(attempt.ledgerPath, write, pilotTarget));
       if (result.status === 'reconcile_required') {
         const observedSuccessorProof = () => db.run(context, dispatchRead, async sql => (await sql.query(`SELECT 1
@@ -1422,9 +1440,19 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
         [...goalKey(taskPath), taskPath.planId, taskPath.taskId, request.predecessorRequestId])).rowCount === 1);
         if (!await observedSuccessorProof()) {
           // Reuse the predecessor's request and host custody before considering a new writer.
-          const reconciled: unknown = await runPilotDispatch(config, host, [
-            'reconcile', path.goalId, request.planDigest, String(request.scopeEpoch), request.predecessorRequestId,
-          ]).catch((error: unknown) => {
+          if (ownerProof) await db.run(context, dispatchRead, checkClaimGrants);
+          const reconcile = async () => {
+            const legacyProof = ownerProof ? {
+              bytes: await permitted('publish_absence_unproven', () => Promise.resolve(readLegacyProofBytes(ownerProof))),
+              checkpointDigest: request.checkpointDigest, generation: request.expectedGeneration,
+              verifyCheckpoint: () => db.run(context, dispatchRead, async sql =>
+                !!await checkClaimCheckpoint(sql, taskPath, request.checkpointDigest, claim)),
+            } : undefined;
+            return dispatchPilot(config, host, [
+              'reconcile', path.goalId, request.planDigest, String(request.scopeEpoch), request.predecessorRequestId,
+            ], legacyProof);
+          };
+          const reconciled: unknown = await reconcile().catch((error: unknown) => {
             if (!(error instanceof PilotBlocked)) throw error;
             return undefined;
           });
@@ -1436,7 +1464,10 @@ export async function runPilotDispatch(config: PilotConfig, host: Host, args: st
           }
         }
         if (await observedSuccessorProof()) {
-          result = await schedulerFor(request, await controlBroker()).scheduler.resume(context, request, undefined, true);
+          result = await schedulerFor(request, await controlBroker()).scheduler.resume(context, request, undefined, true,
+            (sql, logicalRunId) => validateResumeObservation(sql, request, attempt.ledgerPath, write, pilotTarget, {
+              environmentId: config.environmentId, policyDigest: config.policyDigest, logicalRunId,
+            }));
         } else {
           // Another caller may have committed the succession while readback was in flight.
           result = await scheduler.resume(context, request);

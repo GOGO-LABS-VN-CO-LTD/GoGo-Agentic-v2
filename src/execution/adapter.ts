@@ -312,7 +312,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         sql => approvedPublishInput(sql, expected, target.repositoryId));
       const publish = { write, target, binding: bound,
         logical: { runId: 'goal-' + workflowKey(principals.environmentId, path), request: expected,
-          approvedInputDigest, approvalPolicyVersion: grantPolicyVersion },
+          approvedInputDigest, approvalPolicyVersion: grantPolicyVersion,
+          deployment: { environmentId: principals.environmentId, policyDigest: principals.policyDigest } },
         attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };

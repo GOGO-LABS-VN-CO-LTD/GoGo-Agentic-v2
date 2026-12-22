@@ -74,7 +74,9 @@ async function harness(context = cli, options: {
         });
         else if (statement.includes('v2.policy_caller_grants') && grant) rows.push({ body: grant });
         else if (statement.includes('v2.record_policy_denial')) decisions.push({ outcome: 'deny', operation: String(args[1]), value: args[2] });
-        else if (statement.includes('v2.record_policy_allow')) decisions.push({ outcome: 'allow', operation: String(args[1]), value: args[3] });
+        else if (statement.includes('v2.record_telegram_feedback_allow')) {
+          decisions.push({ outcome: 'allow', operation: 'telegram.command.goal-question', value: args[1] });
+        } else if (statement.includes('v2.record_policy_allow')) decisions.push({ outcome: 'allow', operation: String(args[1]), value: args[3] });
         else if (statement.includes('SELECT v2.binding')) rows.push({ allowed: true });
         else if (statement.includes('SELECT h.* FROM v2.goal_heads')) rows.push({
           revision: 1, sequence: 1, scope_epoch: context.scopeEpoch, plan_id: null, admission_open: false,
@@ -118,7 +120,10 @@ function direct(resource: Resource, purpose: string, action: string, exportAllow
     capability: { version: 1, capabilityId: 's4a-capability', resource, action, purpose, exportAllowed } };
 }
 
-async function telegramOnceFixture({ committed = false, product = gogo, verify = true }: { committed?: boolean; product?: typeof gogo; verify?: boolean | null } = {}) {
+const feedbackRef = '00000000-0000-4000-8000-000000000351';
+
+async function telegramOnceFixture({ committed = false, product = gogo, verify = true, feedback = false }:
+  { committed?: boolean; product?: typeof gogo; verify?: boolean | null; feedback?: boolean } = {}) {
   const telegram = replaySession(cli, path)(address);
   const updateId = v1ReviewCommand.update_id;
   const commandId = telegramReviewCommandId(address.botId, updateId);
@@ -129,11 +134,15 @@ async function telegramOnceFixture({ committed = false, product = gogo, verify =
   let epoch = 0;
   const offset = committed ? updateId + 1 : 0;
   let grantActive = true;
-  const f = await harness(telegram, { grant: true, grantAction: 'open', query: (sql, args) => {
+  const plan = planAuthority().plan;
+  const replies: string[] = [];
+  const f = await harness(telegram, { grant: true, grantAction: feedback ? 'question' : 'open', query: (sql, args) => {
     if (sql.includes('v2.resolve_principal') && args[0] === 'worker') return [{
       scope_id: scopeKey(gogo), actor_id: 'poll-service', principal_id: 'poll-service', role: 'service', epoch: telegram.scopeEpoch,
     }];
-    if (sql.includes('FROM v2.telegram_bindings')) return [{ binding_id: 'topic-301', goal_id: path.goalId, review_ref: v1ReviewRef }];
+    if (sql.includes('FROM v2.telegram_bindings')) return [{
+      binding_id: 'topic-301', goal_id: path.goalId, review_ref: feedback ? feedbackRef : v1ReviewRef,
+    }];
     if (sql.includes('v2.lock_telegram_binding')) return [{ active: true }];
     if (sql.includes('v2.telegram_poll_operator')) return [{ allowed: true }];
     if (sql.includes('pg_try_advisory_lock')) return [{ acquired: true }];
@@ -144,10 +153,22 @@ async function telegramOnceFixture({ committed = false, product = gogo, verify =
     if (sql.includes('FROM v2.telegram_updates')) return committed ? [{ disposition: 'command', event_id: event.eventId }] : [];
     if (sql.includes('SET next_offset=')) return committed ? [] : [{}];
     if (sql.includes('SELECT owner_actor,owner_id FROM v2.goals')) return [{ owner_actor: owner.actorId, owner_id: owner.principalId }];
+    if (feedback && sql.includes('FROM v2.goal_heads')) return [{
+      revision: 2, sequence: 2, scope_epoch: telegram.scopeEpoch, plan_id: plan.path.planId, admission_open: false,
+    }];
+    if (feedback && sql.includes('FROM v2.owner_reviews')) return [{ consumed: null, expired: false, source_sequence: null,
+      body: { reviewId: feedbackRef, owner, sessionId: cli.sessionId, telegram: null, commandRevision: 2,
+        scopeEpoch: telegram.scopeEpoch, membershipEpoch: telegram.scopeEpoch, expiresAt: '2300-01-01T00:00:00Z',
+        plan: { path: plan.path, digest: planDigest(plan), confirmationDigest: planDigest(plan), revision: plan.revision,
+          taskId: null, manifestDigest: evidence.digest }, question: null, runApprovalId: null,
+        buttons: [{ kind: 'approve', token: 'x'.repeat(22) }] } }];
+    if (feedback && sql.includes('FROM v2.plan_versions')) return [{ plan, digest: planDigest(plan), canonical_bytes: planBytes(plan),
+      goal: { version: 1, path, owner, phase: 'awaiting_approval', objective: 'S4a Goal fixture', workflowSequence: 0,
+        projectionLag: 0, createdAt: '2026-01-01T00:00:00Z', environmentId: fixtureDeployment.environmentId } }];
     if (sql.includes('v2.policy_caller_grants') && !grantActive) return [];
     if (sql.includes('FROM v2.inbox')) return committed ? [{ body: event }] : [];
   } });
-  const run = (sessionId = telegram.sessionId) => telegramOnce({
+  const run = (sessionId = telegram.sessionId, updates = [v1ReviewCommand]) => telegramOnce({
     pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
     bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
     pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, senderSessionId: sessionId,
@@ -155,10 +176,26 @@ async function telegramOnceFixture({ committed = false, product = gogo, verify =
       resolvePlanDigests: () => assert.fail('unexpected plan lookup'), resolveDecision: () => assert.fail('unexpected decision'),
       resolveReplan: () => assert.fail('unexpected replan') },
     grant: f.policy.grant, intake: emptyGoalIntake,
-    transportForBot: () => () => Promise.resolve({ status: 200, body: { ok: true, result: [v1ReviewCommand] } }),
+    transportForBot: () => request => {
+      if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: updates } });
+      replies.push(request.body.text);
+      return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 1 } } });
+    },
   });
-  return { ...f, run, event, updateId, revoke: () => { grantActive = false; } };
+  return { ...f, run, event, updateId, replies, revoke: () => { grantActive = false; } };
 }
+
+void test('#354 telegramOnce admits both feedback commands', async () => {
+  const f = await telegramOnceFixture({ feedback: true });
+  const result = await f.run(undefined, ['goal-question', 'goal-suggest-change'].map((command, index) => ({
+    ...v1ReviewCommand, update_id: f.updateId + index,
+    message: { ...v1ReviewCommand.message, text: `/${command}@ProjectBot ${feedbackRef} Check the plan` },
+  })));
+  assert.deepEqual(result.dispositions.map(receipt => receipt.disposition), ['command', 'command']);
+  assert.deepEqual(f.replies, ['feedback_recorded', 'feedback_recorded']);
+  assert.deepEqual(f.decisions.map(decision => [decision.operation, decision.outcome]),
+    Array.from({ length: 2 }, () => ['telegram.command.goal-question', 'allow']));
+});
 
 void test('G4A1 F-01 Telegram once rechecks the command grant on ledger redelivery', async () => {
   const f = await telegramOnceFixture({ committed: true });

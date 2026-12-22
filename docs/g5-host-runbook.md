@@ -1138,6 +1138,8 @@ Với deployment đang ở 0056, hoàn tất [gate 0056 → 0057](#nâng-cấp-0
 trước khi chạy `commission` có 0057 trong migration registry.
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
 
+Telegram review feedback dùng migration [0096_telegram_review_feedback.sql](../migrations/0096_telegram_review_feedback.sql) trong default registry của `commission`.
+
 File `production.yaml` chứa credential của hai datastore. Chạy
 `deploy/g5/host/g5-host.sh start-temporal` theo
 [checklist §3](g5-mac-mini-checklist.md#3-preflight-commission-temporal-doctor).

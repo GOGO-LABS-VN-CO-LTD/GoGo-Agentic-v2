@@ -15,7 +15,8 @@ import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
-import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { pilotRolePolicy } from '../../src/contracts/g5-pilot-policy.ts';
+import { rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { preplanGoalCloseBytes } from '../../src/contracts/preplan-goal-close.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
@@ -82,6 +83,7 @@ import { PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
+import type { FeedbackCase } from './telegram-review-feedback.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
 import { closeExitPreload, closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
@@ -1717,7 +1719,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
-  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
+  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic',
+  feedback?: FeedbackCase) {
   const prePublishRelease = cancellation === 'release-empty-diff' || cancellation === 'release-outside-path';
   const provisionLedger = prePublishRelease || (admission !== undefined && usesD1Recovery(admission));
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
@@ -1726,7 +1729,12 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs' || transitionMode === 'caller-legacy-resume';
   const historicalTransition = transitionMode === 'terminal' || callerReissue;
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
-  let policy: PilotConfig['rolePolicy'] | undefined;
+  let policy = feedback ? pilotRolePolicy('telegram-v3') : undefined;
+  if (feedback === 'atomic') {
+    const operation = operationRegistry.get('telegram.command.goal-review');
+    assert.ok(policy && operation);
+    policy.operations = RolePolicySchema.parse({ ...policy, operations: [...policy.operations, operation] }).operations;
+  }
   let targetPolicy: PilotConfig['rolePolicy'] | undefined;
   if (scopedGrants) {
     const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
@@ -3618,17 +3626,38 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
       const firstPrepare = await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare');
       const prepared = receipt.parse(firstPrepare);
-      const beforeClaim = await pilotStatus();
-      assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
-        temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
+      if (feedback) {
+        // telegram-v3 permits goal.read for owner-review only. Observe the prepared run independently.
+        await assert.rejects(pilotStatus(), { code: 'role_not_allowed' });
+        const connection = Connection.lazy({ address: temporal.frontendAddress });
+        try {
+          const workflow = await new Client({ connection, namespace }).workflow.getHandle(logicalRunId).describe();
+          assert.equal(workflow.workflowId, logicalRunId);
+          const state = await query(`SELECT b.goal_id,b.request_id,h.workflow_key,h.workflow_lineage,
+            (SELECT count(*)::int FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id)=(h.scope_id,h.goal_id)) AS claims
+            FROM v2.request_bindings b JOIN v2.goal_heads h USING (scope_id,goal_id)
+            WHERE (b.environment_id,b.scope_id,b.request_namespace,b.request_id)=($1,$2,$3,$4)`,
+          [config.environmentId, key, pilotRequestNamespace, settings.runId]);
+          assert.deepEqual(state.rows, [{ goal_id: path.goalId, request_id: settings.runId,
+            workflow_key: workflowKey(config.environmentId, goalPath), workflow_lineage: workflow.runId, claims: 0 }]);
+        } finally {
+          await connection.close();
+        }
+      } else {
+        const beforeClaim = await pilotStatus();
+        assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
+          temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
+        if (baseline) {
+          assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
+            planId: path.planId, phase: 'awaiting_approval' });
+        }
+      }
       if (production) assert.equal(prepared.planDigest, critiquedDigest);
       await writeFile(preparedFile, JSON.stringify(prepared), { mode: 0o600 });
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
       if (baseline) {
         assert.deepEqual(prepared.taskPath, { ...path, taskId: 'g5-proof' });
-        assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
-          planId: path.planId, phase: 'awaiting_approval' });
         assert.deepEqual(requestIdentity.parse(firstPrepare), baseline);
         assert.deepEqual(requestIdentity.parse(retryPrepare), baseline);
         const bindings = await query(`SELECT goal_id,request_id,create_command_id FROM v2.request_bindings
@@ -3650,7 +3679,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
-      if (telegramRace) {
+      if (telegramRace || feedback) {
         const route = { botId: '1001', chatId: '-2001', topicId: '301', ownerUserId: '4001' };
         const configFor = (name: string, dispatch: typeof settings, telegram: typeof route, ownerOverride = owner) =>
           files.file(name + '.json', JSON.stringify({ ...config, dispatch: { ...dispatch, telegram },
@@ -3674,10 +3703,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const primary = await configFor('telegram-primary', settings, route);
         const otherSettings = { ...settings, runId: 'second-dispatch-rehearsal' };
         const otherPath = pilotPlanPath(config, otherSettings.runId);
+        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
+        if (feedback) {
+          const { telegramReviewFeedbackCase } = await import('./telegram-review-feedback.ts');
+          const bound = await call(primary, 'bind-telegram', preparedArgs, primaryCustody);
+          await telegramReviewFeedbackCase(t, feedback, {
+            config, openApp: () => postgresPool(appDsn, 2, { connectionTimeoutMillis: 4_000 }),
+            admin, journal, route, target: goalPath, planDigest: card.planDigest, reviewRef: card.reviewId, bound,
+            async supersede() {
+              await cli('prepare');
+              const next = z.object({ reviewId: z.uuid() }).parse(await cli('review', path.goalId));
+              assert.notEqual(next.reviewId, card.reviewId);
+              return next.reviewId;
+            },
+          });
+          return;
+        }
         const secondRoute = telegramRace === 'run' ? { ...route, botId: '1002', topicId: '302', ownerUserId: '4002' } : route;
         const secondSettings = telegramRace === 'run' ? settings : otherSettings;
         const second = await configFor('telegram-second', secondSettings, secondRoute);
-        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
         const secondCustody = await telegramCustody('telegram-second', secondSettings, secondRoute);
         const broker = new PrincipalBroker(app, journal, config, (credential: {
           channel: 'gogo_telegram' | 'worker'; externalId: string;
@@ -6284,4 +6328,9 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
 export function g5PilotTelegramBindingCase(t: TestContext, conflict: 'run' | 'topic') {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false,
     undefined, undefined, undefined, undefined, undefined, conflict);
+}
+
+export function g5PilotTelegramFeedbackCase(t: TestContext, feedback: FeedbackCase) {
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false,
+    undefined, undefined, undefined, undefined, undefined, undefined, feedback);
 }

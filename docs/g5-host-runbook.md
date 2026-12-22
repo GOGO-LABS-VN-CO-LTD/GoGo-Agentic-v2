@@ -1140,8 +1140,8 @@ Suite PostgreSQL + pgvector của `integration-postgres-a` (`npm run test:it:a`)
 TG4 dùng bot V1 từ ref `telegram/bots/agent-manager/token` và binding của
 run do `g5-pilot bind-telegram` trả về. Lưu receipt cùng release đã duyệt.
 Trước khi bật TG4, chạy `commission` và `doctor` theo mục 7 với release này.
-Migration registry gồm `0093_g5_owner_recovery.sql` và kết thúc ở
-`0094_g5_pre_publish_release.sql`. Bootstrap đối chiếu lịch sử qua registry
+Migration registry gồm `0093_g5_owner_recovery.sql` và kết thúc ở migration
+mới nhất trong registry của release đã cài. Bootstrap đối chiếu lịch sử qua registry
 của release. TG4 dùng schema hiện có.
 Sau khi build, cài release vào đường dẫn vật lý dưới `/opt/gogo/releases`.
 Root sở hữu release, Node binary và các thư mục cha. Chỉ root được ghi các

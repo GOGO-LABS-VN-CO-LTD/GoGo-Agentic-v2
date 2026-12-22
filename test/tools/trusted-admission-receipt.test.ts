@@ -387,7 +387,7 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
 
   const [unit] = v2UnitShards;
   const policy = policySchema.parse({ ...f.context.policy, roster: f.context.policy.roster.map(gate =>
-    gate.slot === unit.name ? { ...gate, skipped: 50, conditionalCases: [] } : gate) });
+    gate.slot === unit.name ? { ...gate, skipped: unit.skipped + 3, conditionalCases: [] } : gate) });
   const changed = fixture('v2', policy);
   assert.equal(verifyReceipt(changed.context, changed.evidence).verifiedJobs.length, 3);
   const gate = changed.request.roster.find(entry => entry.slot === unit.name)!;

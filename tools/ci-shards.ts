@@ -16,7 +16,7 @@ export const v2UnitShards = [
     title: 'V2 unit A',
     conditionalCases: [],
     minimum: 1041,
-    skipped: 47,
+    skipped: 50,
     gate: 'Run V2 unit A',
   },
   {
@@ -25,7 +25,7 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1614,
+    minimum: 1617,
     skipped: 65,
     gate: 'Run V2 unit B',
   },

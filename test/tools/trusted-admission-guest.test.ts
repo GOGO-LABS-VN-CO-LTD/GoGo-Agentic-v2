@@ -900,9 +900,9 @@ const qemuCases = [
 ] as const;
 
 void test('GOGO-314 QEMU rejects timeouts outside the guest cap before launching', () => {
-  for (const timeout of [0, -1, 1.5, 1_080_001, NaN, Infinity]) {
+  for (const timeout of [0, -1, 1.5, 1_800_001, NaN, Infinity]) {
     assert.throws(() => captureGuestTap('/nonexistent-guest-directory', timeout), {
-      name: 'RangeError', message: /timeout must be an integer between 1 and 1080000 ms/,
+      name: 'RangeError', message: /timeout must be an integer between 1 and 1800000 ms/,
     }, `timeout ${timeout}`);
   }
 });

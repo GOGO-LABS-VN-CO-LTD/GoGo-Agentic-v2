@@ -496,6 +496,8 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const admissionSlot = 'integration-postgres-c';
   const admissionTitle = 'PostgreSQL G5 ordered pilot admission';
   const admissionFile = 'postgres-g5-admission.test.ts';
+  const telegramFile = 'telegram-host-poll.test.ts';
+  const telegramCase = '#352 Telegram host gate fences dispatch and reply';
   const ready = '#365 production dispatch and planning: ready';
   const window = '#372 G5 pilot launcher manifests bind each run to its G3 window';
   const recoverySlot = 'integration-postgres-b-recovery';
@@ -514,6 +516,8 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
     [pgSlot, pgTitle, reconcileFile, reconcileCase, reconcileFile, 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
     [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
+    [admissionSlot, admissionTitle, telegramFile, telegramCase, telegramFile, telegramCase],
+    [pgSlot, pgTitle, telegramFile, telegramCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],
     [pgSlot, pgTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],

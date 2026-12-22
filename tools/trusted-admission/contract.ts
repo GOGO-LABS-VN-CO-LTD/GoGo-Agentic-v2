@@ -136,6 +136,9 @@ const caseLabels = {
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
+    '#352 Telegram host lease and conflict stop',
+    '#352 Telegram host gate fences dispatch and reply',
+    '#352 Telegram host release pin, bot custody and log redaction',
   ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
@@ -171,7 +174,7 @@ const fileLabels = {
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
-  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts', 'temporal-pilot-planner.test.ts',

@@ -15,8 +15,8 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1035,
-    skipped: 47,
+    minimum: 1041,
+    skipped: 50,
     gate: 'Run V2 unit A',
   },
   {
@@ -25,7 +25,7 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1614,
+    minimum: 1617,
     skipped: 65,
     gate: 'Run V2 unit B',
   },
@@ -117,7 +117,12 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:c',
     title: 'PostgreSQL G5 ordered pilot admission',
-    minimum: 5,
+    minimum: 8,
+    requiredCases: [
+      '#352 Telegram host lease and conflict stop',
+      '#352 Telegram host gate fences dispatch and reply',
+      '#352 Telegram host release pin, bot custody and log redaction',
+    ],
     gate: 'Reject a skipped or empty integration run',
   },
   {

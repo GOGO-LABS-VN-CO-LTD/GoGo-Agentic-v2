@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -36,9 +36,10 @@ import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
 import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../../src/contracts/scope.ts';
 import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
+import { legacyObservation, verifyLegacyProof } from '../../src/execution/internal/legacy-publish-absence.ts';
 import { legacyAbsenceProof, legacyDeploymentReceipt, legacyReceiptBytes } from '../fixtures/g5-legacy-absence.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
-import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
+import { prePublishAbsenceDigest, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -77,7 +78,7 @@ import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
@@ -511,7 +512,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   ownerKeys: ReturnType<typeof generateKeyPairSync>,
   grantId: string, modelTrace: string,
   recordInSql: (claims: z.infer<typeof RenewRunAuthorizationSchema>) => Promise<unknown>,
-  complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
+  complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>, executorLedger: string) => Promise<void>;
     revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void>;
     prePublish?: (input: { request: z.infer<typeof ExecutionRequestSchema>; artifacts: string; manifestFile: string; requestFile: string;
       deploymentReceipt?: string; baselineReadback?: (verb: string, ...args: string[]) => Promise<unknown>;
@@ -910,7 +911,7 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     const approvals = await count('approvals');
     const plans = await count('plan_versions');
     let predecessor: z.infer<typeof ExecutionRequestSchema> | undefined;
-    let durableProof: string | undefined;
+    let acceptedProof: { path: string; observation: string; proofDigest: string } | undefined;
     let temporalRunId: string | undefined;
     const describeRun = async () => {
       const connection = await Connection.connect({ address: config.temporal.frontendAddress });
@@ -1158,9 +1159,19 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
       assert.equal(await count('scheduler_claim_successions'), 1);
       assert.equal(await count('g5_publish_absences'), 1);
       if (mode === 'd1-legacy') {
-        const { rows: [absence] } = await query('SELECT observation_digest FROM v2.g5_publish_absences WHERE (scope_id,goal_id)=($1,$2)', keys);
-        durableProof = join(dirname(ledgerPath), '.legacy-publish-absence-' + digest.parse(absence?.observation_digest) + '.json');
-        assert.deepEqual(await readFile(durableProof), await readFile(proofArgs[1]!));
+        const { rows: [absence] } = await query(`SELECT observation_digest,request_digest,attempt_id,local_intent,logical_intent
+          FROM v2.g5_publish_absences WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...keys, requestId]);
+        const observation = digest.parse(absence?.observation_digest);
+        const proofPath = join(dirname(ledgerPath), '.legacy-publish-absence-' + observation + '.json');
+        const bytes = await readFile(proofPath);
+        assert.deepEqual(bytes, await readFile(proofArgs[1]!));
+        const proof = verifyLegacyProof(bytes);
+        const ref = 'refs/heads/g5/' + canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+        assert.equal(legacyObservation(prePublishAbsenceDigest({ requestDigest: digest.parse(absence?.request_digest),
+          attemptId: digest.parse(absence?.attempt_id), verifiedStopDigest: digest.parse(stopped?.verified_stop_digest),
+          localIntent: digest.parse(absence?.local_intent), logicalIntent: digest.parse(absence?.logical_intent), target: pilotTarget, ref,
+        }), proof), observation);
+        acceptedProof = { path: proofPath, observation, proofDigest: proof.proofDigest };
       }
       assert.deepEqual((await query(`SELECT request_id,disposition FROM v2.scheduler_claims
         WHERE (scope_id,goal_id)=($1,$2) ORDER BY disposition`, keys)).rows,
@@ -1172,23 +1183,58 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     }
     assert.ok(predecessor && successor);
     const prior = predecessor;
-    await complete([...args.slice(0, 3), successor.requestId], { async beforeRun(run) {
-      if (!durableProof) return;
-      const proof = durableProof;
-      const bytes = await readFile(proof);
-      await rename(proof, proof + '.offline');
-      // The entry prints only the classified diagnostic. This code is set where the stored proof is refused.
+    await complete([...args.slice(0, 3), successor.requestId], { async beforeRun(run, executorLedger) {
+      if (!acceptedProof) return;
+      const { path: controlProof, observation, proofDigest } = acceptedProof;
+      const bytes = await readFile(controlProof);
+      const executorState = dirname(executorLedger);
+      const proofName = '.legacy-publish-absence-' + observation + '.json';
+      const proof = join(executorState, proofName);
+      assert.notEqual(capturePublishStateDigest(executorLedger), capturePublishStateDigest(ledgerPath));
+      assert.equal(sha256(bytes), proofDigest);
       const proofConflict = (error: Error & { stdout?: string; stderr?: string }) => {
         assert.equal(error.stderr?.trim().split('\n').at(-1), '{"code":"G5_PUBLISH_PROOF_CONFLICT","at":"publish.reconcile"}');
         assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_entry_failed' });
         return true;
       };
-      try {
+      const blocked = async (label: string) => {
         await assert.rejects(run(), proofConflict);
-        await writeFile(proof, Buffer.concat([bytes, Buffer.from('\n')]), { mode: 0o600 });
-        await assert.rejects(run(), proofConflict);
-        assert.equal(await count('g5_publish_effect_dispatches'), 0);
-      } finally { await rename(proof + '.offline', proof); }
+        assert.equal(await count('g5_publish_effect_dispatches'), 0, label);
+        assert.deepEqual(await readFile(controlProof), bytes);
+        t.diagnostic('#549 ' + label + ': G5_PUBLISH_PROOF_CONFLICT at publish.reconcile, zero effect dispatches');
+      };
+      await blocked('missing executor proof');
+      await writeFile(proof, Buffer.concat([bytes, Buffer.from('\n')]), { flag: 'wx', mode: 0o600 });
+      await blocked('changed raw bytes');
+      await writeFile(proof, bytes);
+      // Both rootful CI and rootless admission map this container UID away from the runner.
+      await exec(process.env.V2_DOCKER ?? 'docker', ['run', '--rm', '--pull=never', '--network=none', '--user', '0:0',
+        '--mount', 'type=bind,src=' + executorState + ',dst=/proof-state', '--entrypoint', 'chown', PGVECTOR_IMAGE,
+        '65534:65534', '/proof-state/' + proofName], { signal: t.signal });
+      const foreign = await lstat(proof);
+      assert.notEqual(foreign.uid, process.geteuid?.());
+      assert.equal(foreign.mode & 0o7777, 0o600);
+      await blocked('wrong executor proof UID');
+      await rm(proof);
+      await writeFile(proof, bytes, { flag: 'wx', mode: 0o644 });
+      await chmod(proof, 0o644);
+      await blocked('wrong executor proof mode');
+      await rm(proof);
+      await symlink(controlProof, proof);
+      await blocked('symlink to Control proof');
+      await rm(proof);
+
+      const installed = spawnSync(process.execPath,
+        ['--import', 'tsx', 'src/entry/execution.ts', 'install-legacy-proof', observation, proofDigest],
+        { env: { ...process.env, G5_LEDGER_PATH: executorLedger }, encoding: 'utf8', input: bytes, timeout: 15_000 });
+      assert.equal(installed.status, 0, installed.stderr);
+      assert.deepEqual(JSON.parse(installed.stdout), { status: 'installed', observation, proofDigest });
+      const stat = await lstat(proof);
+      assert.equal(stat.uid, process.geteuid?.());
+      assert.equal(stat.mode & 0o7777, 0o600);
+      assert.equal(stat.nlink, 1);
+      assert.deepEqual(await readFile(proof), bytes);
+      t.diagnostic(JSON.stringify({ observation, proofDigest, executorUid: stat.uid }));
     }, async verifyPublish(next, sha) {
       assert.notEqual(next.attemptId, prior.attemptId);
       assert.equal(next.leaseEpoch, prior.leaseEpoch + 1);
@@ -1709,6 +1755,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
 
     const hostRoot = await realpath(files.directory);
     const { stateRoot, tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, provisionLedger);
+    const legacyExecutorState = join(hostRoot, 'legacy-executor-state');
+    if (admission === 'd1-legacy') provisionPublishState(legacyExecutorState);
     if (provisionLedger && admission !== 'd1-legacy') provisionPublishState(stateRoot);
     const repository = join(tenantRoot, 'repository');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
@@ -2549,6 +2597,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await attemptCli('attest-import', ...args, '--in', response);
           const { proofFile } = z.object({ proofFile: z.string() }).parse(await attemptCli('attest', ...args, expiry));
           const hostEnv = await executionHost(worktree, requestFile, manifestFile, proofFile);
+          if (admission === 'd1-legacy') hostEnv.G5_LEDGER_PATH = join(legacyExecutorState, 'publish.sqlite');
           // Keep the fake daemon transport current, even when the production entry is historical.
           const driver = fileURLToPath(new URL('./fixtures/g5-preload-driver.ts', import.meta.url));
           const run = (overrides: NodeJS.ProcessEnv = {}) => exec(process.execPath, ['--import', 'tsx', '--import', driver,
@@ -2632,7 +2681,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await hooks.recoverAbsence(recover);
             return;
           }
-          await hooks?.beforeRun?.(run);
+          await hooks?.beforeRun?.(run, hostEnv.G5_LEDGER_PATH);
           const barrier = join(hostRoot, 'publish-conflict-barrier');
           const remoteLog = join(hostRoot, 'publish-conflict.jsonl');
           const pending = finding === 'A-03'
@@ -2708,6 +2757,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.ok(request.write);
             assert.equal(git('show', '-s', '--format=%P', sha).trim(), request.write.baseSha);
             assert.equal(execFileSync('git', ['-C', worktree, 'show', sha + ':' + request.write.file], { encoding: 'utf8' }), runId + '\n');
+            // Hand the closed successor ledger back to Control for reconciliation.
+            if (admission === 'd1-legacy') await copyFile(hostEnv.G5_LEDGER_PATH, attempt.ledgerPath);
             assert.partialDeepStrictEqual(await recover(), { attemptId: request.attemptId, published: { number: 7, sha } });
             await hooks.verifyPublish(request, sha);
             return;

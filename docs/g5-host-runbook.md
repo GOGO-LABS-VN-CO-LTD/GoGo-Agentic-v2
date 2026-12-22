@@ -785,6 +785,33 @@ với mode `0600`. Chứng từ phải chứa `releaseSha`, `environmentId`, `po
 trong config Control đã xác minh độc lập. Owner ký `deploymentDigest` bằng cùng digest.
 Nếu mất chứng từ gốc hoặc pin độc lập, giữ claim ở `reconcile_required`.
 
+Trước khi gọi `resume-claim --legacy-proof`, dưới UID `gogo-runtime`, lưu
+SHA-256 của file truyền qua `--legacy-proof` làm `PROOF_SHA256`. Sau khi lệnh
+trả `status: resumed` và `admitted: true`,
+Control đọc `v2.g5_publish_absences.observation_digest` theo đúng scope, Goal,
+plan, task và predecessor request ID của succession đã admit. Dùng giá trị đó
+làm `OBSERVATION`. Dưới UID `gogo-runtime`, lấy file Control đã persist tại
+`dirname(dispatch.attempt.ledgerPath)/.legacy-publish-absence-<OBSERVATION>.json`
+trong `receipt-<RUN>`. Đối chiếu kết quả `shasum -a 256 "$CONTROL_PROOF_FILE"`
+với `PROOF_SHA256` đã lưu. Chuyển digest và observation qua handoff đã xác
+minh. Chuyển nguyên bytes sang file handoff riêng mode 0600 mà `gogo-exec` đọc
+được.
+
+Trước khi chạy successor, vào checkout đã duyệt dưới `gogo-exec` (UID 502),
+đặt `G5_LEDGER_PATH` tới `publish.sqlite` trong executor state dir ở mục 5,
+rồi chạy:
+
+```sh
+npm run execution:start -- install-legacy-proof "$OBSERVATION" "$PROOF_SHA256" < "$LEGACY_PROOF_HANDOFF"
+```
+
+Verb đọc bytes từ stdin, kiểm chữ ký và digest, rồi tạo file
+`dirname(G5_LEDGER_PATH)/.legacy-publish-absence-<OBSERVATION>.json` mode 0600
+dưới UID executor. Lệnh chỉ trả `installed` sau khi đối chiếu bytes tại đích.
+Chạy lại với cùng bytes được phép. File đích khác bytes cần operator điều tra
+trước khi chạy successor. Khi publish, executor đối chiếu bytes với observation
+trong PostgreSQL. Control giữ bản đã persist để đối chiếu snapshot gốc.
+
 ### Nâng cấp 0055 → 0056
 
 Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**

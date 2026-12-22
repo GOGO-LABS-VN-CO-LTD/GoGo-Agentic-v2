@@ -23,6 +23,8 @@ import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 import { publishQuarantined } from './publish-quarantine.ts';
+import { publishProofConflict } from './entry-diagnostic.ts';
+import { readLegacyObservation } from './legacy-publish-absence.ts';
 import { withPublishLedgerWrite } from './publish-ledger-lifecycle.ts';
 
 export type PublishTarget = Readonly<{ repositoryId: number; installationId: number; owner: string; repo: string }>;
@@ -163,7 +165,7 @@ export class SandboxPublisher {
     leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     cancellation?: ReturnType<typeof attemptCancellation>;
-    logical?: { runId: string; request: ExecutionRequest; approvedInputDigest: string; approvalPolicyVersion: string };
+    logical?: { runId: string; request: ExecutionRequest; approvedInputDigest: string; approvalPolicyVersion: string; deployment?: { environmentId: string; policyDigest: string } };
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean; diagnostic?: BuilderDiagnostic };
   }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
@@ -195,7 +197,8 @@ export class SandboxPublisher {
     const historical = this.#read(key);
     const carried = logical && (await runSql(sql => sql.query(`SELECT s.successor_lease_epoch,a.attempt_id,a.local_intent,
         COALESCE(p.logical_intent,a.logical_intent) AS logical_intent,p.head_sha,p.action_id,
-        a.observation_digest,c.request_digest,c.verified_stop_digest
+        a.observation_digest,c.request_digest,c.verified_stop_digest,c.lease_epoch AS predecessor_lease_epoch,
+        s.predecessor_request_id,s.checkpoint_digest,s.generation,s.logical_run_id
       FROM v2.scheduler_claim_successions s LEFT JOIN v2.g5_publish_absences a
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id)
       LEFT JOIN v2.scheduler_claims c
@@ -215,15 +218,30 @@ export class SandboxPublisher {
         const predecessorDelivery = this.#read(publishDeliveryKey(key, String(carried.attempt_id)));
         const predecessor = predecessorDelivery ?? historical;
         if (predecessorDelivery && historical) throw new Error('publish_key_conflict');
-        if (predecessor) {
-          if (predecessor.value.intent !== carried.local_intent || predecessor.pushDispatched
+        const proof = z.object({ request_digest: digest, attempt_id: digest, verified_stop_digest: digest,
+          local_intent: digest, logical_intent: digest, observation_digest: digest }).safeParse(carried).data;
+        if (!proof) throw new Error('publish_key_conflict');
+        const { request_digest: requestDigest, attempt_id: predecessorAttempt, verified_stop_digest: verifiedStopDigest,
+          local_intent: localIntent, logical_intent: carriedIntent, observation_digest: observation } = proof;
+        const absence = prePublishAbsenceDigest({ requestDigest, attemptId: predecessorAttempt,
+          verifiedStopDigest, localIntent, logicalIntent: carriedIntent, target, ref });
+        const preparedAbsence = canonicalDigest({ intent: localIntent, requestDigest, target, ref, observation: 'absent' });
+        if (observation === preparedAbsence) {
+          if (!predecessor || predecessor.value.intent !== localIntent || predecessor.pushDispatched
               || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+        } else if (observation === absence) {
+          if (predecessor) throw new Error('publish_key_conflict');
         } else {
-          const proof = z.object({ request_digest: digest, attempt_id: digest, verified_stop_digest: digest,
-            local_intent: digest, logical_intent: digest }).safeParse(carried).data;
-          if (!proof || carried.observation_digest !== prePublishAbsenceDigest({ requestDigest: proof.request_digest,
-            attemptId: proof.attempt_id, verifiedStopDigest: proof.verified_stop_digest, localIntent: proof.local_intent,
-            logicalIntent: proof.logical_intent, target, ref })) throw new Error('publish_key_conflict');
+          try {
+            const { claims } = readLegacyObservation(this.ledgerPath, observation, absence);
+            const deployment = logical.deployment;
+            if (predecessor || claims.environmentId !== deployment?.environmentId || claims.policyDigest !== deployment.policyDigest
+                || claims.goalId !== path.goalId || claims.logicalRunId !== logical.runId || claims.logicalRunId !== carried.logical_run_id
+                || claims.predecessorRequestId !== carried.predecessor_request_id || claims.requestDigest !== requestDigest
+                || claims.attemptId !== predecessorAttempt || claims.verifiedStopDigest !== verifiedStopDigest
+                || claims.checkpointDigest !== carried.checkpoint_digest || String(claims.generation) !== String(carried.generation)
+                || Number(carried.predecessor_lease_epoch) + 1 !== binding.leaseEpoch) throw new Error('legacy_publish_binding');
+          } catch (cause) { throw publishProofConflict(cause); }
         }
       }
     }

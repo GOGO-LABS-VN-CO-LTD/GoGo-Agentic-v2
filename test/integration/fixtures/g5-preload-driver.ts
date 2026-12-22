@@ -102,17 +102,29 @@ const ledgerPath = process.env.G5_LEDGER_PATH;
 if (ledgerPath && runner.uid !== operator.uid) {
   const record = join(dirname(ledgerPath), '.publish-ledger.json');
   const temporaryPrefix = join(dirname(ledgerPath), '.publish-ledger-');
+  // The parent also stores the legacy Owner proof as the runner. Its custody check reads the open descriptor.
+  const proofPrefix = join(dirname(ledgerPath), '.legacy-publish-absence-');
   const descriptors = new Set<number>();
-  const { openSync, closeSync, readFileSync, writeFileSync } = fs;
+  const proofs = new Set<number>();
+  const { openSync, closeSync, fstatSync, readFileSync, writeFileSync } = fs;
   fs.openSync = (path, flags, mode) => {
     const fd = openSync(path, flags, mode);
     if (path === record || typeof path === 'string' && path.startsWith(temporaryPrefix)) descriptors.add(fd);
+    if (typeof path === 'string' && path.startsWith(proofPrefix)) proofs.add(fd);
     return fd;
   };
   fs.closeSync = fd => {
     descriptors.delete(fd);
+    proofs.delete(fd);
     closeSync(fd);
   };
+  fs.fstatSync = ((fd: number, options?: fs.StatOptions) => {
+    const stat = fstatSync(fd, options);
+    if (proofs.has(fd) && Number(stat.uid) === runner.uid) {
+      Object.assign(stat, { uid: typeof stat.uid === 'bigint' ? BigInt(operator.uid) : operator.uid });
+    }
+    return stat;
+  }) as typeof fs.fstatSync;
   function translateUid(json: string) {
     const body = JSON.parse(json) as { uid: number };
     if (body.uid === runner.uid) return JSON.stringify({ ...body, uid: operator.uid });

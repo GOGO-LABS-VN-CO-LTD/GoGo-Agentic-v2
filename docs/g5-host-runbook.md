@@ -775,6 +775,16 @@ gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
+### Resume claim bị từ chối trước #503
+
+Chỉ dùng `resume-claim --legacy-proof` khi có chứng từ triển khai gốc lúc claim
+của predecessor trên `ff4a29b52622e20a7dbb7e8d9e02270abd495824`. Operator giữ
+nguyên bytes JSON của chứng từ trong `custody.directory/legacy-deployment-<full-attempt-id>.json`
+với mode `0600`. Chứng từ phải chứa `releaseSha`, `environmentId`, `policyDigest`,
+`attemptId` và `requestDigest`. Pin SHA-256 của bytes gốc vào `legacyDeploymentReceiptDigest`
+trong config Control đã xác minh độc lập. Owner ký `deploymentDigest` bằng cùng digest.
+Nếu mất chứng từ gốc hoặc pin độc lập, giữ claim ở `reconcile_required`.
+
 ### Nâng cấp 0055 → 0056
 
 Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**

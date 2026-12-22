@@ -6,10 +6,10 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import { digest } from '../../src/contracts/scope.ts';
 import { GrantSchema, type Grant } from '../../src/contracts/expansion.ts';
 import { rolePolicyDigest } from '../../src/contracts/policy.ts';
-import { builderUsageResource, createExecutionBinding } from '../../src/execution/adapter.ts';
+import { builderUsageResource, createExecutionBinding, executionEntryDiagnostic } from '../../src/execution/adapter.ts';
 import { SandboxPublisher, publishDeliveryKey, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { capturePublishStateDigest, provisionPublishState, verifyPublishLedger, withPublishLedgerWrite } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
-import { SavedWorkStore } from '../../src/execution/internal/saved-work.ts';
+import { SavedWorkStore, diffDenialFile } from '../../src/execution/internal/saved-work.ts';
 import { ProcessLifecycle } from '../../src/execution/internal/process-lifecycle.ts';
 import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { PrincipalBroker } from '../../src/persistence/principal-broker.ts';
@@ -56,6 +56,7 @@ import { assertBusyCriticRetries, closeRecoveryFaultEnv, launchPilotWrapper, pil
   waitForCloseRecoveryAdmission } from '../integration/g5-pilot-dispatch.ts';
 import { ownerContext, workerContext } from '../integration/temporal-fixture.ts';
 import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { legacyAbsenceProof, legacyReceiptBytes } from '../fixtures/g5-legacy-absence.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
@@ -1131,6 +1132,7 @@ for (const [scenario, title] of [
   ['legacy-prepare', '#384 F-03 baseline prepare gets trusted stop proof'],
   ['conflict', '#384 F-04 pre-delivery ref conflict stays quarantined'],
   ['worker-conflict', '#384 F-04 worker retry sees a conflicting ref before deletion and CLI reconciliation'],
+  ['legacy-pre-publish', '#544 resume-claim accepts an Owner proof for a legacy pre-publish denial'],
   ['pre-publish', '#538 resume-claim reconciles a stopped empty diff before granting one successor'],
   ['absent', '#384 reconcile CLI proves absence after SQLite prepare without a PG delivery'],
   ['discarded', '#384 reconcile CLI uses the preserved binding of a discarded SQLite prepare'],
@@ -1140,15 +1142,19 @@ for (const [scenario, title] of [
     const absent = ['absent', 'discarded', 'legacy-prepare', 'conflict', 'worker-conflict'].includes(scenario);
     const successor = scenario === 'expired-push' || scenario === 'released-push';
     const pending = scenario === 'push' || successor;
+    const legacyDenial = scenario === 'legacy-pre-publish';
+    const prePublish = legacyDenial || scenario === 'pre-publish';
     const stateRoot = join(root, 'd1-executor-state');
-    const attemptSettings = scenario === 'pre-publish'
+    const attemptSettings = prePublish
       ? { ...attempt, inventoryRoot: join(stateRoot, 'inventory'), ledgerPath: join(stateRoot, 'publish.sqlite') }
       : attempt;
-    if (scenario === 'pre-publish') {
-      provisionPublishState(stateRoot);
+    if (prePublish) {
+      if (legacyDenial) mkdirSync(stateRoot, { mode: 0o700 });
+      else provisionPublishState(stateRoot);
       t.after(() => rmSync(stateRoot, { recursive: true, force: true }));
     }
-    const pilot = fixture(t, 'ordered', undefined, undefined, attemptSettings);
+    const owner = generateKeyPairSync('ed25519');
+    const pilot = fixture(t, 'ordered', undefined, legacyDenial ? owner.publicKey : undefined, attemptSettings);
     await pilot.claim();
     const { manifestFile } = await pilot.attempt('export') as { manifestFile: string };
     const manifestBytes = readFileSync(manifestFile, 'utf8');
@@ -1208,8 +1214,8 @@ for (const [scenario, title] of [
     const intent = canonicalDigest({ write, target: pilotTarget, binding, attemptId });
     const publishKey = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: write.key });
     const published = { status: 'published', number: 1, url: 'https://example.invalid/pull/1', sha };
-    if (scenario === 'pre-publish') {
-      await prepareD1RecoveryLedger(attemptSettings.ledgerPath, 'd1-missing-ledger');
+    if (prePublish) {
+      if (!legacyDenial) await prepareD1RecoveryLedger(attemptSettings.ledgerPath, 'd1-missing-ledger');
       const artifacts = join(stateRoot, 'artifacts');
       mkdirSync(artifacts, { mode: 0o700 });
       t.after(() => rmSync(artifacts, { recursive: true, force: true }));
@@ -1222,21 +1228,37 @@ for (const [scenario, title] of [
       const saved = pilot.persistResumeCheckpoint();
       let observations = 0;
       let observation: unknown;
+      const logicalRunId = 'goal-' + workflowKey(config.environmentId, request.path);
+      const proofRow = () => ({ attempt_id: attemptId, local_intent: intent, request_digest: canonicalDigest(request),
+        verified_stop_digest: verifiedStop, observation_digest: observation,
+        logical_intent: publishIntentDigest(write, pilotTarget, request.planDigest, sandboxPublishArguments(write, pilotTarget.repositoryId)) });
       let stoppedForSuccessor = false;
       let quarantines = 0;
+      const effectTables = ['action_intents', 'delivery_attempts', 'effect_receipts', 'g5_publish_dispatches',
+        'g5_publish_effect_deliveries', 'g5_publish_effect_dispatches', 'g5_publish_quarantines'];
+      const effects = new DatabaseSync(':memory:');
+      t.after(() => effects.close());
+      effects.exec("ATTACH ':memory:' AS v2");
+      for (const table of effectTables) effects.exec(`CREATE TABLE v2.${table} (scope_id, goal_id, task_id, action_id)`);
       pilot.remoteState('absent');
       const originalQuery = pilot.sql.query.bind(pilot.sql);
       t.mock.method(pilot.sql, 'query', (statement: string, parameters?: unknown[]) => {
         if (statement.includes('UNION SELECT 1 FROM v2.g5_publish_pull_successors')) {
           return Promise.resolve({ rows: observations ? [{}] : [], rowCount: Number(observations > 0) });
         }
+        if (statement.includes('SELECT a.observation_digest')) {
+          return Promise.resolve({ rows: observations ? [proofRow()] : [], rowCount: Number(observations > 0) });
+        }
         return originalQuery(statement, parameters);
       });
       const controlSql: Sql = {
         query(statement, parameters) {
           const answer = (rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
-          if (statement.includes('FROM v2.action_intents')) return answer([{ absent: true }]);
-          if (statement.includes('FROM v2.goal_heads')) return answer([{}]);
+          if (statement.startsWith('SELECT NOT (')) {
+            const bindings = Object.fromEntries((parameters ?? []).map((value, index) => ['$' + (index + 1), String(value)]));
+            return answer([{ absent: effects.prepare(statement).get(bindings)?.absent === 1 }]);
+          }
+          if (statement.includes('FROM v2.goal_heads')) return answer([{ recovery_generation: 0 }]);
           if (statement.includes('FROM v2.scheduler_claims')) return answer([{
             disposition: stoppedForSuccessor ? 'stopped_for_successor' : 'leased', verified_stop_digest: verifiedStop,
           }]);
@@ -1259,19 +1281,83 @@ for (const [scenario, title] of [
       };
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, options: { purpose: string }, work: (sql: Sql) => Promise<unknown>) =>
         work(options.purpose === 'dispatch' ? pilot.sql : controlSql));
-      const provenance = join(stateRoot, '.publish-ledger.json');
-      await fs.rename(provenance, provenance + '.offline');
-      try {
-        assert.deepEqual(await pilot.resume(saved), { status: 'reconcile_required' });
+      if (legacyDenial) {
+        await assert.rejects(pilot.attemptFor(requestId, 'reconcile'), blocked('publish_absence_unproven'));
+        const before = await pilot.resume(saved);
         assert.equal(observations, 0);
-      } finally { await fs.rename(provenance + '.offline', provenance); }
+        t.diagnostic('Unassisted resume: ' + JSON.stringify(before) + ', zero absence observations');
+        assert.deepEqual(before, { status: 'reconcile_required' });
+        const proofFile = join(stateRoot, 'owner-proof.json');
+        const proofInput = {
+          environmentId: config.environmentId, policyDigest: rolePolicyDigest(config.rolePolicy),
+          logicalRunId, checkpointDigest: saved,
+          generation: 0, verifiedStopDigest: verifiedStop, stateDigest: digest.parse(capturePublishStateDigest(attemptSettings.ledgerPath)),
+          inventory: JSON.parse(readFileSync(record, 'utf8')) as unknown,
+          denial: JSON.parse(readFileSync(join(artifacts, diffDenialFile(binding, attemptId)), 'utf8')) as unknown,
+        };
+        const resume = (proof: unknown) => {
+          writeFileSync(proofFile, JSON.stringify(proof), { mode: 0o600 });
+          return pilot.attemptFor(requestId, 'resume-claim', saved, '0', 'resume-command', '--legacy-proof', proofFile);
+        };
+        for (const proof of [legacyAbsenceProof(manifest, proofInput, generateKeyPairSync('ed25519')),
+          ...[{ releaseSha: 'a'.repeat(40) }, { attemptId: canonicalDigest('different attempt') }, { generation: 1 }]
+            .map(overrides => legacyAbsenceProof(manifest, proofInput, owner, overrides))]) {
+          assert.deepEqual(await resume(proof), { status: 'reconcile_required' });
+          assert.equal(observations, 0);
+        }
+        const proof = legacyAbsenceProof(manifest, proofInput, owner);
+        const receipt = join(config.custody.directory, 'legacy-deployment-' + attemptId + '.json');
+        const bytes = legacyReceiptBytes(proof.deployment);
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'missing original deployment receipt');
+        assert.equal(observations, 0);
+        writeFileSync(receipt, bytes, { mode: 0o600 });
+        t.after(() => rmSync(receipt, { force: true }));
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'missing independent pin');
+        pilot.pinLegacyDeploymentReceipt(proof.claims.deploymentDigest);
+        writeFileSync(receipt, Buffer.concat([bytes, Buffer.from('\n')]));
+        assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, 'replacement receipt bytes');
+        assert.equal(observations, 0);
+        const otherReceipt = legacyReceiptBytes({ ...proof.deployment, requestDigest: canonicalDigest('another request') });
+        const otherPin = sha256(otherReceipt);
+        writeFileSync(receipt, otherReceipt);
+        pilot.pinLegacyDeploymentReceipt(otherPin);
+        assert.deepEqual(await resume(legacyAbsenceProof(manifest, proofInput, owner, { deploymentDigest: otherPin })),
+          { status: 'reconcile_required' }, 'pinned receipt of another request');
+        assert.equal(observations, 0);
+        writeFileSync(receipt, bytes);
+        pilot.pinLegacyDeploymentReceipt(sha256(bytes));
+        for (const table of effectTables) {
+          effects.prepare(`INSERT INTO v2.${table} VALUES (?, ?, ?, ?)`)
+            .run(scopeKey(request.path.scope), request.path.goalId, request.path.taskId, publishKey);
+          try {
+            assert.deepEqual(await resume(proof), { status: 'reconcile_required' }, table);
+            assert.equal(observations, 0, table);
+          } finally { effects.exec(`DELETE FROM v2.${table}`); }
+        }
+        for (const name of ['publish.sqlite-wal', '.publish-ledger.lock']) {
+          const sidecar = join(stateRoot, name);
+          await fs.symlink(proofFile, sidecar);
+          try {
+            assert.deepEqual(await resume(proof), { status: 'reconcile_required' });
+            assert.equal(observations, 0);
+          } finally { await fs.unlink(sidecar); }
+        }
+        assert.partialDeepStrictEqual(await resume(proof), { status: 'resumed', leaseEpoch: 2, admitted: true });
+      }
+      const provenance = join(stateRoot, '.publish-ledger.json');
+      if (!legacyDenial) {
+        await fs.rename(provenance, provenance + '.offline');
+        try {
+          assert.deepEqual(await pilot.resume(saved), { status: 'reconcile_required' });
+          assert.equal(observations, 0);
+        } finally { await fs.rename(provenance + '.offline', provenance); }
+      }
       const result = await pilot.resume(saved);
       assert.partialDeepStrictEqual(result, { status: 'resumed', resumeFrom: 'claim_successor', predecessorRequestId: requestId,
         checkpointDigest: saved, leaseEpoch: 2, admitted: true });
       assert.deepEqual(await pilot.resume(saved), result);
       assert.equal(observations, 1);
 
-      const logicalIntent = publishIntentDigest(write, pilotTarget, request.planDigest, sandboxPublishArguments(write, pilotTarget.repositoryId));
       const publisher = new SandboxPublisher(attemptSettings.ledgerPath, () => assert.fail('no remote effect before a successor stops'));
       const successorId = admittedSuccessorSchema.parse(result).requestId;
       const nextBinding = { ...binding, leaseEpoch: 2 };
@@ -1279,12 +1365,12 @@ for (const [scenario, title] of [
         write, target: pilotTarget, binding: nextBinding, attemptId: canonicalDigest(successorId),
         logical: { request: ExecutionRequestSchema.parse({ ...request, claimRequestId: successorId, leaseEpoch: 2 }),
           approvedInputDigest: sandboxPublishArguments(write, pilotTarget.repositoryId), approvalPolicyVersion: config.rolePolicy.policyId,
-          runId: dispatch.runId },
+          runId: logicalRunId, deployment: { environmentId: config.environmentId, policyDigest: rolePolicyDigest(config.rolePolicy) } },
         store, runSql: work => work({ query(statement) {
           if (statement.includes("to_regclass('v2.g5_logical_publish_effects')")) return Promise.resolve({ rows: [{ ready: true }], rowCount: 1 });
           assert.match(statement, /FROM v2.scheduler_claim_successions/u);
-          return Promise.resolve({ rows: [{ successor_lease_epoch: 2, attempt_id: attemptId, local_intent: intent,
-            logical_intent: logicalIntent, request_digest: canonicalDigest(request), verified_stop_digest: verifiedStop,
+          return Promise.resolve({ rows: [{ ...proofRow(), successor_lease_epoch: 2, predecessor_lease_epoch: 1,
+            predecessor_request_id: requestId, checkpoint_digest: saved, generation: 0, logical_run_id: logicalRunId,
             observation_digest: observationDigest }], rowCount: 1 });
         } }), assertApproval: () => assert.fail('unexpected approval'),
         leases: { withMutation: () => assert.fail('unexpected mutation'), recordStop: () => assert.fail('unexpected release') },
@@ -1292,8 +1378,27 @@ for (const [scenario, title] of [
       // A prepared absence uses the old digest and cannot authorize a missing ledger row.
       const preparedAbsence = canonicalDigest({ intent, requestDigest: canonicalDigest(request), target: pilotTarget,
         ref: 'refs/heads/g5/' + publishKey, observation: 'absent' });
-      await assert.rejects(publish(preparedAbsence), /publish_key_conflict/u);
+      await assert.rejects(publish(preparedAbsence), (error: Error) => {
+        assert.match(error.message, /publish_key_conflict/u);
+        assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_UNCLASSIFIED', at: 'execution.submit' });
+        return true;
+      });
       assert.equal(await publish(observation), undefined);
+
+      if (legacyDenial) {
+        const durableProof = join(stateRoot, '.legacy-publish-absence-' + digest.parse(observation) + '.json');
+        const proofConflict = (error: Error) => {
+          assert.match(error.message, /publish_key_conflict/u);
+          assert.deepEqual(executionEntryDiagnostic(error, 'execution.submit'), { code: 'G5_PUBLISH_PROOF_CONFLICT', at: 'publish.reconcile' });
+          return true;
+        };
+        await fs.rename(durableProof, durableProof + '.offline');
+        await assert.rejects(publish(observation), proofConflict);
+        await fs.rename(durableProof + '.offline', durableProof);
+        await fs.appendFile(durableProof, '\n');
+        await assert.rejects(publish(observation), proofConflict);
+        return;
+      }
 
       stoppedForSuccessor = true;
       const replay = (refSha: string | null) => reconcilePublishAbsence({ attempt: attemptSettings }, manifest, pilotTarget,
@@ -1364,7 +1469,7 @@ for (const [scenario, title] of [
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _options: unknown, work: (sql: Sql) => Promise<unknown>) => work({
         query(statement: string, parameters?: unknown[]) {
           const answer = (rows: Record<string, unknown>[]) => Promise.resolve({ rows, rowCount: rows.length });
-          if (statement.includes('FROM v2.goal_heads')) return answer([{}]);
+          if (statement.includes('FROM v2.goal_heads')) return answer([{ recovery_generation: 0 }]);
           if (statement.includes('FROM v2.scheduler_claims')) return answer([{ disposition: 'leased', verified_stop_digest: intent }]);
           if (statement.includes('FROM v2.leases')) return answer([{ state: leaseState, expired }]);
           if (statement.includes('FROM v2.g5_publish_quarantines')) return answer(quarantined ? [{}] : []);

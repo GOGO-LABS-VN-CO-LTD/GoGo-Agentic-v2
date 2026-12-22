@@ -27,6 +27,10 @@ void test('PostgreSQL G5 recovery', async t => {
       const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
       await g5PilotAdmissionCase(child, 'same-deployment-reissue');
     });
+  await t.test('#544 G5 resumes a pre-#503 denial with Owner proof', { skip: !optedIn, timeout: 480_000 }, async child => {
+    const { g5PilotAdmissionCase } = await import('./g5-pilot-dispatch.ts');
+    await g5PilotAdmissionCase(child, 'd1-legacy');
+  });
   await t.test('#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     { skip: !optedIn, timeout: 240_000 }, async child => {
       const { g5EntryDiagnosticCase } = await import('./g5-entry.ts');

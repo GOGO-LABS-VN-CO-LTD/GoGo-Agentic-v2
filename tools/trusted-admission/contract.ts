@@ -123,6 +123,7 @@ const caseLabels = {
     '#499 Owner releases pre-publish denials with zero publication effects',
     '#538 G5 resumes the same run after pre-publish denial',
     '#545 G5 reissues expired caller grants without a deployment transition',
+    '#544 G5 resumes a pre-#503 denial with Owner proof',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',

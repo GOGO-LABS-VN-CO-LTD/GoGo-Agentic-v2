@@ -27,6 +27,12 @@ const botOrigin = updateEnvelope.extend({
   callback_query: senderEnvelope.optional(),
   message: senderEnvelope.optional(),
 });
+// #356: a direct, non-command Topic reply to a message this bot sent. Only a prompt the bot recorded for this sender
+// gives it meaning; any other reply (including to the Topic's own service message) names no prompt.
+const promptReply = z.object({ message: directFeedbackMessage.extend({
+  text: z.string().trim().min(1).max(4096).refine(value => !value.startsWith('/')),
+  reply_to_message: z.object({ message_id: z.int().positive().max(Number.MAX_SAFE_INTEGER), from: sender }),
+}) });
 const update = z.union([
   z.object({ update_id: updateId, callback_query: z.object({
     from: sender, message: topic, data: z.string().min(1).max(64),
@@ -82,6 +88,12 @@ export class TelegramReplay {
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
     if (this.source.commands && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
+    const reply = poll && !addressed && this.reviews.telegramDecisions.includes('request_changes')
+      ? promptReply.safeParse(envelope).data?.message : undefined;
+    if (reply && String(reply.reply_to_message.from.id) === this.source.botId && reply.reply_to_message.from.is_bot) {
+      return this.#promptReply(envelope, { from, message, updateId },
+        { replyTo: reply.reply_to_message.message_id, text: reply.text }, poll);
+    }
     const subtype = command === 'goal-question' ? 'question' : command === 'goal-suggest-change' ? 'change_suggestion' : undefined;
     let feedback: ReviewFeedback | undefined;
     if (subtype && poll) {
@@ -151,5 +163,18 @@ export class TelegramReplay {
     const input = callbackData === null ? { command: '/goal-review' } : { callbackData };
     const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId }) };
     return telegramReviewReplay(this.reviews, gateway, envelope, binding.binding && poll ? { ...poll, binding: binding.binding } : poll);
+  }
+
+  async #promptReply(envelope: unknown, update: { from: z.infer<typeof sender>; message: z.infer<typeof topic>; updateId: number },
+    input: { replyTo: number; text: string }, poll: TelegramPollUpdate | undefined) {
+    if (!poll) return deny('unsupported_telegram_replay_command');
+    const address = TelegramAddressSchema.safeParse({ botId: this.source.botId, userId: String(update.from.id),
+      chatId: String(update.message.chat.id), topicId: String(update.message.message_thread_id) });
+    if (!address.success) return { ignored: 'rejected' } as const;
+    const binding = await this.source.resolve(address.data);
+    if (!binding?.binding || !binding.context.telegram
+        || canonicalDigest(binding.context.telegram) !== canonicalDigest(address.data)) return { ignored: 'rejected' } as const;
+    const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId: update.updateId }) };
+    return telegramReviewReplay(this.reviews, gateway, envelope, { ...poll, binding: binding.binding, replyTo: input.replyTo });
   }
 }

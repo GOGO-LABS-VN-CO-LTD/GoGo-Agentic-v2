@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { TELEGRAM_RESPOND_OPERATION } from '../contracts/policy.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, ProductSchema, sameScope } from '../contracts/scope.ts';
@@ -11,13 +12,14 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy
 import { PrincipalBindingMissing } from '../persistence/principal-broker.ts';
 import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import { TELEGRAM_DECISION_KINDS } from '../persistence/telegram-callback.ts';
 import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
-import { drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
+import { callbackCardButtonKinds, drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -94,7 +96,13 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       const event = await commands.executeTelegramReview(owner, command, poll, deployment.environmentId);
       return { event, delivery: 'pending' };
     },
-  }, policy, authority);
+  }, policy, authority, {
+    // #356: only a deployment pinned to the Telegram callback registry decides more than Approve from a button.
+    // The host pilot still drops every callback before dispatch (pilotRejects) until its grants are wired.
+    // Request changes needs a report route: without one the ForceReply prompt could never be sent.
+    decisions: host || !principals.registry.some(row => row.operationId === TELEGRAM_RESPOND_OPERATION) ? ['approve']
+      : TELEGRAM_DECISION_KINDS.filter(kind => kind !== 'request_changes' || config.reportOwner !== undefined),
+  });
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
     ...(host && { commands: ['goal-status'], authorizeCatalog: (context: TenantContext, path: GoalPath) =>
@@ -139,7 +147,8 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       throw error;
     });
     for (const { eventId, card, keyboard } of cards) {
-      await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard));
+      await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard,
+        reviews.telegramDecisions.includes('run') ? callbackCardButtonKinds : undefined));
     }
     return drainTelegramOutbox(outbox, transport, reportAddress, async () => { await host?.gate(); });
   }
@@ -204,6 +213,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         await lane.discard(update, 'reply');
         dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
+      } else if ('prompt' in result) {
+        // The ForceReply prompt was queued with the receipt; relay() below sends it.
+        dispositions.push({ updateId, disposition: 'command', eventId: result.prompt.receiptId });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }

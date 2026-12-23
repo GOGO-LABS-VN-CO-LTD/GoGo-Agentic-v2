@@ -1119,6 +1119,26 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
+  await t.test('G4 #356 Telegram decision buttons through telegram once', async suite => {
+    const { telegramCallbackCases } = await import('./telegram-callback.ts');
+    for (const scenario of ['approve', 'reject', 'changes', 'run', 'negatives'] as const) {
+      await suite.test(scenario, async cases => {
+        const name = 'v2_telegram_callback_' + scenario;
+        const { db, caseJournal } = await telegramDatabase(cases, name);
+        cases.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
+        const fixture = await reviewFixture('g4-callback-' + scenario, [], plan.tasks, db, caseJournal);
+        await telegramCallbackCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+          project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
+          async replan(revision) {
+            const digest = planDigest(fixture.candidate);
+            await recordReplan(fixture, { kind: 'owner_constraint', path: fixture.candidate.path, planDigest: digest,
+              source: { evidenceId: 'callback-replan', revision: 1, digest }, taskIds: [] }, revision, fixture.cli);
+            await fixture.successor(null, revision + 1);
+          } });
+      });
+    }
+  });
+
   await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
     const name = 'v2_telegram_long_poll';
     const { db, caseJournal, directory, journalKey } = await telegramDatabase(suite, name);

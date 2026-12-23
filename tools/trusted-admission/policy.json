@@ -17,7 +17,7 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1625,
+      "minimum": 1630,
       "skipped": 65,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",

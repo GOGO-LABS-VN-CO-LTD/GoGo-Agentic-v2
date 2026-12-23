@@ -4,7 +4,9 @@ import { canonicalDigest, planDigest } from './digests.ts';
 import { ApprovalSchema } from './domain.ts';
 import { GrantRefSchema, matchesApprovalResource, ResourceSchema, sameResource } from './expansion.ts';
 import type { Resource } from './expansion.ts';
-import { checkApprovalGrant, GrantAuthoritySchema, requireContext, requireGrant, VerifiedSessionSchema } from './identity.ts';
+import {
+  checkApprovalGrant, GrantAuthoritySchema, requireContext, requireGrant, TelegramAddressSchema, VerifiedSessionSchema,
+} from './identity.ts';
 import type { TenantContext } from './identity.ts';
 import { OwnerControlSchema, WorkerControlSchema } from './lifecycle.ts';
 import {
@@ -21,7 +23,8 @@ const resourceKind = z.enum([...ResourceSchema.options[1].shape.kind.options, Re
 export const OperationSchema = z.strictObject({
   version, operationId: id, channels: z.array(channel), roles: z.array(role), resourceKinds: z.array(resourceKind),
   action: id, purposes: z.array(id), privilege,
-  approvalClass: z.enum(['none', 'read_only', 'owner_signature', 'scope_owner_signature', 'consumes_owner_approval']),
+  approvalClass: z.enum(['none', 'read_only', 'owner_signature', 'scope_owner_signature', 'consumes_owner_approval',
+    'telegram_owner_callback']),
   grantSubject: z.enum(['caller', 'approval_owner', 'none']), order: z.enum(['none', 'workflow']), sharedRead: z.boolean(),
 });
 export type Operation = z.infer<typeof OperationSchema>;
@@ -131,18 +134,44 @@ export const OPERATION_REGISTRY = Object.freeze([
   telegram('goal-run', 'run', 'sign'),
 ]);
 
-export type OperationId = typeof OPERATION_REGISTRY[number]['operationId'];
+// Issues #12/#356 (decision 2026-12-22): the Owner decides a whole plan with a Telegram button. Only these four
+// commands, and one Telegram-only write that fronts `respond_owner_review`, drop the `owner_signature` class. Their
+// class requires the Goal Owner plus server-read evidence of the active binding and poll update (`telegramCallback`).
+export const TELEGRAM_CALLBACK_COMMANDS = Object.freeze(['telegram.command.goal-approve', 'telegram.command.goal-reject',
+  'telegram.command.goal-request-changes', 'telegram.command.goal-run'] as const);
+export const TELEGRAM_RESPOND_OPERATION = 'owner_review.respond_telegram';
+const callback = { approvalClass: 'telegram_owner_callback' } as const;
+
+// A second, versioned registry. OPERATION_REGISTRY stays byte-identical, so every policy pinned to it keeps its digest.
+export const TELEGRAM_CALLBACK_REGISTRY = Object.freeze([
+  ...OPERATION_REGISTRY.map(row => (TELEGRAM_CALLBACK_COMMANDS as readonly string[]).includes(row.operationId)
+    ? Object.freeze({ ...row, ...callback }) : row),
+  operation(TELEGRAM_RESPOND_OPERATION, 'respond', ['approval'], ['gogo_telegram'], owner, 'command', ['owner-review'], callback),
+]);
+export const TELEGRAM_CALLBACK_REGISTRY_ID = 'telegram-callback-v1';
+
+export type RegistryRow = typeof TELEGRAM_CALLBACK_REGISTRY[number];
+// Operations of OPERATION_REGISTRY, the registry every pre-callback policy is pinned to.
+export type BaseOperationId = typeof OPERATION_REGISTRY[number]['operationId'];
+export type OperationId = RegistryRow['operationId'];
 
 // Signing rows state the Owner role once, here; decide() does not re-check it. Scope signing has no shared read.
+// A Telegram callback row is Owner-only and reachable only from the Telegram channel.
 type InvariantRow = Readonly<Pick<Operation, 'operationId' | 'approvalClass' | 'grantSubject' | 'sharedRead'>>
-  & { readonly roles: readonly Operation['roles'][number][] };
+  & { readonly roles: readonly Operation['roles'][number][]; readonly channels?: readonly Operation['channels'][number][] };
 export function registryInvariantViolations(registry: readonly InvariantRow[]): string[] {
-  return registry.filter(row => (row.approvalClass === 'owner_signature' || row.approvalClass === 'scope_owner_signature')
+  return registry.filter(row => (row.approvalClass === 'owner_signature' || row.approvalClass === 'scope_owner_signature'
+      || row.approvalClass === 'telegram_owner_callback')
     && (row.roles.length !== 1 || row.roles[0] !== 'owner')
-    || (row.approvalClass === 'scope_owner_signature' && (row.sharedRead || row.grantSubject !== 'none')))
+    || (row.approvalClass === 'scope_owner_signature' && (row.sharedRead || row.grantSubject !== 'none'))
+    || (row.approvalClass === 'telegram_owner_callback' && (row.sharedRead || row.grantSubject !== 'caller'
+      || row.channels?.length !== 1 || row.channels[0] !== 'gogo_telegram')))
     .map(row => row.operationId);
 }
-if (registryInvariantViolations(OPERATION_REGISTRY).length > 0) throw new Error('invalid_operation_registry');
+if (registryInvariantViolations(OPERATION_REGISTRY).length > 0 || registryInvariantViolations(TELEGRAM_CALLBACK_REGISTRY).length > 0
+    || OPERATION_REGISTRY.some(row => row.approvalClass === 'telegram_owner_callback')) {
+  throw new Error('invalid_operation_registry');
+}
 const STATIC_COMMAND_OPERATIONS: Readonly<Record<string, OperationId>> = Object.freeze({
   renew_run_authorization: 'goal.control.owner', create_goal: 'goal.create', publish_plan: 'plan.publish',
   open_owner_review: 'owner_review.open', respond_owner_review: 'owner_review.respond', answer_plan_question: 'plan.answer',
@@ -182,17 +211,25 @@ export function commandOperation(command: unknown, facts?: unknown): OperationId
   return Object.hasOwn(STATIC_COMMAND_OPERATIONS, kind) ? STATIC_COMMAND_OPERATIONS[kind] : undefined;
 }
 
+// `registry` names a versioned registry. It is absent, never defaulted, on every policy pinned to OPERATION_REGISTRY.
 export const RolePolicySchema = z.strictObject({
-  version, policyId: id, operations: z.array(OperationSchema).refine(rows =>
+  version, policyId: id, registry: z.literal(TELEGRAM_CALLBACK_REGISTRY_ID).optional(),
+  operations: z.array(OperationSchema).refine(rows =>
     new Set(rows.map(row => row.operationId)).size === rows.length, 'duplicate_policy_operation'),
 });
 export type RolePolicy = z.infer<typeof RolePolicySchema>;
 
+// The one resolver for which registry a policy is decided against: digest, decide(), PolicyGate and command mapping.
+export function policyRegistry(policy?: Pick<RolePolicy, 'registry'>): readonly RegistryRow[] {
+  return policy?.registry === TELEGRAM_CALLBACK_REGISTRY_ID ? TELEGRAM_CALLBACK_REGISTRY : OPERATION_REGISTRY;
+}
+
 export function rolePolicyDigest(policy: RolePolicy, legacyPreplanClose = false): string {
   // Pre-#440 deployments pinned the registry before root usage grants existed.
-  const registry = legacyPreplanClose && policy.policyId === 'g5-macmini-pilot' ? OPERATION_REGISTRY.map(row =>
+  const pinned = policyRegistry(policy);
+  const registry = legacyPreplanClose && policy.policyId === 'g5-macmini-pilot' ? pinned.map(row =>
     row.operationId === 'grant.issue_root' ? { ...row, resourceKinds: row.resourceKinds.filter(kind => kind !== 'usage') } : row)
-    : OPERATION_REGISTRY;
+    : pinned;
   return canonicalDigest({ policy, registry });
 }
 
@@ -242,6 +279,11 @@ export const PolicyAuthoritySchema = z.strictObject({
   goalOwner: SubjectSchema.optional(), workflowOrder: z.strictObject({ current: z.boolean() }).optional(),
   revocation: z.strictObject({ grantor: SubjectSchema, grantorActive: z.boolean() }).optional(),
   handoffWait: z.strictObject({ recipientDigest: digest }).optional(),
+  // Read by the trusted poll entry inside the decision transaction: the active binding locked for this exact sender,
+  // the delivering poll update and the Goal it routes to. Never taken from the request.
+  telegramCallback: z.strictObject({
+    bindingId: id, address: TelegramAddressSchema, sessionId: id, goalId: id, updateId: z.int().nonnegative(),
+  }).optional(),
 });
 export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
 const ContextFacts = PolicyAuthoritySchema.pick({ membership: true, epoch: true, now: true }).strip();
@@ -328,8 +370,19 @@ const DenyCode = z.enum([
   'grant_invalid_or_expired', 'grant_authority_unavailable', 'ambiguous_grant_authority', 'delegation_not_attenuated',
   'grant_subject_action_resource_mismatch', 'current_owner_approval_required',
   'goal_owner_required', 'workflow_order_required', 'ambiguous_legacy_grant', 'revoke_not_authorized', 'stale_handoff_recipient',
-  'policy_binding_required',
+  'policy_binding_required', 'telegram_callback_required',
 ]);
+
+// The callback evidence must name this exact Telegram sender, session and Goal, and a whole-plan approval resource.
+function telegramCallbackMatches(context: TenantContext, resource: Resource, evidence: PolicyAuthority['telegramCallback']) {
+  if (!evidence || context.channel !== 'gogo_telegram' || !context.telegram
+      || canonicalDigest(evidence.address) !== canonicalDigest(context.telegram) || evidence.sessionId !== context.sessionId) {
+    return false;
+  }
+  if (resource.kind === 'goal') return resource.resourceId === evidence.goalId;
+  return resource.kind === 'approval' && resource.goalId === evidence.goalId && resource.taskId === null
+    && resource.resourceId === resource.planId;
+}
 
 // Authority is resolved inside the caller's transaction. Input fields never select the membership or deployment.
 export function decide(
@@ -370,7 +423,9 @@ export function decide(
 
     const named = OperationName.safeParse(requestInput);
     operationId = named.data?.operation;
-    const registered = OPERATION_REGISTRY.find(row => row.operationId === operationId);
+    // The deployment's own policy selects the registry. Its digest is still checked against the epoch below.
+    const pinnedPolicy = PolicyFact.safeParse(authorityInput).data?.rolePolicy;
+    const registered = policyRegistry(pinnedPolicy).find(row => row.operationId === operationId);
     if (!registered) return finish('unregistered_operation');
     const registryRow = RegistryFact.safeParse(authorityInput);
     if (!registryRow.success || canonicalDigest(registryRow.data.registryRow) !== canonicalDigest(registered)) {
@@ -434,6 +489,10 @@ export function decide(
     if (registered.approvalClass === 'owner_signature'
         && (!authority.goalOwner || !sameSubject(principal.subject, authority.goalOwner))) {
       return finish('goal_owner_required');
+    }
+    if (registered.approvalClass === 'telegram_owner_callback') {
+      if (!authority.goalOwner || !sameSubject(principal.subject, authority.goalOwner)) return finish('goal_owner_required');
+      if (!telegramCallbackMatches(context, resource, authority.telegramCallback)) return finish('telegram_callback_required');
     }
     if (registered.operationId === 'grant.revoke') {
       const revocation = authority.revocation;

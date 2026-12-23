@@ -16,7 +16,10 @@ const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'reply
 type DiscardDisposition = Exclude<z.infer<typeof receipt>['disposition'], 'command'>;
 
 type Lease = { offset: number; epoch: string; generation: string };
-export type TelegramPollUpdate = Omit<Lease, 'offset'> & { botId: string; updateId: number; redelivery?: boolean; binding?: TelegramBinding };
+// `replyTo` is the message id a Topic reply answers, read from the delivered update by the trusted poll entry.
+export type TelegramPollUpdate = Omit<Lease, 'offset'> & {
+  botId: string; updateId: number; redelivery?: boolean; binding?: TelegramBinding; replyTo?: number;
+};
 export type TelegramPollReset = { expectedOffset: number; targetOffset: number; reason: string };
 export class TelegramTicketDenied extends DomainDenial {}
 

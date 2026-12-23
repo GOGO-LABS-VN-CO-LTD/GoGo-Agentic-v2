@@ -25,7 +25,7 @@ import { GrantSchema, matchesApprovalResource } from '../contracts/expansion.ts'
 import type { Grant } from '../contracts/expansion.ts';
 import { requireContext, sameGrant } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
-import { commandOperation } from '../contracts/policy.ts';
+import { commandOperation, TELEGRAM_RESPOND_OPERATION } from '../contracts/policy.ts';
 import type { PolicyRequest } from '../contracts/policy.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
 import { DomainDenial, deny, EvidenceRefSchema, GoalPathSchema, id, ModelIdentitySchema, digest, revision, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
@@ -42,6 +42,7 @@ import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, Rev
   ReviewToken, sameResponse } from '../planning/owner-review.ts';
 import { PolicyDenied } from './policy.ts';
 import { recordTelegramUpdate, TelegramTicketDenied } from './telegram-poll.ts';
+import { isTelegramDecision, telegramCallbackEvidence, telegramPromptForReply } from './telegram-callback.ts';
 import type { TelegramPollUpdate } from './telegram-poll.ts';
 import { appendUsage } from './usage.ts';
 import { LaunchFailure } from '../contracts/cli.ts';
@@ -718,6 +719,19 @@ export class Commands {
     return ticket;
   }
 
+  // #356: a Telegram write decides only a whole plan on a ticket issued to this Telegram session, with one of the
+  // four decision kinds. Request changes completes only from the reply to the prompt this ticket's click opened.
+  async #telegramDecisionCurrent(sql: Sql, context: TenantContext, command: Extract<Command, { kind: 'respond_owner_review' }>,
+    ticket: ReviewTicket, update: TelegramPollUpdate | undefined) {
+    if (!update?.binding || ticket.telegram === null || ticket.plan?.taskId !== null || !isTelegramDecision(command.response.kind)) {
+      return false;
+    }
+    if (command.response.kind !== 'request_changes') return update.replyTo === undefined;
+    const prompt = await telegramPromptForReply(sql, context, update.binding, command.path, update.replyTo);
+    return prompt !== null && prompt.reviewId === ticket.reviewId && prompt.token === command.token
+      && prompt.planDigest === ticket.plan.digest && prompt.reviewRevision === ticket.commandRevision;
+  }
+
   async #reviewQuestion(sql: Sql, context: TenantContext, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>,
     plan: PlanVersion | undefined) {
     const { wait, source } = await currentWait(sql, path, head);
@@ -963,9 +977,14 @@ export class Commands {
       } else prepared.replan = await this.#replanEvidence(sql, context, command, head);
     }
     const trigger = replayedTrigger ?? prepared.replan?.evidence;
-    const operation = trigger && ownerReplanEvidence(trigger) ? 'replan.record_owner_evidence'
+    // #356: under a deployment whose registry has the Telegram write, a response delivered by the trusted poll entry
+    // is that operation. Every other caller, and every earlier registry, keeps `owner_review.respond`.
+    const telegramRespond = command.kind === 'respond_owner_review' && telegramUpdate !== undefined
+      && context.channel === 'gogo_telegram' && this.policy.gate.operation?.(TELEGRAM_RESPOND_OPERATION) !== undefined;
+    const operation = telegramRespond ? TELEGRAM_RESPOND_OPERATION : trigger && ownerReplanEvidence(trigger) ? 'replan.record_owner_evidence'
       : commandOperation(command, wait ? { wait } : undefined) ?? 'unregistered-command';
     const row = operationRegistry.get(operation);
+    const approvalClass = (this.policy.gate.operation?.(operation) ?? row)?.approvalClass;
     let resource = goalResource(path);
     let approval: PolicyRequest['approval'];
     const review = command.kind === 'respond_owner_review' && head ? (await sql.query(
@@ -1020,7 +1039,11 @@ export class Commands {
         if (command.kind === 'respond_owner_review') {
           if (!prepared.responseTicket || !this.authority) return false;
           try {
-            await prepared.responseTicket();
+            const checked = await prepared.responseTicket();
+            if (telegramRespond && !await this.#telegramDecisionCurrent(sql, context, command, checked, telegramUpdate)) {
+              staleTicket = new DomainDenial('owner_review_binding_mismatch');
+              return false;
+            }
             return true;
           } catch (error) {
             if (error instanceof DomainDenial && ['owner_review_unavailable_or_consumed', 'review_topic_mismatch',
@@ -1051,14 +1074,17 @@ export class Commands {
         return true;
       },
       load: async (_sql, _request, snapshot) => {
-        const goalOwner = row?.approvalClass === 'owner_signature' && head ? (await readGoalOwner(sql, path)).owner : undefined;
+        const goalOwner = (approvalClass === 'owner_signature' || approvalClass === 'telegram_owner_callback') && head
+          ? (await readGoalOwner(sql, path)).owner : undefined;
+        const telegramCallback = approvalClass === 'telegram_owner_callback' && telegramUpdate
+          ? await telegramCallbackEvidence(sql, context, path, telegramUpdate) : undefined;
         const handoffWait = wait?.kind === 'handoff' && wait.recipientDigest ? { recipientDigest: wait.recipientDigest } : undefined;
         const replayedOrder = replay && proof && proof.sequence === replay.sequence - 1
           ? (await sql.query(`SELECT 1 FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence,lineage,token)=($1,$2,$3,$4,$5)`,
             [...goalKey(path), proof.sequence, proof.lineage, proof.token])).rowCount === 1 : false;
         const workflowOrder = { current: Boolean(head && proof && (finishingReasoning || currentOrder(head, proof) || replayedOrder)) };
         if (command.kind !== 'admit_plan' || !head?.plan_id || !approval || !this.authority?.authorizeAdmission || !workflowOrder.current) {
-          return { goalOwner, handoffWait, workflowOrder };
+          return { goalOwner, handoffWait, workflowOrder, telegramCallback };
         }
         const live = await this.#livePlan(sql, context, path, head, this.authority);
         const saved = await latestPlanDecision(sql, live.plan.path);

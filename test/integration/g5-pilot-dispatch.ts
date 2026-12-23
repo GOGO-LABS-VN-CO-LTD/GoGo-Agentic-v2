@@ -3626,6 +3626,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
       const firstPrepare = await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare');
       const prepared = receipt.parse(firstPrepare);
+      // Status before the first claim; the lost-push-ack replay compares against it (non-Telegram profile only).
+      let beforeClaim: Awaited<ReturnType<typeof pilotStatus>> | undefined;
       if (feedback) {
         // telegram-v3 permits goal.read for owner-review only. Observe the prepared run independently.
         await assert.rejects(pilotStatus(), { code: 'role_not_allowed' });
@@ -3644,7 +3646,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           await connection.close();
         }
       } else {
-        const beforeClaim = await pilotStatus();
+        beforeClaim = await pilotStatus();
         assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
           temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
         if (baseline) {
@@ -4936,6 +4938,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 const recover = () => invokeWithSignal(signal, ['--import', driver], { ...hostEnv, ...env }, 'reconcile', ...args);
                 const finalize = () => invokeWithSignal(signal, [], {}, 'finalize', ...args.slice(0, 3));
                 const snapshot = async () => {
+                  assert(beforeClaim, 'lost-push-ack replay needs the pre-claim status');
                   const { status, temporalRunId } = await pilotStatus();
                   assert.partialDeepStrictEqual(status, { goalId: path.goalId, logicalRunId: beforeClaim.status.logicalRunId,
                     planId: exported.path.planId, claimRequestId: requestId, attemptId: exported.attemptId });

@@ -22,6 +22,7 @@ import { builderUsage, BuilderUsageBindingSchema } from './internal/builder-usag
 import { ExecutionInventory, type BuilderDiagnostic, type InventoryRecord } from './internal/inventory.ts';
 import { sandboxGitHub } from './internal/github-publish.ts';
 import type { InstallationTokens } from './internal/github-publish.ts';
+import { installLegacyObservation, readLegacyProofInput } from './internal/legacy-publish-absence.ts';
 import { ProcessLifecycle } from './internal/process-lifecycle.ts';
 import type { LifecycleConfig } from './internal/process-lifecycle.ts';
 import { approvedPublishInput, SandboxPublisher } from './internal/publisher.ts';
@@ -153,7 +154,7 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
   };
   const isCancelled = (context: TenantContext) => principals.transactions.run(context,
     { purpose: 'execution', action: 'read' }, cancellation.blocksMutation);
-  const inventory = new ExecutionInventory(deployment.inventoryRoot);
+  const inventory = new ExecutionInventory(deployment.inventoryRoot, deployment.ledgerPath);
   const stops = new InventoryStopAuthority(inventory);
   const store = new SavedWorkStore(deployment.artifactRoot, path.scope, registry, stops);
   const lifecycle = deployment.createLifecycle(inventory);
@@ -312,7 +313,8 @@ export function createExecutionBinding(deployment: ExecutionDeployment): Binding
         sql => approvedPublishInput(sql, expected, target.repositoryId));
       const publish = { write, target, binding: bound,
         logical: { runId: 'goal-' + workflowKey(principals.environmentId, path), request: expected,
-          approvedInputDigest, approvalPolicyVersion: grantPolicyVersion },
+          approvedInputDigest, approvalPolicyVersion: grantPolicyVersion,
+          deployment: { environmentId: principals.environmentId, policyDigest: principals.policyDigest } },
         attemptId: expected.attemptId, leases, store,
         cancellation, assertApproval: (sql: Sql) => currentApprovalIn(sql, context),
         runSql: <T>(work: (sql: Sql) => Promise<T>) => principals.transactions.run(context, { purpose: 'execution', action: 'read' }, work) };
@@ -481,3 +483,7 @@ export { sandboxGitHubReadback } from './internal/github-publish.ts';
 
 export { builderUsageResource, BuilderUsageBindingSchema } from './internal/builder-usage.ts';
 export { executionEntryDiagnostic, type EntryFallback } from './internal/entry-diagnostic.ts';
+
+export function installLegacyPublishProof(ledger: string, observation: string, proofDigest: string, sourceFd: number) {
+  return installLegacyObservation(ledger, observation, proofDigest, readLegacyProofInput(sourceFd));
+}

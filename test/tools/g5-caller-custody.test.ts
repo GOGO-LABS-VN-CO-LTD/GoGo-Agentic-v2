@@ -368,4 +368,43 @@ void test('#454 kit rollover produces TO custody that the production preload acc
     assert.deepEqual(JSON.parse(await readFile(nextPath, 'utf8')), { ...nextPlan, planDigest: approval });
     assert.deepEqual(await readFile(current), currentBytes);
   });
+
+  await t.test('#545 same-deployment custody TO requires the signed source pin and keeps the rest of the plan', async () => {
+    const sameFrom = { ...from, policyDigest: toPolicyDigest,
+      grants: { ...from.grants, 'goal.status': grant('status', 'read', 'planning') } };
+    const sourceCustodyDigest = canonicalDigest(sameFrom);
+    const source = await privateFile(join(tenantRoot, 'same-source.json'),
+      JSON.stringify({ ...sameFrom, planDigest: sourceCustodyDigest }));
+    const { transitionReceiptId, ...common } = claims;
+    assert.ok(transitionReceiptId);
+    const sameClaims = { ...common, mode: 'same-deployment', sourceCustodyDigest };
+    const sameProofDigest = canonicalDigest(sameClaims);
+    const sameGrants = {
+      'goal.create': successor(originalGrants['goal.create'], 'goal.create', sameProofDigest),
+      'goal.control.owner': successor(control, 'goal.control.owner', sameProofDigest),
+      'goal.read': successor(read, 'goal.read', sameProofDigest),
+    };
+    const sameReceipt = { ...receipt, mode: 'same-deployment', claims: sameClaims, fromPolicyDigest: toPolicyDigest,
+      proofDigest: sameProofDigest, grants: sameGrants, successors: refs(sameGrants) };
+    const sameFile = await privateFile(join(tenantRoot, 'same-receipt.json'), JSON.stringify(sameReceipt));
+    const runKit = (verb: string, ...args: string[]) => execFileSync('/bin/sh', ['deploy/g5/host/g5-custody-to.sh',
+      verb, configPath, source, sourceCustodyDigest, sameFile, ...args], { encoding: 'utf8', stdio: 'pipe' });
+    const output = runKit('propose');
+    const { planDigest: approved, ...sameTo } = PilotCustodyPlanSchema.parse(JSON.parse(output));
+    assert.deepEqual(sameTo, { ...sameFrom, grants: { ...sameFrom.grants, ...sameGrants } });
+    const sameProposal = await privateFile(join(tenantRoot, 'same-proposal.json'), output);
+    assert.equal(execFileSync('/bin/sh', ['deploy/g5/host/g5-custody-to.sh', 'review', sameProposal],
+      { input: approved + '\n', encoding: 'utf8', stdio: 'pipe' }).trim(), approved);
+    const sourceBytes = await readFile(source);
+    const destination = join(tenantRoot, 'plan-to-' + approved + '.json');
+    const otherClaims = { ...sameClaims, sourceCustodyDigest: 'f'.repeat(64) };
+    await privateFile(sameFile, JSON.stringify({ ...sameReceipt, claims: otherClaims, proofDigest: canonicalDigest(otherClaims) }));
+    assert.throws(() => runKit('install', approved), refusal('custody_receipt_binding'));
+    await privateFile(sameFile, JSON.stringify(sameReceipt));
+    assert.throws(() => runKit('install', 'e'.repeat(64)), refusal('custody_owner_digest'));
+    await assert.rejects(stat(destination), { code: 'ENOENT' });
+    runKit('install', approved);
+    assert.deepEqual(JSON.parse(await readFile(destination, 'utf8')), { ...sameTo, planDigest: approved });
+    assert.deepEqual(await readFile(source), sourceBytes);
+  });
 });

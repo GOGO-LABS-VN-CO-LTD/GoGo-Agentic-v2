@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { access, appendFile, chmod, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,7 +15,8 @@ import { Client, Connection } from '@temporalio/client';
 import { msToTs } from '@temporalio/common/time';
 import { z } from 'zod';
 import { callerGrantRef } from '../../src/contracts/caller-grant-reissue.ts';
-import { rolePolicyDigest } from '../../src/contracts/policy.ts';
+import { pilotRolePolicy } from '../../src/contracts/g5-pilot-policy.ts';
+import { rolePolicyDigest, RolePolicySchema } from '../../src/contracts/policy.ts';
 import { canonicalDigest, canonicalize, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
 import { preplanGoalCloseBytes } from '../../src/contracts/preplan-goal-close.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../../src/contracts/run-renewal.ts';
@@ -34,8 +36,11 @@ import type { Grant, Resource } from '../../src/contracts/expansion.ts';
 import { GrantRefSchema, GrantSchema } from '../../src/contracts/expansion.ts';
 import { SubjectSchema, TaskPathSchema, digest, id, revision } from '../../src/contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../../src/contracts/scope.ts';
+import { InventoryRecordSchema } from '../../src/execution/internal/inventory.ts';
+import { legacyObservation, verifyLegacyProof } from '../../src/execution/internal/legacy-publish-absence.ts';
+import { legacyAbsenceProof, legacyDeploymentReceipt, legacyReceiptBytes } from '../fixtures/g5-legacy-absence.ts';
 import { resolvePublishQuarantine } from '../../src/execution/internal/publish-quarantine.ts';
-import { publishIntentDigest } from '../../src/execution/internal/publisher.ts';
+import { prePublishAbsenceDigest, publishIntentDigest } from '../../src/execution/internal/publisher.ts';
 import { BuilderUsageBindingSchema, builderUsageResource, configureExecution, sandboxGitHubReadback } from '../../src/execution/adapter.ts';
 import { createLinkedWorktree, workspaceEntry, WorkspaceManifestEntrySchema } from '../../src/execution/internal/worktrees.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
@@ -60,6 +65,7 @@ import { taskInputDigest } from '../../src/planning/replan.ts';
 import { configSchema, type PilotConfig } from '../../tools/g5-pilot.ts';
 import { pilotGrantClaims, signedPilotGrant } from '../../tools/g5-pilot-grant.ts';
 import { decisions, generate, pilotReplanFixturePolicy } from '../tools/g5-config-fixture.ts';
+import { capturePublishStateDigest, provisionPublishState, withPublishLedgerWrite } from '../../src/execution/internal/publish-ledger-lifecycle.ts';
 import { isolationFor, snapshotStoppedClaim } from '../../tools/g5-pilot-attempt.ts';
 import { launcherTool, pilotBudgetDigest, reasoningApiReserveMicros, loadRouteRegistry, ROUTES } from '../../src/reasoning/routes.ts';
 import { configurePilotDispatch, PilotBlocked, pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
@@ -70,13 +76,14 @@ import { bootId } from '../execution/fake-daemon.ts';
 import type { PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { challenger, confirmedCritique, fixtureAuthor, fixtureReviewFor, materialCritique, seedPlanCritique } from '../fixtures/critique.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
-import { admittedSuccessorSchema, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
+import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { pilotAdmissionKeys } from '../fixtures/g5-planning-host.ts';
-import { provision, storeGrant } from './pg-fixture.ts';
+import { PGVECTOR_IMAGE, provision, storeGrant } from './pg-fixture.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
 import { fixtureVerificationCredentials, seedPublishVerification } from './fixtures/g5-publish-verification.ts';
 import { watchLostAck } from './fixtures/g5-lost-ack-watch.ts';
+import type { FeedbackCase } from './telegram-review-feedback.ts';
 import { completeTransitionRun, legacyPilotPolicyDigest, rehearsalTransition, resignTransitionIdentities, restoreTransitionDatabase, transitionSource } from './g5-deployment-transition.ts';
 import { closeExitPreload, closeExitProbe } from './fixtures/g5-close-exit-probe.ts';
 import { pilotArtifactSigner, upgradeLegacyPilot } from './g5-pilot.ts';
@@ -87,9 +94,17 @@ const productionPreload = './src/entry/g5-pilot-dispatch-preload.ts';
 const contenderPreload = './test/integration/fixtures/g5-publish-contender.ts';
 
 export function launchPilotWrapper(verb: string, configPath: string, args: string[], options: {
-  env: NodeJS.ProcessEnv; signal: AbortSignal;
+  env: NodeJS.ProcessEnv; signal: AbortSignal; cwd?: string;
 }) {
   return exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configPath, ...args], options);
+}
+
+export function assertBusyCriticRetries(retries: unknown[]) {
+  for (const result of retries) {
+    assert.ok(result instanceof Error, 'busy critic prepare unexpectedly succeeded');
+    if (!('code' in result && result.code === 1 && 'stderr' in result && typeof result.stderr === 'string'
+        && /(?:^|\n)BLOCKED (?:plan_critique|prepare_in_progress)\s*$/u.test(result.stderr))) throw result;
+  }
 }
 
 export async function closeRecoveryFaultEnv(): Promise<NodeJS.ProcessEnv> {
@@ -200,6 +215,15 @@ async function seedLegacyPilotGoal(owner: PilotIdentity, config: PilotConfig, pa
   });
 }
 
+export function pilotDispatchWorkspacePaths(hostRoot: string, prePublishRelease: boolean) {
+  const stateRoot = prePublishRelease ? join(hostRoot, 'executor-state') : hostRoot;
+  return { stateRoot, tenantRoot: hostRoot, worktreeRoot: join(hostRoot, 'work', 'worktrees'), workspaceFile: join(hostRoot, 'workspace.json') };
+}
+
+export async function readDispatchProbeWorkspace(tenantRoot: string) {
+  return WorkspaceManifestEntrySchema.parse(await readJson(join(tenantRoot, 'workspace.json')));
+}
+
 export async function setupChild(path: string) {
   const fixture = fixtureFiles.parse(await readJson(path));
   const config = await readJson(process.env.G5_TEST_DISPATCH_CONFIG ?? fixture.configPath) as PilotConfig;
@@ -209,7 +233,7 @@ export async function setupChild(path: string) {
     const { readPilotSecret, verifiedIdentity } = await import('../../tools/g5-pilot.ts');
     const prepared = receipt.parse(await readJson(fixture.preparedFile));
     const request = ExecutionRequestSchema.parse(await readJson(requestPath));
-    const view = WorkspaceManifestEntrySchema.parse(await readJson(join(config.dispatch!.tenantRoot, 'workspace.json')));
+    const view = await readDispatchProbeWorkspace(config.dispatch!.tenantRoot);
     const pool = postgresPool(fixture.appDsn, 1, { allowExitOnIdle: true });
     process.once('beforeExit', () => { void pool.end(); });
     const journal = new FileDenialJournal(config.custody.directory, config.custody.witness,
@@ -231,6 +255,7 @@ export async function setupChild(path: string) {
     const credentials = { externalId: config.identities.worker.externalId, sessionId: request.sessionId };
     const auth = await verifiedIdentity(config, 'worker');
     const unreachable = () => assert.fail('effect reached before durable scheduler claim');
+    const attempt = config.dispatch!.attempt!;
     configureExecution({ pool: observed, policy: config, journal, credentials,
       verify: input => {
         assert.deepEqual(input, credentials);
@@ -242,8 +267,8 @@ export async function setupChild(path: string) {
       approvalGrantPolicyVersion: config.rolePolicy.policyId, prompt: 'Write g5-proof.txt', timeoutMs: 60_000,
       target: pilotTarget, connect: unreachable,
       createLifecycle: () => ({ start: unreachable, supervise: unreachable, reconcileFinished: unreachable }),
-      inventoryRoot: join(config.dispatch!.tenantRoot, 'inventory'), artifactRoot: join(config.dispatch!.tenantRoot, 'artifacts'),
-      ledgerPath: join(config.dispatch!.tenantRoot, 'publish.sqlite') });
+      inventoryRoot: attempt.inventoryRoot, artifactRoot: attempt.artifactRoot ?? join(dirname(attempt.inventoryRoot), 'artifacts'),
+      ledgerPath: attempt.ledgerPath });
     return;
   }
 
@@ -441,8 +466,11 @@ export const pilotCriticCases = {
 export const pilotAdmissionCases = ['ready', 'queued', 'revoked', 'fenced'] as const;
 type AdmissionCase = (typeof pilotAdmissionCases)[number] | 'expired' | 'renewal-revoked' | 'renewal-admission'
   | 'claim-successor' | 'claim-successor-restart' | 'post-lease-successor' | 'post-push-successor' | 'terminal-abandon' | 'terminal-cancel'
-  | 'transition' | 'close-unadmitted';
+  | 'transition' | 'close-unadmitted' | 'd1-missing-ledger' | 'd1-empty-ledger' | 'd1-revoked-root' | 'same-deployment-reissue'
+  | 'd1-legacy';
 const usesClaimSuccessor = (mode: AdmissionCase | undefined) => mode === 'claim-successor' || mode === 'claim-successor-restart';
+const usesD1Recovery = (mode: AdmissionCase) => mode === 'd1-missing-ledger' || mode === 'd1-empty-ledger' || mode === 'd1-revoked-root'
+  || mode === 'same-deployment-reissue' || mode === 'd1-legacy';
 type PilotQuery = (statement: string, params: unknown[]) => ReturnType<Sql['query']>;
 
 async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan: ReturnType<typeof PlanVersionSchema.parse>,
@@ -483,15 +511,21 @@ async function occupyPilotRoute(admin: ConnectionPool, config: PilotConfig, plan
 async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config: PilotConfig, admin: ConnectionPool,
   query: PilotQuery, cli: (verb: string, ...args: string[]) => Promise<unknown>,
   runCardWithoutRoute: (goalId: string, approvalId: string) => Promise<unknown>,
-  ownerKey: ReturnType<typeof generateKeyPairSync>['privateKey'],
+  ownerKeys: ReturnType<typeof generateKeyPairSync>,
   grantId: string, modelTrace: string,
   recordInSql: (claims: z.infer<typeof RenewRunAuthorizationSchema>) => Promise<unknown>,
-  complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>) => Promise<void>;
-    revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void> }) => Promise<void>,
+  complete: (args: string[], hooks?: { beforeRun?: (run: () => Promise<unknown>, executorLedger: string) => Promise<void>;
+    revoke?: () => Promise<void>; losePush?: boolean; recoverAbsence?: (reconcile: () => Promise<unknown>) => Promise<void>;
+    prePublish?: (input: { request: z.infer<typeof ExecutionRequestSchema>; artifacts: string; manifestFile: string; requestFile: string;
+      deploymentReceipt?: string; baselineReadback?: (verb: string, ...args: string[]) => Promise<unknown>;
+      readback: (env: NodeJS.ProcessEnv, verb: string, ...args: string[]) => Promise<unknown> }) => Promise<void>;
+    verifyPublish?: (request: z.infer<typeof ExecutionRequestSchema>, sha: string) => Promise<void> }) => Promise<void>,
   issuerKey: ReturnType<typeof generateKeyPairSync>['privateKey'], cancelGoal: () => Promise<unknown>,
   closeUnadmitted?: (approvalId: string, planDigest: string, phase: () => Promise<unknown>,
     projectApproval: () => Promise<void>) => Promise<void>,
-  authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant }) {
+  authority?: { finding: 'A-02' | 'A-03' | 'A-05' | 'A-06'; control: ConnectionBroker; workerBroker: ConnectionBroker; worker: TenantContext; owner: TenantContext; grant: DirectGrant },
+  reissue?: (request: z.infer<typeof ExecutionRequestSchema>, approvalId: string, planDigest: string, logicalRunId: string) => Promise<void>) {
+  const { privateKey: ownerKey } = ownerKeys;
   const result = await cli('prepare');
   const prepared = receipt.parse(result);
   const path = prepared.taskPath;
@@ -860,6 +894,370 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
     assert.equal((await query('SELECT 1 FROM v2.scheduler_claim_successions WHERE (scope_id,goal_id)=($1,$2)', keys)).rowCount, 0);
     return;
   }
+  if (usesD1Recovery(mode)) {
+    const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
+    const ledgerPath = config.dispatch!.attempt!.ledgerPath;
+    if (mode === 'same-deployment-reissue') {
+      assert.ok(reissue);
+      await complete(args, { async prePublish({ request }) {
+        await prepareD1RecoveryLedger(ledgerPath, 'd1-missing-ledger');
+        await reissue(request, approvalId, prepared.planDigest, identity.logicalRunId);
+      } });
+      return;
+    }
+    if (mode !== 'd1-missing-ledger' && mode !== 'd1-legacy') withPublishLedgerWrite(ledgerPath, () => seedEmptyPublishLedger(ledgerPath));
+    const count = async (relation: string) => (await query(
+      `SELECT 1 FROM v2.${relation} WHERE (scope_id,goal_id)=($1,$2)`, keys)).rowCount;
+    const modelCalls = await readFile(modelTrace, 'utf8');
+    assert.deepEqual(modelCalls.trim().split('\n').toSorted(), ['critic', 'critic', 'critic', 'critic', 'planner']);
+    const approvals = await count('approvals');
+    const plans = await count('plan_versions');
+    let predecessor: z.infer<typeof ExecutionRequestSchema> | undefined;
+    let acceptedProof: { path: string; observation: string; proofDigest: string } | undefined;
+    let temporalRunId: string | undefined;
+    const describeRun = async () => {
+      const connection = await Connection.connect({ address: config.temporal.frontendAddress });
+      try { return await new Client({ connection, namespace: config.dispatch!.namespace }).workflow.getHandle(identity.logicalRunId).describe(); }
+      finally { await connection.close(); }
+    };
+    const d1Successor = admittedSuccessorSchema.extend({ leaseEpoch: revision });
+    let successor: z.infer<typeof d1Successor> | undefined;
+    await complete(args, { async prePublish({ request, artifacts, manifestFile, requestFile, deploymentReceipt, baselineReadback, readback }) {
+      predecessor = request;
+      assert.ok(request.write);
+      const { rows: [stopped] } = await query(`SELECT c.disposition,c.verified_stop_digest,l.state
+        FROM v2.scheduler_claims c JOIN v2.leases l USING (scope_id,lease_id)
+        WHERE (c.scope_id,c.goal_id,c.request_id)=($1,$2,$3)`, [...keys, requestId]);
+      assert.partialDeepStrictEqual(stopped, { disposition: 'leased', state: 'released' });
+      digest.parse(stopped?.verified_stop_digest);
+      if (mode !== 'd1-legacy') await prepareD1RecoveryLedger(ledgerPath, mode);
+      const denies = async () => {
+        assert.equal(await count('scheduler_claim_successions'), 0);
+        assert.equal(await count('g5_publish_absences'), 0);
+      };
+      await denies();
+      const checkpoint = async () => {
+        const saved = z.object({ digest, manifest: z.object({ logicalRunId: id, requestRevision: revision,
+          planDigest: digest, approvalId: id, claimRequestId: id }), projection: z.object({ resumeDisposition: z.literal('reconcile_required') })
+        }).parse(await cli('resume-checkpoint', path.goalId));
+        const { rows: [head] } = await query('SELECT recovery_generation::int FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)', keys);
+        assert.deepEqual(saved.manifest, { logicalRunId: identity.logicalRunId, requestRevision: 1,
+          planDigest: prepared.planDigest, approvalId, claimRequestId: requestId });
+        return [saved.digest, String(revision.parse(head?.recovery_generation))] as const;
+      };
+      const saved = await checkpoint();
+      let proofArgs: string[] = [];
+      const resume = (command: string, env: NodeJS.ProcessEnv = {}) => readback(env, 'resume-claim', ...args, ...saved, command, ...proofArgs);
+      if (mode === 'd1-legacy') {
+        temporalRunId = (await describeRun()).runId;
+        assert.ok(baselineReadback, '13dc107 baseline is required');
+        await assert.rejects(baselineReadback('reconcile', ...args), /BLOCKED publish_absence_unproven/u);
+        assert.deepEqual(await baselineReadback('resume-claim', ...args, ...saved, 'q544-baseline'), { status: 'reconcile_required' });
+        await denies();
+        t.diagnostic('13dc107: reconcile_required, zero absences and successions for predecessor ' + requestId);
+        await assert.rejects(readback({}, 'reconcile', ...args), /BLOCKED publish_absence_unproven/u);
+        assert.deepEqual(await resume('q544-no-proof'), { status: 'reconcile_required' });
+        await denies();
+        const { inventoryRoot } = config.dispatch!.attempt!;
+        const records = await Promise.all((await readdir(inventoryRoot)).filter(name => name.endsWith('.json'))
+          .map(async name => {
+            const file = join(inventoryRoot, name);
+            return { file, record: InventoryRecordSchema.parse(await readJson(file)) };
+          }));
+        const original = records.find(({ record }) => record.attemptId === request.attemptId);
+        assert.ok(original);
+        assert.equal(Object.hasOwn(original.record, 'publishStateDigest'), false);
+        assert.equal((await query('SELECT 1 FROM v2.deployment_transition_receipts WHERE environment_id=$1',
+          [config.environmentId])).rowCount, 0);
+        const manifest = G5ManifestSchema.parse(await readJson(manifestFile));
+        const name = (await readdir(artifacts)).find(name => name.endsWith('.denied.json'));
+        assert.ok(name);
+        const denial = join(artifacts, name);
+        const denialBytes = await readFile(denial);
+        const state = dirname(ledgerPath);
+        const proofFile = join(state, 'owner-legacy-proof.json');
+        proofArgs = ['--legacy-proof', proofFile];
+        const inputs = { environmentId: config.environmentId, policyDigest: config.policyDigest,
+          logicalRunId: identity.logicalRunId, checkpointDigest: saved[0], generation: Number(saved[1]),
+          verifiedStopDigest: digest.parse(stopped?.verified_stop_digest),
+          stateDigest: digest.parse(capturePublishStateDigest(ledgerPath)), inventory: original.record, denial: JSON.parse(denialBytes.toString()) as unknown };
+        const valid = legacyAbsenceProof(manifest, inputs, ownerKeys);
+        const save = (proof: unknown) => writeFile(proofFile, JSON.stringify(proof), { mode: 0o600 });
+        for (const invalid of [legacyAbsenceProof(manifest, inputs, generateKeyPairSync('ed25519')),
+          ...[{ releaseSha: 'a'.repeat(40) }, { attemptId: canonicalDigest('different attempt') }, { generation: inputs.generation + 1 }]
+            .map(overrides => legacyAbsenceProof(manifest, inputs, ownerKeys, overrides))]) {
+          await save(invalid);
+          assert.deepEqual(await resume('q544-invalid-proof'), { status: 'reconcile_required' });
+          await denies();
+        }
+        await save(valid);
+        const blocked = async (label: string, env?: NodeJS.ProcessEnv) => {
+          assert.deepEqual(await resume('q544-' + label, env), { status: 'reconcile_required' }, label);
+          await denies();
+          assert.ok(!(await readdir(state)).some(name => name.startsWith('.legacy-publish-absence-')), label);
+        };
+        assert.ok(deploymentReceipt);
+        await rename(deploymentReceipt, deploymentReceipt + '.offline');
+        try { await blocked('missing-original-deployment-receipt'); }
+        finally { await rename(deploymentReceipt + '.offline', deploymentReceipt); }
+        const [manifestBytes, requestBytes] = await Promise.all([readFile(manifestFile), readFile(requestFile)]);
+        try {
+          for (const patch of [{ sessionId: 'other-session' }, { leaseEpoch: request.leaseEpoch + 1 }]) {
+            const altered = { ...request, ...patch };
+            await writeFile(requestFile, JSON.stringify(altered));
+            await writeFile(manifestFile, JSON.stringify({ ...manifest, request: altered }));
+            await blocked('altered-request');
+          }
+        } finally {
+          await writeFile(requestFile, requestBytes);
+          await writeFile(manifestFile, manifestBytes);
+        }
+        try {
+          await writeFile(denial, JSON.stringify({ ...z.object({}).passthrough().parse(inputs.denial), reason: 'execution_failed' }));
+          await blocked('altered-denial');
+        } finally { await writeFile(denial, denialBytes); }
+        for (const entry of ['publish.sqlite-wal', '.publish-ledger.lock']) {
+          const sidecar = join(state, entry);
+          await symlink(original.file, sidecar);
+          try { await blocked('sidecar'); }
+          finally { await rm(sidecar); }
+        }
+        await rename(original.file, original.file + '.original');
+        try {
+          await symlink(original.file + '.original', original.file);
+          await blocked('inventory-symlink');
+        } finally { await rename(original.file + '.original', original.file); }
+
+        await legacyEffectDenials(admin, query, manifest, identity.logicalRunId, blocked);
+        await blocked('readback-offline', { G5_TEST_D1_READBACK: 'offline' });
+        await blocked('closed-pr', { G5_TEST_D1_READBACK: 'closed-pull' });
+        assert.equal(await count('g5_publish_quarantines'), 1);
+        await query('DELETE FROM v2.g5_publish_quarantines WHERE (scope_id,goal_id)=($1,$2)', keys);
+
+        const root = committed.authorization.grantId;
+        const { rows: [grant] } = await query('SELECT expires_at,body FROM v2.grants WHERE (scope_id,grant_id)=($1,$2)', [keys[0], root]);
+        assert.ok(grant);
+        try {
+          await expire([root]);
+          await assert.rejects(resume('q544-expired-grant'), /BLOCKED approve\/owner-review/u);
+          await denies();
+        } finally {
+          await query('UPDATE v2.grants SET expires_at=$3,body=$4 WHERE (scope_id,grant_id)=($1,$2)',
+            [keys[0], root, grant.expires_at, grant.body]);
+        }
+      }
+      if (mode === 'd1-empty-ledger') {
+        const movedLedger = ledgerPath + '.offline';
+        await rename(ledgerPath, movedLedger);
+        try {
+          assert.deepEqual(await resume('resume-missing-original-ledger'), { status: 'reconcile_required' });
+          await denies();
+        } finally { await rename(movedLedger, ledgerPath); }
+
+        const name = (await readdir(artifacts)).find(name => name.endsWith('.denied.json'));
+        assert.ok(name);
+        const denial = join(artifacts, name);
+        const original = await readFile(denial);
+        const inventoryRoot = config.dispatch!.attempt!.inventoryRoot;
+        const [recordName] = (await readdir(inventoryRoot)).filter(name => name.endsWith('.json'));
+        assert.ok(recordName);
+        const recordPath = join(inventoryRoot, recordName);
+        const recordBytes = await readFile(recordPath);
+        const { publishStateDigest, ...withoutDigest } = InventoryRecordSchema.parse(JSON.parse(recordBytes.toString()));
+        assert.ok(publishStateDigest);
+        const proofFile = join(dirname(ledgerPath), 'modern-denial-proof.json');
+        const modernManifest = G5ManifestSchema.parse(await readJson(manifestFile));
+        await writeFile(proofFile, JSON.stringify(legacyAbsenceProof(modernManifest, {
+          environmentId: config.environmentId, policyDigest: config.policyDigest, logicalRunId: identity.logicalRunId,
+          checkpointDigest: saved[0], generation: Number(saved[1]), verifiedStopDigest: digest.parse(stopped?.verified_stop_digest),
+          stateDigest: publishStateDigest, inventory: withoutDigest, denial: JSON.parse(original.toString()),
+        }, ownerKeys)), { mode: 0o600 });
+        try {
+          await writeFile(recordPath, JSON.stringify(withoutDigest));
+          proofArgs = ['--legacy-proof', proofFile];
+          assert.deepEqual(await resume('resume-modern-digest-removed'), { status: 'reconcile_required' });
+          await denies();
+        } finally {
+          proofArgs = [];
+          await writeFile(recordPath, recordBytes);
+        }
+        const body = z.object({ reason: z.literal('publish_diff_denied') }).passthrough().parse(JSON.parse(original.toString()));
+        try {
+          for (const tampered of [{ ...body, publishObservation: 'no_dispatch' }, { ...body, bindingDigest: canonicalDigest('other binding') }]) {
+            await writeFile(denial, JSON.stringify(tampered));
+            assert.deepEqual(await resume('resume-tampered-denial'), { status: 'reconcile_required' });
+            await denies();
+          }
+        } finally { await writeFile(denial, original); }
+
+        const [manifestBytes, requestBytes] = await Promise.all([readFile(manifestFile), readFile(requestFile)]);
+        const manifest = G5ManifestSchema.parse(JSON.parse(manifestBytes.toString()));
+        try {
+          for (const patch of [{ attemptId: canonicalDigest('another attempt') }, { sessionId: 'another-session' },
+            { leaseEpoch: request.leaseEpoch + 1 }]) {
+            const altered = { ...request, ...patch };
+            await writeFile(requestFile, JSON.stringify(altered));
+            await writeFile(manifestFile, JSON.stringify({ ...manifest, request: altered }));
+            assert.deepEqual(await resume('resume-tampered-manifest'), { status: 'reconcile_required' });
+            await denies();
+          }
+        } finally {
+          await writeFile(requestFile, requestBytes);
+          await writeFile(manifestFile, manifestBytes);
+        }
+
+        const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+        const effect = [...keys, request.path.planId, request.path.taskId, request.path.executionRunId, action];
+        await query(`INSERT INTO v2.action_intents (scope_id,goal_id,plan_id,task_id,run_id,action_id,body)
+          VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...effect, { version: 1, kind: 'g5_publish',
+          path: request.path, logicalActionId: action, state: 'recorded' }]);
+        try {
+          assert.deepEqual(await resume('resume-with-effect'), { status: 'reconcile_required' });
+          await denies();
+        } finally { await query(`DELETE FROM v2.action_intents WHERE (scope_id,goal_id,plan_id,task_id,run_id,action_id)=($1,$2,$3,$4,$5,$6)`, effect); }
+
+        assert.deepEqual(await resume('resume-offline', { G5_TEST_D1_READBACK: 'offline' }), { status: 'reconcile_required' });
+        await denies();
+        assert.deepEqual(await resume('resume-closed-pr', { G5_TEST_D1_READBACK: 'closed-pull' }), { status: 'reconcile_required' });
+        await denies();
+        assert.equal(await count('g5_publish_quarantines'), 1);
+        await query('DELETE FROM v2.g5_publish_quarantines WHERE (scope_id,goal_id,action_id)=($1,$2,$3)', [...keys, action]);
+
+        const roots = [committed.authorization, ...prepared.builderGrants];
+        assert.equal(roots.length, 3);
+        for (const [index, root] of roots.entries()) {
+          const { rows: [original] } = await query(`SELECT expires_at, body->>'expiresAt' AS expiry
+            FROM v2.grants WHERE (scope_id,grant_id)=($1,$2)`, [keys[0], root.grantId]);
+          assert.ok(original);
+          try {
+            await expire([root.grantId]);
+            await assert.rejects(resume('resume-expired-root-' + index), /BLOCKED (approve\/owner-review|dispatch\/repository|use\/agent)/u);
+            assert.equal(await count('scheduler_claim_successions'), 0);
+          } finally {
+            await query(`UPDATE v2.grants SET expires_at=$3,body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))
+              WHERE (scope_id,grant_id)=($1,$2)`, [keys[0], root.grantId, original.expires_at, original.expiry]);
+          }
+
+        }
+      }
+      if (mode === 'd1-revoked-root') {
+        await cli('revoke', path.goalId, prepared.repositoryId);
+        await assert.rejects(resume('resume-revoked-root'), /BLOCKED dispatch\/repository/u);
+        assert.equal(await count('scheduler_claim_successions'), 0);
+        assert.equal(await count('g5_publish_effect_dispatches'), 0);
+        return;
+      }
+      // The same pre-reconcile digest is passed directly to both callers.
+      const [one, two] = await Promise.all([resume('d1-resume-a'), resume('d1-resume-b')]);
+      t.diagnostic(JSON.stringify({ beforeReconcile: saved, results: [one, two],
+        successions: await count('scheduler_claim_successions') }));
+      successor = d1Successor.parse(one);
+      assert.deepEqual(two, successor);
+      assert.deepEqual(await resume('d1-resume-replay'), successor);
+      assert.notEqual(successor.requestId, requestId);
+      assert.partialDeepStrictEqual(successor, { predecessorRequestId: requestId, checkpointDigest: saved[0],
+        logicalRunId: identity.logicalRunId, requestRevision: 1, leaseEpoch: request.leaseEpoch + 1,
+        claim: { path, approvalId, planDigest: prepared.planDigest, scopeEpoch: prepared.scopeEpoch } });
+      assert.equal(await count('scheduler_claim_successions'), 1);
+      assert.equal(await count('g5_publish_absences'), 1);
+      if (mode === 'd1-legacy') {
+        const { rows: [absence] } = await query(`SELECT observation_digest,request_digest,attempt_id,local_intent,logical_intent
+          FROM v2.g5_publish_absences WHERE (scope_id,goal_id,request_id)=($1,$2,$3)`, [...keys, requestId]);
+        const observation = digest.parse(absence?.observation_digest);
+        const proofPath = join(dirname(ledgerPath), '.legacy-publish-absence-' + observation + '.json');
+        const bytes = await readFile(proofPath);
+        assert.deepEqual(bytes, await readFile(proofArgs[1]!));
+        const proof = verifyLegacyProof(bytes);
+        const ref = 'refs/heads/g5/' + canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+        assert.equal(legacyObservation(prePublishAbsenceDigest({ requestDigest: digest.parse(absence?.request_digest),
+          attemptId: digest.parse(absence?.attempt_id), verifiedStopDigest: digest.parse(stopped?.verified_stop_digest),
+          localIntent: digest.parse(absence?.local_intent), logicalIntent: digest.parse(absence?.logical_intent), target: pilotTarget, ref,
+        }), proof), observation);
+        acceptedProof = { path: proofPath, observation, proofDigest: proof.proofDigest };
+      }
+      assert.deepEqual((await query(`SELECT request_id,disposition FROM v2.scheduler_claims
+        WHERE (scope_id,goal_id)=($1,$2) ORDER BY disposition`, keys)).rows,
+      [{ request_id: successor.requestId, disposition: 'active' }, { request_id: requestId, disposition: 'stopped_for_successor' }]);
+    } });
+    if (mode === 'd1-revoked-root') {
+      assert.equal(await readFile(modelTrace, 'utf8'), modelCalls);
+      return;
+    }
+    assert.ok(predecessor && successor);
+    const prior = predecessor;
+    await complete([...args.slice(0, 3), successor.requestId], { async beforeRun(run, executorLedger) {
+      if (!acceptedProof) return;
+      const { path: controlProof, observation, proofDigest } = acceptedProof;
+      const bytes = await readFile(controlProof);
+      const executorState = dirname(executorLedger);
+      const proofName = '.legacy-publish-absence-' + observation + '.json';
+      const proof = join(executorState, proofName);
+      assert.notEqual(capturePublishStateDigest(executorLedger), capturePublishStateDigest(ledgerPath));
+      assert.equal(sha256(bytes), proofDigest);
+      const proofConflict = (error: Error & { stdout?: string; stderr?: string }) => {
+        assert.equal(error.stderr?.trim().split('\n').at(-1), '{"code":"G5_PUBLISH_PROOF_CONFLICT","at":"publish.reconcile"}');
+        assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'execution_entry_failed' });
+        return true;
+      };
+      const blocked = async (label: string) => {
+        await assert.rejects(run(), proofConflict);
+        assert.equal(await count('g5_publish_effect_dispatches'), 0, label);
+        assert.deepEqual(await readFile(controlProof), bytes);
+        t.diagnostic('#549 ' + label + ': G5_PUBLISH_PROOF_CONFLICT at publish.reconcile, zero effect dispatches');
+      };
+      await blocked('missing executor proof');
+      await writeFile(proof, Buffer.concat([bytes, Buffer.from('\n')]), { flag: 'wx', mode: 0o600 });
+      await blocked('changed raw bytes');
+      await writeFile(proof, bytes);
+      // Both rootful CI and rootless admission map this container UID away from the runner.
+      await exec(process.env.V2_DOCKER ?? 'docker', ['run', '--rm', '--pull=never', '--network=none', '--user', '0:0',
+        '--mount', 'type=bind,src=' + executorState + ',dst=/proof-state', '--entrypoint', 'chown', PGVECTOR_IMAGE,
+        '65534:65534', '/proof-state/' + proofName], { signal: t.signal });
+      const foreign = await lstat(proof);
+      assert.notEqual(foreign.uid, process.geteuid?.());
+      assert.equal(foreign.mode & 0o7777, 0o600);
+      await blocked('wrong executor proof UID');
+      await rm(proof);
+      await writeFile(proof, bytes, { flag: 'wx', mode: 0o644 });
+      await chmod(proof, 0o644);
+      await blocked('wrong executor proof mode');
+      await rm(proof);
+      await symlink(controlProof, proof);
+      await blocked('symlink to Control proof');
+      await rm(proof);
+
+      const installed = spawnSync(process.execPath,
+        ['--import', 'tsx', 'src/entry/execution.ts', 'install-legacy-proof', observation, proofDigest],
+        { env: { ...process.env, G5_LEDGER_PATH: executorLedger }, encoding: 'utf8', input: bytes, timeout: 15_000 });
+      assert.equal(installed.status, 0, installed.stderr);
+      assert.deepEqual(JSON.parse(installed.stdout), { status: 'installed', observation, proofDigest });
+      const stat = await lstat(proof);
+      assert.equal(stat.uid, process.geteuid?.());
+      assert.equal(stat.mode & 0o7777, 0o600);
+      assert.equal(stat.nlink, 1);
+      assert.deepEqual(await readFile(proof), bytes);
+      t.diagnostic(JSON.stringify({ observation, proofDigest, executorUid: stat.uid }));
+    }, async verifyPublish(next, sha) {
+      assert.notEqual(next.attemptId, prior.attemptId);
+      assert.equal(next.leaseEpoch, prior.leaseEpoch + 1);
+      assert.deepEqual(next.write, prior.write);
+      assert.equal((await query(`SELECT 1 FROM v2.g5_verification_receipts WHERE (scope_id,goal_id,run_id,exact_revision)=($1,$2,$3,$4)`,
+        [...keys, next.path.executionRunId, sha])).rowCount, 1);
+      if (temporalRunId) {
+        assert.equal((await describeRun()).runId, temporalRunId);
+        t.diagnostic(JSON.stringify({ temporalRunId, logicalRunId: identity.logicalRunId,
+          predecessorRequestId: requestId, successorRequestId: next.claimRequestId, leaseEpoch: next.leaseEpoch, publishedSha: sha }));
+      }
+    } });
+    assert.equal(await count('scheduler_claim_successions'), 1);
+    assert.equal(await count('delivery_attempts'), 1);
+    assert.equal(await count('effect_receipts'), 1);
+    assert.equal(await count('g5_publish_effect_dispatches'), 2);
+    assert.equal(await count('approvals'), approvals);
+    assert.equal(await count('plan_versions'), plans);
+    assert.equal(await readFile(modelTrace, 'utf8'), modelCalls);
+    return;
+  }
   if (mode === 'post-lease-successor' || mode === 'post-push-successor') {
     const args = [path.goalId, prepared.planDigest, String(prepared.scopeEpoch), requestId];
     const attemptFiles = z.object({ requestFile: z.string(), manifestFile: z.string() });
@@ -1222,6 +1620,65 @@ async function verifyPilotAdmission(t: TestContext, mode: AdmissionCase, config:
   t.diagnostic(`approve → ${queued ? 'Run → ' : ''}ordered admission → 1 claim (same requestId replay)`);
 }
 
+// Both CLI releases must also run in admission checkouts containing only the candidate HEAD.
+export async function checkoutLegacyRelease(t: TestContext, revision: 'ff4a29b' | '13dc107') {
+  const pins = {
+    ff4a29b: '1852d8b0ba31bb178fa47957080a450d7d2d81e1e2efbd0e06b3c5abefea6425',
+    '13dc107': 'cd60a0c3c55ccb9ff52fb6ec43031cdbcb41baa1f75fa2cad9713029c473d713',
+  };
+  const staging = await realpath(await mkdtemp(join(tmpdir(), 'g5-legacy-release-')));
+  t.after(() => rm(staging, { recursive: true, force: true }));
+  const archive = new URL('../fixtures/g5-legacy-' + revision + '.tar.gz', import.meta.url);
+  assert.equal(sha256(await readFile(archive)), pins[revision]);
+  await exec('tar', ['-xzf', fileURLToPath(archive), '-C', staging], { signal: t.signal });
+  const release = join(staging, 'g5-' + revision);
+  assert.deepEqual(await readFile(join(release, 'package-lock.json')), await readFile('package-lock.json'));
+  // The host preload resolves every dependency inside the physical release directory.
+  await cp(await realpath('node_modules'), join(release, 'node_modules'), { recursive: true, verbatimSymlinks: true });
+  return release;
+}
+
+async function legacyEffectDenials(admin: ConnectionPool, query: PilotQuery,
+  manifest: z.infer<typeof G5ManifestSchema>, logicalRunId: string, blocked: (label: string) => Promise<void>) {
+  const { request } = manifest;
+  assert.ok(request.write);
+  const { path } = request;
+  const scope = scopeKey(path.scope);
+  const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: request.write.key });
+  const run = [scope, path.goalId, path.planId, path.taskId, path.executionRunId, action];
+  const attempt = [...run, request.attemptId];
+  const ref = 'refs/heads/g5/' + action;
+  const targetDigest = canonicalDigest({ repositoryId: pilotTarget.repositoryId, ref });
+  const intent = publishIntentDigest(request.write, pilotTarget, request.planDigest,
+    sandboxPublishArguments(request.write, pilotTarget.repositoryId));
+  const denyWithRow = async (table: string, columns: string, values: unknown[]) => {
+    // FK parents would mask the predicate under test. Only fixture insertion bypasses FK triggers.
+    await withConnection(admin, connection => transaction(connection, async sql => {
+      await sql.query('SET LOCAL session_replication_role=replica');
+      const params = values.map((_, index) => '$' + (index + 1)).join(',');
+      assert.equal((await sql.query(`INSERT INTO v2.${table} (${columns}) VALUES (${params})`, values)).rowCount, 1);
+    }));
+    try { await blocked(table); }
+    finally {
+      assert.equal((await query(`DELETE FROM v2.${table} WHERE (scope_id,goal_id,task_id,action_id)=($1,$2,$3,$4)`,
+        [scope, path.goalId, path.taskId, action])).rowCount, 1);
+    }
+  };
+  const deliveryColumns = 'scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id';
+  const intentBody = { version: 1, kind: 'g5_publish', path, logicalActionId: action, state: 'recorded' };
+  await denyWithRow('action_intents', 'scope_id,goal_id,plan_id,task_id,run_id,action_id,body', [...run, intentBody]);
+  await denyWithRow('delivery_attempts', deliveryColumns + ',sequence,body,lease_id,lease_epoch,g5_publish_fenced',
+    [...attempt, 1, { kind: 'g5_publish', intent }, request.leaseId, request.leaseEpoch, true]);
+  await denyWithRow('effect_receipts', deliveryColumns + ',sequence,status,evidence_id,evidence_revision,evidence_digest',
+    [...attempt, 1, 'unknown', 'fixture-effect-receipt', 1, intent]);
+  await denyWithRow('g5_publish_dispatches', deliveryColumns, attempt);
+  await denyWithRow('g5_publish_effect_deliveries', deliveryColumns + ',logical_run_id,effect_kind,target_digest,intent_digest',
+    [...attempt, logicalRunId, 'push', targetDigest, intent]);
+  await denyWithRow('g5_publish_effect_dispatches', deliveryColumns + ',effect_kind', [...attempt, 'push']);
+  await denyWithRow('g5_publish_quarantines', 'scope_id,goal_id,task_id,action_id,evidence_digest',
+    [scope, path.goalId, path.taskId, action, canonicalDigest('existing quarantine')]);
+}
+
 export function g5PilotAdmissionCase(t: TestContext, mode: AdmissionCase, finding?: 'A-02' | 'A-03' | 'A-05' | 'A-06') {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, true, false, mode, false, finding);
 }
@@ -1262,15 +1719,22 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
   publication?: (typeof slotAPublicationCases | typeof slotBPublicationCases)[number] | 'lost-pull-ack' | 'lost-push-ack' | 'usage-crash', production = false, planner: 'candidate' | 'revoked' | 'lost' | 'wrong-model' | 'preflight' | 'observed' | 'windows' | 'old-goal' | 'resume' | keyof typeof pilotCriticCases | false = false, admission?: AdmissionCase, legacyRequest = false,
   finding?: 'A-01' | 'A-02' | 'A-03' | 'A-04' | 'A-05' | 'A-06',
   revisionCase?: 'material' | 'neutral' | 'forged', transitionMode?: TransitionMode,
-  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic') {
+  verifierLoss?: 'revoke' | 'expiry', routeSwitch?: 'approved' | 'rejected', telegramRace?: 'run' | 'topic',
+  feedback?: FeedbackCase) {
   const prePublishRelease = cancellation === 'release-empty-diff' || cancellation === 'release-outside-path';
+  const provisionLedger = prePublishRelease || (admission !== undefined && usesD1Recovery(admission));
   const runId = legacyRequest ? legacyPilotRunId : defaultRunId;
   const { withPilotTopology } = await import('./temporal-topology.ts');
   const { identityResolver, readPilotSecret } = await import('../../tools/g5-pilot.ts');
   const callerReissue = transitionMode === 'caller-resume' || transitionMode === 'caller-proofs' || transitionMode === 'caller-legacy-resume';
   const historicalTransition = transitionMode === 'terminal' || callerReissue;
   const scopedGrants = revisionCase === 'neutral' || transitionMode !== undefined;
-  let policy: PilotConfig['rolePolicy'] | undefined;
+  let policy = feedback ? pilotRolePolicy('telegram-v3') : undefined;
+  if (feedback === 'atomic') {
+    const operation = operationRegistry.get('telegram.command.goal-review');
+    assert.ok(policy && operation);
+    policy.operations = RolePolicySchema.parse({ ...policy, operations: [...policy.operations, operation] }).operations;
+  }
   let targetPolicy: PilotConfig['rolePolicy'] | undefined;
   if (scopedGrants) {
     const root = await mkdtemp(join(tmpdir(), 'pol439-policy-'));
@@ -1298,12 +1762,14 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     } finally { await conn.close(); }
 
     const hostRoot = await realpath(files.directory);
-    const tenantRoot = hostRoot;
+    const { stateRoot, tenantRoot, worktreeRoot, workspaceFile } = pilotDispatchWorkspacePaths(hostRoot, provisionLedger);
+    const legacyExecutorState = join(hostRoot, 'legacy-executor-state');
+    if (admission === 'd1-legacy') provisionPublishState(legacyExecutorState);
+    if (provisionLedger && admission !== 'd1-legacy') provisionPublishState(stateRoot);
     const repository = join(tenantRoot, 'repository');
-    const worktreeRoot = join(hostRoot, 'work', 'worktrees');
     const handoff = join(tenantRoot, 'g5-attestation-handoff');
-    for (const dir of [repository, worktreeRoot, handoff, join(tenantRoot, 'inventory'), join(tenantRoot, 'artifacts'),
-      join(tenantRoot, 'notices'), join(tenantRoot, 'credentials'), join(hostRoot, '.codex')]) {
+    for (const dir of [repository, worktreeRoot, handoff, join(stateRoot, 'inventory'), join(stateRoot, 'artifacts'),
+      join(tenantRoot, 'notices'), join(stateRoot, 'credentials'), join(hostRoot, '.codex')]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
     }
     const git = (...args: string[]) => execFileSync('git', ['-C', repository, ...args], {
@@ -1322,8 +1788,8 @@ export async function g5PilotDispatchCase(t: TestContext, unsafeDiff = false, mi
     const signingKeyFile = join(ownerDirectory, 'attempt-issuer.key');
     await writeFile(signingKeyFile, signing.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     const attempt = { queueId: 'pilot-execution', leaseEpoch: 1, workerProofPublicKey,
-      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(tenantRoot, 'inventory'),
-      ledgerPath: join(tenantRoot, 'publish.sqlite') };
+      hostId: 'g5-fixture', bootId, daemonId: 'daemon-1', inventoryRoot: join(stateRoot, 'inventory'),
+      ledgerPath: join(stateRoot, 'publish.sqlite') };
     const createdAt = Date.now();
     const settings = { runId, createdAt: new Date(createdAt).toISOString(),
       grantExpiresAt: new Date(createdAt + 24 * 60 * 60_000).toISOString(), attempt,
@@ -1473,7 +1939,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       await writeFile(colima, "#!/bin/sh\nprintf '%s\\n' '1 - ext4' '2 - tmpfs'\n", { mode: 0o700 });
       Object.assign(env, {
         G5_TEST_ADMISSION_HOME: runtimeHome,
-        ...((['expired', 'renewal-revoked', 'transition'].includes(admission) || usesClaimSuccessor(admission))
+        ...((['expired', 'renewal-revoked', 'transition'].includes(admission) || usesClaimSuccessor(admission) || usesD1Recovery(admission))
           && { G5_TEST_ADMISSION_MODEL_TRACE: admissionModelTrace }),
         ...(admission === 'transition' && { G5_TEST_BLOCKED_CAUSE: '1' }),
         G5_PILOT_GATE_FILE: gate, G5_PILOT_OPENROUTER_KEY: openrouter, G5_PILOT_CLAUDE_TOKEN: openrouter,
@@ -1515,7 +1981,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
     const invokeWithSignal = (signal: AbortSignal, extraPreload: string[], extraEnv: NodeJS.ProcessEnv,
       verb: string, ...args: string[]) => invokeObserved(signal, extraPreload, extraEnv, undefined, verb, ...args);
     const invoke = invokeWithSignal.bind(null, t.signal);
-    const cli = (verb: string, ...args: string[]) => invoke([], {}, verb, ...args);
+    // The guest may have a shallow candidate checkout. Run the pinned release from the
+    // immutable archive, with the same lockfile and an isolated writable release directory.
+    const historical = admission === 'd1-legacy' ? await checkoutLegacyRelease(t, 'ff4a29b') : undefined;
+    const resumeBaseline = historical && await checkoutLegacyRelease(t, '13dc107');
+    const launchRelease = async (release: string, input: string, extraEnv: NodeJS.ProcessEnv, verb: string, args: string[]) => {
+      const entry = join(release, productionPreload);
+      const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
+      return (await launchPilotWrapper(verb, input, args, {
+        cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, ...extraEnv, G5_DISPATCH_PRELOAD: entry,
+          G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
+          G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
+      })).stdout;
+    };
+    const releaseCli = (release: string, input: string, verb: string, ...args: string[]) => launchRelease(release, input, {}, verb, args);
+    const invokeRelease = async (release: string, extraEnv: NodeJS.ProcessEnv, verb: string, ...args: string[]) =>
+      JSON.parse(await launchRelease(release, configPath, extraEnv, verb, args)) as unknown;
+    const invokeHistorical = (verb: string, ...args: string[]) => invokeRelease(historical!, {}, verb, ...args);
+    const cli = (verb: string, ...args: string[]) => historical && verb === 'await-claim'
+      ? invokeHistorical(verb, ...args) : invoke([], {}, verb, ...args);
     const query = (statement: string, args: unknown[]) => withConnection(admin, sql => sql.query(statement, args));
     const restoreTurnFixture = (statement: string, args: unknown[]) => withConnection(admin, connection =>
       transaction(connection, async sql => {
@@ -1762,8 +2246,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           G5_JOURNAL_ROOT: config.custody.directory, G5_JOURNAL_WITNESS: config.custody.witness, G5_JOURNAL_KEY: config.custody.keyFile,
           G5_STOP_AUTHORITY_KEY: await saveHostFile('stop-authority.key', stopAuthorityKey),
           G5_USAGE_BINDING_PATH: await saveHostFile('builder-usage.json', JSON.stringify(usageBinding)),
-          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(tenantRoot, 'artifacts'),
-          G5_SLOT_PATH: join(tenantRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(tenantRoot, 'credentials'),
+          G5_INVENTORY_ROOT: attempt.inventoryRoot, G5_LEDGER_PATH: attempt.ledgerPath, G5_ARTIFACT_ROOT: join(stateRoot, 'artifacts'),
+          G5_SLOT_PATH: join(stateRoot, 'slots.sqlite'), G5_CREDENTIAL_STATE: join(stateRoot, 'credentials'),
           G5_CREDENTIAL_REF: settings.credentialRef, G5_CREDENTIAL_TENANT: canonicalDigest(config.scope),
           G5_DOCKER_BINARY: join(hostRoot, 'fixture-docker'), G5_COLIMA_BINARY: join(hostRoot, 'fixture-colima'),
           G5_HOST_ID: attempt.hostId, G5_DAEMON_ID: attempt.daemonId, G5_BOOT_ID: attempt.bootId, G5_EGRESS_PREFIX: 'g5-fixture',
@@ -1927,16 +2411,8 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 ? JSON.parse((await exec(process.execPath, ['--import', 'tsx', 'test/integration/g5-pilot-cli.ts',
                   files.testPinPath, verb, configFile, ...args], { signal: t.signal })).stdout) as unknown
                 : await invoke([], transitionDispatchEnv(configFile), verb, ...args));
-          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb, async configFile => {
-            const entry = join(release, productionPreload);
-            const services = join(release, 'test/integration/fixtures/g5-admission-planning-preload.ts');
-            const { stdout } = await exec('/bin/sh', ['deploy/g5/host/g5-pilot.sh', verb, configFile, ...args], {
-              cwd: release, signal: t.signal, env: { ...env, ...wrapperEnv, G5_DISPATCH_PRELOAD: entry,
-                G5_DISPATCH_PRELOAD_SHA256: sha256(await readFile(entry)), G5_DISPATCH_SERVICES: services,
-                G5_DISPATCH_SERVICES_SHA256: sha256(await readFile(services)) },
-            });
-            return stdout;
-          });
+          const baseCli = (release: string, verb: string, ...args: string[]) => withCliConfig(target, verb,
+            configFile => releaseCli(release, configFile, verb, ...args));
           const replayCreate = async (successor: ReturnType<typeof callerGrantRef>) => {
             const { rows: [saved] } = await withConnection(clone, sql => sql.query(`SELECT i.request_hash, i.body AS event, g.body AS goal
               FROM v2.inbox i JOIN v2.goals g USING (scope_id, goal_id)
@@ -2104,7 +2580,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         } : undefined;
         await verifyPilotAdmission(t, admission, config, admin, query, cli,
           (goalId, approvalId) => invoke([], { G5_TEST_EXECUTION_DAEMON: 'unavailable-daemon' }, 'run-card', goalId, approvalId),
-          files.ownerKey.privateKey, approval.grantId,
+          files.ownerKey, approval.grantId,
           admissionModelTrace, async claims => {
             const control = postgresPool(await dsn(config.database.control!), 1);
             try {
@@ -2114,32 +2590,59 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 sql.query('SELECT v2.record_run_renewal($1,$2,$3)', [path.goalId, claims.predecessorGrantRef, proof]));
             } finally { await control.end(); }
           }, async (args, hooks) => {
+            const attemptCli = historical && hooks?.prePublish ? invokeHistorical : cli;
           const { worktree, requestFile, manifestFile } = z.object({ worktree: z.string(), requestFile: z.string(),
-            manifestFile: z.string() }).parse(await cli('export', ...args));
+            manifestFile: z.string() }).parse(await attemptCli('export', ...args));
           const manifest = G5ManifestSchema.parse(await readJson(manifestFile));
           const { request } = manifest;
           const reviewFile = join(handoff, request.attemptId + '-review.json');
           const expiry = new Date(Date.now() + 540_000).toISOString();
-          await cli('attest-export', ...args, expiry, '--out', reviewFile);
+          await attemptCli('attest-export', ...args, expiry, '--out', reviewFile);
           const { claims } = G5AttemptReviewSchema.parse(await readJson(reviewFile));
           const response = await files.file('g5-attestation-handoff/' + request.attemptId + '-signature.json', JSON.stringify({
             claims, signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), signing.privateKey).toString('base64url'),
           }));
-          await cli('attest-import', ...args, '--in', response);
-          const { proofFile } = z.object({ proofFile: z.string() }).parse(await cli('attest', ...args, expiry));
+          await attemptCli('attest-import', ...args, '--in', response);
+          const { proofFile } = z.object({ proofFile: z.string() }).parse(await attemptCli('attest', ...args, expiry));
           const hostEnv = await executionHost(worktree, requestFile, manifestFile, proofFile);
-          const driver = './test/integration/fixtures/g5-preload-driver.ts';
+          if (admission === 'd1-legacy') hostEnv.G5_LEDGER_PATH = join(legacyExecutorState, 'publish.sqlite');
+          // Keep the fake daemon transport current, even when the production entry is historical.
+          const driver = fileURLToPath(new URL('./fixtures/g5-preload-driver.ts', import.meta.url));
           const run = (overrides: NodeJS.ProcessEnv = {}) => exec(process.execPath, ['--import', 'tsx', '--import', driver,
             '--import', './src/entry/g5-host-preload.ts', 'src/entry/execution.ts', requestFile],
-          { env: { ...process.env, ...hostEnv,
+          { cwd: hooks?.prePublish && historical ? historical : process.cwd(), env: { ...process.env, ...hostEnv,
             ...(admission === 'post-push-successor' && { G5_TEST_REMOTE_LOG: join(hostRoot, 'publish-remote.jsonl') }),
             ...overrides }, signal: t.signal });
-          const recover = async () => {
+          let readToken: Promise<string> | undefined;
+          const readbackEnv = async () => {
             const claims = { ...fixtureInstallation().claims, permissions: { contents: 'read', pull_requests: 'read' } };
-            const tokenFile = await saveHostFile('read-token.json', JSON.stringify({ token: fixtureToken, receipt: { claims,
-              signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url') } }));
-            return invoke([], { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile }, 'reconcile', ...args);
+            const tokenFile = await (readToken ??= saveHostFile('read-token.json', JSON.stringify({ token: fixtureToken, receipt: { claims,
+              signature: sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), files.ownerKey.privateKey).toString('base64url') } })));
+            return { ...hostEnv, G5_GITHUB_READ_TOKEN_FILE: tokenFile };
           };
+          const releaseReceipt = historical && hooks?.prePublish ? legacyReceiptBytes(legacyDeploymentReceipt(request, config)) : undefined;
+          const deploymentReceipt = releaseReceipt && join(config.custody.directory, 'legacy-deployment-' + request.attemptId + '.json');
+          const receiptConfig = deploymentReceipt && releaseReceipt ? await files.file('legacy-resume-config.json',
+            JSON.stringify({ ...config, legacyDeploymentReceiptDigest: sha256(releaseReceipt) })) : undefined;
+          if (deploymentReceipt && releaseReceipt) await writeFile(deploymentReceipt, releaseReceipt, { flag: 'wx', mode: 0o600 });
+          const readback = async (env: NodeJS.ProcessEnv, verb: string, ...params: string[]) => invoke([], {
+            ...await readbackEnv(), ...(receiptConfig && { G5_TEST_DISPATCH_CONFIG: receiptConfig }), ...env,
+          }, verb, ...params);
+          const recover = () => readback({}, 'reconcile', ...args);
+          if (hooks?.prePublish) {
+            await assert.rejects(run({ G5_TEST_EMPTY_DIFF: '1' }), (error: Error & { stdout?: string }) => {
+              assert.deepEqual(JSON.parse(error.stdout ?? ''), { status: 'blocked', reason: 'publish_diff_denied' });
+              return true;
+            });
+            assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 1, pushes: 0, pulls: 0 });
+            // Both concurrent readers use the same signed transport inputs.
+            await hooks.prePublish({ request, artifacts: hostEnv.G5_ARTIFACT_ROOT, manifestFile, requestFile, readback,
+              ...(deploymentReceipt && { deploymentReceipt }),
+              ...(resumeBaseline && { baselineReadback: async (verb: string, ...params: string[]) =>
+                invokeRelease(resumeBaseline, await readbackEnv(), verb, ...params) }),
+            });
+            return;
+          }
           if (hooks?.losePush) {
             const barrier = join(hostRoot, 'publish-barrier');
             const hide = barrier + '.hidden';
@@ -2186,7 +2689,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             await hooks.recoverAbsence(recover);
             return;
           }
-          await hooks?.beforeRun?.(run);
+          await hooks?.beforeRun?.(run, hostEnv.G5_LEDGER_PATH);
           const barrier = join(hostRoot, 'publish-conflict-barrier');
           const remoteLog = join(hostRoot, 'publish-conflict.jsonl');
           const pending = finding === 'A-03'
@@ -2255,6 +2758,19 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.deepEqual(rows, [{ effect_kind: 'pull' }, { effect_kind: 'push' }]);
             }
           }
+          if (hooks?.verifyPublish) {
+            const { sha } = z.object({ sha: z.string() }).parse(await readJson(hostEnv.G5_TEST_EFFECTS));
+            assert.deepEqual(JSON.parse((await run()).stdout), published);
+            assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 2, pushes: 1, pulls: 1 });
+            assert.ok(request.write);
+            assert.equal(git('show', '-s', '--format=%P', sha).trim(), request.write.baseSha);
+            assert.equal(execFileSync('git', ['-C', worktree, 'show', sha + ':' + request.write.file], { encoding: 'utf8' }), runId + '\n');
+            // Hand the closed successor ledger back to Control for reconciliation.
+            if (admission === 'd1-legacy') await copyFile(hostEnv.G5_LEDGER_PATH, attempt.ledgerPath);
+            assert.partialDeepStrictEqual(await recover(), { attemptId: request.attemptId, published: { number: 7, sha } });
+            await hooks.verifyPublish(request, sha);
+            return;
+          }
           if (admission === 'post-lease-successor' || admission === 'post-push-successor') {
             assert.partialDeepStrictEqual(await readJson(hostEnv.G5_TEST_EFFECTS), { launches: 2, pushes: 1, pulls: 1 });
             const { sha } = z.object({ sha: z.string() }).parse(await readJson(hostEnv.G5_TEST_EFFECTS));
@@ -2314,25 +2830,45 @@ exec "$G5_TEST_NODE" --import "$preload" \\
           const client = new Client({ connection, namespace });
           const goalKey = workflowKey(config.environmentId, goalPath);
           const handle = client.workflow.getHandle(opaqueWorkflowId(goalKey));
-          const admissionActivities = async () => (await handle.fetchHistory()).events?.filter(event =>
-            event.activityTaskScheduledEventAttributes?.activityType?.name === 'recoveryAdmit').length ?? 0;
+          const history = async () => (await handle.fetchHistory()).events ?? [];
+          const admissionActivities = async () => closeAdmissionState(await history()).admissions;
           const claimArgs = [path.goalId, digest, String(reviewer.context.scopeEpoch), 'close-unadmitted-poll'];
+          // Stop the await-claim worker only while the workflow waits on its authorization timer. A worker stopped
+          // with recoveryAdmit open leaves an activity that Temporal times out and the workflow schedules again.
           const admissionReady = async () => {
             const { rows } = await query(`SELECT 1 FROM v2.goal_heads
               WHERE (scope_id,goal_id)=($1,$2) AND sequence=workflow_sequence`, keys.slice(0, 2));
-            return rows.length === 1 && await admissionActivities() > 0;
+            if (rows.length !== 1) return false;
+            const { admissions, parked } = closeAdmissionState(await history());
+            return admissions > 0 && parked;
           };
           try {
             // run-card wakes the workflow and can schedule recoveryAdmit after projecting approval.
             assert.equal(await admissionActivities(), 0);
             const fault = closeExitProbe(t, 72, 'S509_PRERECOVERY');
             const faultEnv = await closeRecoveryFaultEnv();
-            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal,
-              signal => invokeObserved(signal, [], probe ? faultEnv : {}, probe?.observe, 'await-claim', ...claimArgs), admissionReady);
+            const awaitAdmission = (probe?: typeof fault) => waitForCloseRecoveryAdmission(t.signal, signal => {
+              if (probe) return invokeObserved(signal, [], faultEnv, probe.observe, 'await-claim', ...claimArgs);
+              let stopped: Promise<void> | undefined;
+              return invokeObserved(signal, [], {}, child => { stopped = childClosed(child, signal); }, 'await-claim', ...claimArgs)
+                .finally(() => stopped);
+            }, admissionReady);
             await fault.rejects(awaitAdmission(fault));
             assert.equal(await admissionActivities(), 0);
             await projectApproval();
-            await awaitAdmission();
+            // The worker process has closed when awaitAdmission settles. If it left the timer first, the next worker
+            // settles that work. A wait that expires while Temporal or the workflow is still retrying an activity also
+            // goes to the next worker: the retry ends within two waits (see closeAdmissionWaitMs).
+            for (let waits = 1; ; waits++) {
+              const expired = await awaitAdmission().then(() => undefined, (error: unknown) => {
+                if (!(error instanceof CloseAdmissionTimeout)) throw error;
+                return error;
+              });
+              const stopped = closeAdmissionState(await history());
+              if (!expired && stopped.settled) break;
+              if (expired && !stopped.retrying) throw expired;
+              assert.ok(waits < closeAdmissionWaits, `#509 await-claim stopped ${waits} times with Goal work open: ${stopped.tail}`);
+            }
             const { rows: [row] } = await query(`SELECT revision,scope_epoch,workflow_sequence,workflow_token,workflow_lineage,recovery_generation,
               (SELECT token FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence)=($1,$2,1)) AS created_token
               FROM v2.goal_heads WHERE (scope_id,goal_id)=($1,$2)`, keys.slice(0, 2));
@@ -2394,14 +2930,18 @@ exec "$G5_TEST_NODE" --import "$preload" \\
                 body=jsonb_set(body,'{expiresAt}',to_jsonb($3::text)) WHERE (scope_id,grant_id)=($1,$2)`,
               [key, saved.grant_id, saved.expires_at.toISOString()]);
             }));
-            const admissionsBeforeFinish = await admissionActivities();
+            // No worker has run since the admission wait, so the first worker below polls the committed cancel first.
+            const beforeFinish = closeAdmissionState(await history());
+            assert.ok(beforeFinish.settled, '#509 Goal work is open before finish: ' + beforeFinish.tail);
+            const admissionsBeforeFinish = beforeFinish.admissions;
             const closed = await withCloseControl(async () => {
               await interruptClose('finish_cancel');
               return close();
             });
             assert.deepEqual(closed, { status: 'cancelled', sequence: claims.revision + 2, lineage });
             assert.equal((await handle.describe()).status.name, 'COMPLETED');
-            assert.equal(await admissionActivities(), admissionsBeforeFinish);
+            const afterFinish = closeAdmissionState(await history());
+            assert.equal(afterFinish.admissions, admissionsBeforeFinish, '#509 recoveryAdmit scheduled during finish: ' + afterFinish.tail);
             const completed = (await handle.fetchHistory()).events?.filter(event => event.workflowExecutionCompletedEventAttributes);
             assert.equal(completed?.length, 1);
             assert.deepEqual(await close(), closed);
@@ -2410,7 +2950,31 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               WHERE (scope_id,goal_id)=($1,$2) AND workflow_control->>'kind' IN ('cancel','finish_cancel','admitted')
               ORDER BY sequence`, keys.slice(0, 2))).rows, [{ kind: 'cancel' }, { kind: 'finish_cancel' }]);
           } finally { await connection.close(); }
-        } : undefined, authority);
+        } : undefined, authority, admission === 'same-deployment-reissue' ? async (request, approvalId, exactPlanDigest, logicalRunId) => {
+          const { exerciseSameDeploymentCallerReissue } = await import('./g5-caller-grant-reissue.ts');
+          const recovery = postgresPool(await dsn(config.database.recovery!), 1);
+          const connection = Connection.lazy({ address: temporal.frontendAddress });
+          try {
+            const handle = new Client({ connection, namespace }).workflow.getHandle(logicalRunId);
+            const before = await handle.describe();
+            await exerciseSameDeploymentCallerReissue(t, {
+              config, request, path, approvalId, exactPlanDigest, logicalRunId, query, cli, file: files.file,
+              baseCli: (release, verb, ...args) => releaseCli(release, configPath, verb, ...args),
+              restoreFixture: restoreTurnFixture,
+              ownerKey: files.ownerKey, approvalGrantId: approval.grantId,
+              pin: grants => approveCustody(approval, path, { ...callerGrants, ...grants }, undefined, undefined,
+                config.policyDigest, 'caller-reissue-from.json'),
+              useCustody(custodyPath, checksum) {
+                env.G5_APPROVED_CUSTODY_PLAN = custodyPath;
+                env.G5_APPROVED_CUSTODY_DIGEST = checksum;
+              },
+              revoke: targetId => new Recovery(recovery, journal).apply({
+                kind: 'revoke_grant', scope: path.scope, targetId, commandId: 'revoke-reissued-caller',
+              }),
+            });
+            assert.equal((await handle.describe()).runId, before.runId);
+          } finally { await Promise.all([connection.close(), recovery.end()]); }
+        } : undefined);
         return;
       }
       if (production) {
@@ -2884,7 +3448,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
             assert.deepEqual(await identity(), original);
           } else if (mode === 'busy') {
             const retries = await Promise.all([prepare(), prepare()]);
-            assert.ok(retries.every(value => /BLOCKED (plan_critique|prepare_in_progress)/u.test(String(value))));
+            assertBusyCriticRetries(retries);
           } else if (mode === 'lost') {
             await query('DROP TRIGGER test_fail_critic_readback ON v2.pilot_critic_turns', []);
             await expireCriticLease();
@@ -3062,17 +3626,38 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       }
       const firstPrepare = await invoke([], production ? { G5_TEST_PREPARE_RETRY: '1' } : {}, 'prepare');
       const prepared = receipt.parse(firstPrepare);
-      const beforeClaim = await pilotStatus();
-      assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
-        temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
+      if (feedback) {
+        // telegram-v3 permits goal.read for owner-review only. Observe the prepared run independently.
+        await assert.rejects(pilotStatus(), { code: 'role_not_allowed' });
+        const connection = Connection.lazy({ address: temporal.frontendAddress });
+        try {
+          const workflow = await new Client({ connection, namespace }).workflow.getHandle(logicalRunId).describe();
+          assert.equal(workflow.workflowId, logicalRunId);
+          const state = await query(`SELECT b.goal_id,b.request_id,h.workflow_key,h.workflow_lineage,
+            (SELECT count(*)::int FROM v2.scheduler_claims c WHERE (c.scope_id,c.goal_id)=(h.scope_id,h.goal_id)) AS claims
+            FROM v2.request_bindings b JOIN v2.goal_heads h USING (scope_id,goal_id)
+            WHERE (b.environment_id,b.scope_id,b.request_namespace,b.request_id)=($1,$2,$3,$4)`,
+          [config.environmentId, key, pilotRequestNamespace, settings.runId]);
+          assert.deepEqual(state.rows, [{ goal_id: path.goalId, request_id: settings.runId,
+            workflow_key: workflowKey(config.environmentId, goalPath), workflow_lineage: workflow.runId, claims: 0 }]);
+        } finally {
+          await connection.close();
+        }
+      } else {
+        const beforeClaim = await pilotStatus();
+        assert.partialDeepStrictEqual(beforeClaim.status, { goalId: goalPath.goalId, logicalRunId, legacyPilotRunId: settings.runId,
+          temporalRunId: beforeClaim.temporalRunId, claimRequestId: null, attemptId: null });
+        if (baseline) {
+          assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
+            planId: path.planId, phase: 'awaiting_approval' });
+        }
+      }
       if (production) assert.equal(prepared.planDigest, critiquedDigest);
-      await files.file('prepared.json', JSON.stringify(prepared));
+      await writeFile(preparedFile, JSON.stringify(prepared), { mode: 0o600 });
       const retryPrepare = await cli('prepare');
       assert.deepEqual(receipt.parse(retryPrepare), prepared);
       if (baseline) {
         assert.deepEqual(prepared.taskPath, { ...path, taskId: 'g5-proof' });
-        assert.partialDeepStrictEqual(beforeClaim.status, { logicalRunId: legacyPilotVector.workflowId,
-          planId: path.planId, phase: 'awaiting_approval' });
         assert.deepEqual(requestIdentity.parse(firstPrepare), baseline);
         assert.deepEqual(requestIdentity.parse(retryPrepare), baseline);
         const bindings = await query(`SELECT goal_id,request_id,create_command_id FROM v2.request_bindings
@@ -3094,7 +3679,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
       };
       assert.equal(card.planDigest, prepared.planDigest);
       assert.deepEqual(card.task.path, prepared.taskPath);
-      if (telegramRace) {
+      if (telegramRace || feedback) {
         const route = { botId: '1001', chatId: '-2001', topicId: '301', ownerUserId: '4001' };
         const configFor = (name: string, dispatch: typeof settings, telegram: typeof route, ownerOverride = owner) =>
           files.file(name + '.json', JSON.stringify({ ...config, dispatch: { ...dispatch, telegram },
@@ -3118,10 +3703,25 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         const primary = await configFor('telegram-primary', settings, route);
         const otherSettings = { ...settings, runId: 'second-dispatch-rehearsal' };
         const otherPath = pilotPlanPath(config, otherSettings.runId);
+        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
+        if (feedback) {
+          const { telegramReviewFeedbackCase } = await import('./telegram-review-feedback.ts');
+          const bound = await call(primary, 'bind-telegram', preparedArgs, primaryCustody);
+          await telegramReviewFeedbackCase(t, feedback, {
+            config, openApp: () => postgresPool(appDsn, 2, { connectionTimeoutMillis: 4_000 }),
+            admin, journal, route, target: goalPath, planDigest: card.planDigest, reviewRef: card.reviewId, bound,
+            async supersede() {
+              await cli('prepare');
+              const next = z.object({ reviewId: z.uuid() }).parse(await cli('review', path.goalId));
+              assert.notEqual(next.reviewId, card.reviewId);
+              return next.reviewId;
+            },
+          });
+          return;
+        }
         const secondRoute = telegramRace === 'run' ? { ...route, botId: '1002', topicId: '302', ownerUserId: '4002' } : route;
         const secondSettings = telegramRace === 'run' ? settings : otherSettings;
         const second = await configFor('telegram-second', secondSettings, secondRoute);
-        const primaryCustody = await telegramCustody('telegram-primary', settings, route);
         const secondCustody = await telegramCustody('telegram-second', secondSettings, secondRoute);
         const broker = new PrincipalBroker(app, journal, config, (credential: {
           channel: 'gogo_telegram' | 'worker'; externalId: string;
@@ -3928,7 +4528,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
         canonicalRef: spec.canonicalRef, baseOid: spec.baseOid, queueId: isolation.queueId, credentialRef: spec.credentialRef,
         worktreeId: spec.worktreeId, sessionId: request.sessionId, leaseId: request.leaseId, leaseEpoch: request.leaseEpoch,
         allowedPathsDigest: spec.allowedPathsDigest });
-      await files.file('workspace.json', JSON.stringify(spec));
+      await writeFile(workspaceFile, JSON.stringify(spec), { mode: 0o600 });
       const requestFile = await files.file('execution-request.json', JSON.stringify(request));
       const awaitClaim = (attempt = requestId) => cli('await-claim', path.goalId, card.planDigest, String(prepared.scopeEpoch), attempt);
       let latestAttempt = requestId;
@@ -4631,7 +5231,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               return;
             }
 
-            const denialDirectory = join(tenantRoot, 'artifacts');
+            const denialDirectory = join(stateRoot, 'artifacts');
             let publicationProofDigest: string | undefined;
             let prePublishConfig: string | undefined;
             if (prePublishRelease) {
@@ -4650,25 +5250,33 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
 
               const snapshotArgs = [dirname(manifestFile), attempt.inventoryRoot, denialDirectory, attempt.ledgerPath] as const;
-              const action = canonicalDigest({ repositoryId: pilotTarget.repositoryId, key: exported.write?.key });
-              // A discarded preparation still proves there was a publication attempt for this key.
-              const ledger = new DatabaseSync(attempt.ledgerPath);
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
+              const snapshotSource = () => exec(process.execPath, ['--import', 'tsx', 'tools/g5-stopped-snapshot.ts',
+                ...snapshotArgs], { signal: subtest.signal });
+              const provenance = join(stateRoot, '.publish-ledger.json');
+              await rename(provenance, provenance + '.offline');
               try {
-                ledger.prepare('INSERT INTO g5_publish(key,prepared) VALUES (?,?)')
-                  .run(action, JSON.stringify({ intent: canonicalDigest(action), status: 'discarded' }));
-                await assert.rejects(snapshotStoppedClaim(...snapshotArgs),
-                  (error: unknown) => error instanceof PilotBlocked && error.message === 'release_stopped_publication');
+                await assert.rejects(snapshotSource(), /release_stopped_publication/u);
                 assert.deepEqual(await claimEvidence(), [{ disposition: 'leased', verified: true }]);
-              } finally {
-                ledger.prepare('DELETE FROM g5_publish WHERE key=?').run(action);
-                ledger.close();
-              }
-              const snapshot = await snapshotStoppedClaim(...snapshotArgs);
+              } finally { await rename(provenance + '.offline', provenance); }
+
+              const { stdout } = await snapshotSource();
+              const snapshot = z.object({ directory: z.string(), requestDigest: digest, evidenceDigest: digest,
+                publicationProofDigest: digest }).parse(JSON.parse(stdout));
+              assert.equal(snapshot.requestDigest, canonicalDigest(exported));
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               subtest.after(() => rm(snapshot.directory, { recursive: true, force: true }));
               assert.equal(snapshot.evidenceDigest, stopped?.verified_stop_digest);
-              publicationProofDigest = digest.parse(snapshot.publicationProofDigest);
+              publicationProofDigest = snapshot.publicationProofDigest;
+              const runtimeRoot = await mkdtemp(join(hostRoot, 'runtime-custody-'));
+              const runtimeInventory = join(runtimeRoot, 'inventory');
+              const runtimeArtifacts = join(runtimeRoot, 'artifacts');
+              await Promise.all([
+                cp(join(snapshot.directory, 'inventory'), runtimeInventory, { recursive: true }),
+                cp(join(snapshot.directory, 'artifacts'), runtimeArtifacts, { recursive: true }),
+              ]);
               prePublishConfig = await files.file('release-runtime-custody.json', JSON.stringify({ ...config,
-                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: join(snapshot.directory, 'inventory') } },
+                dispatch: { ...settings, attempt: { ...attempt, inventoryRoot: runtimeInventory, artifactRoot: runtimeArtifacts } },
               }));
 
               // Run the commands from the exported manifest in a disposable linked worktree.
@@ -4730,6 +5338,10 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               assert.partialDeepStrictEqual(receipt, { action: claims.action, evidenceDigest: claims.evidenceDigest,
                 attemptId: claims.attemptId, from: 'leased', to: 'cancelled' });
               assert.deepEqual(await releaseRuntime(), receipt);
+              assert.deepEqual((await query('SELECT receipt FROM v2.stopped_claim_releases WHERE scope_id=$1', [key])).rows,
+                [{ receipt }]);
+              assert.partialDeepStrictEqual(await readJson(effects), { launches: 1, pushes: 0, pulls: 0 });
+              await assert.rejects(lstat(attempt.ledgerPath), { code: 'ENOENT' });
               assert.deepEqual(await claimEvidence(), [{ disposition: 'cancelled', verified: true }]);
               assert.partialDeepStrictEqual(await runCard(), { status: 'signature_required', approvalId });
               const { rows: [oldGoal] } = await query('SELECT admission_open,workflow_phase FROM v2.goal_heads WHERE scope_id=$1 AND goal_id=$2',
@@ -5242,14 +5854,91 @@ async function waitForMarker(signal: AbortSignal, file: string, matches: (value:
   }, 15, child.then(outcome => assert.fail('worker finished before ' + file + ': ' + JSON.stringify(outcome))));
 }
 
+interface CloseHistoryEvent {
+  eventId?: unknown;
+  timerStartedEventAttributes?: object | null;
+  timerFiredEventAttributes?: object | null;
+  activityTaskScheduledEventAttributes?: { activityType?: { name?: string | null } | null } | null;
+  activityTaskCompletedEventAttributes?: { scheduledEventId?: unknown } | null;
+  activityTaskFailedEventAttributes?: { scheduledEventId?: unknown } | null;
+  activityTaskTimedOutEventAttributes?: { scheduledEventId?: unknown } | null;
+  activityTaskCanceledEventAttributes?: { scheduledEventId?: unknown } | null;
+}
+
+/**
+ * #509: where the Goal workflow stands on admission, read from its history.
+ * settled: every activity is closed and the last closed one is a completed recoveryAdmit. No worker has anything
+ * left to retry, so the next activity can only be a poll.
+ * parked: settled, and the workflow has started the timer of its authorization wait.
+ * retrying: an activity is open, or the last closed one failed or timed out and the workflow will run it again.
+ */
+export function closeAdmissionState(events: readonly CloseHistoryEvent[]) {
+  const name = (event: CloseHistoryEvent | undefined) => event?.activityTaskScheduledEventAttributes?.activityType?.name;
+  const scheduled = new Map(events.filter(event => event.activityTaskScheduledEventAttributes)
+    .map(event => [Number(event.eventId), event]));
+  const closures = events.flatMap(event => {
+    const completed = event.activityTaskCompletedEventAttributes;
+    const closed = completed ?? event.activityTaskFailedEventAttributes ?? event.activityTaskTimedOutEventAttributes
+      ?? event.activityTaskCanceledEventAttributes;
+    return closed ? [{ scheduled: Number(closed.scheduledEventId), completed: Boolean(completed) }] : [];
+  });
+  const open = new Set(scheduled.keys());
+  for (const closure of closures) open.delete(closure.scheduled);
+  const last = closures.at(-1);
+  const settled = open.size === 0 && last?.completed === true && name(scheduled.get(last.scheduled)) === 'recoveryAdmit';
+  const tail = events.slice(-12).map(event => {
+    const kind = Object.entries(event).find(([key, value]) => key.endsWith('EventAttributes') && value != null)?.[0]
+      .replace(/EventAttributes$/u, '') ?? 'event';
+    return Number(event.eventId) + ':' + kind + (name(event) ? '(' + name(event) + ')' : '');
+  }).join(' ');
+  return { admissions: [...scheduled.values()].filter(event => name(event) === 'recoveryAdmit').length,
+    settled, parked: settled && Boolean(events.at(-1)?.timerStartedEventAttributes),
+    retrying: open.size > 0 || last?.completed === false, tail };
+}
+
+/**
+ * #509: settles when the child process has closed. An aborted execFile rejects as soon as SIGTERM is sent, while the
+ * Temporal worker still drains accepted tasks (shutdownForceTime 30 s). The force time starts when `stop` aborts,
+ * which is when execFile sends SIGTERM. A child still open after it is killed.
+ */
+export function childClosed(child: ChildProcess, stop: AbortSignal, forceMs = 35_000): Promise<void> {
+  return new Promise(resolve => {
+    let force: NodeJS.Timeout | undefined;
+    const arm = () => { force = setTimeout(() => child.kill('SIGKILL'), forceMs); };
+    if (stop.aborted) arm();
+    else stop.addEventListener('abort', arm, { once: true });
+    child.once('close', () => {
+      stop.removeEventListener('abort', arm);
+      clearTimeout(force);
+      resolve();
+    });
+  });
+}
+
+/**
+ * #509: one admission wait, and how many the close test allows. An activity left open by a stopped worker closes
+ * within scheduleToCloseTimeout (45 s). The workflow then retries it after at most transitionRetry.maxDelayMs (4 s),
+ * and that attempt ends within startToCloseTimeout (10 s). 59 s fits in the two waits after the first.
+ */
+export const closeAdmissionWaitMs = 32_000;
+export const closeAdmissionWaits = 3;
+export class CloseAdmissionTimeout extends Error {
+  constructor(cause: unknown) { super(`#509 admission was not ready after ${closeAdmissionWaitMs} ms`, { cause }); }
+}
+
 export async function waitForCloseRecoveryAdmission(signal: AbortSignal, startPolling: (signal: AbortSignal) => Promise<unknown>,
   admissionReady: () => Promise<boolean>) {
   const pollAbort = new AbortController();
   const polling = startPolling(AbortSignal.any([signal, pollAbort.signal]));
   void polling.catch(() => undefined);
+  const bound = AbortSignal.timeout(closeAdmissionWaitMs);
   try {
-    await waitForCondition(AbortSignal.any([signal, AbortSignal.timeout(32_000)]), admissionReady, 100,
+    await waitForCondition(AbortSignal.any([signal, bound]), admissionReady, 100,
       polling.then(() => assert.fail('await-claim exited before recoveryAdmit')));
+  } catch (error) {
+    // Only the bound itself is a timeout. A caller abort or an early child exit keeps its own error.
+    if (!bound.aborted || signal.aborted || error instanceof assert.AssertionError) throw error;
+    throw new CloseAdmissionTimeout(error);
   } finally {
     pollAbort.abort();
     await Promise.allSettled([polling]);
@@ -5639,4 +6328,9 @@ export async function g5BudgetContinuityCase(t: TestContext, testCase: 'C07' | '
 export function g5PilotTelegramBindingCase(t: TestContext, conflict: 'run' | 'topic') {
   return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false,
     undefined, undefined, undefined, undefined, undefined, conflict);
+}
+
+export function g5PilotTelegramFeedbackCase(t: TestContext, feedback: FeedbackCase) {
+  return g5PilotDispatchCase(t, false, false, undefined, undefined, false, false, undefined, false,
+    undefined, undefined, undefined, undefined, undefined, undefined, feedback);
 }

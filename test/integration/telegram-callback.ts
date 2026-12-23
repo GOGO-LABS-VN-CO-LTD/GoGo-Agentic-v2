@@ -365,6 +365,8 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
     await t.test(label, async () => {
       const before = await effects();
       const state = await lane();
+      // Read through the fixture's own deployment digest, before the callback profile is pinned.
+      const { revision } = await reviews.status(telegram, target);
       await pin(callbackDigest);
       try {
         const principals = new PrincipalBroker(app, journal, callbackDeployment, (sender: TelegramAddress) => Promise.resolve({
@@ -385,7 +387,6 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
         const generation = String(cursor?.generation);
         const poll: TelegramPollUpdate = { botId: address.botId, epoch: String(cursor?.epoch), generation, updateId: Number(cursor?.offset),
           binding: { bindingId: 'topic-301', path: target, reviewRef: v1ReviewRef } };
-        const { revision } = await reviews.status(telegram, target);
         const respond = (updateId: number, token: string) => {
           const commandId = telegramReviewCommandId(address.botId, updateId, generation);
           return { kind: 'respond_owner_review', path: target, commandId, eventId: commandId, correlationId: commandId,

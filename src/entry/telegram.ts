@@ -11,7 +11,8 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy
 import { PrincipalBindingMissing } from '../persistence/principal-broker.ts';
 import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
-import { claimTelegramIntakeTopic, resolveTelegramIntakeRoute, telegramIntakeBotBound, TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
+import type { Sql } from '../persistence/postgres.ts';
+import { advanceTelegramIntakeReply, telegramIntakeTopicTaken, claimTelegramIntakeTopic, resolveTelegramIntakeRoute, telegramIntakeBotBound, TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
@@ -209,14 +210,21 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
   const operator = new PrincipalBroker(pool, journal, deployment, () => Promise.resolve({ ...config.pollOperator, channel: 'worker' }));
   const lane = new TelegramPoll(pool, operator.transactions, await operator.resolve(undefined, product), bot.botId);
   const transport = config.transportForBot(bot);
-  async function recheckRoute() {
-    const { route, bound } = await lane.withBot(async sql => ({
-      route: await resolveTelegramIntakeRoute(sql, deployment.environmentId, product, expected),
-      bound: await telegramIntakeBotBound(sql, deployment.environmentId, bot.botId),
-    }));
+  async function checkRoute(sql: Sql) {
+    const route = await resolveTelegramIntakeRoute(sql, deployment.environmentId, product, expected);
     if (!route || canonicalDigest(route) !== canonicalDigest(expected)) throw new Error('telegram_host_route_lost');
-    // A Goal-bound lane shares this bot's cursor. Stop before consuming an update that belongs to it.
-    if (bound) throw new Error('telegram_intake_bot_bound');
+    if (await telegramIntakeBotBound(sql, deployment.environmentId, bot.botId)) throw new Error('telegram_intake_bot_bound');
+  }
+  function withIntakeFence<T>(work: (sql: Sql) => Promise<T>) {
+    return lane.withBot(async sql => {
+      // The binding activation trigger takes the same lock. Read committed sees its commit after waiting.
+      await sql.query("SELECT pg_advisory_xact_lock(hashtextextended('telegram-intake-binding:' || $1, 0))", [bot.botId]);
+      await checkRoute(sql);
+      return work(sql);
+    });
+  }
+  async function recheckRoute() {
+    await lane.withBot(checkRoute);
     await host.gate();
   }
   async function authorize(envelope: unknown) {
@@ -262,34 +270,48 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
       }
       if (updateId < offset) return lane.markCursorConflict(poll);
       const result = await authorize(envelope);
-      if ('ignored' in result) {
-        await lane.discard(update, result.ignored);
+      if (result.ignored) {
+        const disposition = result.ignored;
+        await withIntakeFence(sql => lane.discardIn(sql, update, disposition));
         dispositions.push({ updateId, disposition: result.ignored, eventId: null });
         continue;
       }
       if (result.unclear) {
-        // Ask again in the same Topic. Nothing is claimed, so the Owner can resend there.
         const address = result.unclear;
-        await recheckRoute();
-        await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakeRepoUnclearReply.text);
-        await lane.discard(update, 'reply');
-        dispositions.push({ updateId, disposition: 'reply', eventId: null, reply: { ...telegramIntakeRepoUnclearReply } });
+        await host.gate();
+        const disposition = await withIntakeFence(async sql => {
+          const taken = await telegramIntakeTopicTaken(sql, deployment.environmentId, expected, address.topicId);
+          const decision = taken ? 'rejected' : 'reply';
+          await lane.discardIn(sql, update, decision);
+          return decision;
+        });
+        if (disposition === 'reply') await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakeRepoUnclearReply.text);
+        dispositions.push({ updateId, disposition, eventId: null,
+          ...(disposition === 'reply' && { reply: telegramIntakeRepoUnclearReply }) });
         continue;
       }
       if (!result.authorized) throw new Error('telegram_intake_state');
       const { address, messageDigest } = result.authorized;
-      // One request per Topic: the first accepted message claims it before any reply leaves.
-      const claim = await lane.withBot(sql => claimTelegramIntakeTopic(sql, deployment.environmentId, expected,
-        { topicId: address.topicId, generation, updateId, messageDigest }));
+      const claim = await withIntakeFence(async sql => {
+        const state = await claimTelegramIntakeTopic(sql, deployment.environmentId, expected,
+          { topicId: address.topicId, generation, updateId, messageDigest });
+        if (state === 'taken') await lane.discardIn(sql, update, 'rejected');
+        return state;
+      });
       if (claim === 'taken') {
-        await lane.discard(update, 'rejected');
         dispositions.push({ updateId, disposition: 'rejected', eventId: null });
         continue;
       }
-      await recheckRoute();
-      // At most once: after a lost ledger write the reply may already be out, so a replayed claim sends nothing.
-      if (claim === 'claimed') await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakePendingReply.text);
-      await lane.discard(update, 'reply');
+      if (claim === 'sending') throw new Error('telegram_reply_unconfirmed');
+      if (claim === 'pending') {
+        await host.gate();
+        const advance = (sql: Sql, state: 'sending' | 'sent') => advanceTelegramIntakeReply(sql, deployment.environmentId,
+          expected, address.topicId, generation, updateId, state);
+        await withIntakeFence(sql => advance(sql, 'sending'));
+        await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakePendingReply.text);
+        await lane.withBot(sql => advance(sql, 'sent'));
+      }
+      await withIntakeFence(sql => lane.discardIn(sql, update, 'reply'));
       dispositions.push({ updateId, disposition: 'reply', eventId: null, reply: { ...telegramIntakePendingReply } });
     }
     return { status: 'completed', offset, dispositions };

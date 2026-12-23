@@ -52,10 +52,16 @@ export async function telegramIntakeBotBound(sql: Sql, environmentId: string, bo
   return bound;
 }
 
-export type TelegramIntakeClaim = 'claimed' | 'replayed' | 'taken';
+export async function telegramIntakeTopicTaken(sql: Sql, environmentId: string, route: TelegramIntakeRoute, topicId: string) {
+  requireTransaction(sql);
+  const { rows } = await sql.query('SELECT v2.telegram_intake_topic_taken($1,$2,$3,$4) AS taken',
+    [environmentId, route.botId, route.chatId, topicId]);
+  return z.boolean().parse(rows[0]?.taken);
+}
+const replyState = z.enum(['pending', 'sending', 'sent']);
+type TelegramIntakeClaim = z.infer<typeof replyState> | 'taken';
 
-// One request per Topic across every Product. `replayed` is this same update after a lost ledger write:
-// the reply may already be out, so the caller must not send it again.
+// A replay can resume only the same route, update and message.
 export async function claimTelegramIntakeTopic(sql: Sql, environmentId: string, route: TelegramIntakeRoute,
   { topicId, generation, updateId, messageDigest }: { topicId: string; generation: string; updateId: number; messageDigest: string },
 ): Promise<TelegramIntakeClaim> {
@@ -65,11 +71,20 @@ export async function claimTelegramIntakeTopic(sql: Sql, environmentId: string, 
     (environment_id,bot_id,chat_id,topic_id,scope_id,route_id,generation,update_id,message_digest)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING 1 AS claimed`,
   [...key, scopeKey(route.scope), route.routeId, generation, updateId, messageDigest]);
-  if (inserted.rowCount === 1) return 'claimed';
-  const { rows } = await sql.query(`SELECT generation::text,update_id::text,message_digest FROM v2.telegram_intake_topics
+  if (inserted.rowCount === 1) return 'pending';
+  const { rows } = await sql.query(`SELECT generation::text,update_id::text,message_digest,route_id,reply_state FROM v2.telegram_intake_topics
     WHERE (environment_id,bot_id,chat_id,topic_id)=($1,$2,$3,$4)`, key);
   const prior = rows[0];
   // Invisible (another Product) or another message: the Topic is taken.
   return prior && prior.generation === generation && prior.update_id === String(updateId)
-    && prior.message_digest === messageDigest ? 'replayed' : 'taken';
+    && prior.route_id === route.routeId && prior.message_digest === messageDigest ? replyState.parse(prior.reply_state) : 'taken';
+}
+
+export async function advanceTelegramIntakeReply(sql: Sql, environmentId: string, route: TelegramIntakeRoute,
+  topicId: string, generation: string, updateId: number, state: 'sending' | 'sent') {
+  requireTransaction(sql);
+  const result = await sql.query(`UPDATE v2.telegram_intake_topics SET reply_state=$7
+    WHERE (environment_id,route_id,topic_id,generation,update_id,reply_state)=($1,$2,$3,$4,$5,$6)`,
+  [environmentId, route.routeId, topicId, generation, updateId, state === 'sending' ? 'pending' : 'sending', state]);
+  if (result.rowCount !== 1) throw new Error('telegram_reply_unconfirmed');
 }

@@ -243,6 +243,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'telegram_intake_routes.allowed_paths') row[name] = ['src'];
     else if (key === 'telegram_intake_routes.active') row[name] = true;
     // A Topic claim references its Product's one active route; each probe claims its own Topic.
+    else if (key === 'telegram_intake_topics.reply_state') row[name] = 'pending';
     else if (key === 'telegram_intake_topics.route_id') row[name] = `${goalId}-telegram-intake`;
     else if (key === 'telegram_intake_topics.environment_id') row[name] = fixtureDeployment.environmentId;
     else if (key === 'telegram_intake_topics.bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';

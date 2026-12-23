@@ -126,9 +126,14 @@ export class TelegramPoll {
     return this.withBot(sql => readUpdate(sql, this.botId, update.generation, update.updateId));
   }
 
-  discard(update: TelegramPollUpdate, disposition: DiscardDisposition) {
+  discardIn(sql: Sql, update: TelegramPollUpdate, disposition: DiscardDisposition) {
+    requireTransaction(sql);
     if (update.botId !== this.botId) throw new Error('telegram_poll_binding_mismatch');
-    return this.withBot(sql => writeUpdate(sql, scopeKey(this.context.principal.scope), update, disposition));
+    return writeUpdate(sql, scopeKey(this.context.principal.scope), update, disposition);
+  }
+
+  discard(update: TelegramPollUpdate, disposition: DiscardDisposition) {
+    return this.withBot(sql => this.discardIn(sql, update, disposition));
   }
 }
 

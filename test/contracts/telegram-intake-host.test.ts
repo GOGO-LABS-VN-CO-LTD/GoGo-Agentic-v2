@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -73,4 +73,10 @@ void test('#269 A1 F-04 the Owner-signed Telegram policy steps go default -> v3 
   // A v4 that drifts from the generated profile is not v4.
   const drifted = { ...v4, operations: v4.operations.filter(row => row.operationId !== 'telegram.command.goal-question') };
   assert.throws(() => requireTelegramPolicyPair(v3, drifted), /transition_policy_delta/u);
+});
+
+void test('#269 confirm F-08 bot-bound definer requires an active route of the selected scope', async () => {
+  const migration = await readFile(new URL('../../migrations/0099_telegram_intake_route.sql', import.meta.url), 'utf8');
+  const body = migration.split('CREATE FUNCTION v2.telegram_intake_bot_bound(')[1]?.split('$$;')[0];
+  assert.match(body ?? '', /FROM v2\.telegram_intake_routes r\s+WHERE r\.active AND r\.scope_id = v2\.selected_scope\(\)\s+AND r\.environment_id = target_environment AND r\.bot_id = target_bot/u);
 });

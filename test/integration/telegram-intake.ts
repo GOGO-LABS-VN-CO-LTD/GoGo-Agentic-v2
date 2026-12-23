@@ -3,10 +3,11 @@ import type { TestContext } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { telegramIntakePendingReply, telegramIntakeRepoUnclearReply, telegramOnce } from '../../src/entry/telegram.ts';
+import { PrincipalBroker } from '../../src/persistence/policy.ts';
 import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
-import { gogo } from '../contracts/fixtures.ts';
+import { gogo, productB } from '../contracts/fixtures.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { address } from '../fixtures/telegram-review.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
@@ -48,14 +49,34 @@ export async function telegramIntakeCase(t: TestContext, { admin, app, journal, 
     (SELECT count(*)::int FROM v2.telegram_bindings) AS bindings, (SELECT count(*)::int FROM v2.policy_decisions) AS decisions`)).rows[0]);
   const ledger = () => withConnection(admin, async sql => (await sql.query(`SELECT update_id::int,disposition,goal_id,command_id
     FROM v2.telegram_updates WHERE bot_id=$1 ORDER BY update_id`, [route.botId])).rows);
+  // A poll operator's bot setting alone does not commission another Product's bot.
+  const foreignBot = '987654';
+  await provision(admin, async sql => {
+    const foreign = row('intake-product-b');
+    foreign[2] = foreignBot;
+    foreign[4] = scopeKey(productB);
+    await sql.query(insert, foreign);
+    await seedTelegramBinding(sql, 'intake-product-b-bound', { scope: productB, goalId: 'foreign-goal' },
+      'GoGo-BE#907', { ...address, botId: foreignBot });
+  });
+  const operator = new PrincipalBroker(app, journal, fixtureDeployment, () => Promise.resolve({
+    externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service', channel: 'worker' }));
+  const context = await operator.resolve(undefined, gogo);
+  await operator.transactions.run(context, { action: 'read', purpose: 'telegram-poll' }, async sql => {
+    for (const [botId, expected] of [[route.botId, false], [foreignBot, null]] as const) {
+      await sql.query("SELECT set_config('v2.telegram_bot',$1,true)", [botId]);
+      const result = await sql.query('SELECT v2.telegram_intake_bot_bound($1,$2) AS bound', [fixtureDeployment.environmentId, botId]);
+      assert.equal(result.rows[0]?.bound, expected);
+    }
+  });
   const baseline = await counts();
   const sent: unknown[] = [];
   let polls = 0;
-  const run = (updates: unknown[]) => telegramOnce({
+  const run = (updates: unknown[], gate: () => Promise<void> = () => Promise.resolve()) => telegramOnce({
     pool: app, journal, deployment: { ...fixtureDeployment, telegramProduct: gogo },
     bot: { botId: route.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, senderSessionId: 'tg-intake-owner',
-    host: { gate: () => Promise.resolve(), verifyBot: () => Promise.resolve(), intakeRoute: route },
+    host: { gate, verifyBot: () => Promise.resolve(), intakeRoute: route },
     authority: { resolvePlanDigests: () => assert.fail('plan'), resolveDecision: () => assert.fail('decision'),
       resolveReplan: () => assert.fail('replan') },
     grant: () => assert.fail('intake must not resolve a grant'), intake: emptyGoalIntake,
@@ -75,11 +96,12 @@ export async function telegramIntakeCase(t: TestContext, { admin, app, journal, 
     text(4, 'Wrong Owner', { from: { id: 999, is_bot: false } }), text(5, 'Wrong chat', { chat: { id: -9999 } }),
     text(6, '/goal-new@ProjectBot repo:other-org/other-repo X'), text(7, 'Bổ sung cho yêu cầu 1', { message_thread_id: 501 }),
     text(8, 'Bot', { from: { id: Number(route.botId), is_bot: true } }), text(9, 'repo: other-org/other-repo X'),
+    text(10, 'repo: other/x', { message_thread_id: 501 }),
   ];
   const first = await run(updates);
   assert.deepEqual(first.dispositions.map(({ updateId, disposition, eventId }) => [updateId, disposition, eventId]), [
     [1, 'reply', null], [2, 'reply', null], [3, 'rejected', null], [4, 'rejected', null], [5, 'rejected', null],
-    [6, 'rejected', null], [7, 'rejected', null], [8, 'bot_origin', null], [9, 'reply', null]]);
+    [6, 'rejected', null], [7, 'rejected', null], [8, 'bot_origin', null], [9, 'reply', null], [10, 'rejected', null]]);
   assert.deepEqual(sent.map(body => (body as { message_thread_id: number }).message_thread_id), [501, 502, 509]);
   assert.deepEqual(first.dispositions.flatMap(({ reply }) => reply && 'text' in reply ? [reply.text] : []),
     [telegramIntakePendingReply.text, telegramIntakePendingReply.text, telegramIntakeRepoUnclearReply.text]);
@@ -100,8 +122,22 @@ export async function telegramIntakeCase(t: TestContext, { admin, app, journal, 
   assert.equal(sent.length, 3);
 
   // A Goal-bound lane on the same bot owns the shared cursor: intake stops before getUpdates.
-  await provision(admin, sql => seedTelegramBinding(sql, 'intake-bound-507', { scope: gogo, goalId: 'intake-running-goal' },
-    'GoGo-BE#907', { ...address, topicId: '507' }));
+  const beforeRace = polls;
+  await assert.rejects(run([{ update_id: 11, callback_query: { id: 'cb', data: 'approve' } }], async () => {
+    if (polls === beforeRace) return;
+    await provision(admin, async sql => {
+      await seedTelegramBinding(sql, 'intake-bound-507', { scope: gogo, goalId: 'intake-running-goal' },
+        'GoGo-BE#907', { ...address, topicId: '507' });
+      // A concurrent intake cannot acquire its fence while this activation is uncommitted.
+      await withConnection(app, async other => {
+        const probe = await other.query("SELECT pg_try_advisory_xact_lock(hashtextextended('telegram-intake-binding:' || $1,0)) AS acquired",
+          [route.botId]);
+        assert.equal(probe.rows[0]?.acquired, false);
+      });
+    });
+  }), /telegram_intake_bot_bound/);
+  assert.deepEqual(await ledger(), first.dispositions.map(({ updateId, disposition }) =>
+    ({ update_id: updateId, disposition, goal_id: null, command_id: null })));
   const boundPolls = polls;
   await assert.rejects(run([text(10, 'while bound')]), /telegram_intake_bot_bound/);
   assert.equal(polls, boundPolls);

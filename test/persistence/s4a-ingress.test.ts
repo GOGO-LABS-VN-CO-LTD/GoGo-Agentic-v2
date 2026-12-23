@@ -240,16 +240,21 @@ const intakeText = (updateId: number, text: string, overrides: Record<string, un
   message_thread_id: 500 + updateId, is_topic_message: true, ...overrides,
 } });
 
-type IntakeClaim = { generation: string; update_id: string; message_digest: string } | 'foreign';
+type IntakeClaim = { generation: string; update_id: string; message_digest: string; reply_state?: string } | 'foreign';
 
 async function telegramIntakeFixture({ routeRows = true, botBound = false, owner = true, route = intakeRoute,
-  claims = new Map<string, IntakeClaim>(), failLedgerOnce = false }:
+  claims = new Map<string, IntakeClaim>(), failLedgerOnce = false, afterGate, loseAck = false }:
   { routeRows?: boolean; botBound?: boolean; owner?: boolean; route?: typeof intakeRoute; claims?: Map<string, IntakeClaim>;
-    failLedgerOnce?: boolean } = {}) {
+    failLedgerOnce?: boolean; afterGate?: (claims: Map<string, IntakeClaim>, pollStarted: boolean) => boolean; loseAck?: boolean } = {}) {
   let epoch = 0;
+  let fenced = false;
+  let checkedUnderFence = false;
   let ledgerFailure = failLedgerOnce;
+  const recorded = new Map<number, string>();
   const requests: { method: string; body: Record<string, unknown> }[] = [];
   const f = await harness(cli, { query: (sql, args) => {
+    if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') { fenced = false; checkedUnderFence = false; }
+    if (sql.includes("pg_advisory_xact_lock(hashtextextended('telegram-intake-binding:'")) fenced = true;
     if (sql.includes('v2.resolve_principal') && args[0] === 'worker') return [{
       scope_id: scopeKey(gogo), actor_id: 'poll-service', principal_id: 'poll-service', role: 'service', epoch: cli.scopeEpoch,
     }];
@@ -257,17 +262,27 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     if (sql.includes('FROM v2.telegram_intake_routes')) return routeRows ? [{ route_id: intakeRoute.routeId,
       owner_user_id: intakeRoute.ownerUserId, repository: intakeRoute.repository, base_ref: intakeRoute.baseRef,
       allowed_paths: intakeRoute.allowedPaths }] : [];
-    if (sql.includes('v2.telegram_intake_bot_bound')) return [{ bound: botBound }];
+    if (sql.includes('v2.telegram_intake_bot_bound')) {
+      checkedUnderFence = fenced;
+      return [{ bound: botBound }];
+    }
+    if (sql.includes('v2.telegram_intake_topic_taken')) return [{ taken: claims.has(String(args[3])) }];
+    if (sql.includes('UPDATE v2.telegram_intake_topics SET reply_state=')) {
+      const claim = claims.get(String(args[2]));
+      if (!claim || claim === 'foreign' || claim.reply_state !== args[5]) return [];
+      claim.reply_state = String(args[6]);
+      return [{}];
+    }
     if (sql.includes('INSERT INTO v2.telegram_intake_topics')) {
       const topic = String(args[3]);
       if (claims.has(topic)) return [];
-      claims.set(topic, { generation: String(args[6]), update_id: String(args[7]), message_digest: String(args[8]) });
+      claims.set(topic, { reply_state: 'pending', generation: String(args[6]), update_id: String(args[7]), message_digest: String(args[8]) });
       return [{ claimed: 1 }];
     }
     if (sql.includes('FROM v2.telegram_intake_topics')) {
       const claim = claims.get(String(args[3]));
       // Another Product's claim is invisible under RLS.
-      return claim && claim !== 'foreign' ? [claim] : [];
+      return claim && claim !== 'foreign' ? [{ ...claim, route_id: intakeRoute.routeId }] : [];
     }
     if (sql.includes('v2.telegram_poll_operator')) return [{ allowed: true }];
     if (sql.includes('pg_try_advisory_lock')) return [{ acquired: true }];
@@ -275,11 +290,18 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     if (sql.includes("SET state='conflict'")) return [{}];
     if (sql.includes('v2.finish_telegram_poll')) return [{ finished: true }];
     if (sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
-    if (sql.includes('FROM v2.telegram_updates')) return [];
-    if (sql.includes('SET next_offset=')) return [{}];
+    if (sql.includes('FROM v2.telegram_updates')) {
+      const disposition = recorded.get(Number(args[2]));
+      return disposition ? [{ disposition, event_id: null }] : [];
+    }
+    if (sql.includes('SET next_offset=')) {
+      assert.ok(checkedUnderFence, 'the cursor transaction must lock and then check the binding');
+      return [{}];
+    }
     if (sql.includes('INSERT INTO v2.telegram_updates')) {
       // The host stops after Telegram accepted the reply and before the ledger commits.
       if (ledgerFailure) { ledgerFailure = false; throw new Error('fixture_host_stopped'); }
+      recorded.set(Number(args[1]), String(args[3]));
       return [{}];
     }
   } });
@@ -287,13 +309,17 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
     bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
     pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, senderSessionId: 'tg-intake-owner',
-    host: { gate: () => Promise.resolve(), verifyBot: () => Promise.resolve(), intakeRoute: route },
+    host: { gate: () => {
+      if (afterGate?.(claims, requests.length > 0)) botBound = true;
+      return Promise.resolve();
+    }, verifyBot: () => Promise.resolve(), intakeRoute: route },
     authority: { resolvePlanDigests: () => assert.fail('unexpected plan lookup'), resolveDecision: () => assert.fail('unexpected decision'),
       resolveReplan: () => assert.fail('unexpected replan') },
     grant: () => assert.fail('intake must not resolve a grant'), intake: emptyGoalIntake,
     transportForBot: () => request => {
       requests.push(request);
       if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: updates } });
+      if (loseAck) throw new Error('fixture_ack_lost');
       return Promise.resolve({ status: 200, body: { ok: true, result: { message_id: 1 } } });
     },
   });
@@ -402,6 +428,53 @@ void test('#269 A1 F-05 a restart after a lost ledger write does not send the re
   assert.equal(f.sent().length, 1, 'the replayed claim sends nothing');
   assert.equal(f.ledger().length, 1);
   assert.deepEqual(f.goalWrites(), []);
+});
+
+void test('#269 confirm F-01 binding activates after the pre-dispatch check', async () => {
+  const f = await telegramIntakeFixture({ afterGate: (_, polled) => polled });
+  await assert.rejects(f.run([{ update_id: 1, callback_query: { id: 'cb', data: 'approve' } }]), /telegram_intake_bot_bound/);
+  assert.deepEqual(f.ledger(), []);
+  assert.ok(!f.writes.some(sql => sql.includes('SET next_offset=')));
+});
+
+void test('#269 confirm F-02 ambiguous selector in a claimed Topic is rejected', async () => {
+  const f = await telegramIntakeFixture({ claims: new Map([['702', 'foreign']]) });
+  const result = await f.run([intakeText(1, 'first', { message_thread_id: 701 }),
+    intakeText(2, 'repo: other/x', { message_thread_id: 701 }), intakeText(3, 'repo: other/x', { message_thread_id: 702 })]);
+  assert.deepEqual(result.dispositions.map(row => row.disposition), ['reply', 'rejected', 'rejected']);
+  assert.equal(f.sent().length, 1);
+});
+
+void test('#269 confirm F-05 lost ACK for clarification cannot send twice', async () => {
+  const f = await telegramIntakeFixture({ loseAck: true });
+  const batch = [intakeText(1, 'repo: other/x')];
+  await assert.rejects(f.run(batch), /fixture_ack_lost/);
+  assert.equal(f.ledger().length, 1);
+  await f.run(batch);
+  assert.equal(f.sent().length, 1);
+});
+
+void test('#269 confirm F-07 restart after committed claim delivers pending reply', async () => {
+  let stopped = false;
+  const f = await telegramIntakeFixture({ afterGate: claims => {
+    if (!stopped && claims.size) { stopped = true; throw new Error('fixture_host_stopped'); }
+    return false;
+  } });
+  const batch = [intakeText(1, 'New request')];
+  await assert.rejects(f.run(batch), /fixture_host_stopped/);
+  assert.equal(f.sent().length, 0);
+  await f.run(batch);
+  await f.run(batch);
+  assert.equal(f.sent().length, 1);
+});
+
+void test('#269 confirm F-07 lost ACK parks the reply across restart', async () => {
+  const f = await telegramIntakeFixture({ loseAck: true });
+  const batch = [intakeText(1, 'New request')];
+  await assert.rejects(f.run(batch), /fixture_ack_lost/);
+  await assert.rejects(f.run(batch), /telegram_reply_unconfirmed/);
+  assert.equal(f.sent().length, 1);
+  assert.deepEqual(f.ledger(), []);
 });
 
 void test('#269 A1 F-06 an unclear repo selector asks again instead of using the route repository', async () => {

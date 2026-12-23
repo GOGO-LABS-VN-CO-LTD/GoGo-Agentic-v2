@@ -52,6 +52,8 @@ trước khi pin digest. Trường này chứa `botId`, `chatId`, `topicId`, `ow
 `createdAt` và `grantExpiresAt`. CLI đối chiếu bốn ID với `dispatch.telegram`
 và hai mốc thời gian với `dispatch` trước khi mở provision DSN.
 Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duyệt.
+Telegram catalog readback cần migration `0097_telegram_catalog_read.sql`.
+`commission` áp dụng migration này qua registry chuẩn.
 
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.

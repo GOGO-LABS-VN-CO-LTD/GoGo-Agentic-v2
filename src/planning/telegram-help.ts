@@ -1,3 +1,7 @@
+import { z } from 'zod';
+import { TelegramAddressSchema } from '../contracts/identity.ts';
+import { ProductSchema } from '../contracts/scope.ts';
+
 // Command catalog and role guides from V1 0072f72 (commands.js, roles.js and role-help.js).
 export interface TelegramHelpProfile {
   id: string;
@@ -5,6 +9,34 @@ export interface TelegramHelpProfile {
   department: string;
   description: string;
   kind: 'coordinator' | 'specialist' | 'reviewer' | 'release';
+}
+
+export const telegramPublicBot = z.strictObject({
+  botId: TelegramAddressSchema.shape.botId,
+  username: z.string().regex(/^[A-Za-z0-9_]{1,32}$/),
+});
+export const TelegramRoleCatalogSchema = z.strictObject({
+  product: ProductSchema,
+  roles: z.array(z.strictObject({
+    id: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
+    kind: z.enum(['coordinator', 'specialist', 'reviewer', 'release']),
+    bot: telegramPublicBot.optional(),
+  })).max(32),
+  agentManager: telegramPublicBot.optional(),
+}).refine(({ roles, agentManager }) => {
+  const bots = roles.flatMap(role => role.bot ? [role.bot] : []);
+  if (agentManager) bots.push(agentManager);
+  return new Set(roles.map(role => role.id)).size === roles.length
+    && new Set(bots.map(bot => bot.botId)).size === bots.length
+    && new Set(bots.map(bot => bot.username.toLowerCase())).size === bots.length;
+}, 'telegram_role_catalog_conflict');
+export type TelegramRoleCatalog = z.infer<typeof TelegramRoleCatalogSchema>;
+
+export function renderTelegramTeam(roster: TelegramRoleCatalog) {
+  const identity = (bot: z.infer<typeof telegramPublicBot>) => `@${bot.username} (bot ID ${bot.botId})`;
+  return ['GoGo · Team', ...roster.roles.map(role => `${role.id}: ${role.bot ? identity(role.bot) : 'staffing pending'}`),
+    ...(roster.agentManager ? [`AgentManager: ${identity(roster.agentManager)}`] : []),
+  ].join('\n');
 }
 
 export const telegramCommandCatalog = [
@@ -116,9 +148,9 @@ const roleGuide: ReadonlyMap<string, readonly [string, string, string]> = new Ma
 
 const maxLength = 3450;
 
-function canRoleHandle(profile: TelegramHelpProfile, name: string): boolean {
+export function canRoleHandle(profile: Pick<TelegramHelpProfile, 'kind'>, name: string): boolean {
   const action = name === 'pending' ? 'pending-tasks' : name === 'details' ? 'task-details' : name;
-  return roleActions[profile.kind].includes(action);
+  return Object.hasOwn(roleActions, profile.kind) && roleActions[profile.kind].includes(action);
 }
 
 function cleanUsername(username: string): string {

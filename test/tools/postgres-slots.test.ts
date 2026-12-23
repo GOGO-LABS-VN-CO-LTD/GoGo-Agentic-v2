@@ -305,6 +305,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
 
   const requiredBySlot = {
     'a-entry': authorityCases['a-entry'],
+    a: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     'b-publication': authorityCases['b-publication'],
     'b-publication-reconcile': telegramBindingCases,
     'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase],
@@ -322,7 +323,10 @@ void test('Trusted admission requires every authority case in exactly one Postgr
       .filter(name => protectedCases.has(name) || /^#(?:350|415|441|443|450|454)\//u.test(name))
       .map(name => [name, suffix]);
   });
-  assert.deepEqual(aRegistrations, authorityCases['a-entry'].map(name => [name, 'a-entry']));
+  assert.deepEqual(aRegistrations, [
+    ...authorityCases['a-entry'].map(name => [name, 'a-entry']),
+    ...requiredBySlot.a.map(name => [name, 'a']),
+  ]);
   assert.deepEqual(policy.roster.filter(gate => gate.kind === 'tap' && gate.slot.startsWith('integration-postgres-') && gate.requiredCases)
     .map(gate => gate.slot), Object.keys(requiredBySlot).map(slot => `integration-postgres-${slot}`));
   for (const [slot, cases] of Object.entries(requiredBySlot)) {
@@ -351,4 +355,33 @@ void test('Trusted admission requires every authority case in exactly one Postgr
       assert.throws(() => observeSuite(gate, tap(changed(label + ' # SKIP'), 1)), /skipped/u);
     }
   }
+});
+
+void test('#272 catalog poll cases run only in the workspace slot, with the replay suite retained in A', () => {
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
+  for (const [slot, registrations, minimum, requiredCases] of [
+    ['integration-postgres-a', ['telegramCatalogReplayCases'], 202, ['G4 #272 Telegram catalog replay with PostgreSQL']],
+    ['integration-g5-workspace', ['telegramCatalogPollCases'], 11, ['G4 #272 Telegram catalog poll and publication replay']],
+  ] as const) {
+    const shard = integrationShards.find(({ name }) => name === slot);
+    const gate = policy.roster.find(row => row.slot === slot);
+    assert.ok(shard && 'script' in shard && gate?.kind === 'tap');
+    const entry = scripts[shard.script]?.split(' ').at(-1);
+    assert.ok(entry);
+    const source = readFileSync(new URL(entry, root), 'utf8');
+    assert.deepEqual([...source.matchAll(/\b(telegramCatalog(?:Poll|Replay)Cases)\b/gu)].map(match => match[1]), registrations);
+    assert.deepEqual([gate.script, gate.minimum, shard.minimum], [shard.script, minimum, minimum]);
+    assert.deepEqual(gate.requiredCases, requiredCases);
+    for (const label of requiredCases) assert.equal(protectedCaseLabel(slot, label), label);
+    assert.deepEqual('requiredCases' in shard ? shard.requiredCases : undefined, requiredCases);
+  }
+  const source = readFileSync(new URL('test/integration/telegram-catalog-replay.ts', root), 'utf8');
+  const [replay, poll] = source.split('export async function telegramCatalogPollCases(');
+  assert.ok(replay && poll);
+  assert.doesNotMatch(replay, /await t\.test\('telegramOnce/u);
+  assert.deepEqual([...poll.matchAll(/await t\.test\('([^']+)'/gu)].map(match => match[1]), [
+    'telegramOnce advances the full catalog batch for an Owner with only goal.read and goal_read',
+    'telegramOnce shows a confirmed publisher receipt only in the current Goal attempt',
+  ]);
+  assert.deepEqual([...poll.matchAll(/await test\.test\('(F-\d+)/gu)].map(match => match[1]), ['F-04', 'F-05', 'F-06']);
 });

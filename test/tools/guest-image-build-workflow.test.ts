@@ -215,8 +215,9 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
         const unit = v2UnitShard(gate.slot);
         if (unit) return unitTap(unit);
         if (pilotNamesFor(gate.slot)) return pilotTap(pilotNamesFor(gate.slot));
+        const required = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
         return [`# Subtest: ${gate.title}`, ...Array.from({ length: gate.minimum }, (_, i) =>
-          `    ok ${i + 1} - ${gate.requiredCases?.[i] ?? (i === 0 && gate.requiredCase ? gate.requiredCase : 'case ' + (i + 1))}`),
+          `    ok ${i + 1} - ${required[i] ?? 'case ' + (i + 1)}`),
         `    1..${gate.minimum}`, `ok 1 - ${gate.title}`, `# tests ${gate.minimum}`,
         '# fail 0', '# skipped 0', '# todo 0', ''].join('\n');
       },

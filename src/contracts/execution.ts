@@ -18,6 +18,18 @@ export const ExecutionWriteSchema = z.strictObject({
 });
 export type ExecutionWrite = z.infer<typeof ExecutionWriteSchema>;
 
+export function publishDeliveryKey(action: string, attemptId: string) {
+  return canonicalDigest({ action, attemptId });
+}
+
+// One rule for every reader of the host publish ledger: a recorded readback conflict voids the action's receipts.
+export function hasLocalPublishConflict(db: { prepare(statement: string): { get(...parameters: string[]): unknown } },
+  actionId: string): boolean {
+  // Older ledgers only have g5_publish. The control reader opens them read-only.
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='g5_publish_conflicts'").get()
+    && !!db.prepare('SELECT 1 FROM g5_publish_conflicts WHERE action_id=?').get(actionId);
+}
+
 export function sandboxPublishArguments(write: ExecutionWrite, repositoryId: number): string {
   return canonicalDigest({ repositoryId, file: write.file, baseSha: write.baseSha, baseRef: write.baseRef,
     headPrefix: 'refs/heads/g5/' });

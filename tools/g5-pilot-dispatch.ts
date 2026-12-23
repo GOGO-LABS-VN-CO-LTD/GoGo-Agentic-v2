@@ -39,6 +39,7 @@ import { checkClaimCheckpoint, commitRunCheckpoint, readRunCheckpoint } from '..
 import { g5EffectiveBase, requireReplanReconciliation } from '../src/persistence/replan.ts';
 import { gogoGoal, OwnerReview } from '../src/planning/review-ingress.ts';
 import { completedTasks, isDispatchableGoalHead, readClaimSuccession, readSchedulerClaim, ResumeClaimSchema, Scheduler } from '../src/scheduler/claim.ts';
+import type { PilotFenceResult } from '../src/temporal/ingress.ts';
 import { describePreplanExecution, GoalIngress, pilotPlanningFence, pilotReplanFence } from '../src/temporal/ingress.ts';
 import { opaqueWorkflowId, workflowQueues } from '../src/temporal/wire.ts';
 import { GoalOrder } from '../src/temporal/store.ts';
@@ -53,6 +54,25 @@ import type { PilotBrief, PilotPlanRequest } from '../src/entry/g5-pilot-dispatc
 import { pilotBudgetDigest, PilotBudgetWindowSchema } from '../src/reasoning/routes.ts';
 import { permitted, PilotBlocked, pilotDispatchBinding, assertPilotWindowHint, pilotPlanningWindow, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 export { configurePilotDispatch, permitted, PilotBlocked, pilotTarget, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
+
+const projectionWaitMs = 35_000;
+
+async function waitFor<T>(work: (deadline: number) => Promise<T | null>, reason: string, deadline = Date.now() + projectionWaitMs) {
+  while (Date.now() < deadline) {
+    const value = await work(deadline);
+    if (value !== null) return value;
+    await delay(150);
+  }
+  throw new PilotBlocked(reason);
+}
+
+export function waitForPilotProjection(work: (deadline: number) => Promise<PilotFenceResult | null>,
+  reason: string, deadline: number) {
+  return waitFor(async end => {
+    const fence = await work(end);
+    return fence === 'match' ? true : null;
+  }, reason, deadline);
+}
 
 const pilotAttemptSchema = z.strictObject({
   queueId: id, leaseEpoch: revision.min(1),
@@ -1186,15 +1206,6 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
       return await poller.runUntil(run);
     } finally { await native.close(); }
   }
-  async function waitFor<T>(work: () => Promise<T | null>, reason: string, deadline = Date.now() + 35_000) {
-    while (Date.now() < deadline) {
-      const value = await work();
-      if (value !== null) return value;
-      await delay(150);
-    }
-    throw new PilotBlocked(reason);
-  }
-
   async function prepare(builder: Identity, reviewer: Identity) {
     const signal = new AbortController().signal;
     requirePilot(workspace.baseOid === defaultWrite.baseSha, 'sandbox_base_moved');
@@ -1324,13 +1335,16 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
       };
       plan = usesDeployment
         ? await permitted('plan_candidate_custody', async () => control(async () => {
-          await waitFor(async () => {
+          const projectionEnd = Date.now() + projectionWaitMs;
+          request.projectionDeadline = performance.now() + (projectionEnd - Date.now());
+          await waitForPilotProjection(async deadline => {
             const { head, plan } = await read(builder);
-            if (plan) return true;
+            if (plan) return 'match';
             if (head.workflow_sequence !== revision || head.workflow_phase !== 'intake' || !head.workflow_key
                 || !head.workflow_lineage || !head.workflow_token) return null;
-            return await request.workflowFence(head.workflow_key, head.workflow_lineage, revision, head.workflow_token) ? true : null;
-          }, 'planning_projection_pending');
+            return request.workflowFence(head.workflow_key, head.workflow_lineage, revision, head.workflow_token,
+              { signal: request.signal, deadline: performance.now() + (deadline - Date.now()) });
+          }, 'planning_projection_pending', projectionEnd);
           const { preparedPilotCandidate } = await import('./g5-pilot-attempt.ts');
           while (true) {
             const winner = (await read(builder)).plan;
@@ -1389,13 +1403,16 @@ async function dispatchPilot(config: PilotConfig, host: Host, args: string[], le
           envelope: { plan: replacement, task, checks: planning.checks, installationId: String(pilotTarget.installationId) } };
         await ingress.wake(principal.context, goalPath);
         await control(async () => {
-          await waitFor(async () => {
+          const projectionEnd = Date.now() + projectionWaitMs;
+          request.projectionDeadline = performance.now() + (projectionEnd - Date.now());
+          await waitForPilotProjection(async deadline => {
             const { head } = await read(principal);
             if (head.revision !== command.expectedRevision) throw new PilotBlocked('revision_conflict');
-            return head.workflow_key && head.workflow_lineage && head.workflow_token
-              && await request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token)
-              ? true : null;
-          }, 'replan_projection_pending');
+            if (head.workflow_sequence !== command.expectedRevision || head.workflow_phase !== 'replanning'
+                || !head.workflow_key || !head.workflow_lineage || !head.workflow_token) return null;
+            return request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token,
+              { signal: request.signal, deadline: performance.now() + (deadline - Date.now()) });
+          }, 'replan_projection_pending', projectionEnd);
           const candidate = requirePilotCandidate(await runtime.planCandidate(principal.context, request), request.envelope, replacement);
           await runtime.attestPlan(principal.context, candidate, request);
           await runtime.beforePublish?.(request);

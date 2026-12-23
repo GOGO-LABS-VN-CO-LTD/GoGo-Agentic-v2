@@ -1,3 +1,4 @@
+import { preLeaseFenceBound, readPilotFence } from '../temporal/pilot-fence.ts';
 import { fileURLToPath } from 'node:url';
 import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { z } from 'zod';
@@ -450,7 +451,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     requirePilotCandidate(candidate, request.envelope, request.successor);
     const { broker, store, recheck, checkExternal } = await prepare(context, request);
     await checkExternal(request.signal);
-    const head = await broker.run(context, authRead, async sql => {
+    const checked = await readPilotFence(() => broker.run(context, authRead, async sql => {
       const head = await readGoalHead(sql, goalPath, host.environmentId);
       const parent = request.successor?.planning.parent;
       requirePilot(head.revision === request.revision && head.scope_epoch === (request.successor ? request.successor.scopeEpoch - 1 : context.scopeEpoch)
@@ -459,9 +460,10 @@ export function composePilotPlanning(host: PilotPlanningHost,
       'pilot_planning_fence');
       await recheck(sql, request.signal);
       return head;
-    }, request.signal);
-    requirePilot(await request.workflowFence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!),
-      'pilot_planning_fence');
+    }, request.signal), (head, bound) => request.workflowFence(head.workflow_key!, head.workflow_lineage!,
+      head.workflow_sequence, head.workflow_token!, bound), preLeaseFenceBound(request.signal, request.projectionDeadline));
+    requirePilot(checked.result === 'match', 'pilot_planning_fence');
+    const { head } = checked;
     await revalidateCandidateEvidence(context, candidate, evidence, collectorFor(context), request.signal);
     const settled = await store.settle();
     requirePilot(settled && settled.fenceDigest === canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
@@ -518,12 +520,12 @@ export function composePilotPlanning(host: PilotPlanningHost,
           requirePilot(Buffer.byteLength(text) <= MAX_PROMPT_BYTES, 'context_prompt_too_large');
           const { invocation: granted, result } = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path: target,
             taskId: request.envelope.task.path.taskId, revision: request.revision, envelopeDigest, manifestDigest, invocation,
-            window: windowId, signal: request.signal, recheck,
+            window: windowId, signal: request.signal, projectionDeadline: request.projectionDeadline, recheck,
             ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
             beforeStart: checkExternal,
-            check: async head => Boolean(head.workflow_key
-              && head.workflow_lineage && head.workflow_token && await request.workflowFence(head.workflow_key,
-                head.workflow_lineage, head.workflow_sequence, head.workflow_token)) },
+            check: async (head, bound) => head.workflow_key && head.workflow_lineage && head.workflow_token
+              ? request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token, bound)
+              : 'moved' },
             api, text, signal => requirePilotStart(() => options.enabled(), signal));
           await store.observe(granted, { output: result.proposal === undefined ? null : z.json().parse(result.proposal),
             receipt: result.receipt, ...(result.billedUsd !== undefined && { billedUsd: result.billedUsd }) });
@@ -566,12 +568,13 @@ export function composePilotPlanning(host: PilotPlanningHost,
           await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({
             path: target, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
-            revision: request.revision, envelopeDigest, manifestDigest, window: windowId, recheck, beforeStart: checkExternal,
+            revision: request.revision, envelopeDigest, manifestDigest, window: windowId, projectionDeadline: request.projectionDeadline, recheck, beforeStart: checkExternal,
             ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
-            check: async current => current.revision === request.revision && current.workflow_phase === (successor ? 'replanning' : 'intake')
-              && Boolean(current.workflow_key && current.workflow_lineage && current.workflow_token
-              && await request.workflowFence(current.workflow_key, current.workflow_lineage,
-                current.workflow_sequence, current.workflow_token)),
+            check: async (current, bound) => current.revision === request.revision
+              && current.workflow_phase === (successor ? 'replanning' : 'intake')
+              && current.workflow_key && current.workflow_lineage && current.workflow_token
+              ? request.workflowFence(current.workflow_key, current.workflow_lineage, current.workflow_sequence, current.workflow_token, bound)
+              : 'moved',
             store, planDigest: candidate.digest, evidence: output.items,
             requests: critiqueRequests(candidate.plan, policy, requirements, evidence, manifestDigest),
             environmentId: host.environmentId, objective: 'Write one G5 proof file',

@@ -42,12 +42,34 @@ export async function resolveTelegramIntakeRoute(sql: Sql, environmentId: string
     repository: row.repository, baseRef: row.base_ref, allowedPaths: row.allowed_paths });
 }
 
-// Any active Goal binding owns its Topic: text there is that Goal's conversation, never a new request.
-export async function telegramTopicBound(sql: Sql, environmentId: string, scope: Product,
-  { botId, chatId, topicId }: { botId: string; chatId: string; topicId: string }) {
+// The intake lane runs only while no Goal-bound lane exists on this bot in any Product: both share one cursor,
+// and an update the intake lane rejects is gone for the bound lane.
+export async function telegramIntakeBotBound(sql: Sql, environmentId: string, botId: string) {
   requireTransaction(sql);
-  const { rows } = await sql.query(`SELECT 1 FROM v2.telegram_bindings
-    WHERE (environment_id,bot_id,chat_id,topic_id,scope_id)=($1,$2,$3,$4,$5) AND active LIMIT 1`,
-  [environmentId, botId, chatId, topicId, scopeKey(scope)]);
-  return rows.length > 0;
+  const { rows } = await sql.query('SELECT v2.telegram_intake_bot_bound($1,$2) AS bound', [environmentId, botId]);
+  const bound = z.boolean().nullable().optional().parse(rows[0]?.bound);
+  if (bound == null) throw new Error('telegram_poll_operator_denied');
+  return bound;
+}
+
+export type TelegramIntakeClaim = 'claimed' | 'replayed' | 'taken';
+
+// One request per Topic across every Product. `replayed` is this same update after a lost ledger write:
+// the reply may already be out, so the caller must not send it again.
+export async function claimTelegramIntakeTopic(sql: Sql, environmentId: string, route: TelegramIntakeRoute,
+  { topicId, generation, updateId, messageDigest }: { topicId: string; generation: string; updateId: number; messageDigest: string },
+): Promise<TelegramIntakeClaim> {
+  requireTransaction(sql);
+  const key = [environmentId, route.botId, route.chatId, topicId];
+  const inserted = await sql.query(`INSERT INTO v2.telegram_intake_topics
+    (environment_id,bot_id,chat_id,topic_id,scope_id,route_id,generation,update_id,message_digest)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING 1 AS claimed`,
+  [...key, scopeKey(route.scope), route.routeId, generation, updateId, messageDigest]);
+  if (inserted.rowCount === 1) return 'claimed';
+  const { rows } = await sql.query(`SELECT generation::text,update_id::text,message_digest FROM v2.telegram_intake_topics
+    WHERE (environment_id,bot_id,chat_id,topic_id)=($1,$2,$3,$4)`, key);
+  const prior = rows[0];
+  // Invisible (another Product) or another message: the Topic is taken.
+  return prior && prior.generation === generation && prior.update_id === String(updateId)
+    && prior.message_digest === messageDigest ? 'replayed' : 'taken';
 }

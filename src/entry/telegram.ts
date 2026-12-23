@@ -11,7 +11,7 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy
 import { PrincipalBindingMissing } from '../persistence/principal-broker.ts';
 import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
-import { resolveTelegramIntakeRoute, TelegramIntakeRouteSchema, telegramTopicBound } from '../persistence/telegram-intake.ts';
+import { claimTelegramIntakeTopic, resolveTelegramIntakeRoute, telegramIntakeBotBound, TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
@@ -193,6 +193,9 @@ type IntakeDisposition = { updateId: number; disposition: 'bot_origin' | 'reject
 export const telegramIntakePendingReply = Object.freeze({
   code: 'telegram_intake_pending', text: 'Đã nhận yêu cầu. Tạo Goal từ Telegram chưa bật trong V2.',
 });
+export const telegramIntakeRepoUnclearReply = Object.freeze({
+  code: 'telegram_intake_repo_unclear', text: 'Repo chưa rõ. Gửi lại theo dạng repo:<owner/name> <yêu cầu>.',
+});
 
 // #269 A1: the host polls through a commissioned intake route before any Goal binding exists. An authorized
 // request stops here: it creates no Goal, records no command and only answers in its own Topic.
@@ -207,18 +210,19 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
   const lane = new TelegramPoll(pool, operator.transactions, await operator.resolve(undefined, product), bot.botId);
   const transport = config.transportForBot(bot);
   async function recheckRoute() {
-    const route = await lane.withBot(sql => resolveTelegramIntakeRoute(sql, deployment.environmentId, product, expected));
+    const { route, bound } = await lane.withBot(async sql => ({
+      route: await resolveTelegramIntakeRoute(sql, deployment.environmentId, product, expected),
+      bound: await telegramIntakeBotBound(sql, deployment.environmentId, bot.botId),
+    }));
     if (!route || canonicalDigest(route) !== canonicalDigest(expected)) throw new Error('telegram_host_route_lost');
+    // A Goal-bound lane shares this bot's cursor. Stop before consuming an update that belongs to it.
+    if (bound) throw new Error('telegram_intake_bot_bound');
     await host.gate();
   }
   async function authorize(envelope: unknown) {
     const result = classifyTelegramIntake(envelope, expected, bot.username);
-    if (!('candidate' in result)) return result;
-    const { address } = result.candidate;
-    // A bound Topic belongs to its Goal. Its text is that Goal's conversation, never a new request.
-    if (await lane.withBot(sql => telegramTopicBound(sql, deployment.environmentId, product, address))) {
-      return { ignored: 'rejected' } as const;
-    }
+    if ('ignored' in result) return result;
+    const address = 'unclear' in result ? result.unclear : result.candidate.address;
     const context = await principals.resolve(address, product).catch((error: unknown) => {
       if (error instanceof PrincipalBindingMissing) return null;
       throw error;
@@ -226,7 +230,7 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
     if (!context || context.principal.role !== 'owner' || context.channel !== 'gogo_telegram'
         || canonicalDigest(context.telegram ?? null) !== canonicalDigest(address)
         || !sameScope(context.principal.scope, product)) return { ignored: 'rejected' } as const;
-    return { authorized: result.candidate, context };
+    return 'unclear' in result ? { unclear: address } : { authorized: result.candidate, context };
   }
   await recheckRoute();
   await host.verifyBot();
@@ -263,9 +267,28 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
         dispositions.push({ updateId, disposition: result.ignored, eventId: null });
         continue;
       }
+      if (result.unclear) {
+        // Ask again in the same Topic. Nothing is claimed, so the Owner can resend there.
+        const address = result.unclear;
+        await recheckRoute();
+        await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakeRepoUnclearReply.text);
+        await lane.discard(update, 'reply');
+        dispositions.push({ updateId, disposition: 'reply', eventId: null, reply: { ...telegramIntakeRepoUnclearReply } });
+        continue;
+      }
+      if (!result.authorized) throw new Error('telegram_intake_state');
+      const { address, messageDigest } = result.authorized;
+      // One request per Topic: the first accepted message claims it before any reply leaves.
+      const claim = await lane.withBot(sql => claimTelegramIntakeTopic(sql, deployment.environmentId, expected,
+        { topicId: address.topicId, generation, updateId, messageDigest }));
+      if (claim === 'taken') {
+        await lane.discard(update, 'rejected');
+        dispositions.push({ updateId, disposition: 'rejected', eventId: null });
+        continue;
+      }
       await recheckRoute();
-      const { address } = result.authorized;
-      await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakePendingReply.text);
+      // At most once: after a lost ledger write the reply may already be out, so a replayed claim sends nothing.
+      if (claim === 'claimed') await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakePendingReply.text);
       await lane.discard(update, 'reply');
       dispositions.push({ updateId, disposition: 'reply', eventId: null, reply: { ...telegramIntakePendingReply } });
     }
@@ -297,7 +320,7 @@ const publicCodes = new Set([
   'telegram_poll_operator_denied', 'telegram_poll_unresolved', 'telegram_poll_conflict',
   'telegram_poll_rejected', 'telegram_poll_response_unresolved', 'telegram_poll_batch_order',
   'telegram_poll_cursor_conflict', 'telegram_reply_unconfirmed', 'telegram_https_unresolved',
-  'telegram_gate_closed', 'telegram_host_binding_lost', 'telegram_bot_identity', 'telegram_host_route_lost',
+  'telegram_gate_closed', 'telegram_host_binding_lost', 'telegram_bot_identity', 'telegram_host_route_lost', 'telegram_intake_bot_bound',
 ]);
 
 export async function runTelegramCli(argv: readonly string[]): Promise<number> {

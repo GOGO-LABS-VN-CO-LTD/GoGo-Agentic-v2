@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { pilotRolePolicy } from '../../src/contracts/g5-pilot-policy.ts';
 import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
+import { requireTelegramPolicyPair } from '../../src/persistence/deployment-transition.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
 
@@ -60,4 +61,16 @@ void test('#269 A1 Telegram host preload commissions an intake route without a G
     routeId: telegramIntakeRouteId('fixture', scope, bot.botId, intake.chatId) });
   assert.equal(configured.host.binding, undefined);
   assert.equal(await configured.grant(undefined as never, undefined as never), undefined);
+});
+
+void test('#269 A1 F-04 the Owner-signed Telegram policy steps go default -> v3 -> v4 and nowhere else', () => {
+  const [base, v3, v4] = [pilotRolePolicy(), pilotRolePolicy('telegram-v3'), pilotRolePolicy('telegram-v4')];
+  assert.doesNotThrow(() => requireTelegramPolicyPair(base, v3));
+  assert.doesNotThrow(() => requireTelegramPolicyPair(v3, v4));
+  for (const [from, to] of [[base, v4], [v4, v3], [v3, base], [v3, v3], [v4, v4]] as const) {
+    assert.throws(() => requireTelegramPolicyPair(from, to), /transition_policy_delta/u);
+  }
+  // A v4 that drifts from the generated profile is not v4.
+  const drifted = { ...v4, operations: v4.operations.filter(row => row.operationId !== 'telegram.command.goal-question') };
+  assert.throws(() => requireTelegramPolicyPair(v3, drifted), /transition_policy_delta/u);
 });

@@ -24,12 +24,14 @@ export type TelegramIntakeCandidate = {
   // Stable identity of the original message; A2 keys the request receipt on it.
   messageDigest: string;
 };
-export type TelegramIntakeClassification = { ignored: 'bot_origin' | 'rejected' } | { candidate: TelegramIntakeCandidate };
+export type TelegramIntakeClassification = { ignored: 'bot_origin' | 'rejected' } | { candidate: TelegramIntakeCandidate }
+  | { unclear: TelegramAddress };
 
 const rejected = { ignored: 'rejected' } as const;
 
 // `/goal-new@Bot [repo:<owner/name>] <objective>` or plain text. A named repository must be the route's.
-function objectiveOf(text: string, botUsername: string, route: TelegramIntakeRoute) {
+// A `repo:` prefix without a clear selector is ambiguous: ask again instead of falling back to the route.
+function objectiveOf(text: string, botUsername: string, route: TelegramIntakeRoute): { objective: string } | 'unclear' | undefined {
   const trimmed = text.trim();
   let body = trimmed;
   if (trimmed.startsWith('/')) {
@@ -37,12 +39,13 @@ function objectiveOf(text: string, botUsername: string, route: TelegramIntakeRou
     if (!command || command[1]!.toLowerCase() !== botUsername.toLowerCase()) return undefined;
     body = (command[2] ?? '').trim();
   }
-  const named = /^repo:(\S+)(?:\s+([\s\S]*))?$/u.exec(body);
-  if (named) {
+  if (/^repo\s*:/iu.test(body)) {
+    const named = /^repo:([A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})(?:\s+([\s\S]*))?$/u.exec(body);
+    if (!named) return 'unclear';
     if (named[1] !== route.repository) return undefined;
     body = (named[2] ?? '').trim();
   }
-  return body.length > 0 && body.length <= 4000 ? body : undefined;
+  return body.length > 0 && body.length <= 4000 ? { objective: body } : undefined;
 }
 
 export function classifyTelegramIntake(envelope: unknown, route: TelegramIntakeRoute, botUsername: string): TelegramIntakeClassification {
@@ -54,8 +57,10 @@ export function classifyTelegramIntake(envelope: unknown, route: TelegramIntakeR
   const address = TelegramAddressSchema.safeParse({ botId: route.botId, chatId: String(message.chat.id),
     topicId: String(message.message_thread_id), userId: String(message.from.id) });
   if (!address.success || address.data.chatId !== route.chatId || address.data.userId !== route.ownerUserId) return rejected;
-  const objective = objectiveOf(message.text, botUsername, route);
-  if (!objective) return rejected;
+  const selected = objectiveOf(message.text, botUsername, route);
+  if (selected === 'unclear') return { unclear: address.data };
+  if (!selected) return rejected;
+  const { objective } = selected;
   return { candidate: {
     address: address.data, messageId: message.message_id, objective, repository: route.repository, baseRef: route.baseRef,
     messageDigest: canonicalDigest({ address: address.data, messageId: message.message_id, text: message.text }),

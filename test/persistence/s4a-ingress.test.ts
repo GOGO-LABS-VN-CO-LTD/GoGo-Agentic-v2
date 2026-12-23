@@ -10,7 +10,7 @@ import type { Event } from '../../src/contracts/domain.ts';
 import type { Grant, GrantRef, Resource } from '../../src/contracts/expansion.ts';
 import { createTrustedAdapter } from '../../src/contracts/identity.ts';
 import type { PolicyRequest } from '../../src/contracts/policy.ts';
-import { telegramOnce } from '../../src/entry/telegram.ts';
+import { telegramIntakeRepoUnclearReply, telegramOnce } from '../../src/entry/telegram.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
@@ -240,9 +240,14 @@ const intakeText = (updateId: number, text: string, overrides: Record<string, un
   message_thread_id: 500 + updateId, is_topic_message: true, ...overrides,
 } });
 
-async function telegramIntakeFixture({ routeRows = true, boundTopics = [] as string[], owner = true, route = intakeRoute }:
-  { routeRows?: boolean; boundTopics?: string[]; owner?: boolean; route?: typeof intakeRoute } = {}) {
+type IntakeClaim = { generation: string; update_id: string; message_digest: string } | 'foreign';
+
+async function telegramIntakeFixture({ routeRows = true, botBound = false, owner = true, route = intakeRoute,
+  claims = new Map<string, IntakeClaim>(), failLedgerOnce = false }:
+  { routeRows?: boolean; botBound?: boolean; owner?: boolean; route?: typeof intakeRoute; claims?: Map<string, IntakeClaim>;
+    failLedgerOnce?: boolean } = {}) {
   let epoch = 0;
+  let ledgerFailure = failLedgerOnce;
   const requests: { method: string; body: Record<string, unknown> }[] = [];
   const f = await harness(cli, { query: (sql, args) => {
     if (sql.includes('v2.resolve_principal') && args[0] === 'worker') return [{
@@ -252,7 +257,18 @@ async function telegramIntakeFixture({ routeRows = true, boundTopics = [] as str
     if (sql.includes('FROM v2.telegram_intake_routes')) return routeRows ? [{ route_id: intakeRoute.routeId,
       owner_user_id: intakeRoute.ownerUserId, repository: intakeRoute.repository, base_ref: intakeRoute.baseRef,
       allowed_paths: intakeRoute.allowedPaths }] : [];
-    if (sql.includes('FROM v2.telegram_bindings')) return boundTopics.includes(String(args[3])) ? [{ bound: 1 }] : [];
+    if (sql.includes('v2.telegram_intake_bot_bound')) return [{ bound: botBound }];
+    if (sql.includes('INSERT INTO v2.telegram_intake_topics')) {
+      const topic = String(args[3]);
+      if (claims.has(topic)) return [];
+      claims.set(topic, { generation: String(args[6]), update_id: String(args[7]), message_digest: String(args[8]) });
+      return [{ claimed: 1 }];
+    }
+    if (sql.includes('FROM v2.telegram_intake_topics')) {
+      const claim = claims.get(String(args[3]));
+      // Another Product's claim is invisible under RLS.
+      return claim && claim !== 'foreign' ? [claim] : [];
+    }
     if (sql.includes('v2.telegram_poll_operator')) return [{ allowed: true }];
     if (sql.includes('pg_try_advisory_lock')) return [{ acquired: true }];
     if (sql.includes("SET state='open'")) return [{ next_offset: 0, epoch: String(++epoch), generation: '0' }];
@@ -261,7 +277,11 @@ async function telegramIntakeFixture({ routeRows = true, boundTopics = [] as str
     if (sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
     if (sql.includes('FROM v2.telegram_updates')) return [];
     if (sql.includes('SET next_offset=')) return [{}];
-    if (sql.includes('INSERT INTO v2.telegram_updates')) return [{}];
+    if (sql.includes('INSERT INTO v2.telegram_updates')) {
+      // The host stops after Telegram accepted the reply and before the ledger commits.
+      if (ledgerFailure) { ledgerFailure = false; throw new Error('fixture_host_stopped'); }
+      return [{}];
+    }
   } });
   const run = (updates: unknown[]) => telegramOnce({
     pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
@@ -278,9 +298,11 @@ async function telegramIntakeFixture({ routeRows = true, boundTopics = [] as str
     },
   });
   // Every write outside the poll cursor and its ledger is a Goal-side effect.
-  const goalWrites = () => f.writes.filter(sql => !sql.includes('v2.telegram_polls') && !sql.includes('v2.telegram_updates'));
+  const goalWrites = () => f.writes.filter(sql => !sql.includes('v2.telegram_polls') && !sql.includes('v2.telegram_updates')
+    && !sql.includes('v2.telegram_intake_topics'));
   const ledger = () => f.writes.filter(sql => sql.includes('INSERT INTO v2.telegram_updates'));
-  return { ...f, run, requests, goalWrites, ledger };
+  const sent = () => requests.filter(({ method }) => method === 'sendMessage');
+  return { ...f, run, requests, goalWrites, ledger, sent, claims };
 }
 
 void test('#269 A1 Telegram host polls through an intake route before any Goal binding', async () => {
@@ -296,8 +318,8 @@ void test('#269 A1 Telegram host polls through an intake route before any Goal b
   assert.deepEqual(f.decisions, []);
 });
 
-void test('#269 A1 Telegram intake rejects forwarded, bot, foreign and bound-Topic requests with zero Goal', async () => {
-  const f = await telegramIntakeFixture({ boundTopics: ['507'] });
+void test('#269 A1 Telegram intake rejects forwarded, bot, foreign and claimed-Topic requests with zero Goal', async () => {
+  const f = await telegramIntakeFixture({ claims: new Map([['507', { generation: '0', update_id: '99', message_digest: 'a'.repeat(64) }]]) });
   const updates = [
     intakeText(1, 'Forwarded request', { forward_origin: { type: 'hidden_user', sender_user_name: 'x' } }),
     intakeText(2, 'Bot request', { from: { id: Number(address.botId), is_bot: true } }),
@@ -305,7 +327,7 @@ void test('#269 A1 Telegram intake rejects forwarded, bot, foreign and bound-Top
     intakeText(4, 'Wrong chat', { chat: { id: -9999 } }),
     intakeText(5, '/goal-new@ProjectBot repo:other-org/other-repo Do it'),
     intakeText(6, 'General topic', { message_thread_id: undefined, is_topic_message: undefined }),
-    intakeText(7, 'Text in a Topic bound to a running Goal'),
+    intakeText(7, 'Text in a Topic that already carries a request'),
     intakeText(8, '/goal-new@OtherBot Not for this bot'),
     { update_id: 9, callback_query: { id: 'cb', from: { id: Number(address.userId), is_bot: false }, data: 'x',
       message: intakeText(9, 'card').message } },
@@ -338,6 +360,60 @@ void test('#269 A1 Telegram intake refuses to poll without the commissioned rout
   const repository = await telegramIntakeFixture({ route: { ...intakeRoute, repository: 'GOGO-LABS-VN-CO-LTD/other' } });
   await assert.rejects(repository.run([intakeText(1, 'x')]), /telegram_host_route_lost/);
   assert.deepEqual([lost, product, repository].flatMap(f => f.goalWrites()), []);
+});
+
+void test('#269 A1 F-01 Telegram intake never consumes updates while a Goal-bound lane exists on the bot', async () => {
+  const f = await telegramIntakeFixture({ botBound: true });
+  await assert.rejects(f.run([intakeText(1, 'New request'), { update_id: 2, callback_query: { id: 'cb',
+    from: { id: Number(address.userId), is_bot: false }, data: 'approve', message: intakeText(2, 'card').message } }]),
+  /telegram_intake_bot_bound/);
+  assert.deepEqual(f.requests, [], 'no getUpdates: the bound lane keeps its callback');
+  assert.deepEqual(f.ledger(), []);
+  assert.deepEqual(f.goalWrites(), []);
+});
+
+void test('#269 A1 F-02 one request per Topic: later text there is not a second request', async () => {
+  const f = await telegramIntakeFixture();
+  const result = await f.run([intakeText(1, 'Thêm validation', { message_thread_id: 700 }),
+    intakeText(2, 'Bổ sung: cả form đăng ký', { message_thread_id: 700 }), intakeText(3, 'Yêu cầu khác', { message_thread_id: 701 })]);
+  assert.deepEqual(result.dispositions.map(({ updateId, disposition }) => [updateId, disposition]),
+    [[1, 'reply'], [2, 'rejected'], [3, 'reply']]);
+  assert.deepEqual(f.sent().map(({ body }) => body.message_thread_id), [700, 701]);
+  assert.deepEqual([...f.claims.keys()], ['700', '701']);
+  assert.equal((f.claims.get('700') as { update_id: string }).update_id, '1');
+  assert.deepEqual(f.goalWrites(), []);
+});
+
+void test('#269 A1 F-03 a Topic claimed under another Product is taken, not empty', async () => {
+  const f = await telegramIntakeFixture({ claims: new Map<string, IntakeClaim>([['700', 'foreign']]) });
+  const result = await f.run([intakeText(1, 'Text in another Product Topic', { message_thread_id: 700 })]);
+  assert.deepEqual(result.dispositions.map(({ disposition }) => disposition), ['rejected']);
+  assert.deepEqual(f.sent(), []);
+  assert.deepEqual(f.goalWrites(), []);
+});
+
+void test('#269 A1 F-05 a restart after a lost ledger write does not send the reply twice', async () => {
+  const f = await telegramIntakeFixture({ failLedgerOnce: true });
+  const updates = [intakeText(1, 'Thêm validation cho input')];
+  await assert.rejects(f.run(updates), /fixture_host_stopped/);
+  assert.equal(f.sent().length, 1);
+  const result = await f.run(updates);
+  assert.deepEqual(result.dispositions.map(({ disposition }) => disposition), ['reply']);
+  assert.equal(f.sent().length, 1, 'the replayed claim sends nothing');
+  assert.equal(f.ledger().length, 1);
+  assert.deepEqual(f.goalWrites(), []);
+});
+
+void test('#269 A1 F-06 an unclear repo selector asks again instead of using the route repository', async () => {
+  const f = await telegramIntakeFixture();
+  const updates = [intakeText(1, '/goal-new@ProjectBot repo: other-org/other-repo sửa validation'),
+    intakeText(2, 'repo:other-org sửa validation'), intakeText(3, 'REPO : GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox x')];
+  const result = await f.run(updates);
+  assert.deepEqual(result.dispositions.map(({ disposition, reply }) => [disposition, reply && 'text' in reply ? reply.text : undefined]),
+    updates.map(() => ['reply', telegramIntakeRepoUnclearReply.text]));
+  assert.equal(f.sent().length, 3);
+  assert.equal(f.claims.size, 0, 'an unclear request claims no Topic');
+  assert.deepEqual(f.goalWrites(), []);
 });
 
 void test('S4a R-ROLE-1 command privilege cannot override the registered role at submit', async () => {

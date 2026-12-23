@@ -138,7 +138,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 16], ['c', 11]] as const;
+  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 11], ['b-publication-reconcile', 9], ['b-recovery', 16], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {

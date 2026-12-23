@@ -45,7 +45,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 202
+      "minimum": 203
     },
     {
       "slot": "integration-postgres-b-publication",

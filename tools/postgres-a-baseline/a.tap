@@ -109,9 +109,33 @@
             ok 1 - unexpired approve after a material replan
         ok 3 - replan
     ok 48 - G4 Telegram long-poll ticket dispositions
-    ok 49 - G4 \#16 Telegram once persists the batch prefix and excludes a second process
-    ok 50 - G4 \#16 Telegram once resolves two Goals in one batch
-    ok 51 - S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only
+            ok 1 - \#356 approve button decides the whole plan through telegram once
+            ok 2 - \#356 a second approve click on the answered card has no effect
+        ok 1 - approve
+            ok 1 - \#356 reject button decides the whole plan through telegram once
+            ok 2 - \#356 a second reject click on the answered card has no effect
+        ok 2 - reject
+            ok 1 - \#356 request_changes click opens one ForceReply prompt and decides nothing
+            ok 2 - \#356 a second request_changes click on the same card opens no second prompt
+            ok 3 - \#356 a reply to a message that is not the prompt has no effect
+            ok 4 - \#356 a reply from another sender has no effect
+            ok 5 - \#356 a revoked binding blocks the click and the reply
+            ok 6 - \#356 the reply to the prompt requests changes once and starts one replan
+            ok 7 - \#356 a second reply to the answered prompt has no effect
+        ok 3 - changes
+            ok 1 - \#356 Run button confirms an approved queued plan once
+        ok 4 - run
+            ok 1 - \#356 a click from a sender outside the binding has no effect
+            ok 2 - \#356 a click from another Topic has no effect
+            ok 3 - \#356 a task ticket button cannot decide over Telegram
+            ok 4 - \#356 a direct caller without poll authority cannot decide
+            ok 5 - \#356 an expired ticket cannot decide
+            ok 6 - \#356 a ticket for a changed plan cannot decide
+        ok 5 - negatives
+    ok 49 - G4 \#356 Telegram decision buttons through telegram once
+    ok 50 - G4 \#16 Telegram once persists the batch prefix and excludes a second process
+    ok 51 - G4 \#16 Telegram once resolves two Goals in one batch
+    ok 52 - S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only
         ok 1 - S6a-2 equal evidence gives two participants the same partition and digest; refs outside it are not returned
         ok 2 - S6a-2 a brain_retrieval origin without a partition, or no origin row, is invalid; all direct is none
         ok 3 - S6a-2 retry on the same Goal sees a newly recorded direct origin for the same object
@@ -119,7 +143,7 @@
         ok 5 - S6a-2 concurrent first writers serialize equal and conflicting origins and partitions
         ok 6 - S6a-2 memo is per object: an equal copy, another Goal and a hidden row all count as Brain-derived
         ok 7 - S6a-2 the store is append-only, scoped and fails closed on a read error
-    ok 52 - G4 S6a-2 Brain evidence origins and frozen partitions
+    ok 53 - G4 S6a-2 Brain evidence origins and frozen partitions
         ok 1 - D1 catalog hardens four owner-separated tables and exposes only narrow runtime functions
         ok 2 - A-06 runtime logins cannot commit a registry revoke outside Recovery.apply
         ok 3 - S-16 rejects inherited broad memberships at migration time
@@ -185,8 +209,8 @@
             ok 15 - F-06 restore fences all four old phases and accepts a new invocation
             ok 16 - F-06 credential A revoked after login before issue, B gets a fresh ticket
         ok 18 - D2 receipt, inventory, live issuance, replay and role boundaries on PostgreSQL
-    ok 53 - G4 PR-D D1 Brain provider registry
-    ok 54 - D1 fresh/0032 upgrade share one schema digest; failed migration, concurrent retry and restart preserve history
+    ok 54 - G4 PR-D D1 Brain provider registry
+    ok 55 - D1 fresh/0032 upgrade share one schema digest; failed migration, concurrent retry and restart preserve history
             ok 1 - F-02 checkpoint entry rev 2 wins over approved plan rev 1
             ok 2 - F-02 a plan-only rev 1 proof cannot adopt a readable ACL rev 2
             ok 3 - F-02 ACL rev 2 without access denies a published checkpoint
@@ -210,8 +234,8 @@
             ok 21 - F-02 revoked Company grant denies a missing binding
             ok 22 - F-02 revoked Company grant denies an existing binding
         ok 1 - F-02 Goal artifact proof precedence
-    ok 55 - 0037 → 0039 preserves verified evidence of pre-existing approved Goals
-    ok 56 - \#270 Goal executable commits, reads and approves through PostgreSQL
+    ok 56 - 0037 → 0039 preserves verified evidence of pre-existing approved Goals
+    ok 57 - \#270 Goal executable commits, reads and approves through PostgreSQL
         ok 1 - A3S10-F-05 recovery stops at 0029 before normal DDL or revocation
         ok 2 - S4a R-B-POS-1 Product B commits and replays only its own goal with one linked allow
         ok 3 - G4S4A-F-09 PostgreSQL R-ROLE-1 denies three submissions and lets the same employee answer their handoff
@@ -234,7 +258,7 @@
             ok 4 - \#23/F-02 secret-bearing summary with a benign citation and claim is rejected
             ok 5 - \#23/1.01 and \#23/1.03 effect denial preserves approved state and operator trace
         ok 10 - Goal-bound untrusted artifact through context, policy and operator readback
-    ok 57 - S4a PostgreSQL ingress
+    ok 58 - S4a PostgreSQL ingress
         ok 1 - host_preload
         ok 2 - host_preload_unsafe_diff
         ok 3 - host_preload_probe_lost
@@ -281,7 +305,7 @@
         ok 44 - leased_claim_upgrade
         ok 45 - cancelled_claim_upgrade
         ok 46 - released_claim_upgrade
-    ok 58 - G5 start through the admitted execution caller
+    ok 59 - G5 start through the admitted execution caller
         ok 1 - \#290 scheduler claim catalog and direct disposition writes under v2_app
         ok 2 - I-MTX-1 synthetic-principal RLS matrix under v2_app
         ok 3 - I-SW-1 one connection carries no tenant setting, order proof or row across a commit
@@ -298,8 +322,8 @@
                 ok 1 - v2_provision can lock the visible head but RLS rejects its intake_digest update
             ok 3 - manifest drift leaves owner cancellation available and never wakes Temporal
         ok 12 - Goal artifact intake through Commands and PostgreSQL RLS
-    ok 59 - V2-014 S5 policy matrix and boundaries
-    ok 60 - \#34 retrieve filters ACLs on cold, warm, revoked and switched-principal reads
+    ok 60 - V2-014 S5 policy matrix and boundaries
+    ok 61 - \#34 retrieve filters ACLs on cold, warm, revoked and switched-principal reads
         ok 1 - S6a-1 builder and critic resolve to different worker principals, re-resolved on every call
         ok 2 - S6a-1 AC 1.01: mint without a worker binding commits one denial under the reasoning worker
         ok 3 - S6a-1 missing worker binding on Product B denies under the Product B worker
@@ -312,7 +336,7 @@
         ok 10 - S6a-1 deny: no grant and revoked grant deny with a receipt and zero provider I/O
         ok 11 - S6a-1 registrations refusal: throw, zero allow rows committed, zero routes
         ok 12 - S6a-1 a participant deactivated between attempts is denied on the next attempt
-    ok 61 - V2-014 S6a-1 Brain execution resolver and authority
+    ok 62 - V2-014 S6a-1 Brain execution resolver and authority
         ok 1 - A-06 RED/GREEN route revoke survives a real snapshot restore with the Brain grant live
         ok 2 - A-06 positive control: the same restore with no journaled revoke reopens a usable route
         ok 3 - A-06 RED/GREEN credential-only revoke of principal A survives restore; principal B keeps working
@@ -352,10 +376,10 @@
         ok 37 - F-07 runbook rehearsal: admission withdrawn before restore blocks a normal restart even with equal heads
         ok 38 - A-06 recovery/033 ledger on real PostgreSQL: 0033 upgrade, rerun, concurrent run, 0032 and fresh 0034
         ok 39 - D2 recovery/035, /036 and /037 pin their histories and keep admission fenced
-    ok 62 - A-06 Brain registry revoke survives restore
-    ok 63 - F-04 SQL approval grants are bound to the full Goal, plan and task path
-    ok 64 - PreCommitAbortDuplicateEventAndCompetingWriters
-    ok 65 - I-ROOT-2 runtime logins cannot assume bootstrap or write policy tables directly
+    ok 63 - A-06 Brain registry revoke survives restore
+    ok 64 - F-04 SQL approval grants are bound to the full Goal, plan and task path
+    ok 65 - PreCommitAbortDuplicateEventAndCompetingWriters
+    ok 66 - I-ROOT-2 runtime logins cannot assume bootstrap or write policy tables directly
         ok 1 - G4S3-F-02 a valid database identity cannot be resolved or rebound under another deployment
         ok 2 - I-ROOT-1 and I-BIND-1 scope Owners provision live identities before any Goal exists
         ok 3 - I-RCPT-1/2/4 linked receipts share the business commit and refused targets stay in the caller scope
@@ -363,23 +387,23 @@
         ok 5 - G4S3-F-04 policy_caller_grants derives the privilege from the operation under v2_app
         ok 6 - I-DLG-1/2 and I-REV-1 delegation attenuates the parent and revocation invalidates children
         ok 7 - I-REV-3 PolicyAdmin retries across all three durable boundaries and fails closed without authority
-    ok 66 - V2-014 S3 policy services
+    ok 67 - V2-014 S3 policy services
         ok 1 - I-ROOT-1 scope Owners issue and bind before any Goal exists in their scopes
         ok 2 - D-33 only v2_recovery writes a grant.revoke allow row, after the check and with the pending denial
         ok 3 - I-BIND-1 the SQL binding path preserves legacy viewer/member privileges and requires explicit admin
         ok 4 - I-DLG-3 delegation serializes revocation, membership and deployment changes
-    ok 67 - I-RB-1 forward upgrade from 0025 and recovery/014 preserve data and the admission guard
+    ok 68 - I-RB-1 forward upgrade from 0025 and recovery/014 preserve data and the admission guard
         ok 1 - R-APR-3 g–i and k raw openings need the worker and the current OLD order proof
         ok 2 - R-APR-3 j–k current worker opens once and cannot switch an open head
-    ok 68 - OwnerApprovalCheckpointMissingArtifactAndAtomicUsage
-    ok 69 - LostReplyRestartDuplicateCommandAndOrderedOutbox
-    ok 70 - E-02 pending deliver lets another worker deliver an event for a different Goal
-    ok 71 - E-05 workers skip a locked or claimed Goal head without overtaking it
-    ok 72 - E-02 pending deliver leaves the sole pool connection available and outside a transaction
-    ok 73 - E-02 worker crash after deliver before ACK redelivers with the same event ID
-    ok 74 - E-02 duplicate delivery keeps one ACK
-    ok 75 - E-02 stale worker cannot ACK after expiry and reclaim
-    ok 76 - StaleLeaseAndDispatchBoundaries
+    ok 69 - OwnerApprovalCheckpointMissingArtifactAndAtomicUsage
+    ok 70 - LostReplyRestartDuplicateCommandAndOrderedOutbox
+    ok 71 - E-02 pending deliver lets another worker deliver an event for a different Goal
+    ok 72 - E-05 workers skip a locked or claimed Goal head without overtaking it
+    ok 73 - E-02 pending deliver leaves the sole pool connection available and outside a transaction
+    ok 74 - E-02 worker crash after deliver before ACK redelivers with the same event ID
+    ok 75 - E-02 duplicate delivery keeps one ACK
+    ok 76 - E-02 stale worker cannot ACK after expiry and reclaim
+    ok 77 - StaleLeaseAndDispatchBoundaries
         ok 1 - a and c stale and inactive principals append idempotent denials only
         ok 2 - b command receipts require the same principal and an existing inbox row
         ok 3 - e a command commits exactly one receipt, and a rolled-back command commits neither row
@@ -388,46 +412,46 @@
         ok 6 - D-31 reconcile receipts link to an unstarted attempt and may repeat; the dispatch receipt may not
         ok 7 - D-37 a Telegram command writes an unlinked ingress receipt beside its domain command receipt
         ok 8 - D-32 agent.use is an unlinked dispatch check that requires a live agent grant
-    ok 77 - I-RCPT-4 only a live, linked allow receipt can commit
-    ok 78 - G3-04 privileged dispatch rereads CI even when the critique TTL and policy digests are current
-    ok 79 - G4S4B-F-08 post-claim denial records a single receipt for effectiveConfigDigest
-    ok 80 - G4S4B-F-08 post-claim denial records a single receipt for budgetPolicyDigest
-    ok 81 - G4S4B-F-09 start is fenced when workflow check outlasts the registry grant
-    ok 82 - G4S4B-F-09 start is fenced when workflow check outlasts the business grant
-    ok 83 - launcher dispatch fence rechecks the live lease after the physical start marker
-    ok 84 - I-EFF-1 dispatch requires a fresh start allow and exact lease binding before invoke
-    ok 85 - GAP 103: malformed effect adapter receipt leaves the dispatched outcome unknown
-    ok 86 - I-SUB-1/R-REPO-1 dispatch refuses substituted manifest, repository and arguments
-    ok 87 - I-EFF-2a terminating the backend at start COMMIT rolls back the allow and started_at
-    ok 88 - EffectAttemptIsCommittedBeforeDispatchAndLostReplyRequiresReadback
-    ok 89 - E-01 pending invoke lets a fresh same-Goal approval complete
-    ok 90 - E-01 pending invoke lets owner rejection close admission on the same Goal
-    ok 91 - E-01 pending invoke lets a same-Goal lease release complete
-    ok 92 - E-01 pending invoke leaves the sole pool connection available and outside a transaction
-    ok 93 - E-01 F-06 a release committed during invoke fences out a successful receipt
-    ok 94 - E-01 releasing the dispatched lease records unknown for its exact attempt
-    ok 95 - E-01 F-06 a release that wins the final authorization race prevents invoke
-    ok 96 - E-04 release after final authorization commits prevents invoke
-    ok 97 - E-04 expiry after final authorization commits prevents invoke
-    ok 98 - E-04 insufficient invoke budget after final authorization commits prevents invoke
-    ok 99 - E-08 start resolves current authority after authorization commits (config)
-    ok 100 - E-08 start resolves current authority after authorization commits (budget-policy)
-    ok 101 - E-08 start resolves current authority after authorization commits (budget-authority)
-    ok 102 - E-08 start resolves current authority after authorization commits (repository)
-    ok 103 - E-08 start resolves current authority after authorization commits (critique-evidence)
-    ok 104 - E-08 start resolves current authority after authorization commits (unchanged)
-    ok 105 - E-04 expiry during invoke persists unknown despite a successful reply
-    ok 106 - E-04 release after durable start records unknown for the started fence
-    ok 107 - G2-11 populated pre-0010 waits retain their references and observations retain their invocation
+    ok 78 - I-RCPT-4 only a live, linked allow receipt can commit
+    ok 79 - G3-04 privileged dispatch rereads CI even when the critique TTL and policy digests are current
+    ok 80 - G4S4B-F-08 post-claim denial records a single receipt for effectiveConfigDigest
+    ok 81 - G4S4B-F-08 post-claim denial records a single receipt for budgetPolicyDigest
+    ok 82 - G4S4B-F-09 start is fenced when workflow check outlasts the registry grant
+    ok 83 - G4S4B-F-09 start is fenced when workflow check outlasts the business grant
+    ok 84 - launcher dispatch fence rechecks the live lease after the physical start marker
+    ok 85 - I-EFF-1 dispatch requires a fresh start allow and exact lease binding before invoke
+    ok 86 - GAP 103: malformed effect adapter receipt leaves the dispatched outcome unknown
+    ok 87 - I-SUB-1/R-REPO-1 dispatch refuses substituted manifest, repository and arguments
+    ok 88 - I-EFF-2a terminating the backend at start COMMIT rolls back the allow and started_at
+    ok 89 - EffectAttemptIsCommittedBeforeDispatchAndLostReplyRequiresReadback
+    ok 90 - E-01 pending invoke lets a fresh same-Goal approval complete
+    ok 91 - E-01 pending invoke lets owner rejection close admission on the same Goal
+    ok 92 - E-01 pending invoke lets a same-Goal lease release complete
+    ok 93 - E-01 pending invoke leaves the sole pool connection available and outside a transaction
+    ok 94 - E-01 F-06 a release committed during invoke fences out a successful receipt
+    ok 95 - E-01 releasing the dispatched lease records unknown for its exact attempt
+    ok 96 - E-01 F-06 a release that wins the final authorization race prevents invoke
+    ok 97 - E-04 release after final authorization commits prevents invoke
+    ok 98 - E-04 expiry after final authorization commits prevents invoke
+    ok 99 - E-04 insufficient invoke budget after final authorization commits prevents invoke
+    ok 100 - E-08 start resolves current authority after authorization commits (config)
+    ok 101 - E-08 start resolves current authority after authorization commits (budget-policy)
+    ok 102 - E-08 start resolves current authority after authorization commits (budget-authority)
+    ok 103 - E-08 start resolves current authority after authorization commits (repository)
+    ok 104 - E-08 start resolves current authority after authorization commits (critique-evidence)
+    ok 105 - E-08 start resolves current authority after authorization commits (unchanged)
+    ok 106 - E-04 expiry during invoke persists unknown despite a successful reply
+    ok 107 - E-04 release after durable start records unknown for the started fence
+    ok 108 - G2-11 populated pre-0010 waits retain their references and observations retain their invocation
         ok 1 - G3-16 an upgraded pre-0006 lease-backed attempt fences replacement until authoritative readback
-    ok 108 - upgrade from pre-0005 preserves a populated unresolved attempt
-    ok 109 - E-01 invoke timeout requires reconciliation and refuses retries
-    ok 110 - E-01 a worker killed during invoke leaves a durable attempt and refuses retries
-    ok 111 - I-EFF-2b a worker killed after start COMMIT before invoke leaves exactly one durable allow
-    ok 112 - E-01 concurrent dispatches of one attempt admit exactly one invoke
-    ok 113 - MaterialReplanPersistsTaskFenceAndKeepsPriorEvidence
-    ok 114 - G3-05 reviewed draft ancestry retains dissent and supports the Owner diff
-    ok 115 - G3-01 a scoped command writer cannot attest verdicts or closures
+    ok 109 - upgrade from pre-0005 preserves a populated unresolved attempt
+    ok 110 - E-01 invoke timeout requires reconciliation and refuses retries
+    ok 111 - E-01 a worker killed during invoke leaves a durable attempt and refuses retries
+    ok 112 - I-EFF-2b a worker killed after start COMMIT before invoke leaves exactly one durable allow
+    ok 113 - E-01 concurrent dispatches of one attempt admit exactly one invoke
+    ok 114 - MaterialReplanPersistsTaskFenceAndKeepsPriorEvidence
+    ok 115 - G3-05 reviewed draft ancestry retains dissent and supports the Owner diff
+    ok 116 - G3-01 a scoped command writer cannot attest verdicts or closures
         ok 1 - R01-a terminating the authorising backend at COMMIT leaves no entry and no draft
         ok 2 - R01-b the backend writing the entry is the one holding the Goal lock, and dying leaves nothing
         ok 3 - R01-d the provisioning role can no longer write critique rows directly
@@ -438,123 +462,123 @@
         ok 8 - R01-c revocation waits for an open critique append; the next append with the revoked authority writes nothing
         ok 9 - R01-f concurrent Owner decisions on one finding: both wait on the Goal lock, exactly one is recorded
         ok 10 - R01-g replay is idempotent and a different body under the same key conflicts
-    ok 116 - G3P-R01 critique attestation commits with its authorization or not at all
-    ok 117 - V2-009 critique ledger is append-only and denies cross-product reads
-    ok 118 - V2-R02 new Goals reject plans without planning metadata and store canonical bytes for critiqued plans
-    ok 119 - G2-01 direct app-role command reads expose no Company quote after grant revocation
+    ok 117 - G3P-R01 critique attestation commits with its authorization or not at all
+    ok 118 - V2-009 critique ledger is append-only and denies cross-product reads
+    ok 119 - V2-R02 new Goals reject plans without planning metadata and store canonical bytes for critiqued plans
+    ok 120 - G2-01 direct app-role command reads expose no Company quote after grant revocation
         ok 1 - bot-origin callback and historical V1 button create no decision or notice
         ok 2 - wrong Owner, topic, successor digest and epoch each deny admission
         ok 3 - a second click with a new update ID records a denial without another approval
-    ok 120 - G4 \#16 Telegram replay through OwnerReview and Commands with PostgreSQL RLS
+    ok 121 - G4 \#16 Telegram replay through OwnerReview and Commands with PostgreSQL RLS
         ok 1 - /help matches V1 for all four receiving roles
         ok 2 - /help denies wrong bindings and ignores bot origin before resolution
         ok 3 - /commands matches V1 for all four receiving roles
         ok 4 - /commands denies wrong bindings and ignores bot origin before resolution
-    ok 121 - G4 \#16 Telegram help and commands replay with PostgreSQL
+    ok 122 - G4 \#16 Telegram help and commands replay with PostgreSQL
         ok 1 - /run@DevBot returns the exact PENDING reply for the bound Owner
         ok 2 - catalog matches all 55 Owner dispositions by command name
         ok 3 - all 12 PENDING commands have zero effects in either mention form and on replay
         ok 4 - each of the 39 KEEP commands without a handler has its own reply
         ok 5 - catalog replies require the receiving bot, numeric sender ACL, topic and GoGo scope
-    ok 122 - G4 \#272 Telegram catalog replay with PostgreSQL
-    ok 123 - V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval
+    ok 123 - G4 \#272 Telegram catalog replay with PostgreSQL
+    ok 124 - V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval
         ok 1 - malformed JSONL
         ok 2 - valid transcript control
-    ok 124 - G1 Codex CLI: malformed JSONL rejects an otherwise valid advisory proposal
-    ok 125 - GAP 144: terminal receipt with malformed critique records null output and no verdict
+    ok 125 - G1 Codex CLI: malformed JSONL rejects an otherwise valid advisory proposal
+    ok 126 - GAP 144: terminal receipt with malformed critique records null output and no verdict
         ok 1 - extra modelUsage key
         ok 2 - single modelUsage key control
-    ok 126 - G1 Claude CLI: extra modelUsage key rejects an otherwise valid critique
-    ok 127 - G3-02 rejection runs the stubbed successor critic through \#43, then fresh approval admits
-    ok 128 - \#308 successor approval supersedes the parent pre-lease claim
-    ok 129 - \#308 approval of a critique-revised successor supersedes the live parent claim
-    ok 130 - \#308 supersession crosses an unapproved intermediate plan
-    ok 131 - \#308 rejection leaves the ancestor claim active until a successor is approved
-    ok 132 - G4S4A-F-05 PostgreSQL authorizes Owner scope and constraint evidence and worker verification evidence
-    ok 133 - V2-012 only recorded evidence can trigger replans and every material trigger survives readback
-    ok 134 - G3-12 carry-forward verifies the successor revision and current grant in every generation
-    ok 135 - V2-012 unrelated base movement audits the exact refresh without replacing approval
-    ok 136 - V2-012 in-flight effect stays fenced across replacement, quarantine and late acknowledgement
-    ok 137 - V2-012 repeated failure exhausts the Goal budget and sends one durable Owner escalation via cli
-    ok 138 - V2-012 repeated failure exhausts the Goal budget and sends one durable Owner escalation via telegram
-    ok 139 - V2-011 a durable question preserves options and rejects model-authored or mismatched answers
-    ok 140 - V2-011 an approved queued Goal needs a distinct Owner Run confirmation
-    ok 141 - G3-04 changed source inside TTL blocks approval and material replacement
-    ok 142 - G3-06 and G3-08 publication checks authoritative AC coverage and unanswered questions
-    ok 143 - G3-19 judge checks the live dispatch fence, fenced=false
-    ok 144 - G3-19 judge checks the live dispatch fence, fenced=true
-    ok 145 - G3-21 direct approval leaves admission closed when the scheduler disappears at approval
-    ok 146 - G3-21 direct approval leaves admission closed when the scheduler disappears at admission
-    ok 147 - G3-23 current requirements prohibit a reviewed plan with a missing contract
-    ok 148 - G3-26 relay replaces an expired undelivered ticket for the same pending plan
-    ok 149 - G3-09 direct approval preserves queued Run confirmation when capacity opens
-    ok 150 - G3-10 usage revision advances preserve a blocking Telegram card and callback
-    ok 151 - G3-11 asking about exact plan bytes creates a question and answer with no rejection
-    ok 152 - V2-011 a revoked grant cannot consume a previously issued approval button
+    ok 127 - G1 Claude CLI: extra modelUsage key rejects an otherwise valid critique
+    ok 128 - G3-02 rejection runs the stubbed successor critic through \#43, then fresh approval admits
+    ok 129 - \#308 successor approval supersedes the parent pre-lease claim
+    ok 130 - \#308 approval of a critique-revised successor supersedes the live parent claim
+    ok 131 - \#308 supersession crosses an unapproved intermediate plan
+    ok 132 - \#308 rejection leaves the ancestor claim active until a successor is approved
+    ok 133 - G4S4A-F-05 PostgreSQL authorizes Owner scope and constraint evidence and worker verification evidence
+    ok 134 - V2-012 only recorded evidence can trigger replans and every material trigger survives readback
+    ok 135 - G3-12 carry-forward verifies the successor revision and current grant in every generation
+    ok 136 - V2-012 unrelated base movement audits the exact refresh without replacing approval
+    ok 137 - V2-012 in-flight effect stays fenced across replacement, quarantine and late acknowledgement
+    ok 138 - V2-012 repeated failure exhausts the Goal budget and sends one durable Owner escalation via cli
+    ok 139 - V2-012 repeated failure exhausts the Goal budget and sends one durable Owner escalation via telegram
+    ok 140 - V2-011 a durable question preserves options and rejects model-authored or mismatched answers
+    ok 141 - V2-011 an approved queued Goal needs a distinct Owner Run confirmation
+    ok 142 - G3-04 changed source inside TTL blocks approval and material replacement
+    ok 143 - G3-06 and G3-08 publication checks authoritative AC coverage and unanswered questions
+    ok 144 - G3-19 judge checks the live dispatch fence, fenced=false
+    ok 145 - G3-19 judge checks the live dispatch fence, fenced=true
+    ok 146 - G3-21 direct approval leaves admission closed when the scheduler disappears at approval
+    ok 147 - G3-21 direct approval leaves admission closed when the scheduler disappears at admission
+    ok 148 - G3-23 current requirements prohibit a reviewed plan with a missing contract
+    ok 149 - G3-26 relay replaces an expired undelivered ticket for the same pending plan
+    ok 150 - G3-09 direct approval preserves queued Run confirmation when capacity opens
+    ok 151 - G3-10 usage revision advances preserve a blocking Telegram card and callback
+    ok 152 - G3-11 asking about exact plan bytes creates a question and answer with no rejection
+    ok 153 - V2-011 a revoked grant cannot consume a previously issued approval button
         ok 1 - \#37/2.02 Effects.dispatch denies a different repo with matching argument digests
         ok 2 - \#37/3.01 Effects.dispatch denies a worker claiming Owner and another actor’s grant
         ok 3 - \#37/2.02 Effects.dispatch reserves the entitled repo and stops before connector I/O
-    ok 153 - G8 \#37 tool entitlement through PostgreSQL dispatch
+    ok 154 - G8 \#37 tool entitlement through PostgreSQL dispatch
         ok 1 - rejects a forged receipt
         ok 2 - rejects a pre-insert on the real key
         ok 3 - definer rejects unpinned manifests and tampered journal bytes
         ok 4 - receipt writer requires the goal owner on a non-worker channel
         ok 5 - rejects history_only to eligible via SQL
-    ok 154 - G1 \#5 copied GoGo state preserves scope, derivative fences and rollback
-    ok 155 - SharedRowDeniedAfterRevocationWithAppCheckRemoved
-    ok 156 - V2-007 revoked Company read grant blocks citation despite a matching registered document
-    ok 157 - E-10 a terminated export cannot resume writing after grant revocation
-    ok 158 - RestoreBeforeTombstoneStillDenies
-    ok 159 - F-02 a replacement plan takes a fresh decision without changing product membership
-    ok 160 - F-15 memory loses verified status when its evidence document is replaced
-    ok 161 - F-07 artifacts require every contributing document revision for read and export
-    ok 162 - F-12 stale chunks are denied after document replacement
-    ok 163 - G4S4B-F-07 settlement and retry require a live reconcile grant: missing-revoked
-    ok 164 - G4S4B-F-07 settlement and retry require a live reconcile grant: pending-revoked
-    ok 165 - G4S4B-F-07 settlement and retry require a live reconcile grant: missing-rollback
-    ok 166 - G4S4B-F-07 settlement and retry require a live reconcile grant: pending-rollback
-    ok 167 - G4S4B-F-07 settlement and retry require a live reconcile grant: missing-live
-    ok 168 - G4S4B-F-07 settlement and retry require a live reconcile grant: pending-live
-    ok 169 - DisposedClaimCannotDeferFinishOrStartReplacement
-    ok 170 - ApprovedReasoningStartRejectsStaleTriggerAndGeneration
-    ok 171 - OpenRouterNoticeKeepsItsProvider
-    ok 172 - LauncherFirstDiesBeforeAckControlDeliversSameId
-    ok 173 - DuplicateRedriveAndOldHoldCannotRearmRecovery
-    ok 174 - legacy block adoption preserves an already committed disposition and its Owner event ID
-    ok 175 - marked claim inspection seals late claimants and replays the sealed generation
-    ok 176 - StallSurvivesUsageCommitRace
-    ok 177 - Result-receipt replay projects the matching reasoning completion once
-    ok 178 - DueTimerMissingSourceParks
-    ok 179 - Goal hold wins the final start lock
-    ok 180 - Durable start wins the Goal hold lock
-    ok 181 - R48-07 a live fence closes pre-plan dispatch before the database hold
-    ok 182 - R48-09 exhausted readback and late claims serialize in either order
-    ok 183 - G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission
-    ok 184 - G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger
-    ok 185 - G2-05 projected usage preserves the approved trigger and stop supersedes it
-    ok 186 - G2-07 another approved and enabled read tool cannot start the CLI launcher
-    ok 187 - marked reasoning defers a V1-held slot without spending a provider attempt
-    ok 188 - G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID
-    ok 189 - R49-07 a legacy refusal fences its approved replacement and redelivers one reconciliation notice
-    ok 190 - G2-06 Product B registers while GoGo holds the database claim and gets the same provider next
-    ok 191 - G2-08 uncertain execution keeps both its reservation and the reconciliation claim
-    ok 192 - G2-08 start rechecks the invocation window on database time and retains the count
-    ok 193 - G2-14 a concurrent window closure waits for the physical start transaction
-    ok 194 - G2-12 revoked evidence denies output but permits receipt settlement and \#43 readback
-    ok 195 - G2-12 expired evidence denies output but permits receipt settlement and \#43 readback
-    ok 196 - G2-12 provider-bill evidence denies output but permits receipt settlement and \#43 readback
+    ok 155 - G1 \#5 copied GoGo state preserves scope, derivative fences and rollback
+    ok 156 - SharedRowDeniedAfterRevocationWithAppCheckRemoved
+    ok 157 - V2-007 revoked Company read grant blocks citation despite a matching registered document
+    ok 158 - E-10 a terminated export cannot resume writing after grant revocation
+    ok 159 - RestoreBeforeTombstoneStillDenies
+    ok 160 - F-02 a replacement plan takes a fresh decision without changing product membership
+    ok 161 - F-15 memory loses verified status when its evidence document is replaced
+    ok 162 - F-07 artifacts require every contributing document revision for read and export
+    ok 163 - F-12 stale chunks are denied after document replacement
+    ok 164 - G4S4B-F-07 settlement and retry require a live reconcile grant: missing-revoked
+    ok 165 - G4S4B-F-07 settlement and retry require a live reconcile grant: pending-revoked
+    ok 166 - G4S4B-F-07 settlement and retry require a live reconcile grant: missing-rollback
+    ok 167 - G4S4B-F-07 settlement and retry require a live reconcile grant: pending-rollback
+    ok 168 - G4S4B-F-07 settlement and retry require a live reconcile grant: missing-live
+    ok 169 - G4S4B-F-07 settlement and retry require a live reconcile grant: pending-live
+    ok 170 - DisposedClaimCannotDeferFinishOrStartReplacement
+    ok 171 - ApprovedReasoningStartRejectsStaleTriggerAndGeneration
+    ok 172 - OpenRouterNoticeKeepsItsProvider
+    ok 173 - LauncherFirstDiesBeforeAckControlDeliversSameId
+    ok 174 - DuplicateRedriveAndOldHoldCannotRearmRecovery
+    ok 175 - legacy block adoption preserves an already committed disposition and its Owner event ID
+    ok 176 - marked claim inspection seals late claimants and replays the sealed generation
+    ok 177 - StallSurvivesUsageCommitRace
+    ok 178 - Result-receipt replay projects the matching reasoning completion once
+    ok 179 - DueTimerMissingSourceParks
+    ok 180 - Goal hold wins the final start lock
+    ok 181 - Durable start wins the Goal hold lock
+    ok 182 - R48-07 a live fence closes pre-plan dispatch before the database hold
+    ok 183 - R48-09 exhausted readback and late claims serialize in either order
+    ok 184 - G2-02 pre-plan Owner turn uses the physical start fence without opening plan admission
+    ok 185 - G2-04 an accepted answer reauthorizes after stop and resume and keeps its trigger
+    ok 186 - G2-05 projected usage preserves the approved trigger and stop supersedes it
+    ok 187 - G2-07 another approved and enabled read tool cannot start the CLI launcher
+    ok 188 - marked reasoning defers a V1-held slot without spending a provider attempt
+    ok 189 - G2-09 unavailable CLI stays queued and an unacknowledged notice is redelivered with its original ID
+    ok 190 - R49-07 a legacy refusal fences its approved replacement and redelivers one reconciliation notice
+    ok 191 - G2-06 Product B registers while GoGo holds the database claim and gets the same provider next
+    ok 192 - G2-08 uncertain execution keeps both its reservation and the reconciliation claim
+    ok 193 - G2-08 start rechecks the invocation window on database time and retains the count
+    ok 194 - G2-14 a concurrent window closure waits for the physical start transaction
+    ok 195 - G2-12 revoked evidence denies output but permits receipt settlement and \#43 readback
+    ok 196 - G2-12 expired evidence denies output but permits receipt settlement and \#43 readback
+    ok 197 - G2-12 provider-bill evidence denies output but permits receipt settlement and \#43 readback
         ok 1 - registered UTF-8 bytes, provenance manifest and verified_fact byte range
         ok 2 - published reasoning checkpoint restores a missing binding for supplemental evidence
         ok 3 - mixed batch denies all evidence at selection for another Goal in the same scope
         ok 4 - mixed batch denies all evidence at selection for wrong digest
         ok 5 - v2_app cannot register evidence and the protected production read stays denied
-    ok 197 - G2 \#8 Goal-bound planner evidence through production reasoning
-    ok 198 - V2-010 G3 reserves calls and OpenRouter ceilings together before dispatch
-    ok 199 - ExportPurposeIsolation revokes one of two grants for the same principal and document
-    ok 200 - I-DEP-1/I-RPL-1 a service binds its own intent and losing its tool grant before start prevents invoke
+    ok 198 - G2 \#8 Goal-bound planner evidence through production reasoning
+    ok 199 - V2-010 G3 reserves calls and OpenRouter ceilings together before dispatch
+    ok 200 - ExportPurposeIsolation revokes one of two grants for the same principal and document
+    ok 201 - I-DEP-1/I-RPL-1 a service binds its own intent and losing its tool grant before start prevents invoke
         ok 1 - \#33/3.02 \#34/1.02 source ACL replacement hides the same citation
         ok 2 - \#33/3.03 revoking connector.read denies replay with a live evidence grant
         ok 3 - \#33/3.04 PG citation projection stays denied after one-document tombstone and stale reprovision
-    ok 201 - Source revocation at PG citation replay
-    ok 202 - \#35 memory-version preserves decision evidence through material replan and denies stale approval
+    ok 202 - Source revocation at PG citation replay
+    ok 203 - \#35 memory-version preserves decision evidence through material replan and denies stale approval
 ok 1 - PostgreSQL + pgvector persistence and restore

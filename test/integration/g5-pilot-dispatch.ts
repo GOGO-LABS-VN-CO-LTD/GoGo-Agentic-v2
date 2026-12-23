@@ -3399,7 +3399,7 @@ exec "$G5_TEST_NODE" --import "$preload" \\
               WHERE c.scope_id=$1 AND u.kind='settlement' ORDER BY c.started_at`, [key])).rows;
             const [absent] = await readAttempts();
             assert.partialDeepStrictEqual(absent, { slot: 'ba', dispatch_state: 'absent', outcome: 'failed' });
-            result = await prepare({ G5_TEST_PILOT_CRITIC: 'pass' });
+            result = await prepare({ G5_TEST_PILOT_CRITIC: 'prestart-fence-retry' });
             assert.equal(receipt.parse(result).planDigest,
               z.object({ planDigest: digest }).parse(turn.author).planDigest);
             effects = await readEffects();

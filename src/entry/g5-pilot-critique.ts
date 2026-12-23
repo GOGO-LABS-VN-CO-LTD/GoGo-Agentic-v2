@@ -1,3 +1,4 @@
+import { preLeaseFenceBound, readPilotFence } from '../temporal/pilot-fence.ts';
 import { digest, id } from '../contracts/scope.ts';
 import { canonicalDigest } from '../contracts/digests.ts';
 import type { TenantContext } from '../contracts/identity.ts';
@@ -81,9 +82,10 @@ export function pilotCritiqueDispatch(input: Omit<StartInput, 'invocation' | 'si
     const requestDigest = canonicalDigest(request);
     requirePilot(input.requests.some(scheduled => canonicalDigest(scheduled) === requestDigest), 'pilot_critique_schedule');
     const invocationId = canonicalDigest({ path, turnId, phase: 'critique' });
-    const head = await input.broker.run(context, { purpose: 'reason', action: 'read' },
-      sql => readGoalHead(sql, goal, input.environmentId), signal);
-    requirePilot(await input.check(head), 'pilot_planning_fence');
+    const checked = await readPilotFence(() => input.broker.run(context, { purpose: 'reason', action: 'read' },
+      sql => readGoalHead(sql, goal, input.environmentId), signal), input.check, preLeaseFenceBound(signal, input.projectionDeadline));
+    requirePilot(checked.result === 'match', 'pilot_planning_fence');
+    const { head } = checked;
     const fenceDigest = canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
       sequence: head.workflow_sequence, token: head.workflow_token });
     return { slot, turnId, planDigest, requestDigest, invocationId, fenceDigest, route: request.route };

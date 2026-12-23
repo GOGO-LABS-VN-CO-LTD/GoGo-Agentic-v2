@@ -1,25 +1,31 @@
+import { waitForPilotProjection } from '../../tools/g5-pilot-dispatch.ts';
 import { recordedIncidentSnapshot } from './fixtures/recorded-incident.ts';
 import { goalStartSchema } from '../../src/temporal/workflows/schema.ts';
 import assert from 'node:assert/strict';
+import { Metadata, status } from '@grpc/grpc-js';
 import { WorkflowClient } from '@temporalio/client';
 import type { Client } from '@temporalio/client';
 import { defaultPayloadConverter } from '@temporalio/common';
-import { listParkedGoalWorkflows, pilotPlanningFence, workflowDispatchCheck } from '../../src/temporal/ingress.ts';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { listParkedGoalWorkflows, pilotPlanningFence, pilotReplanFence, workflowDispatchCheck } from '../../src/temporal/ingress.ts';
+import { pilotCritiqueDispatch } from '../../src/entry/g5-pilot-critique.ts';
+import { critiqueRequests } from '../../src/planning/critique.ts';
+import { canonicalDigest, planDigest } from '../../src/contracts/digests.ts';
 import type { Event } from '../../src/contracts/domain.ts';
 import type { UsageInvocation } from '../../src/contracts/usage.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
+import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { EffectsPolicy } from '../../src/persistence/effects.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { runPilotCriticActivity, runPilotPlannerActivity } from '../../src/reasoning/activity.ts';
-import { launcherTool, ROUTES } from '../../src/reasoning/routes.ts';
+import { PilotCriticStore } from '../../src/reasoning/store.ts';
+import { launcherTool, modelIdentity, ROUTES } from '../../src/reasoning/routes.ts';
 import { test } from 'node:test';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
 import { allowsWorkflowDispatch, POLL_MS, RECOVERY_POLL_MS, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
 import type { Recovery, Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { activityDefaults } from '../../src/temporal/workflows/timing.ts';
-import { authenticate, epoch, evidence, gogo, grant, grantRef, hash, planPath, productB, taskPath, worker } from '../contracts/fixtures.ts';
+import { authenticate, epoch, evidence, gogo, grant, grantRef, hash, planAuthority, planPath, productB, taskPath, worker } from '../contracts/fixtures.ts';
 
 const initial: Snapshot = {
   goal: 'a'.repeat(64), reasoningQueue: 'reasoning', lineage: null, cursor: { sequence: 0, token: null },
@@ -128,14 +134,15 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   let reply: Snapshot = fresh;
   const connection = {
     withDeadline: (_deadline: number, work: () => Promise<unknown>) => work(),
+    withAbortSignal: (_signal: AbortSignal, work: () => Promise<unknown>) => work(),
     workflowService: { queryWorkflow: () => Promise.resolve({
       queryResult: { payloads: [defaultPayloadConverter.toPayload(reply)] },
     }) },
   } as unknown as Client['connection'];
   const fence = pilotPlanningFence({ connection, workflow: new WorkflowClient({ connection }) } as Client, created, 'dev');
-  assert.equal(await fence(goal, lineage, 1, token), true);
+  assert.equal(await fence(goal, lineage, 1, token, { signal: t.signal }), 'match');
   reply = { ...fresh, cursor: { sequence: 1, token: hash } };
-  assert.equal(await fence(goal, lineage, 1, hash), false, 'matching snapshot with an unrelated token');
+  assert.equal(await fence(goal, lineage, 1, hash, { signal: t.signal }), 'moved', 'matching snapshot with an unrelated token');
 
   const { provider, model, family } = ROUTES.synthesis;
   const tool = launcherTool(provider);
@@ -190,9 +197,9 @@ void test('pilot planner cannot start the provider while Temporal replays past t
     policy: { gate, grant: () => Promise.resolve(grantRef(plannerGrant.grantId)) },
     context: authenticate('worker'), path: planPath, taskId: taskPath.taskId,
     revision: 1, envelopeDigest: hash, manifestDigest: hash, invocation, window: 'pilot', signal: new AbortController().signal,
-    check: head => {
+    check: (head, bound) => {
       assert.equal(locked, false, 'Temporal query must run outside the Goal lock');
-      return fence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!);
+      return fence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!, bound);
     },
     recheck: () => Promise.resolve(),
   };
@@ -208,15 +215,118 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   await assert.rejects(run(), /pilot_planning_deadline/u);
   assert.equal(starts, 0, 'An expired persisted lease or window cannot launch');
   allowDispatch = true;
-  await assert.rejects(runPilotPlannerActivity({ ...input, async check(head) {
-    const allowed = await input.check(head);
+  await assert.rejects(runPilotPlannerActivity({ ...input, async check(head, bound) {
+    const allowed = await input.check(head, bound);
     generation++;
     return allowed;
   } }, () => assert.fail('A new recovery generation fenced this grant'), 'test prompt'), /pilot_planning_fence/u);
   await assert.rejects(run(), /fixture provider started/u);
   assert.equal(starts, 1);
 
-  await t.test('#381 final critic evidence refusal precedes dispatch, lost dispatch acknowledgement remains unknown', async () => {
+  await t.test('(a) projection waits for Temporal to clear pending after the database commit', async () => {
+    let polls = 0;
+    await waitForPilotProjection(deadline => {
+      reply = ++polls === 1 ? { ...fresh, pending } : fresh;
+      return fence(goal, lineage, 1, token, { signal: t.signal, deadline: performance.now() + deadline - Date.now() });
+    }, 'planning_projection_pending', Date.now() + 1000);
+    assert.equal(polls, 2);
+  });
+
+  for (const replan of [false, true]) {
+    for (const missing of [false, true]) {
+      await t.test(`(b) ${replan ? 'replan' : 'planning'} rejects ${missing ? 'not found' : 'NOT_OPEN'}`, async () => {
+        const closed = { ...connection, workflowService: { queryWorkflow: () => missing
+          ? Promise.reject(Object.assign(new Error('missing'), { code: status.NOT_FOUND, details: 'missing', metadata: new Metadata() }))
+          : Promise.resolve({ queryRejected: { status: 2 } }) } } as unknown as Client['connection'];
+        const client = { connection: closed, workflow: new WorkflowClient({ connection: closed }) } as Client;
+        const query = replan ? pilotReplanFence(client, goal) : pilotPlanningFence(client, created, 'dev');
+        assert.equal(await query(goal, lineage, 1, token, { signal: t.signal }), 'moved');
+      });
+    }
+  }
+
+  await t.test('(d) planner retries before lease and dispatches once', async () => {
+    let queries = 0;
+    let writes = 0;
+    const planner = { ...input, projectionDeadline: performance.now() + 1000,
+      check: async (head: Parameters<typeof input.check>[0], bound: Parameters<typeof input.check>[1]) =>
+        ++queries === 1 ? 'indeterminate' as const : input.check(head, bound),
+      broker: { run: <T>(_context: unknown, _request: unknown, work: (sql: Sql) => Promise<T>) => work({
+        query(statement, parameters) {
+          if (statement.includes("SET dispatch_state='dispatched'")) writes++;
+          return sql.query(statement, parameters);
+        },
+      }).finally(() => { locked = false; }) },
+    };
+    reply = fresh;
+    await assert.rejects(runPilotPlannerActivity(planner, () => Promise.reject(new Error('started once')), 'prompt'), /started once/u);
+    assert.equal(queries, 3);
+    assert.equal(writes, 1);
+  });
+
+  await t.test('M-2 critic bind retries silence and denies a moved fence before provider preparation', async () => {
+    const plan = { ...planAuthority().plan, pinnedModels: [modelIdentity(ROUTES.synthesis), modelIdentity(ROUTES.challenger)] };
+    const requests = critiqueRequests(plan, { effectiveConfigDigest: hash, skillDigest: hash, ownerEnabledCompact: false,
+      infrastructure: false, securitySensitive: false }, { acceptance: [], contracts: [] }, [], hash);
+    let queries = 0;
+    const dispatch = pilotCritiqueDispatch({ ...input, planDigest: planDigest(plan), requests, evidence: [],
+      projectionDeadline: performance.now() + 1000,
+      check: () => Promise.resolve(++queries === 1 ? 'indeterminate' : 'moved'),
+      options: { enabled: () => Promise.resolve(true), prepare: () => assert.fail('unexpected launch'), notify: () => Promise.resolve() },
+      store: new PilotCriticStore(input.broker, input.context, planPath, 1, planDigest(plan),
+        new ArtifactEncryption(() => assert.fail('unexpected readback')), 'fixture', () => Promise.resolve(input.broker)),
+      environmentId: 'dev', objective: 'fixture', costCenterId: 'pilot', billingAccountId: 'pilot',
+    });
+    await assert.rejects(dispatch.run(input.context, requests[0]!, t.signal), /pilot_planning_fence/u);
+    assert.equal(queries, 2);
+  });
+
+  await t.test('M-2 silent pre-lease fence exhausts the projection budget before reservation', async () => {
+    const projectionDeadline = performance.now() + 350;
+    const deadlines: (number | undefined)[] = [];
+    const planner = { ...input, projectionDeadline, check: (_head: Parameters<typeof input.check>[0],
+      bound: Parameters<typeof input.check>[1]) => {
+      deadlines.push(bound.deadline);
+      return Promise.resolve('indeterminate' as const);
+    }, broker: { run: <T>(_context: unknown, _request: unknown, work: (sql: Sql) => Promise<T>) => work({
+      query(statement, parameters) {
+        assert(!statement.includes('INSERT'), 'pre-lease denial wrote durable state');
+        return sql.query(statement, parameters);
+      },
+    }) } };
+    await assert.rejects(runPilotPlannerActivity(planner, () => assert.fail('unexpected launch'), 'prompt'), /pilot_planning_fence/u);
+    assert(deadlines.length >= 2);
+    assert(deadlines.every(value => value === projectionDeadline));
+  });
+
+  for (const change of ['grant', 'switch', 'head'] as const) {
+    await t.test(`(e) planner monitor observes ${change} while workflow query is indeterminate`, async () => {
+      let running = false;
+      let silent = false;
+      const planner = { ...input, check: () => {
+        silent = running;
+        return Promise.resolve(running ? 'indeterminate' as const : 'match' as const);
+      }, broker: { run: <T>(_context: unknown, _request: unknown, work: (sql: Sql) => Promise<T>) => work({
+        async query(statement, parameters) {
+          if (silent && change === 'grant' && statement.includes('v2.policy_caller_grants')) return { rows: [], rowCount: 0 };
+          if (silent && change === 'head' && statement.includes('FROM v2.goal_heads')) generation++;
+          if (statement.startsWith('SELECT 1 FROM v2.pilot_planner_turns')) return { rows: [{}], rowCount: 1 };
+          if (statement.includes('INSERT INTO v2.pilot_planner_turns')) return { rows: [{ remaining: 3000 }], rowCount: 1 };
+          return sql.query(statement, parameters);
+        },
+      }).finally(() => { locked = false; }) } };
+      const started = performance.now();
+      await assert.rejects(runPilotPlannerActivity(planner, (_role, _prompt, signal) => {
+        running = true;
+        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason instanceof Error ? signal.reason : new Error('monitor aborted')), { once: true }));
+      }, 'prompt', () => silent && change === 'switch' ? Promise.reject(new Error('switch disabled')) : Promise.resolve()), change === 'grant' ? /pilot_planner_grant/u : change === 'head' ? /pilot_planning_fence/u : /switch disabled/u);
+      assert(performance.now() - started < 2000);
+    });
+  }
+
+  async function checkFinalFence(
+    scenario: 'deadline then match' | 'brief changed during retry' | 'moved' | 'deadline until expiry' | 'SQL lease expired', replan: boolean,
+  ) {
     const route = ROUTES.challenger;
     const tool = launcherTool(route.provider);
     const capability = { ...registered.capability, capabilityId: tool.capabilityId,
@@ -225,14 +335,163 @@ void test('pilot planner cannot start the provider while Temporal replays past t
     const criticGrant = grant(worker, capability, plannerGrant.grantId);
     const criticInvocation: UsageInvocation = { ...invocation, agentRole: 'challenger', phase: 'critique', route: route.ledger,
       requested: { provider: route.provider, model: route.model, family: route.family } };
-    for (const evidenceAllowed of [false, true]) {
-      const failure = new Error(evidenceAllowed ? 'dispatch_ack_lost' : 'evidence_denied');
+    const phase = replan ? 'replanning' : 'intake';
+    const parent = { planId: 'parent', revision: 1, digest: hash };
+    const briefMoved = new Error('sandbox_base_moved');
+    let briefCurrent = true;
+    let final = false;
+    let finalQueries = 0;
+    let queriesAfterAbort = 0;
+    let dispatchWrites = 0;
+    let retireWrites = 0;
+    let settlement: unknown;
+    let turn: Record<string, unknown> | undefined;
+    let rpcSignal: AbortSignal | undefined;
+    const connection = {
+      withDeadline: (_deadline: number, work: () => Promise<unknown>) => work(),
+      withAbortSignal: (signal: AbortSignal, work: () => Promise<unknown>) => { rpcSignal = signal; return work(); },
+      workflowService: { queryWorkflow: () => {
+        if (rpcSignal?.aborted) queriesAfterAbort++;
+        assert.equal(locked, false, 'Temporal query must run outside the Goal lock');
+        if (final) {
+          finalQueries++;
+          if (scenario === 'brief changed during retry' && finalQueries === 1) briefCurrent = false;
+          if (scenario === 'deadline until expiry' || (
+            (scenario === 'deadline then match' || scenario === 'brief changed during retry') && finalQueries === 1
+          )) {
+            return Promise.reject(Object.assign(new Error('deadline'), { code: status.DEADLINE_EXCEEDED, details: 'deadline' }));
+          }
+        }
+        const cursor = final && scenario === 'moved' ? { sequence: 2, token: hash } : fresh.cursor;
+        return Promise.resolve({ queryResult: { payloads: [defaultPayloadConverter.toPayload({ ...fresh, phase, cursor })] } });
+      } },
+    } as unknown as Client['connection'];
+    const client = { connection, workflow: new WorkflowClient({ connection }) } as Client;
+    const check = replan ? pilotReplanFence(client, goal) : pilotPlanningFence(client, created, 'dev');
+    const criticSql: Sql = { async query(statement, parameters) {
+      let rows: Record<string, unknown>[] | undefined;
+      if (statement.includes('FROM v2.goal_heads')) {
+        const reply = await sql.query(statement, parameters);
+        rows = [{ ...reply.rows[0], plan_id: replan ? parent.planId : null, workflow_phase: phase }];
+      } else if (statement.includes('FROM v2.plan_versions')) rows = [{}];
+      else if (statement.includes('AS pending') && statement.includes('FROM v2.leases')) rows = [{ pending: false }];
+      else if (statement.includes('FROM v2.tool_manifests')) rows = [{ body: criticManifest, digest: canonicalDigest(criticManifest) }];
+      else if (statement.includes('v2.policy_caller_grants(')) rows = [{ body: criticGrant }];
+      else if (statement.includes('INSERT INTO v2.pilot_critic_turns')) {
+        turn = { invocation_id: criticInvocation.invocationId, plan_digest: hash, turn_id: hash,
+          request_digest: hash, fence_digest: parameters?.[8], attempt: 1, invocation: criticInvocation,
+          dispatch_state: 'pending', observation: null };
+        rows = [{ remaining: scenario === 'deadline until expiry' ? 400 : 1000 }];
+      } else if (statement.includes("SET dispatch_state='dispatched'")) {
+        dispatchWrites++;
+        turn!.dispatch_state = 'dispatched';
+        rows = [{}];
+      } else if (statement.includes('SET lease_closed=true')) {
+        Object.assign(turn!, { lease_closed: true, observation: parameters?.[5], session_id: parameters?.[6] });
+        rows = [{}];
+      } else if (statement.includes('SELECT c.*,r.body AS invocation')) {
+        rows = turn && (parameters?.length === 5 || turn.dispatch_state !== 'absent') ? [turn] : [];
+      } else if (statement.includes('SELECT v2.retire_pilot_critic')) {
+        retireWrites++;
+        turn!.dispatch_state = 'absent';
+        rows = [{ retired: true }];
+      } else if (statement.includes('SELECT body FROM v2.usage_ledger')) rows = settlement ? [{ body: settlement }] : [];
+      else if (statement.includes('INSERT INTO v2.usage_ledger')) { if (parameters?.[4] === 'settlement') settlement = parameters.at(-1);
+        rows = [{}]; }
+      else if (statement.includes('FROM v2.usage_reservations')) rows = [{ body: criticInvocation }];
+      else if (scenario === 'SQL lease expired' && statement.startsWith('SELECT 1 FROM v2.pilot_critic_turns')) rows = [];
+      else if (statement.includes('FROM v2.pilot_critique_runs') || statement.startsWith('SELECT 1 FROM v2.pilot_critic_turns')) rows = [{}];
+      else if (statement.includes('FROM v2.pilot_critic_turns')) rows = [];
+      return rows ? { rows, rowCount: rows.length } : await sql.query(statement, parameters);
+    } };
+    const broker = { async run<T>(_context: unknown, _request: unknown, work: (sql: Sql) => Promise<T>) {
+      try { return await work(criticSql); } finally { locked = false; }
+    } };
+    const binding = { slot: 'ba', turnId: hash, planDigest: hash, requestDigest: hash };
+    const started = performance.now();
+    const result = await runPilotCriticActivity({ ...input, broker, invocation: criticInvocation,
+      ...(replan && { parent }),
+      check: (head, bound) => check(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!, bound),
+      beforeStart: () => briefCurrent ? Promise.resolve() : Promise.reject(briefMoved),
+    }, binding, {
+      async start(launchFence, signal) {
+        assert.equal(launchFence.attemptId, criticInvocation.invocationId);
+        final = true;
+        try { await launchFence.beforeDispatch!(signal); } finally { final = false; }
+        return { output: '', code: 1, model: route.model, stderr: '' };
+      },
+      cleanup: () => Promise.resolve(true), didStart: () => false,
+    }, () => Promise.resolve());
+    assert.equal(queriesAfterAbort, 0, 'queried after abort');
+    if (scenario === 'deadline then match') {
+      assert.equal(dispatchWrites, 1, 'beforeDispatch must recover on the same attempt');
+      assert.equal(finalQueries, 2);
+      return;
+    }
+    assert.equal(dispatchWrites, 0);
+    if (scenario === 'brief changed during retry') {
+      assert.equal(finalQueries, 2);
+      assert.equal(result.error, briefMoved);
+      assert.equal(result.stopped, true);
+      assert.partialDeepStrictEqual(result.observation, { neverStarted: true, startFenceDenied: true });
+      return;
+    }
+    if (scenario === 'deadline until expiry') assert(finalQueries > 1, 'retry through the persisted lease');
+    const readbackBinding = { ...binding, invocationId: criticInvocation.invocationId, fenceDigest: result.lease.fenceDigest };
+    const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.alloc(32, 71)));
+    const store = new PilotCriticStore(broker, input.context, planPath, 1, hash, encryption, 'test', () => Promise.resolve(broker));
+    await store.close(result.lease.attemptId, result.lease.leaseId, result.observation);
+    const saved = await store.readback(readbackBinding, result.lease.attemptId);
+    if (scenario === 'moved') {
+      assert.equal(finalQueries, 1);
+      assert.partialDeepStrictEqual(result.observation, { neverStarted: true, startFenceDenied: true });
+      assert.deepEqual(saved, { kind: 'invalid_input', code: 'pilot_critic_start_fence' });
+      assert.deepEqual(await store.readback(readbackBinding), saved);
+      assert.equal(retireWrites, 0);
+    } else {
+      assert(performance.now() - started < 1000, 'retry exceeded the persisted lease');
+      assert.partialDeepStrictEqual(result.observation, { neverStarted: true });
+      assert.equal(Object.hasOwn(result.observation!, 'startFenceDenied'), false);
+      assert.deepEqual(saved, { kind: 'unavailable', reason: 'provider_unavailable' });
+      assert.deepEqual(await store.readback(readbackBinding), { kind: 'missing' });
+      assert.equal(retireWrites, 1);
+      let queries = 0;
+      const next = { ...input, broker, invocation: criticInvocation, projectionDeadline: performance.now() + 1000,
+        check: () => Promise.resolve(++queries === 1 ? 'indeterminate' as const : 'moved' as const) };
+      await assert.rejects(runPilotCriticActivity(next, binding, {
+        start: () => assert.fail('retired attempt cannot admit a moved fence'), cleanup: () => Promise.resolve(true), didStart: () => false,
+      }, async () => {}), /pilot_planning_fence/u);
+      assert.equal(queries, 2);
+      assert.equal(dispatchWrites, 0);
+    }
+  }
+
+  for (const [scenario, replan] of [
+    ['deadline then match', false], ['deadline then match', true],
+    ['brief changed during retry', false], ['brief changed during retry', true], ['moved', false],
+  ] as const) {
+    await t.test(`#527 ${replan ? 'replan' : 'planning'} final fence: ${scenario}`, () => checkFinalFence(scenario, replan));
+  }
+  await t.test('(c) lease expires, retire, next prepare denies moved', () => checkFinalFence('deadline until expiry', false));
+  await t.test('M-6 persisted lease expires before dispatch, retire without durable denial', () => checkFinalFence('SQL lease expired', false));
+
+  await t.test('#381 final critic grant and evidence refusals precede dispatch, lost dispatch acknowledgement remains unknown', async () => {
+    const route = ROUTES.challenger;
+    const tool = launcherTool(route.provider);
+    const capability = { ...registered.capability, capabilityId: tool.capabilityId,
+      resource: { ...registered.capability.resource, resourceId: tool.manifestId } };
+    const criticManifest = { ...registered, manifestId: tool.manifestId, destination: tool.destination, capability };
+    const criticGrant = grant(worker, capability, plannerGrant.grantId);
+    const criticInvocation: UsageInvocation = { ...invocation, agentRole: 'challenger', phase: 'critique', route: route.ledger,
+      requested: { provider: route.provider, model: route.model, family: route.family } };
+    for (const mode of ['grant', 'evidence', 'lost acknowledgement']) {
+      const failure = new Error(mode === 'lost acknowledgement' ? 'dispatch_ack_lost' : 'evidence_denied');
       let atLaunch = false;
       let dispatchWrites = 0;
       const criticSql: Sql = { async query(statement, parameters) {
         if (statement.includes('UPDATE v2.pilot_critic_turns')) { dispatchWrites++; throw failure; }
         const rows = statement.includes('FROM v2.tool_manifests') ? [{ body: criticManifest, digest: canonicalDigest(criticManifest) }]
-          : statement.includes('v2.policy_caller_grants(') ? [{ body: criticGrant }]
+          : statement.includes('v2.policy_caller_grants(') ? (atLaunch && mode === 'grant' ? [] : [{ body: criticGrant }])
           : statement.includes('FROM v2.usage_reservations') ? [{ body: criticInvocation }]
           : statement.includes('FROM v2.pilot_critique_runs') || statement.startsWith('SELECT 1 FROM v2.pilot_critic_turns') ? [{}]
           : statement.includes('FROM v2.pilot_critic_turns') ? []
@@ -241,7 +500,7 @@ void test('pilot planner cannot start the provider while Temporal replays past t
       } };
       const result = await runPilotCriticActivity({ ...input, invocation: criticInvocation,
         broker: { async run(_context, _request, work) { try { return await work(criticSql); } finally { locked = false; } } },
-        beforeStart: () => atLaunch && !evidenceAllowed ? Promise.reject(failure) : Promise.resolve(),
+        beforeStart: () => atLaunch && mode === 'evidence' ? Promise.reject(failure) : Promise.resolve(),
       }, { slot: 'ba', turnId: hash, planDigest: hash, requestDigest: hash }, {
         async start(fence, signal) {
           atLaunch = true;
@@ -250,9 +509,10 @@ void test('pilot planner cannot start the provider while Temporal replays past t
         },
         cleanup: () => Promise.resolve(true), didStart: () => false,
       }, () => Promise.resolve());
-      assert.equal(result.error, failure);
-      assert.equal(dispatchWrites, Number(evidenceAllowed));
-      if (evidenceAllowed) assert.equal(result.observation, undefined);
+      if (mode === 'grant') assert.equal((result.error as Error).message, 'pilot_planner_grant');
+      else assert.equal(result.error, failure);
+      assert.equal(dispatchWrites, Number(mode === 'lost acknowledgement'));
+      if (mode === 'lost acknowledgement') assert.equal(result.observation, undefined);
       else assert.partialDeepStrictEqual(result.observation, { neverStarted: true, startFenceDenied: true, output: null });
     }
   });

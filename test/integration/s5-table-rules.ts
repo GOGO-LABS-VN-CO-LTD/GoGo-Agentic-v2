@@ -104,6 +104,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   // Matrix sessions have no Telegram channel or bot binding, so RLS filters every granted operation.
   telegram_bindings: rule(rows([])),
   telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([])),
+  // The matrix has no Telegram seat. Slot C exercises the owner-review Telegram insert.
+  telegram_review_feedback: rule(rows(['command'], { roles: ['owner'], goalOwner: true }), insert([])),
   // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
   telegram_poll_resets: rule(none),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),

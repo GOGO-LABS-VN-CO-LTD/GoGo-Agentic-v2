@@ -31,8 +31,8 @@ const casesFor = (gate: Gate, count: number) => {
 
 void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
-  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1009, '#497 unit A coverage');
-  assert.ok(tapGate('integration-v2-unit-b').minimum >= 1604, '#497 unit B coverage');
+  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1033, '#527 unit A fence coverage');
+  assert.ok(tapGate('integration-v2-unit-b').minimum >= 1611, '#527 unit B planning coverage');
 });
 
 void test('#426 registry drift is reported per field', () => {
@@ -113,17 +113,24 @@ void test('#426 the measured count equals what the admission gate observes', () 
   }
 });
 
-void test('#489 the unit A roster covers the two cases added by #488', () => {
-  const gate = tapGate('integration-v2-unit-a');
-  const unit = v2UnitShard(gate.slot)!;
-  assert.ok(unit.minimum >= 1005);
-  const tap = unitTap(unit);
-  const stale = slotReport({ ...gate, minimum: 1003 }, tap);
-  assert.deepEqual(stale.edits, [
-    `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${gate.slot} minimum 1003 -> ${unit.minimum}`,
-  ]);
-  const current = slotReport(gate, tap);
-  assert.deepEqual([...current.problems, ...current.edits], []);
+void test('#354 both unit rosters cover the added cases and report stale minimums', () => {
+  for (const [slot, previous, minimum] of [
+    ['integration-v2-unit-a', [1003, 1011], 1012],
+    ['integration-v2-unit-b', [1610], 1613],
+  ] as const) {
+    const gate = tapGate(slot);
+    const unit = v2UnitShard(slot)!;
+    assert.ok(unit.minimum >= minimum, slot);
+    const tap = unitTap(unit, 0);
+    for (const baseline of previous) {
+      const stale = slotReport({ ...gate, minimum: baseline }, tap);
+      assert.deepEqual(stale.edits, [
+        `tools/trusted-admission/policy.json and tools/ci-shards.ts: raise ${slot} minimum ${baseline} -> ${unit.minimum}`,
+      ]);
+    }
+    const current = slotReport(gate, tap);
+    assert.deepEqual([...current.problems, ...current.edits], []);
+  }
 });
 
 void test('#489 F-01 rejects a unit TAP summary with no case records', () => {
@@ -190,8 +197,9 @@ void test('#426 CI fails a slot whose minimum is below the observed cases (Owner
     assert.equal(run(gate.minimum - 1).status, 1);
     const unit = v2UnitShard('integration-v2-unit-a')!;
     const file = join(directory, 'unit.tap');
-    for (const [minimum, skipped] of [[unit.minimum, 50], [unit.minimum, 44],
-      [unit.minimum - 1, 50], [unit.minimum + 1, 50]] as const) {
+    const extraSkips = unit.skipped + 3;
+    for (const [minimum, skipped] of [[unit.minimum, extraSkips], [unit.minimum, unit.skipped - 3],
+      [unit.minimum - 1, extraSkips], [unit.minimum + 1, extraSkips]] as const) {
       writeFileSync(file, unitTap({ ...unit, minimum, skipped }));
       const result = spawnSync(process.execPath, ['--import', 'tsx', 'tools/slot-report.ts', unit.name, file], { encoding: 'utf8' });
       assert.ifError(result.error);

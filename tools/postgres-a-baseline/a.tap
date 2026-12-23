@@ -123,15 +123,33 @@
             ok 6 - \#356 the reply to the prompt requests changes once and starts one replan
             ok 7 - \#356 a second reply to the answered prompt has no effect
         ok 3 - changes
-            ok 1 - \#356 Run button confirms an approved queued plan once
+            ok 1 - \#356 Approve of a queued plan sends no Run card while the plan is not runnable
+            ok 2 - \#356 the poll entry sends the Run card for the approval once it can run
+            ok 3 - \#356 the sent Run button confirms the approved plan once
         ok 4 - run
             ok 1 - \#356 a click from a sender outside the binding has no effect
             ok 2 - \#356 a click from another Topic has no effect
-            ok 3 - \#356 a task ticket button cannot decide over Telegram
-            ok 4 - \#356 a direct caller without poll authority cannot decide
-            ok 5 - \#356 an expired ticket cannot decide
-            ok 6 - \#356 a ticket for a changed plan cannot decide
+            ok 3 - \#356 a click with a token the card does not carry has no effect
+            ok 4 - \#356 F-01 a forged poll update cannot approve through the review ingress
+            ok 5 - \#356 F-01 a forged poll update cannot open a request_changes prompt
+            ok 6 - \#356 F-01 a forged poll update cannot reach the Telegram write in the command layer
+            ok 7 - \#356 F-01 a received update with other callback data cannot authorize the Approve
+            ok 8 - \#356 F-01 a received update with another Topic cannot authorize the Approve
+            ok 9 - \#356 F-01 a received update with another sender cannot authorize the Approve
+            ok 10 - \#356 a task ticket button cannot decide over Telegram
+            ok 11 - \#356 a direct caller without poll authority cannot decide
+            ok 12 - \#356 an expired ticket cannot decide
+            ok 13 - \#356 a ticket for a changed plan cannot decide
         ok 5 - negatives
+            ok 1 - \#356 the relay-sourced card is sent with its decision buttons
+            ok 2 - \#356 request_changes click on a relay-sourced card opens one ForceReply prompt and decides nothing
+            ok 3 - \#356 the reply to the prompt on a relay-sourced card requests changes once and starts one replan
+        ok 6 - sourced
+            ok 1 - \#356 the CLI-pinned ticket is sent as a text card with no buttons
+            ok 2 - \#356 a click carrying the CLI-pinned ticket token has no effect
+            ok 3 - \#356 a request_changes click with the CLI-pinned token has no effect
+            ok 4 - \#356 a reply to the CLI text-only card has no effect
+        ok 7 - pinned
     ok 49 - G4 \#356 Telegram decision buttons through telegram once
     ok 50 - G4 \#16 Telegram once persists the batch prefix and excludes a second process
     ok 51 - G4 \#16 Telegram once resolves two Goals in one batch

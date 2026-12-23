@@ -17,7 +17,7 @@ CREATE TABLE v2.telegram_outbox (
   payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object' AND (payload - 'text' - 'reply_markup') = '{}'::jsonb
     AND jsonb_typeof(payload->'text') = 'string' AND char_length(payload->>'text') BETWEEN 1 AND 4096
     AND (NOT payload ? 'reply_markup' OR jsonb_typeof(payload->'reply_markup'->'inline_keyboard') = 'array')),
-  state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','sending','sent','delivery_unknown')),
+  state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','sending','sent','delivery_unknown','obsolete')),
   message_id bigint CHECK (message_id > 0),
   enqueued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   send_started_at timestamptz,
@@ -30,7 +30,7 @@ CREATE TABLE v2.telegram_outbox (
   CHECK ((state = 'sent') = (message_id IS NOT NULL)),
   CHECK ((state = 'pending') = (send_started_at IS NULL)),
   CHECK ((state = 'pending') = (attempt IS NULL)),
-  CHECK ((state IN ('sent','delivery_unknown')) = (finished_at IS NOT NULL))
+  CHECK ((state IN ('sent','delivery_unknown','obsolete')) = (finished_at IS NOT NULL))
 );
 
 ALTER TABLE v2.telegram_outbox ENABLE ROW LEVEL SECURITY;
@@ -93,13 +93,13 @@ END $$;
 -- The caller holds the per-bot poll lease, so a row still 'sending' here was left by a sender that
 -- died or lost the reply after dispatch. It becomes delivery_unknown and blocks every later row.
 CREATE FUNCTION v2.telegram_outbox_head(p_binding text, p_scope text, p_goal text, p_chat text, p_topic text,
-  p_sender text, p_ref text) RETURNS TABLE (sequence bigint, state text, payload jsonb)
+  p_sender text, p_ref text) RETURNS TABLE (sequence bigint, state text, event_id text, payload jsonb)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
   head v2.telegram_outbox%ROWTYPE;
 BEGIN
   IF NOT v2.telegram_outbox_route(p_binding, p_scope, p_goal, p_chat, p_topic, p_sender, p_ref) THEN RETURN; END IF;
-  SELECT * INTO head FROM v2.telegram_outbox o WHERE (o.scope_id,o.goal_id) = (p_scope,p_goal) AND o.state <> 'sent'
+  SELECT * INTO head FROM v2.telegram_outbox o WHERE (o.scope_id,o.goal_id) = (p_scope,p_goal) AND o.state NOT IN ('sent','obsolete')
     ORDER BY o.sequence LIMIT 1 FOR UPDATE;
   IF NOT FOUND THEN RETURN; END IF;
   IF head.state = 'sending' THEN
@@ -110,7 +110,8 @@ BEGIN
   IF head.state = 'pending' AND (head.binding_id,head.chat_id,head.topic_id) IS DISTINCT FROM (p_binding,p_chat,p_topic) THEN
     head.state := 'stale';
   END IF;
-  RETURN QUERY SELECT head.sequence::bigint, head.state, CASE WHEN head.state = 'pending' THEN head.payload END;
+  RETURN QUERY SELECT head.sequence::bigint, head.state, CASE WHEN head.state = 'pending' THEN head.event_id::text END,
+    CASE WHEN head.state = 'pending' THEN head.payload END;
 END $$;
 
 -- The returned attempt id is the only key that can finish this claim.
@@ -125,22 +126,22 @@ BEGIN
   WHERE (o.scope_id,o.goal_id,o.sequence,o.binding_id,o.chat_id,o.topic_id) = (p_scope,p_goal,p_sequence,p_binding,p_chat,p_topic)
     AND o.state = 'pending'
     AND NOT EXISTS (SELECT 1 FROM v2.telegram_outbox e WHERE (e.scope_id,e.goal_id) = (p_scope,p_goal)
-      AND e.sequence < p_sequence AND e.state <> 'sent')
+      AND e.sequence < p_sequence AND e.state NOT IN ('sent','obsolete'))
   RETURNING o.attempt INTO claimed;
   RETURN claimed;
 END $$;
 
--- A receipt is recorded even when the binding rotated after the share-locked send committed, but
+-- A receipt is recorded even when the binding rotated after the dispatch check committed, but
 -- only by the sender holding the attempt id start returned: another session cannot release a send.
 CREATE FUNCTION v2.finish_telegram_outbox_send(p_binding text, p_scope text, p_goal text, p_sequence bigint,
   p_result text, p_message bigint, p_attempt uuid) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
-  IF p_result NOT IN ('sent','released','unknown') OR (p_result = 'sent') <> (p_message IS NOT NULL) THEN
+  IF p_result NOT IN ('sent','released','unknown','obsolete') OR (p_result = 'sent') <> (p_message IS NOT NULL) THEN
     RAISE EXCEPTION 'telegram_outbox_result' USING ERRCODE = '22023';
   END IF;
   UPDATE v2.telegram_outbox o SET
-    state = CASE p_result WHEN 'sent' THEN 'sent' WHEN 'unknown' THEN 'delivery_unknown' ELSE 'pending' END,
+    state = CASE p_result WHEN 'sent' THEN 'sent' WHEN 'unknown' THEN 'delivery_unknown' WHEN 'obsolete' THEN 'obsolete' ELSE 'pending' END,
     message_id = p_message,
     send_started_at = CASE WHEN p_result = 'released' THEN NULL ELSE o.send_started_at END,
     finished_at = CASE WHEN p_result = 'released' THEN NULL ELSE clock_timestamp() END,

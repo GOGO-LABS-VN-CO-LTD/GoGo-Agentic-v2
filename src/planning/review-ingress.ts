@@ -372,6 +372,27 @@ export class OwnerReview {
     })) };
   }
 
+  async telegramCardCurrent(sql: Sql, context: TenantContext, path: GoalPath, reviewRef: string, eventId: string) {
+    // Responses serialize on the Goal head. Check the grant and DB time after any lock wait.
+    const head = await lockGoal(sql, path, 'metadata');
+    const request = await ingressRequest(this.policy, context, 'goal.read', goalResource(path), 'owner-review');
+    await this.policy.gate.authorizeIn(sql, context, request, { kind: 'read' }, {
+      recheck: async () => await transactionIO(() => this.#allowedOwner(context, path)) && await this.#matchesGoalOwner(sql, context, path),
+    });
+    const { rows: [row] } = await sql.query(`SELECT r.body, r.review_id, o.body#>>'{reference,digest}' AS digest,
+        (r.body->>'expiresAt')::timestamptz <= clock_timestamp() AS expired, s.review_id IS NOT NULL AS consumed
+      FROM v2.owner_reviews r JOIN v2.outbox o USING (scope_id,goal_id,sequence)
+      LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
+      WHERE (r.scope_id,r.goal_id,o.event_id)=($1,$2,$3)`, [...goalKey(path), eventId]);
+    if (!row || row.expired !== false || row.consumed !== false) return false;
+    const ticket = ReviewTicket.parse(row.body);
+    return ticket.reviewId === row.review_id && canonicalDigest(ticket) === row.digest
+      && (this.#ticketBound(context, ticket) || (ticket.telegram === null && ticket.reviewId === reviewRef
+        && sameSubject(ticket.owner, context.principal.subject) && ticket.membershipEpoch === context.scopeEpoch))
+      && ticket.scopeEpoch === head.scope_epoch && ticket.plan?.taskId === null && ticket.plan.path.planId === head.plan_id
+      && await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision);
+  }
+
   // Issue #355: committed whole-plan tickets issued to this exact Telegram session, plus the ticket the
   // binding pins (`reviewRef`, issued to the Owner's CLI session), with the open event that carries
   // them. Each card is rendered from the persisted ticket; a stale ticket yields no card. Only a ticket

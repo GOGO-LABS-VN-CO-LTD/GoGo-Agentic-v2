@@ -524,7 +524,7 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   await withConnection(admin, sql => sql.query("UPDATE v2.telegram_bindings SET active=true WHERE binding_id='topic-301'"));
 
   // The request leaves, then the reply is lost with the process.
-  const lost = launch({ report: true, hold: true });
+  const lost = launch({ hold: true, environment: { V2_TELEGRAM_TEST_HOST_GOAL: target.goalId } });
   await request(lost, 91);
   lost.reply(success());
   await expectCard(lost, second);

@@ -41,7 +41,7 @@ export function planReadyPayload(card: PlanReadyCard, keyboard = true): Telegram
 }
 
 export type TelegramOutboxHead =
-  | { state: 'pending'; sequence: number; payload: TelegramOutboxPayload }
+  | { state: 'pending'; sequence: number; eventId: string; payload: TelegramOutboxPayload }
   | { state: 'delivery_unknown' | 'stale'; sequence: number };
 
 // Durable state transitions. Implementations fence every call to the binding the row was pinned to.
@@ -52,9 +52,9 @@ export interface TelegramOutboxStore {
   // pending -> sending, committed before the request leaves the process. Returns the attempt id
   // that alone may finish this claim, or null when the row cannot be claimed.
   start(sequence: number): Promise<string | null>;
-  // Runs the send while the binding row is share-locked, so a rebind waits for the request.
-  withRoute<T>(send: () => Promise<T>): Promise<T>;
-  finish(sequence: number, attempt: string, result: { kind: 'sent'; messageId: number } | { kind: 'released' } | { kind: 'unknown' }): Promise<void>;
+  // Validate the live ticket and gate under the binding lock. Commit before contacting Telegram.
+  canDispatch(eventId: string, gate: () => Promise<void>): Promise<boolean>;
+  finish(sequence: number, attempt: string, result: { kind: 'sent'; messageId: number } | { kind: 'released' } | { kind: 'unknown' } | { kind: 'obsolete' }): Promise<void>;
 }
 
 export type TelegramDrainResult = { sent: number[]; halted: null | { state: 'delivery_unknown' | 'stale'; sequence: number } };
@@ -70,18 +70,23 @@ export async function drainTelegramOutbox(store: TelegramOutboxStore, transport:
     await gate();
     const attempt = await store.start(head.sequence);
     if (!attempt) throw new Error('telegram_outbox_claim_lost');
-    let dispatched = false;
+    let allowed: boolean;
+    try {
+      allowed = await store.canDispatch(head.eventId, gate);
+    } catch (error) {
+      await store.finish(head.sequence, attempt, { kind: 'released' });
+      throw error;
+    }
+    if (!allowed) {
+      await store.finish(head.sequence, attempt, { kind: 'obsolete' });
+      continue;
+    }
     let messageId: number;
     try {
-      messageId = await store.withRoute(async () => {
-        // The gate may close while the claim commits or the binding lock is awaited: check it at dispatch.
-        await gate();
-        dispatched = true;
-        return sendTopicMessage(transport, route.chatId, route.topicId, head.payload.text, head.payload.reply_markup);
-      });
+      messageId = await sendTopicMessage(transport, route.chatId, route.topicId, head.payload.text, head.payload.reply_markup);
     } catch (error) {
-      if (!dispatched || error instanceof TelegramSendRejected) {
-        // Telegram did not take the message, or it never left the process.
+      if (error instanceof TelegramSendRejected) {
+        // Telegram explicitly rejected the request.
         await store.finish(head.sequence, attempt, { kind: 'released' });
         throw error;
       }

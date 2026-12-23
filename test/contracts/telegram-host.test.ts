@@ -5,16 +5,22 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
 import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
-import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { telegramOnce } from '../../src/entry/telegram.ts';
+import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
+import { scopeKey } from '../../src/persistence/postgres.ts';
 import { sendTopicMessage, sendTopicReply, TelegramSendRejected } from '../../src/telegram/get-updates.ts';
 import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { telegramHostTransport } from '../../src/telegram/host-transport.ts';
+import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
 import { drainTelegramOutbox, planReadyPayload } from '../../src/telegram/outbox.ts';
 import type { TelegramOutboxStore } from '../../src/telegram/outbox.ts';
-import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
+import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { launcher, stageTelegramRelease } from '../integration/fixtures/telegram-host-release.ts';
+import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
+import { gogo, owner, hash, planPath, grant, grantRef, now } from './fixtures.ts';
 
 const bot = { botId: '1001', username: 'AgentManagerBot', tokenRef: '/gogo-agentic/telegram/bots/agent-manager/token' };
 const token = '1001:PrivateOfflineToken';
@@ -229,30 +235,30 @@ function memoryOutbox(texts: string[]) {
   const calls: string[] = [];
   const store: TelegramOutboxStore = {
     head() {
-      const row = rows.find(candidate => candidate.state !== 'sent');
+      const row = rows.find(candidate => candidate.state !== 'sent' && candidate.state !== 'obsolete');
       if (!row) return Promise.resolve(null);
       if (row.state === 'sending') row.state = 'delivery_unknown';
       if (row.state === 'delivery_unknown') return Promise.resolve({ state: 'delivery_unknown', sequence: row.sequence });
       if (row.stale) return Promise.resolve({ state: 'stale', sequence: row.sequence });
-      return Promise.resolve({ state: 'pending', sequence: row.sequence, payload: { text: row.text } });
+      return Promise.resolve({ state: 'pending', sequence: row.sequence, eventId: 'event-' + row.sequence, payload: { text: row.text } });
     },
     start(sequence) {
       calls.push('start:' + sequence);
       const row = rows.find(candidate => candidate.sequence === sequence);
-      const blocked = rows.some(candidate => candidate.sequence < sequence && candidate.state !== 'sent');
+      const blocked = rows.some(candidate => candidate.sequence < sequence && candidate.state !== 'sent' && candidate.state !== 'obsolete');
       if (!row || row.state !== 'pending' || blocked) return Promise.resolve(null);
       row.state = 'sending';
       row.attempt = `attempt-${++attempts}`;
       return Promise.resolve(row.attempt);
     },
-    withRoute: send => send(),
+    async canDispatch(_eventId, gate) { await gate(); return true; },
     finish(sequence, attempt, result) {
       calls.push(`finish:${sequence}:${result.kind}`);
       const row = rows.find(candidate => candidate.sequence === sequence);
       assert.equal(row?.state, 'sending');
       assert.equal(row.attempt, attempt);
       if (result.kind === 'released') row.attempt = null;
-      row.state = result.kind === 'sent' ? 'sent' : result.kind === 'unknown' ? 'delivery_unknown' : 'pending';
+      row.state = result.kind === 'released' ? 'pending' : result.kind === 'unknown' ? 'delivery_unknown' : result.kind;
       row.messageId = result.kind === 'sent' ? result.messageId : null;
       return Promise.resolve();
     },
@@ -305,6 +311,15 @@ void test('#355 a lost reply becomes delivery_unknown and blocks every later row
   assert.deepEqual([rows.map(row => row.state), sent.length], [['delivery_unknown', 'pending'], 1]);
 });
 
+void test('#355 an obsolete card lets the next valid card proceed', async () => {
+  const { rows, store } = memoryOutbox(['expired', 'current']);
+  const { sent, transport } = recordingTransport([accepted(23)]);
+  store.canDispatch = async (eventId, gate) => { await gate(); return eventId === 'event-2'; };
+  assert.deepEqual(await drainTelegramOutbox(store, transport, route, open), { sent: [2], halted: null });
+  assert.deepEqual(rows.map(row => row.state), ['obsolete', 'sent']);
+  assert.deepEqual(sent.map(body => body.text), ['current']);
+});
+
 void test('#355 an explicit rejection releases the row for a later attempt', async () => {
   const { rows, calls, store } = memoryOutbox(['card']);
   const { sent, transport } = recordingTransport([
@@ -318,7 +333,102 @@ void test('#355 an explicit rejection releases the row for a later attempt', asy
 void test('#355 a send that never left the process releases its claim', async () => {
   const { rows, calls, store } = memoryOutbox(['card']);
   const { sent, transport } = recordingTransport([]);
-  const fenced: TelegramOutboxStore = { ...store, withRoute: () => Promise.reject(new Error('review_topic_mismatch')) };
+  const fenced: TelegramOutboxStore = { ...store, canDispatch: () => Promise.reject(new Error('review_topic_mismatch')) };
   await assert.rejects(drainTelegramOutbox(fenced, transport, route, open), /review_topic_mismatch/u);
   assert.deepEqual([rows[0]?.state, calls, sent.length], ['pending', ['start:1', 'finish:1:released'], 0]);
 });
+
+for (const scenario of ['open', 'read revoked', 'expired', 'answered'] as const) {
+  void test('#355 host dispatch with two connections: ' + scenario, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const address = { ...route, botId: bot.botId, userId: '4001' };
+    const reviewRef = randomUUID();
+    const path = { scope: gogo, goalId: planPath.goalId };
+    const ticket = { reviewId: reviewRef, owner, sessionId: 'cli', membershipEpoch: 3, scopeEpoch: 3,
+      commandRevision: 1, telegram: null, question: null, runApprovalId: null, expiresAt: '2099-01-01T00:00:00Z',
+      plan: { path: planPath, digest: hash, confirmationDigest: hash, taskId: null, revision: 1, manifestDigest: hash },
+      buttons: [{ kind: 'approve', token: 'a'.repeat(22) }] };
+    let state = 'pending';
+    let connections = 0;
+    let sends = 0;
+    let connectionsAtSend = 0;
+    const attempt = randomUUID();
+    let readChecked = false;
+    let routeLocked = false;
+    // Script only storage results. The poll lease, route lookup, outbox and dispatch use the host entry.
+    function rows(statement: string, values: unknown[] = []) {
+      if (statement === 'COMMIT' || statement === 'ROLLBACK') routeLocked = false;
+      if (/^(BEGIN|COMMIT|ROLLBACK|INSERT INTO v2.telegram_polls|SELECT set_config)/u.test(statement)) return [];
+      if (statement === 'SET LOCAL ROLE v2_app') return [];
+      if (statement.includes('lock_open_gate')) return [{ ready: true }];
+      if (statement.includes('resolve_principal')) return [{ scope_id: scopeKey(gogo), actor_id: owner.actorId,
+        principal_id: owner.principalId, epoch: 3, role: values[0] === 'worker' ? 'service' : 'owner' }];
+      if (statement.includes('policy_facts')) return [{ environment_id: fixtureDeployment.environmentId, policy_digest: fixturePolicyDigest,
+        epoch: 3, role: 'owner', active: true, purposes: ['owner-review'], privileges: ['goal_read', 'command'], now: new Date(now) }];
+      if (statement.includes('SELECT owner_actor,owner_id')) return [{ owner_actor: owner.actorId, owner_id: owner.principalId }];
+      if (statement.includes('SELECT r.body AS ticket')) return [];
+      if (statement.includes('policy_caller_grants')) {
+        assert.equal(routeLocked, true);
+        assert.equal(values[6], 'goal.read');
+        readChecked = true;
+        return scenario === 'read revoked' ? [] : [{ body: grant(owner, { version: 1, capabilityId: 'read', action: 'read',
+          purpose: 'owner-review', exportAllowed: false, resource: { scope: gogo, kind: 'goal', resourceId: path.goalId } }, 'read') }];
+      }
+      if (statement.includes('record_policy_allow') || statement.includes('record_policy_denial')) return [];
+      if (statement.includes('pg_try_advisory_lock')) return [{ acquired: true }];
+      if (statement.includes('telegram_poll_operator')) return [{ allowed: true }];
+      if (statement.includes('UPDATE v2.telegram_polls')) return [{ next_offset: 0, epoch: '1', generation: '0' }];
+      if (statement.includes('finish_telegram_poll')) return [{ finished: true }];
+      if (statement.includes('FROM v2.telegram_bindings')) return [{ binding_id: 'binding', goal_id: path.goalId, review_ref: reviewRef }];
+      if (statement.includes('telegram_outbox_events')) return [{ event_id: 'event', kind: 'plan_ready' }];
+      if (statement.includes('telegram_outbox_head')) return state === 'pending'
+        ? [{ sequence: 1, state, event_id: 'event', payload: { text: 'plan ready' } }] : [];
+      if (statement.includes('start_telegram_outbox_send')) { state = 'sending'; return [{ attempt }]; }
+      if (statement.includes('lock_telegram_binding')) { routeLocked = true; return [{ active: true }]; }
+      if (statement.includes('FROM v2.goal_heads')) return [{ revision: 1, sequence: 1, scope_epoch: 3, plan_id: planPath.planId, admission_open: false }];
+      if (statement.includes('FROM v2.owner_reviews')) {
+        assert.equal(routeLocked && readChecked, true);
+        return [{ body: ticket, review_id: reviewRef, digest: canonicalDigest(ticket), expired: scenario === 'expired', consumed: scenario === 'answered' }];
+      }
+      if (statement.includes('SELECT 1 FROM v2.outbox')) return [];
+      if (statement.includes('finish_telegram_outbox_send')) {
+        assert.equal(connections, 2);
+        assert.equal(values[6], attempt);
+        if (values[4] === 'sent') assert.equal(values[5], 555);
+        state = String(values[4]);
+        return [{ finished: true }];
+      }
+      throw new Error('Unexpected SQL: ' + statement);
+    }
+    const pool = { end: open, connect() {
+      if (connections === 2) return Promise.reject(new Error('pool checkout timeout'));
+      connections++;
+      return Promise.resolve({ query(statement: string, values?: unknown[]) {
+        const result = rows(statement, values);
+        return Promise.resolve({ rows: result, rowCount: result.length });
+      }, release() { connections--; } });
+    } };
+    const unavailable = () => Promise.reject(new Error('unexpected authority'));
+    let failure: unknown;
+    try {
+      await telegramOnce({ pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
+        bot, senderSessionId: 'telegram', pollOperator: { externalId: 'worker', sessionId: 'poll' },
+        host: { gate: open, verifyBot: open, binding: { address, path, bindingId: 'binding', reviewRef } },
+        authority: { reviewTelegramProduct: gogo, verifyReviewTopic: () => Promise.resolve(true),
+          resolvePlanDigests: unavailable, resolveDecision: unavailable, resolveReplan: unavailable },
+        grant: () => Promise.resolve(grantRef('read')), intake: emptyGoalIntake,
+        transportForBot: () => request => {
+          if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: [] } });
+          sends++;
+          connectionsAtSend = connections;
+          assert.equal(state, 'sending');
+          const ack = new Promise<ReturnType<typeof accepted>>(resolve => setTimeout(() => resolve(accepted(555)), 6_000));
+          t.mock.timers.tick(6_000);
+          return ack;
+        } });
+    } catch (error) { failure = error; }
+    assert.deepEqual({ sends, state, failure: failure instanceof Error ? failure.message : failure },
+      { sends: scenario === 'open' ? 1 : 0, state: scenario === 'open' ? 'sent' : 'obsolete', failure: undefined });
+    if (sends) assert.equal(connectionsAtSend, 1, 'only the poll lease may remain during HTTPS');
+  });
+}

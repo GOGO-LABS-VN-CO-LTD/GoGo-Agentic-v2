@@ -130,12 +130,18 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     });
     if (!context || context.principal.role !== 'owner') return;
     bindings.set(context, binding);
-    const outbox = new PostgresTelegramOutbox(broker, context, binding, reportAddress, binding.path);
+    const outbox = new PostgresTelegramOutbox(broker, context, binding, reportAddress, binding.path,
+      (sql, eventId) => reviews.telegramCardCurrent(sql, context, binding.path, binding.reviewRef, eventId));
     const queued = await outbox.queuedEvents();
-    for (const { eventId, card, keyboard } of await reviews.telegramCards(context, binding.path, binding.reviewRef, queued)) {
+    const cards = await reviews.telegramCards(context, binding.path, binding.reviewRef, queued).catch((error: unknown) => {
+      // A new unreadable ticket must not prevent reconciliation of already queued attempts.
+      if (queued.size && error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') return [];
+      throw error;
+    });
+    for (const { eventId, card, keyboard } of cards) {
       await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard));
     }
-    return drainTelegramOutbox(outbox, transport, reportAddress, recheckHost);
+    return drainTelegramOutbox(outbox, transport, reportAddress, async () => { await host?.gate(); });
   }
   await recheckHost();
   await host?.verifyBot();
@@ -240,7 +246,7 @@ export async function runTelegramCli(argv: readonly string[]): Promise<number> {
   try {
     const result = await main(argv);
     const output = 'dispositions' in result ? {
-      status: result.status, offset: result.offset,
+      status: result.status, offset: result.offset, ...(result.outbox && { outbox: result.outbox }),
       dispositions: result.dispositions.map(({ updateId, disposition, eventId }) => ({ updateId, disposition, eventId })),
     } : result;
     process.stdout.write(JSON.stringify(output) + '\n');

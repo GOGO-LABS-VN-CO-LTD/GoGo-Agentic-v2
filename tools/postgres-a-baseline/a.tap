@@ -96,13 +96,25 @@
     ok 46 - CrossTenantJoinExportBackgroundJobAndCompositeParents
     ok 47 - RetentionAndAclEpochProtectDerivedRows
             ok 1 - catalog rejects an outsider and replies to the bound sender without a domain effect
-            ok 2 - missing ticket
-            ok 3 - live non-approve button
-            ok 4 - expired ticket followed by a live approval
-            ok 5 - approve again with a new update ID
-            ok 6 - different button on the answered card
-            ok 7 - /goal-review on completed
-            ok 8 - /goal-review on cancelled
+            ok 2 - /status replies with bound data through telegramOnce
+            ok 3 - /team replies with bound data through telegramOnce
+            ok 4 - /status addressed to a different bot
+            ok 5 - /status with a Goal argument
+            ok 6 - /status from an outsider
+            ok 7 - /status outside the bound topic
+            ok 8 - /status received by a definition-only role
+            ok 9 - /team addressed to a different bot
+            ok 10 - /team with a Goal argument
+            ok 11 - /team from an outsider
+            ok 12 - /team outside the bound topic
+            ok 13 - /team received by a definition-only role
+            ok 14 - missing ticket
+            ok 15 - live non-approve button
+            ok 16 - expired ticket followed by a live approval
+            ok 17 - approve again with a new update ID
+            ok 18 - different button on the answered card
+            ok 19 - /goal-review on completed
+            ok 20 - /goal-review on cancelled
         ok 1 - tickets
             ok 1 - unexpired superseded card followed by approval on the current card
         ok 2 - superseded

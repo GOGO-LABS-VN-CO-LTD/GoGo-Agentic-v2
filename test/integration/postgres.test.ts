@@ -1126,7 +1126,9 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const name = 'v2_telegram_callback_' + scenario;
         const { db, caseJournal } = await telegramDatabase(cases, name);
         cases.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
-        const fixture = await reviewFixture('g4-callback-' + scenario, [], plan.tasks, db, caseJournal);
+        // A task ticket opens only for a high-risk task (as in the S5 /goal-review-node case), so the negatives get one.
+        const tasks = scenario === 'negatives' ? plan.tasks.map(task => ({ ...task, risk: 'high' as const })) : plan.tasks;
+        const fixture = await reviewFixture('g4-callback-' + scenario, [], tasks, db, caseJournal);
         await telegramCallbackCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
           project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
           async replan(revision) {

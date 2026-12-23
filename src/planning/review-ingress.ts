@@ -274,6 +274,12 @@ export class OwnerReview {
     Promise<{ ignored: 'rejected' } | { ticket: ReviewTicket; kind: TelegramDecisionKind; token: string } | null> {
     // Leave owner/topic failures to the gate so its denial receipt is preserved.
     if (!await this.#allowedOwner(context, path)) return null;
+    // The Topic outbox is readable only under the owner-review purpose, so the prompt a reply names is resolved in its
+    // own read. The commit transaction resolves it again under the binding lock before anything is decided.
+    const { binding } = poll;
+    const prompt = 'replyTo' in input && this.#decisions.has('request_changes') && binding
+      ? await this.broker.run(context, { purpose: 'owner-review', action: 'read' },
+        sql => telegramPromptForReply(sql, context, binding, path, input.replyTo)) : null;
     return this.broker.run(context, access, async sql => {
       if (!await this.#matchesGoalOwner(sql, context, path)) return null;
       // Serialize the inbox and ticket reads with a concurrent review command.
@@ -289,8 +295,6 @@ export class OwnerReview {
       let reviewId: string;
       let token: string;
       if ('replyTo' in input) {
-        const prompt = this.#decisions.has('request_changes') && poll.binding
-          ? await telegramPromptForReply(sql, context, poll.binding, path, input.replyTo) : null;
         if (!prompt) return { ignored: 'rejected' };
         ({ reviewId, token } = prompt);
       } else {

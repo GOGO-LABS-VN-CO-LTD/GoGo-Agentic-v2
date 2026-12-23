@@ -186,7 +186,12 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
       const after = await effects();
       assert.equal(after.responses, before.responses + 1);
       assert.equal(after.triggers, before.triggers + 1);
-      assert.equal((await fixture.readRows('owner_replan_requests')).length, 1);
+      // request_changes records one Owner constraint on the reviewed plan and moves the Goal to a material replan.
+      const triggers = await withConnection(admin, sql => sql.query(`SELECT body->>'kind' AS kind, body->>'planDigest' AS digest
+        FROM v2.replan_triggers WHERE scope_id=$1 AND goal_id=$2`, keys));
+      assert.deepEqual(triggers.rows, [{ kind: 'owner_constraint', digest: card.confirmationDigest }]);
+      const [response] = await fixture.readRows('owner_review_responses');
+      assert.partialDeepStrictEqual(response, { body: { kind: 'request_changes', planDigest: card.confirmationDigest } });
       const again = await run(reply(promptMessage, 'Split task A into two reviewed steps', id));
       assert.deepEqual(again.dispositions, [{ updateId: id, disposition: 'command', eventId }]);
       assert.deepEqual(await effects(), after);
@@ -226,8 +231,9 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
     id => callback(approve, id, undefined, { ...v1ReviewCallback.callback_query.message, message_thread_id: Number(address.topicId) + 1 }));
   const task = await reviews.open(telegram, target, candidate.tasks[0]!.path.taskId);
   await fixture.project(task.status.revision);
-  const taskApprove = task.buttons.find(b => b.kind === 'approve')?.callbackData;
-  if (taskApprove) await rejected('#356 a task ticket button cannot decide over Telegram', id => callback(taskApprove, id));
+  assert.equal(task.taskId, candidate.tasks[0]!.path.taskId);
+  const taskApprove = button(task.buttons, 'approve');
+  await rejected('#356 a task ticket button cannot decide over Telegram', id => callback(taskApprove, id));
   await t.test('#356 a direct caller without poll authority cannot decide', async () => {
     const before = await effects();
     await pin(callbackDigest);

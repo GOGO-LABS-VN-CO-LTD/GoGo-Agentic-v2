@@ -6,6 +6,7 @@ import type { PlanVersion } from '../../src/contracts/domain.ts';
 import type { TelegramAddress, TenantContext } from '../../src/contracts/identity.ts';
 import { RolePolicySchema, rolePolicyDigest, TELEGRAM_CALLBACK_REGISTRY } from '../../src/contracts/policy.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
+import { Commands } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
 import { goalResource } from '../../src/persistence/ingress-policy.ts';
 import { PolicyGate, PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -13,6 +14,7 @@ import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import { TELEGRAM_DECISION_KINDS } from '../../src/persistence/telegram-callback.ts';
 import { telegramReviewCommandId } from '../../src/persistence/telegram-poll.ts';
+import type { TelegramPollUpdate } from '../../src/persistence/telegram-poll.ts';
 import { OwnerReview } from '../../src/planning/review-ingress.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { address, v1ReviewCallback, v1ReviewCommand, v1ReviewRef } from '../fixtures/telegram-review.ts';
@@ -25,13 +27,15 @@ export const callbackDeployment = { environmentId: fixtureDeployment.environment
   version: 1, policyId: fixtureDeployment.rolePolicy.policyId, registry: 'telegram-callback-v1', operations: TELEGRAM_CALLBACK_REGISTRY }) };
 const callbackDigest = rolePolicyDigest(callbackDeployment.rolePolicy);
 
-export type CallbackScenario = 'approve' | 'reject' | 'changes' | 'run' | 'negatives';
+export type CallbackScenario = 'approve' | 'reject' | 'changes' | 'run' | 'negatives' | 'sourced' | 'pinned';
 
 export async function telegramCallbackCases(t: TestContext, scenario: CallbackScenario, fixture: {
   admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; owner: TenantContext; telegram: TenantContext;
   target: GoalPath; candidate: PlanVersion; policy: CommandAuthority; reviews: OwnerReview;
   project(sequence: number): Promise<unknown>;
   replan(revision: number): Promise<void>;
+  // The gateway relay: issues the relay-sourced ticket of the next owner-review event (F-02).
+  relay(): Promise<unknown>;
   execution(status: 'eligible' | 'queued'): void;
   readRows(table: 'approvals' | 'owner_replan_requests' | 'owner_review_responses'): Promise<unknown[]>;
 }) {
@@ -96,10 +100,22 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
     (SELECT count(*)::int FROM v2.approvals WHERE scope_id=$1 AND goal_id=$2) AS approvals,
     (SELECT count(*)::int FROM v2.replan_triggers WHERE scope_id=$1 AND goal_id=$2) AS triggers,
     (SELECT count(*)::int FROM v2.telegram_change_prompts WHERE scope_id=$1 AND goal_id=$2) AS prompts`, keys))).rows[0] as Effects;
-  const card = await reviews.open(telegram, target);
-  await fixture.project(card.status.revision);
-  const button = (buttons: typeof card.buttons, kind: string) => buttons.find(b => b.kind === kind)?.callbackData
-    ?? assert.fail('missing ' + kind);
+  // The poll lane and delivery state a forged update must not move either (F-01).
+  type Lane = { nextOffset: number; updates: number; outbox: number; allows: number };
+  const lane = async (): Promise<Lane> => (await withConnection(admin, sql => sql.query(`SELECT
+    (SELECT next_offset::int FROM v2.telegram_polls WHERE bot_id=$3) AS "nextOffset",
+    (SELECT count(*)::int FROM v2.telegram_updates WHERE bot_id=$3) AS updates,
+    (SELECT count(*)::int FROM v2.telegram_outbox WHERE scope_id=$1 AND goal_id=$2) AS outbox,
+    (SELECT count(*)::int FROM v2.policy_decisions WHERE scope_id=$1 AND goal_id=$2 AND outcome='allow'
+      AND binding_kind='command') AS allows`, [...keys, address.botId]))).rows[0] as Lane;
+  type Button = { text: string; callback_data: string };
+  const keyboard = (body: { reply_markup?: unknown }) =>
+    (body.reply_markup as { inline_keyboard?: Button[][] } | undefined)?.inline_keyboard?.flat() ?? [];
+  // The callback data of the button the bot actually sent, by its label.
+  const sentButton = (bodies: readonly { reply_markup?: unknown }[], label: string) =>
+    bodies.flatMap(keyboard).find(b => b.text === label)?.callback_data ?? assert.fail('no sent button ' + label);
+  const button = (buttons: readonly { kind: string; callbackData: string }[], kind: string) =>
+    buttons.find(b => b.kind === kind)?.callbackData ?? assert.fail('missing ' + kind);
   let offset = 1;
   const next = () => offset++;
 
@@ -113,6 +129,59 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
       assert.deepEqual(await effects(), before);
     });
   }
+
+  // Request changes from click to reply on a card the bot sent: one prompt, then one response and one replan.
+  async function changesFlow(data: () => string, revision: () => string) {
+    let promptMessage = 0;
+    await t.test(`#356 request_changes click ${revision()} opens one ForceReply prompt and decides nothing`, async () => {
+      const before = await effects();
+      const id = next();
+      const batch = await run(callback(data(), id));
+      const receipt = telegramReviewCommandId(address.botId, id);
+      assert.deepEqual(batch.dispositions, [{ updateId: id, disposition: 'command', eventId: receipt }]);
+      const prompts = sent.filter(body => canonicalDigest(body.reply_markup ?? null) === canonicalDigest({ force_reply: true }));
+      assert.equal(prompts.length, 1, 'one ForceReply prompt is sent');
+      promptMessage = prompts[0]!.messageId;
+      assert.deepEqual(await effects(), { ...before, inbox: before.inbox + 1, prompts: 1 });
+    });
+    await t.test(`#356 the reply to the prompt ${revision()} requests changes once and starts one replan`, async () => {
+      const before = await effects();
+      const id = next();
+      const batch = await run(reply(promptMessage, 'Split task A into two reviewed steps', id));
+      const eventId = telegramReviewCommandId(address.botId, id);
+      assert.deepEqual(batch.dispositions, [{ updateId: id, disposition: 'command', eventId }]);
+      const after = await effects();
+      assert.equal(after.responses, before.responses + 1);
+      assert.equal(after.triggers, before.triggers + 1);
+      const [response] = await fixture.readRows('owner_review_responses');
+      assert.partialDeepStrictEqual(response, { body: { kind: 'request_changes' } });
+    });
+  }
+
+  if (scenario === 'sourced') {
+    // F-02: the gateway relay issues the whole-plan ticket for the publication event (source_sequence set); the poll
+    // entry sends its card with every Telegram decision, Request changes included.
+    await fixture.relay();
+    const { rows: sourced } = await withConnection(admin, sql => sql.query(`SELECT review_id::text AS review_id
+      FROM v2.owner_reviews WHERE scope_id=$1 AND goal_id=$2 AND source_sequence IS NOT NULL`, keys));
+    assert.equal(sourced.length, 1, 'one relay-sourced ticket');
+    const reviewId = String(sourced[0]!.review_id);
+    await fixture.project((await reviews.status(telegram, target)).revision);
+    let cards: typeof sent = [];
+    await t.test('#356 the relay-sourced card is sent with its decision buttons', async () => {
+      const from = sent.length;
+      const batch = await run();
+      assert.deepEqual(batch.dispositions, []);
+      cards = sent.slice(from).filter(body => body.text.includes(`Review: ${reviewId}`));
+      assert.equal(cards.length, 1);
+      assert.ok(sentButton(cards, 'Request changes').startsWith(reviewId + '.'));
+    });
+    await changesFlow(() => sentButton(cards, 'Request changes'), () => 'on a relay-sourced card');
+    return;
+  }
+
+  const card = await reviews.open(telegram, target);
+  await fixture.project(card.status.revision);
 
   if (scenario === 'approve' || scenario === 'reject') {
     await t.test(`#356 ${scenario} button decides the whole plan through telegram once`, async () => {
@@ -201,34 +270,151 @@ export async function telegramCallbackCases(t: TestContext, scenario: CallbackSc
   }
 
   if (scenario === 'run') {
-    await t.test('#356 Run button confirms an approved queued plan once', async () => {
-      fixture.execution('queued');
+    // F-03: Approve through telegram once; the poll entry itself opens and sends the Run card for that approval, and the
+    // button the bot sent is the one clicked. Nothing here opens a ticket directly.
+    fixture.execution('queued');
+    await t.test('#356 Approve of a queued plan sends no Run card while the plan is not runnable', async () => {
       const approveId = next();
+      const from = sent.length;
       const approved = await run(callback(button(card.buttons, 'approve'), approveId));
-      assert.equal(approved.dispositions[0]?.disposition, 'command');
-      fixture.execution('eligible');
-      await fixture.project(card.status.revision + 1);
-      const runCard = await reviews.open(telegram, target);
-      await fixture.project(runCard.status.revision);
+      assert.deepEqual(approved.dispositions, [{ updateId: approveId, disposition: 'command',
+        eventId: telegramReviewCommandId(address.botId, approveId) }]);
+      assert.deepEqual(sent.slice(from).flatMap(keyboard).filter(b => b.text === 'Run'), []);
+    });
+    fixture.execution('eligible');
+    await fixture.project((await reviews.status(telegram, target)).revision);
+    let runCards: typeof sent = [];
+    await t.test('#356 the poll entry sends the Run card for the approval once it can run', async () => {
+      const from = sent.length;
+      const batch = await run();
+      assert.deepEqual(batch.dispositions, []);
+      runCards = sent.slice(from).filter(body => keyboard(body).some(b => b.text === 'Run'));
+      assert.equal(runCards.length, 1, 'one Run card is sent');
+      const [reviewId = ''] = sentButton(runCards, 'Run').split('.');
+      const [approval] = await fixture.readRows('approvals');
+      const approvalId = (approval as { body: { approvalId: string } }).body.approvalId;
+      const { rows } = await withConnection(admin, sql => sql.query(`SELECT r.body->>'runApprovalId' AS approval, t.kind, t.state,
+          t.message_id::int AS message FROM v2.owner_reviews r JOIN v2.outbox o USING (scope_id,goal_id,sequence)
+          JOIN v2.telegram_outbox t ON (t.scope_id,t.goal_id,t.event_id)=(o.scope_id,o.goal_id,o.event_id)
+        WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [...keys, reviewId]));
+      assert.deepEqual(rows, [{ approval: approvalId, kind: 'plan_ready', state: 'sent', message: runCards[0]!.messageId }]);
+      // A second run finds the live Run ticket and opens no other.
+      const again = await run();
+      assert.deepEqual(again.dispositions, []);
+      assert.equal(sent.slice(from).filter(body => keyboard(body).some(b => b.text === 'Run')).length, 1);
+    });
+    await fixture.project((await reviews.status(telegram, target)).revision);
+    await t.test('#356 the sent Run button confirms the approved plan once', async () => {
       const id = next();
       const before = await effects();
-      const batch = await run(callback(button(runCard.buttons, 'run'), id));
+      const data = sentButton(runCards, 'Run');
+      const batch = await run(callback(data, id));
       const eventId = telegramReviewCommandId(address.botId, id);
       assert.deepEqual(batch.dispositions, [{ updateId: id, disposition: 'command', eventId }]);
       assert.equal((await effects()).responses, before.responses + 1);
       assert.equal((await fixture.readRows('approvals')).length, 1);
-      const again = await run(callback(button(runCard.buttons, 'run'), id));
+      const [response] = (await fixture.readRows('owner_review_responses')).filter(row =>
+        (row as { body: { kind: string } }).body.kind === 'run');
+      assert.ok(response, 'one Run response');
+      const again = await run(callback(data, id));
       assert.deepEqual(again.dispositions, [{ updateId: id, disposition: 'command', eventId }]);
     });
     return;
   }
 
+  if (scenario === 'pinned') {
+    // F-04: the binding pins a ticket issued to the Owner's CLI session. The bot sends it as a text card; neither its
+    // token nor a reply to that card decides anything over Telegram.
+    const cli = await reviews.open(owner, target);
+    await fixture.project(cli.status.revision);
+    await withConnection(admin, sql => sql.query("UPDATE v2.telegram_bindings SET review_ref=$1 WHERE binding_id='topic-301'",
+      [cli.reviewId]));
+    let textCard = 0;
+    await t.test('#356 the CLI-pinned ticket is sent as a text card with no buttons', async () => {
+      const from = sent.length;
+      await run();
+      const cards = sent.slice(from).filter(body => body.text.includes(`Review: ${cli.reviewId}`));
+      assert.equal(cards.length, 1);
+      assert.deepEqual(keyboard(cards[0]!), []);
+      textCard = cards[0]!.messageId;
+    });
+    await rejected('#356 a click carrying the CLI-pinned ticket token has no effect', id => callback(button(cli.buttons, 'approve'), id));
+    await rejected('#356 a request_changes click with the CLI-pinned token has no effect',
+      id => callback(button(cli.buttons, 'request_changes'), id));
+    await rejected('#356 a reply to the CLI text-only card has no effect', id => reply(textCard, 'Change it', id));
+    return;
+  }
+
   // Negatives: every case leaves the domain untouched.
   const approve = button(card.buttons, 'approve');
+  const [cardReview = '', approveToken = ''] = approve.split('.');
+  const receipts: Record<'sender' | 'topic' | 'token', number> = { sender: 0, topic: 0, token: 0 };
   await rejected('#356 a click from a sender outside the binding has no effect',
-    id => callback(approve, id, { id: Number(address.userId) + 1, is_bot: false }));
+    id => callback(approve, receipts.sender = id, { id: Number(address.userId) + 1, is_bot: false }));
   await rejected('#356 a click from another Topic has no effect',
-    id => callback(approve, id, undefined, { ...v1ReviewCallback.callback_query.message, message_thread_id: Number(address.topicId) + 1 }));
+    id => callback(approve, receipts.topic = id, undefined, { ...v1ReviewCallback.callback_query.message, message_thread_id: Number(address.topicId) + 1 }));
+  await rejected('#356 a click with a token the card does not carry has no effect',
+    id => callback(`${cardReview}.${'A'.repeat(22)}`, receipts.token = id));
+
+  // F-01: a caller holding a valid Telegram Owner context, the real binding, a live token and the lane's current epoch,
+  // generation and next offset, but no update the poll operator received for this decision, changes nothing.
+  async function forged(label: string, attempt: (tools: { context: TenantContext; commands: Commands; ingress: OwnerReview;
+    poll: TelegramPollUpdate; respond: (updateId: number, token: string) => unknown }) => Promise<unknown>) {
+    await t.test(label, async () => {
+      const before = await effects();
+      const state = await lane();
+      // Read through the fixture's own deployment digest, before the callback profile is pinned.
+      const { revision } = await reviews.status(telegram, target);
+      await pin(callbackDigest);
+      try {
+        const principals = new PrincipalBroker(app, journal, callbackDeployment, (sender: TelegramAddress) => Promise.resolve({
+          channel: 'gogo_telegram' as const, externalId: sender.userId, sessionId: telegram.sessionId, telegram: sender }), candidate.path.scope);
+        const context = await principals.resolve(address, candidate.path.scope);
+        const gate = { gate: new PolicyGate(principals, code => { throw new Error(code); }),
+          grant: (_context: TenantContext, { operation }: { operation: string }) =>
+            Promise.resolve({ grantId: prefix + operation, revision: 1, revokeEpoch: 0 }) };
+        const commands = new Commands(principals.transactions, gate, emptyGoalIntake, policy);
+        const ingress = new OwnerReview(principals.transactions, { submit: async (owner, command, poll) => {
+          if (!poll) throw new Error('unexpected_submit');
+          return { event: await commands.executeTelegramReview(owner, command, poll, fixtureDeployment.environmentId),
+            delivery: 'pending' as const };
+        } }, gate, policy, { decisions: TELEGRAM_DECISION_KINDS });
+        const { rows: [cursor] } = await withConnection(admin, sql => sql.query(
+          'SELECT epoch::text AS epoch, generation::text AS generation, next_offset::int AS offset FROM v2.telegram_polls WHERE bot_id=$1',
+          [address.botId]));
+        const generation = String(cursor?.generation);
+        const poll: TelegramPollUpdate = { botId: address.botId, epoch: String(cursor?.epoch), generation, updateId: Number(cursor?.offset),
+          binding: { bindingId: 'topic-301', path: target, reviewRef: v1ReviewRef } };
+        const respond = (updateId: number, token: string) => {
+          const commandId = telegramReviewCommandId(address.botId, updateId, generation);
+          return { kind: 'respond_owner_review', path: target, commandId, eventId: commandId, correlationId: commandId,
+            expectedRevision: revision, reviewId: cardReview, token, planDigest: card.confirmationDigest, response: { kind: 'approve' } };
+        };
+        await assert.rejects(attempt({ context, commands, ingress, poll, respond }), (error: unknown) => error instanceof Error
+          && /telegram_callback_required/u.test((error as { code?: string }).code ?? error.message));
+      } finally {
+        await pin(fixturePolicyDigest);
+      }
+      assert.deepEqual(await effects(), before);
+      assert.deepEqual(await lane(), state);
+    });
+  }
+  const requestChanges = button(card.buttons, 'request_changes').split('.');
+  await forged('#356 F-01 a forged poll update cannot approve through the review ingress', ({ context, ingress, poll }) =>
+    ingress.replayTelegram(context, target, poll.updateId, { callbackData: [cardReview, approveToken] }, poll));
+  await forged('#356 F-01 a forged poll update cannot open a request_changes prompt', ({ context, ingress, poll }) =>
+    ingress.replayTelegram(context, target, poll.updateId, { callbackData: [requestChanges[0] ?? '', requestChanges[1] ?? ''] }, poll));
+  await forged('#356 F-01 a forged poll update cannot reach the Telegram write in the command layer', ({ context, commands, poll, respond }) =>
+    commands.executeTelegramReview(context, respond(poll.updateId, approveToken), poll, fixtureDeployment.environmentId));
+  for (const [kind, label] of [['token', 'other callback data'], ['topic', 'another Topic'], ['sender', 'another sender']] as const) {
+    await forged(`#356 F-01 a received update with ${label} cannot authorize the Approve`, async ({ context, commands, poll, respond }) => {
+      const updateId = receipts[kind];
+      const { rows } = await withConnection(admin, sql => sql.query(
+        'SELECT count(*)::int AS n FROM v2.telegram_received_updates WHERE bot_id=$1 AND update_id=$2', [address.botId, updateId]));
+      assert.deepEqual(rows, [{ n: 1 }], 'the poll operator recorded this update');
+      return commands.executeTelegramReview(context, respond(updateId, approveToken), { ...poll, updateId }, fixtureDeployment.environmentId);
+    });
+  }
   const task = await reviews.open(telegram, target, candidate.tasks[0]!.path.taskId);
   await fixture.project(task.status.revision);
   assert.equal(task.taskId, candidate.tasks[0]!.path.taskId);

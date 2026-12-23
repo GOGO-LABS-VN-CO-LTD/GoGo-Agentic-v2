@@ -1121,7 +1121,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('G4 #356 Telegram decision buttons through telegram once', async suite => {
     const { telegramCallbackCases } = await import('./telegram-callback.ts');
-    for (const scenario of ['approve', 'reject', 'changes', 'run', 'negatives'] as const) {
+    for (const scenario of ['approve', 'reject', 'changes', 'run', 'negatives', 'sourced', 'pinned'] as const) {
       await suite.test(scenario, async cases => {
         const name = 'v2_telegram_callback_' + scenario;
         const { db, caseJournal } = await telegramDatabase(cases, name);
@@ -1131,6 +1131,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
         const fixture = await reviewFixture('g4-callback-' + scenario, [], tasks, db, caseJournal);
         await telegramCallbackCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
           project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
+          relay: () => fixture.reviews.relay(fixture.telegram, fixture.target, fixture.gateway),
           async replan(revision) {
             const digest = planDigest(fixture.candidate);
             await recordReplan(fixture, { kind: 'owner_constraint', path: fixture.candidate.path, planDigest: digest,

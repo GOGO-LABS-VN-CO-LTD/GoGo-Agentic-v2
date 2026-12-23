@@ -92,6 +92,36 @@ async function readPredecessor(sql: Sql, claims: CallerGrantReissueClaims, opera
   return grant;
 }
 
+// Same-deployment authority survives deployment history only when every transition of the environment committed
+// strictly before the source approval and the proof's three predecessor grants, and the latest one ends at the
+// current policy. All four source timestamps must exist; the comparison stays in PostgreSQL timestamptz.
+async function sameDeploymentHistoryPrecedesSource(sql: Sql, claims: Extract<CallerGrantReissueClaims, { mode: unknown }>,
+  policyVersion: string, currentPolicyDigest: string) {
+  const [scope, goalId] = goalKey(claims.path);
+  const refs = (['goal.create', 'goal.control.owner', 'goal.read'] as const).map(operation => claims.predecessors[operation]);
+  const { rows: [row] } = await sql.query(`WITH source AS (
+      SELECT (SELECT (a.body->>'decidedAt')::timestamptz FROM v2.approvals a
+          WHERE (a.scope_id,a.goal_id,a.plan_id,a.approval_id,a.plan_digest)=($2,$3,$4,$5,$6)
+            AND a.task_id IS NULL AND a.body->>'decision'='approve') AS approved_at,
+        (SELECT g.issued_at FROM v2.grants g
+          WHERE (g.scope_id,g.grant_id,g.revision,g.revoke_epoch,g.policy_version)=($2,$7,$8,$9,$16)) AS create_at,
+        (SELECT g.issued_at FROM v2.grants g
+          WHERE (g.scope_id,g.grant_id,g.revision,g.revoke_epoch,g.policy_version)=($2,$10,$11,$12,$16)) AS control_at,
+        (SELECT g.issued_at FROM v2.grants g
+          WHERE (g.scope_id,g.grant_id,g.revision,g.revoke_epoch,g.policy_version)=($2,$13,$14,$15,$16)) AS read_at),
+    latest AS (
+      SELECT t.to_policy_digest FROM v2.deployment_transition_receipts t WHERE t.environment_id=$1
+      ORDER BY t.committed_at DESC,t.receipt_id DESC LIMIT 1)
+    SELECT (s.approved_at IS NOT NULL AND s.create_at IS NOT NULL AND s.control_at IS NOT NULL AND s.read_at IS NOT NULL
+      AND (SELECT l.to_policy_digest FROM latest l)=$17::text
+      AND NOT EXISTS (SELECT 1 FROM v2.deployment_transition_receipts t WHERE t.environment_id=$1
+        AND t.committed_at>=LEAST(s.approved_at,s.create_at,s.control_at,s.read_at))) AS allowed
+    FROM source s`,
+  [claims.environmentId, scope, goalId, claims.path.planId, claims.approvalId, claims.planDigest,
+    ...refs.flatMap(ref => [ref.grantId, ref.revision, ref.revokeEpoch]), policyVersion, currentPolicyDigest]);
+  return row?.allowed === true;
+}
+
 async function insertGrant(sql: Sql, scope: string, policyDigest: string, grant: CallerGrant) {
   const { capability, grantor, grantId, policyVersion, issuedAt, expiresAt } = grant;
   await sql.query(`INSERT INTO v2.grant_epochs (scope_id,grant_id,revision,revoke_epoch,policy_version)
@@ -140,7 +170,9 @@ export async function reissueCallerGrants(pool: ConnectionPool, baseline: Caller
     let fromPolicyDigest = policyDigest;
     let approvalCutoff = new Date(claims.issuedAt);
     if (sameDeployment) {
-      requireReissue(!transition, 'caller_reissue_transition');
+      requireReissue(!transition
+        || await sameDeploymentHistoryPrecedesSource(sql, claims, baseline.policyVersion, z.string().parse(deployment.policy_digest)),
+        'caller_reissue_transition');
       requireReissue(baseline.sourceCustody, 'caller_reissue_custody');
     } else {
       requireReissue(transition && transition.receipt_id === transitionReceiptId && transition.to_policy_digest === policyDigest,

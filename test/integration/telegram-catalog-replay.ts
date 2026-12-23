@@ -382,7 +382,7 @@ export async function telegramCatalogPollCases(t: TestContext, db: CatalogDataba
       ['telegram_command_status', 'telegram_command_team', 'telegram_command_pending']);
     assert.deepEqual(sent, batch.dispositions.map(row => ({
       chat_id: receivingBot.chatId, message_thread_id: Number(receivingBot.topicId),
-      text: 'reply' in row ? row.reply?.text : undefined,
+      text: 'reply' in row && row.reply && 'text' in row.reply ? row.reply.text : undefined,
     })));
     const { rows } = await withConnection(admin, sql =>
       sql.query('SELECT next_offset::int FROM v2.telegram_polls WHERE bot_id=$1', [receivingBot.botId]));

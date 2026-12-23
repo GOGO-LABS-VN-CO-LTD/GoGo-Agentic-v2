@@ -8,8 +8,8 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1041,
-      "skipped": 50,
+      "minimum": 1043,
+      "skipped": 53,
       "conditionalCases": []
     },
     {
@@ -17,7 +17,7 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1621,
+      "minimum": 1628,
       "skipped": 65,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
@@ -95,11 +95,14 @@
       "kind": "tap",
       "script": "test:it:c",
       "title": "PostgreSQL G5 ordered pilot admission",
-      "minimum": 8,
+      "minimum": 11,
       "requiredCases": [
         "#352 Telegram host lease and conflict stop",
         "#352 Telegram host gate fences dispatch and reply",
-        "#352 Telegram host release pin, bot custody and log redaction"
+        "#352 Telegram host release pin, bot custody and log redaction",
+        "#354 feedback records both note types",
+        "#354 feedback replay and rollback are atomic",
+        "#354 feedback rejects stale and unbound reviews"
       ]
     },
     {

@@ -573,7 +573,7 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
       const batch = await run(update);
       assert.equal(await cursor(), offset);
       const reply = batch.dispositions[0];
-      assert.ok(reply && 'reply' in reply && reply.reply && 'code' in reply.reply);
+      assert.ok(reply && 'reply' in reply && reply.reply && 'code' in reply.reply && 'text' in reply.reply);
       assert.equal(reply.reply.code, `telegram_command_${command}`);
       for (const line of expected) assert.ok(reply.reply.text.includes(line), line);
       assert.deepEqual(sent.slice(before), [{ chat_id: address.chatId, message_thread_id: Number(address.topicId), text: reply.reply.text }]);

@@ -140,6 +140,9 @@ const caseLabels = {
     '#352 Telegram host lease and conflict stop',
     '#352 Telegram host gate fences dispatch and reply',
     '#352 Telegram host release pin, bot custody and log redaction',
+    '#354 feedback records both note types',
+    '#354 feedback replay and rollback are atomic',
+    '#354 feedback rejects stale and unbound reviews',
   ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',

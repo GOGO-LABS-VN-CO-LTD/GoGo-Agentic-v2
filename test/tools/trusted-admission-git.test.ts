@@ -462,6 +462,31 @@ void test('#480 inspect selects the protected PostgreSQL split and denies a cand
   assert.throws(() => select(oldBase, splitProposal), /Proposed integration-postgres-a minimum must be at least 214/);
 });
 
+void test('#554 a candidate PostgreSQL A baseline is a policy change bound to the proposed digest', t => {
+  const { dir, write, snapshot, reset } = newRepo(t);
+  const baselinePaths = ['tools/postgres-a-baseline/a.tap', 'tools/postgres-a-baseline/a-entry.tap'];
+  for (const path of baselinePaths) write(path, readFileSync(join(root, path)));
+  write('src/runtime.ts', 'export {};\n');
+  const base = snapshot('Protected PostgreSQL A baselines');
+  write('src/runtime.ts', 'export const changed = true;\n');
+  const ordinary = inspect(dir, 'develop', base, snapshot('Ordinary candidate', base), base);
+  assert.equal(ordinary.evaluation.policyChanged, false);
+  assert.equal(ordinary.evaluation.proposedDigest, ordinary.evaluation.targetDigest);
+  assert.doesNotThrow(() => requireUnchangedPolicy(ordinary.evaluation));
+  const digests = new Set<string>();
+  for (const path of baselinePaths) {
+    reset(base);
+    write(path, Buffer.concat([readFileSync(join(root, path)), Buffer.from('    ok 99 - \\#554 added case\n')]));
+    const { evaluation, policyPaths } = inspect(dir, 'develop', base, snapshot('Baseline change', base), base);
+    assert.deepEqual(policyPaths, [path]);
+    assert.equal(evaluation.policyChanged, true);
+    assert.notEqual(evaluation.proposedDigest, evaluation.targetDigest);
+    digests.add(evaluation.proposedDigest);
+    assert.throws(() => requireUnchangedPolicy(evaluation), /Owner approval of the proposed digest/);
+  }
+  assert.equal(digests.size, baselinePaths.length);
+});
+
 void test('#426 inspect rejects a lower recovery minimum before approval', t => {
   const { dir, write, snapshot } = newRepo(t);
   const base = snapshot('Protected policy');

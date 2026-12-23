@@ -52,7 +52,7 @@ trước khi pin digest. Trường này chứa `botId`, `chatId`, `topicId`, `ow
 `createdAt` và `grantExpiresAt`. CLI đối chiếu bốn ID với `dispatch.telegram`
 và hai mốc thời gian với `dispatch` trước khi mở provision DSN.
 Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duyệt.
-Telegram catalog readback cần migration `0099_telegram_catalog_read.sql`.
+Telegram catalog readback cần migration `0097_telegram_catalog_read.sql`.
 `commission` áp dụng migration này qua registry chuẩn.
 
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
@@ -1139,6 +1139,8 @@ node --import tsx tools/g5-pilot.ts commission "$COMMISSION_CONFIG"
 Với deployment đang ở 0056, hoàn tất [gate 0056 → 0057](#nâng-cấp-0056--0057)
 trước khi chạy `commission` có 0057 trong migration registry.
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
+
+Telegram review feedback dùng migration [0096_telegram_review_feedback.sql](../migrations/0096_telegram_review_feedback.sql) trong default registry của `commission`.
 
 File `production.yaml` chứa credential của hai datastore. Chạy
 `deploy/g5/host/g5-host.sh start-temporal` theo

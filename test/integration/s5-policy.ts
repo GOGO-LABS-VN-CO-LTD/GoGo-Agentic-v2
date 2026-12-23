@@ -186,7 +186,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_intake_routes', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -233,6 +233,15 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'telegram_bindings.topic_id') row[name] = '301';
     else if (key === 'telegram_bindings.allowed_user_ids') row[name] = ['401'];
     else if (key === 'telegram_bindings.active') row[name] = true;
+    else if (key === 'telegram_intake_routes.route_id') row[name] = `${goalId}-telegram-intake${suffix}`;
+    else if (key === 'telegram_intake_routes.environment_id') row[name] = fixtureDeployment.environmentId;
+    else if (key === 'telegram_intake_routes.bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';
+    else if (key === 'telegram_intake_routes.chat_id') row[name] = '-2001';
+    else if (key === 'telegram_intake_routes.owner_user_id') row[name] = '401';
+    else if (key === 'telegram_intake_routes.repository') row[name] = 'GOGO-LABS-VN-CO-LTD/s5-sandbox';
+    else if (key === 'telegram_intake_routes.base_ref') row[name] = 'main';
+    else if (key === 'telegram_intake_routes.allowed_paths') row[name] = ['src'];
+    else if (key === 'telegram_intake_routes.active') row[name] = true;
     // Each product has its own bot; its ledger rows reference the same poll.
     else if (name === 'bot_id') row[name] = `s5-bot-${goalId}${suffix}`;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.

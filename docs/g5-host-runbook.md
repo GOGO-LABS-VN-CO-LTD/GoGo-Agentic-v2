@@ -53,6 +53,17 @@ trước khi pin digest. Trường này chứa `botId`, `chatId`, `topicId`, `ow
 và hai mốc thời gian với `dispatch` trước khi mở provision DSN.
 Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duyệt.
 
+Intake Telegram (#269) dùng profile `telegram-v4` (v3 thêm `goal.create` cho
+`gogo_telegram`). Owner duyệt trường `telegramIntake` trong custody plan: `botId`,
+`chatId`, `ownerUserId`, `repository`, `baseRef`, `allowedPaths`. Lệnh
+`g5-pilot bind-telegram-intake <config>` ghi một route active cho mỗi chat, poll
+operator và identity Telegram của Owner. Lệnh không tạo Goal, binding hay grant;
+membership Owner cần purpose `command` và `planning`. Route khác hoặc đã thu hồi thì
+lệnh dừng ở `telegram_intake_conflict`. Config host dùng `intake` thay cho `runId`,
+`route`, `reviewRef`, `grants`. Host chỉ poll khi route trong DB khớp config. Khi
+mất route, host dừng ở `telegram_host_route_lost` trước `getUpdates`. Ở A1, yêu cầu
+hợp lệ chỉ nhận câu trả lời `telegram_intake_pending` trong đúng Topic.
+
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
 Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được

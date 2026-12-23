@@ -1147,6 +1147,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
     });
   });
 
+  await t.test('#269 A1 Telegram intake route resolves before any Goal binding', { timeout: 60_000 }, async suite => {
+    const name = 'v2_telegram_intake';
+    const { db, caseJournal } = await telegramDatabase(suite, name);
+    const { telegramIntakeCase } = await import('./telegram-intake.ts');
+    await telegramIntakeCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo });
+  });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

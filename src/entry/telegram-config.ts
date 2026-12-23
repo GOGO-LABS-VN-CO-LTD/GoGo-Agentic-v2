@@ -6,6 +6,7 @@ import type { AuthenticatedIdentity } from '../persistence/principal-broker.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
+import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import type { TelegramBotTransport } from '../telegram/get-updates.ts';
 
 export const ManagedTelegramBotSchema = z.strictObject({
@@ -14,6 +15,8 @@ export const ManagedTelegramBotSchema = z.strictObject({
   tokenRef: z.string().regex(/^\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/).max(1011),
 });
 export type ManagedTelegramBot = Readonly<z.infer<typeof ManagedTelegramBotSchema>>;
+
+export type TelegramHostGate = { gate(): Promise<void>; verifyBot(): Promise<void> };
 
 // Trusted deployment configuration binds one receiving bot to its Bot API transport.
 export type TelegramOnceConfig = {
@@ -25,11 +28,11 @@ export type TelegramOnceConfig = {
   senderSessionId: string;
   pollOperator: Pick<AuthenticatedIdentity, 'externalId' | 'sessionId'>;
   resetOwner?: TelegramAddress;
-  host?: {
-    gate(): Promise<void>;
-    verifyBot(): Promise<void>;
-    binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string };
-  };
+  host?: TelegramHostGate & (
+    | { binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string }; intakeRoute?: never }
+    // A commissioned intake route polls before any Goal binding exists (#269).
+    | { intakeRoute: TelegramIntakeRoute; binding?: never }
+  );
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];
   intake: GoalArtifactIntake;

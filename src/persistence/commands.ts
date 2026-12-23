@@ -1076,8 +1076,12 @@ export class Commands {
       load: async (_sql, _request, snapshot) => {
         const goalOwner = (approvalClass === 'owner_signature' || approvalClass === 'telegram_owner_callback') && head
           ? (await readGoalOwner(sql, path)).owner : undefined;
+        // #356 F-01: the evidence names the decision this command carries, derived from the command itself.
         const telegramCallback = approvalClass === 'telegram_owner_callback' && telegramUpdate
-          ? await telegramCallbackEvidence(sql, context, path, telegramUpdate) : undefined;
+          && command.kind === 'respond_owner_review' && isTelegramDecision(command.response.kind)
+          ? await telegramCallbackEvidence(sql, context, path, telegramUpdate, { kind: command.response.kind,
+            reviewId: command.reviewId, ...(command.response.kind === 'request_changes' && { text: command.response.text }) })
+          : undefined;
         const handoffWait = wait?.kind === 'handoff' && wait.recipientDigest ? { recipientDigest: wait.recipientDigest } : undefined;
         const replayedOrder = replay && proof && proof.sequence === replay.sequence - 1
           ? (await sql.query(`SELECT 1 FROM v2.workflow_steps WHERE (scope_id,goal_id,sequence,lineage,token)=($1,$2,$3,$4,$5)`,

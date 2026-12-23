@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import { canonicalDigest } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
 import { requireContext, TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
-import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
+import type { TelegramPollUpdate, TelegramReceivedUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview, ReviewFeedback } from './review-ingress.ts';
 import { renderTelegramHelp, telegramCommandCatalog } from './telegram-help.ts';
@@ -73,6 +73,20 @@ function addressedCommand(text: string, botUsername: string) {
 
 export class TelegramReplay {
   constructor(private readonly reviews: OwnerReview, private readonly source: TelegramReplaySource) {}
+
+  // #356: the decision input a fetched update can carry, read with the same schemas dispatch uses: a Topic callback,
+  // or a direct reply to a message from this bot. Anything else carries no Telegram decision.
+  received(envelope: unknown): TelegramReceivedUpdate | null {
+    const parsed = update.safeParse(envelope).data;
+    if (!parsed || parsed.from.is_bot) return null;
+    const route = { senderId: String(parsed.from.id), chatId: String(parsed.message.chat.id),
+      topicId: String(parsed.message.message_thread_id) };
+    if (parsed.callbackData !== null) return { ...route, kind: 'callback', dataDigest: sha256(parsed.callbackData) };
+    const reply = promptReply.safeParse(envelope).data?.message;
+    if (!reply || String(reply.reply_to_message.from.id) !== this.source.botId || !reply.reply_to_message.from.is_bot
+        || addressedCommand(parsed.text ?? '', this.source.botUsername)) return null;
+    return { ...route, kind: 'reply', replyTo: reply.reply_to_message.message_id, textDigest: sha256(reply.text) };
+  }
 
   async dispatch(envelope: unknown, poll?: TelegramPollUpdate) {
     const origin = botOrigin.safeParse(envelope).data;

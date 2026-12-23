@@ -96,7 +96,7 @@ const BUILT_IDS = [
   'launcher/docker.ts: `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`',
   'persistence/commands.ts: `${ticket.reviewId}.${command.token}`',
   'planning/review-ingress.ts: `${ticket.reviewId}.${button.token}`',
-  'planning/review-ingress.ts:794: `telegram.command.${update.command.slice(1)}`',
+  'planning/review-ingress.ts:848: `telegram.command.${update.command.slice(1)}`',
 ];
 const TELEGRAM_DISPATCH = '`telegram.command.${update.command.slice(1)}`';
 const REGISTERED = OPERATION_REGISTRY.map(row => row.operationId);

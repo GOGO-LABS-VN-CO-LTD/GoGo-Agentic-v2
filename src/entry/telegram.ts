@@ -90,6 +90,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return allowed === true;
     } };
   const commands = new Commands(broker, policy, config.intake, authority);
+  // #356: only a deployment pinned to the Telegram callback registry decides more than Approve from a button. The host
+  // pilot still drops every callback before dispatch (pilotRejects) until its grants are wired.
+  const callbackDecisions = !host && principals.registry.some(row => row.operationId === TELEGRAM_RESPOND_OPERATION);
   const reviews = new OwnerReview(broker, {
     submit: async (owner, command, poll) => {
       if (!poll) throw new Error('telegram_poll_binding_mismatch');
@@ -97,11 +100,12 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return { event, delivery: 'pending' };
     },
   }, policy, authority, {
-    // #356: only a deployment pinned to the Telegram callback registry decides more than Approve from a button.
-    // The host pilot still drops every callback before dispatch (pilotRejects) until its grants are wired.
     // Request changes needs a report route: without one the ForceReply prompt could never be sent.
-    decisions: host || !principals.registry.some(row => row.operationId === TELEGRAM_RESPOND_OPERATION) ? ['approve']
+    decisions: !callbackDecisions ? ['approve']
       : TELEGRAM_DECISION_KINDS.filter(kind => kind !== 'request_changes' || config.reportOwner !== undefined),
+    // The Run ticket after an Approve is the one command this entry submits without a poll update (relay() below).
+    ...(callbackDecisions && { runIssuer: (owner: TenantContext, command: unknown) =>
+      commands.execute(owner, command, deployment.environmentId) }),
   });
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
@@ -140,6 +144,13 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     bindings.set(context, binding);
     const outbox = new PostgresTelegramOutbox(broker, context, binding, reportAddress, binding.path,
       (sql, eventId) => reviews.telegramCardCurrent(sql, context, binding.path, binding.reviewRef, eventId));
+    if (reviews.telegramDecisions.includes('run')) {
+      await reviews.telegramRunTicket(context, binding.path).catch((error: unknown) => {
+        // Like an unreadable ticket below, an expired open grant must not block reconciliation of queued sends.
+        if (error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') return false;
+        throw error;
+      });
+    }
     const queued = await outbox.queuedEvents();
     const cards = await reviews.telegramCards(context, binding.path, binding.reviewRef, queued).catch((error: unknown) => {
       // A new unreadable ticket must not prevent reconciliation of already queued attempts.
@@ -182,6 +193,10 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       }
       if (!prior && updateId < offset) return lane.markCursorConflict(poll);
       topicDenied = false;
+      // #356 F-01: the operator records what this fetch carried before anything acts on it. A Telegram decision is
+      // authorized only for an update recorded here, never for an update object a caller merely holds.
+      const received = callbackDecisions && !prior ? replay.received(envelope) : null;
+      if (received) await lane.receive(update, received);
       const result = host && pilotRejects(envelope) ? { ignored: 'rejected' } as const
         : await replay.dispatch(envelope, { ...update, redelivery: Boolean(prior) }).catch((error: unknown) => {
           if (prior && (error instanceof TelegramSenderDenied

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sha256 } from '../contracts/digests.ts';
 import type { PolicyAuthority } from '../contracts/policy.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { digest, id } from '../contracts/scope.ts';
@@ -7,6 +8,7 @@ import { requireTransaction, scopeKey } from './postgres.ts';
 import type { Sql } from './postgres.ts';
 import { lockTelegramBinding } from './telegram-binding.ts';
 import type { TelegramBinding } from './telegram-binding.ts';
+import { telegramReviewCommandId } from './telegram-poll.ts';
 import type { TelegramPollUpdate } from './telegram-poll.ts';
 
 // Issues #12/#356 (decision 2026-12-22): the only review responses a Telegram button may decide. Task approval,
@@ -16,18 +18,31 @@ export type TelegramDecisionKind = typeof TELEGRAM_DECISION_KINDS[number];
 export const isTelegramDecision = (kind: string): kind is TelegramDecisionKind =>
   (TELEGRAM_DECISION_KINDS as readonly string[]).includes(kind);
 
-// The server-read evidence a `telegram_owner_callback` gate requires. The exact active binding is locked FOR SHARE
-// for this sender inside the decision transaction, so a revoke commits either before (no evidence) or after the effect.
+// The decision a poll update names, derived by the caller from the command or ticket it is about to act on. A reply
+// names its text; a redelivered reply may not know its ticket yet (the received prompt resolves it).
+export type TelegramUpdateDecision = { kind: TelegramDecisionKind; reviewId: string | null; text?: string };
+
+// The server-read evidence a `telegram_owner_callback` gate requires. The poll operator must have recorded this exact
+// update as received for this sender, carrying this decision (F-01): an update object the caller merely holds is not
+// evidence. The exact active binding is then locked FOR SHARE for this sender inside the decision transaction, so a
+// revoke commits either before (no evidence) or after the effect. No evidence means the gate denies.
 export async function telegramCallbackEvidence(sql: Sql, context: TenantContext, path: GoalPath,
-  update: TelegramPollUpdate): Promise<NonNullable<PolicyAuthority['telegramCallback']>> {
+  update: TelegramPollUpdate, decision: TelegramUpdateDecision): Promise<PolicyAuthority['telegramCallback']> {
   requireTransaction(sql);
   const address = context.telegram;
   if (context.channel !== 'gogo_telegram' || !address || !update.binding || address.botId !== update.botId
       || update.binding.path.goalId !== path.goalId || scopeKey(update.binding.path.scope) !== scopeKey(path.scope)) {
     throw new Error('telegram_poll_binding_mismatch');
   }
+  const commandId = telegramReviewCommandId(update.botId, update.updateId, update.generation);
+  const textDigest = decision.text === undefined ? null : sha256(decision.text);
+  const { rows } = await sql.query('SELECT v2.telegram_update_received($1,$2,$3,$4,$5,$6,$7) AS received',
+    [commandId, path.goalId, update.generation, update.updateId, decision.reviewId, decision.kind, textDigest]);
+  if (rows[0]?.received !== true) return undefined;
   await lockTelegramBinding(sql, update.binding, address, path);
-  return { bindingId: update.binding.bindingId, address, sessionId: context.sessionId, goalId: path.goalId, updateId: update.updateId };
+  return { bindingId: update.binding.bindingId, address, sessionId: context.sessionId, goalId: path.goalId,
+    updateId: update.updateId, generation: update.generation, commandId, reviewId: decision.reviewId, kind: decision.kind,
+    textDigest };
 }
 
 const promptRow = z.object({ command_id: id, review_id: z.uuid(), token: z.string(), plan_digest: digest,

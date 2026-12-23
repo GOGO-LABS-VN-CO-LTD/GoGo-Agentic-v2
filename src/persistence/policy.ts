@@ -75,6 +75,12 @@ type PolicyChecks = {
 // A transaction-local domain proof can report a known refusal without treating I/O or SQL failures as denials.
 export class PolicyProofDenied extends Error {}
 
+// The received update a Telegram write's SQL allow rechecks, as the gate's evidence named it.
+function telegramUpdateRef(evidence: PolicyAuthority['telegramCallback']) {
+  return evidence ? { generation: evidence.generation, updateId: evidence.updateId, reviewId: evidence.reviewId,
+    kind: evidence.kind, textDigest: evidence.textDigest } : null;
+}
+
 export class PolicyGate {
   // Only decisions this gate rechecked in SQL and recorded in the work transaction can be minted, once each.
   readonly #recorded = new WeakMap<Readonly<PolicyDecision>, Sql>();
@@ -163,6 +169,7 @@ export class PolicyGate {
       () => this.principals.recordDenial(context, head, decision, request?.correlationId ?? randomUUID(), this.signal));
 
     let decision = decide(context, input, authority, binding);
+    let telegramCallback: PolicyAuthority['telegramCallback'];
     // A target lookup is permitted only after the context, endpoint, role, purpose and scope checks passed.
     if (row && request && (decision.outcome === 'allow' || ['grant_invalid_or_expired', 'goal_owner_required',
       'current_owner_approval_required', 'workflow_order_required', 'stale_handoff_recipient',
@@ -180,7 +187,7 @@ export class PolicyGate {
       }
       if (checks.load && (decision.outcome === 'allow' || ['goal_owner_required', 'current_owner_approval_required',
         'workflow_order_required', 'stale_handoff_recipient', 'telegram_callback_required'].includes(decision.code))) {
-        const { approvalGrants, approval, goalOwner, workflowOrder, handoffWait, telegramCallback } = await checks.load(sql, request, {
+        const { approvalGrants, approval, goalOwner, workflowOrder, handoffWait, telegramCallback: loadedCallback } = await checks.load(sql, request, {
           now: authority.now, epoch: { ...authority.epoch },
         }).catch((error: unknown) => {
           if (error instanceof PolicyProofDenied && id.safeParse(error.message).success) {
@@ -198,6 +205,7 @@ export class PolicyGate {
               ...approvalGrants.grants.filter(grant => !authority.grants.grants.some(existing => existing.grantId === grant.grantId))] }
             : approvalGrants;
         }
+        telegramCallback = loadedCallback;
         decision = decide(context, input, { ...authority, approval, goalOwner, workflowOrder, handoffWait, telegramCallback }, binding);
       }
     }
@@ -257,12 +265,13 @@ export class PolicyGate {
         ]);
       } else if (row.operationId === 'telegram.command.goal-request-changes' && decision.binding.kind === 'command') {
         // #356: a Request changes click terminates at its ForceReply prompt receipt.
-        await sql.query('SELECT v2.record_telegram_prompt_allow($1,$2,$3)', [
-          receipt(decision, request.correlationId), decision.binding, grant,
+        // #356 F-01: SQL rechecks the received update and the action gate's allow the evidence names.
+        await sql.query('SELECT v2.record_telegram_prompt_allow($1,$2,$3,$4)', [
+          receipt(decision, request.correlationId), decision.binding, grant, telegramUpdateRef(telegramCallback),
         ]);
       } else if (row.operationId === TELEGRAM_RESPOND_OPERATION) {
-        await sql.query('SELECT v2.record_telegram_respond_allow($1,$2,$3)', [
-          receipt(decision, request.correlationId), decision.binding, grant,
+        await sql.query('SELECT v2.record_telegram_respond_allow($1,$2,$3,$4)', [
+          receipt(decision, request.correlationId), decision.binding, grant, telegramUpdateRef(telegramCallback),
         ]);
       } else {
         await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [

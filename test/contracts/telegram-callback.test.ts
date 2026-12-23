@@ -93,7 +93,8 @@ function scenario(operation: OperationId, resource: Resource, options: { telegra
     epoch: { version: 1, scopeEpoch: epoch, denyWatermark: 4, denyHead: hash, rolePolicyDigest: rolePolicyDigest(rolePolicy), environmentId: 'dev' },
     membership: { principal: context.principal, active: true, scopeEpoch: epoch, purposes: [purpose], privileges: [row.privilege] },
     grants: grantAuthority([permission]), goalOwner: owner,
-    telegramCallback: { bindingId: 'topic-301', address, sessionId: 'telegram-session', goalId, updateId: 7 },
+    telegramCallback: { bindingId: 'topic-301', address, sessionId: 'telegram-session', goalId, updateId: 7, generation: '0',
+      commandId: binding.commandId, reviewId: '00000000-0000-4000-8000-000000000001', kind: 'approve', textDigest: null },
   };
   const request: PolicyRequest = { version: 1, operation, resource, purpose, correlationId: binding.commandId, grant: grantRef(permission.grantId) };
   return { context, request, authority };
@@ -114,6 +115,8 @@ void test('#356 a Telegram decision needs the poll binding evidence for this sen
       ['topic', { ...evidence, address: { ...address, topicId: '302' } }],
       ['session', { ...evidence, sessionId: 'other-session' }],
       ['goal', { ...evidence, goalId: 'goal-2' }],
+      // F-01: the evidence is for one received update; another update's evidence does not authorize this command.
+      ['update', { ...evidence, commandId: 'other-telegram-update' }],
     ] as const) {
       assert.equal(decide(context, request, { ...authority, telegramCallback: changed }, binding).code,
         'telegram_callback_required', `${operation} ${label}`);
@@ -124,6 +127,11 @@ void test('#356 a Telegram decision needs the poll binding evidence for this sen
   assert.notEqual(decide(task.context, task.request, task.authority, binding).code, 'allow', 'a task approval cannot be decided');
   const cli = scenario('telegram.command.goal-approve', goalResource, { telegram: null });
   assert.notEqual(decide(cli.context, cli.request, cli.authority, binding).code, 'allow');
+  // The action gate's read allow is recorded under the update's command id, which the Telegram write then requires.
+  const gate = scenario('telegram.command.goal-approve', goalResource);
+  assert.equal(decide(gate.context, gate.request, gate.authority, { kind: 'read' }).code, 'allow');
+  assert.equal(decide(gate.context, { ...gate.request, correlationId: 'other-update' }, gate.authority, { kind: 'read' }).code,
+    'telegram_callback_required');
 });
 
 void test('#356 the outbox carries a ForceReply prompt and nothing looser', () => {

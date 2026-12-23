@@ -61,15 +61,20 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, v2, pg_temp AS $$
 $$;
 
 -- The Telegram write terminates at the respond_owner_review receipt. The caller holds a `respond` grant on the
--- current whole-plan approval of a Goal it owns in this deployment, on the Telegram channel.
-CREATE FUNCTION v2.record_telegram_respond_allow(receipt jsonb, binding jsonb, grant_ref jsonb) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+-- current whole-plan approval of a Goal it owns in this deployment, on the Telegram channel. The command is the one
+-- update the poll operator recorded as received (`telegram_update_received`), and the gate of the action that update
+-- names allowed it first under the same correlation.
+CREATE FUNCTION v2.record_telegram_respond_allow(receipt jsonb, binding jsonb, grant_ref jsonb, update_ref jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   -- The domain command carries its own correlation id; the receipt binds to its command id.
   IF (binding->>'kind' = 'command' AND binding->>'commandId' IS NOT NULL AND binding->>'goalId' IS NOT NULL
       AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
       AND v2.setting('purpose') = 'owner-review' AND v2.binding('command')) IS NOT TRUE THEN
     RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
+  END IF;
+  IF v2.telegram_action_received(binding, update_ref) IS NOT TRUE THEN
+    RAISE EXCEPTION 'policy_allow_update_unreceived' USING ERRCODE = '42501';
   END IF;
   IF (grant_ref->>'scopeId' = v2.selected_scope()
       AND EXISTS (SELECT 1 FROM v2.goals g JOIN v2.goal_heads h USING (scope_id,goal_id)
@@ -83,17 +88,22 @@ BEGIN
   END IF;
   PERFORM v2.append_policy_decision(receipt, 'owner_review.respond_telegram', 'allow', 'allow', binding, grant_ref);
 END $$;
-REVOKE ALL ON FUNCTION v2.record_telegram_respond_allow(jsonb,jsonb,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.record_telegram_respond_allow(jsonb,jsonb,jsonb) TO v2_app;
+REVOKE ALL ON FUNCTION v2.record_telegram_respond_allow(jsonb,jsonb,jsonb,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.record_telegram_respond_allow(jsonb,jsonb,jsonb,jsonb) TO v2_app;
 
--- A Request changes click opens one ForceReply prompt and terminates at its inbox receipt.
-CREATE FUNCTION v2.record_telegram_prompt_allow(receipt jsonb, binding jsonb, grant_ref jsonb) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+-- A Request changes click opens one ForceReply prompt and terminates at its inbox receipt. The click is a received
+-- update for a request_changes button, as for the Telegram write above.
+CREATE FUNCTION v2.record_telegram_prompt_allow(receipt jsonb, binding jsonb, grant_ref jsonb, update_ref jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 BEGIN
   IF (binding->>'kind' = 'command' AND binding->>'commandId' = receipt->>'correlationId'
       AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
       AND v2.setting('purpose') = 'owner-review' AND v2.binding('command')) IS NOT TRUE THEN
     RAISE EXCEPTION 'policy_allow_not_authorized' USING ERRCODE = '42501';
+  END IF;
+  IF update_ref->>'kind' IS DISTINCT FROM 'request_changes' OR update_ref->>'textDigest' IS NOT NULL
+      OR v2.telegram_action_received(binding, update_ref) IS NOT TRUE THEN
+    RAISE EXCEPTION 'policy_allow_update_unreceived' USING ERRCODE = '42501';
   END IF;
   IF (grant_ref->>'scopeId' = v2.selected_scope()
       AND EXISTS (SELECT 1 FROM v2.policy_caller_grants(v2.selected_scope(), grant_ref->>'grantId',
@@ -106,8 +116,8 @@ BEGIN
   END IF;
   PERFORM v2.append_policy_decision(receipt, 'telegram.command.goal-request-changes', 'allow', 'allow', binding, grant_ref);
 END $$;
-REVOKE ALL ON FUNCTION v2.record_telegram_prompt_allow(jsonb,jsonb,jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.record_telegram_prompt_allow(jsonb,jsonb,jsonb) TO v2_app;
+REVOKE ALL ON FUNCTION v2.record_telegram_prompt_allow(jsonb,jsonb,jsonb,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.record_telegram_prompt_allow(jsonb,jsonb,jsonb,jsonb) TO v2_app;
 
 -- One prompt per ticket: the click consumes the right to open it once. The prompt carries no text. It completes only
 -- when the same Owner replies to the exact message Telegram acknowledged for it, and dies with its ticket.
@@ -155,7 +165,7 @@ BEGIN
     WHERE (r.scope_id,r.goal_id,r.review_id,p.digest) = (target_scope,target_goal,target_review,target_digest)
       AND (g.owner_actor,g.owner_id,g.body->>'environmentId') =
         (v2.setting('actor'),v2.setting('principal'),v2.setting('environment'))
-      AND r.body->>'reviewId' = r.review_id::text AND r.source_sequence IS NULL AND r.body#>'{plan,taskId}' = 'null'::jsonb
+      AND r.body->>'reviewId' = r.review_id::text AND r.body#>'{plan,taskId}' = 'null'::jsonb
       AND r.body->'telegram' = jsonb_build_object('botId', v2.setting('telegram_bot'), 'chatId', v2.setting('telegram_chat'),
         'topicId', v2.setting('telegram_topic'), 'userId', sender)
       AND r.body->>'sessionId' = v2.setting('session')
@@ -259,3 +269,113 @@ REVOKE ALL ON FUNCTION v2.enqueue_telegram_change_prompt(text,text,text,text,tex
 REVOKE ALL ON FUNCTION v2.telegram_change_prompt_for_reply(text,text,text,text,text,text,text,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.enqueue_telegram_change_prompt(text,text,text,text,text,text,text,text) TO v2_app;
 GRANT EXECUTE ON FUNCTION v2.telegram_change_prompt_for_reply(text,text,text,text,text,text,text,bigint) TO v2_app;
+
+-- F-01: the poll operator records each callback and each Topic reply it fetched from getUpdates before anything is
+-- dispatched, in its own transaction, while the lane's cursor has not passed the update. Only the operator writes
+-- here. The Owner principal that executes the decision cannot insert a row, so a poll update it did not receive grants
+-- nothing. The payload is kept only as digests: the callback data, or the reply text plus the message it answers.
+CREATE TABLE v2.telegram_received_updates (
+  bot_id v2.id NOT NULL,
+  generation v2.counter NOT NULL,
+  update_id v2.counter NOT NULL,
+  scope_id text NOT NULL,
+  epoch v2.counter NOT NULL,
+  command_id v2.id NOT NULL,
+  sender_id text NOT NULL CHECK (sender_id ~ '^[1-9][0-9]{0,19}$'),
+  chat_id text NOT NULL CHECK (chat_id ~ '^-?[1-9][0-9]{0,19}$'),
+  topic_id text NOT NULL CHECK (topic_id ~ '^[1-9][0-9]{0,19}$'),
+  kind text NOT NULL CHECK (kind IN ('callback','reply')),
+  data_digest v2.digest,
+  reply_to bigint CHECK (reply_to > 0),
+  text_digest v2.digest,
+  received_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (bot_id, generation, update_id),
+  UNIQUE (scope_id, command_id),
+  FOREIGN KEY (bot_id, scope_id) REFERENCES v2.telegram_polls (bot_id, scope_id),
+  CHECK ((kind = 'callback' AND data_digest IS NOT NULL AND reply_to IS NULL AND text_digest IS NULL)
+    OR (kind = 'reply' AND data_digest IS NULL AND reply_to IS NOT NULL AND text_digest IS NOT NULL))
+);
+ALTER TABLE v2.telegram_received_updates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.telegram_received_updates FORCE ROW LEVEL SECURITY;
+CREATE POLICY telegram_received_operator_read ON v2.telegram_received_updates FOR SELECT TO v2_app
+  USING (v2.telegram_poll_operator(scope_id, bot_id));
+CREATE POLICY telegram_received_operator_append ON v2.telegram_received_updates FOR INSERT TO v2_app WITH CHECK (
+  v2.telegram_poll_operator(scope_id, bot_id)
+  AND EXISTS (SELECT 1 FROM v2.telegram_polls p WHERE (p.bot_id,p.scope_id,p.generation,p.epoch,p.state) =
+    (telegram_received_updates.bot_id,telegram_received_updates.scope_id,telegram_received_updates.generation,
+      telegram_received_updates.epoch,'ready')
+    AND p.next_offset <= telegram_received_updates.update_id)
+);
+GRANT SELECT, INSERT ON v2.telegram_received_updates TO v2_app;
+
+-- The checks below run as the definer, inside the Owner's decision transaction. Each read is limited to the
+-- Owner's own Telegram rows in the selected scope.
+CREATE POLICY telegram_received_owner_check ON v2.telegram_received_updates FOR SELECT TO v2_owner USING (
+  v2.owned(scope_id, 'command') AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
+  AND bot_id = v2.setting('telegram_bot')
+);
+-- owner_reviews is FORCE RLS with v2_app policies only (0019); the definer below reads the Owner's own tickets in the
+-- selected scope, under the same Telegram Owner session conditions as the rows beside it.
+CREATE POLICY telegram_review_owner_check ON v2.owner_reviews FOR SELECT TO v2_owner USING (
+  v2.owned(scope_id, 'command') AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
+);
+CREATE POLICY telegram_prompt_owner_check ON v2.telegram_change_prompts FOR SELECT TO v2_owner USING (
+  v2.owned(scope_id, 'command') AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
+);
+CREATE POLICY telegram_outbox_owner_check ON v2.telegram_outbox FOR SELECT TO v2_owner USING (
+  v2.owned(scope_id, 'command') AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
+  AND bot_id = v2.setting('telegram_bot') AND environment_id = v2.setting('environment')
+);
+CREATE POLICY telegram_action_gate_check ON v2.policy_decisions FOR SELECT TO v2_owner USING (
+  v2.owned(scope_id, 'command') AND v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
+  AND outcome = 'allow' AND binding_kind = 'read' AND operation IN ('telegram.command.goal-approve',
+    'telegram.command.goal-reject', 'telegram.command.goal-request-changes', 'telegram.command.goal-run')
+);
+
+-- The update was received by the poll operator for this sender, under this command id, and names this decision:
+-- a click carries the callback data of a button of that kind on a whole-plan ticket issued to the sender's Topic;
+-- a reply carries this text and answers the acknowledged prompt message of that ticket.
+CREATE FUNCTION v2.telegram_update_received(p_command text, p_goal text, p_generation bigint, p_update bigint,
+  p_review uuid, p_kind text, p_text_digest text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT v2.setting('role') = 'owner' AND v2.setting('channel') = 'gogo_telegram'
+    AND p_kind IN ('approve','reject','request_changes','run') AND EXISTS (
+    SELECT 1 FROM v2.telegram_received_updates u
+    WHERE (u.bot_id,u.generation,u.update_id,u.scope_id,u.command_id) =
+        (v2.setting('telegram_bot'),p_generation,p_update,v2.selected_scope(),p_command)
+      AND encode(sha256(convert_to(u.sender_id, 'UTF8')), 'hex') = v2.setting('external_digest')
+      AND EXISTS (SELECT 1 FROM v2.owner_reviews r
+        WHERE (r.scope_id,r.goal_id) = (u.scope_id,p_goal) AND (p_review IS NULL OR r.review_id = p_review)
+          AND r.body#>'{plan,taskId}' = 'null'::jsonb
+          AND r.body->'telegram' = jsonb_build_object('botId', u.bot_id, 'chatId', u.chat_id, 'topicId', u.topic_id,
+            'userId', u.sender_id)
+          AND CASE u.kind
+            WHEN 'callback' THEN p_review IS NOT NULL AND p_text_digest IS NULL
+              AND EXISTS (SELECT 1 FROM jsonb_array_elements(r.body->'buttons') b WHERE b->>'kind' = p_kind
+                AND u.data_digest = encode(sha256(convert_to(r.review_id::text || '.' || (b->>'token'), 'UTF8')), 'hex'))
+            WHEN 'reply' THEN p_kind = 'request_changes' AND u.text_digest = p_text_digest
+              AND EXISTS (SELECT 1 FROM v2.telegram_outbox o JOIN v2.telegram_change_prompts c
+                  ON (c.scope_id,c.goal_id,c.command_id,c.binding_id) = (o.scope_id,o.goal_id,o.event_id,o.binding_id)
+                WHERE (o.scope_id,o.goal_id,o.bot_id,o.chat_id,o.topic_id) = (u.scope_id,p_goal,u.bot_id,u.chat_id,u.topic_id)
+                  AND o.kind = 'change_prompt' AND o.state = 'sent' AND o.message_id = u.reply_to
+                  AND (c.review_id,c.sender_id) = (r.review_id,u.sender_id))
+            ELSE false END))
+$$;
+REVOKE ALL ON FUNCTION v2.telegram_update_received(text,text,bigint,bigint,uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.telegram_update_received(text,text,bigint,bigint,uuid,text,text) TO v2_app;
+
+-- A Telegram write or prompt also needs the allow of the gate for the action its update names, recorded by the same
+-- Owner session under this deployment's policy with the command id as correlation.
+CREATE FUNCTION v2.telegram_action_received(binding jsonb, update_ref jsonb) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT jsonb_typeof(update_ref) = 'object'
+    AND v2.telegram_update_received(binding->>'commandId', binding->>'goalId', (update_ref->>'generation')::bigint,
+      (update_ref->>'updateId')::bigint, (update_ref->>'reviewId')::uuid, update_ref->>'kind', update_ref->>'textDigest')
+    AND EXISTS (SELECT 1 FROM v2.policy_decisions d
+      WHERE (d.scope_id,d.correlation_id,d.operation,d.outcome,d.binding_kind) = (v2.selected_scope(), binding->>'commandId',
+          'telegram.command.goal-' || replace(update_ref->>'kind', '_', '-'), 'allow', 'read')
+        AND (d.actor_id,d.principal_id,d.role,d.channel,d.session_id,d.environment_id,d.policy_digest) =
+          (v2.setting('actor'),v2.setting('principal'),'owner','gogo_telegram',v2.setting('session'),
+            v2.setting('environment'),v2.setting('policy')))
+$$;
+REVOKE ALL ON FUNCTION v2.telegram_action_received(jsonb,jsonb) FROM PUBLIC;

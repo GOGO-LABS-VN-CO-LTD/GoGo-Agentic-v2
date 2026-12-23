@@ -186,7 +186,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_change_prompts', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_change_prompts', 'telegram_polls', 'telegram_received_updates', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -199,7 +199,10 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
   'goal_role_routes.role': 'challenger', 'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected',
   'telegram_review_feedback.subtype': 'question', 'telegram_review_feedback.sender_id': '401',
-  'telegram_change_prompts.sender_id': '401', 'telegram_change_prompts.token': 'A'.repeat(22), 'workflow_steps.phase': 'planning' };
+  'telegram_change_prompts.sender_id': '401', 'telegram_change_prompts.token': 'A'.repeat(22), 'workflow_steps.phase': 'planning',
+  'telegram_received_updates.kind': 'callback', 'telegram_received_updates.sender_id': '401',
+  'telegram_received_updates.chat_id': '-2001', 'telegram_received_updates.topic_id': '301',
+  'telegram_received_updates.data_digest': sha256('data_digest') };
 const NULLS = new Set(['delivery_attempts.started_at', 'usage_ledger.goal_id', 'usage_ledger.plan_id', 'usage_ledger.task_id',
   'usage_ledger.adjusts_id', 'usage_ledger.provider_request_id', 'usage_reservations.plan_id', 'usage_reservations.task_id',
   'usage_reservations.run_id', 'reasoning_notices.event_id', 'replan_decisions.previous_approval_id']);

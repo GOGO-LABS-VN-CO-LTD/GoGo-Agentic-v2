@@ -280,9 +280,12 @@ export const PolicyAuthoritySchema = z.strictObject({
   revocation: z.strictObject({ grantor: SubjectSchema, grantorActive: z.boolean() }).optional(),
   handoffWait: z.strictObject({ recipientDigest: digest }).optional(),
   // Read by the trusted poll entry inside the decision transaction: the active binding locked for this exact sender,
-  // the delivering poll update and the Goal it routes to. Never taken from the request.
+  // the poll update the operator recorded as received, the command id it derives, the decision it names and the Goal
+  // it routes to. Never taken from the request.
   telegramCallback: z.strictObject({
     bindingId: id, address: TelegramAddressSchema, sessionId: id, goalId: id, updateId: z.int().nonnegative(),
+    generation: z.string().regex(/^(0|[1-9][0-9]*)$/), commandId: id, reviewId: z.uuid().nullable(),
+    kind: z.enum(['approve', 'reject', 'request_changes', 'run']), textDigest: digest.nullable(),
   }).optional(),
 });
 export type PolicyAuthority = z.infer<typeof PolicyAuthoritySchema>;
@@ -374,9 +377,14 @@ const DenyCode = z.enum([
 ]);
 
 // The callback evidence must name this exact Telegram sender, session and Goal, and a whole-plan approval resource.
-function telegramCallbackMatches(context: TenantContext, resource: Resource, evidence: PolicyAuthority['telegramCallback']) {
+// The evidence names the update this decision is for: a command binds to the command id the update derives, and an
+// action gate records its allow under that id as correlation, so the write can find it.
+function telegramCallbackMatches(context: TenantContext, request: PolicyRequest, binding: PolicyBinding | null,
+  evidence: PolicyAuthority['telegramCallback']) {
+  const { resource } = request;
   if (!evidence || context.channel !== 'gogo_telegram' || !context.telegram
-      || canonicalDigest(evidence.address) !== canonicalDigest(context.telegram) || evidence.sessionId !== context.sessionId) {
+      || canonicalDigest(evidence.address) !== canonicalDigest(context.telegram) || evidence.sessionId !== context.sessionId
+      || (binding?.kind === 'command' ? binding.commandId : request.correlationId) !== evidence.commandId) {
     return false;
   }
   if (resource.kind === 'goal') return resource.resourceId === evidence.goalId;
@@ -492,7 +500,7 @@ export function decide(
     }
     if (registered.approvalClass === 'telegram_owner_callback') {
       if (!authority.goalOwner || !sameSubject(principal.subject, authority.goalOwner)) return finish('goal_owner_required');
-      if (!telegramCallbackMatches(context, resource, authority.telegramCallback)) return finish('telegram_callback_required');
+      if (!telegramCallbackMatches(context, request, binding, authority.telegramCallback)) return finish('telegram_callback_required');
     }
     if (registered.operationId === 'grant.revoke') {
       const revocation = authority.revocation;

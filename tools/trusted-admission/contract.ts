@@ -107,6 +107,7 @@ const caseLabels = {
     '#443/A1 provisioning login cannot write verifier receipts',
     '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
     '#443/A1 verifier ingest serializes with production revoke',
+    '#504 P06 saved work binds P07 publication input',
     ...publicationCases,
   ],
   'integration-postgres-b-publication-reconcile': [

@@ -12,7 +12,8 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     }
   }
 
-  const { g5PilotAdmissionCase, g5PilotDispatchCase, g5PilotTelegramBindingCase, slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
+  const { g5PilotAdmissionCase, g5PilotDispatchCase, g5PilotTelegramBindingCase, qualificationPublicationCases,
+    slotBPublicationCases } = await import('./g5-pilot-dispatch.ts');
   if (group !== 'reconcile') {
     for (const boundary of slotBPublicationCases) {
       await t.test('#288 G5 publication via worker entry and Owner CLI: ' + boundary, {
@@ -53,5 +54,11 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     { skip: !optedIn, timeout: 120_000 }, async child => {
       const { verificationRevokeRace } = await import('./g5-verifier-authority.ts');
       await verificationRevokeRace(child);
+    });
+  await t.test('#504 P06 saved work binds P07 publication input',
+    { skip: !optedIn, timeout: 720_000 }, async child => {
+      for (const mode of qualificationPublicationCases) {
+        await child.test(mode, { timeout: 240_000 }, scenario => g5PilotDispatchCase(scenario, false, false, undefined, mode));
+      }
     });
 }

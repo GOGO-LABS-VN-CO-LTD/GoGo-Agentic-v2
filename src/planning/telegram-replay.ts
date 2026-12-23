@@ -7,7 +7,7 @@ import type { GoalPath, Product } from '../contracts/scope.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
-import type { OwnerReview } from './review-ingress.ts';
+import type { OwnerReview, ReviewFeedback } from './review-ingress.ts';
 import { renderTelegramHelp, telegramCommandCatalog } from './telegram-help.ts';
 import type { TelegramHelpProfile } from './telegram-help.ts';
 
@@ -18,6 +18,11 @@ const topic = z.object({
 const updateId = z.int().nonnegative();
 const updateEnvelope = z.object({ update_id: updateId });
 const senderEnvelope = z.object({ from: sender });
+const directFeedbackMessage = z.object({
+  forward_origin: z.never().optional(), forward_from: z.never().optional(), forward_from_chat: z.never().optional(),
+  forward_sender_name: z.never().optional(), forward_date: z.never().optional(),
+  sender_chat: z.never().optional(), is_automatic_forward: z.never().optional(), via_bot: z.never().optional(),
+});
 const botOrigin = updateEnvelope.extend({
   callback_query: senderEnvelope.optional(),
   message: senderEnvelope.optional(),
@@ -77,12 +82,23 @@ export class TelegramReplay {
     const addressed = text === null ? undefined : addressedCommand(text, this.source.botUsername);
     const command = addressed?.name;
     if (this.source.commands && (!command || !this.source.commands.includes(command))) return { ignored: 'rejected' } as const;
+    const subtype = command === 'goal-question' ? 'question' : command === 'goal-suggest-change' ? 'change_suggestion' : undefined;
+    let feedback: ReviewFeedback | undefined;
+    if (subtype && poll) {
+      const args = /^(\S+)\s+([\s\S]+)$/.exec(addressed?.args ?? '');
+      const reviewRef = z.uuid().safeParse(args?.[1]).data;
+      const note = args?.[2]?.trim();
+      if (!reviewRef || !note || !z.object({ message: directFeedbackMessage }).safeParse(envelope).success) {
+        return { ignored: 'rejected' } as const;
+      }
+      feedback = { subtype, reviewRef, text: note, messageDigest: canonicalDigest(text) };
+    }
     const helpCommand = !addressed?.args && (command === 'help' || command === 'commands') ? command : undefined;
     const reviewPrefix = '/goal-review@' + this.source.botUsername + ' ';
     const review = text === null || (this.source.reviewRef === undefined
       ? text.startsWith(reviewPrefix) : text === reviewPrefix + this.source.reviewRef);
     const disposition = telegramCommandCatalog.find(([name]) => name === command)?.[5];
-    if (!review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
+    if (!feedback && !review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
         || command === 'commands' || command === 'goal-review')) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');
@@ -100,6 +116,11 @@ export class TelegramReplay {
     }
     const { context, path } = binding;
     const reviewRef = binding.reviewRef ?? this.source.reviewRef;
+    if (feedback && poll) {
+      if (!binding.binding || feedback.reviewRef !== reviewRef) return { ignored: 'rejected' } as const;
+      const receipt = await this.reviews.recordTelegramFeedback(context, path, feedback, { ...poll, binding: binding.binding });
+      return receipt ? { feedback: receipt, replyTo: address.data } : { ignored: 'rejected' } as const;
+    }
     if (review && text !== null && (!reviewRef || text !== reviewPrefix + reviewRef)) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');

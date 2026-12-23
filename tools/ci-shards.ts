@@ -25,7 +25,7 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1627,
+    minimum: 1631,
     skipped: 66,
     gate: 'Run V2 unit B',
   },
@@ -65,6 +65,7 @@ export const integrationShards = [
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
     minimum: 202,
+    requiredCases: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     gate: 'Reject a skipped or empty integration run',
   },
   {
@@ -219,8 +220,9 @@ export const integrationShards = [
     gate: 'G5 workspace gate',
     script: 'test:g5-workspace:it',
     title: 'G5 workspace ownership',
-    minimum: 10,
+    minimum: 11,
     requiredCase: 'FixRoundResumesSameSessionAndTree',
+    requiredCases: ['G4 #272 Telegram catalog poll and publication replay'],
   },
 ] as const;
 

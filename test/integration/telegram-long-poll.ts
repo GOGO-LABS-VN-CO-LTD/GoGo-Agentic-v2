@@ -467,9 +467,15 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
   const grants: string[] = [];
   let missingResponseGrant = false;
   const sent: unknown[] = [];
+  const roster = { product: candidate.path.scope, roles: [
+    { id: 'backend-engineer', kind: 'specialist' as const, bot: { botId: address.botId, username: 'ProjectBot' } },
+    { id: 'delivery-manager', kind: 'specialist' as const },
+  ], agentManager: { botId: '1006', username: 'AgentManagerBot' } };
+  let roleCatalog = roster;
   const run = (...updates: unknown[]) => telegramOnce({ pool: app, journal,
     deployment: { ...fixtureDeployment, telegramProduct: candidate.path.scope },
     bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
+    roleCatalog,
     senderSessionId: telegram.sessionId,
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
     authority: policy, intake: emptyGoalIntake, transportForBot: () => request => {
@@ -532,11 +538,11 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
     await rejected('unexpired approve after a material replan', callback(approve, offset));
     return;
   }
-  await t.test('catalog rejects an outsider and replies to the bound sender without a domain effect', async () => {
-    const effects = async () => (await withConnection(admin, sql => sql.query(`SELECT
+  const effects = async () => (await withConnection(admin, sql => sql.query(`SELECT
       (SELECT count(*) FROM v2.inbox) AS inbox, (SELECT count(*) FROM v2.outbox) AS outbox,
       (SELECT count(*) FROM v2.checkpoints) AS checkpoints, (SELECT count(*) FROM v2.action_intents) AS intents,
       (SELECT count(*) FROM v2.effect_receipts) AS effects, (SELECT count(*) FROM v2.delivery_attempts) AS deliveries`))).rows;
+  await t.test('catalog rejects an outsider and replies to the bound sender without a domain effect', async () => {
     const before = await effects();
     const message = { ...ownerUpdate.message, text: '/run@ProjectBot' };
     const pending = { update_id: offset + 1, message };
@@ -555,6 +561,39 @@ export async function telegramPollTicketCases(t: TestContext, scenario: 'tickets
     assert.deepEqual(grants, []);
     assert.deepEqual(await effects(), before);
   });
+  for (const [command, expected] of [
+    ['status', [`Goal: ${target.goalId}\n`, `Plan: ${candidate.path.planId} · revision ${candidate.revision}`, 'Execution: chưa chạy', 'PR: chưa có']],
+    ['team', [`backend-engineer: @ProjectBot (bot ID ${address.botId})`, 'delivery-manager: staffing pending',
+      'AgentManager: @AgentManagerBot (bot ID 1006)']],
+  ] as const) {
+    await t.test(`/${command} replies with bound data through telegramOnce`, async () => {
+      const update = { update_id: offset++, message: { ...ownerUpdate.message, text: `/${command}@ProjectBot` } };
+      const before = sent.length;
+      const beforeEffects = await effects();
+      const batch = await run(update);
+      assert.equal(await cursor(), offset);
+      const reply = batch.dispositions[0];
+      assert.ok(reply && 'reply' in reply && reply.reply && 'code' in reply.reply && 'text' in reply.reply);
+      assert.equal(reply.reply.code, `telegram_command_${command}`);
+      for (const line of expected) assert.ok(reply.reply.text.includes(line), line);
+      assert.deepEqual(sent.slice(before), [{ chat_id: address.chatId, message_thread_id: Number(address.topicId), text: reply.reply.text }]);
+      assert.deepEqual((await run(update)).dispositions, [{ updateId: update.update_id, disposition: 'reply', eventId: null }]);
+      assert.equal(sent.length, before + 1);
+      assert.deepEqual(await effects(), beforeEffects);
+    });
+  }
+  for (const command of ['status', 'team']) {
+    const update = (text: string, overrides: Partial<typeof ownerUpdate.message> = {}) =>
+      ({ update_id: offset, message: { ...ownerUpdate.message, ...overrides, text } });
+    const text = `/${command}@ProjectBot`;
+    await rejected(`/${command} addressed to a different bot`, update(`/${command}@AnotherBot`));
+    await rejected(`/${command} with a Goal argument`, update(text + ' other-goal'));
+    await rejected(`/${command} from an outsider`, update(text, { from: { ...ownerUpdate.message.from, id: ownerUpdate.message.from.id + 1 } }));
+    await rejected(`/${command} outside the bound topic`, update(text, { message_thread_id: ownerUpdate.message.message_thread_id + 1 }));
+    roleCatalog = { ...roster, roles: [{ id: 'backend-engineer', kind: 'specialist' }] };
+    await rejected(`/${command} received by a definition-only role`, update(text));
+    roleCatalog = roster;
+  }
   await rejected('missing ticket', callback(randomUUID() + '.' + approve.split('.')[1]!, offset));
   await rejected('live non-approve button', callback(button(card.buttons, 'reject'), offset));
   await withConnection(admin, sql => sql.query(`UPDATE v2.owner_reviews SET body=jsonb_set(body,'{expiresAt}',to_jsonb($4::text))

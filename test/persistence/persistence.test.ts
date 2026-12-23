@@ -149,7 +149,7 @@ void test('#290 stop authority forces RLS and scopes key access by environment',
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0081_g5_publish_verification.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0097_telegram_catalog_read.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
@@ -159,7 +159,12 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
     '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
     '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
-    '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql', '0081_g5_publish_verification.sql']);
+    '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql', '0081_g5_publish_verification.sql',
+    '0082_g5_pilot_root_grants.sql', '0083_deployment_transition.sql', '0084_g5_verifier_authority.sql', '0085_preplan_goal_close.sql',
+    '0086_preplan_close_grants.sql', '0087_caller_grant_reissue.sql', '0088_caller_grant_reissue_create.sql', '0089_role_routes.sql',
+    '0090_goal_route_snapshot.sql', '0091_pilot_telegram_binding.sql', '0092_telegram_transition_checkpoint.sql', '0093_g5_owner_recovery.sql',
+    '0094_g5_pre_publish_release.sql', '0095_g5_same_deployment_caller_reissue.sql', '0096_telegram_review_feedback.sql',
+    '0097_telegram_catalog_read.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -226,7 +231,7 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   await assert.rejects(migrate(pool, undefined, 'recovery/086'), /recovery_086_unapproved_prefix/u);
   await assert.rejects(migrate(pool, undefined, 'recovery/087'), /recovery_087_unapproved_prefix/u);
   assert.equal(restores, 0);
-  for (const cut of ['096', '095', '094', '093', '092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+  for (const cut of ['097', '096', '095', '094', '093', '092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
     const boundary = rows.findIndex(row => row.name.startsWith(`${cut.padStart(4, '0')}_`));
     assert.ok(boundary >= 0, `Missing migration for recovery/${cut}`);
     history = rows.slice(0, boundary + 1).map(row => ({ ...row }));

@@ -190,9 +190,9 @@ if (args[0] === 'run' && gate) {
   }
   if (mounts.includes('type=bind,src=' + runtime + ',dst=/run/user/1000,readonly') &&
       !mounts.some(mount => mount.includes('dst=/run/user/1000/docker.sock'))) console.log('runtime directory mounted');
+  const required = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
-    'await t.test(' + JSON.stringify(gate.requiredCases?.[i] ?? (i === 0 ?
-      gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i)) + ', () => {});').join('');
+    'await t.test(' + JSON.stringify(required[i] ?? 'fixture case ' + i) + ', () => {});').join('');
   const protectedNames = ${JSON.stringify({
     [historicalDispatchPlannerGate.script]: historicalDispatchPlannerNames,
     'test:temporal-pilot-planner-only:it': dispatchPlannerOnlyNames,
@@ -295,8 +295,9 @@ const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'sho
 const count = (g5 ? 12 : gate.minimum) - Number(short) +
   Number(gate.slot === 'integration-postgres-b-recovery' && scenario === 'extra-case');
 const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
+const required = [...(requiredCase ? [requiredCase] : []), ...(gate.requiredCases ?? [])];
 const cases = Array.from({ length: count }, (_, i) =>
-  '    ok ' + (i + 1) + ' - ' + (gate.requiredCases?.[i] ?? (i === 0 && requiredCase ? requiredCase : 'fixture case ' + i)));
+  '    ok ' + (i + 1) + ' - ' + (required[i] ?? 'fixture case ' + i));
 console.log(['TAP version 13', '# script ' + script, '# Subtest: ' + gate.title, ...cases, '    1..' + count,
   'ok 1 - ' + gate.title, '1..1', '# tests ' + (count + 1), '# fail 0', '# skipped 0', '# todo 0'].join('\\n'));
 `, { mode: 0o755 });

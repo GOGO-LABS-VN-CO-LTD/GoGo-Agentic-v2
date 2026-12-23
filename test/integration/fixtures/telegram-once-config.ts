@@ -79,6 +79,7 @@ function fixture(): TelegramOnceConfig {
     senderSessionId: 'verified-telegram-owner',
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
     resetOwner: address,
+    ...(process.env.V2_TELEGRAM_TEST_REPORT === '1' && { reportOwner: address }),
     authority: {
       reviewTelegramProduct: gogo,
       ...(process.env.V2_TELEGRAM_TEST_OMIT_VERIFIER !== '1' && {

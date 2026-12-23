@@ -372,6 +372,45 @@ export class OwnerReview {
     })) };
   }
 
+  // Issue #355: committed whole-plan tickets issued to this exact Telegram session, plus the ticket the
+  // binding pins (`reviewRef`, issued to the Owner's CLI session), with the open event that carries
+  // them. Each card is rendered from the persisted ticket; a stale ticket yields no card. Only a ticket
+  // bound to this Telegram session carries a keyboard: the pinned ticket's tokens decide only on the CLI.
+  async telegramCards(context: TenantContext, path: GoalPath, reviewRef: string, queued: ReadonlySet<string>) {
+    const telegram = context.telegram ?? deny('review_topic_mismatch');
+    await this.#requireOwner(context, path);
+    const rows = await this.broker.run(context, access, async sql => {
+      if (!await this.#matchesGoalOwner(sql, context, path)) return deny('goal_owner_required');
+      return (await sql.query(`SELECT r.body AS ticket, o.event_id, o.body AS event FROM v2.owner_reviews r
+        JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(r.scope_id,r.goal_id,r.sequence)
+        WHERE (r.scope_id,r.goal_id)=($1,$2) AND r.body#>'{plan,taskId}'='null'::jsonb
+          AND (r.body->'telegram'=$3::jsonb OR (r.review_id::text=$4 AND r.body->'telegram'='null'::jsonb))
+          AND (r.body->>'expiresAt')::timestamptz > clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM v2.owner_review_responses s WHERE (s.scope_id,s.goal_id,s.review_id)=(r.scope_id,r.goal_id,r.review_id))
+        ORDER BY r.sequence`, [...goalKey(path), JSON.stringify(telegram), reviewRef])).rows;
+    });
+    const cards: { eventId: string; card: Card; keyboard: boolean }[] = [];
+    for (const row of rows) {
+      // A row that does not parse as a ticket and its open event yields no card (fail closed, no send).
+      const ticket = ReviewTicket.safeParse(row.ticket).data;
+      const event = EventSchema.safeParse(row.event).data;
+      if (!ticket || !event) continue;
+      const keyboard = this.#ticketBound(context, ticket);
+      const pinned = ticket.reviewId === reviewRef && ticket.telegram === null
+        && sameSubject(ticket.owner, context.principal.subject) && ticket.membershipEpoch === context.scopeEpoch;
+      if (queued.has('plan_ready:' + event.eventId) || event.eventId !== row.event_id
+          || event.reference.evidenceId !== ticket.reviewId || !(keyboard || pinned)) continue;
+      try {
+        cards.push({ eventId: event.eventId, card: await this.#card(context, path, ticket, event.reference.digest), keyboard });
+      } catch (error) {
+        // A stale ticket, or one whose open event does not carry its digest, is not sent.
+        if (error instanceof Error && ['stale_owner_review', 'owner_review_binding_mismatch'].includes(error.message)) continue;
+        throw error;
+      }
+    }
+    return cards;
+  }
+
   async respond(context: TenantContext, path: GoalPath, reviewId: string, response: ReviewResponse, confirmation: ReviewConfirmation) {
     let ticket: ReviewTicket | undefined;
     let token: string;

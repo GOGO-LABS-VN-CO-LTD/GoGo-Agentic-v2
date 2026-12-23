@@ -67,8 +67,9 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
     await Promise.allSettled([...children].map(child => child.done));
   });
 
-  function launch({ pause = false, denyTopic = false, args = ['once'], environment = {} }: {
-    pause?: boolean; denyTopic?: boolean; args?: string[]; environment?: NodeJS.ProcessEnv;
+  // report: send the bound Owner's committed notifications (#355). hold keeps stdin open for a sendMessage reply.
+  function launch({ pause = false, denyTopic = false, report = false, hold = false, args = ['once'], environment = {} }: {
+    pause?: boolean; denyTopic?: boolean; report?: boolean; hold?: boolean; args?: string[]; environment?: NodeJS.ProcessEnv;
   } = {}) {
     const invocation = process.env.V2_TELEGRAM_PROCESS_TRACE === '1' ? randomUUID() : undefined;
     const started = performance.now();
@@ -82,7 +83,8 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
       env: { ...process.env, NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx', '--import=' + preload].filter(Boolean).join(' '),
         V2_TELEGRAM_TEST_DB: fixture.appUrl,
         V2_TELEGRAM_TEST_JOURNAL: fixture.directory, V2_TELEGRAM_TEST_JOURNAL_KEY: fixture.journalKey.toString('hex'),
-        V2_TELEGRAM_TEST_AFTER_COMMIT: pause ? 'pause' : '', V2_TELEGRAM_TEST_DENY_TOPIC: denyTopic ? '1' : '0', ...environment },
+        V2_TELEGRAM_TEST_AFTER_COMMIT: pause ? 'pause' : '', V2_TELEGRAM_TEST_DENY_TOPIC: denyTopic ? '1' : '0',
+        V2_TELEGRAM_TEST_REPORT: report ? '1' : '0', ...environment },
     });
     if (invocation) {
       let sampledNode: ReturnType<typeof nodeChild>;
@@ -150,7 +152,7 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
       },
       reply(value: unknown) {
         send.write(JSON.stringify(value) + '\n');
-        if (!pause) send.end();
+        if (!pause && !hold) send.end();
       },
     };
     const deadline = setTimeout(() => {
@@ -168,6 +170,7 @@ export function telegramOnceProcess(t: TestContext, fixture: { appUrl: string; d
 export async function telegramLongPollCase(t: TestContext, fixture: {
   admin: ConnectionPool; adminUrl: string; appUrl: string; directory: string; journalKey: Buffer;
   buttons: { kind: string; callbackData: string }[]; target: GoalPath; candidate: PlanVersion; owner: TenantContext;
+  reviews: OwnerReview; telegram: TenantContext; project(sequence: number): Promise<unknown>;
 }) {
   const { admin, target, candidate, owner } = fixture;
   const app = postgresPool(fixture.appUrl, 1, { connectionTimeoutMillis: 3_000 });
@@ -213,6 +216,36 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
     const authenticated = await resolveFixtureIdentity(app, context, journal);
     return fixtureBroker(app, journal).run(authenticated, { purpose: 'owner-review', action: 'read' },
       sql => sql.query(statement, [address.botId]));
+  }
+
+  // Issue #355: the Topic outbox, read by an admin connection independent of the sender.
+  async function outbox() {
+    return (await withConnection(admin, sql => sql.query(`SELECT sequence::int,binding_id,chat_id,topic_id,event_id,kind,state,
+      message_id::int FROM v2.telegram_outbox WHERE (scope_id,goal_id)=($1,$2) ORDER BY sequence`,
+    [scopeKey(target.scope), target.goalId]))).rows;
+  }
+
+  // The card is the persisted ticket of the committed open event: only its approve/reject/request_changes buttons.
+  async function expectCard(child: ReturnType<typeof launch>, eventId: string) {
+    const { rows: [row] } = await withConnection(admin, sql => sql.query(`SELECT r.body FROM v2.owner_reviews r
+      JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(r.scope_id,r.goal_id,r.sequence)
+      WHERE (o.scope_id,o.goal_id,o.event_id)=($1,$2,$3)`, [scopeKey(target.scope), target.goalId, eventId]));
+    const ticket = row?.body as { reviewId: string; telegram: unknown; buttons: { kind: string; token: string }[] };
+    assert.deepEqual(ticket.telegram, address);
+    const labels: Record<string, string> = { approve: 'Approve', reject: 'Reject', request_changes: 'Request changes' };
+    const keyboard = ['approve', 'reject', 'request_changes'].flatMap(kind => ticket.buttons.filter(button => button.kind === kind)
+      .map(button => ({ text: labels[kind], callback_data: ticket.reviewId + '.' + button.token })));
+    assert.equal(keyboard.length, 3);
+    assert.ok(ticket.buttons.some(button => !(button.kind in labels)), 'the ticket also carries a button the card omits');
+    const { kind, request } = await child.read();
+    assert.equal(kind, 'request');
+    const { method, body } = request as { method: string; body: { text: string } };
+    assert.equal(method, 'sendMessage');
+    assert.deepEqual(body, { chat_id: address.chatId, message_thread_id: Number(address.topicId), text: body.text,
+      reply_markup: { inline_keyboard: [keyboard] } });
+    assert.ok(body.text.startsWith('Plan ready for review\n') && body.text.includes('\nReview: ' + ticket.reviewId + '\n'));
+    transcript.push({ method, body: { reviewId: ticket.reviewId } });
+    return ticket.reviewId;
   }
 
   async function waitForPollLockRelease() {
@@ -340,12 +373,23 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   assert.equal((await retry.done).signal, 'SIGKILL');
   await waitForPollLockRelease();
 
-  const replay = launch();
+  // Issue #355: the process died after the review committed and before any card left. The restarted
+  // poller relays the committed receipt into one outbox row and sends it to the pinned Topic.
+  assert.deepEqual(await outbox(), []);
+  const replay = launch({ report: true, hold: true });
   await request(replay, 102);
   replay.reply(success(ownerUpdate));
+  await expectCard(replay, eventId);
+  assert.deepEqual(await outbox(), [{ sequence: 1, binding_id: 'topic-301', chat_id: address.chatId, topic_id: address.topicId,
+    event_id: eventId, kind: 'plan_ready', state: 'sending', message_id: null }]);
+  replay.reply({ status: 200, body: { ok: true, result: { message_id: 555 } } });
+  replay.closeInput();
   assert.deepEqual(await replay.read(), { status: 'completed', offset: 102,
     dispositions: [{ updateId: 101, disposition: 'command', eventId }] });
   assert.equal((await replay.done).code, 0);
+  const delivered = [{ sequence: 1, binding_id: 'topic-301', chat_id: address.chatId, topic_id: address.topicId,
+    event_id: eventId, kind: 'plan_ready', state: 'sent', message_id: 555 }];
+  assert.deepEqual(await outbox(), delivered);
   const confirmed = await readback();
   assert.deepEqual(confirmed, { ...committed, poll: { ...committed.poll, epoch: 5, confirmed_offset: 102 } });
   await waitForPollLockRelease();
@@ -447,6 +491,69 @@ export async function telegramLongPollCase(t: TestContext, fixture: {
   resumed.reply(success());
   assert.deepEqual(await resumed.read(), { status: 'completed', offset: 91, dispositions: [] });
   assert.equal((await resumed.done).code, 0);
+  await waitForPollLockRelease();
+
+  // Issue #355: runs that must send nothing. The delivered card is never sent or queued again.
+  async function quiet(label: string, blocked?: { state: string; sequence: number }) {
+    const child = launch({ report: true });
+    await request(child, 91);
+    child.reply(success());
+    assert.deepEqual(await child.read(), { status: 'completed', offset: 91, dispositions: [], ...(blocked && { outbox: { blocked } }) },
+      label);
+    assert.equal((await child.done).code, 0, label);
+    assert.equal(child.messages.filter(message => message.kind === 'request').length, 1, label);
+    await waitForPollLockRelease();
+  }
+
+  // Open a whole-plan ticket (by default for the bound Telegram session) as outbox event `sequence`, then project it.
+  async function openCard(sequence: number, context = fixture.telegram) {
+    const card = await fixture.reviews.open(context, target);
+    await fixture.project(sequence);
+    const { rows: [opened] } = await withConnection(admin, sql => sql.query(`SELECT o.event_id FROM v2.owner_reviews r
+      JOIN v2.outbox o ON (o.scope_id,o.goal_id,o.sequence)=(r.scope_id,r.goal_id,r.sequence)
+      WHERE (r.scope_id,r.goal_id,r.review_id)=($1,$2,$3)`, [scopeKey(target.scope), target.goalId, card.reviewId]));
+    return { eventId: opened?.event_id as string, reviewId: card.reviewId };
+  }
+  await fixture.project(4);
+  const { eventId: second } = await openCard(5);
+
+  // A retired route sends nothing and queues nothing for the new card.
+  await withConnection(admin, sql => sql.query("UPDATE v2.telegram_bindings SET active=false WHERE binding_id='topic-301'"));
+  await quiet('inactive binding');
+  assert.deepEqual(await outbox(), delivered);
+  await withConnection(admin, sql => sql.query("UPDATE v2.telegram_bindings SET active=true WHERE binding_id='topic-301'"));
+
+  // The request leaves, then the reply is lost with the process.
+  const lost = launch({ report: true, hold: true });
+  await request(lost, 91);
+  lost.reply(success());
+  await expectCard(lost, second);
+  const unsent = { binding_id: 'topic-301', chat_id: address.chatId, topic_id: address.topicId, kind: 'plan_ready', message_id: null };
+  assert.deepEqual(await outbox(), [...delivered, { ...unsent, sequence: 2, event_id: second, state: 'sending' }]);
+  lost.kill();
+  assert.equal((await lost.done).signal, 'SIGKILL');
+  await waitForPollLockRelease();
+  // Only the sender holding the attempt id start returned may finish a claim: another Owner session
+  // of the same scope and bot cannot release the dispatched row for a second send.
+  const { rows: [foreign] } = await asApp(`SELECT $1::text IS NOT NULL AND v2.finish_telegram_outbox_send('topic-301','${
+    scopeKey(target.scope)}','${target.goalId}',2,'released',NULL,gen_random_uuid()) AS finished`);
+  assert.equal(foreign?.finished, false);
+  assert.deepEqual(await outbox(), [...delivered, { ...unsent, sequence: 2, event_id: second, state: 'sending' }]);
+
+  // The binding pins a ticket issued to the Owner's CLI session (the Mac mini shape): it is queued as
+  // a text card with no keyboard, since its tokens cannot decide over Telegram.
+  const pinned = await openCard(6, owner);
+  await withConnection(admin, sql => sql.query("UPDATE v2.telegram_bindings SET review_ref=$1 WHERE binding_id='topic-301'",
+    [pinned.reviewId]));
+  // After restart the unconfirmed row is delivery_unknown: no blind retry, no later row overtakes it,
+  // and the run reports the row that blocks it.
+  await quiet('lost reply', { state: 'delivery_unknown', sequence: 2 });
+  assert.deepEqual(await outbox(), [...delivered, { ...unsent, sequence: 2, event_id: second, state: 'delivery_unknown' },
+    { ...unsent, sequence: 3, event_id: pinned.eventId, state: 'pending' }]);
+  const { rows: [text] } = await withConnection(admin, sql => sql.query(`SELECT payload ? 'reply_markup' AS keyboard,
+    payload->>'text' LIKE '%' || $3 || '%' AS names_review FROM v2.telegram_outbox WHERE (scope_id,goal_id,sequence)=($1,$2,3)`,
+  [scopeKey(target.scope), target.goalId, pinned.reviewId]));
+  assert.deepEqual(text, { keyboard: false, names_review: true });
   t.diagnostic(JSON.stringify({ requests: transcript, failed, committed, confirmed, unresolved }));
 }
 

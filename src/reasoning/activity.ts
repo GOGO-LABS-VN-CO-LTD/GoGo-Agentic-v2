@@ -519,6 +519,16 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
   return Object.assign(run, { prepare, cancelWaiter, relayNotices });
 }
 
+// Keep local authorization on its own cadence while a Temporal query is outstanding.
+function pilotMonitor(signal: AbortSignal, check: () => Promise<unknown>, stop: (error: unknown) => void) {
+  let checking = false;
+  return setInterval(() => {
+    if (checking || signal.aborted) return;
+    checking = true;
+    void check().catch(stop).finally(() => { checking = false; });
+  }, 250);
+}
+
 // The API call starts only after the fresh-goal effect and its reservation commit.
 export async function runPilotPlannerActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotPlanner>[0],
   api: ApiTurn, prompt: string, checkStart?: (signal: AbortSignal) => Promise<void>) {
@@ -529,24 +539,27 @@ export async function runPilotPlannerActivity(input: Parameters<typeof import('.
   if (remaining <= 0) return deny('pilot_planning_deadline');
   const stopped = new AbortController();
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
-  await checkStart?.(signal);
-  await lease.checkLease(signal, true);
-  signal.throwIfAborted();
-  let checking = false;
-  const monitor = setInterval(() => {
-    if (checking || signal.aborted) return;
-    checking = true;
-    void Promise.resolve(checkStart?.(signal)).then(() => lease.checkLease(signal))
-      .catch(error => stopped.abort(error)).finally(() => { checking = false; });
-  }, 250);
-  try { return { invocation: lease.invocation, result: await api('synthesis', prompt, signal) }; }
-  finally { clearInterval(monitor); }
+  const local = pilotMonitor(signal, async () => {
+    await checkStart?.(signal);
+    await lease.checkLeaseState(signal);
+  }, error => stopped.abort(error));
+  try {
+    await checkStart?.(signal);
+    await lease.checkLease(signal, true);
+    signal.throwIfAborted();
+    const monitor = pilotMonitor(signal, () => lease.checkLeaseWorkflow(signal), error => stopped.abort(error));
+    try { return { invocation: lease.invocation, result: await api('synthesis', prompt, signal) }; }
+    finally { clearInterval(monitor); }
+  } finally {
+    clearInterval(local);
+    stopped.abort();
+  }
 }
 
 export async function runPilotCriticActivity(input: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[0],
   binding: Parameters<typeof import('../persistence/effects.ts').startPilotCritic>[1], launch: PreparedLaunch,
   checkStart: (signal: AbortSignal, dispatch: boolean) => Promise<void>) {
-  const { startPilotCritic } = await import('../persistence/effects.ts');
+  const { startPilotCritic, PilotFenceIndeterminate } = await import('../persistence/effects.ts');
   const lease = await startPilotCritic(input, binding).catch(async (error: unknown) => {
     await launch.cleanup().catch(() => false);
     throw error;
@@ -556,28 +569,35 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
   const signal = AbortSignal.any([input.signal, stopped.signal, AbortSignal.timeout(remaining)]);
   let startFenceDenied = false;
   let dispatchAttempted = false;
+  const recordDenial = (error: unknown, lifetime: AbortSignal) => {
+    const expired = error instanceof Error && error.message === 'pilot_planning_deadline';
+    if (!expired && !(error instanceof PilotFenceIndeterminate) && !lifetime.aborted) startFenceDenied = true;
+  };
   const checkLease = async (signal: AbortSignal, dispatch = false) => {
     signal.throwIfAborted();
     if (performance.now() >= lease.deadline) return deny('pilot_planning_deadline');
     try {
       await checkStart(signal, dispatch);
       await lease.checkLease(signal, dispatch, () => { dispatchAttempted = true; });
-    }
-    catch (error) {
-      startFenceDenied = true;
+    } catch (error) {
+      recordDenial(error, signal);
       throw error;
     }
     signal.throwIfAborted();
   };
-  let checking = false;
-  const monitor = setInterval(() => {
-    if (checking || signal.aborted) return;
-    checking = true;
-    void checkLease(signal).catch(error => stopped.abort(error)).finally(() => { checking = false; });
-  }, 250);
+  const stop = (error: unknown) => {
+    recordDenial(error, signal);
+    stopped.abort(error);
+  };
+  const local = pilotMonitor(signal, async () => {
+    await checkStart(signal, false);
+    await lease.checkLeaseState(signal);
+  }, stop);
+  const monitor = pilotMonitor(signal, () => lease.checkLeaseWorkflow(signal), stop);
   try {
     await checkLease(signal);
-    const response = await launch.start({ ...lease, checkLease: signal => checkLease(signal),
+    const { attemptId, leaseId, leaseEpoch } = lease;
+    const response = await launch.start({ attemptId, leaseId, leaseEpoch, checkLease: signal => checkLease(signal),
       beforeDispatch: async signal => {
         // A lost reply from the dispatch fence is ambiguous, even if cleanup succeeds.
         await checkLease(signal, true);
@@ -600,5 +620,7 @@ export async function runPilotCriticActivity(input: Parameters<typeof import('..
     return { lease, observation, stopped: clean, error: reason };
   } finally {
     clearInterval(monitor);
+    clearInterval(local);
+    stopped.abort();
   }
 }

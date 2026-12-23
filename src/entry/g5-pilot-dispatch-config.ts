@@ -16,6 +16,7 @@ import type { PilotEnvelope } from './g5-pilot-planning.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { ConnectionBroker, ConnectionPool } from '../persistence/postgres.ts';
 import type { CritiqueAuthority, CritiqueDispatch } from '../planning/critique.ts';
+import type { PilotWorkflowFence } from '../temporal/ingress.ts';
 import type { OwnerNoticeReceiver } from '../temporal/worker.ts';
 import type { G5Manifest, G5WorkerClaims } from './g5-attempt-contracts.ts';
 
@@ -24,7 +25,8 @@ export type PilotPlanRequest = {
   envelope: PilotEnvelope;
   revision: number;
   signal: AbortSignal;
-  workflowFence: (goal: string, lineage: string, sequence: number, token: string) => Promise<boolean>;
+  workflowFence: PilotWorkflowFence;
+  projectionDeadline?: number;
   successor?: PlanVersion;
 };
 export type PilotBrief = Readonly<{ runId: string; content: string; baseSha: string; repositoryId: string;

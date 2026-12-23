@@ -122,6 +122,9 @@ const caseLabels = {
     '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
     '#497 Owner releases a stopped claim after caller grant expiry',
     '#499 Owner releases pre-publish denials with zero publication effects',
+    '#538 G5 resumes the same run after pre-publish denial',
+    '#545 G5 reissues expired caller grants without a deployment transition',
+    '#544 G5 resumes a pre-#503 denial with Owner proof',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',
@@ -134,6 +137,12 @@ const caseLabels = {
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
+    '#352 Telegram host lease and conflict stop',
+    '#352 Telegram host gate fences dispatch and reply',
+    '#352 Telegram host release pin, bot custody and log redaction',
+    '#354 feedback records both note types',
+    '#354 feedback replay and rollback are atomic',
+    '#354 feedback rejects stale and unbound reviews',
   ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
@@ -169,7 +178,7 @@ const fileLabels = {
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
-  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts', 'temporal-pilot-planner.test.ts',

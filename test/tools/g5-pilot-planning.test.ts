@@ -13,6 +13,7 @@ import { pilotPlanningServices } from '../../src/entry/g5-pilot-dispatch-config.
 import type { PilotPlanningHost } from '../../src/entry/g5-pilot-dispatch-config.ts';
 import { composePilotPlanning, createPilotPlanning, parsePilotDraft, pilotBriefEvidence, readPilotOpenRouterKey,
   requirePilotCandidate } from '../../src/entry/g5-pilot-planning.ts';
+import { workflowKey } from '../../src/persistence/commands.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { launcherTool, pilotBudgetDigest } from '../../src/reasoning/routes.ts';
@@ -230,7 +231,7 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
     } else if (statement.includes('FROM v2.pilot_planning_envelopes')) rows = [envelopeRow];
     else if (statement.includes('FROM v2.goal_heads')) rows = [{
       revision: plan.revision, sequence: plan.revision, scope_epoch: plan.scopeEpoch, plan_id: planId, admission_open: false,
-      workflow_phase: 'intake', workflow_sequence: plan.revision, workflow_key: hash,
+      workflow_phase: 'intake', workflow_sequence: plan.revision, workflow_key: workflowKey('dev', plan.path),
       workflow_lineage: '11111111-1111-4111-8111-111111111111', workflow_token: hash,
     }];
     else if (statement.includes('FROM v2.outbox')) rows = [{ deadline: new Date(Date.now() + 60_000) }];
@@ -264,10 +265,20 @@ void test('#380 planner passes the predecessor envelope through launcher recheck
   issued = true;
   const launch = () => planning.planCandidate(context, {
     envelope: { plan: { ...plan, ...digests }, task, checks: plan.planning.checks, installationId: 'fixture-install' },
-    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve(true),
+    revision: plan.revision, signal: t.signal, workflowFence: () => Promise.resolve('match'),
   });
   await assert.rejects(launch(), /pilot_planner/u);
   assert.deepEqual(reserved, [successor.window_id]);
+  await t.test('M-2 validateCandidate retries silence before denying a moved fence', async () => {
+    const candidate = { ...plan, ...digests, tasks: [task] };
+    let queries = 0;
+    await assert.rejects(planning.validateCandidate(context, {
+      envelope: { plan: candidate, task, checks: plan.planning.checks, installationId: plan.planning.repositories[0]!.installationId },
+      revision: plan.revision, signal: t.signal, projectionDeadline: performance.now() + 1000,
+      workflowFence: () => Promise.resolve(++queries === 1 ? 'indeterminate' : 'moved'),
+    }, { plan: candidate, canonicalBytes: planBytes(candidate), digest: planDigest(candidate) }), /pilot_planning_fence/u);
+    assert.equal(queries, 2);
+  });
   successorManifest.secretRef = '/fixtures/rotated';
   const denied = await launch().catch((error: unknown) => error);
   assert.deepEqual(reserved, [successor.window_id]);

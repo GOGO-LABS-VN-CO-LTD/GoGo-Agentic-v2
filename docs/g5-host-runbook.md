@@ -479,6 +479,24 @@ thiếu bằng giá trị release. Lấy `APPROVED_G5_WORKLOAD_IMAGE` và
 `APPROVED_G5_EGRESS_IMAGE` từ hồ sơ release đã duyệt để đối chiếu với cấu hình
 runtime. Giữ nội dung secret ngoài argv.
 
+Khi cài executor lần đầu, chạy một lần dưới `gogo-exec` từ checkout đã duyệt
+để tạo state riêng và ghi bằng chứng `publish.sqlite` chưa từng được tạo.
+Lệnh yêu cầu thư mục state mới hoàn toàn và trả lỗi nếu thư mục đã tồn tại.
+
+```sh
+umask 077
+S="$HOME/.local/state/gogo/g5"
+mkdir -p -m 700 "$(dirname "$S")"
+node --import tsx --input-type=module -e \
+  'import { provisionPublishState } from "./src/execution/internal/publish-ledger-lifecycle.ts"; provisionPublishState(process.argv[1]);' "$S"
+```
+
+Dùng state hiện hữu khi retry hoặc restart. Nếu state đã từng tồn tại nhưng
+bị mất hoặc thiếu bản ghi vòng đời, dừng stopped handoff và chuyển Owner
+đối soát. State cũ có thể tiếp tục xử lý các attempt thông thường. Để bật stopped handoff cho
+các attempt mới, quiesce state cũ, giữ nguyên ledger và inventory để đối
+soát, rồi provision state riêng mới sau khi Owner xác nhận cutover.
+
 ```sh
 set -eu
 umask 077
@@ -488,6 +506,7 @@ case "$(pwd -P)/" in "$HOME/work/"*) exit 1;; esac
 unset DOCKER_HOST DOCKER_CONTEXT NODE_OPTIONS
 C="$HOME/.config/gogo"
 S="$HOME/.local/state/gogo/g5"
+test -d "$S"
 mkdir -p -m 700 "$S/inventory" "$S/artifacts" "$S/credentials" "$S/evidence"
 export G5_DOCKER_BINARY="$(command -v docker)" G5_COLIMA_BINARY="$(command -v colima)"
 export G5_DOCKER_SOCKET="unix://$HOME/.colima/g5/docker.sock"
@@ -616,9 +635,21 @@ receipt trước khi mở pilot gate.
 ### Bàn giao stopped claim sau denial
 
 Khi attempt trả `blocked/execution_failed`, `blocked/publish_diff_denied` hoặc
-`denied/workspace_path_denied`, quiesce inventory và ledger writer rồi chạy
-dưới `gogo-exec` với manifest và request đã nhận trong bước handover.
-Hai denial trước publish cần SQLite ledger gốc, đọc theo đúng publication key.
+`denied/workspace_path_denied`, dừng launch và chờ mọi inventory writer và
+ledger writer thoát. Giữ trạng thái quiesce đến khi hoàn tất bàn giao và
+Owner release. Chạy dưới `gogo-exec` với manifest và request nhận trong bước
+handover. Với hai denial trước publish, snapshot chỉ chấp nhận state riêng
+mode 0700 có bản ghi vòng đời hợp lệ và khớp identity đã lưu trong inventory
+trước khi launch attempt. Inventory cũ thiếu identity này không cấp được
+publication proof. Ledger có thể vắng nếu bản ghi còn
+xác nhận chưa từng tạo. Khi ledger đã tạo, snapshot đọc ledger gốc mode
+0600 theo đúng publication key.
+
+Dừng ở `BLOCKED release_stopped_publication` khi custody thiếu hoặc mơ hồ,
+gồm state cũ, ledger bị xóa, di chuyển hoặc thay thế, symlink, sai owner hay
+mode, có dấu hiệu chuẩn bị publish hoặc conflict, hoặc writer gián đoạn
+trong lúc mở ledger lần đầu. Giữ claim và chuyển Owner đối soát state gốc.
+Giữ nguyên bản ghi vòng đời và lock còn sót để điều tra.
 
 ```sh
 node --import tsx tools/g5-stopped-snapshot.ts \
@@ -744,6 +775,43 @@ gh api --paginate --slurp "repos/$REPO/pulls/$PR/files" >"$E/pr-files.json"
 jq -e '[.[][] | .filename] == ["g5-proof.txt"] and all(.[][]; .previous_filename == null)' "$E/pr-files.json"
 ```
 
+### Resume claim bị từ chối trước #503
+
+Chỉ dùng `resume-claim --legacy-proof` khi có chứng từ triển khai gốc lúc claim
+của predecessor trên `ff4a29b52622e20a7dbb7e8d9e02270abd495824`. Operator giữ
+nguyên bytes JSON của chứng từ trong `custody.directory/legacy-deployment-<full-attempt-id>.json`
+với mode `0600`. Chứng từ phải chứa `releaseSha`, `environmentId`, `policyDigest`,
+`attemptId` và `requestDigest`. Pin SHA-256 của bytes gốc vào `legacyDeploymentReceiptDigest`
+trong config Control đã xác minh độc lập. Owner ký `deploymentDigest` bằng cùng digest.
+Nếu mất chứng từ gốc hoặc pin độc lập, giữ claim ở `reconcile_required`.
+
+Trước khi gọi `resume-claim --legacy-proof`, dưới UID `gogo-runtime`, lưu
+SHA-256 của file truyền qua `--legacy-proof` làm `PROOF_SHA256`. Sau khi lệnh
+trả `status: resumed` và `admitted: true`,
+Control đọc `v2.g5_publish_absences.observation_digest` theo đúng scope, Goal,
+plan, task và predecessor request ID của succession đã admit. Dùng giá trị đó
+làm `OBSERVATION`. Dưới UID `gogo-runtime`, lấy file Control đã persist tại
+`dirname(dispatch.attempt.ledgerPath)/.legacy-publish-absence-<OBSERVATION>.json`
+trong `receipt-<RUN>`. Đối chiếu kết quả `shasum -a 256 "$CONTROL_PROOF_FILE"`
+với `PROOF_SHA256` đã lưu. Chuyển digest và observation qua handoff đã xác
+minh. Chuyển nguyên bytes sang file handoff riêng mode 0600 mà `gogo-exec` đọc
+được.
+
+Trước khi chạy successor, vào checkout đã duyệt dưới `gogo-exec` (UID 502),
+đặt `G5_LEDGER_PATH` tới `publish.sqlite` trong executor state dir ở mục 5,
+rồi chạy:
+
+```sh
+npm run execution:start -- install-legacy-proof "$OBSERVATION" "$PROOF_SHA256" < "$LEGACY_PROOF_HANDOFF"
+```
+
+Verb đọc bytes từ stdin, kiểm chữ ký và digest, rồi tạo file
+`dirname(G5_LEDGER_PATH)/.legacy-publish-absence-<OBSERVATION>.json` mode 0600
+dưới UID executor. Lệnh chỉ trả `installed` sau khi đối chiếu bytes tại đích.
+Chạy lại với cùng bytes được phép. File đích khác bytes cần operator điều tra
+trước khi chạy successor. Khi publish, executor đối chiếu bytes với observation
+trong PostgreSQL. Control giữ bản đã persist để đối chiếu snapshot gốc.
+
 ### Nâng cấp 0055 → 0056
 
 Operator dừng nhận claim mới trước cutover. **Hoãn 0056 khi còn attempt dở.**
@@ -810,6 +878,31 @@ Nếu RUN đã cài custody TO từ receipt hai grant, lấy `goal.create` gốc
 hai successor `control/read` trong receipt cũ. Điền `priorReceiptDigest` bằng
 SHA-256 của canonical JSON toàn bộ receipt cũ. Cả ba predecessor phải đã hết
 hạn tự nhiên. Proof hai grant cũ vẫn dùng được để đọc lại receipt đã commit.
+
+Với RUN giữ nguyên deployment, lưu decision ID nếu `renew` hoặc
+`resume-checkpoint` trả `grant_invalid_or_expired`. Áp dụng migration 0095
+rồi dùng claims có
+`mode: "same-deployment"` và `sourceCustodyDigest` bằng digest đầy đủ của
+custody nguồn đã được Owner duyệt độc lập. Bỏ trường `transitionReceiptId`.
+Trên runtime host, nạp `G5_APPROVED_CUSTODY_PLAN` và
+`G5_APPROVED_CUSTODY_DIGEST` từ pin nguồn đã duyệt trước khi gửi proof.
+Nếu thiếu pin độc lập, dừng tại B5. Cả ba grant body phải khớp PostgreSQL,
+approval và cả ba expiry phải có trước hoặc bằng `issuedAt` đã ký, và DB
+phải xác nhận environment chưa từng có transition receipt. Điều này vẫn áp
+dụng nếu deployment từng rời policy hiện tại rồi quay lại. Ký đủ environment,
+policy, Owner subject/epoch, plan path, RUN và logical RUN, workflow lineage,
+generation, plan digest, approval ID, ba predecessor ref, nonce và cửa sổ
+`issuedAt`–`expiresAt` tối đa 15 phút.
+
+Khi cấp tiếp từ ba successor, dùng plan TO đã pin làm custody nguồn, chờ cả
+ba grant hết hạn, rồi cung cấp `priorReceiptDigest` và file receipt trước.
+Dùng proof đã gửi và custody nguồn tương ứng khi đọc lại receipt qua replay.
+Successor của một receipt không bao giờ được dùng như grant gốc, ở cả hai
+mode. Proof thiếu `priorReceiptDigest` bị chặn với
+`caller_reissue_prior_receipt`, kể cả sau khi deployment đã chuyển policy.
+Sau install, kiểm `resume-checkpoint` trên cùng RUN. Root renewal vẫn cần
+proof `renew` riêng. Trạng thái pre-publish denial vẫn cần bằng chứng
+successor riêng của D1 trước khi resume live.
 
 Owner ký draft bằng `g5-owner-sign.ts reissue-caller-grants`. Trên runtime
 host, ghi receipt mới vào file riêng tư, rồi dùng plan nguồn đã pin để
@@ -1045,6 +1138,8 @@ Với deployment đang ở 0056, hoàn tất [gate 0056 → 0057](#nâng-cấp-0
 trước khi chạy `commission` có 0057 trong migration registry.
 `commission` kiểm role graph và migration history, chạy default migration registry rồi bind deployment và hai identity bằng login provision. Recovery chỉ confirm khi đã nhận committed receipt và đọc lại gate còn đóng ở bước stage. Retry cùng input đọc lại cùng binding, custody và head. Khi log và witness thiếu một phần hoặc pin lệch, giữ cả evidence hiện có và kiểm tra với custodian.
 
+Telegram review feedback dùng migration [0096_telegram_review_feedback.sql](../migrations/0096_telegram_review_feedback.sql) trong default registry của `commission`.
+
 File `production.yaml` chứa credential của hai datastore. Chạy
 `deploy/g5/host/g5-host.sh start-temporal` theo
 [checklist §3](g5-mac-mini-checklist.md#3-preflight-commission-temporal-doctor).
@@ -1068,3 +1163,63 @@ Output thành công chứa deployment, hai subject, signed head, số receipt th
 Khi dừng, quiesce worker rồi stop Temporal frontend và PostgreSQL. Giữ PGDATA của cả ba database, rendered config, denial log, witness và HMAC key. Khi resume, dùng cùng release pin, chạy lại schema script và `doctor`. Nghiệm thu host thật thuộc Owner.
 
 Suite PostgreSQL + pgvector của `integration-postgres-a` (`npm run test:it:a`) giữ timeout 15 phút. Suite G5 cancellation và publication chạy ở `integration-postgres-b` (`npm run test:it:b`). Khi Fable kiểm tra lần tăng từ 7 lên 15 phút, lượt đỏ vẫn tiếp tục qua các bước restore và job của head `9279cc6` hoàn tất sau 5 phút 4 giây.
+
+## Telegram host poll và handback V1
+
+TG4 dùng bot V1 từ ref `telegram/bots/agent-manager/token` và binding của
+run do `g5-pilot bind-telegram` trả về. Lưu receipt cùng release đã duyệt.
+Trước khi bật TG4, chạy `commission` và `doctor` theo mục 7 với release này.
+Migration registry gồm `0093_g5_owner_recovery.sql` và kết thúc ở migration
+mới nhất trong registry của release đã cài. Bootstrap đối chiếu lịch sử qua registry
+của release. TG4 dùng schema hiện có.
+Sau khi build, cài release vào đường dẫn vật lý dưới `/opt/gogo/releases`.
+Root sở hữu release, Node binary và các thư mục cha. Chỉ root được ghi các
+đường dẫn đó. Giữ release bất biến khi service chạy. Plist mẫu chạy dưới
+`gogo-runtime` và chỉ khởi động khi Owner chủ động bật.
+
+Đặt cấu hình JSON root-owned, mode `0644`, tại đường dẫn vật lý
+`/private/etc/gogo/telegram/config.json`. Tạo thư mục cha với mode `0755`.
+Launcher yêu cầu đường dẫn vật lý vì `/etc` trên macOS là symlink.
+Dùng các trường sau.
+
+| Trường | Nguồn |
+|---|---|
+| `preloadSha256` | SHA-256 của `dist/production/src/entry/g5-telegram-preload.js` từ release đã duyệt |
+| `environmentId`, `rolePolicy`, `scope`, `runId` | Cấu hình pilot dùng profile `telegram-v3` và cùng run đã bind |
+| `bot` | `botId` và `username` đã duyệt, `tokenRef` là `/gogo-agentic/telegram/bots/agent-manager/token` |
+| `route`, `reviewRef`, `grants` | `route` gồm `chatId`, `topicId`, `userId` từ ACL và topic của binding. `reviewRef` và hai grant ref `read`, `question` lấy từ receipt. Mỗi grant ref gồm `grantId`, `revision`, `revokeEpoch`. |
+| `senderSessionId` | ID session ổn định cho binding Telegram của run |
+| `gateFile`, `credentialRoot`, `forbiddenRoots` | Gate riêng ở đường dẫn vật lý. Credential root riêng trên host. Liệt kê các worktree, VM share và đường dẫn backup trong `forbiddenRoots`. |
+| `appDsnFile`, `journal` | DSN loopback của `g5_exec_app`, cùng `directory`, `witness`, `keyFile` của denial journal đã commission |
+
+Khởi tạo gate `closed`. Gate file root-owned, mode `0644`, cha mode
+`0755`, và gogo-runtime chỉ có quyền đọc. Đặt token tại
+`${credentialRoot}/gogo-agentic/telegram/bots/agent-manager/token`.
+Token, app DSN và journal key thuộc gogo-runtime, file mode `0600` trong
+thư mục cha mode `0700`. Token đi qua stdin theo quy trình custody V1.
+Giữ token ngoài biến môi trường, argv, VM share và backup. Runtime chỉ
+dùng app DSN. Provision dùng quy trình CLI riêng.
+
+1. Kiểm custody trên cả hai VM/share và backup bằng marker giả trước khi
+   cài token. Xác minh webhook trống và V1 đã dừng poll bot agent-manager.
+   Đối chiếu bot ID, username, group, topic và Owner ACL với binding active
+   của run. Chỉ mở gate trong cửa sổ Owner duyệt.
+2. Thay gate nguyên tử thành `open`. Chạy launcher với `once` để thực
+   hiện một lượt, hoặc cài plist mẫu thành LaunchDaemon root-owned và dùng
+   `launchctl kickstart system/vn.gogo.g5.telegram` sau khi bootstrap job.
+   Job chạy `service` để poll tuần tự. `getMe` phải khớp prefix token, bot ID
+   và username trước `getUpdates`.
+   `telegram_poll_busy` nghĩa là một process khác giữ lease bot. Service
+   thử lại tối đa ba lần, chờ lần lượt 1, 2 và 3 giây.
+3. `telegram_gate_closed` dừng service. `telegram_poll_conflict` (409),
+   `telegram_poll_unresolved`, `telegram_host_binding_lost` hoặc
+   `telegram_preload_pin` cũng dừng service. Plist giữ `KeepAlive` tắt.
+   Với poll còn `open`, đối soát request/cursor trước khi khôi phục.
+   Dùng đường `reset` có Owner authority và audit riêng. Launcher này
+   chỉ nhận `once` hoặc `service`.
+4. Handback V2 → V1 bắt đầu bằng thay gate nguyên tử thành `closed`.
+   Chờ process hiện hành thoát sau khi ghi nhận phản hồi đã biết và nhả lease.
+   Kiểm readback PG về poll state, cursor và disposition. Khi trạng thái
+   còn `open` hoặc `conflict`, Owner đối soát qua đường recovery trước
+   khi chuyển consumer. Dừng job launchd, xác minh V2 đã drain rồi mới
+   deactivate/rebind và bật lại V1. Lưu bằng chứng cả hai chiều handover.

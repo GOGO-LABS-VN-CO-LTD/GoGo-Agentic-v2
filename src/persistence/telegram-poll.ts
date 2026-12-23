@@ -24,7 +24,9 @@ export function telegramReviewCommandId(botId: string, updateId: number, generat
   return canonicalDigest({ source: 'telegram-review-replay', botId, updateId, ...(generation !== '0' && { generation }) });
 }
 
-export async function recordTelegramUpdate(sql: Sql, context: TenantContext, update: TelegramPollUpdate, event: Event) {
+type TelegramCommandReceipt = Pick<Event, 'path' | 'commandId' | 'eventId'>;
+
+export async function recordTelegramUpdate(sql: Sql, context: TenantContext, update: TelegramPollUpdate, event: TelegramCommandReceipt) {
   requireTransaction(sql);
   const { botId, generation, updateId } = update;
   if (context.telegram?.botId !== botId || event.commandId !== telegramReviewCommandId(botId, updateId, generation) || !update.binding) {
@@ -34,7 +36,8 @@ export async function recordTelegramUpdate(sql: Sql, context: TenantContext, upd
   return writeUpdate(sql, scopeKey(context.principal.scope), update, 'command', event);
 }
 
-async function writeUpdate(sql: Sql, scope: string, update: TelegramPollUpdate, disposition: 'command' | DiscardDisposition, event?: Event) {
+async function writeUpdate(sql: Sql, scope: string, update: TelegramPollUpdate, disposition: 'command' | DiscardDisposition,
+  event?: TelegramCommandReceipt) {
   const { botId, epoch, generation, updateId } = update;
   const advanced = await sql.query(`UPDATE v2.telegram_polls SET next_offset=$3
     WHERE bot_id=$1 AND epoch=$2 AND state='ready' AND next_offset <= $4 AND generation=$5`,

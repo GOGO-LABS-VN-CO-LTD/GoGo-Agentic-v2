@@ -33,6 +33,11 @@ const authorityCases = {
     '#415/A-02 Owner quarantine resolution requires trusted proof',
     '#415/A-05 abandon decision belongs to its Owner command',
   ],
+  c: [
+    '#354 feedback records both note types',
+    '#354 feedback replay and rollback are atomic',
+    '#354 feedback rejects stale and unbound reviews',
+  ],
 } as const;
 
 const slotACases = [
@@ -74,8 +79,11 @@ const reconciliationCases = [
 const diagnosticCase = '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries';
 const stoppedClaimReleaseCase = '#497 Owner releases a stopped claim after caller grant expiry';
 const prePublishReleaseCase = '#499 Owner releases pre-publish denials with zero publication effects';
+const d1RecoveryCase = '#538 G5 resumes the same run after pre-publish denial';
+const sameDeploymentCase = '#545 G5 reissues expired caller grants without a deployment transition';
+const legacyAbsenceCase = '#544 G5 resumes a pre-#503 denial with Owner proof';
 const recoveryCases = [
-  diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase,
+  diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase,
   ...authorityCases['b-recovery'],
   '#379 all three expired grants renew through SQL completion',
   '#379 Temporal authorization fence rejects renewal without writes',
@@ -86,12 +94,19 @@ const recoveryCases = [
   '#384 G5 prepare without delivery recovers one successor',
   '#384 G5 lost push acknowledgement runs only the pending pull',
 ];
+const telegramHostCases = [
+  '#352 Telegram host lease and conflict stop',
+  '#352 Telegram host gate fences dispatch and reply',
+  '#352 Telegram host release pin, bot custody and log redaction',
+];
 const slotCCases = [
+  ...telegramHostCases,
   '#365 production dispatch and planning: ready',
   '#365 production dispatch and planning: queued',
   '#365 production dispatch and planning: revoked',
   '#365 production dispatch and planning: fenced',
   '#372 G5 pilot launcher manifests bind each run to its G3 window',
+  ...authorityCases.c,
 ];
 const rootlessPublishPort = '#391 RootlessKit publishes PostgreSQL outside the client port range';
 
@@ -117,7 +132,7 @@ function listCases(script: string, admissionGuest = false) {
   return readCases(script.replace(/^V2_PG_IT=1 /, 'V2_PG_IT=0 '), admissionGuest);
 }
 
-void test('#480 CI matrix publishes the four PostgreSQL admission shards', () => {
+void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   const output = execFileSync(process.execPath, ['tools/ci-shards.ts'], {
     cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: '' },
   });
@@ -125,7 +140,7 @@ void test('#480 CI matrix publishes the four PostgreSQL admission shards', () =>
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 12], ['b-publication-reconcile', 9], ['b-recovery', 13], ['c', 5]] as const;
+  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 12], ['b-publication-reconcile', 9], ['b-recovery', 16], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
@@ -159,11 +174,13 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const slotA = listCases(aEntry).filter(({ depth }) => depth === 0).map(({ name }) => name);
   const trusted = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
 
+  const observedG5Cases = new Set<string>();
+
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 12, publicationCases],
     ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 9, reconciliationCases],
-    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 13, recoveryCases],
-    ['c', c, 'PostgreSQL G5 ordered pilot admission', 5, slotCCases],
+    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 16, recoveryCases],
+    ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
   ] as const) {
     const slot = `integration-postgres-${suffix.replaceAll(':', '-')}`;
     const observed = trusted.roster.find(gate => gate.slot === slot);
@@ -179,8 +196,14 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     const names = cases.filter(({ depth }) => depth === 4).map(({ name }) => name);
     assert.equal(names.length, minimum);
     assert.deepEqual(names.sort(), [...expected].sort());
+    for (const name of names) {
+      assert.equal(observedG5Cases.has(name), false, name);
+      observedG5Cases.add(name);
+    }
   }
 
+  assert.equal(observedG5Cases.size, 48);
+  assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
 
@@ -189,8 +212,8 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase),
-      ...recoveryCases.filter(name => ![diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase].includes(name))].sort());
+    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase), ...recoveryCases.filter(name =>
+      ![diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase].includes(name))].sort());
   const files = [aEntry, a, publication, reconcile, recovery, c].map(script => script.split(' ').at(-1));
   const args = a.split(' ').slice(0, -1);
   assert.equal(scripts['test:it'], [...args, ...files].join(' '));
@@ -263,12 +286,46 @@ void test('PostgreSQL A entry owns the twelve original direct cases through #383
 
 void test('Trusted admission requires every authority case in exactly one PostgreSQL slot', () => {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
+  // The publication slots share one registrar. Scan it once for duplicate
+  // declarations and use the TAP assertions above to check slot ownership.
+  const sources = new Map<string, string>();
+  for (const shard of integrationShards.filter(shard => shard.kind === 'postgres')) {
+    const file = scripts[shard.script]?.split(' ').at(-1);
+    assert.ok(file);
+    const entry = new URL(file, root);
+    const source = readFileSync(entry, 'utf8');
+    sources.set(entry.href, source);
+    const registrar = source.match(/import \{ register(?:Publication|Recovery)Cases \} from '(\.\/[^']+)'/u)?.[1];
+    if (registrar) {
+      const url = new URL(registrar, entry);
+      sources.set(url.href, readFileSync(url, 'utf8'));
+    }
+  }
+  const registrations = [...sources.values()].flatMap(source =>
+    [...source.matchAll(/await t\.test\('(#(?:(?:350|415|441|443|450|454)\/|354 feedback )[^']+)'/g)]
+      .map(([, label]) => label));
+  assert.deepEqual(registrations.sort(), Object.values(authorityCases).flat().sort());
+
   const requiredBySlot = {
     'a-entry': authorityCases['a-entry'],
     'b-publication': [...authorityCases['b-publication'], qualificationCase],
     'b-publication-reconcile': telegramBindingCases,
-    'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase],
+    'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase],
+    c: [...telegramHostCases, ...authorityCases.c],
   };
+  // A's database-backed parent skips its children offline. Check those registrations
+  // in source. The split B and C runners expose their registered children in TAP.
+  const protectedCases = new Set<string>(Object.values(requiredBySlot).flat());
+  const aRegistrations = (['a-entry', 'a'] as const).flatMap(suffix => {
+    const entry = scripts[suffix === 'a-entry' ? 'test:it:a:entry' : 'test:it:a']?.split(' ').at(-1);
+    assert.ok(entry);
+    const source = readFileSync(new URL(entry, root), 'utf8');
+    return [...source.matchAll(/await t\.test\('([^']+)'/g)]
+      .map(([, name = '']) => name)
+      .filter(name => protectedCases.has(name) || /^#(?:350|415|441|443|450|454)\//u.test(name))
+      .map(name => [name, suffix]);
+  });
+  assert.deepEqual(aRegistrations, authorityCases['a-entry'].map(name => [name, 'a-entry']));
   assert.deepEqual(policy.roster.filter(gate => gate.kind === 'tap' && gate.slot.startsWith('integration-postgres-') && gate.requiredCases)
     .map(gate => gate.slot), Object.keys(requiredBySlot).map(slot => `integration-postgres-${slot}`));
   for (const [slot, cases] of Object.entries(requiredBySlot)) {

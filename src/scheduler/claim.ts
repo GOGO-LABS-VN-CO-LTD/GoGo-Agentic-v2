@@ -233,7 +233,8 @@ export class Scheduler {
     });
   }
 
-  resume(context: TenantContext, input: ResumeClaim, verifyLocalAbsence?: () => Promise<boolean>, verifiedPostLease = false) {
+  resume(context: TenantContext, input: ResumeClaim, verifyLocalAbsence?: () => Promise<boolean>, verifiedPostLease = false,
+    verifyPostLease?: (sql: Sql, logicalRunId: string) => Promise<boolean>) {
     requireWorker(context);
     const request = ResumeClaimSchema.parse(input);
     const { path, planDigest, scopeEpoch, predecessorRequestId, checkpointDigest, expectedGeneration, commandId } = request;
@@ -276,6 +277,9 @@ export class Scheduler {
       const checkpoint = await checkClaimCheckpoint(sql, path, checkpointDigest, prior.claim);
       if (!checkpoint) return { status: 'stale_checkpoint' } as const;
       const { reconcileRequired, logicalRunId, requestRevision } = checkpoint;
+      if (postLease && verifyPostLease && !await verifyPostLease(sql, logicalRunId)) {
+        return { status: 'reconcile_required' } as const;
+      }
       if (!postLease && (reconcileRequired || !verifyLocalAbsence || !await verifyLocalAbsence())) {
         return { status: 'reconcile_required' } as const;
       }

@@ -1119,6 +1119,29 @@ void test('PostgreSQL + pgvector persistence and restore', {
     }
   });
 
+  await t.test('G4 #356 Telegram decision buttons through telegram once', async suite => {
+    const { telegramCallbackCases } = await import('./telegram-callback.ts');
+    for (const scenario of ['approve', 'reject', 'changes', 'run', 'negatives', 'sourced', 'pinned'] as const) {
+      await suite.test(scenario, async cases => {
+        const name = 'v2_telegram_callback_' + scenario;
+        const { db, caseJournal } = await telegramDatabase(cases, name);
+        cases.after(() => inspect(host, sql => sql.query(`DROP DATABASE ${name}`)).then(() => undefined));
+        // A task ticket opens only for a high-risk task (as in the S5 /goal-review-node case), so the negatives get one.
+        const tasks = scenario === 'negatives' ? plan.tasks.map(task => ({ ...task, risk: 'high' as const })) : plan.tasks;
+        const fixture = await reviewFixture('g4-callback-' + scenario, [], tasks, db, caseJournal);
+        await telegramCallbackCases(cases, scenario, { ...fixture, admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo,
+          project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
+          relay: () => fixture.reviews.relay(fixture.telegram, fixture.target, fixture.gateway),
+          async replan(revision) {
+            const digest = planDigest(fixture.candidate);
+            await recordReplan(fixture, { kind: 'owner_constraint', path: fixture.candidate.path, planDigest: digest,
+              source: { evidenceId: 'callback-replan', revision: 1, digest }, taskIds: [] }, revision, fixture.cli);
+            await fixture.successor(null, revision + 1);
+          } });
+      });
+    }
+  });
+
   await t.test('G4 #16 Telegram once persists the batch prefix and excludes a second process', { timeout: 60_000 }, async suite => {
     const name = 'v2_telegram_long_poll';
     const { db, caseJournal, directory, journalKey } = await telegramDatabase(suite, name);

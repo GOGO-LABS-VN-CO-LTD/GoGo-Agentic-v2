@@ -1,7 +1,10 @@
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { hasLocalPublishConflict, publishDeliveryKey } from '../contracts/execution.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, ProductSchema, sameScope } from '../contracts/scope.ts';
@@ -15,6 +18,7 @@ import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
+import type { LedgerPublication } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
 import { drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
@@ -51,10 +55,37 @@ export async function telegramReset(config: TelegramOnceConfig, request: Telegra
   return resetTelegramPoll(principals.transactions, await principals.resolve(address, product), request);
 }
 
+// Reads the host publish ledger in the Owner CLI's order: the conflict marker first, then the stored receipt.
+export function readLedgerPublication(ledgerPath: string, actionId: string, attemptId: string, intent: string): LedgerPublication | undefined {
+  if (!existsSync(ledgerPath)) return undefined;
+  let ledger: DatabaseSync | undefined;
+  try {
+    ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+    if (!ledger.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='g5_publish'").get()) return undefined;
+    if (hasLocalPublishConflict(ledger, actionId)) return { conflict: true };
+    const deliveryKey = publishDeliveryKey(actionId, attemptId);
+    const row = ledger.prepare(`SELECT receipt FROM g5_publish WHERE key IN (?,?) AND json_valid(receipt)
+      AND CASE WHEN json_valid(prepared) THEN json_extract(prepared,'$.intent') END=?
+      ORDER BY key=? DESC LIMIT 1`).get(deliveryKey, actionId, intent, deliveryKey);
+    if (typeof row?.receipt === 'string') return { conflict: false, receipt: JSON.parse(row.receipt) as unknown };
+    // A lost acknowledgement leaves this delivery prepared and dispatched without its receipt.
+    const pending = ledger.prepare(`SELECT json_extract(prepared,'$.sha') AS sha FROM g5_publish
+      WHERE key IN (?,?) AND receipt IS NULL AND (push_dispatched=1 OR pull_dispatched=1)
+      AND CASE WHEN json_valid(prepared) THEN json_extract(prepared,'$.intent') END=?
+      ORDER BY key=? DESC LIMIT 1`).get(deliveryKey, actionId, intent, deliveryKey);
+    return { conflict: false, ...(typeof pending?.sha === 'string' && { dispatchedSha: pending.sha }) };
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR') return undefined;
+    throw error;
+  } finally { ledger?.close(); }
+}
+
 export async function telegramOnce(config: TelegramOnceConfig) {
   const { pool, journal, deployment, host } = config;
   await host?.gate();
   const bot = Object.freeze(ManagedTelegramBotSchema.parse(config.bot));
+  const roster = config.roleCatalog;
+  const ledgerPath = config.publicationLedgerPath;
   const { principals, product } = telegramPrincipals(config);
   const broker = principals.transactions;
   const operator = new PrincipalBroker(pool, journal, deployment, () => Promise.resolve({ ...config.pollOperator, channel: 'worker' }));
@@ -97,6 +128,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   }, policy, authority);
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
+    ...(roster && { catalog: { environmentId: deployment.environmentId, roster,
+      ...(ledgerPath && { readPublication: (actionId, attemptId, intent) => readLedgerPublication(ledgerPath, actionId, attemptId, intent) }),
+    } }),
     ...(host && { commands: ['goal-status'], authorizeCatalog: (context: TenantContext, path: GoalPath) =>
       reviews.authorizeTelegram(context, path, 'telegram.command.goal-status') }),
     async resolve(sender) {

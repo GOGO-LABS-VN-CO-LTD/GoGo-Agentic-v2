@@ -434,7 +434,7 @@ void test('#480 inspect selects the protected PostgreSQL split and denies a cand
   const expected = [
     ['integration-postgres-a-entry', 'test:it:a:entry', 12],
     ['integration-postgres-a', 'test:it:a', 202],
-    ['integration-postgres-b-publication', 'test:it:b:publication', 11],
+    ['integration-postgres-b-publication', 'test:it:b:publication', 12],
     ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile', 9],
   ] as const;
   const base = snapshot('Protected PostgreSQL split');

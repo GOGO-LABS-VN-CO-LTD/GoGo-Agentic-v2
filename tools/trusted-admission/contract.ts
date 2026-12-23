@@ -98,6 +98,7 @@ const caseLabels = {
     '#454/A-01 caller grant receipts require the pilot provision login',
     '#454/A-02 create predecessor migration preserves historical caller receipts',
   ],
+  'integration-postgres-a': ['G4 #272 Telegram catalog replay with PostgreSQL'],
   // Stored schema-v1 canonical decisions still carry this slot.
   'integration-postgres-b': [...cancellationCases, ...publicationCases],
   'integration-postgres-b-publication': [
@@ -106,6 +107,7 @@ const caseLabels = {
     '#443/A1 provisioning login cannot write verifier receipts',
     '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
     '#443/A1 verifier ingest serializes with production revoke',
+    '#504 P06 saved work binds P07 publication input',
     ...publicationCases,
   ],
   'integration-postgres-b-publication-reconcile': [
@@ -151,7 +153,7 @@ const caseLabels = {
   ...pilotCasesBySlot,
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
-  'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
+  'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree', 'G4 #272 Telegram catalog poll and publication replay'],
 } satisfies Record<string, readonly string[]>;
 export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;

@@ -25,8 +25,8 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1625,
-    skipped: 65,
+    minimum: 1631,
+    skipped: 66,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -65,6 +65,7 @@ export const integrationShards = [
     script: 'test:it:a',
     title: 'PostgreSQL + pgvector persistence and restore',
     minimum: 202,
+    requiredCases: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     gate: 'Reject a skipped or empty integration run',
   },
   {
@@ -72,13 +73,14 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:publication',
     title: 'PostgreSQL G5 publication',
-    minimum: 11,
+    minimum: 12,
     requiredCases: [
       '#415/A-03 publication requires a bound publisher',
       '#415/A-06 publication evidence requires the independent reader',
       '#443/A1 provisioning login cannot write verifier receipts',
       '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
       '#443/A1 verifier ingest serializes with production revoke',
+      '#504 P06 saved work binds P07 publication input',
     ],
     gate: 'Reject a skipped or empty integration run',
   },
@@ -218,8 +220,9 @@ export const integrationShards = [
     gate: 'G5 workspace gate',
     script: 'test:g5-workspace:it',
     title: 'G5 workspace ownership',
-    minimum: 10,
+    minimum: 11,
     requiredCase: 'FixRoundResumesSameSessionAndTree',
+    requiredCases: ['G4 #272 Telegram catalog poll and publication replay'],
   },
 ] as const;
 

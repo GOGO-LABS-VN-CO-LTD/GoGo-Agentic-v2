@@ -27,6 +27,8 @@ export type TelegramOnceConfig = {
   senderSessionId: string;
   pollOperator: Pick<AuthenticatedIdentity, 'externalId' | 'sessionId'>;
   resetOwner?: TelegramAddress;
+  // The bound Owner whose committed notifications are sent. Host mode uses host.binding.address.
+  reportOwner?: TelegramAddress;
   host?: {
     gate(): Promise<void>;
     verifyBot(): Promise<void>;

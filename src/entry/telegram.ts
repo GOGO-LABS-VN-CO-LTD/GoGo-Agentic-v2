@@ -14,12 +14,14 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy
 import { PrincipalBindingMissing } from '../persistence/principal-broker.ts';
 import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import type { LedgerPublication } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
+import { drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -147,6 +149,34 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return { context, path: binding.path, reviewRef: binding.reviewRef, binding };
     },
   });
+  // Issue #355: project committed review receipts for the bound Owner into the outbox, then send in
+  // run order. Only the poll lease holder runs this, so a 'sending' row it finds was left by a dead sender.
+  const reportAddress = host?.binding.address ?? (config.reportOwner && TelegramAddressSchema.parse(config.reportOwner));
+  async function relay() {
+    if (!reportAddress || reportAddress.botId !== bot.botId) return;
+    await recheckHost();
+    const binding = await lookup(reportAddress);
+    // A stale or missing route sends nothing. Rows pinned to an old route stay queued for reconciliation.
+    if (!binding || !matchesHost(binding)) return;
+    const context = await principals.resolve(reportAddress, product).catch((error: unknown) => {
+      if (error instanceof PrincipalBindingMissing) return null;
+      throw error;
+    });
+    if (!context || context.principal.role !== 'owner') return;
+    bindings.set(context, binding);
+    const outbox = new PostgresTelegramOutbox(broker, context, binding, reportAddress, binding.path,
+      (sql, eventId) => reviews.telegramCardCurrent(sql, context, binding.path, binding.reviewRef, eventId));
+    const queued = await outbox.queuedEvents();
+    const cards = await reviews.telegramCards(context, binding.path, binding.reviewRef, queued).catch((error: unknown) => {
+      // A new unreadable ticket must not prevent reconciliation of already queued attempts.
+      if (queued.size && error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') return [];
+      throw error;
+    });
+    for (const { eventId, card, keyboard } of cards) {
+      await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard));
+    }
+    return drainTelegramOutbox(outbox, transport, reportAddress, async () => { await host?.gate(); });
+  }
   await recheckHost();
   await host?.verifyBot();
   await recheckHost();
@@ -212,7 +242,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }
     }
-    return { status: 'completed', offset, dispositions };
+    // A row the sender cannot account for blocks the run's later rows; the operator sees which one.
+    const delivery = await relay();
+    return { status: 'completed', offset, dispositions, ...(delivery?.halted && { outbox: { blocked: delivery.halted } }) };
   });
 }
 
@@ -241,13 +273,14 @@ const publicCodes = new Set([
   'telegram_poll_rejected', 'telegram_poll_response_unresolved', 'telegram_poll_batch_order',
   'telegram_poll_cursor_conflict', 'telegram_reply_unconfirmed', 'telegram_https_unresolved',
   'telegram_gate_closed', 'telegram_host_binding_lost', 'telegram_bot_identity',
+  'telegram_reply_rejected', 'telegram_delivery_unknown',
 ]);
 
 export async function runTelegramCli(argv: readonly string[]): Promise<number> {
   try {
     const result = await main(argv);
     const output = 'dispositions' in result ? {
-      status: result.status, offset: result.offset,
+      status: result.status, offset: result.offset, ...(result.outbox && { outbox: result.outbox }),
       dispositions: result.dispositions.map(({ updateId, disposition, eventId }) => ({ updateId, disposition, eventId })),
     } : result;
     process.stdout.write(JSON.stringify(output) + '\n');

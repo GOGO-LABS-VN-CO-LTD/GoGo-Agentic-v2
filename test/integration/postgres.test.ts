@@ -1129,6 +1129,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await telegramLongPollCase(suite, {
       ...fixture, buttons: card.buttons, admin: db.admin, adminUrl: databaseUri(name), appUrl: databaseUri(name, 'app'),
       directory, journalKey, owner: contexts.gogo,
+      project: sequence => orderThrough(db.broker, fixture.commands, sequence, fixture.orderState),
     });
   });
 

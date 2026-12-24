@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
+import { OPERATION_REGISTRY, TELEGRAM_CALLBACK_REGISTRY } from '../../src/contracts/policy.ts';
 
 const directory = new URL('../../migrations/', import.meta.url);
 
@@ -99,9 +99,11 @@ await test('G4S3-F-04 policy_operation pins action, privilege, kinds and shared 
   const body = latestDefinition(files, 'policy_operation')?.body ?? assert.fail('policy_operation is not defined');
   const sql = Array.from(body.matchAll(/\('([a-z_.-]+)', '([a-z_]+)', '([a-z_]+)', ARRAY\[([^\]]*)\], (true|false)\)/g),
     match => [match[1], match[2], match[3], Array.from((match[4] ?? '').matchAll(/'([a-z_]+)'/g), kind => kind[1]), match[5] === 'true']);
-  const registry = OPERATION_REGISTRY.filter(row => row.grantSubject === 'caller')
+  const facts = (rows: readonly (typeof TELEGRAM_CALLBACK_REGISTRY)[number][]) => rows.filter(row => row.grantSubject === 'caller')
     .map(row => [row.operationId, row.action, row.privilege, [...row.resourceKinds], row.sharedRead]);
-  assert.deepEqual(sql, registry);
+  // #356: SQL holds the facts of every versioned registry. Each earlier row is unchanged; the callback registry only appends.
+  assert.deepEqual(sql, facts(TELEGRAM_CALLBACK_REGISTRY));
+  assert.deepEqual(sql.slice(0, facts(OPERATION_REGISTRY).length), facts(OPERATION_REGISTRY));
   const callerGrants = latestDefinition(files, 'policy_caller_grants')?.body ?? '';
   assert.match(callerGrants, /operation_id text\)/);
   assert.match(callerGrants, /v2\.binding\(o\.privilege\)/);

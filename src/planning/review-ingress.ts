@@ -7,9 +7,9 @@ import type { ReplanEvidence } from '../contracts/replan.ts';
 import { requireContext } from '../contracts/identity.ts';
 import type { TenantContext, TelegramAddress } from '../contracts/identity.ts';
 import type { OperationId } from '../contracts/policy.ts';
-import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameGoal, samePlan, sameScope, sameSubject } from '../contracts/scope.ts';
+import { DomainDenial, deny, digest, EvidenceRefSchema, GoalPathSchema, id, ProductSchema, sameGoal, samePlan, sameScope, sameSubject, text } from '../contracts/scope.ts';
 import type { GoalPath, PlanPath } from '../contracts/scope.ts';
-import { deliverNext, findGoalHead, goalKey, intakeCancelled, loadPlan, lockGoal, readGoalHead, readGoalOwner, requestGoalClosed, reviewRevisionCurrent, reviewSourceCurrent } from '../persistence/commands.ts';
+import { deliverNext, findGoalHead, goalKey, intakeCancelled, latestPlanDecision, loadPlan, lockGoal, readGoalHead, readGoalOwner, requestGoalClosed, reviewRevisionCurrent, reviewSourceCurrent, runConfirmation } from '../persistence/commands.ts';
 import type { Command, CommandAuthority } from '../persistence/commands.ts';
 import { readAdoptedPublishReceipt } from '../persistence/g5-verification.ts';
 import { goalResource, ingressRequest } from '../persistence/ingress-policy.ts';
@@ -19,6 +19,8 @@ import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { openReplanEscalation, pendingTriggers } from '../persistence/replan.ts';
 import { lockTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import { enqueueChangePrompt, isTelegramDecision, telegramCallbackEvidence, telegramPromptForReply } from '../persistence/telegram-callback.ts';
+import type { TelegramDecisionKind, TelegramUpdateDecision } from '../persistence/telegram-callback.ts';
 import { recordTelegramUpdate, telegramReviewCommandId, TelegramTicketDenied } from '../persistence/telegram-poll.ts';
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
@@ -73,11 +75,27 @@ const triggerLabels: Record<ReplanEvidence['kind'], string> = {
 const replayReviewInput = z.union([
   z.strictObject({ command: z.literal('/goal-review') }),
   z.strictObject({ callbackData }),
+  // #356: the Owner's text reply to the ForceReply prompt a Request changes click opened.
+  z.strictObject({ replyTo: z.int().positive().max(Number.MAX_SAFE_INTEGER), text }),
 ]);
 type ReplayReviewInput = z.infer<typeof replayReviewInput>;
 export type ReviewFeedback = { reviewRef: string; subtype: 'question' | 'change_suggestion'; text: string; messageDigest: string };
 const feedbackOperation = 'telegram.command.goal-question';
 const feedbackReceipt = z.strictObject({ code: z.literal('feedback_recorded'), receiptId: id, decisionId: id });
+const promptOperation = 'telegram.command.goal-request-changes';
+const promptReceipt = z.strictObject({ code: z.literal('change_prompt_opened'), receiptId: id, decisionId: id });
+export type ChangePromptReceipt = z.infer<typeof promptReceipt>;
+const telegramDecisionOperation = {
+  approve: 'telegram.command.goal-approve', reject: 'telegram.command.goal-reject',
+  request_changes: 'telegram.command.goal-request-changes', run: 'telegram.command.goal-run',
+} as const satisfies Record<TelegramDecisionKind, OperationId>;
+// Which ticket buttons a Telegram poll may act on. Before the callback profile only approve was wired.
+// `runIssuer` is how the trusted poll entry opens the Run ticket of an approval that waits for Run (F-03); it is the
+// only command that entry submits without a poll update.
+export type TelegramReviewOptions = {
+  decisions?: readonly TelegramDecisionKind[];
+  runIssuer?: (context: TenantContext, command: Extract<Command, { kind: 'open_owner_review' }>) => Promise<unknown>;
+};
 
 const publishedPull = z.strictObject({ status: z.literal('published'), number: z.int().positive(),
   url: z.string().regex(/^https:\/\/github\.com\/[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}\/pull\/[1-9][0-9]*$/u),
@@ -95,9 +113,21 @@ type TelegramCatalogRead = {
 };
 
 export class OwnerReview {
+  readonly #decisions: ReadonlySet<TelegramDecisionKind>;
+  readonly #runIssuer: TelegramReviewOptions['runIssuer'];
+
   constructor(private readonly broker: ConnectionBroker, private readonly ingress: Pick<GoalIngress, 'submit'>,
     private readonly policy: IngressPolicy,
-    private readonly authority: Pick<CommandAuthority, 'reviewTelegramProduct' | 'verifyReviewTopic' | 'resolveReviewQuestion'> = {}) {}
+    private readonly authority: Pick<CommandAuthority, 'reviewTelegramProduct' | 'verifyReviewTopic' | 'resolveReviewQuestion' | 'reviewExecution'> = {},
+    telegram: TelegramReviewOptions = {}) {
+    this.#decisions = new Set(telegram.decisions ?? ['approve']);
+    this.#runIssuer = telegram.runIssuer;
+  }
+
+  // The decisions this deployment's poll entry acts on, intersected with the four whole-plan kinds.
+  get telegramDecisions(): readonly TelegramDecisionKind[] {
+    return [...this.#decisions];
+  }
 
   async #requireOwner(context: TenantContext, path: GoalPath) {
     requireContext(context, path.scope, context.scopeEpoch);
@@ -208,10 +238,17 @@ export class OwnerReview {
     return rows[0]?.owner_actor === context.principal.subject.actorId && rows[0]?.owner_id === context.principal.subject.principalId;
   }
 
-  async authorizeTelegram(context: TenantContext, path: GoalPath, operation: Extract<OperationId, `telegram.command.${string}`>) {
-    const request = await ingressRequest(this.policy, context, operation, goalResource(path), 'owner-review');
+  // A received poll update supplies the evidence a `telegram_owner_callback` gate requires, for the decision it names.
+  // Direct callers, and an update the poll operator did not record, have none. The allow is recorded under the command
+  // id the update derives, so the Telegram write that follows can prove this gate passed for it.
+  async authorizeTelegram(context: TenantContext, path: GoalPath, operation: Extract<OperationId, `telegram.command.${string}`>,
+    poll?: TelegramPollUpdate, decision?: TelegramUpdateDecision) {
+    const callback = this.policy.gate.operation?.(operation)?.approvalClass === 'telegram_owner_callback';
+    const request = await ingressRequest(this.policy, context, operation, goalResource(path), 'owner-review',
+      callback && poll ? { correlationId: telegramReviewCommandId(poll.botId, poll.updateId, poll.generation) } : {});
     await this.policy.gate.authorize(context, request, { kind: 'read' }, () => Promise.resolve(), {
-      load: async sql => ({ goalOwner: await this.#matchesGoalOwner(sql, context, path) ? context.principal.subject : undefined }),
+      load: async sql => ({ goalOwner: await this.#matchesGoalOwner(sql, context, path) ? context.principal.subject : undefined,
+        ...(callback && poll?.binding && decision && { telegramCallback: await telegramCallbackEvidence(sql, context, path, poll, decision) }) }),
       recheck: async sql => await transactionIO(() => this.#allowedOwner(context, path))
         && await this.#matchesGoalOwner(sql, context, path),
     });
@@ -339,13 +376,20 @@ export class OwnerReview {
       kind: 'open_owner_review', reviewId, taskId } satisfies Command, identity?.poll);
   }
 
-  // Only these facts about a fresh poll update are terminal. A missing, answered
-  // or stale ticket, a button other than approve, and opening a completed or
-  // cancelled Goal can be discarded. Authorization and command failures propagate.
-  async #pollReview(context: TenantContext, path: GoalPath, input: ReplayReviewInput, commandId: string):
-    Promise<{ ignored: 'rejected' } | { ticket: ReviewTicket } | null> {
+  // Only these facts about a fresh poll update are terminal. A missing, answered or stale ticket, a button this
+  // deployment does not decide over Telegram, a task ticket, a ticket issued to another session (the CLI ticket the
+  // binding pins), a reply that answers no prompt, and opening a completed or cancelled Goal can be discarded.
+  // Authorization and command failures propagate.
+  async #pollReview(context: TenantContext, path: GoalPath, input: ReplayReviewInput, commandId: string, poll: TelegramPollUpdate):
+    Promise<{ ignored: 'rejected' } | { ticket: ReviewTicket; kind: TelegramDecisionKind; token: string } | null> {
     // Leave owner/topic failures to the gate so its denial receipt is preserved.
     if (!await this.#allowedOwner(context, path)) return null;
+    // The Topic outbox is readable only under the owner-review purpose, so the prompt a reply names is resolved in its
+    // own read. The commit transaction resolves it again under the binding lock before anything is decided.
+    const { binding } = poll;
+    const prompt = 'replyTo' in input && this.#decisions.has('request_changes') && binding
+      ? await this.broker.run(context, { purpose: 'owner-review', action: 'read' },
+        sql => telegramPromptForReply(sql, context, binding, path, input.replyTo)) : null;
     return this.broker.run(context, access, async sql => {
       if (!await this.#matchesGoalOwner(sql, context, path)) return null;
       // Serialize the inbox and ticket reads with a concurrent review command.
@@ -358,35 +402,75 @@ export class OwnerReview {
         return intakeCancelled(head) || head.workflow_phase === 'completed' || head.workflow_phase === 'cancelled'
           ? { ignored: 'rejected' } : null;
       }
-      const [reviewId, token] = input.callbackData;
+      let reviewId: string;
+      let token: string;
+      if ('replyTo' in input) {
+        if (!prompt) return { ignored: 'rejected' };
+        ({ reviewId, token } = prompt);
+      } else {
+        [reviewId, token] = input.callbackData;
+      }
       const row = await this.#ticketRow(sql, path, reviewId);
       if (!row || row.consumed || row.expired) return { ignored: 'rejected' };
       const ticket = ReviewTicket.parse(row.body);
-      if (!this.#ticketBound(context, ticket) || ticket.scopeEpoch !== head.scope_epoch
-          || (ticket.plan?.path.planId ?? null) !== head.plan_id
-          || !ticket.buttons.some(button => button.token === token && button.kind === 'approve')
+      const kind = ticket.buttons.find(button => button.token === token)?.kind;
+      if (!kind || !isTelegramDecision(kind) || !this.#decisions.has(kind) || ('replyTo' in input && kind !== 'request_changes')
+          || ticket.telegram === null || !this.#ticketBound(context, ticket) || ticket.scopeEpoch !== head.scope_epoch
+          || (ticket.plan?.path.planId ?? null) !== head.plan_id || (ticket.plan !== null && ticket.plan.taskId !== null)
           || !await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision)) return { ignored: 'rejected' };
       const digest = head.plan_id ? planDigest((await loadPlan(sql, context, path, head)).plan) : null;
-      return digest === (ticket.plan?.digest ?? null) ? { ticket } : { ignored: 'rejected' };
+      return digest === (ticket.plan?.digest ?? null) ? { ticket, kind, token } : { ignored: 'rejected' };
     });
   }
 
+  // The decision a redelivered update named, read from the ticket it was issued on even after it was consumed.
+  async #decisionKind(context: TenantContext, path: GoalPath, input: Exclude<ReplayReviewInput, { command: string }>,
+    poll: TelegramPollUpdate): Promise<TelegramDecisionKind> {
+    if ('replyTo' in input) return 'request_changes';
+    const [reviewId, token] = input.callbackData;
+    const kind = await this.broker.run(context, access, async sql => {
+      const row = await this.#ticketRow(sql, path, reviewId);
+      const ticket = row && ReviewTicket.safeParse(row.body).data;
+      return ticket && this.#ticketBound(context, ticket) && poll.binding
+        ? ticket.buttons.find(button => button.token === token)?.kind : undefined;
+    });
+    return kind && isTelegramDecision(kind) && this.#decisions.has(kind) ? kind : deny('telegram_replay_binding_mismatch');
+  }
+
+  #promptHash(path: GoalPath, poll: TelegramPollUpdate, telegram: TelegramAddress, reviewId: string, token: string) {
+    return canonicalDigest({ path, bindingId: poll.binding?.bindingId ?? null, telegram, reviewId, token, operation: promptOperation });
+  }
+
   async replayTelegram(context: TenantContext, path: GoalPath, updateId: number,
-    input: ReplayReviewInput, poll?: TelegramPollUpdate): Promise<{ ignored: 'rejected' } |
+    input: ReplayReviewInput, poll?: TelegramPollUpdate): Promise<{ ignored: 'rejected' } | { prompt: ChangePromptReceipt } |
       { event: Event; card?: Card; delivery?: Awaited<ReturnType<GoalIngress['submit']>>['delivery'] }> {
     const telegram = context.telegram ?? deny('review_topic_mismatch');
     const opening = 'command' in input;
     const commandId = telegramReviewCommandId(telegram.botId, updateId, poll?.generation);
     const correlationId = canonicalDigest({ path, telegram, session: context.sessionId, epoch: context.scopeEpoch, input, commandId });
-    const candidate = poll && !poll.redelivery ? await this.#pollReview(context, path, input, commandId) : null;
+    const candidate = poll && !poll.redelivery ? await this.#pollReview(context, path, input, commandId, poll) : null;
     if (candidate && 'ignored' in candidate) return candidate;
-    await this.authorizeTelegram(context, path, opening ? 'telegram.command.goal-review' : 'telegram.command.goal-approve');
+    if ('replyTo' in input && !poll) return deny('owner_review_binding_mismatch');
+    // A direct caller without poll authority keeps the approve-only path; its callback gate has no binding evidence.
+    const kind = opening ? undefined : candidate?.kind ?? (poll ? await this.#decisionKind(context, path, input, poll) : 'approve');
+    const decision = kind && poll ? { kind, reviewId: 'callbackData' in input ? z.uuid().safeParse(input.callbackData[0]).data ?? null
+      : candidate?.ticket.reviewId ?? null, ...('replyTo' in input && { text: input.text }) } : undefined;
+    await this.authorizeTelegram(context, path, kind ? telegramDecisionOperation[kind] : 'telegram.command.goal-review', poll, decision);
     const saved = () => this.broker.run(context, access, async sql => {
       if (!await this.#matchesGoalOwner(sql, context, path)) return deny('goal_owner_required');
-      const row = (await sql.query('SELECT body FROM v2.inbox WHERE scope_id=$1 AND command_id=$2',
+      const row = (await sql.query('SELECT body,request_hash FROM v2.inbox WHERE scope_id=$1 AND command_id=$2',
         [goalKey(path)[0], commandId])).rows[0];
       if (!row) return null;
       if (feedbackReceipt.safeParse(row.body).success) return deny('telegram_replay_binding_mismatch');
+      const prompt = promptReceipt.safeParse(row.body).data;
+      if (prompt) {
+        if (!poll || !('callbackData' in input) || kind !== 'request_changes' || prompt.receiptId !== commandId
+            || row.request_hash !== this.#promptHash(path, poll, telegram, ...input.callbackData)) {
+          return deny('telegram_replay_binding_mismatch');
+        }
+        await recordTelegramUpdate(sql, context, poll, { path, commandId, eventId: prompt.receiptId });
+        return { prompt };
+      }
       const event = EventSchema.parse(row.body);
       if (event.correlationId !== correlationId) return deny('telegram_replay_binding_mismatch');
       if (poll) await recordTelegramUpdate(sql, context, poll, event);
@@ -405,11 +489,24 @@ export class OwnerReview {
         const card = await this.#card(context, path, await this.#ticket(context, path, reviewId), event.reference.digest);
         return { event, card };
       }
+      if ('replyTo' in input) {
+        // #pollReview resolved the prompt this reply answers; the commit transaction resolves it again.
+        const target = candidate ?? deny('owner_review_binding_mismatch');
+        ticket = target.ticket;
+        responseValidated = true;
+        return await this.#submitResponse(context, path, ticket, target.token, { kind: 'request_changes', text: input.text },
+          { commandId, correlationId, ...(poll && { poll: { ...poll, replyTo: input.replyTo } }) });
+      }
       const [reviewId, token] = input.callbackData;
       ticket = candidate?.ticket ?? await this.#ticket(context, path, reviewId);
       const button = ticket.buttons.find(candidate => candidate.token === token);
-      if (button?.kind !== 'approve') return deny('owner_review_binding_mismatch');
+      if (!button || button.kind !== kind || !isTelegramDecision(button.kind) || !this.#decisions.has(button.kind)
+          || (!poll && button.kind !== 'approve')) return deny('owner_review_binding_mismatch');
       responseValidated = true;
+      if (button.kind === 'request_changes') {
+        if (!poll) return deny('owner_review_binding_mismatch');
+        return { prompt: await this.#openChangePrompt(context, path, ticket, token, commandId, poll) };
+      }
       return await this.#submitResponse(context, path, ticket, token, { kind: button.kind }, { commandId, correlationId, ...(poll && { poll }) });
     } catch (error) {
       const committed = await saved();
@@ -420,6 +517,71 @@ export class OwnerReview {
       if (!poll && !opening && !responseValidated) return this.#rejectResponse(error, context, path, ticket);
       throw error;
     }
+  }
+
+  // #356: a Request changes click records one prompt for its ticket and queues the ForceReply in the same transaction.
+  // The ticket stays open: only the Owner's reply to the acknowledged prompt message decides.
+  async #openChangePrompt(context: TenantContext, path: GoalPath, ticket: ReviewTicket, token: string, commandId: string,
+    poll: TelegramPollUpdate): Promise<ChangePromptReceipt> {
+    const { telegram } = context;
+    const { binding } = poll;
+    if (context.channel !== 'gogo_telegram' || !telegram || !binding || telegram.botId !== poll.botId
+        || canonicalDigest(binding.path) !== canonicalDigest(path)) return deny('telegram_poll_binding_mismatch');
+    const requestHash = this.#promptHash(path, poll, telegram, ticket.reviewId, token);
+    const purpose = 'owner-review';
+    const request = await ingressRequest(this.policy, context, promptOperation, goalResource(path), purpose, { correlationId: commandId });
+    return this.broker.run(context, { purpose, action: 'read' }, async sql => {
+      const head = await lockGoal(sql, path);
+      const keys = goalKey(path);
+      const prior = (await sql.query('SELECT body,request_hash FROM v2.inbox WHERE scope_id=$1 AND command_id=$2',
+        [keys[0], commandId])).rows[0];
+      if (prior) return deny('telegram_replay_binding_mismatch');
+      const decision = await this.policy.gate.authorizeIn(sql, context, request,
+        { kind: 'command', goalId: path.goalId, commandId }, {
+          load: async () => ({
+            goalOwner: await this.#matchesGoalOwner(sql, context, path) ? context.principal.subject : undefined,
+            telegramCallback: await telegramCallbackEvidence(sql, context, path, poll,
+              { kind: 'request_changes', reviewId: ticket.reviewId }),
+          }),
+          recheck: async () => await this.#matchesGoalOwner(sql, context, path)
+            && await transactionIO(() => this.#allowedOwner(context, path)),
+        });
+      const current = await this.#currentPromptTicket(sql, context, path, head, ticket.reviewId, token);
+      const receipt = { code: 'change_prompt_opened' as const, receiptId: commandId, decisionId: decision.decisionId };
+      await sql.query(`SELECT set_config('v2.telegram_chat', $1, true), set_config('v2.telegram_topic', $2, true),
+        set_config('v2.telegram_review_ref', $3, true)`, [telegram.chatId, telegram.topicId, binding.reviewRef]);
+      const { actorId, principalId } = context.principal.subject;
+      await sql.query(`INSERT INTO v2.inbox (scope_id,goal_id,command_id,event_id,actor_id,principal_id,request_hash,body)
+        VALUES ($1,$2,$3,$3,$4,$5,$6,$7)`, [...keys, commandId, actorId, principalId, requestHash, receipt]);
+      // The table's own policy rechecks the ticket, binding, token and digest under the head and binding locks.
+      const inserted = await sql.query(`INSERT INTO v2.telegram_change_prompts
+        (scope_id,goal_id,command_id,review_id,token,binding_id,sender_id,plan_digest,review_revision)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (scope_id,goal_id,review_id) DO NOTHING`,
+      [...keys, commandId, current.reviewId, token, binding.bindingId, telegram.userId, current.plan.digest, current.commandRevision]);
+      // A second click on the same ticket finds its prompt already open.
+      if (inserted.rowCount !== 1) throw new TelegramTicketDenied('telegram_prompt_already_open');
+      await enqueueChangePrompt(sql, context, binding, path, commandId);
+      await recordTelegramUpdate(sql, context, poll, { path, commandId, eventId: receipt.receiptId });
+      return receipt;
+    });
+  }
+
+  async #currentPromptTicket(sql: Sql, context: TenantContext, path: GoalPath,
+    head: Awaited<ReturnType<typeof lockGoal>>, reviewId: string, token: string) {
+    const stale = () => new TelegramTicketDenied('telegram_review_stale');
+    if (!head.plan_id || await requestGoalClosed(sql, path, head)) throw stale();
+    const row = await this.#ticketRow(sql, path, reviewId);
+    // A relay-sourced ticket (source_sequence set) decides like any other ticket issued to this session (F-02): the
+    // revision check below is the same currency check the Approve path applies to it.
+    if (!row || row.consumed || row.expired) throw stale();
+    const ticket = ReviewTicket.parse(row.body);
+    const { plan } = await loadPlan(sql, context, path, head);
+    if (!this.#ticketBound(context, ticket) || ticket.telegram === null || ticket.scopeEpoch !== head.scope_epoch
+        || ticket.plan?.taskId !== null || !samePlan(ticket.plan.path, plan.path)
+        || ticket.plan.revision !== plan.revision || ticket.plan.digest !== planDigest(plan)
+        || !ticket.buttons.some(button => button.kind === 'request_changes' && button.token === token)
+        || !await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision)) throw stale();
+    return { ...ticket, plan: ticket.plan };
   }
 
   async #ticketRow(sql: Sql, path: GoalPath, reviewId: string) {
@@ -484,13 +646,70 @@ export class OwnerReview {
       FROM v2.owner_reviews r JOIN v2.outbox o USING (scope_id,goal_id,sequence)
       LEFT JOIN v2.owner_review_responses s USING (scope_id,goal_id,review_id)
       WHERE (r.scope_id,r.goal_id,o.event_id)=($1,$2,$3)`, [...goalKey(path), eventId]);
-    if (!row || row.expired !== false || row.consumed !== false) return false;
+    if (!row) return this.#promptCurrent(sql, context, path, head, eventId);
+    if (row.expired !== false || row.consumed !== false) return false;
     const ticket = ReviewTicket.parse(row.body);
     return ticket.reviewId === row.review_id && canonicalDigest(ticket) === row.digest
       && (this.#ticketBound(context, ticket) || (ticket.telegram === null && ticket.reviewId === reviewRef
         && sameSubject(ticket.owner, context.principal.subject) && ticket.membershipEpoch === context.scopeEpoch))
       && ticket.scopeEpoch === head.scope_epoch && ticket.plan?.taskId === null && ticket.plan.path.planId === head.plan_id
       && await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision);
+  }
+
+  // #356: a queued ForceReply prompt is sent only while the ticket its click named is still open, unconsumed and
+  // bound to this Telegram session for the current plan. The caller holds the binding lock and the head lock.
+  async #promptCurrent(sql: Sql, context: TenantContext, path: GoalPath, head: Awaited<ReturnType<typeof lockGoal>>, eventId: string) {
+    if (!this.#decisions.has('request_changes')) return false;
+    const { rows: [prompt] } = await sql.query(`SELECT review_id::text AS review_id, token, plan_digest, review_revision::text AS revision
+      FROM v2.telegram_change_prompts WHERE (scope_id,goal_id,command_id)=($1,$2,$3)`, [...goalKey(path), eventId]);
+    if (!prompt) return false;
+    const row = await this.#ticketRow(sql, path, z.uuid().parse(prompt.review_id));
+    if (!row || row.consumed || row.expired) return false;
+    const ticket = ReviewTicket.parse(row.body);
+    return this.#ticketBound(context, ticket) && ticket.telegram !== null && ticket.scopeEpoch === head.scope_epoch
+      && ticket.plan?.taskId === null && ticket.plan.path.planId === head.plan_id && ticket.plan.digest === prompt.plan_digest
+      && String(ticket.commandRevision) === prompt.revision
+      && ticket.buttons.some(button => button.kind === 'request_changes' && button.token === prompt.token)
+      && await reviewRevisionCurrent(sql, path, ticket.commandRevision, head.revision);
+  }
+
+  // After a whole-plan Approve, issue a Run ticket when this Telegram session needs a current one.
+  async telegramRunTicket(context: TenantContext, path: GoalPath): Promise<boolean> {
+    const issue = this.#runIssuer;
+    const telegram = context.telegram;
+    if (!issue || !telegram || !this.#decisions.has('run') || !await this.#allowedOwner(context, path)) return false;
+    const due = await this.broker.run(context, access, async sql => {
+      if (!await this.#matchesGoalOwner(sql, context, path)) return null;
+      const head = await lockGoal(sql, path, 'metadata');
+      if (!head.plan_id || head.admission_open || await requestGoalClosed(sql, path, head)) return null;
+      const { plan } = await loadPlan(sql, context, path, head);
+      const approval = await latestPlanDecision(sql, plan.path);
+      if (approval?.decision !== 'approve' || approval.taskId !== null || approval.planDigest !== planDigest(plan)) return null;
+      const run = await runConfirmation(sql, approval);
+      if (run.confirmed) return null;
+      const { rows: [latest] } = await sql.query(`SELECT r.body->'commandRevision' AS revision
+        FROM v2.owner_reviews r WHERE (r.scope_id,r.goal_id)=($1,$2)
+          AND r.body->>'runApprovalId'=$3 AND r.body->'telegram'=$4::jsonb AND r.body->>'sessionId'=$5
+          AND (r.body->>'expiresAt')::timestamptz > clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM v2.owner_review_responses s WHERE (s.scope_id,s.goal_id,s.review_id)=(r.scope_id,r.goal_id,r.review_id))
+        ORDER BY r.sequence DESC LIMIT 1`,
+      [...goalKey(path), approval.approvalId, JSON.stringify(telegram), context.sessionId]);
+      if (latest && await reviewRevisionCurrent(sql, path, ReviewTicket.shape.commandRevision.parse(latest.revision), head.revision)) return null;
+      return { plan, approval, required: run.required, revision: head.revision };
+    });
+    if (!due) return false;
+    const execution = await this.authority.reviewExecution?.(path, due.plan, due.approval) ?? 'blocked';
+    if (execution !== 'confirm_run' && !(execution === 'eligible' && due.required)) return false;
+    const reviewId = randomUUID();
+    try {
+      await issue(context, { ...this.#fields(path, due.revision, reviewId), kind: 'open_owner_review', reviewId, taskId: null });
+    } catch (error) {
+      // Retry issuance on the next poll while allowing queued deliveries to proceed on this one.
+      if (error instanceof DomainDenial && ['workflow_order_required', 'owner_review_unavailable', 'goal_terminal',
+        'revision_conflict', 'material_replan_pending'].includes(error.message)) return false;
+      throw error;
+    }
+    return true;
   }
 
   // Issue #355: committed whole-plan tickets issued to this exact Telegram session, plus the ticket the

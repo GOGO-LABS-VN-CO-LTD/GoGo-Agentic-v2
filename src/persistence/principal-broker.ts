@@ -5,8 +5,8 @@ import { createTrustedAdapter, requireContext, TelegramAddressSchema, VerifiedSe
 import type { TenantContext, VerifiedSession } from '../contracts/identity.ts';
 import { deny, digest, DomainDenial, id, PrincipalSchema, revision, ScopeSchema } from '../contracts/scope.ts';
 import type { Product, Scope, Subject } from '../contracts/scope.ts';
-import { PolicyAuthoritySchema, policyRequestFields, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
-import type { Operation, PolicyAuthority, PolicyDecision } from '../contracts/policy.ts';
+import { PolicyAuthoritySchema, policyRegistry, policyRequestFields, rolePolicyDigest, RolePolicySchema } from '../contracts/policy.ts';
+import type { Operation, PolicyAuthority, PolicyDecision, RegistryRow } from '../contracts/policy.ts';
 import { bindTenantSettings, ConnectionBroker, JournalHeadSchema, requireTransaction, scopeKey, scopeParts, tenantBinding,
   transaction, transactionIO, withConnection } from './postgres.ts';
 import type { ConnectionPool, DenialAuthority, DeploymentPolicy, JournalHead, Sql } from './postgres.ts';
@@ -77,6 +77,8 @@ export class PrincipalBroker<Credential> {
 
   get environmentId() { return this.#deployment.environmentId; }
   get policyDigest() { return this.#deployment.policyDigest; }
+  // The registry the deployment's pinned policy is decided against.
+  get registry(): readonly RegistryRow[] { return policyRegistry(this.#rolePolicy); }
 
   async head(): Promise<JournalHead> {
     return JournalHeadSchema.parse(await transactionIO(() => this.journal.head()));

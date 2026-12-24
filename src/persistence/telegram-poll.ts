@@ -16,8 +16,18 @@ const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'reply
 type DiscardDisposition = Exclude<z.infer<typeof receipt>['disposition'], 'command'>;
 
 type Lease = { offset: number; epoch: string; generation: string };
-export type TelegramPollUpdate = Omit<Lease, 'offset'> & { botId: string; updateId: number; redelivery?: boolean; binding?: TelegramBinding };
+// `replyTo` is the message id a Topic reply answers, read from the delivered update by the trusted poll entry.
+export type TelegramPollUpdate = Omit<Lease, 'offset'> & {
+  botId: string; updateId: number; redelivery?: boolean; binding?: TelegramBinding; replyTo?: number;
+};
 export type TelegramPollReset = { expectedOffset: number; targetOffset: number; reason: string };
+// #356: what the poll entry read from a fetched callback or Topic reply, kept as digests. Recorded by the operator
+// before dispatch; a Telegram decision is authorized only for an update recorded here.
+export type TelegramReceivedUpdate = { senderId: string; chatId: string; topicId: string } & (
+  { kind: 'callback'; dataDigest: string } | { kind: 'reply'; replyTo: number; textDigest: string });
+const receivedRow = z.object({ command_id: z.string(), sender_id: z.string(), chat_id: z.string(), topic_id: z.string(),
+  kind: z.enum(['callback', 'reply']), data_digest: z.string().nullable(), reply_to: z.coerce.number().nullable(),
+  text_digest: z.string().nullable() });
 export class TelegramTicketDenied extends DomainDenial {}
 
 export function telegramReviewCommandId(botId: string, updateId: number, generation = '0') {
@@ -124,6 +134,26 @@ export class TelegramPoll {
 
   readUpdate(update: TelegramPollUpdate) {
     return this.withBot(sql => readUpdate(sql, this.botId, update.generation, update.updateId));
+  }
+
+  // Record a fetched update before it is dispatched. A redelivered update keeps its first record, which must match.
+  receive(update: TelegramPollUpdate, received: TelegramReceivedUpdate) {
+    if (update.botId !== this.botId) throw new Error('telegram_poll_binding_mismatch');
+    const commandId = telegramReviewCommandId(update.botId, update.updateId, update.generation);
+    const row = { command_id: commandId, sender_id: received.senderId, chat_id: received.chatId, topic_id: received.topicId,
+      kind: received.kind, data_digest: received.kind === 'callback' ? received.dataDigest : null,
+      reply_to: received.kind === 'reply' ? received.replyTo : null, text_digest: received.kind === 'reply' ? received.textDigest : null };
+    return this.withBot(async sql => {
+      await sql.query(`INSERT INTO v2.telegram_received_updates (bot_id,generation,update_id,scope_id,epoch,command_id,sender_id,
+          chat_id,topic_id,kind,data_digest,reply_to,text_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        ON CONFLICT (bot_id,generation,update_id) DO NOTHING`, [this.botId, update.generation, update.updateId,
+        scopeKey(this.context.principal.scope), update.epoch, row.command_id, row.sender_id, row.chat_id, row.topic_id, row.kind,
+        row.data_digest, row.reply_to, row.text_digest]);
+      const { rows } = await sql.query(`SELECT command_id,sender_id,chat_id,topic_id,kind,data_digest,reply_to,text_digest
+        FROM v2.telegram_received_updates WHERE (bot_id,generation,update_id)=($1,$2,$3)`, [this.botId, update.generation, update.updateId]);
+      const saved = receivedRow.safeParse(rows[0]).data;
+      if (!saved || canonicalDigest(saved) !== canonicalDigest(row)) throw new Error('telegram_poll_cursor_conflict');
+    });
   }
 
   discard(update: TelegramPollUpdate, disposition: DiscardDisposition) {

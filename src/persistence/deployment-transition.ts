@@ -216,9 +216,15 @@ export async function transitionDeployment(pool: ConnectionPool, baseline: Trans
   }));
 }
 
+// Owner-signed steps, one profile at a time: the pilot default gains Telegram review (v3), then v3 gains the four
+// whole-plan Telegram decisions (#12/#356). Any other pair, a skip or a rollback is refused.
+const telegramPolicySteps = [[undefined, 'telegram-v3'], ['telegram-v3', 'telegram-callback-v1']] as const;
+
 export function requireTelegramPolicyPair(source: RolePolicy, target: RolePolicy) {
-  requireTransition(rolePolicyDigest(source) === rolePolicyDigest(pilotRolePolicy())
-    && rolePolicyDigest(target) === rolePolicyDigest(pilotRolePolicy('telegram-v3')), 'transition_policy_delta');
+  const [from, to] = [rolePolicyDigest(source), rolePolicyDigest(target)];
+  requireTransition(telegramPolicySteps.some(([before, after]) =>
+    from === rolePolicyDigest(pilotRolePolicy(before)) && to === rolePolicyDigest(pilotRolePolicy(after))),
+  'transition_policy_delta');
 }
 
 type TelegramCustody = TransitionCustody & {

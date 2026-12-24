@@ -8,11 +8,12 @@ const reply = z.discriminatedUnion('ok', [
 ]);
 
 export type TelegramInlineKeyboard = { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+export type TelegramReplyMarkup = TelegramInlineKeyboard | { force_reply: true };
 
 export type TelegramBotTransport = (request: {
   method: 'getUpdates'; body: { offset: number; timeout: number; allowed_updates: ['message', 'callback_query'] };
 } | {
-  method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string; reply_markup?: TelegramInlineKeyboard };
+  method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string; reply_markup?: TelegramReplyMarkup };
 }) => Promise<{ status: number; body: unknown }>;
 
 export async function getUpdates(transport: TelegramBotTransport, offset: number) {
@@ -36,7 +37,7 @@ export class TelegramSendRejected extends Error {
 }
 
 export async function sendTopicMessage(transport: TelegramBotTransport, chatId: string, topicId: string, text: string,
-  replyMarkup?: TelegramInlineKeyboard) {
+  replyMarkup?: TelegramReplyMarkup) {
   const response = await transport({ method: 'sendMessage', body: {
     chat_id: chatId, message_thread_id: Number(topicId), text, ...(replyMarkup && { reply_markup: replyMarkup }) } });
   if (response.status >= 400 && response.status < 500

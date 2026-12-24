@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
 import { hasLocalPublishConflict, publishDeliveryKey } from '../contracts/execution.ts';
+import { TELEGRAM_RESPOND_OPERATION } from '../contracts/policy.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, ProductSchema, sameScope } from '../contracts/scope.ts';
@@ -14,6 +15,7 @@ import { PolicyDenied, PolicyGate, PrincipalBroker } from '../persistence/policy
 import { PrincipalBindingMissing } from '../persistence/principal-broker.ts';
 import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import { TELEGRAM_DECISION_KINDS } from '../persistence/telegram-callback.ts';
 import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
@@ -21,7 +23,7 @@ import { OwnerReview } from '../planning/review-ingress.ts';
 import type { LedgerPublication } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
-import { drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
+import { callbackCardButtonKinds, drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -119,13 +121,23 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return allowed === true;
     } };
   const commands = new Commands(broker, policy, config.intake, authority);
+  // #356: only a deployment pinned to the Telegram callback registry decides more than Approve from a button. The host
+  // pilot still drops every callback before dispatch (pilotRejects) until its grants are wired.
+  const callbackDecisions = !host && principals.registry.some(row => row.operationId === TELEGRAM_RESPOND_OPERATION);
   const reviews = new OwnerReview(broker, {
     submit: async (owner, command, poll) => {
       if (!poll) throw new Error('telegram_poll_binding_mismatch');
       const event = await commands.executeTelegramReview(owner, command, poll, deployment.environmentId);
       return { event, delivery: 'pending' };
     },
-  }, policy, authority);
+  }, policy, authority, {
+    // Request changes needs a report route: without one the ForceReply prompt could never be sent.
+    decisions: !callbackDecisions ? ['approve']
+      : TELEGRAM_DECISION_KINDS.filter(kind => kind !== 'request_changes' || config.reportOwner !== undefined),
+    // The Run ticket after an Approve is the one command this entry submits without a poll update (relay() below).
+    ...(callbackDecisions && { runIssuer: (owner: TenantContext, command: unknown) =>
+      commands.execute(owner, command, deployment.environmentId) }),
+  });
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
     ...(roster && { catalog: { environmentId: deployment.environmentId, roster,
@@ -166,6 +178,13 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     bindings.set(context, binding);
     const outbox = new PostgresTelegramOutbox(broker, context, binding, reportAddress, binding.path,
       (sql, eventId) => reviews.telegramCardCurrent(sql, context, binding.path, binding.reviewRef, eventId));
+    if (reviews.telegramDecisions.includes('run')) {
+      await reviews.telegramRunTicket(context, binding.path).catch((error: unknown) => {
+        // Like an unreadable ticket below, an expired open grant must not block reconciliation of queued sends.
+        if (error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') return false;
+        throw error;
+      });
+    }
     const queued = await outbox.queuedEvents();
     const cards = await reviews.telegramCards(context, binding.path, binding.reviewRef, queued).catch((error: unknown) => {
       // A new unreadable ticket must not prevent reconciliation of already queued attempts.
@@ -173,7 +192,8 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       throw error;
     });
     for (const { eventId, card, keyboard } of cards) {
-      await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard));
+      await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard,
+        reviews.telegramDecisions.includes('run') ? callbackCardButtonKinds : undefined));
     }
     return drainTelegramOutbox(outbox, transport, reportAddress, async () => { await host?.gate(); });
   }
@@ -207,6 +227,10 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       }
       if (!prior && updateId < offset) return lane.markCursorConflict(poll);
       topicDenied = false;
+      // #356 F-01: the operator records what this fetch carried before anything acts on it. A Telegram decision is
+      // authorized only for an update recorded here, never for an update object a caller merely holds.
+      const received = callbackDecisions && !prior ? replay.received(envelope) : null;
+      if (received) await lane.receive(update, received);
       const result = host && pilotRejects(envelope) ? { ignored: 'rejected' } as const
         : await replay.dispatch(envelope, { ...update, redelivery: Boolean(prior) }).catch((error: unknown) => {
           if (prior && (error instanceof TelegramSenderDenied
@@ -238,6 +262,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         await lane.discard(update, 'reply');
         dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
+      } else if ('prompt' in result) {
+        // The ForceReply prompt was queued with the receipt; relay() below sends it.
+        dispositions.push({ updateId, disposition: 'command', eventId: result.prompt.receiptId });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }

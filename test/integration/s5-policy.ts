@@ -39,7 +39,7 @@ import { reduce, REDRIVE_SIGNAL } from '../../src/temporal/workflows/protocol.ts
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
 import { GoalOrder } from '../../src/temporal/store.ts';
 import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
-import type { OperationId } from '../../src/contracts/policy.ts';
+import type { BaseOperationId, OperationId } from '../../src/contracts/policy.ts';
 import { args, gogo, hash, isolation, model, organization, personal, planAuthority, planningMetadata, productB, tool } from '../contracts/fixtures.ts';
 import { parkedIncident, parkedSnapshot } from '../fixtures/parked-snapshot.ts';
 import { fixtureReview, seedPlanCritique } from '../fixtures/critique.ts';
@@ -186,7 +186,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_change_prompts', 'telegram_polls', 'telegram_received_updates', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -198,7 +198,11 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
   'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
   'goal_role_routes.role': 'challenger', 'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected',
-  'telegram_review_feedback.subtype': 'question', 'telegram_review_feedback.sender_id': '401', 'workflow_steps.phase': 'planning' };
+  'telegram_review_feedback.subtype': 'question', 'telegram_review_feedback.sender_id': '401',
+  'telegram_change_prompts.sender_id': '401', 'telegram_change_prompts.token': 'A'.repeat(22), 'workflow_steps.phase': 'planning',
+  'telegram_received_updates.kind': 'callback', 'telegram_received_updates.sender_id': '401',
+  'telegram_received_updates.chat_id': '-2001', 'telegram_received_updates.topic_id': '301',
+  'telegram_received_updates.data_digest': sha256('data_digest') };
 const NULLS = new Set(['delivery_attempts.started_at', 'usage_ledger.goal_id', 'usage_ledger.plan_id', 'usage_ledger.task_id',
   'usage_ledger.adjusts_id', 'usage_ledger.provider_request_id', 'usage_reservations.plan_id', 'usage_reservations.task_id',
   'usage_reservations.run_id', 'reasoning_notices.event_id', 'replan_decisions.previous_approval_id']);
@@ -227,6 +231,7 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'budget_window_bindings.generation') row[name] = 0;
     else if (name === 'goal_id') row[name] = goalId;
     else if (key === 'telegram_bindings.binding_id') row[name] = `${goalId}-telegram-binding${suffix}`;
+    else if (key === 'telegram_change_prompts.binding_id') row[name] = `${goalId}-telegram-binding`;
     else if (['telegram_bindings', 'g5_readback_attestations'].includes(table) && name === 'environment_id') row[name] = fixtureDeployment.environmentId;
     else if (table === 'telegram_bindings' && name === 'bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';
     else if (key === 'telegram_bindings.chat_id') row[name] = '-2001';
@@ -1935,7 +1940,7 @@ const resolveCase = (verb: 'repair' | 'end') => telegramCase(`telegram.command.g
       owned('replan.resolve_exhaustion', 'allow', 'allow', await lastCommand(f, target.path))] };
 });
 
-export const GATE_CASES: Readonly<Record<OperationId, GateCase>> = {
+export const GATE_CASES: Readonly<Record<BaseOperationId, GateCase>> = {
   'goal.create': { class: 'entry',
     allow: async f => {
       const w = await world(f);

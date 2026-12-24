@@ -371,7 +371,8 @@ const recovery093Migrations = [...recovery092Migrations, '0093_g5_owner_recovery
 const recovery094Migrations = [...recovery093Migrations, '0094_g5_pre_publish_release.sql'] as const;
 const recovery095Migrations = [...recovery094Migrations, '0095_g5_same_deployment_caller_reissue.sql'] as const;
 const recovery096Migrations = [...recovery095Migrations, '0096_telegram_review_feedback.sql'] as const;
-export const migrations = [...recovery096Migrations, '0097_telegram_catalog_read.sql'] as const;
+const recovery097Migrations = [...recovery096Migrations, '0097_telegram_catalog_read.sql'] as const;
+export const migrations = [...recovery097Migrations, '0102_delegation_envelope.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -623,6 +624,8 @@ const recovery095Manifest = new Map([...recovery094Manifest,
   ['0095_g5_same_deployment_caller_reissue.sql', 'ae1b00e0710652975d2647c96429f25b875366085e1de201f1e0297ca68b6594']]);
 const recovery096Manifest = new Map([...recovery095Manifest,
   ['0096_telegram_review_feedback.sql', '58928629420651a09a362c195a6c70f6e9b3594aa12ce3da45e14d9a482f7c51']]);
+const recovery097Manifest = new Map([...recovery096Manifest,
+  ['0097_telegram_catalog_read.sql', 'c227f4a63f4823c2bb5e9ac404a30e588c2b56f3bbcc88305cf213de44e5fa8e']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -683,8 +686,9 @@ const registryRecoveryCuts = {
   'recovery/094': { names: recovery094Migrations, manifest: recovery094Manifest, failure: 'recovery_094' },
   'recovery/095': { names: recovery095Migrations, manifest: recovery095Manifest, failure: 'recovery_095' },
   'recovery/096': { names: recovery096Migrations, manifest: recovery096Manifest, failure: 'recovery_096' },
-  'recovery/097': { names: migrations, manifest: new Map([...recovery096Manifest,
-    ['0097_telegram_catalog_read.sql', 'c227f4a63f4823c2bb5e9ac404a30e588c2b56f3bbcc88305cf213de44e5fa8e']]), failure: 'recovery_097' },
+  'recovery/097': { names: recovery097Migrations, manifest: recovery097Manifest, failure: 'recovery_097' },
+  'recovery/102': { names: migrations, manifest: new Map([...recovery097Manifest,
+    ['0102_delegation_envelope.sql', '410c38d9f83892485d7158c446be18b94f9d844cacbfc536bf4adec20cc14cac']]), failure: 'recovery_102' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.
@@ -727,7 +731,7 @@ export async function checkDefaultMigrationHistory(sql: Sql, requireHead = false
 }
 
 export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMigrationKeys,
-  release?: 'recovery/014' | keyof typeof registryRecoveryCuts): Promise<void> {
+  release?: 'recovery/014' | keyof typeof registryRecoveryCuts, options?: { delegationOptIn: boolean }): Promise<void> {
   // SQL files are a deployment artifact next to src or two directories above the emitted module.
   const registryCut = release && release !== 'recovery/014' ? registryRecoveryCuts[release] : undefined;
   const registered = release === 'recovery/014' ? [...migrationsThroughS3, recoveryScript] as const
@@ -775,6 +779,9 @@ export async function migrate(pool: ConnectionPool, reasoningKeys?: ReasoningMig
           return deny('migration_history_mismatch');
         }
       } else {
+        if (name === '0102_delegation_envelope.sql') {
+          await sql.query("SELECT set_config('g5.delegation_opt_in', $1, true)", [options?.delegationOptIn ? 'on' : 'off']);
+        }
         await sql.query(script.sql);
         if (name === '0011_reasoning_recovery.sql') {
           const { migrateReasoningContent } = await import('../reasoning/migrate.ts');

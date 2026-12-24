@@ -45,6 +45,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   brain_route_generations: rule(rows([])), brain_source_registrations: rule(rows([])),
   budget_accounts: rule(none), budget_window_bindings: rule(rows(['command'])), pilot_window_owners: rule(none),
   brains: rule(rows(['read'])), checkpoints: rule(goalReaders, command), chunks: acl,
+  // 0102 grants v2_app nothing on these: the issuer login reads them, definer entries write them, and builder
+  // metering reaches them only through v2.delegated_usage_check.
+  delegation_envelopes: rule(none), delegation_issuances: rule(none), delegation_kill_fence: rule(none),
+  delegation_reservations: rule(none),
   delivery_attempts: rule(workers, insert(['dispatch']), update(['dispatch'], [])),
   denials: rule(none), deployment: rule(none), deployment_transition_receipts: rule(none),
   caller_grant_reissue_receipts: rule(none), preplan_close_attestation_key: rule(none), preplan_close_issuances: rule(none), stopped_claim_releases: rule(none), document_acl: rule(none), documents: acl,

@@ -17,7 +17,9 @@ const passwords = z.strictObject({ passwordFile: absolutePath, probePasswordFile
 const decisionsSchema = z.strictObject({
   policyProfile: z.literal('telegram-v3').optional(),
   identities: z.strictObject({ owner: identity, worker: identity }),
-  database: configSchema.shape.database.required()
+  // #246: the delegation issuer DSN stays an opt-in; when present it reaches commission.json only.
+  database: configSchema.shape.database.omit({ delegationAttestor: true, delegationIssuer: true }).required()
+    .extend({ delegationAttestor: absolutePath.optional(), delegationIssuer: absolutePath.optional() })
     .and(z.record(z.string(), absolutePath)),
   githubReadbackTokenFile: absolutePath.optional(),
   custody: z.strictObject({ directory: absolutePath, witness: absolutePath, keyFile: absolutePath }),

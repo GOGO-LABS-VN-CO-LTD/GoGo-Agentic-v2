@@ -600,12 +600,16 @@ function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
 }
 
-void test('#480 canonical decisions retain pre-split PostgreSQL failure labels', () => {
+void test('#480 #558 canonical decisions retain pre-split PostgreSQL failure labels', () => {
   for (const [slot, file, name, currentSlot, currentFile] of [
     ['integration-postgres-a', 'postgres.test.ts', '#415/A-01 dispatched pilot turns keep their slot',
       'integration-postgres-a-entry', 'postgres-a-entry.test.ts'],
     [pgSlot, 'postgres-g5-publication.ts', '#351 G5 CLI Telegram binding and concurrent run conflict',
       'integration-postgres-b-publication-reconcile', 'postgres-g5-publication.ts'],
+    ['integration-postgres-b-recovery', 'postgres-g5-recovery.test.ts', '#497 Owner releases a stopped claim after caller grant expiry',
+      'integration-postgres-b-recovery-resume', 'postgres-g5-recovery-resume.test.ts'],
+    ['integration-postgres-b-recovery', 'postgres-g5-recovery-resume.ts', '#538 G5 resumes the same run after pre-publish denial',
+      'integration-postgres-b-recovery-resume', 'postgres-g5-recovery-resume.ts'],
   ]) {
     const failure = {
       executor: { runId: 12, attempt: 1 }, checkRunId: 34,
@@ -622,6 +626,46 @@ void test('#480 canonical decisions retain pre-split PostgreSQL failure labels',
       ...receipt, diagnostic: { ...receipt.diagnostic, slot: currentSlot, file: currentFile },
     }).success, true);
   }
+  // Labels that no split companion owns stay rejected under the old recovery slot.
+  for (const [file, name] of [
+    ['postgres-g5-recovery.test.ts', '#351 G5 CLI Telegram binding and concurrent run conflict'],
+    ['postgres-g5-publication.ts', '#497 Owner releases a stopped claim after caller grant expiry'],
+  ]) {
+    assert.equal(guestFailureSchema.safeParse({
+      executor: { runId: 12, attempt: 1 }, checkRunId: 34,
+      diagnostic: { slot: 'integration-postgres-b-recovery', file, name, step: 'gate', exit: 1, ordinal: 1,
+        failureType: 'testCodeFailure', pass: 0, fail: 1, skip: 0, tapBytes: 100 },
+    }).success, false, name);
+  }
+});
+
+void test('#558 every case moved to the resume slot stays readable in decisions issued before the cut-over', async t => {
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8')));
+  const resume = policy.roster.find(gate => gate.slot === 'integration-postgres-b-recovery-resume');
+  const recovery = policy.roster.find(gate => gate.slot === 'integration-postgres-b-recovery');
+  assert.ok(resume?.kind === 'tap' && recovery?.kind === 'tap');
+  assert.equal(resume.requiredCases?.length, 6);
+  for (const name of resume.requiredCases ?? []) {
+    await t.test(name, () => {
+      assert.ok(!recovery.requiredCases?.includes(name));
+      // Pre-cut-over records name the recovery entry (before #558) or the shared registrar (stage 1).
+      for (const [file, currentFile] of [['postgres-g5-recovery.test.ts', 'postgres-g5-recovery-resume.test.ts'],
+        ['postgres-g5-recovery-resume.ts', 'postgres-g5-recovery-resume.ts']] as const) {
+        const failure: Record<string, unknown> & { diagnostic: Record<string, unknown> } = {
+          executor: { runId: 12, attempt: 1 }, checkRunId: 34,
+          diagnostic: { slot: recovery.slot, file, name, step: 'gate', exit: 1, ordinal: 1,
+            failureType: 'testCodeFailure', pass: 0, fail: 1, skip: 0, tapBytes: 100 },
+        };
+        assert.deepEqual(guestFailureSchema.parse(failure), failure, file);
+        const receipt = { ...failure, schemaVersion, requestArtifact: { runId: 10, attempt: 1, artifactId: 56,
+          contentDigest: 'a'.repeat(64) }, nonce: 'b'.repeat(64), measuredSha: 'c'.repeat(40) };
+        // New receipts must report the case under the slot that now runs it.
+        assert.equal(failureReceiptSchema.safeParse(receipt).success, false, file);
+        assert.equal(failureReceiptSchema.safeParse({ ...receipt,
+          diagnostic: { ...receipt.diagnostic, slot: resume.slot, file: currentFile } }).success, true, file);
+      }
+    });
+  }
 });
 
 void test('#409 failure receipts expose PostgreSQL case and file labels only in their assigned slot', t => {
@@ -636,6 +680,10 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const recoveryTitle = 'PostgreSQL G5 recovery';
   const recoveryFile = 'postgres-g5-recovery.ts';
   const recoveryCase = '#384 G5 lost push acknowledgement runs only the pending pull';
+  const resumeSlot = 'integration-postgres-b-recovery-resume';
+  const resumeTitle = 'PostgreSQL G5 recovery resume';
+  const resumeFile = 'postgres-g5-recovery-resume.ts';
+  const resumeCase = '#538 G5 resumes the same run after pre-publish denial';
   const entryFile = 'postgres-a-entry.test.ts';
   const entryCase = '#415/A-01 dispatched pilot turns keep their slot';
   const reconcileFile = 'postgres-g5-publication.ts';
@@ -653,6 +701,9 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],
     [pgSlot, pgTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
+    [resumeSlot, resumeTitle, resumeFile, resumeCase, resumeFile, resumeCase],
+    [recoverySlot, recoveryTitle, resumeFile, resumeCase, 'unknown', 'unknown'],
+    [resumeSlot, resumeTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [pgSlot, pgTitle, admissionFile, ready, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, 'PrivateCaseLabel', admissionFile, 'unknown'],

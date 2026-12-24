@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1074,
+      "minimum": 1062,
       "skipped": 53,
       "conditionalCases": []
     },
@@ -17,7 +17,7 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1631,
+      "minimum": 1649,
       "skipped": 66,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
@@ -79,10 +79,19 @@
       "kind": "tap",
       "script": "test:it:b:recovery",
       "title": "PostgreSQL G5 recovery",
-      "minimum": 16,
+      "minimum": 10,
       "requiredCases": [
         "#415/A-02 Owner quarantine resolution requires trusted proof",
-        "#415/A-05 abandon decision belongs to its Owner command",
+        "#415/A-05 abandon decision belongs to its Owner command"
+      ]
+    },
+    {
+      "slot": "integration-postgres-b-recovery-resume",
+      "kind": "tap",
+      "script": "test:it:b:recovery:resume",
+      "title": "PostgreSQL G5 recovery resume",
+      "minimum": 6,
+      "requiredCases": [
         "#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries",
         "#497 Owner releases a stopped claim after caller grant expiry",
         "#499 Owner releases pre-publish denials with zero publication effects",

@@ -16,8 +16,8 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
 const guestSlots = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
-  'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
-  'integration-launcher', 'integration-g5-stop'];
+  'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
+  'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'];
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
@@ -474,7 +474,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 18);
+    assert.equal(roster.length, 19);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
@@ -485,6 +485,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       ['integration-postgres-b-publication', 'test:it:b:publication'],
       ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile'],
       ['integration-postgres-b-recovery', 'test:it:b:recovery'],
+      ['integration-postgres-b-recovery-resume', 'test:it:b:recovery:resume'],
       ['integration-postgres-c', 'test:it:c'],
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
@@ -495,7 +496,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 18\/18 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 19\/19 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -749,5 +750,5 @@ void test('#489 guest-like preflights and runs split V2 slots without the integr
     assert.ok(result.stdout.includes(`[${slot}] swc transform PASS\n`), slot);
     assert.ok(result.stdout.includes(`\n${slot} PASS\n`), slot);
   }
-  assert.match(result.stdout, /^guest-like 20\/20 slots PASS$/m);
+  assert.match(result.stdout, /^guest-like 21\/21 slots PASS$/m);
 });

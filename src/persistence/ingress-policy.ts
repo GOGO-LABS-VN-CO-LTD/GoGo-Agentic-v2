@@ -2,19 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { GrantRefSchema } from '../contracts/expansion.ts';
 import type { GrantRef, Resource } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
-import { OPERATION_REGISTRY } from '../contracts/policy.ts';
-import type { OperationId, PolicyRequest } from '../contracts/policy.ts';
+import { TELEGRAM_CALLBACK_REGISTRY } from '../contracts/policy.ts';
+import type { OperationId, PolicyRequest, RegistryRow } from '../contracts/policy.ts';
 import type { GoalPath } from '../contracts/scope.ts';
 import { sameScope } from '../contracts/scope.ts';
 import type { PolicyGate } from './policy.ts';
 import { transactionIO } from './postgres.ts';
 
-export const operationRegistry: ReadonlyMap<string, typeof OPERATION_REGISTRY[number]> = new Map(
-  OPERATION_REGISTRY.map(row => [row.operationId, row]),
+// Grant subject, purposes, resource kinds and order of every operation id. The versioned registry is a superset of
+// OPERATION_REGISTRY that differs only in the approval class of its Telegram rows; PolicyGate.operation() owns the class.
+export const operationRegistry: ReadonlyMap<string, RegistryRow> = new Map(
+  TELEGRAM_CALLBACK_REGISTRY.map(row => [row.operationId, row]),
 );
 
 export type IngressPolicy = {
-  gate: Pick<PolicyGate, 'authorize' | 'authorizeIn'> & Partial<Pick<PolicyGate, 'checkIn'>>;
+  gate: Pick<PolicyGate, 'authorize' | 'authorizeIn'> & Partial<Pick<PolicyGate, 'checkIn' | 'operation'>>;
   // This port returns a reference from configured authority. PolicyGate resolves and verifies it against PostgreSQL.
   grant: (context: TenantContext, request: Readonly<PolicyRequest>) => Promise<GrantRef | undefined>;
 };

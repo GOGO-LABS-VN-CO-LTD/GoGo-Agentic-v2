@@ -60,7 +60,8 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   'persistence/trace-readback.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   // #354 exercises the command-bound receipt and the stale-route rollback in PostgreSQL C.
   // #355 rechecks goal.read for queued cards; telegram-host covers the allow and revoked grant.
-  'planning/review-ingress.ts': { 'ingressRequest(': 5, '.authorize(': 2, 'authorizeIn(': 3 },
+  // #356 opens the Request changes prompt under its own command-bound decision; telegram-long-poll covers allow and deny.
+  'planning/review-ingress.ts': { 'ingressRequest(': 6, '.authorize(': 2, 'authorizeIn(': 4 },
   'temporal/ingress.ts': { 'ingressRequest(': 3, '.authorize(': 3 },
 };
 const occurrences = (text: string, needle: string) => text.split(needle).length - 1;

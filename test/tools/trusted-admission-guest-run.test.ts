@@ -114,6 +114,7 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
     slot: unit.name, executor: { runId: 2, attempt: 3 }, checkRunId: 4, nonce: request.nonce,
     requestArtifact: { ...request.controller, artifactId: 5, contentDigest: hash(JSON.stringify(request)) },
   };
+  const unexpectedSkips = unit.skipped + 3;
   const gateUrl = new URL('../../tools/trusted-admission/gate.ts', import.meta.url);
   const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
     import { readFileSync } from 'node:fs';
@@ -121,7 +122,7 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
     const { request, record, guest } = JSON.parse(readFileSync(0, 'utf8'));
     runGate(process.argv[1], () => ({ request, slot: record.slot, record }), () => guest);
   `, destination], { encoding: 'utf8', input: JSON.stringify({ request, record,
-    guest: { head, status: `admission-v1 ${head} 0\n`, tap: unitTap({ ...unit, skipped: 50 }) },
+    guest: { head, status: `admission-v1 ${head} 0\n`, tap: unitTap({ ...unit, skipped: unexpectedSkips }) },
   }) });
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
@@ -130,7 +131,7 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
   const failure = failureReceiptSchema.parse(JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')));
   assert.deepEqual(failure, { schemaVersion: 1, ...binding, measuredSha: head, diagnostic: {
     slot, kind: 'host-rejection', reason: 'observation',
-    counts: { directPassed: unit.minimum, skipped: 50, conditionalPassed: 0, failed: 0, todo: 0 },
+    counts: { directPassed: unit.minimum, skipped: unexpectedSkips, conditionalPassed: 0, failed: 0, todo: 0 },
   } });
 
   const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });

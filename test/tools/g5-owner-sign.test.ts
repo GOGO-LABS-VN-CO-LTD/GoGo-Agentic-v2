@@ -350,3 +350,29 @@ void test('#497 Owner signer binds recovery action and canonical claims', async 
     await denied(path(otherAction + '-bad-proof.json'), signer.pem, otherAction, signer.key, signer.pub, input);
   }
 });
+
+void test('#545 Owner CLI signs canonical same-deployment caller reissue claims', async t => {
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const ref = (grantId: string) => ({ grantId, revision: 1, revokeEpoch: 0 });
+  const draft = {
+    planDigest: target.planDigest, version: 1, action: 'reissue-caller-grants', mode: 'same-deployment',
+    environmentId: g5PilotEnvironment, policyDigest: deployment.policyDigest,
+    owner, ownerEpoch: 1, path: { scope, goalId: target.goalId, planId: 'plan' },
+    runId: 'run-1', logicalRunId: 'logical-run-1', workflowLineage: '10000000-0000-4000-8000-000000000001',
+    expectedGeneration: 1, approvalId: 'approval', nonce: 'reissue-nonce',
+    predecessors: { 'goal.create': ref('create'), 'goal.control.owner': ref('control'), 'goal.read': ref('read') },
+    sourceCustodyDigest: 'c'.repeat(64), issuedAt: expiry(0), expiresAt: expiry(15 * 60_000),
+  };
+  const input = await f.file('caller-reissue.json', JSON.stringify(draft));
+  const output = f.path('caller-reissue-signed.json');
+  success('reissue-caller-grants', signer.key, signer.pub, input, output);
+  const signed = JSON.parse(await readFile(output, 'utf8')) as { claims: unknown; signature: string };
+  assert.deepEqual(signed.claims, draft);
+  assert.ok(verify(null, Buffer.from(canonicalize(1, draft)), signer.publicKey, Buffer.from(signed.signature, 'base64url')));
+  for (const invalid of [{ transitionReceiptId: 'a'.repeat(64) }, { sourceCustodyDigest: undefined },
+    { expiresAt: expiry(15 * 60_000 + 1) }, { expiresAt: expiry(0) }]) {
+    await f.file('caller-reissue.json', JSON.stringify({ ...draft, ...invalid }));
+    await denied(f.path('invalid-reissue'), signer.pem, 'reissue-caller-grants', signer.key, signer.pub, input);
+  }
+});

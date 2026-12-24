@@ -7,7 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest } from '../../contracts/scope.ts';
 import { canonicalDigest } from '../../contracts/digests.ts';
-import { sandboxPublishArguments, StopResultSchema } from '../../contracts/execution.ts';
+import { hasLocalPublishConflict, publishDeliveryKey, sandboxPublishArguments, StopResultSchema } from '../../contracts/execution.ts';
 import type { ExecutionRequest, ExecutionWrite, StopResult } from '../../contracts/execution.ts';
 import { dispatchResponse } from '../../persistence/effects.ts';
 import { g5PublishVerified } from '../../persistence/g5-verification.ts';
@@ -23,6 +23,9 @@ import type { WorkspaceLeaseCoordinator } from './workspace-leases.ts';
 import { worktreeGitLink } from './worktrees.ts';
 import type { WorkspaceBinding } from './worktrees.ts';
 import { publishQuarantined } from './publish-quarantine.ts';
+import { publishProofConflict } from './entry-diagnostic.ts';
+import { readPublisherLegacyObservation } from './legacy-publish-absence.ts';
+import { withPublishLedgerWrite } from './publish-ledger-lifecycle.ts';
 
 export type PublishTarget = Readonly<{ repositoryId: number; installationId: number; owner: string; repo: string }>;
 export type Pull = { number: number; url: string; sha: string };
@@ -42,15 +45,7 @@ export const PreparedPublishSchema = z.strictObject({ intent: z.string(), sha: z
 export const DiscardedPublishSchema = z.strictObject({ intent: z.string(), status: z.literal('discarded') });
 const preparation = z.union([PreparedPublishSchema, DiscardedPublishSchema]);
 
-export function publishDeliveryKey(action: string, attemptId: string) {
-  return canonicalDigest({ action, attemptId });
-}
-
-export function hasLocalPublishConflict(db: DatabaseSync, actionId: string): boolean {
-  // Older ledgers only have g5_publish. The control reader opens them read-only.
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='g5_publish_conflicts'").get()
-    && !!db.prepare('SELECT 1 FROM g5_publish_conflicts WHERE action_id=?').get(actionId);
-}
+export { hasLocalPublishConflict, publishDeliveryKey } from '../../contracts/execution.ts';
 
 export { publishQuarantined } from './publish-quarantine.ts';
 
@@ -70,6 +65,11 @@ export function publishIntentDigest(write: ExecutionWrite, target: PublishTarget
   const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
   return canonicalDigest({ planDigest, approvedInputDigest, target, baseRef: write.baseRef, baseSha: write.baseSha,
     head: 'refs/heads/g5/' + action, files: [write.file] });
+}
+
+export function prePublishAbsenceDigest(proof: { requestDigest: string; attemptId: string; verifiedStopDigest: string;
+  localIntent: string; logicalIntent: string; target: PublishTarget; ref: string }) {
+  return canonicalDigest({ kind: 'g5-pre-publish-denial-absence', ...proof });
 }
 
 class PublishDenied extends Error {
@@ -115,13 +115,15 @@ export class SandboxPublisher {
   constructor(private readonly ledgerPath: string, private readonly connect: PublishConnection) {}
 
   #ledger<T>(work: (db: DatabaseSync) => T): T {
-    const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
-    const db = new DatabaseSync(this.ledgerPath);
-    try {
-      db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;
-        CREATE TABLE IF NOT EXISTS g5_publish (key TEXT PRIMARY KEY, prepared TEXT NOT NULL, receipt TEXT, push_dispatched INTEGER NOT NULL DEFAULT 0, pull_dispatched INTEGER NOT NULL DEFAULT 0)`);
-      return work(db);
-    } finally { db.close(); }
+    return withPublishLedgerWrite(this.ledgerPath, () => {
+      const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+      const db = new DatabaseSync(this.ledgerPath);
+      try {
+        db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;
+          CREATE TABLE IF NOT EXISTS g5_publish (key TEXT PRIMARY KEY, prepared TEXT NOT NULL, receipt TEXT, push_dispatched INTEGER NOT NULL DEFAULT 0, pull_dispatched INTEGER NOT NULL DEFAULT 0)`);
+        return work(db);
+      } finally { db.close(); }
+    });
   }
 
   #read(key: string) {
@@ -129,6 +131,8 @@ export class SandboxPublisher {
     return this.#ledger(db => {
       const row = db.prepare('SELECT prepared, receipt, push_dispatched, pull_dispatched FROM g5_publish WHERE key=?').get(key);
       if (!row) return undefined;
+      if ((row.push_dispatched !== 0 && row.push_dispatched !== 1)
+          || (row.pull_dispatched !== 0 && row.pull_dispatched !== 1)) throw new Error('publish_key_conflict');
       const value = preparation.parse(JSON.parse(String(row.prepared)));
       const markers = { pushDispatched: row.push_dispatched === 1,
         pullDispatched: row.pull_dispatched === 1, receipt: row.receipt === null ? undefined : PublishReceiptSchema.parse(JSON.parse(String(row.receipt))) };
@@ -153,7 +157,7 @@ export class SandboxPublisher {
     leases: Pick<WorkspaceLeaseCoordinator, 'withMutation' | 'recordStop'>; store: SavedWorkStore; assertApproval: (sql: Sql) => Promise<void>;
     runSql: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
     cancellation?: ReturnType<typeof attemptCancellation>;
-    logical?: { runId: string; request: ExecutionRequest; approvedInputDigest: string; approvalPolicyVersion: string };
+    logical?: { runId: string; request: ExecutionRequest; approvedInputDigest: string; approvalPolicyVersion: string; deployment?: { environmentId: string; policyDigest: string } };
     stopped?: { root: string; receipt: StopResult; gitLink?: string; publishReady?: boolean; diagnostic?: BuilderDiagnostic };
   }, onFenceLoss: 'defer' | 'reconcile' = 'defer'): Promise<ExecutionSuccess | { status: 'blocked'; reason: string }
     | { status: 'denied'; reason: 'workspace_path_denied' } | undefined> {
@@ -184,9 +188,15 @@ export class SandboxPublisher {
     const ownLedgerKey = publishDeliveryKey(key, attemptId);
     const historical = this.#read(key);
     const carried = logical && (await runSql(sql => sql.query(`SELECT s.successor_lease_epoch,a.attempt_id,a.local_intent,
-        COALESCE(p.logical_intent,a.logical_intent) AS logical_intent,p.head_sha,p.action_id
+        COALESCE(p.logical_intent,a.logical_intent) AS logical_intent,p.head_sha,p.action_id,
+        a.observation_digest,c.request_digest,c.verified_stop_digest,c.lease_epoch AS predecessor_lease_epoch,
+        s.predecessor_request_id,s.checkpoint_digest,s.generation,s.logical_run_id
       FROM v2.scheduler_claim_successions s LEFT JOIN v2.g5_publish_absences a
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id)
+      LEFT JOIN v2.scheduler_claims c
+        ON (c.scope_id,c.goal_id,c.plan_id,c.task_id,c.request_id,c.attempt_id,c.request_digest)=
+           (a.scope_id,a.goal_id,a.plan_id,a.task_id,a.request_id,a.attempt_id,a.request_digest)
+        AND c.disposition='stopped_for_successor'
       LEFT JOIN v2.g5_publish_pull_successors p
         ON (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.predecessor_request_id)=(p.scope_id,p.goal_id,p.plan_id,p.task_id,p.request_id)
       WHERE (s.scope_id,s.goal_id,s.plan_id,s.task_id,s.successor_request_id)=($1,$2,$3,$4,$5)
@@ -197,9 +207,34 @@ export class SandboxPublisher {
       if (Number(carried.successor_lease_epoch) !== binding.leaseEpoch || carried.logical_intent !== logicalIntent
           || adoptedHead && carried.action_id !== key) throw new Error('publish_key_conflict');
       if (!adoptedHead) {
-        const predecessor = this.#read(publishDeliveryKey(key, String(carried.attempt_id))) ?? historical;
-        if (!predecessor || predecessor.value.intent !== carried.local_intent
-            || predecessor.pushDispatched || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+        const predecessorDelivery = this.#read(publishDeliveryKey(key, String(carried.attempt_id)));
+        const predecessor = predecessorDelivery ?? historical;
+        if (predecessorDelivery && historical) throw new Error('publish_key_conflict');
+        const proof = z.object({ request_digest: digest, attempt_id: digest, verified_stop_digest: digest,
+          local_intent: digest, logical_intent: digest, observation_digest: digest }).safeParse(carried).data;
+        if (!proof) throw new Error('publish_key_conflict');
+        const { request_digest: requestDigest, attempt_id: predecessorAttempt, verified_stop_digest: verifiedStopDigest,
+          local_intent: localIntent, logical_intent: carriedIntent, observation_digest: observation } = proof;
+        const absence = prePublishAbsenceDigest({ requestDigest, attemptId: predecessorAttempt,
+          verifiedStopDigest, localIntent, logicalIntent: carriedIntent, target, ref });
+        const preparedAbsence = canonicalDigest({ intent: localIntent, requestDigest, target, ref, observation: 'absent' });
+        if (observation === preparedAbsence) {
+          if (!predecessor || predecessor.value.intent !== localIntent || predecessor.pushDispatched
+              || predecessor.pullDispatched || predecessor.receipt) throw new Error('publish_key_conflict');
+        } else if (observation === absence) {
+          if (predecessor) throw new Error('publish_key_conflict');
+        } else {
+          try {
+            const { claims } = readPublisherLegacyObservation(this.ledgerPath, observation, absence);
+            const deployment = logical.deployment;
+            if (predecessor || claims.environmentId !== deployment?.environmentId || claims.policyDigest !== deployment.policyDigest
+                || claims.goalId !== path.goalId || claims.logicalRunId !== logical.runId || claims.logicalRunId !== carried.logical_run_id
+                || claims.predecessorRequestId !== carried.predecessor_request_id || claims.requestDigest !== requestDigest
+                || claims.attemptId !== predecessorAttempt || claims.verifiedStopDigest !== verifiedStopDigest
+                || claims.checkpointDigest !== carried.checkpoint_digest || String(claims.generation) !== String(carried.generation)
+                || Number(carried.predecessor_lease_epoch) + 1 !== binding.leaseEpoch) throw new Error('legacy_publish_binding');
+          } catch (cause) { throw publishProofConflict(cause); }
+        }
       }
     }
     const prior = this.#read(ledgerKey);
@@ -537,10 +572,14 @@ export class SandboxPublisher {
             try { observed = worktreeGitLink(root); } catch { /* An unreadable link cannot prove identity. */ }
             if (gitLink !== observed) throw new PublishDenied('worktree_identity_changed');
           }
-          if (input.logical && !existsSync(this.ledgerPath)) this.#ledger(() => undefined);
           const saved = store.captureForExecution(binding, attemptId, receipt, false, stopped.diagnostic);
-          if ('status' in saved) throw new PublishDenied(saved.reason);
-          if (publishReady === false || receipt.observation.exitCode !== 0) throw new PublishDenied('execution_failed');
+          if ('status' in saved || publishReady === false || receipt.observation.exitCode !== 0) {
+            const reason = 'status' in saved ? saved.reason : 'execution_failed';
+            if (reason !== 'workspace_path_denied' && input.logical && !existsSync(this.ledgerPath)) {
+              this.#ledger(() => undefined);
+            }
+            throw new PublishDenied(reason);
+          }
           await assertApproval(sql);
           const stopProof = cancellation?.proveStop(canonicalDigest({ receipt, evidence: saved.evidenceRef }));
           work = PreparedPublishSchema.parse({ intent, root, stop: receipt, stopProof,

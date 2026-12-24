@@ -1125,7 +1125,7 @@ void test('S2 unprivileged suite jobs have no secrets, environment, Actions cach
 void test('GOGO-82 T2 executor enables KVM in its own step before the host gate it binds', () => {
   const suite = workflowText('executor').split('\n  suite:\n')[1]?.split('\n  collect:\n')[0];
   assert.ok(suite);
-  assert.match(suite, /^    timeout-minutes: 36$/m);
+  assert.match(suite, /^    timeout-minutes: 45$/m);
   const steps = suite.split(/^ {6}- /m).slice(1);
   const kvm = steps.findIndex(step => step.startsWith('name: Enable KVM for the admission guest\n'));
   const host = steps.findIndex(step => step.startsWith('name: Admission host gate\n'));
@@ -1167,7 +1167,7 @@ void test('#281 fail-fast is enabled for the executor suite matrix', () => {
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
-  assert.equal(all.length, 20);
+  assert.equal(all.length, 21);
   assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.

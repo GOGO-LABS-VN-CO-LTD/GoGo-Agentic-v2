@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,8 @@ import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { slotReport } from '../../tools/slot-report.ts';
 import { failureReceiptSchema, guestFailureSchema, hash, policyPath, policySchema, rosterDigest, schemaVersion, selectRoster } from '../../tools/trusted-admission/contract.ts';
 import type { gateInput } from '../../tools/trusted-admission/control.ts';
-import { captureGuestTap, guestResult } from '../../tools/trusted-admission/gate.ts';
+import { captureGuestTap, guestResult, readCandidateBaseline } from '../../tools/trusted-admission/gate.ts';
+import { requireAdmittedPostgresACases, requirePostgresACases } from '../../tools/postgres-a-baseline.ts';
 import { critiqueASlot, dispatchPlannerSlot, transitionCloseSlot } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { git } from '../../tools/trusted-admission/github.ts';
@@ -258,6 +259,50 @@ function runGateFixture(dir: string, destination: string, head: string, fixture:
   });
 }
 
+// #554 F-01: under 1 MiB of text whose 40 results share a 200 KB ancestor, so the paths expand to about 8 MB.
+function expandingTap() {
+  const children = Array.from({ length: 40 }, (_, index) => `    ok ${index + 1} - child ${index + 1}`);
+  return [...children, `ok 1 - ${'x'.repeat(200_000)}`, ''].join('\n');
+}
+
+void test('#554 F-01 admission bounds the expanded PostgreSQL A paths of a candidate baseline and guest TAP', () => {
+  const slot = 'integration-postgres-a';
+  const baseline = readFileSync(new URL('../../tools/postgres-a-baseline/a.tap', import.meta.url), 'utf8');
+  const expanding = expandingTap();
+  assert.ok(Buffer.byteLength(expanding) < 1024 * 1024);
+  const bound = /PostgreSQL A TAP expanded case paths exceed 4194304 bytes/u;
+  assert.throws(() => requireAdmittedPostgresACases(slot, baseline, expanding), bound);
+  assert.throws(() => requireAdmittedPostgresACases(slot, baseline + expanding, baseline), bound);
+  // The parent appears in 32 expanded paths: 2 Mi UTF-16 code units, but 6 MiB in UTF-8.
+  const children = Array.from({ length: 31 }, (_, index) => `    ok ${index + 1} - child`);
+  const unicodeTap = [baseline, ...children, `ok 1 - ${'界'.repeat(64 * 1024)}`].join('\n');
+  assert.throws(() => requireAdmittedPostgresACases(slot, unicodeTap, unicodeTap), bound);
+  // Real baselines stay far below the bound, and the ordinary CI comparison has no bound.
+  assert.doesNotThrow(() => requireAdmittedPostgresACases(slot, baseline, baseline));
+  assert.throws(() => requirePostgresACases(slot, expanding), /TAP case multiset differs from Linux baseline/u);
+});
+
+// Wrap PostgreSQL A baseline rows in the protected suite, as the guest reports them.
+function postgresATap(title: string, baselineText: string) {
+  const rows = baselineText.trimEnd().split('\n');
+  const suiteEnd = rows.length - 1;
+  const children = rows.slice(0, suiteEnd);
+  const suiteStart = children.findLastIndex(line => line.startsWith('ok ')) + 1;
+  const directCases = children.slice(suiteStart).filter(line => line.startsWith('    ok ')).length;
+  return [
+    ...children.slice(0, suiteStart), `# Subtest: ${title}`, ...children.slice(suiteStart),
+    `    1..${directCases}`, rows[suiteEnd], `# tests ${rows.length}`, '# fail 0', '# skipped 0', '# todo 0',
+  ].join('\n');
+}
+
+function postgresAGate(head: string, suffix: string) {
+  const slot = `integration-postgres-${suffix}`;
+  const gate = gateFixtureInput(head, slot).request.roster.find(entry => entry.slot === slot);
+  assert.ok(gate?.kind === 'tap');
+  const baseline = readFileSync(new URL(`../../tools/postgres-a-baseline/${suffix}.tap`, import.meta.url), 'utf8');
+  return { slot, gate, baseline };
+}
+
 for (const [suffix, missing, duplicate] of [
   ['a', 'F-02 PG same-scope extra destination Goal without intake appears in receipt',
     'F-01 PG missing current plan preserves history and admission stays closed'],
@@ -266,22 +311,12 @@ for (const [suffix, missing, duplicate] of [
   void test(`#480 protected guest requires the PostgreSQL ${suffix} case multiset`, t => {
     const dir = scratch(t);
     const head = 'a'.repeat(40);
-    const slot = `integration-postgres-${suffix}`;
-    const gate = gateFixtureInput(head, slot).request.roster.find(entry => entry.slot === slot);
-    assert.ok(gate?.kind === 'tap');
-    const baseline = new URL(`../../tools/postgres-a-baseline/${suffix}.tap`, import.meta.url);
-    const rows = readFileSync(baseline, 'utf8').trimEnd().split('\n');
-    const suiteEnd = rows.length - 1;
-    const children = rows.slice(0, suiteEnd);
-    const suiteStart = children.findLastIndex(line => line.startsWith('ok ')) + 1;
-    const directCases = children.slice(suiteStart).filter(line => line.startsWith('    ok ')).length;
-    const tap = [
-      ...children.slice(0, suiteStart), `# Subtest: ${gate.title}`, ...children.slice(suiteStart),
-      `    1..${directCases}`, rows[suiteEnd], `# tests ${rows.length}`, '# fail 0', '# skipped 0', '# todo 0',
-    ].join('\n');
+    const { slot, gate, baseline } = postgresAGate(head, suffix);
+    const tap = postgresATap(gate.title, baseline);
     for (const [name, log, valid] of [['baseline', tap, true], ['duplicate', tap.replace(missing, duplicate), false]] as const) {
       const destination = join(dir, name);
-      const result = runGateFixture(dir, destination, head, { head, status: `admission-v1 ${head} 0\n`, tap: log }, 'fixture', slot);
+      const result = runGateFixture(dir, destination, head,
+        { head, status: `admission-v1 ${head} 0\n`, tap: log, baseline }, 'fixture', slot);
       assert.ifError(result.error);
       assert.equal(result.status, valid ? 0 : 1, result.stderr);
       assert.equal(existsSync(join(destination, 'manifest.json')), valid);
@@ -291,7 +326,104 @@ for (const [suffix, missing, duplicate] of [
       }
     }
   });
+
+  void test(`#554 PostgreSQL ${suffix} admission compares guest TAP with the additive candidate baseline`, t => {
+    const dir = scratch(t);
+    const head = 'c'.repeat(40);
+    const { slot, gate, baseline } = postgresAGate(head, suffix);
+    const rows = baseline.trimEnd().split('\n');
+    const suiteEnd = rows.length - 1;
+    const lines = (edit: (rows: string[]) => void) => {
+      const copy = [...rows];
+      edit(copy);
+      return copy.join('\n') + '\n';
+    };
+    // A nested child under the last direct case, as #367 adds children: the direct-suite minimum is unchanged.
+    assert.match(rows[suiteEnd - 2] ?? '', /^ {4}ok /u);
+    const added = lines(copy => copy.splice(suiteEnd - 1, 0, '        ok 1 - \\#554 candidate adds a PostgreSQL A case'));
+    // Keeping a protected path at a greater multiplicity is still additive.
+    const nested = rows.findIndex(line => line.startsWith('        ok '));
+    assert.ok(nested >= 0);
+    const repeated = lines(copy => copy.splice(nested + 1, 0, copy[nested]!));
+    // Edits below stay nested, so the direct-case count and ordinals keep the observation valid.
+    const dropped = lines(copy => copy.splice(nested, 1));
+    const replaced = lines(copy => copy.splice(nested, 1, copy[nested]!.replace(/ - .+$/u, ' - #554 candidate renames a protected case')));
+    const extraTap = lines(copy => copy.splice(suiteEnd - 1, 0, '        ok 1 - \\#554 candidate adds a PostgreSQL A case',
+      '        ok 2 - #554 guest reports an extra case'));
+    const scenarios: [name: string, candidate: string | undefined, tap: string, admitted: boolean][] = [
+      ['unchanged', baseline, baseline, true],
+      ['added', added, added, true],
+      ['repeated', repeated, repeated, true],
+      // Develop compared with its protected file, so a candidate adding a case could never be admitted.
+      ['added-tap-protected-baseline', baseline, added, false],
+      ['protected-tap-added-baseline', added, baseline, false],
+      ['dropped', dropped, dropped, false],
+      ['replaced', replaced, replaced, false],
+      ['missing-baseline', undefined, baseline, false],
+      ['unparseable-baseline', '    ok 1 - orphan\n', baseline, false],
+      ['guest-missing', added, dropped, false],
+      ['guest-extra', added, extraTap, false],
+      ['guest-duplicate', baseline, repeated, false],
+      ['expanded-baseline', expandingTap(), baseline, false],
+    ];
+    for (const [name, candidate, log, admitted] of scenarios) {
+      const destination = join(dir, name);
+      const result = runGateFixture(dir, destination, head, {
+        head, status: `admission-v1 ${head} 0\n`, tap: postgresATap(gate.title, log),
+        ...(candidate === undefined ? {} : { baseline: candidate }),
+      }, 'fixture', slot);
+      assert.ifError(result.error);
+      assert.equal(result.status, admitted ? 0 : 1, `${name}: ${result.stderr}`);
+      assert.equal(existsSync(join(destination, 'manifest.json')), admitted, name);
+      if (!admitted) {
+        assert.match(result.stderr, /PostgreSQL A TAP case multiset differs from the guest baseline/u, name);
+        const receipt = JSON.parse(readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8')) as
+          { diagnostic: { kind: string; reason: string } };
+        assert.deepEqual([receipt.diagnostic.kind, receipt.diagnostic.reason], ['host-rejection', 'postgres-case-multiset'], name);
+        assert.ok(!result.stderr.includes('#554'), name);
+      }
+    }
+  });
 }
+
+void test('#554 the gate reads only a regular candidate PostgreSQL A baseline blob from the candidate commit', t => {
+  const dir = scratch(t);
+  const repo = join(dir, 'repo');
+  mkdirSync(join(repo, 'tools', 'postgres-a-baseline'), { recursive: true });
+  const run = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', env: {
+    ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  } }).trim();
+  run('init', '--quiet');
+  const commit = (files: Record<string, string | Buffer | { link: string } | null>) => {
+    for (const [path, value] of Object.entries(files)) {
+      const full = join(repo, path);
+      rmSync(full, { force: true });
+      if (value === null) continue;
+      if (typeof value === 'string' || Buffer.isBuffer(value)) writeFileSync(full, value);
+      else symlinkSync(value.link, full);
+    }
+    run('add', '--all');
+    run('commit', '--quiet', '--allow-empty', '-m', 'fixture');
+    return run('rev-parse', 'HEAD');
+  };
+  const a = 'tools/postgres-a-baseline/a.tap';
+  const entry = 'tools/postgres-a-baseline/a-entry.tap';
+  const regular = commit({ [a]: 'ok 1 - candidate a\n', [entry]: 'ok 1 - candidate entry\n' });
+  assert.equal(readCandidateBaseline(repo, regular, 'integration-postgres-a'), 'ok 1 - candidate a\n');
+  assert.equal(readCandidateBaseline(repo, regular, 'integration-postgres-a-entry'), 'ok 1 - candidate entry\n');
+  assert.equal(readCandidateBaseline(repo, regular, 'integration-postgres-b-publication'), undefined);
+  const linked = commit({ [a]: { link: 'a-entry.tap' } });
+  assert.equal(readCandidateBaseline(repo, linked, 'integration-postgres-a'), undefined);
+  // The candidate commit is read, never the working tree or another commit.
+  assert.equal(readCandidateBaseline(repo, regular, 'integration-postgres-a'), 'ok 1 - candidate a\n');
+  const removed = commit({ [a]: null });
+  assert.equal(readCandidateBaseline(repo, removed, 'integration-postgres-a'), undefined);
+  const oversized = commit({ [a]: 'x'.repeat(1024 * 1024 + 1) });
+  assert.equal(readCandidateBaseline(repo, oversized, 'integration-postgres-a'), undefined);
+  const invalid = commit({ [a]: Buffer.from([0x6f, 0x6b, 0xff, 0x0a]) });
+  assert.equal(readCandidateBaseline(repo, invalid, 'integration-postgres-a'), undefined);
+});
 
 void test('GOGO-82 a failing gate command appends a failure line and never the success receipt', t => {
   const fixture = guestFixture(t);
@@ -468,12 +600,16 @@ function slotFailure(t: TestContext, tap: string, slot = lifecycleSlot) {
   return { diagnostic: receipt.diagnostic, output: result.stdout + result.stderr + text };
 }
 
-void test('#480 canonical decisions retain pre-split PostgreSQL failure labels', () => {
+void test('#480 #558 canonical decisions retain pre-split PostgreSQL failure labels', () => {
   for (const [slot, file, name, currentSlot, currentFile] of [
     ['integration-postgres-a', 'postgres.test.ts', '#415/A-01 dispatched pilot turns keep their slot',
       'integration-postgres-a-entry', 'postgres-a-entry.test.ts'],
     [pgSlot, 'postgres-g5-publication.ts', '#351 G5 CLI Telegram binding and concurrent run conflict',
       'integration-postgres-b-publication-reconcile', 'postgres-g5-publication.ts'],
+    ['integration-postgres-b-recovery', 'postgres-g5-recovery.test.ts', '#497 Owner releases a stopped claim after caller grant expiry',
+      'integration-postgres-b-recovery-resume', 'postgres-g5-recovery-resume.test.ts'],
+    ['integration-postgres-b-recovery', 'postgres-g5-recovery-resume.ts', '#538 G5 resumes the same run after pre-publish denial',
+      'integration-postgres-b-recovery-resume', 'postgres-g5-recovery-resume.ts'],
   ]) {
     const failure = {
       executor: { runId: 12, attempt: 1 }, checkRunId: 34,
@@ -490,18 +626,64 @@ void test('#480 canonical decisions retain pre-split PostgreSQL failure labels',
       ...receipt, diagnostic: { ...receipt.diagnostic, slot: currentSlot, file: currentFile },
     }).success, true);
   }
+  // Labels that no split companion owns stay rejected under the old recovery slot.
+  for (const [file, name] of [
+    ['postgres-g5-recovery.test.ts', '#351 G5 CLI Telegram binding and concurrent run conflict'],
+    ['postgres-g5-publication.ts', '#497 Owner releases a stopped claim after caller grant expiry'],
+  ]) {
+    assert.equal(guestFailureSchema.safeParse({
+      executor: { runId: 12, attempt: 1 }, checkRunId: 34,
+      diagnostic: { slot: 'integration-postgres-b-recovery', file, name, step: 'gate', exit: 1, ordinal: 1,
+        failureType: 'testCodeFailure', pass: 0, fail: 1, skip: 0, tapBytes: 100 },
+    }).success, false, name);
+  }
+});
+
+void test('#558 every case moved to the resume slot stays readable in decisions issued before the cut-over', async t => {
+  const policy = policySchema.parse(JSON.parse(readFileSync(new URL(`../../${policyPath}`, import.meta.url), 'utf8')));
+  const resume = policy.roster.find(gate => gate.slot === 'integration-postgres-b-recovery-resume');
+  const recovery = policy.roster.find(gate => gate.slot === 'integration-postgres-b-recovery');
+  assert.ok(resume?.kind === 'tap' && recovery?.kind === 'tap');
+  assert.equal(resume.requiredCases?.length, 6);
+  for (const name of resume.requiredCases ?? []) {
+    await t.test(name, () => {
+      assert.ok(!recovery.requiredCases?.includes(name));
+      // Pre-cut-over records name the recovery entry (before #558) or the shared registrar (stage 1).
+      for (const [file, currentFile] of [['postgres-g5-recovery.test.ts', 'postgres-g5-recovery-resume.test.ts'],
+        ['postgres-g5-recovery-resume.ts', 'postgres-g5-recovery-resume.ts']] as const) {
+        const failure: Record<string, unknown> & { diagnostic: Record<string, unknown> } = {
+          executor: { runId: 12, attempt: 1 }, checkRunId: 34,
+          diagnostic: { slot: recovery.slot, file, name, step: 'gate', exit: 1, ordinal: 1,
+            failureType: 'testCodeFailure', pass: 0, fail: 1, skip: 0, tapBytes: 100 },
+        };
+        assert.deepEqual(guestFailureSchema.parse(failure), failure, file);
+        const receipt = { ...failure, schemaVersion, requestArtifact: { runId: 10, attempt: 1, artifactId: 56,
+          contentDigest: 'a'.repeat(64) }, nonce: 'b'.repeat(64), measuredSha: 'c'.repeat(40) };
+        // New receipts must report the case under the slot that now runs it.
+        assert.equal(failureReceiptSchema.safeParse(receipt).success, false, file);
+        assert.equal(failureReceiptSchema.safeParse({ ...receipt,
+          diagnostic: { ...receipt.diagnostic, slot: resume.slot, file: currentFile } }).success, true, file);
+      }
+    });
+  }
 });
 
 void test('#409 failure receipts expose PostgreSQL case and file labels only in their assigned slot', t => {
   const admissionSlot = 'integration-postgres-c';
   const admissionTitle = 'PostgreSQL G5 ordered pilot admission';
   const admissionFile = 'postgres-g5-admission.test.ts';
+  const telegramFile = 'telegram-host-poll.test.ts';
+  const telegramCase = '#352 Telegram host gate fences dispatch and reply';
   const ready = '#365 production dispatch and planning: ready';
   const window = '#372 G5 pilot launcher manifests bind each run to its G3 window';
   const recoverySlot = 'integration-postgres-b-recovery';
   const recoveryTitle = 'PostgreSQL G5 recovery';
   const recoveryFile = 'postgres-g5-recovery.ts';
   const recoveryCase = '#384 G5 lost push acknowledgement runs only the pending pull';
+  const resumeSlot = 'integration-postgres-b-recovery-resume';
+  const resumeTitle = 'PostgreSQL G5 recovery resume';
+  const resumeFile = 'postgres-g5-recovery-resume.ts';
+  const resumeCase = '#538 G5 resumes the same run after pre-publish denial';
   const entryFile = 'postgres-a-entry.test.ts';
   const entryCase = '#415/A-01 dispatched pilot turns keep their slot';
   const reconcileFile = 'postgres-g5-publication.ts';
@@ -514,9 +696,14 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
     [pgSlot, pgTitle, reconcileFile, reconcileCase, reconcileFile, 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
     [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
+    [admissionSlot, admissionTitle, telegramFile, telegramCase, telegramFile, telegramCase],
+    [pgSlot, pgTitle, telegramFile, telegramCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],
     [pgSlot, pgTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
+    [resumeSlot, resumeTitle, resumeFile, resumeCase, resumeFile, resumeCase],
+    [recoverySlot, recoveryTitle, resumeFile, resumeCase, 'unknown', 'unknown'],
+    [resumeSlot, resumeTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [pgSlot, pgTitle, admissionFile, ready, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, 'PrivateCaseLabel', admissionFile, 'unknown'],
@@ -896,9 +1083,9 @@ const qemuCases = [
 ] as const;
 
 void test('GOGO-314 QEMU rejects timeouts outside the guest cap before launching', () => {
-  for (const timeout of [0, -1, 1.5, 1_080_001, NaN, Infinity]) {
+  for (const timeout of [0, -1, 1.5, 1_800_001, NaN, Infinity]) {
     assert.throws(() => captureGuestTap('/nonexistent-guest-directory', timeout), {
-      name: 'RangeError', message: /timeout must be an integer between 1 and 1080000 ms/,
+      name: 'RangeError', message: /timeout must be an integer between 1 and 1800000 ms/,
     }, `timeout ${timeout}`);
   }
 });

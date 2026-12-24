@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict';
+import { lstat } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { digest, id, revision, TaskPathSchema } from '../../src/contracts/scope.ts';
@@ -14,5 +16,17 @@ export function seedEmptyPublishLedger(path: string) {
   try {
     ledger.exec(`CREATE TABLE g5_publish (key TEXT PRIMARY KEY, prepared TEXT NOT NULL, receipt TEXT,
       push_dispatched INTEGER NOT NULL DEFAULT 0, pull_dispatched INTEGER NOT NULL DEFAULT 0)`);
+  } finally { ledger.close(); }
+}
+
+export async function prepareD1RecoveryLedger(ledgerPath: string, mode: 'd1-empty-ledger' | 'd1-revoked-root' | 'd1-missing-ledger') {
+  if (mode === 'd1-missing-ledger') {
+    await assert.rejects(lstat(ledgerPath), { code: 'ENOENT' });
+    return;
+  }
+  const ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+  try {
+    assert.equal(ledger.prepare('SELECT 1 FROM g5_publish LIMIT 1').get(), undefined);
+    assert.equal(ledger.prepare("SELECT 1 FROM sqlite_master WHERE name='g5_publish_conflicts'").get(), undefined);
   } finally { ledger.close(); }
 }

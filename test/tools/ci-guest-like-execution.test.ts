@@ -16,8 +16,8 @@ import { policySchema } from '../../tools/trusted-admission/contract.ts';
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const tunnels = ['erspan0', 'gre0', 'gretap0', 'ip6gre0', 'ip6tnl0', 'sit0', 'tunl0'];
 const guestSlots = ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
-  'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
-  'integration-launcher', 'integration-g5-stop'];
+  'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
+  'integration-postgres-c', 'integration-launcher', 'integration-g5-stop'];
 const daemonSlots = ['integration-temporal-lifecycle', ...pilotSlots, 'integration-temporal-workflow',
   'integration-temporal-brain', 'integration-temporal-br20', 'integration-g5-workspace'];
 
@@ -190,9 +190,9 @@ if (args[0] === 'run' && gate) {
   }
   if (mounts.includes('type=bind,src=' + runtime + ',dst=/run/user/1000,readonly') &&
       !mounts.some(mount => mount.includes('dst=/run/user/1000/docker.sock'))) console.log('runtime directory mounted');
+  const required = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
   const cases = Array.from({ length: gate.minimum }, (_, i) =>
-    'await t.test(' + JSON.stringify(gate.requiredCases?.[i] ?? (i === 0 ?
-      gate.requiredCase ?? 'fixture case 0' : 'fixture case ' + i)) + ', () => {});').join('');
+    'await t.test(' + JSON.stringify(required[i] ?? 'fixture case ' + i) + ', () => {});').join('');
   const protectedNames = ${JSON.stringify({
     [historicalDispatchPlannerGate.script]: historicalDispatchPlannerNames,
     'test:temporal-pilot-planner-only:it': dispatchPlannerOnlyNames,
@@ -295,8 +295,9 @@ const short = (g5 && scenario === 'g5-short') || (postgresA && scenario === 'sho
 const count = (g5 ? 12 : gate.minimum) - Number(short) +
   Number(gate.slot === 'integration-postgres-b-recovery' && scenario === 'extra-case');
 const requiredCase = gate.slot === 'integration-launcher' && scenario === 'missing' ? undefined : gate.requiredCase;
+const required = [...(requiredCase ? [requiredCase] : []), ...(gate.requiredCases ?? [])];
 const cases = Array.from({ length: count }, (_, i) =>
-  '    ok ' + (i + 1) + ' - ' + (gate.requiredCases?.[i] ?? (i === 0 && requiredCase ? requiredCase : 'fixture case ' + i)));
+  '    ok ' + (i + 1) + ' - ' + (required[i] ?? 'fixture case ' + i));
 console.log(['TAP version 13', '# script ' + script, '# Subtest: ' + gate.title, ...cases, '    1..' + count,
   'ok 1 - ' + gate.title, '1..1', '# tests ' + (count + 1), '# fail 0', '# skipped 0', '# todo 0'].join('\\n'));
 `, { mode: 0o755 });
@@ -323,7 +324,7 @@ if (args[0] === 'stat') {
 const spawn = cp.spawnSync;
 cp.spawnSync = function(tool, args, options) {
   if (tool === 'qemu-system-x86_64') {
-    require('node:assert/strict').equal(options.timeout, 1_080_000);
+    require('node:assert/strict').equal(options.timeout, 1_800_000);
     const script = require('node:fs').readFileSync(require('node:path').join(options.cwd, 'seed/command'), 'utf8').trim();
     if (script === 'test:it:a') return spawn(tool, args, { ...options, timeout: 300 });
   }
@@ -447,7 +448,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     assert.equal(independent.status, 0, independent.stderr);
     assert.deepEqual(guestEvents(), ['download', 'sha256', 'boot integration-postgres-b-publication']);
   });
-  await t.test('postgres-a at the 18-minute deadline fails without a receipt and leaves B runnable', () => {
+  await t.test('postgres-a at the 30-minute deadline fails without a receipt and leaves B runnable', () => {
     const timeout = run('postgres-timeout', '', 'true', 'integration-postgres-a');
     assert.equal(timeout.status, 1);
     assert.match(timeout.stderr, /Admission QEMU: outcome=ETIMEDOUT .*signal=SIGKILL/);
@@ -473,7 +474,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
     const { roster } = policySchema.parse(JSON.parse(readFileSync(
       join(fixture, 'tools/trusted-admission/policy.json'), 'utf8',
     )));
-    assert.equal(roster.length, 18);
+    assert.equal(roster.length, 19);
     assert.ok(!roster.some(({ slot }) => slot === 'integration-postgres'));
     assert.deepEqual(guestEvents(), ['download', 'sha256',
       ...guestSlots.flatMap(slot => ['sha256', `boot ${slot}`])]);
@@ -484,6 +485,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       ['integration-postgres-b-publication', 'test:it:b:publication'],
       ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile'],
       ['integration-postgres-b-recovery', 'test:it:b:recovery'],
+      ['integration-postgres-b-recovery-resume', 'test:it:b:recovery:resume'],
       ['integration-postgres-c', 'test:it:c'],
       ['integration-launcher', 'test:launcher:it'],
       ['integration-g5-stop', 'test:g5-stop:it'],
@@ -494,7 +496,7 @@ void test('F-02 the harness executes guest slots and enforces their prerequisite
       slotArgs(result.stdout).map(({ slot, args }) => [slot, args.at(-1)]),
       roster.filter(({ slot }) => !guestSlots.includes(slot)).map(({ slot, script }) => [slot, script]),
     );
-    assert.match(result.stdout, /^guest-like 18\/18 slots PASS$/m);
+    assert.match(result.stdout, /^guest-like 19\/19 slots PASS$/m);
     assert.match(result.stdout, /client_range=10000 32767 allocator_range=32768 60999/);
     assert.match(result.stdout, /published_port=32768/);
     for (const slot of guestSlots) {
@@ -748,5 +750,5 @@ void test('#489 guest-like preflights and runs split V2 slots without the integr
     assert.ok(result.stdout.includes(`[${slot}] swc transform PASS\n`), slot);
     assert.ok(result.stdout.includes(`\n${slot} PASS\n`), slot);
   }
-  assert.match(result.stdout, /^guest-like 20\/20 slots PASS$/m);
+  assert.match(result.stdout, /^guest-like 21\/21 slots PASS$/m);
 });

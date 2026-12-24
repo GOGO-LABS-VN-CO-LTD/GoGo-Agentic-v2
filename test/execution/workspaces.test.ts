@@ -28,6 +28,10 @@ import {
 } from '../../src/execution/internal/worktrees.ts';
 import type { WorkspaceBinding, WorkspaceManifestEntry } from '../../src/execution/internal/worktrees.ts';
 import { gogo, productB, run as fixtureRun, worker } from '../contracts/fixtures.ts';
+import {
+  assertPhaseEvidence, assertQualificationDenials, assertQualificationHandoff, phasePins, qualificationEvidenceFiles,
+  writeQualificationHandoff,
+} from '../integration/qualification-evidence.ts';
 import { executionRequest } from './fixtures.ts';
 
 function git(cwd: string, ...argv: string[]): string {
@@ -594,11 +598,11 @@ void test('G5 prepared-only publish recovers after rollback and expiry', async t
   assert.deepEqual(await restarted.publish(input), finished);
 });
 
-function publishReplayFixture(t: TestContext, logicalPublish = false) {
+function publishReplayFixture(t: TestContext, logicalPublish = false, epoch = 1) {
   const fixture = workspace('g5-publish-replay-');
   t.after(fixture.remove);
-  const { bound, root } = fixture.tree('source-run', 'goal-1', 1);
-  const stop = fixture.stop(bound, 'attempt-publish');
+  const { bound, root } = fixture.tree('source-run', 'goal-1', epoch);
+  const stop = fixture.stop(bound, epoch === 1 ? 'attempt-publish' : `attempt-publish-${epoch}`);
   writeFileSync(join(root, 'staged.txt'), 'approved bytes');
   const store = new SavedWorkStore(fixture.artifacts, gogo, fixture.registry, fixture.authority);
   const ledger = join(fixture.temporary, 'publish.sqlite');
@@ -682,9 +686,76 @@ function publishReplayFixture(t: TestContext, logicalPublish = false) {
       recordStop: () => Promise.resolve('released' as const),
     },
   };
-  return { ledger, state, input, initial: { ...input, stopped: { root, receipt: stop } },
+  return { ledger, state, input, artifacts: fixture.artifacts, initial: { ...input, stopped: { root, receipt: stop } },
     hasDispatch: () => dispatched, verificationKeys, request, root };
 }
+
+void test('#504 offline qualification reads the real publisher preparation', async t => {
+  const previous = publishReplayFixture(t, true);
+  const { ledger, input, initial, root, artifacts } = publishReplayFixture(t, true, 2);
+  const publisher = new SandboxPublisher(ledger, () => Promise.resolve({
+    readRef: ref => Promise.resolve(ref === input.write.baseRef ? input.write.baseSha : null),
+    findPulls: () => Promise.resolve([]),
+    push: () => assert.fail('unexpected push'),
+    createPull: () => assert.fail('unexpected PR'),
+  }));
+  const logicalRunId = input.logical!.runId;
+  const bytes = Buffer.from(logicalRunId + '\n');
+  assert.equal(previous.input.logical!.runId, logicalRunId);
+  writeFileSync(join(previous.root, previous.input.write.file), bytes);
+  const previousManifest = previous.input.store.captureForExecution(previous.input.binding, previous.input.attemptId,
+    previous.initial.stopped.receipt);
+  assert.ok('files' in previousManifest);
+  const previousFile = join(previous.artifacts, previousManifest.evidenceRef.evidenceId.slice('saved-work:'.length) + '.json');
+  writeFileSync(join(root, input.write.file), bytes);
+  assert.deepEqual(await publisher.publish(initial), { status: 'blocked', reason: 'g5_publish_verification_required' });
+  const db = new DatabaseSync(ledger, { readOnly: true });
+  let sha: string;
+  try {
+    sha = String(db.prepare("SELECT json_extract(prepared,'$.sha') AS sha FROM g5_publish").get()?.sha);
+  } finally { db.close(); }
+  assert.equal(git(root, 'show', '-s', '--format=%P', sha), input.write.baseSha);
+  assert.deepEqual(execFileSync('git', ['-C', root, 'cat-file', 'blob', `${sha}:${input.write.file}`]), bytes);
+  const directory = dirname(ledger);
+  const sourceSha = git(process.cwd(), 'rev-parse', 'HEAD');
+  const expected = phasePins({ sourceSha, release: 'gogo-agentic-v2:' + sourceSha, scenarioId: 'g5-p06-p07',
+    qualificationRunId: randomUUID(), logicalRunId, scopeDigest: canonicalDigest(gogo), environment: 'offline', schemaVersion: 1, contractVersion: 1,
+    fixtureProvenance: 'g5-workspace-fixture', evidenceClass: 'synthetic' }, input.write.file);
+  const manifest = input.store.read(input.binding, input.attemptId);
+  input.store.assertEvidence(input.binding, manifest.evidenceRef, initial.stopped.receipt);
+  const manifestFile = join(artifacts, manifest.evidenceRef.evidenceId.slice('saved-work:'.length) + '.json');
+  writeQualificationHandoff(directory, expected, { root, commit: sha, manifestFile, approved: input.write, expectedBytes: bytes });
+  const { saved, prepared } = assertQualificationHandoff(directory, expected);
+  assertQualificationDenials(directory, expected);
+  assert.deepEqual(previousManifest.files, manifest.files);
+  assert.notDeepEqual(previousManifest.binding, manifest.binding);
+  assert.notEqual(previousManifest.stop.identity.attemptId, manifest.stop.identity.attemptId);
+  const savedManifest = join(directory, 'saved-manifest.json');
+  const savedManifestBytes = readFileSync(savedManifest);
+  try {
+    writeFileSync(savedManifest, readFileSync(previousFile));
+    assert.throws(() => assertQualificationHandoff(directory, expected), /qualification saved manifest digest mismatch/u);
+  } finally { writeFileSync(savedManifest, savedManifestBytes); }
+  assert.deepEqual(assertQualificationHandoff(directory, expected), { saved, prepared });
+  const missingDigest: Partial<typeof saved> = { ...saved };
+  delete missingDigest.outputDigest;
+  const missingManifestDigest = { ...saved, savedManifestDigest: undefined };
+  for (const invalid of [missingDigest, missingManifestDigest, { ...saved, extra: true }, { ...saved, evidenceClass: 'live' },
+    { ...saved, sourceSha: '0'.repeat(40) }, { ...saved, release: 'previous' }, { ...saved, contractVersion: 2 },
+    { ...saved, environment: 'other' }, { ...saved, logicalRunId: 'other' }, { ...saved, scenarioId: 'other' },
+    { ...saved, scopeDigest: '0'.repeat(64) }, { ...saved, fixtureProvenance: 'g5-builder-github-fixtures' },
+    { ...saved, phaseId: 'P07' }]) {
+    assert.throws(() => assertPhaseEvidence(invalid, expected.P06, directory));
+  }
+  const blob = join(directory, 'prepared-blob');
+  const missing = join(directory, 'missing-blob');
+  renameSync(blob, missing);
+  try {
+    assert.throws(() => assertPhaseEvidence(prepared, expected.P07, directory), { code: 'ENOENT' });
+  } finally { renameSync(missing, blob); }
+  t.diagnostic(JSON.stringify({ commit: sha, baseSha: input.write.baseSha, records: { saved, prepared },
+    artifactsBase64: qualificationEvidenceFiles(directory) }));
+});
 
 void test('#383 G5 publisher waits for receipts for the prepared head and bound execution', async t => {
   const { ledger, state, input, initial, verificationKeys, request, root } = publishReplayFixture(t, true);

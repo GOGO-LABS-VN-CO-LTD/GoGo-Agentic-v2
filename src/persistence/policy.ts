@@ -239,6 +239,10 @@ export class PolicyGate {
           jsonb_populate_record(NULL::v2.brain_read_invocation,$3))`, [
           receipt(decision, request.correlationId), grant, brainInvocationRow(checks.brainRead),
         ]);
+      } else if (row.operationId === 'telegram.command.goal-question' && decision.binding.kind === 'command') {
+        await sql.query('SELECT v2.record_telegram_feedback_allow($1,$2,$3)', [
+          receipt(decision, request.correlationId), decision.binding, grant,
+        ]);
       } else {
         await sql.query('SELECT v2.record_policy_allow($1,$2,$3,$4,$5)', [
           { ...receipt(decision, request.correlationId), ...checkedRequest }, row.operationId, row.privilege, decision.binding, grant,

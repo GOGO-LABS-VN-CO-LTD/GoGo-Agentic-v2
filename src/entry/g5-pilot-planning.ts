@@ -1,7 +1,6 @@
-import { constants } from 'node:fs';
-import { access, lstat, open, realpath } from 'node:fs/promises';
+import { preLeaseFenceBound, readPilotFence } from '../temporal/pilot-fence.ts';
 import { fileURLToPath } from 'node:url';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { z } from 'zod';
 import { goalArtifactCollector } from '../context/artifacts.ts';
 import type { GoalArtifact } from '../context/artifacts.ts';
@@ -78,73 +77,17 @@ export function requirePilotCandidate(candidate: PlanCandidate, envelope: PilotE
   return Object.freeze(candidate);
 }
 
-function inside(root: string, candidate: string) {
-  const delta = relative(root, candidate);
-  return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
-}
-
 export async function readPilotOpenRouterKey(path: string, forbiddenRoots: readonly string[]) {
-  const uid = process.getuid?.();
-  requirePilot(uid !== undefined && isAbsolute(path) && resolve(path) === path && await realpath(path) === path
-    && forbiddenRoots.every(root => !inside(root, path)), 'planner_credential');
-  const directory = dirname(path);
-  for (let component = directory; component !== dirname(component); component = dirname(component)) {
-    requirePilot((await lstat(component)).isDirectory(), 'planner_credential');
-  }
-  const parent = await lstat(directory);
-  requirePilot(parent.isDirectory() && parent.uid === uid && (parent.mode & 0o7777) === 0o700, 'planner_credential');
-  const expected = await lstat(path);
-  const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const bytes = await readHostCredential(path, forbiddenRoots, 'planner_credential');
   try {
-    const actual = await fd.stat();
-    const currentParent = await lstat(directory);
-    requirePilot(expected.isFile() && actual.isFile() && actual.uid === uid && (actual.mode & 0o7777) === 0o600
-      && actual.nlink === 1 && actual.size > 0 && actual.size <= 4096 && actual.dev === expected.dev && actual.ino === expected.ino
-      && currentParent.dev === parent.dev && currentParent.ino === parent.ino && await realpath(path) === path, 'planner_credential');
-    const bytes = Buffer.alloc(actual.size + 1);
-    const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
-    requirePilot(bytesRead === actual.size, 'planner_credential');
-    const key = bytes.subarray(0, bytesRead).toString('utf8').trim();
-    bytes.fill(0);
+    const key = bytes.toString('utf8').trim();
     requirePilot(/^[A-Za-z0-9_-]+$/u.test(key), 'planner_credential');
     return key;
-  } finally {
-    await fd.close();
-  }
+  } finally { bytes.fill(0); }
 }
 
-export async function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[], expectedState: 'open' | 'closed' = 'open') {
-  const uid = process.getuid?.();
-  requirePilot(uid !== undefined && uid !== 0 && isAbsolute(path) && resolve(path) === path
-    && await realpath(path) === path && forbiddenRoots.every(root => !inside(root, path)), 'pilot_gate_custody');
-  const runtimeCannotWrite = (target: string) => access(target, constants.W_OK).then(() => false, (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'EROFS') return true;
-    throw error;
-  });
-  const directory = dirname(path);
-  const parent = await lstat(directory);
-  requirePilot(parent.isDirectory() && parent.uid === 0 && (parent.mode & 0o7777) === 0o755, 'pilot_gate_custody');
-  for (let component = directory; ; component = dirname(component)) {
-    const stat = await lstat(component);
-    requirePilot(stat.isDirectory() && stat.uid === 0 && (stat.mode & 0o022) === 0
-      && await runtimeCannotWrite(component), 'pilot_gate_custody');
-    if (component === dirname(component)) break;
-  }
-  const expected = await lstat(path);
-  const fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const actual = await fd.stat();
-    const currentParent = await lstat(directory);
-    requirePilot(expected.isFile() && actual.isFile() && actual.uid === 0 && (actual.mode & 0o7777) === 0o644
-      && actual.nlink === 1 && actual.size <= 16 && actual.dev === expected.dev && actual.ino === expected.ino
-      && currentParent.dev === parent.dev && currentParent.ino === parent.ino && await realpath(path) === path
-      && await runtimeCannotWrite(path), 'pilot_gate_custody');
-    const bytes = Buffer.alloc(17);
-    const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);
-    const current = await lstat(path);
-    return current.dev === actual.dev && current.ino === actual.ino && bytesRead === actual.size
-      && bytes.subarray(0, bytesRead).toString('utf8').trim() === expectedState;
-  } finally { await fd.close(); }
+export function pilotOwnerGateOpen(path: string, forbiddenRoots: readonly string[], expectedState: 'open' | 'closed' = 'open') {
+  return hostOwnerGateOpen(path, forbiddenRoots, 'pilot_gate_custody', expectedState);
 }
 
 export const pilotProofAcceptance = 'G5-proof-file';
@@ -508,7 +451,7 @@ export function composePilotPlanning(host: PilotPlanningHost,
     requirePilotCandidate(candidate, request.envelope, request.successor);
     const { broker, store, recheck, checkExternal } = await prepare(context, request);
     await checkExternal(request.signal);
-    const head = await broker.run(context, authRead, async sql => {
+    const checked = await readPilotFence(() => broker.run(context, authRead, async sql => {
       const head = await readGoalHead(sql, goalPath, host.environmentId);
       const parent = request.successor?.planning.parent;
       requirePilot(head.revision === request.revision && head.scope_epoch === (request.successor ? request.successor.scopeEpoch - 1 : context.scopeEpoch)
@@ -517,9 +460,10 @@ export function composePilotPlanning(host: PilotPlanningHost,
       'pilot_planning_fence');
       await recheck(sql, request.signal);
       return head;
-    }, request.signal);
-    requirePilot(await request.workflowFence(head.workflow_key!, head.workflow_lineage!, head.workflow_sequence, head.workflow_token!),
-      'pilot_planning_fence');
+    }, request.signal), (head, bound) => request.workflowFence(head.workflow_key!, head.workflow_lineage!,
+      head.workflow_sequence, head.workflow_token!, bound), preLeaseFenceBound(request.signal, request.projectionDeadline));
+    requirePilot(checked.result === 'match', 'pilot_planning_fence');
+    const { head } = checked;
     await revalidateCandidateEvidence(context, candidate, evidence, collectorFor(context), request.signal);
     const settled = await store.settle();
     requirePilot(settled && settled.fenceDigest === canonicalDigest({ key: head.workflow_key, lineage: head.workflow_lineage,
@@ -576,12 +520,12 @@ export function composePilotPlanning(host: PilotPlanningHost,
           requirePilot(Buffer.byteLength(text) <= MAX_PROMPT_BYTES, 'context_prompt_too_large');
           const { invocation: granted, result } = await runPilotPlannerActivity({ broker, policy: { gate, grant: host.grant }, context, path: target,
             taskId: request.envelope.task.path.taskId, revision: request.revision, envelopeDigest, manifestDigest, invocation,
-            window: windowId, signal: request.signal, recheck,
+            window: windowId, signal: request.signal, projectionDeadline: request.projectionDeadline, recheck,
             ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
             beforeStart: checkExternal,
-            check: async head => Boolean(head.workflow_key
-              && head.workflow_lineage && head.workflow_token && await request.workflowFence(head.workflow_key,
-                head.workflow_lineage, head.workflow_sequence, head.workflow_token)) },
+            check: async (head, bound) => head.workflow_key && head.workflow_lineage && head.workflow_token
+              ? request.workflowFence(head.workflow_key, head.workflow_lineage, head.workflow_sequence, head.workflow_token, bound)
+              : 'moved' },
             api, text, signal => requirePilotStart(() => options.enabled(), signal));
           await store.observe(granted, { output: result.proposal === undefined ? null : z.json().parse(result.proposal),
             receipt: result.receipt, ...(result.billedUsd !== undefined && { billedUsd: result.billedUsd }) });
@@ -624,12 +568,13 @@ export function composePilotPlanning(host: PilotPlanningHost,
           await store.pin(envelopeDigest, manifestDigest);
           const dispatch = pilotCritiqueDispatch({
             path: target, context, broker, policy: { gate, grant: host.grant }, taskId: request.envelope.task.path.taskId,
-            revision: request.revision, envelopeDigest, manifestDigest, window: windowId, recheck, beforeStart: checkExternal,
+            revision: request.revision, envelopeDigest, manifestDigest, window: windowId, projectionDeadline: request.projectionDeadline, recheck, beforeStart: checkExternal,
             ...(successor && { parent: successor.planning.parent, parentScopeEpoch: successor.scopeEpoch - 1 }),
-            check: async current => current.revision === request.revision && current.workflow_phase === (successor ? 'replanning' : 'intake')
-              && Boolean(current.workflow_key && current.workflow_lineage && current.workflow_token
-              && await request.workflowFence(current.workflow_key, current.workflow_lineage,
-                current.workflow_sequence, current.workflow_token)),
+            check: async (current, bound) => current.revision === request.revision
+              && current.workflow_phase === (successor ? 'replanning' : 'intake')
+              && current.workflow_key && current.workflow_lineage && current.workflow_token
+              ? request.workflowFence(current.workflow_key, current.workflow_lineage, current.workflow_sequence, current.workflow_token, bound)
+              : 'moved',
             store, planDigest: candidate.digest, evidence: output.items,
             requests: critiqueRequests(candidate.plan, policy, requirements, evidence, manifestDigest),
             environmentId: host.environmentId, objective: 'Write one G5 proof file',

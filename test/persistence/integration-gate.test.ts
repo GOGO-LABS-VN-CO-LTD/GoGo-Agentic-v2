@@ -99,8 +99,8 @@ void test('#135 scope refuses to publish a matrix from a stale checkout', async 
 void test('#132 every expected integration shard is registered', () => {
   assert.deepEqual(integrationShards.map(({ name }) => name), [
     'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
-    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
+    'integration-postgres-c', 'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher',
     'integration-g5-stop', 'integration-g5-workspace',
   ]);
@@ -453,8 +453,9 @@ void test('#135 integration rejects a missing named shard even when the matrix s
     fail(run(gate, [[scope, ...previous.map(shardJob)]], { matrix: { include: previous } }),
       /Unexpected legacy shard: integration-temporal-pilot-critique/);
   });
-  await t.test('#480 requires both PostgreSQL companions with the previous and current protected registries', () => {
-    const companions = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
+  await t.test('#480 #558 requires every PostgreSQL companion with the previous and current protected registries', () => {
+    const companions = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile',
+      'integration-postgres-b-recovery-resume'];
     const beforeSplit = useRegistry(integrationShards.filter(({ name }) => !companions.includes(name)));
     for (const gate of [beforeSplit, fullGate]) {
       pass(run(gate, [firstRun]));

@@ -174,7 +174,7 @@ configurePilotDispatch({
 });
 
 function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review' | 'run' | 'missing-acceptance' | 'prepare',
-  policy = rolePolicy, pinKey = ownerKey.publicKey) {
+  policy = rolePolicy, pinKey = ownerKey.publicKey, attemptSettings = attempt) {
   let verifiedRevisionMarked = true;
   let verifiedRevision: string | undefined;
   let currentPlan: PlanVersion = plan;
@@ -287,10 +287,18 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
         if (statement.startsWith('SELECT 1 FROM v2.scheduler_claim_successions')) return [];
         if (statement.includes('INSERT INTO v2.scheduler_claim_successions')) {
           const [, , , , predecessor_request_id, successor_request_id, checkpoint_digest, generation,
-            command_id, logical_run_id, request_revision] = parameters!;
+            command_id, logical_run_id, request_revision, , , successor_lease_epoch] = parameters!;
           successions.push({ predecessor_request_id, successor_request_id, checkpoint_digest, generation,
-            command_id, logical_run_id, request_revision });
+            command_id, logical_run_id, request_revision, ...(successor_lease_epoch !== undefined && { successor_lease_epoch }) });
           return [];
+        }
+        if (statement.includes('v2.reassign_stopped_claim')) {
+          assert.equal(turnLocked, true);
+          assert.equal(saved?.disposition, 'leased');
+          assert.equal(parameters?.[7], saved?.request_id);
+          abandoned.push({ ...saved, disposition: 'stopped_for_successor' });
+          saved = { ...saved, request_id: parameters?.[8], disposition: 'active', unexpired: true };
+          return [{ lease_epoch: 2 }];
         }
         if (statement.includes('v2.reassign_scheduler_claim')) {
           assert.equal(turnLocked, true);
@@ -604,7 +612,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     ...approvalGrant, capability: { ...approvalGrant.capability,
       resource: { ...target, kind: 'approval' as const, taskId: null, resourceId: target.planId } },
   }));
-  const deployment = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
+  const deployment: PilotConfig = { ...config, rolePolicy: policy, policyDigest: rolePolicyDigest(policy) };
   const host: Parameters<typeof runPilotDispatch>[1] = {
     recovery: () => Promise.resolve(pool), journal, observer: pool, control: () => Promise.resolve(pool),
     resolve(role) {
@@ -634,7 +642,7 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     },
   };
   const attemptFor = (requestId: string, verb: string, ...args: string[]) =>
-    runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt } }, host,
+    runPilotDispatch({ ...deployment, dispatch: { ...dispatch, attempt: attemptSettings } }, host,
       [verb, path.goalId, approval.planDigest, String(epoch), requestId, ...args]);
   // Use the real command path. `recordedBy` puts the proof's command ID in the ledger first.
   function signedLedgerRenewal(claims: z.infer<typeof RenewRunAuthorizationSchema>,
@@ -748,9 +756,14 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     },
     attempt: (verb: string, ...args: string[]) => attemptFor('pilot-dispatch-attempt', verb, ...args),
     attemptFor, scheduler: new Scheduler(transactions), receiptRows, evidenceWrites,
+    pinLegacyDeploymentReceipt(value: string) { deployment.legacyDeploymentReceiptDigest = value; },
     useControlFixture() {
       t.mock.method(ConnectionBroker.prototype, 'run', (_context: unknown, _request: unknown, work: (sql: Sql) => Promise<unknown>) =>
         work(sql));
+    },
+    stopClaim(verifiedStopDigest: string) {
+      assert.ok(saved);
+      saved = { ...saved, disposition: 'leased', verified_stop_digest: verifiedStopDigest };
     },
     expireClaim: () => { saved!.unexpired = false; },
     fenceGoal: () => { authorizationFenced = true; },

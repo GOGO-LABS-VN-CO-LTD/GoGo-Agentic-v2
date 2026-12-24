@@ -52,6 +52,8 @@ trước khi pin digest. Trường này chứa `botId`, `chatId`, `topicId`, `ow
 `createdAt` và `grantExpiresAt`. CLI đối chiếu bốn ID với `dispatch.telegram`
 và hai mốc thời gian với `dispatch` trước khi mở provision DSN.
 Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duyệt.
+Telegram catalog readback cần migration `0097_telegram_catalog_read.sql`.
+`commission` áp dụng migration này qua registry chuẩn.
 
 Intake Telegram (#269) dùng profile `telegram-v4` (v3 thêm `goal.create` cho
 `gogo_telegram`). Owner duyệt trường `telegramIntake` trong custody plan: `botId`,

@@ -110,6 +110,8 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_review_feedback: rule(rows(['command'], { roles: ['owner'], goalOwner: true }), insert([])),
   // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
   telegram_poll_resets: rule(none),
+  // #355: v2_app reaches the Topic outbox only through route-fenced definer functions.
+  telegram_outbox: rule(none),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   usage_reservations: rule(rows(['finance', 'dispatch']), insert(['finance'])),
   v1_import_history: rule(rows(['goal_read', 'command'])),

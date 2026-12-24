@@ -1,7 +1,10 @@
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { hasLocalPublishConflict, publishDeliveryKey } from '../contracts/execution.ts';
 import { TelegramAddressSchema } from '../contracts/identity.ts';
 import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { DomainDenial, ProductSchema, sameScope } from '../contracts/scope.ts';
@@ -14,12 +17,15 @@ import type { TelegramBinding } from '../persistence/telegram-binding.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { advanceTelegramIntakeReply, telegramIntakeTopicTaken, claimTelegramIntakeTopic, resolveTelegramIntakeRoute, telegramIntakeBotBound, TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
+import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
+import type { LedgerPublication } from '../planning/review-ingress.ts';
 import { classifyTelegramIntake } from '../planning/telegram-intake.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
+import { drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramHostGate, TelegramOnceConfig } from './telegram-config.ts';
 
@@ -53,12 +59,39 @@ export async function telegramReset(config: TelegramOnceConfig, request: Telegra
   return resetTelegramPoll(principals.transactions, await principals.resolve(address, product), request);
 }
 
+// Reads the host publish ledger in the Owner CLI's order: the conflict marker first, then the stored receipt.
+export function readLedgerPublication(ledgerPath: string, actionId: string, attemptId: string, intent: string): LedgerPublication | undefined {
+  if (!existsSync(ledgerPath)) return undefined;
+  let ledger: DatabaseSync | undefined;
+  try {
+    ledger = new DatabaseSync(ledgerPath, { readOnly: true });
+    if (!ledger.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='g5_publish'").get()) return undefined;
+    if (hasLocalPublishConflict(ledger, actionId)) return { conflict: true };
+    const deliveryKey = publishDeliveryKey(actionId, attemptId);
+    const row = ledger.prepare(`SELECT receipt FROM g5_publish WHERE key IN (?,?) AND json_valid(receipt)
+      AND CASE WHEN json_valid(prepared) THEN json_extract(prepared,'$.intent') END=?
+      ORDER BY key=? DESC LIMIT 1`).get(deliveryKey, actionId, intent, deliveryKey);
+    if (typeof row?.receipt === 'string') return { conflict: false, receipt: JSON.parse(row.receipt) as unknown };
+    // A lost acknowledgement leaves this delivery prepared and dispatched without its receipt.
+    const pending = ledger.prepare(`SELECT json_extract(prepared,'$.sha') AS sha FROM g5_publish
+      WHERE key IN (?,?) AND receipt IS NULL AND (push_dispatched=1 OR pull_dispatched=1)
+      AND CASE WHEN json_valid(prepared) THEN json_extract(prepared,'$.intent') END=?
+      ORDER BY key=? DESC LIMIT 1`).get(deliveryKey, actionId, intent, deliveryKey);
+    return { conflict: false, ...(typeof pending?.sha === 'string' && { dispatchedSha: pending.sha }) };
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR') return undefined;
+    throw error;
+  } finally { ledger?.close(); }
+}
+
 export async function telegramOnce(config: TelegramOnceConfig) {
   const { pool, journal, deployment } = config;
   if (config.host?.intakeRoute) return telegramIntakeOnce(config, config.host, config.host.intakeRoute);
   const host = config.host;
   await host?.gate();
   const bot = Object.freeze(ManagedTelegramBotSchema.parse(config.bot));
+  const roster = config.roleCatalog;
+  const ledgerPath = config.publicationLedgerPath;
   const { principals, product } = telegramPrincipals(config);
   const broker = principals.transactions;
   const operator = new PrincipalBroker(pool, journal, deployment, () => Promise.resolve({ ...config.pollOperator, channel: 'worker' }));
@@ -101,6 +134,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   }, policy, authority);
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
+    ...(roster && { catalog: { environmentId: deployment.environmentId, roster,
+      ...(ledgerPath && { readPublication: (actionId, attemptId, intent) => readLedgerPublication(ledgerPath, actionId, attemptId, intent) }),
+    } }),
     ...(host && { commands: ['goal-status'], authorizeCatalog: (context: TenantContext, path: GoalPath) =>
       reviews.authorizeTelegram(context, path, 'telegram.command.goal-status') }),
     async resolve(sender) {
@@ -119,6 +155,34 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return { context, path: binding.path, reviewRef: binding.reviewRef, binding };
     },
   });
+  // Issue #355: project committed review receipts for the bound Owner into the outbox, then send in
+  // run order. Only the poll lease holder runs this, so a 'sending' row it finds was left by a dead sender.
+  const reportAddress = host?.binding.address ?? (config.reportOwner && TelegramAddressSchema.parse(config.reportOwner));
+  async function relay() {
+    if (!reportAddress || reportAddress.botId !== bot.botId) return;
+    await recheckHost();
+    const binding = await lookup(reportAddress);
+    // A stale or missing route sends nothing. Rows pinned to an old route stay queued for reconciliation.
+    if (!binding || !matchesHost(binding)) return;
+    const context = await principals.resolve(reportAddress, product).catch((error: unknown) => {
+      if (error instanceof PrincipalBindingMissing) return null;
+      throw error;
+    });
+    if (!context || context.principal.role !== 'owner') return;
+    bindings.set(context, binding);
+    const outbox = new PostgresTelegramOutbox(broker, context, binding, reportAddress, binding.path,
+      (sql, eventId) => reviews.telegramCardCurrent(sql, context, binding.path, binding.reviewRef, eventId));
+    const queued = await outbox.queuedEvents();
+    const cards = await reviews.telegramCards(context, binding.path, binding.reviewRef, queued).catch((error: unknown) => {
+      // A new unreadable ticket must not prevent reconciliation of already queued attempts.
+      if (queued.size && error instanceof PolicyDenied && error.code === 'grant_invalid_or_expired') return [];
+      throw error;
+    });
+    for (const { eventId, card, keyboard } of cards) {
+      await outbox.enqueue(eventId, 'plan_ready', planReadyPayload(card, keyboard));
+    }
+    return drainTelegramOutbox(outbox, transport, reportAddress, async () => { await host?.gate(); });
+  }
   await recheckHost();
   await host?.verifyBot();
   await recheckHost();
@@ -184,7 +248,9 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
       }
     }
-    return { status: 'completed', offset, dispositions };
+    // A row the sender cannot account for blocks the run's later rows; the operator sees which one.
+    const delivery = await relay();
+    return { status: 'completed', offset, dispositions, ...(delivery?.halted && { outbox: { blocked: delivery.halted } }) };
   });
 }
 
@@ -343,13 +409,14 @@ const publicCodes = new Set([
   'telegram_poll_rejected', 'telegram_poll_response_unresolved', 'telegram_poll_batch_order',
   'telegram_poll_cursor_conflict', 'telegram_reply_unconfirmed', 'telegram_https_unresolved',
   'telegram_gate_closed', 'telegram_host_binding_lost', 'telegram_bot_identity', 'telegram_host_route_lost', 'telegram_intake_bot_bound',
+  'telegram_reply_rejected', 'telegram_delivery_unknown',
 ]);
 
 export async function runTelegramCli(argv: readonly string[]): Promise<number> {
   try {
     const result = await main(argv);
     const output = 'dispositions' in result ? {
-      status: result.status, offset: result.offset,
+      status: result.status, offset: result.offset, ...('outbox' in result && result.outbox && { outbox: result.outbox }),
       dispositions: result.dispositions.map(({ updateId, disposition, eventId }) => ({ updateId, disposition, eventId })),
     } : result;
     process.stdout.write(JSON.stringify(output) + '\n');

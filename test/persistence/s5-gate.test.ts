@@ -59,7 +59,8 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   'persistence/run-checkpoint.ts': { 'ingressRequest(': 1, 'checkIn(': 1 },
   'persistence/trace-readback.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   // #354 exercises the command-bound receipt and the stale-route rollback in PostgreSQL C.
-  'planning/review-ingress.ts': { 'ingressRequest(': 4, '.authorize(': 2, 'authorizeIn(': 2 },
+  // #355 rechecks goal.read for queued cards; telegram-host covers the allow and revoked grant.
+  'planning/review-ingress.ts': { 'ingressRequest(': 5, '.authorize(': 2, 'authorizeIn(': 3 },
   'temporal/ingress.ts': { 'ingressRequest(': 3, '.authorize(': 3 },
 };
 const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
@@ -94,7 +95,6 @@ const BUILT_IDS = [
   'launcher/docker.ts: `${z.string().regex(/^[a-z][a-z0-9-]{2,40}$/).parse(this.config.egressPrefix)}-${provider}`',
   'persistence/commands.ts: `${ticket.reviewId}.${command.token}`',
   'planning/review-ingress.ts: `${ticket.reviewId}.${button.token}`',
-  'planning/review-ingress.ts:569: `telegram.command.${update.command.slice(1)}`',
 ];
 const TELEGRAM_DISPATCH = '`telegram.command.${update.command.slice(1)}`';
 const REGISTERED = OPERATION_REGISTRY.map(row => row.operationId);

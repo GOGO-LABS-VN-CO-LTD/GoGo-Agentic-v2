@@ -298,7 +298,7 @@ void test('GOGO-82 self-acceptance runs every roster slot through guestResult an
       }
       const count = gate.slot === 'integration-g5-stop' ? gate.minimum - 1 : gate.minimum;
       const pilotNames = pilotNamesFor(gate.slot);
-      const labels = gate.requiredCases ?? (gate.requiredCase ? [gate.requiredCase] : []);
+      const labels = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
       return { status: `admission-v1 ${head} 0\n`, tap: pilotNames ? pilotTap(pilotNames) : tapFor(gate.title, count, labels) };
     } });
   assert.deepEqual(seen, roster.map(gate => gateCommand(gate, roster)));

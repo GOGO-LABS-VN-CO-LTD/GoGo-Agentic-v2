@@ -25,9 +25,12 @@ export async function resolveTelegramBinding(sql: Sql, environmentId: string, sc
     path: GoalPathSchema.parse({ scope, goalId: binding.goal_id }) };
 }
 
-export async function lockTelegramBinding(sql: Sql, binding: TelegramBinding, address: TelegramAddress, path: GoalPath) {
+export async function lockTelegramBinding(sql: Sql, binding: TelegramBinding, address: TelegramAddress, path: GoalPath,
+  access: 'command' | 'read' = 'command') {
   requireTransaction(sql);
-  const { rows } = await sql.query('SELECT v2.lock_telegram_binding($1,$2,$3,$4,$5,$6,$7,$8) AS active',
+  const { rows } = await sql.query(access === 'read'
+    ? 'SELECT v2.lock_telegram_binding_for_read($1,$2,$3,$4,$5,$6,$7,$8) AS active'
+    : 'SELECT v2.lock_telegram_binding($1,$2,$3,$4,$5,$6,$7,$8) AS active',
     [binding.bindingId, scopeKey(path.scope), path.goalId, address.botId, address.chatId, address.topicId, address.userId, binding.reviewRef]);
   const active = z.boolean().parse(rows[0]?.active);
   if (!active) throw new TelegramSenderDenied();

@@ -154,13 +154,14 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
     for (;;) {
       const now = Date.now();
       requirePilot(now < deadline, 'query_timeout');
+      const callDeadline = Math.min(deadline, now + 2_000);
       let result: unknown;
       try {
-        result = await connection.withDeadline(Math.min(deadline, now + 2_000), query);
+        result = await connection.withDeadline(callDeadline, query);
       } catch (error) {
         const rpc = error instanceof ServiceError ? error.cause : error;
         const status = isGrpcServiceError(rpc) ? rpc : undefined;
-        const code = status?.code;
+        const code = status && Date.now() >= callDeadline ? grpcStatus.DEADLINE_EXCEEDED : status?.code;
         const noPoller = code === grpcStatus.FAILED_PRECONDITION
           && status?.details === 'no poller seen for task queue recently, worker may be down';
         const temporary = code === grpcStatus.DEADLINE_EXCEEDED || code === grpcStatus.UNAVAILABLE || noPoller;
@@ -206,7 +207,7 @@ export async function closePreplanGoal(config: PilotConfig, host: Host, goalId: 
       const matches = await pilotPlanningFence(client, created, config.environmentId)(
         claims.workflowKey, claims.lineage, claims.createCursor.sequence, claims.createCursor.token,
         { runId: execution.runId, generation: claims.generation, readState: query => readState(query, false) });
-      requirePilot(matches, 'snapshot_mismatch');
+      requirePilot(matches === 'match', 'snapshot_mismatch');
     } else {
       requirePilot(await readyToFinish(execution, head.workflow_token, false), 'snapshot_mismatch');
     }

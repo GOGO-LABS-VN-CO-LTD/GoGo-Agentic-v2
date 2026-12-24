@@ -247,12 +247,12 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write(policyPath, policyBytes);
   const proposed = snapshot('Proposed Temporal pilot slots', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 16);
+  assert.equal(shadow.policy.roster.length, 17);
   assert.equal(shadow.policy.roster.some(gate => pilotSlots.some(slot => slot === gate.slot)), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 20);
+  assert.equal(active.policy.roster.length, 21);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -362,7 +362,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 20);
+  assert.equal(inspected.policy.roster.length, 21);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -434,7 +434,7 @@ void test('#480 inspect selects the protected PostgreSQL split and denies a cand
   const expected = [
     ['integration-postgres-a-entry', 'test:it:a:entry', 12],
     ['integration-postgres-a', 'test:it:a', 202],
-    ['integration-postgres-b-publication', 'test:it:b:publication', 11],
+    ['integration-postgres-b-publication', 'test:it:b:publication', 12],
     ['integration-postgres-b-publication-reconcile', 'test:it:b:publication:reconcile', 10],
   ] as const;
   const base = snapshot('Protected PostgreSQL split');
@@ -460,6 +460,31 @@ void test('#480 inspect selects the protected PostgreSQL split and denies a cand
   write(policyPath, policyBytes);
   const splitProposal = snapshot('Propose PostgreSQL split', oldBase);
   assert.throws(() => select(oldBase, splitProposal), /Proposed integration-postgres-a minimum must be at least 214/);
+});
+
+void test('#554 a candidate PostgreSQL A baseline is a policy change bound to the proposed digest', t => {
+  const { dir, write, snapshot, reset } = newRepo(t);
+  const baselinePaths = ['tools/postgres-a-baseline/a.tap', 'tools/postgres-a-baseline/a-entry.tap'];
+  for (const path of baselinePaths) write(path, readFileSync(join(root, path)));
+  write('src/runtime.ts', 'export {};\n');
+  const base = snapshot('Protected PostgreSQL A baselines');
+  write('src/runtime.ts', 'export const changed = true;\n');
+  const ordinary = inspect(dir, 'develop', base, snapshot('Ordinary candidate', base), base);
+  assert.equal(ordinary.evaluation.policyChanged, false);
+  assert.equal(ordinary.evaluation.proposedDigest, ordinary.evaluation.targetDigest);
+  assert.doesNotThrow(() => requireUnchangedPolicy(ordinary.evaluation));
+  const digests = new Set<string>();
+  for (const path of baselinePaths) {
+    reset(base);
+    write(path, Buffer.concat([readFileSync(join(root, path)), Buffer.from('    ok 99 - \\#554 added case\n')]));
+    const { evaluation, policyPaths } = inspect(dir, 'develop', base, snapshot('Baseline change', base), base);
+    assert.deepEqual(policyPaths, [path]);
+    assert.equal(evaluation.policyChanged, true);
+    assert.notEqual(evaluation.proposedDigest, evaluation.targetDigest);
+    digests.add(evaluation.proposedDigest);
+    assert.throws(() => requireUnchangedPolicy(evaluation), /Owner approval of the proposed digest/);
+  }
+  assert.equal(digests.size, baselinePaths.length);
 });
 
 void test('#426 inspect rejects a lower recovery minimum before approval', t => {
@@ -596,7 +621,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   const shadow = inspect(dir, 'develop', previous, base, previous);
   const oldRequest = executorRequest({ ...shadow.evaluation, repositoryId: 1, pullRequest: 489 }, shadow.policy,
     { runId: 19, attempt: 1 }, 'a'.repeat(64));
-  assert.equal(oldRequest.roster.length, 18);
+  assert.equal(oldRequest.roster.length, 19);
   assert.ok(oldRequest.roster.every(gate => !unitSlots.includes(gate.slot)));
   assert.equal(gateCommand(oldRequest.roster[0]!, oldRequest.roster), 'check');
 
@@ -624,7 +649,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
     const changedSkips = request.roster.map(entry => entry === gate ? { ...gate, skipped: shard.skipped + 1 } : entry);
     assert.notEqual(rosterDigest(changedSkips), request.binding.rosterDigest);
   }
-  const proposedA = { ...a, skipped: 50 };
+  const proposedA = { ...a, skipped: a.skipped + 3 };
   const proposedB = { ...b, conditionalCases: [...b.conditionalCases, 'New admission guest case'] };
   const withCounts = [proposedA, proposedB];
   const propose = (conditionalCases: readonly string[]) => {
@@ -645,7 +670,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   const gateA = nextRequest.roster.find(gate => gate.slot === a.name);
   const gateB = nextRequest.roster.find(gate => gate.slot === b.name);
   assert.ok(gateA?.kind === 'tap' && gateB?.kind === 'tap');
-  assert.equal(gateA.skipped, 50);
+  assert.equal(gateA.skipped, proposedA.skipped);
   assert.deepEqual(gateB.conditionalCases, proposedB.conditionalCases);
   requireObservation(observeSuite(gateA, unitTap(proposedA)), gateA);
   assert.throws(() => requireObservation(observeSuite(gateA, unitTap(a)), gateA), /skipped/);
@@ -657,4 +682,80 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
     assert.throws(() => requireObservation(observeSuite(gateB, tap), gateB), /guest passes/);
   }
   assert.throws(() => inspect(dir, 'develop', base, propose(b.conditionalCases.slice(1)), base), /protected conditional case/);
+});
+
+void test('#558 inspect admits only the exact recovery cut-over to the protected resume slot', t => {
+  const { dir, write, snapshot } = newRepo(t);
+  type Tap = Extract<(typeof protectedPolicy.roster)[number], { kind: 'tap' }>;
+  // The stage-1 protected gates, fixed so the cut-over keeps proving its own admission after it merges.
+  const kept = ['#415/A-02 Owner quarantine resolution requires trusted proof', '#415/A-05 abandon decision belongs to its Owner command'];
+  const moved = [
+    '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+    '#497 Owner releases a stopped claim after caller grant expiry',
+    '#499 Owner releases pre-publish denials with zero publication effects',
+    '#538 G5 resumes the same run after pre-publish denial',
+    '#545 G5 reissues expired caller grants without a deployment transition',
+    '#544 G5 resumes a pre-#503 denial with Owner proof',
+  ];
+  const source: Tap = { slot: 'integration-postgres-b-recovery', kind: 'tap', script: 'test:it:b:recovery',
+    title: 'PostgreSQL G5 recovery', minimum: 16, requiredCases: [...kept, ...moved] };
+  const destination: Tap = { slot: 'integration-postgres-b-recovery-resume', kind: 'tap', script: 'test:it:b:recovery:resume',
+    title: 'PostgreSQL G5 recovery resume', minimum: 6, requiredCases: moved };
+  const reduced: Tap = { ...source, minimum: 10, requiredCases: kept };
+  const find = (slot: string) => protectedPolicy.roster.find(gate => gate.slot === slot);
+  const current = find(source.slot);
+  assert.ok(current?.kind === 'tap');
+  assert.deepEqual(current, current.minimum === source.minimum ? source : reduced);
+  assert.deepEqual(find(destination.slot), destination);
+  const policyWith = (recovery: Tap, resume: Tap | undefined) => JSON.stringify({ ...protectedPolicy,
+    roster: protectedPolicy.roster.flatMap(gate => gate.slot === source.slot ? [recovery]
+      : gate.slot === destination.slot ? (resume ? [resume] : []) : [gate]) });
+  const rosterOf = (recovery: Tap, resume: Tap | undefined) => policySchema.parse(JSON.parse(policyWith(recovery, resume))).roster;
+  write(policyPath, policyWith(source, undefined));
+  const original = snapshot('Protected 16 without resume');
+  write(policyPath, policyWith(source, destination));
+  const staged = snapshot('Stage the resume slot', original);
+  assert.deepEqual(inspect(dir, 'develop', original, staged, original).policy.roster, rosterOf(source, undefined));
+
+  write(policyPath, policyWith(reduced, destination));
+  const cutHead = snapshot('Cut over to 10 + 6', staged);
+  // Without the protected resume slot the lower minimum stays denied.
+  assert.throws(() => inspect(dir, 'develop', original, cutHead, original), /recovery minimum must be at least 16/);
+  const proposal = inspect(dir, 'develop', staged, cutHead, staged);
+  assert.deepEqual(proposal.policy.roster, rosterOf(reduced, destination));
+  assert.throws(() => requireUnchangedPolicy(proposal.evaluation), /policy changed/);
+  const effective = proposal.policy.roster.find((gate): gate is Tap => gate.kind === 'tap' && gate.slot === source.slot)!;
+  const tap = (labels: string[]) => [`# Subtest: ${effective.title}`,
+    ...labels.map((label, i) => `    ok ${i + 1} - ${label}`), `    1..${labels.length}`, `ok 1 - ${effective.title}`,
+    `# tests ${labels.length + 1}`, '# fail 0', '# skipped 0', '# todo 0'].join('\n');
+  const others = Array.from({ length: 8 }, (_, i) => `recovery case ${i}`);
+  requireObservation(observeSuite(effective, tap([...kept, ...others])), effective);
+  assert.throws(() => requireObservation(observeSuite(effective, tap([...kept, ...others.slice(1)])), effective));
+
+  const denied: [string, Tap, Tap | undefined][] = [
+    ['Dropped required case', { ...reduced, requiredCases: kept.slice(1) }, destination],
+    ['Dropped unnamed case', { ...reduced, minimum: 9 }, destination],
+    ['Duplicated moved case', { ...reduced, requiredCases: [...kept, moved[0]!] }, destination],
+    ['Duplicated kept case', { ...reduced, requiredCases: [...kept, kept[0]!] }, destination],
+    ['Reordered kept cases', { ...reduced, requiredCases: [...kept].reverse() }, destination],
+    ['Changed recovery command', { ...reduced, script: 'test:it:b' }, destination],
+    ['Changed recovery title', { ...reduced, title: 'PostgreSQL G5 recovery core' }, destination],
+    ['Missing resume slot', reduced, undefined],
+    ['Altered resume cases', reduced, { ...destination, requiredCases: [...moved.slice(1), 'replacement case'] }],
+    ['Reordered resume cases', reduced, { ...destination, requiredCases: [...moved].reverse() }],
+    ['Altered resume command', reduced, { ...destination, script: 'test:it:b:recovery' }],
+    ['Altered resume title', reduced, { ...destination, title: 'PostgreSQL G5 recovery resume cases' }],
+  ];
+  for (const [reason, recovery, resume] of denied) {
+    write(policyPath, policyWith(recovery, resume));
+    assert.throws(() => inspect(dir, 'develop', staged, snapshot(reason, staged), staged),
+      /recovery minimum must be at least 16/, reason);
+  }
+  write(policyPath, policyWith(source, { ...destination, minimum: 7, requiredCases: [...moved, kept[0]!] }));
+  const widened = snapshot('Resume names a kept case', staged);
+  write(policyPath, policyWith({ ...source, minimum: 9, requiredCases: kept.slice(1) },
+    { ...destination, minimum: 7, requiredCases: [...moved, kept[0]!] }));
+  // The resume slot can only move cases it already names in the protected policy.
+  assert.throws(() => inspect(dir, 'develop', staged, snapshot('Move through an unprotected resume edit', widened), staged),
+    /recovery minimum must be at least 16/);
 });

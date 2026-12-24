@@ -100,6 +100,7 @@ const caseLabels = {
     '#454/A-01 caller grant receipts require the pilot provision login',
     '#454/A-02 create predecessor migration preserves historical caller receipts',
   ],
+  'integration-postgres-a': ['G4 #272 Telegram catalog replay with PostgreSQL'],
   // Stored schema-v1 canonical decisions still carry this slot.
   'integration-postgres-b': [...cancellationCases, ...publicationCases],
   'integration-postgres-b-publication': [
@@ -108,6 +109,7 @@ const caseLabels = {
     '#443/A1 provisioning login cannot write verifier receipts',
     '#443/A1 signed verifier proof binds the receipt and conflicts preserve the original',
     '#443/A1 verifier ingest serializes with production revoke',
+    '#504 P06 saved work binds P07 publication input',
     ...publicationCases,
   ],
   'integration-postgres-b-publication-reconcile': [
@@ -121,9 +123,6 @@ const caseLabels = {
   'integration-postgres-b-recovery': [
     '#415/A-02 Owner quarantine resolution requires trusted proof',
     '#415/A-05 abandon decision belongs to its Owner command',
-    '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
-    '#497 Owner releases a stopped claim after caller grant expiry',
-    '#499 Owner releases pre-publish denials with zero publication effects',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',
@@ -133,9 +132,23 @@ const caseLabels = {
     '#380 C21 overlapping windows and shared account reservations',
     '#382 G5 pre-lease resume after signed renewal and competing commands',
   ],
+  'integration-postgres-b-recovery-resume': [
+    '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+    '#497 Owner releases a stopped claim after caller grant expiry',
+    '#499 Owner releases pre-publish denials with zero publication effects',
+    '#538 G5 resumes the same run after pre-publish denial',
+    '#545 G5 reissues expired caller grants without a deployment transition',
+    '#544 G5 resumes a pre-#503 denial with Owner proof',
+  ],
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
+    '#352 Telegram host lease and conflict stop',
+    '#352 Telegram host gate fences dispatch and reply',
+    '#352 Telegram host release pin, bot custody and log redaction',
+    '#354 feedback records both note types',
+    '#354 feedback replay and rollback are atomic',
+    '#354 feedback rejects stale and unbound reviews',
   ],
   'integration-temporal-lifecycle': [
     'production reasoning worker entry rejects expired C1 and missing required adapters before connecting',
@@ -145,7 +158,7 @@ const caseLabels = {
   ...pilotCasesBySlot,
   'integration-launcher': ['G2-02 combined Temporal to #43 to Docker launcher with stub credentials'],
   'integration-g5-stop': ['VerifiedStopUnder20ContendedRuns'],
-  'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree'],
+  'integration-g5-workspace': ['FixRoundResumesSameSessionAndTree', 'G4 #272 Telegram catalog poll and publication replay'],
 } satisfies Record<string, readonly string[]>;
 export function protectedCaseLabel(gateSlot: string, name: string) {
   return Object.entries(caseLabels).find(([key]) => key === gateSlot)?.[1].find(label => label === name) ?? unknownEvidence;
@@ -171,7 +184,8 @@ const fileLabels = {
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts', 'g5-p09-terminal-report.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
-  'integration-postgres-c': ['postgres-g5-admission.test.ts'],
+  'integration-postgres-b-recovery-resume': ['postgres-g5-recovery-resume.test.ts', 'postgres-g5-recovery-resume.ts'],
+  'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [
     'temporal-pilot-dispatch.test.ts', 'temporal-pilot-dispatch-policy.test.ts', 'temporal-pilot-dispatch-recovery.test.ts', 'temporal-pilot-planner.test.ts',
@@ -230,9 +244,15 @@ export const guestFailureSchema = guestFailure.extend({
       return (file === undefined || file === unknownEvidence || file === 'postgres.test.ts') &&
         protectedCaseLabel('integration-postgres-a-entry', name) === name;
     }
-    return slot === 'integration-postgres-b-publication' && name !== p09TerminalReportCase &&
-      (file === undefined || protectedFileLabel(slot, file) === file) &&
-      protectedCaseLabel('integration-postgres-b-publication-reconcile', name) === name;
+    // Decisions issued before the #558 cut-over report the resume cases under the recovery slot, through the
+    // recovery entry or (during the transition) the shared resume registrar.
+    const companion = new Map([['integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile'],
+      ['integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume']]).get(slot);
+    const transitionFile = slot === 'integration-postgres-b-recovery' && file === 'postgres-g5-recovery-resume.ts';
+    // #507's P09 case is new; no pre-#480 decision can carry it under the publication slot.
+    return companion !== undefined && !(slot === 'integration-postgres-b-publication' && name === p09TerminalReportCase) &&
+      (file === undefined || protectedFileLabel(slot, file) === file || transitionFile) &&
+      protectedCaseLabel(companion, name) === name;
   }),
 });
 const hostRejection = z.strictObject({

@@ -16,12 +16,18 @@ causes, in this order of frequency:
    registries, followed by conflict resolutions that introduced regressions. Tracked by #427.
 3. Integration tests that seed state with raw `INSERT`s instead of the production path, which break
    when authority tightens and can hide real gaps. Tracked by #428.
-4. CI environment limits: the 18-minute guest cap per slot, KVM access per runner, port collisions
-   and shallow checkouts.
+4. CI environment limits: the then-current 18-minute guest cap per slot, KVM access per runner,
+   port collisions and shallow checkouts.
 5. Real concurrency defects that only appear under the slower guest (for example #418, #422).
 
 Local machines cannot run the PostgreSQL and Temporal integration suites, so CI was usually the first
 real execution and each round exposed only the next failure.
+
+Owner Directive 2026-12-21 (#537) sets the QEMU guest cap at 30 minutes per slot. CI allows
+30 minutes for the Temporal and G5 steps, and the on-demand integration lane allows 30 minutes
+for its slot step. Both integration jobs allow 36 minutes. The Trusted Admission suite job allows
+45 minutes for the guest, host work, image download and job overhead. Additional runtime headroom
+is a P2 objective and does not gate merge. Future timeout increases require Owner approval.
 
 ## Before opening or updating a pull request
 

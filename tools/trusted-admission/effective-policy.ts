@@ -20,11 +20,36 @@ function preservesPilotSplit(
   return union.size === 28 && source.pilotCases.every(name => union.has(name));
 }
 
+const recoverySlot = 'integration-postgres-b-recovery';
+const recoveryResumeSlot = 'integration-postgres-b-recovery-resume';
+
+/**
+ * #558: the recovery cut-over may lower the old slot only by the cases its already-protected resume slot names in
+ * full. The resume gate must be identical in the active and proposed policy, every resume case must be a protected
+ * required case of the old slot, and the proposal must keep every other field and exactly the remaining required
+ * cases. Returns the reduced gate built from protected data, or undefined.
+ */
+function recoverySplit(source: TapGate, next: TapGate, destination: TapGate | undefined,
+  proposedDestination: TapGate | undefined): TapGate | undefined {
+  const moved = destination?.requiredCases ?? [];
+  const required = source.requiredCases ?? [];
+  if (!destination || !isDeepStrictEqual(destination, proposedDestination) || moved.length === 0 ||
+      moved.length !== destination.minimum || new Set(moved).size !== moved.length ||
+      new Set(required).size !== required.length || !moved.every(name => required.includes(name)) ||
+      next.minimum + destination.minimum !== source.minimum) return undefined;
+  const kept = required.filter(name => !moved.includes(name));
+  const reduced = { ...source, minimum: next.minimum, requiredCases: kept };
+  return isDeepStrictEqual(next, reduced) ? reduced : undefined;
+}
+
 // Proposed TAP expectations can cross the candidate boundary under the guards below. Commands, suite titles,
 // required cases, gate version and slot selection remain owned by the protected checkout.
 export function effectivePolicy(active: Policy, proposed: Policy): Policy {
   const destination = (policy: Policy) => policy.roster.find(
     (gate): gate is TapGate => gate.kind === 'tap' && gate.slot === temporalPilotTransitionCloseSlot,
+  );
+  const resume = (policy: Policy) => policy.roster.find(
+    (gate): gate is TapGate => gate.kind === 'tap' && gate.slot === recoveryResumeSlot,
   );
   const roster = active.roster.map(gate => {
     if (gate.kind !== 'tap') return gate;
@@ -33,6 +58,9 @@ export function effectivePolicy(active: Policy, proposed: Policy): Policy {
       // #458: review the exact partition using both already-protected gates.
       if (gate.slot === temporalPilotDispatchPlannerSlot && next?.kind === 'tap' &&
           preservesPilotSplit(gate, next, destination(active), destination(proposed))) return gate;
+      const split = gate.slot === recoverySlot && next?.kind === 'tap'
+        ? recoverySplit(gate, next, resume(active), resume(proposed)) : undefined;
+      if (split) return split;
       throw new Error(`Proposed ${gate.slot} minimum must be at least ${gate.minimum}`);
     }
     const minimum = next.minimum;

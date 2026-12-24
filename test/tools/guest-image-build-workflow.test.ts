@@ -184,7 +184,7 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
   const head = 'a'.repeat(40);
   const image = { url: 'https://images.example.test/admission.qcow2', sha256: 'f'.repeat(64) };
 
-  const measure = (slotHostMs: number, slotQemuMs: number) => {
+  const measure = (slotHostMs: number, slotQemuMs: number | ((bootIndex: number) => number)) => {
     let clock = 0;
     let hostMs = 0;
     const booted: string[] = [];
@@ -202,20 +202,22 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
         return Buffer.alloc(0);
       },
       boot: (directory, timeout = guestTimeout) => {
+        const bootMs = typeof slotQemuMs === 'number' ? slotQemuMs : slotQemuMs(timeouts.length);
         timeouts.push(timeout);
-        clock += Math.min(slotQemuMs, timeout);
+        clock += Math.min(bootMs, timeout);
         const script = readFileSync(join(directory, 'seed/command'), 'utf8').trim();
         const gate = roster.find(entry => gateCommand(entry, roster) === script);
         assert.ok(gate);
         booted.push(gate.slot);
-        if (timeout < slotQemuMs) throw new Error('fixture QEMU timed out');
+        if (timeout < bootMs) throw new Error('fixture QEMU timed out');
         writeFileSync(join(directory, 'status'), `admission-v1 ${head} 0\n`);
         if (gate.kind === 'check') return '';
         const unit = v2UnitShard(gate.slot);
         if (unit) return unitTap(unit);
         if (pilotNamesFor(gate.slot)) return pilotTap(pilotNamesFor(gate.slot));
+        const required = [...(gate.requiredCase ? [gate.requiredCase] : []), ...(gate.requiredCases ?? [])];
         return [`# Subtest: ${gate.title}`, ...Array.from({ length: gate.minimum }, (_, i) =>
-          `    ok ${i + 1} - ${gate.requiredCases?.[i] ?? (i === 0 && gate.requiredCase ? gate.requiredCase : 'case ' + (i + 1))}`),
+          `    ok ${i + 1} - ${required[i] ?? 'case ' + (i + 1)}`),
         `    1..${gate.minimum}`, `ok 1 - ${gate.title}`, `# tests ${gate.minimum}`,
         '# fail 0', '# skipped 0', '# todo 0', ''].join('\n');
       },
@@ -239,12 +241,16 @@ void test('#405/#409 self-acceptance shares independent host and QEMU budgets ac
   assert.equal(exhausted.results.filter(result => result.passed).length, 10);
   assert.equal(exhausted.results[10]?.error, 'fixture host command timed out');
 
-  const qemuExhausted = measure(1_000, guestTimeout);
+  const qemuExhausted = measure(1_000, 18 * 60_000);
   assert.equal(qemuExhausted.qemuMs, 198 * 60_000);
   assert.deepEqual(qemuExhausted.booted, roster.slice(0, 11).map(gate => gate.slot));
   assert.equal(qemuExhausted.results[11]?.error, 'Admission guest QEMU deadline exceeded');
 
-  const qemuShortened = measure(1_000, 17 * 60_000);
+  const qemuShortened = measure(1_000, bootIndex => {
+    if (bootIndex < 10) return 16 * 60_000;
+    if (bootIndex === 10) return 27 * 60_000;
+    return 17 * 60_000;
+  });
   assert.equal(qemuShortened.qemuMs, 198 * 60_000);
   assert.deepEqual(qemuShortened.timeouts, [...Array<number>(11).fill(guestTimeout), 11 * 60_000]);
   assert.equal(qemuShortened.results[11]?.error, 'fixture QEMU timed out');
@@ -259,8 +265,8 @@ void test('GOGO-82 guest image build fits the job timeout with the guest boot ca
   const timeout = Number((/\n {4}timeout-minutes: (\d+)\n {4}env:/.exec(build) ?? [])[1]);
   const vm = Number((/\n {6}BUILD_VM_TIMEOUT_MINUTES: '(\d+)'\n/.exec(build) ?? [])[1]);
   for (const value of [slotMinutes, hostMinutes, timeout, vm]) assert.ok(value > 0);
-  // Owner 2026-11-25: preserve the 18-minute guest cap per slot.
-  assert.equal(slotMinutes, 18);
+  // Owner Directive 2026-12-21 (#537).
+  assert.equal(slotMinutes, 30);
   // Setup 5, inputs 15, convert 10, upload 15. SBOMs (15) and Grype (10) run alongside all roster slots.
   const rosterHostMinutes = Math.min(roster.length * hostWorst, acceptanceHostTimeout / 60_000);
   const rosterQemuMinutes = Math.min(roster.length * slotMinutes, acceptanceQemuTimeout / 60_000);

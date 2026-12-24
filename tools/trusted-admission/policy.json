@@ -8,8 +8,8 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1011,
-      "skipped": 47,
+      "minimum": 1063,
+      "skipped": 53,
       "conditionalCases": []
     },
     {
@@ -17,8 +17,8 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1610,
-      "skipped": 62,
+      "minimum": 1650,
+      "skipped": 67,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
         "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"
@@ -45,20 +45,22 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 202
+      "minimum": 202,
+      "requiredCases": ["G4 #272 Telegram catalog replay with PostgreSQL"]
     },
     {
       "slot": "integration-postgres-b-publication",
       "kind": "tap",
       "script": "test:it:b:publication",
       "title": "PostgreSQL G5 publication",
-      "minimum": 11,
+      "minimum": 12,
       "requiredCases": [
         "#415/A-03 publication requires a bound publisher",
         "#415/A-06 publication evidence requires the independent reader",
         "#443/A1 provisioning login cannot write verifier receipts",
         "#443/A1 signed verifier proof binds the receipt and conflicts preserve the original",
-        "#443/A1 verifier ingest serializes with production revoke"
+        "#443/A1 verifier ingest serializes with production revoke",
+        "#504 P06 saved work binds P07 publication input"
       ]
     },
     {
@@ -78,13 +80,25 @@
       "kind": "tap",
       "script": "test:it:b:recovery",
       "title": "PostgreSQL G5 recovery",
-      "minimum": 13,
+      "minimum": 10,
       "requiredCases": [
         "#415/A-02 Owner quarantine resolution requires trusted proof",
-        "#415/A-05 abandon decision belongs to its Owner command",
+        "#415/A-05 abandon decision belongs to its Owner command"
+      ]
+    },
+    {
+      "slot": "integration-postgres-b-recovery-resume",
+      "kind": "tap",
+      "script": "test:it:b:recovery:resume",
+      "title": "PostgreSQL G5 recovery resume",
+      "minimum": 6,
+      "requiredCases": [
         "#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries",
         "#497 Owner releases a stopped claim after caller grant expiry",
-        "#499 Owner releases pre-publish denials with zero publication effects"
+        "#499 Owner releases pre-publish denials with zero publication effects",
+        "#538 G5 resumes the same run after pre-publish denial",
+        "#545 G5 reissues expired caller grants without a deployment transition",
+        "#544 G5 resumes a pre-#503 denial with Owner proof"
       ]
     },
     {
@@ -92,7 +106,15 @@
       "kind": "tap",
       "script": "test:it:c",
       "title": "PostgreSQL G5 ordered pilot admission",
-      "minimum": 5
+      "minimum": 11,
+      "requiredCases": [
+        "#352 Telegram host lease and conflict stop",
+        "#352 Telegram host gate fences dispatch and reply",
+        "#352 Telegram host release pin, bot custody and log redaction",
+        "#354 feedback records both note types",
+        "#354 feedback replay and rollback are atomic",
+        "#354 feedback rejects stale and unbound reviews"
+      ]
     },
     {
       "slot": "integration-temporal-lifecycle",
@@ -234,8 +256,9 @@
       "kind": "tap",
       "script": "test:g5-workspace:it",
       "title": "G5 workspace ownership",
-      "minimum": 10,
-      "requiredCase": "FixRoundResumesSameSessionAndTree"
+      "minimum": 11,
+      "requiredCase": "FixRoundResumesSameSessionAndTree",
+      "requiredCases": ["G4 #272 Telegram catalog poll and publication replay"]
     }
   ]
 }

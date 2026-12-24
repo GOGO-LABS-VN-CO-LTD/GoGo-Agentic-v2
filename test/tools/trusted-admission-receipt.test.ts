@@ -238,7 +238,8 @@ void test('TA1-F-01 reviewed policy matches the integration shard registry', () 
 
 void test('TA1-F-01 rejects a full run missing a PostgreSQL, Brain, lifecycle or pilot slot', t => {
   for (const missing of ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
-    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c', 'integration-temporal-brain',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
+    'integration-postgres-c', 'integration-temporal-brain',
     'integration-temporal-lifecycle', ...pilotSlots]) {
     const f = fixture();
     const successfulSlots = f.request.roster.filter(({ slot }) => slot !== missing).map(({ slot }) => slot);
@@ -374,8 +375,8 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
   const { verifiedJobs } = verifyReceipt(f.context, f.evidence);
   assert.deepEqual(verifiedJobs.map(({ slot }) => slot), [
     'v2', 'integration-v2-unit-a', 'integration-v2-unit-b', 'integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication',
-    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-c',
-    'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
+    'integration-postgres-b-publication-reconcile', 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
+    'integration-postgres-c', 'integration-temporal-lifecycle', dispatchPlannerSlot, transitionCloseSlot, critiqueASlot, critiqueBSlot, 'integration-temporal-workflow',
     'integration-temporal-brain', 'integration-temporal-br20', 'integration-launcher', 'integration-g5-stop',
     'integration-g5-workspace',
   ]);
@@ -387,7 +388,7 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
 
   const [unit] = v2UnitShards;
   const policy = policySchema.parse({ ...f.context.policy, roster: f.context.policy.roster.map(gate =>
-    gate.slot === unit.name ? { ...gate, skipped: 50, conditionalCases: [] } : gate) });
+    gate.slot === unit.name ? { ...gate, skipped: unit.skipped + 3, conditionalCases: [] } : gate) });
   const changed = fixture('v2', policy);
   assert.equal(verifyReceipt(changed.context, changed.evidence).verifiedJobs.length, 3);
   const gate = changed.request.roster.find(entry => entry.slot === unit.name)!;
@@ -398,7 +399,7 @@ void test('TA1-F-01 full runs require v2 plus all shards, with reduced rosters f
 });
 
 for (const slot of ['integration-postgres-a-entry', 'integration-postgres-a', 'integration-postgres-b-publication-reconcile',
-  dispatchPlannerSlot, transitionCloseSlot]) {
+  'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume', dispatchPlannerSlot, transitionCloseSlot]) {
   void test(`#426 verifyReceipt requires the exact roster minimum for ${slot}`, () => {
     const f = fixture();
     const gate = f.request.roster.find(entry => entry.slot === slot);
@@ -442,13 +443,13 @@ void test('#408/#420/#426 pilot guest results bind every direct pass to a protec
   }
 });
 
-void test('#409 a PostgreSQL C receipt requires five direct passes and the exact candidate SHA', () => {
+void test('#409 a PostgreSQL C receipt requires eleven direct passes and the exact candidate SHA', () => {
   const slot = 'integration-postgres-c';
   for (const [reason, mutate] of [
     [/Suite observation.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
       assert.ok(proof.observation.kind === 'tap');
-      assert.equal(proof.observation.directPassed, 5);
-      proof.observation.directPassed = 4;
+      assert.equal(proof.observation.directPassed, 11);
+      proof.observation.directPassed = 10;
     }],
     [/Execution proof binding mismatch.*integration-postgres-c/, (proof: ResultManifest['proofs'][number]) => {
       proof.measuredSha = sha('f');

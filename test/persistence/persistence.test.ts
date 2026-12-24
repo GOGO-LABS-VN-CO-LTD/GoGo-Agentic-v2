@@ -2,6 +2,7 @@ import { brokerOwner } from '../fixtures/broker-owner.ts';
 import { fixtureBroker, fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
 import { LegacyCommandsFixture as Commands, LegacyBrainQueriesFixture as BrainQueries } from '../fixtures/legacy-ingress.ts';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,10 +15,80 @@ import { FileDenialJournal, genesis, Recovery, registryDenial } from '../../src/
 import type { Denial } from '../../src/persistence/journal.ts';
 import { PolicyAdmin, PrincipalBroker } from '../../src/persistence/policy.ts';
 import { canonicalDigest, planBytes, planDigest, sha256 } from '../../src/contracts/digests.ts';
-import { currentOrder, lockGoal, workflowBlockRecorded } from '../../src/persistence/commands.ts';
+import { currentOrder, lockGoal, workflowBlockRecorded, workflowKey } from '../../src/persistence/commands.ts';
+import { callerGrantReissueBytes, NewCallerGrantReissueClaimsSchema } from '../../src/contracts/caller-grant-reissue.ts';
+import { reissueCallerGrants } from '../../src/persistence/caller-grant-reissue.ts';
+import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { gogo, personal, planAuthority, ownerGrant, grantRef } from '../contracts/fixtures.ts';
 import { independentCritique } from '../fixtures/critique.ts';
+
+void test('#545 transition rejects expired same-deployment successors without a prior receipt', async () => {
+  const plan = { ...planAuthority().plan, revision: 2 };
+  const { path, requestedBy: owner } = plan;
+  const { environmentId } = fixtureDeployment;
+  const key = workflowKey(environmentId, path);
+  const fromPolicyDigest = canonicalDigest('policy-a');
+  const expiredAt = '2026-01-02T00:00:00Z';
+  const committedAt = new Date('2026-01-03T00:00:00Z');
+  const claims = NewCallerGrantReissueClaimsSchema.parse({
+    version: 1, action: 'reissue-caller-grants', environmentId, policyDigest: fixturePolicyDigest,
+    transitionReceiptId: canonicalDigest('a-to-b'), owner, ownerEpoch: plan.scopeEpoch, path,
+    runId: 'fixture-run', logicalRunId: opaqueWorkflowId(key), workflowLineage: '00000000-0000-4000-8000-000000000001',
+    expectedGeneration: 1, planDigest: planDigest(plan), approvalId: 'approval-1', nonce: 'caller-reissue',
+    issuedAt: committedAt.toISOString(), expiresAt: '2026-01-03T00:05:00Z',
+    predecessors: {
+      'goal.create': grantRef('successor-create'), 'goal.control.owner': grantRef('successor-control'),
+      'goal.read': grantRef('successor-read'),
+    },
+  });
+  const approval = {
+    version: 1, canonicalizationVersion: 1, path, approvalId: claims.approvalId, commandId: 'approve-1',
+    decidedAt: expiredAt, owner, decision: 'approve', planDigest: claims.planDigest, planRevision: plan.revision,
+    scopeEpoch: plan.scopeEpoch, effectiveConfigDigest: plan.effectiveConfigDigest, grantSnapshotDigest: plan.grantSnapshotDigest,
+    taskId: null, authorization: grantRef(ownerGrant.grantId),
+  };
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const signature = sign(null, callerGrantReissueBytes(claims), privateKey).toString('base64url');
+  const statements: string[] = [];
+  const connection: Connection = {
+    query(sql, parameters) {
+      statements.push(sql);
+      const rows = (() => {
+        if (sql.includes('lock_deployment_transition_gate')) return [{ is_open: true, proof: true, watermark: genesis.sequence, head: genesis.hash }];
+        if (sql.includes('g5_owner_key_pin')) return [{ spki, spki_digest: sha256(spki) }];
+        if (sql.includes('FROM v2.deployment WHERE')) return [{ environment_id: environmentId, policy_digest: fixturePolicyDigest }];
+        if (sql.includes('FROM v2.deployment_transition_receipts')) return [{ receipt_id: 'transitionReceiptId' in claims && claims.transitionReceiptId,
+          from_policy_digest: fromPolicyDigest, to_policy_digest: fixturePolicyDigest, committed_at: committedAt }];
+        if (sql.includes('FROM v2.memberships')) return [{ planning: true }];
+        if (sql.includes('FROM v2.goals g JOIN v2.goal_heads')) return [{
+          body: { version: 1, path: { scope: path.scope, goalId: path.goalId }, environmentId, owner, phase: 'intake',
+            workflowSequence: 0, projectionLag: 0, objective: 'Fixture', createdAt: expiredAt },
+          workflow_key: key, workflow_lineage: claims.workflowLineage, recovery_generation: claims.expectedGeneration,
+          scope_epoch: plan.scopeEpoch, plan_id: path.planId, workflow_phase: 'executing', admission_open: true,
+          sequence: 2, workflow_sequence: 2,
+        }];
+        if (sql.includes('FROM v2.plan_versions')) return [{ body: plan, digest: claims.planDigest, canonical_bytes: planBytes(plan) }];
+        if (sql.includes('FROM v2.approvals')) return [{ body: approval }];
+        if (sql.includes("jsonb_each(r.body->'successors')")) {
+          assert.deepEqual(parameters, [environmentId, scopeKey(path.scope), Object.values(claims.predecessors).map(ref => ref.grantId)]);
+          return [{ exists: 1 }];
+        }
+        assert.doesNotMatch(sql, /FROM v2\.grants|INSERT INTO/u, 'successor origin must be checked before reading or writing grants');
+        return [];
+      })();
+      return Promise.resolve({ rows, rowCount: rows.length });
+    },
+    release() {},
+  };
+  const pool: ConnectionPool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
+  await assert.rejects(reissueCallerGrants(pool, {
+    context: brokerOwner, externalId: 'owner', policyVersion: ownerGrant.policyVersion, journalHead: () => Promise.resolve(genesis),
+  }, { claims, signature }), { message: 'caller_reissue_prior_receipt' });
+  assert.equal(statements.at(-1), 'ROLLBACK');
+  assert.ok(statements.every(sql => !sql.startsWith('INSERT')));
+});
 
 void test('G3 migrations follow the launcher and Goal recovery migrations', async () => {
   const expected = [
@@ -78,7 +149,7 @@ void test('#290 stop authority forces RLS and scopes key access by environment',
 });
 
 void test('V2-014 preserves the S2 recovery cut when registering S3', async () => {
-  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0081_g5_publish_verification.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
+  assert.deepEqual(migrations.slice(migrations.indexOf('0026_policy.sql'), migrations.indexOf('0097_telegram_catalog_read.sql') + 1), ['0026_policy.sql', '0028_policy_facts.sql', '0029_command_policy.sql',
     '0030_notice_openrouter.sql', '0031_brain_turn_records.sql', '0032_brain_snapshots.sql',
     '0033_brain_provider_bindings.sql', '0034_brain_registry_recovery.sql', '0035_brain_credential_issuance.sql',
     '0036_brain_consume_peer_binding.sql', '0037_brain_claim_peer_binding.sql', '0038_goal_evidence_bindings.sql',
@@ -88,7 +159,12 @@ void test('V2-014 preserves the S2 recovery cut when registering S3', async () =
     '0048_skill_versions.sql', '0049_g5_owner_key_pin.sql', '0050_g5_owner_key_pin_rls.sql', '0051_g5_owner_approval.sql',
     '0052_telegram_open_recovery.sql', '0053_telegram_binding.sql', '0054_g5_worker_key_pin.sql', '0055_g5_attempt_cancellation.sql', '0056_scheduler_claim_expiry.sql', '0057_scheduler_claim_lifecycle.sql', '0058_scheduler_claim_supersession.sql', '0059_scheduler_claim_completion.sql', '0060_g5_readback_authority.sql', '0061_pilot_planner_turns.sql', '0062_pilot_critic_turns.sql', '0063_g5_planning_window_readback.sql', '0064_request_identity.sql', '0065_run_checkpoints.sql', '0066_checkpoint_read_scope.sql', '0067_goal_authorization_wait.sql', '0068_run_renewal.sql', '0069_scheduler_claim_successions.sql', '0070_budget_window_continuity.sql',
     '0071_command_id_conflicts.sql', '0072_g5_logical_publish_effects.sql', '0073_pilot_reasoning_attempts.sql', '0074_pilot_critic_prestart_retry.sql', '0075_builder_usage_receipts.sql', '0076_builder_usage_record_link.sql',
-    '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql', '0081_g5_publish_verification.sql']);
+    '0077_g5_dml_authority.sql', '0078_pilot_reasoning_generations.sql', '0079_g5_verification_receipts.sql', '0080_g5_publish_rebase.sql', '0081_g5_publish_verification.sql',
+    '0082_g5_pilot_root_grants.sql', '0083_deployment_transition.sql', '0084_g5_verifier_authority.sql', '0085_preplan_goal_close.sql',
+    '0086_preplan_close_grants.sql', '0087_caller_grant_reissue.sql', '0088_caller_grant_reissue_create.sql', '0089_role_routes.sql',
+    '0090_goal_route_snapshot.sql', '0091_pilot_telegram_binding.sql', '0092_telegram_transition_checkpoint.sql', '0093_g5_owner_recovery.sql',
+    '0094_g5_pre_publish_release.sql', '0095_g5_same_deployment_caller_reissue.sql', '0096_telegram_review_feedback.sql',
+    '0097_telegram_catalog_read.sql']);
   assert.deepEqual(recovery014Migrations, [...migrations.slice(0, migrations.indexOf('0026_policy.sql') + 1), '0027_policy_recovery.sql']);
   const recovery = await readFile(new URL('../../migrations/0027_policy_recovery.sql', import.meta.url), 'utf8');
   assert.equal(recovery.trim().split(';').filter(Boolean).length, 1);
@@ -155,7 +231,7 @@ void test('the pinned recovery cuts accept their histories and reject a changed 
   await assert.rejects(migrate(pool, undefined, 'recovery/086'), /recovery_086_unapproved_prefix/u);
   await assert.rejects(migrate(pool, undefined, 'recovery/087'), /recovery_087_unapproved_prefix/u);
   assert.equal(restores, 0);
-  for (const cut of ['092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
+  for (const cut of ['097', '096', '095', '094', '093', '092', '091', '090', '089', '088', '087', '086', '085', '084', '083', '082', '081', '080', '079', '078', '077', '076', '075', '074'] as const) {
     const boundary = rows.findIndex(row => row.name.startsWith(`${cut.padStart(4, '0')}_`));
     assert.ok(boundary >= 0, `Missing migration for recovery/${cut}`);
     history = rows.slice(0, boundary + 1).map(row => ({ ...row }));

@@ -527,7 +527,9 @@ function runGuestDiagnosticsFixture(t: TestContext, stderr: Buffer) {
     '    # Subtest: nested case\n    ok 1 - nested case\n' +
     '# tests 5\n# pass 1\n# fail 0\n# cancelled 2\n# skipped 1\n# todo 1\n';
   const imagePin = JSON.parse(readFileSync(new URL('../../tools/trusted-admission/guest-image.json', import.meta.url), 'utf8')) as { sha256: string };
-  installCommand(dir, 'git', `#!/bin/bash\ncase "$1" in rev-parse) echo ${head};; pack-objects) echo fixture;; esac\n`);
+  // #558: like the real command, pack-objects reads its revision list before exiting. A fake that exits
+  // first can close the pipe before the gate writes it, and the gate then fails with EPIPE.
+  installCommand(dir, 'git', `#!/bin/bash\ncase "$1" in rev-parse) echo ${head};; pack-objects) cat >/dev/null; echo fixture;; esac\n`);
   installCommand(dir, 'xorriso', '#!/bin/bash\nexit 0\n');
   installCommand(dir, 'curl', '#!/bin/bash\ntouch guest.qcow2\n');
   installCommand(dir, 'sha256sum', `#!/bin/bash\necho '${imagePin.sha256}  guest.qcow2'\n`);
@@ -1090,7 +1092,9 @@ void test('GOGO-82 an unvalidated seed head never reaches the status port', t =>
 const qemuCases = [
   { name: 'exit 7', command: 'process.exit(7);', outcome: 'nonzero-exit', exitStatus: 7, signal: null },
   { name: 'signal', command: 'process.kill(process.pid, "SIGTERM");', outcome: 'signal', exitStatus: null, signal: 'SIGTERM' },
-  { name: 'timeout', command: 'setTimeout(() => process.exit(7), 2_500);',
+  // #558: a shell fake reaches its writes within milliseconds of exec; a node fake needs its runtime to boot
+  // first, which a loaded host can stretch past the 1 s guest timeout. `exec sleep` keeps the PID that is killed.
+  { name: 'timeout', command: 'exec sleep 2.5', shell: true,
     outcome: 'ETIMEDOUT', exitStatus: null, signal: 'SIGKILL', timeout: 1_000 },
   { name: 'success', command: '', outcome: 'success', exitStatus: 0, signal: null },
 ] as const;
@@ -1111,10 +1115,15 @@ for (const scenario of qemuCases) {
     const tap = 'TAP version 13\n1..1\nok 1 - private serial marker\n';
     const stderrMarker = 'private stderr marker';
     const status = `admission-v1 ${head} 0\n`;
-    // #558: the guest's status port is fixture input, written before boot. The timeout scenario kills the
-    // fake at 1 s, which can land before a loaded host has even started it; the gate must leave it intact.
-    writeFileSync(join(dir, 'status'), status);
-    installCommand(dir, 'qemu-system-x86_64', [
+    installCommand(dir, 'qemu-system-x86_64', 'shell' in scenario ? [
+      '#!/bin/sh',
+      '[ "$FIXTURE_WARM" = 1 ] && exit 0',
+      `printf ${JSON.stringify(tap)}`,
+      `printf %s ${JSON.stringify(stderrMarker)} >&2`,
+      `printf 'admission-v1 %s 0\\n' ${head} > status`,
+      scenario.command,
+      '',
+    ].join('\n') : [
       `#!${process.execPath}`,
       'if (process.env.FIXTURE_WARM === "1") process.exit(0);',
       'const { writeFileSync } = require("node:fs");',

@@ -23,6 +23,7 @@ import { recordTelegramUpdate, telegramReviewCommandId, TelegramTicketDenied } f
 import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { GoalIngress } from '../temporal/ingress.ts';
 import { readCritiqueDraft, readPlanCritique } from './critique-ledger.ts';
+import { readGoalStatus, renderGoalStatus } from './goal-status.ts';
 import { ReviewResponse, ReviewTicket, ReviewToken, reviewFacts, sameResponse } from './owner-review.ts';
 import { REPLAN_BUDGET } from './replan.ts';
 import { ReplanEvidenceSchema } from '../contracts/replan.ts';
@@ -135,7 +136,7 @@ export class OwnerReview {
       const { plan } = await loadPlan(sql, context, path, head);
       if (!samePlan(plan.path, { ...path, planId: head.plan_id })) return deny('plan_digest_mismatch');
       const execution = await this.#telegramExecution(sql, plan.path, planDigest(plan), head.scope_epoch, source.readPublication);
-      const reply = `${summary}\nPlan: ${plan.path.planId} · revision ${plan.revision}\n${execution}`;
+      const reply = `${summary}\nPlan: ${plan.path.planId} · revision ${plan.revision}\n${execution.states}\n${execution.publication.join('\n')}`;
       return reply.length <= 4096 ? reply : reply.slice(0, reply.lastIndexOf('\n', 4048)) + '\n… Còn PR trong Goal này';
     });
   }
@@ -190,7 +191,37 @@ export class OwnerReview {
     const publication = [...pulls];
     if (unverified) publication.push('PR: publication chưa xác minh');
     if (!publication.length) publication.push('PR: chưa có');
-    return [`Execution: ${states.join(', ') || 'chưa chạy'}`, ...publication].join('\n');
+    return { states: `Execution: ${states.join(', ') || 'chưa chạy'}`, publication };
+  }
+
+  // #353: /goal-status reads the bound Goal only while its exact Topic binding stays active in this transaction.
+  telegramGoalStatus(context: TenantContext, path: GoalPath, source: Pick<TelegramCatalogRead, 'readPublication'> & { binding: TelegramBinding }) {
+    return this.#readStatus(context, path, async sql => {
+      const environmentId = tenantBinding(sql)?.deployment?.environmentId;
+      if (!context.telegram || !environmentId) throw new TelegramSenderDenied();
+      await lockTelegramBinding(sql, source.binding, context.telegram, path, 'read');
+      const status = await readGoalStatus(sql, path, environmentId, context.principal.subject,
+        { binding: source.binding, address: context.telegram });
+      const { plan } = status;
+      const execution = plan && await this.#telegramExecution(sql, { ...path, planId: plan.planId }, plan.digest,
+        plan.scopeEpoch, source.readPublication);
+      return renderGoalStatus(status, execution?.publication ?? []);
+    });
+  }
+
+  // #353: the read commits before the reply is sent. The send runs inside a new goal.read transaction that holds the
+  // same binding FOR SHARE, so a rebind of the Topic waits for the send, and a rebind before it stops the send.
+  telegramReplyFence(context: TenantContext, path: GoalPath, binding: TelegramBinding, send: () => Promise<void>) {
+    return this.#readStatus(context, path, async sql => {
+      if (!context.telegram) return false;
+      try { await lockTelegramBinding(sql, binding, context.telegram, path, 'read'); }
+      catch (error) {
+        if (error instanceof TelegramSenderDenied) return false;
+        throw error;
+      }
+      await send();
+      return true;
+    });
   }
 
   async #allowedOwner(context: TenantContext, path: GoalPath) {

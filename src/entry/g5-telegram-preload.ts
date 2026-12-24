@@ -22,7 +22,7 @@ const config = z.strictObject({
   reviewRef: z.uuid(), senderSessionId: id,
   grants: z.strictObject({ read: GrantRefSchema, question: GrantRefSchema }),
   gateFile: absolute, credentialRoot: absolute, forbiddenRoots: z.array(absolute).min(1),
-  appDsnFile: absolute,
+  appDsnFile: absolute, publicationLedgerPath: absolute.optional(),
   journal: z.strictObject({ directory: absolute, witness: absolute, keyFile: absolute }),
 });
 
@@ -72,6 +72,7 @@ export async function preloadG5TelegramOnce(input: unknown, release: string, htt
     const unavailable = (): Promise<never> => Promise.reject(new Error('telegram_pilot_operation_denied'));
     configureTelegramOnce({
       pool, journal, bot, deployment: { environmentId, rolePolicy, telegramProduct: scope },
+      ...(host.publicationLedgerPath && { publicationLedgerPath: host.publicationLedgerPath }),
       senderSessionId: host.senderSessionId, pollOperator: { externalId, sessionId: externalId },
       host: { gate, verifyBot: credentials.verifyBot, binding: { address, path, bindingId, reviewRef: host.reviewRef } },
       authority: {

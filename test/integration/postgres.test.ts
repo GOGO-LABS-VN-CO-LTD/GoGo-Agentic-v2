@@ -4548,6 +4548,12 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await catalog.withCatalogDatabase(host, databaseUri('postgres'), temporary, db => catalog.telegramCatalogReplayCases(suite, db));
   });
 
+  await t.test('G4 #353 Telegram /goal-status with PostgreSQL', { timeout: 60_000 }, async suite => {
+    const { withCatalogDatabase } = await import('./telegram-catalog-replay.ts');
+    const { telegramGoalStatusCases } = await import('./telegram-goal-status.ts');
+    await withCatalogDatabase(host, databaseUri('postgres'), temporary, db => telegramGoalStatusCases(suite, db));
+  });
+
   await t.test('V2-011 Telegram card relay recovers a lost reply and commits one exact-digest approval', async () => {
     const f = await reviewFixture('v2-011-card');
     assert.equal(await f.reviews.relay(f.telegram, f.target, f.gateway), true); // Publication -> ticket.

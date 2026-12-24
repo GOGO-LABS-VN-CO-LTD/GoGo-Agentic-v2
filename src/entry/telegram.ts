@@ -124,11 +124,12 @@ export async function telegramOnce(config: TelegramOnceConfig) {
       return { event, delivery: 'pending' };
     },
   }, policy, authority);
+  const readPublication = ledgerPath && ((actionId: string, attemptId: string, intent: string) =>
+    readLedgerPublication(ledgerPath, actionId, attemptId, intent));
   const replay = new TelegramReplay(reviews, {
     botId: bot.botId, botUsername: bot.username, ...(hostProduct && { catalogProduct: hostProduct }),
-    ...(roster && { catalog: { environmentId: deployment.environmentId, roster,
-      ...(ledgerPath && { readPublication: (actionId, attemptId, intent) => readLedgerPublication(ledgerPath, actionId, attemptId, intent) }),
-    } }),
+    ...(readPublication && { readPublication }),
+    ...(roster && { catalog: { environmentId: deployment.environmentId, roster, ...(readPublication && { readPublication }) } }),
     ...(host && { commands: ['goal-status'], authorizeCatalog: (context: TenantContext, path: GoalPath) =>
       reviews.authorizeTelegram(context, path, 'telegram.command.goal-status') }),
     async resolve(sender) {
@@ -202,10 +203,24 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         dispositions.push({ updateId, disposition: 'command', eventId: feedback.receiptId, reply: { code: feedback.code } });
       } else if ('text' in result) {
         if (prior) return lane.markCursorConflict(poll);
-        const { replyTo, ...reply } = result;
+        const { replyTo, ...answer } = result;
         if (!replyTo) throw new Error('telegram_poll_binding_mismatch');
+        // #353: a Goal reply is sent only while its read binding is still the Topic's active route.
+        const { fence, ...reply } = 'fence' in answer ? answer : { ...answer, fence: undefined };
         await recheckHost();
-        await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
+        const send = () => sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
+        if (fence) {
+          if (!await fence(async () => {
+            await host?.gate();
+            await send();
+          })) {
+            await lane.discard(update, 'rejected');
+            dispositions.push({ updateId, disposition: 'rejected' as const, eventId: null });
+            continue;
+          }
+        } else {
+          await send();
+        }
         await lane.discard(update, 'reply');
         dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
       } else {

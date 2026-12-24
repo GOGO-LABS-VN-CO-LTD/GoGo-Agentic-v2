@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
+import { readLedgerPublication } from '../../src/entry/telegram.ts';
 import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { telegramHostTransport } from '../../src/telegram/host-transport.ts';
 import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
+import { publication, pull, writeLedger } from '../fixtures/telegram-goal-publication.ts';
 import { launcher, stageTelegramRelease } from '../integration/fixtures/telegram-host-release.ts';
 
 const bot = { botId: '1001', username: 'AgentManagerBot', tokenRef: '/gogo-agentic/telegram/bots/agent-manager/token' };
@@ -69,13 +71,18 @@ void test('Telegram preload reuses a journal signed with a 64-byte key', async t
     },
   });
   const { preloadG5TelegramOnce } = await import('../../src/entry/g5-telegram-preload.ts').finally(() => hooks.deregister());
+  const publicationLedgerPath = join(root, 'publish.sqlite');
   const preload = () => preloadG5TelegramOnce(config, join(root, 'release'), () => assert.fail('preload contacted HTTPS'));
   await writeFile(journal.keyFile, key.subarray(0, 31), { mode: 0o600 });
   await assert.rejects(preload(), { message: 'telegram_host_custody' });
   await writeFile(journal.keyFile, key, { mode: 0o600 });
-  await preload();
+  await preloadG5TelegramOnce({ ...config, publicationLedgerPath }, join(root, 'release'), () => assert.fail('preload contacted HTTPS'));
   const configured = takeTelegramOnceConfig();
   t.after(() => configured.pool.end());
+  assert.ok(configured.publicationLedgerPath);
+  writeLedger(publicationLedgerPath);
+  assert.deepEqual(readLedgerPublication(configured.publicationLedgerPath, publication.actionId, publication.attemptId, publication.intent),
+    { conflict: false, receipt: pull });
   assert.ok(configured.journal instanceof FileDenialJournal);
   assert.deepEqual(await configured.journal.read(), await existing.read());
 });

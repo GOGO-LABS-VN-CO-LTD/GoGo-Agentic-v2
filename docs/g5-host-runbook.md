@@ -1190,6 +1190,7 @@ Dùng các trường sau.
 | `environmentId`, `rolePolicy`, `scope`, `runId` | Cấu hình pilot dùng profile `telegram-v3` và cùng run đã bind |
 | `bot` | `botId` và `username` đã duyệt, `tokenRef` là `/gogo-agentic/telegram/bots/agent-manager/token` |
 | `route`, `reviewRef`, `grants` | `route` gồm `chatId`, `topicId`, `userId` từ ACL và topic của binding. `reviewRef` và hai grant ref `read`, `question` lấy từ receipt. Mỗi grant ref gồm `grantId`, `revision`, `revokeEpoch`. |
+| `publicationLedgerPath` | Đường dẫn tuyệt đối từ `dispatch.attempt.ledgerPath` của pilot để xác minh PR và head SHA. |
 | `senderSessionId` | ID session ổn định cho binding Telegram của run |
 | `gateFile`, `credentialRoot`, `forbiddenRoots` | Gate riêng ở đường dẫn vật lý. Credential root riêng trên host. Liệt kê các worktree, VM share và đường dẫn backup trong `forbiddenRoots`. |
 | `appDsnFile`, `journal` | DSN loopback của `g5_exec_app`, cùng `directory`, `witness`, `keyFile` của denial journal đã commission |

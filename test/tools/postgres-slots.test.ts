@@ -86,7 +86,6 @@ const recoveryResumeCases = [
   diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase,
 ];
 const recoveryCases = [
-  ...recoveryResumeCases,
   ...authorityCases['b-recovery'],
   '#379 all three expired grants renew through SQL completion',
   '#379 Temporal authorization fence rejects renewal without writes',
@@ -143,7 +142,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 12], ['b-publication-reconcile', 9], ['b-recovery', 16],
+  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 12], ['b-publication-reconcile', 9], ['b-recovery', 10],
     ['b-recovery-resume', 6], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
@@ -184,7 +183,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 12, publicationCases],
     ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 9, reconciliationCases],
-    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 16, recoveryCases],
+    ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
     ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 6, recoveryResumeCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
   ] as const) {
@@ -202,11 +201,6 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     const names = cases.filter(({ depth }) => depth === 4).map(({ name }) => name);
     assert.equal(names.length, minimum);
     assert.deepEqual(names.sort(), [...expected].sort());
-    // #558 stage 1: the resume slot repeats exactly these six recovery cases until the cut-over removes them there.
-    if (suffix === 'b:recovery:resume') {
-      for (const name of names) assert.ok(observedG5Cases.has(name), name);
-      continue;
-    }
     for (const name of names) {
       assert.equal(observedG5Cases.has(name), false, name);
       observedG5Cases.add(name);
@@ -223,8 +217,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase), ...recoveryCases.filter(name =>
-      ![diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase].includes(name))].sort());
+    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase), ...recoveryCases].sort());
   const files = [aEntry, a, publication, reconcile, recovery, recoveryResume, c].map(script => script.split(' ').at(-1));
   const args = a.split(' ').slice(0, -1);
   assert.equal(scripts['test:it'], [...args, ...files].join(' '));
@@ -322,7 +315,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     a: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     'b-publication': [...authorityCases['b-publication'], qualificationCase],
     'b-publication-reconcile': telegramBindingCases,
-    'b-recovery': [...authorityCases['b-recovery'], diagnosticCase, stoppedClaimReleaseCase, prePublishReleaseCase, d1RecoveryCase, sameDeploymentCase, legacyAbsenceCase],
+    'b-recovery': authorityCases['b-recovery'],
     'b-recovery-resume': recoveryResumeCases,
     c: [...telegramHostCases, ...authorityCases.c],
   };

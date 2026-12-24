@@ -1,6 +1,6 @@
 import type { TestContext } from 'node:test';
 
-// #558: the old recovery slot and its resume companion both register these cases until the cut-over.
+// #558: split from the recovery slot so each admission slot stays under the guest cap.
 export async function registerRecoveryResumeCases(t: TestContext, optedIn: boolean) {
   await t.test('#497 Owner releases a stopped claim after caller grant expiry',
     { skip: !optedIn, timeout: 480_000 }, async child => {

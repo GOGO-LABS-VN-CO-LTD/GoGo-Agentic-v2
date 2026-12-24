@@ -120,12 +120,6 @@ const caseLabels = {
   'integration-postgres-b-recovery': [
     '#415/A-02 Owner quarantine resolution requires trusted proof',
     '#415/A-05 abandon decision belongs to its Owner command',
-    '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
-    '#497 Owner releases a stopped claim after caller grant expiry',
-    '#499 Owner releases pre-publish denials with zero publication effects',
-    '#538 G5 resumes the same run after pre-publish denial',
-    '#545 G5 reissues expired caller grants without a deployment transition',
-    '#544 G5 resumes a pre-#503 denial with Owner proof',
     '#384 G5 lost push acknowledgement runs only the pending pull',
     '#384 G5 prepare without delivery recovers one successor',
     '#379 all three expired grants renew through SQL completion',
@@ -186,7 +180,7 @@ const fileLabels = {
   'integration-postgres-b': ['postgres-g5.test.ts'],
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
-  'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts', 'postgres-g5-recovery-resume.ts'],
+  'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
   'integration-postgres-b-recovery-resume': ['postgres-g5-recovery-resume.test.ts', 'postgres-g5-recovery-resume.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
@@ -247,9 +241,14 @@ export const guestFailureSchema = guestFailure.extend({
       return (file === undefined || file === unknownEvidence || file === 'postgres.test.ts') &&
         protectedCaseLabel('integration-postgres-a-entry', name) === name;
     }
-    return slot === 'integration-postgres-b-publication' &&
-      (file === undefined || protectedFileLabel(slot, file) === file) &&
-      protectedCaseLabel('integration-postgres-b-publication-reconcile', name) === name;
+    // Decisions issued before the #558 cut-over report the resume cases under the recovery slot, through the
+    // recovery entry or (during the transition) the shared resume registrar.
+    const companion = new Map([['integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile'],
+      ['integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume']]).get(slot);
+    const transitionFile = slot === 'integration-postgres-b-recovery' && file === 'postgres-g5-recovery-resume.ts';
+    return companion !== undefined &&
+      (file === undefined || protectedFileLabel(slot, file) === file || transitionFile) &&
+      protectedCaseLabel(companion, name) === name;
   }),
 });
 const hostRejection = z.strictObject({

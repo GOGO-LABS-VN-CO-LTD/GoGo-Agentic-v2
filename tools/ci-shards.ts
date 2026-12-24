@@ -25,8 +25,8 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1648,
-    skipped: 72,
+    minimum: 1649,
+    skipped: 66,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -101,21 +101,14 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:recovery',
     title: 'PostgreSQL G5 recovery',
-    minimum: 16,
+    minimum: 10,
     requiredCases: [
       '#415/A-02 Owner quarantine resolution requires trusted proof',
       '#415/A-05 abandon decision belongs to its Owner command',
-      '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
-      '#497 Owner releases a stopped claim after caller grant expiry',
-      '#499 Owner releases pre-publish denials with zero publication effects',
-      '#538 G5 resumes the same run after pre-publish denial',
-      '#545 G5 reissues expired caller grants without a deployment transition',
-      '#544 G5 resumes a pre-#503 denial with Owner proof',
     ],
     gate: 'Reject a skipped or empty integration run',
   },
   {
-    // #558: runs the six resume cases beside the unchanged recovery slot until the cut-over.
     name: 'integration-postgres-b-recovery-resume',
     kind: 'postgres',
     script: 'test:it:b:recovery:resume',

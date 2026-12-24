@@ -162,7 +162,7 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 
   telegram_intake_routes: { SELECT: ['route_id', 'environment_id', 'bot_id', 'chat_id', 'scope_id', 'owner_user_id',
     'repository', 'base_ref', 'allowed_paths', 'active'] },
   telegram_intake_topics: { SELECT: ['environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id', 'route_id', 'generation',
-    'update_id', 'message_digest', 'accepted_at', 'reply_state'], UPDATE: ['reply_state'],
+    'update_id', 'message_digest', 'reply_state', 'accepted_at'], UPDATE: ['reply_state'],
   INSERT: ['environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id', 'route_id', 'generation', 'update_id', 'message_digest'] },
   // migrations 0052
   telegram_polls: { UPDATE: ['epoch', 'state', 'next_offset', 'confirmed_offset', 'request_digest'] },

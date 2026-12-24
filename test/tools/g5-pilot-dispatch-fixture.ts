@@ -132,13 +132,19 @@ let importedIssuer = false;
 const ownerKey = generateKeyPairSync('ed25519');
 const reviewId = randomUUID();
 const button = { kind: 'approve' as const, token: 'a'.repeat(22) };
-const decision = { goalId: path.goalId, reviewId, planDigest: approval.planDigest,
-  expiresAt: new Date(Date.now() + 60_000).toISOString() };
-const ticket = { reviewId, owner, sessionId: ownerContext.sessionId, membershipEpoch: epoch,
-  scopeEpoch: epoch, commandRevision: 3, telegram: null, expiresAt: decision.expiresAt, question: null, runApprovalId: null,
-  plan: { path, digest: approval.planDigest, confirmationDigest: approval.planDigest, taskId: null,
-    manifestDigest: canonicalDigest('manifest'), revision: plan.revision }, buttons: [button] };
-const signed = (claims: typeof decision & { action?: 'run' } = decision, key = ownerKey.privateKey) =>
+// #569: the Owner approval window is 60 s and the verifier reads the wall clock, so every fixture mints its own
+// decision and ticket when it is built. One module-level decision expired once the file had run for a minute.
+type OwnerDecision = { goalId: string; reviewId: string; planDigest: string; expiresAt: string };
+function ownerDecision(id = reviewId) {
+  const decision: OwnerDecision = { goalId: path.goalId, reviewId: id, planDigest: approval.planDigest,
+    expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const ticket = { reviewId: id, owner, sessionId: ownerContext.sessionId, membershipEpoch: epoch,
+    scopeEpoch: epoch, commandRevision: 3, telegram: null, expiresAt: decision.expiresAt, question: null, runApprovalId: null,
+    plan: { path, digest: approval.planDigest, confirmationDigest: approval.planDigest, taskId: null,
+      manifestDigest: canonicalDigest('manifest'), revision: plan.revision }, buttons: [button] };
+  return { decision, ticket };
+}
+const signed = (claims: OwnerDecision & { action?: 'run' }, key = ownerKey.privateKey) =>
   sign(null, Buffer.from(canonicalDigest(claims), 'ascii'), key).toString('base64url');
 
 let fixtureSuccessorPlan: ((target: typeof path) => PlanVersion | undefined) | undefined;
@@ -237,9 +243,9 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   let missingCancelBinding: 'goal' | 'claim' | 'execution' | undefined;
   const denials: (ReturnType<typeof receipt> & { code: string; operation: string | null })[] = [];
   let responses = 0;
-  const runDecision = { ...decision, reviewId: randomUUID(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
-  const runTicket = { ...ticket, reviewId: runDecision.reviewId, expiresAt: runDecision.expiresAt, runApprovalId: approval.approvalId,
-    buttons: [{ ...button, kind: 'run' }] };
+  const { decision, ticket } = ownerDecision();
+  const { decision: runDecision, ticket: runCard } = ownerDecision(randomUUID());
+  const runTicket = { ...runCard, runApprovalId: approval.approvalId, buttons: [{ ...button, kind: 'run' }] };
   let cancellation: Record<string, unknown> | undefined;
   let publishDisposition: 'unknown' | 'confirmed' | undefined;
   let lease: Record<string, unknown> | undefined;
@@ -825,7 +831,8 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
     replan: (file: string) => runPilotDispatch(deployment, host, ['replan', path.goalId, file]),
     approve: (claims = decision, signature?: string) => runPilotDispatch(deployment, host,
       ['approve', claims.goalId, claims.reviewId, claims.planDigest, claims.expiresAt, ...(signature === undefined ? [] : [signature])]),
-    runDecision,
+    decision, runDecision,
+    signed: (claims: OwnerDecision & { action?: 'run' } = decision, key = ownerKey.privateKey) => signed(claims, key),
     commitRunApproval() { sequence++; },
     async runCli() {
       const files = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime', config.environmentId);
@@ -882,6 +889,6 @@ function fixture(t: TestContext, setup: 'ordered' | 'retry' | 'empty' | 'review'
   };
 }
 
-export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
+export { taskPath, queue, legacyRequestId, agent, approval, attempt, baseSha, button, config, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signed, workerProofPublicKey, write };
 export const signatureCount = () => signatures;

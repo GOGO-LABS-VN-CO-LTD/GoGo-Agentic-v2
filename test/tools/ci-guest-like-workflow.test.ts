@@ -54,7 +54,8 @@ void test('guest-like runs for opted-in drafts and has a standalone dispatch pat
     strategy.matrix.group.trim().slice(3, -2),
     { github: { event_name }, inputs: { postgres_split_timing }, fromJSON: JSON.parse }, { timeout: 100 },
   ) as unknown;
-  const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-c',
+  const standard = ['containers', ...timedGroups, 'integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume',
+    'integration-postgres-c',
     'integration-launcher', 'integration-g5-stop', 'integration-temporal-pilot-dispatch-planner', transitionCloseSlot,
     'integration-temporal-pilot-critique-a', 'integration-temporal-pilot-critique-b'];
   assert.deepEqual(groups('workflow_dispatch', true), timedGroups);
@@ -137,6 +138,7 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.equal(execute('integration-launcher', 'true'), expected + ' integration-launcher');
   assert.equal(execute('integration-postgres-b-publication', 'true'), expected + ' integration-postgres-b');
   assert.equal(execute('integration-postgres-b-recovery'), '');
+  assert.equal(execute('integration-postgres-b-recovery-resume'), '');
   assert.equal(execute('integration-temporal-pilot-critique-b'), '');
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }] }));
   assert.equal(execute('containers', 'false'), expected + ' containers');
@@ -144,10 +146,11 @@ void test('F-01 candidate changes cannot select the executed harness or TAP pars
   assert.equal(execute('integration-postgres-b-recovery', 'true'), expected + ' integration-postgres-b-recovery');
   assert.equal(execute('integration-temporal-pilot-critique-b', 'false'), expected + ' integration-temporal-pilot-critique-b');
   assert.equal(execute(transitionCloseSlot), '');
-  const newSlots = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile'];
+  const newSlots = ['integration-postgres-a-entry', 'integration-postgres-b-publication-reconcile',
+    'integration-postgres-b-recovery-resume'];
   for (const slot of newSlots) assert.equal(execute(slot), '');
   writeFileSync(policy, JSON.stringify({ roster: ['integration-postgres-a', 'integration-postgres-b-publication',
-    ...newSlots].map(slot => ({ slot })) }));
+    'integration-postgres-b-recovery', ...newSlots].map(slot => ({ slot })) }));
   for (const slot of newSlots) assert.equal(execute(slot, 'true'), `${expected} ${slot}`);
   writeFileSync(policy, JSON.stringify({ roster: [{ slot: 'integration-postgres-b-publication' }, { slot: transitionCloseSlot }] }));
   assert.equal(execute(transitionCloseSlot, 'false'), expected + ' ' + transitionCloseSlot);
@@ -368,7 +371,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gateCommand(gate, roster)));
-  assert.equal(slots.length, 19);
+  assert.equal(slots.length, 20);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {

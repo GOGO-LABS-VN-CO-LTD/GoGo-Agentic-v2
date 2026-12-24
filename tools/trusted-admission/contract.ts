@@ -135,6 +135,14 @@ const caseLabels = {
     '#380 C21 overlapping windows and shared account reservations',
     '#382 G5 pre-lease resume after signed renewal and competing commands',
   ],
+  'integration-postgres-b-recovery-resume': [
+    '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries',
+    '#497 Owner releases a stopped claim after caller grant expiry',
+    '#499 Owner releases pre-publish denials with zero publication effects',
+    '#538 G5 resumes the same run after pre-publish denial',
+    '#545 G5 reissues expired caller grants without a deployment transition',
+    '#544 G5 resumes a pre-#503 denial with Owner proof',
+  ],
   'integration-postgres-c': [
     ...['ready', 'queued', 'revoked', 'fenced'].map(mode => `#365 production dispatch and planning: ${mode}`),
     '#372 G5 pilot launcher manifests bind each run to its G3 window',
@@ -178,7 +186,8 @@ const fileLabels = {
   'integration-postgres-b': ['postgres-g5.test.ts'],
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
   'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
-  'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
+  'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts', 'postgres-g5-recovery-resume.ts'],
+  'integration-postgres-b-recovery-resume': ['postgres-g5-recovery-resume.test.ts', 'postgres-g5-recovery-resume.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
   'integration-temporal-lifecycle': ['temporal.test.ts'],
   [temporalPilotSlot]: [

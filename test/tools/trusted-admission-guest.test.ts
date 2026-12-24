@@ -636,6 +636,10 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const recoveryTitle = 'PostgreSQL G5 recovery';
   const recoveryFile = 'postgres-g5-recovery.ts';
   const recoveryCase = '#384 G5 lost push acknowledgement runs only the pending pull';
+  const resumeSlot = 'integration-postgres-b-recovery-resume';
+  const resumeTitle = 'PostgreSQL G5 recovery resume';
+  const resumeFile = 'postgres-g5-recovery-resume.ts';
+  const resumeCase = '#538 G5 resumes the same run after pre-publish denial';
   const entryFile = 'postgres-a-entry.test.ts';
   const entryCase = '#415/A-01 dispatched pilot turns keep their slot';
   const reconcileFile = 'postgres-g5-publication.ts';
@@ -653,6 +657,10 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
     [recoverySlot, recoveryTitle, recoveryFile, recoveryCase, recoveryFile, recoveryCase],
     [pgSlot, pgTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [recoverySlot, recoveryTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
+    [resumeSlot, resumeTitle, resumeFile, resumeCase, resumeFile, resumeCase],
+    // #558 stage 1: the old slot still registers the resume cases through the shared registrar.
+    [recoverySlot, recoveryTitle, resumeFile, resumeCase, resumeFile, resumeCase],
+    [resumeSlot, resumeTitle, recoveryFile, recoveryCase, 'unknown', 'unknown'],
     [pgSlot, pgTitle, admissionFile, ready, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, 'postgres-g5-publication.ts', pgCase, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, 'PrivateCaseLabel', admissionFile, 'unknown'],

@@ -19,7 +19,7 @@ import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import type { LedgerPublication } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
-import { getUpdates, sendTopicReply } from '../telegram/get-updates.ts';
+import { getUpdates, sendTopicReply, TelegramRateLimited } from '../telegram/get-updates.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
 
@@ -161,6 +161,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
     }
     const response = await getUpdates(transport, offset);
     await lane.finishRequest(poll, response.state);
+    if (response.state === 'rejected' && response.retryAfter !== undefined) throw new TelegramRateLimited(response.retryAfter);
     if (response.state !== 'success') throw new Error('telegram_poll_' + response.state);
     const dispositions = [];
     let previous = -1;
@@ -205,8 +206,11 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         const { replyTo, ...reply } = result;
         if (!replyTo) throw new Error('telegram_poll_binding_mismatch');
         await recheckHost();
-        await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
+        // Issue #357: the disposition and cursor commit before the send, so a lost response or a
+        // relaunch between send and commit never answers the same update twice (at most once).
         await lane.discard(update, 'reply');
+        await recheckHost();
+        await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
       } else {
         dispositions.push({ updateId, disposition: 'command', eventId: result.event.eventId });
@@ -241,6 +245,7 @@ const publicCodes = new Set([
   'telegram_poll_rejected', 'telegram_poll_response_unresolved', 'telegram_poll_batch_order',
   'telegram_poll_cursor_conflict', 'telegram_reply_unconfirmed', 'telegram_https_unresolved',
   'telegram_gate_closed', 'telegram_host_binding_lost', 'telegram_bot_identity',
+  'telegram_poll_rate_limited',
 ]);
 
 export async function runTelegramCli(argv: readonly string[]): Promise<number> {
@@ -255,7 +260,9 @@ export async function runTelegramCli(argv: readonly string[]): Promise<number> {
   } catch (error) {
     // Avoid emitting DB connection details, Bot API descriptions or raw updates.
     const code = error instanceof Error && publicCodes.has(error.message) ? error.message : 'telegram_once_failed';
-    process.stdout.write(JSON.stringify({ status: 'blocked', code }) + '\n');
+    // The supervisor keeps Telegram's retry_after across relaunches before it polls again.
+    const retryAfter = error instanceof TelegramRateLimited ? { retryAfter: error.retryAfter } : {};
+    process.stdout.write(JSON.stringify({ status: 'blocked', code, ...retryAfter }) + '\n');
     return code === 'telegram_poll_busy' && argv[0] === 'once' ? 75 : 1;
   }
 }

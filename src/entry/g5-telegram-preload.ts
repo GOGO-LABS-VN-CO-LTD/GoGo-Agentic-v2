@@ -26,19 +26,31 @@ const config = z.strictObject({
   journal: z.strictObject({ directory: absolute, witness: absolute, keyFile: absolute }),
 });
 
-export async function preloadG5TelegramOnce(input: unknown, release: string, https: TelegramHttps) {
+function parseHost(input: unknown) {
   const host = config.safeParse(input).data;
   if (!host || !['goal.read', 'telegram.command.goal-status', 'telegram.command.goal-question'].every(operation =>
     host.rolePolicy.operations.some(row => row.operationId === operation && row.channels.includes('gogo_telegram')
       && row.roles.includes('owner') && row.resourceKinds.includes('goal') && row.purposes.includes('owner-review')))) {
     throw new Error('telegram_host_config');
   }
+  return host;
+}
+
+async function requireOpenGate(host: z.infer<typeof config>, forbidden: readonly string[]) {
+  if (!await hostOwnerGateOpen(host.gateFile, forbidden, 'telegram_gate_closed').catch(() => false)) {
+    throw new Error('telegram_gate_closed');
+  }
+}
+
+export async function checkG5TelegramGate(input: unknown, release: string) {
+  const host = parseHost(input);
+  await requireOpenGate(host, [release, ...host.forbiddenRoots]);
+}
+
+export async function preloadG5TelegramOnce(input: unknown, release: string, https: TelegramHttps) {
+  const host = parseHost(input);
   const forbidden = [release, ...host.forbiddenRoots];
-  const gate = async () => {
-    if (!await hostOwnerGateOpen(host.gateFile, forbidden, 'telegram_gate_closed').catch(() => false)) {
-      throw new Error('telegram_gate_closed');
-    }
-  };
+  const gate = () => requireOpenGate(host, forbidden);
   await gate();
 
   const { bot, scope, runId, environmentId, rolePolicy } = host;

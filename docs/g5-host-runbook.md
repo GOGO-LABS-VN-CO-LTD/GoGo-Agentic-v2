@@ -1177,7 +1177,9 @@ của release. TG4 dùng schema hiện có.
 Sau khi build, cài release vào đường dẫn vật lý dưới `/opt/gogo/releases`.
 Root sở hữu release, Node binary và các thư mục cha. Chỉ root được ghi các
 đường dẫn đó. Giữ release bất biến khi service chạy. Plist mẫu chạy dưới
-`gogo-runtime` và chỉ khởi động khi Owner chủ động bật.
+`gogo-runtime`. launchd chạy lại service khi process thoát và sau khi máy khởi
+động lại. Gate quyết định service có poll hay không. Health và handover V1↔V2
+nằm ở [g5-telegram-service.md](g5-telegram-service.md).
 
 Đặt cấu hình JSON root-owned, mode `0644`, tại đường dẫn vật lý
 `/private/etc/gogo/telegram/config.json`. Tạo thư mục cha với mode `0755`.
@@ -1213,12 +1215,14 @@ dùng app DSN. Provision dùng quy trình CLI riêng.
    và username trước `getUpdates`.
    `telegram_poll_busy` nghĩa là một process khác giữ lease bot. Service
    thử lại tối đa ba lần, chờ lần lượt 1, 2 và 3 giây.
-3. `telegram_gate_closed` dừng service. `telegram_poll_conflict` (409),
+3. `telegram_gate_closed` dừng lượt đang chạy. `telegram_poll_conflict` (409),
    `telegram_poll_unresolved`, `telegram_host_binding_lost` hoặc
-   `telegram_preload_pin` cũng dừng service. Plist giữ `KeepAlive` tắt.
-   Với poll còn `open`, đối soát request/cursor trước khi khôi phục.
-   Dùng đường `reset` có Owner authority và audit riêng. Launcher này
-   chỉ nhận `once` hoặc `service`.
+   `telegram_preload_pin` cũng dừng lượt đó. launchd (`KeepAlive`) chạy lại
+   sau 30 giây. Mỗi lần chạy lại đều kiểm lại gate, binding, pin và lane PG
+   trước `getUpdates`, nên lane đã `conflict` hoặc `open` vẫn dừng ở
+   `telegram_poll_unresolved`. Với poll còn `open`, đối soát request/cursor
+   trước khi khôi phục. Dùng đường `reset` có Owner authority và audit riêng.
+   Launcher nhận `once`, `service`, `health`, `wait-closed` và `wait-ready`.
 4. Handback V2 → V1 bắt đầu bằng thay gate nguyên tử thành `closed`.
    Chờ process hiện hành thoát sau khi ghi nhận phản hồi đã biết và nhả lease.
    Kiểm readback PG về poll state, cursor và disposition. Khi trạng thái

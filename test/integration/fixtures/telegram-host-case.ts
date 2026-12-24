@@ -348,6 +348,50 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
     assert.equal(sends().length, 2, 'closing the gate must stop the second update in the same batch');
     assert.deepEqual(await ledger(), [{ update_id: 101, disposition: 'reply' }, { update_id: 102, disposition: 'reply' }]);
     assert.deepEqual(await cursor(), [{ state: 'ready', next_offset: 103 }]);
+
+    // Astra F-01 (#357): Telegram receives the reply, the response is lost, launchd relaunches.
+    // The update is answered at most once: the relaunch polls past it and sends nothing.
+    await gate('open');
+    const offset = () => (pollRequests().at(-1)?.body as { offset: number }).offset;
+    poll = res => { if (offset() <= 103) success(res, update(103)); else success(res); };
+    send = res => { res.destroy(); };
+    await blocked(launch('service'), 'telegram_https_unresolved');
+    assert.equal(sends().length, 3, 'the receiver got the reply before the connection dropped');
+    assert.deepEqual(await cursor(), [{ state: 'ready', next_offset: 104 }]);
+    send = res => json(res, 200, { ok: true, result: { message_id: 322 } });
+    assert.equal((await launch()).code, 0);
+    assert.equal(sends().length, 3, 'the relaunch sent the same reply again');
+    assert.deepEqual(pollRequests().map(({ body }) => (body as { offset: number }).offset).slice(-2), [103, 104]);
+    assert.deepEqual(await ledger(), [{ update_id: 101, disposition: 'reply' }, { update_id: 102, disposition: 'reply' },
+      { update_id: 103, disposition: 'reply' }]);
+
+    for (const [id, refusal] of [[104, 'telegram_gate_closed'], [105, 'telegram_host_binding_lost']] as const) {
+      await gate('open');
+      const received = hold();
+      const job = launch();
+      const batch = await received();
+      const sentBefore = sends().length;
+      await withConnection(admin, client => transaction(client, async sql => {
+        // SHARE allows prior receipt reads but blocks INSERT after the cursor UPDATE.
+        await sql.query('LOCK TABLE v2.telegram_updates IN SHARE MODE');
+        success(batch, update(id));
+        const deadline = Date.now() + 6_000;
+        for (;;) {
+          const waiting = await query(`SELECT 1 FROM pg_stat_activity WHERE usename='g5_exec_app'
+            AND wait_event_type='Lock' AND query LIKE 'INSERT INTO v2.telegram_updates%'`);
+          if (waiting.rowCount === 1) break;
+          assert.ok(Date.now() < deadline, 'cursor transaction never waited on its receipt insert');
+          await delay(20, undefined, { signal: t.signal });
+        }
+        if (refusal === 'telegram_gate_closed') await gate('closed');
+        else await sql.query('UPDATE v2.telegram_bindings SET active=false');
+      }));
+      const result = await job;
+      assert.equal(sends().length - sentBefore, 0, 'reply sent after host authorization changed');
+      assert.deepEqual(result, { code: 1, output: { status: 'blocked', code: refusal } });
+      assert.deepEqual(await cursor(), [{ state: 'ready', next_offset: id + 1 }]);
+      assert.deepEqual((await ledger()).at(-1), { update_id: id, disposition: 'reply' });
+    }
   } else {
     assert.equal(scenario, 'custody');
     await gate('open');

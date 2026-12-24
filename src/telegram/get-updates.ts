@@ -12,6 +12,14 @@ export type TelegramBotTransport = (request: {
   method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string };
 }) => Promise<{ status: number; body: unknown }>;
 
+// An out-of-range or missing retry_after leaves a plain rejection; it never fails the poll.
+const rateLimit = z.object({ parameters: z.object({ retry_after: z.int().positive() }) });
+
+// Telegram answered 429 with the number of seconds to wait before the next request.
+export class TelegramRateLimited extends Error {
+  constructor(readonly retryAfter: number) { super('telegram_poll_rate_limited'); }
+}
+
 export async function getUpdates(transport: TelegramBotTransport, offset: number) {
   const response = await transport({ method: 'getUpdates', body: { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] } });
   if (response.status === 409) return { state: 'conflict' } as const;
@@ -19,7 +27,8 @@ export async function getUpdates(transport: TelegramBotTransport, offset: number
   const body = reply.parse(response.body);
   if (!body.ok) {
     if (body.error_code === 409 || /webhook/i.test(body.description)) return { state: 'conflict' } as const;
-    return { state: 'rejected' } as const;
+    const retryAfter = body.error_code === 429 ? rateLimit.safeParse(response.body).data?.parameters.retry_after : undefined;
+    return { state: 'rejected', ...(retryAfter !== undefined && { retryAfter }) } as const;
   }
   if (response.status !== 200) throw new Error('telegram_poll_response_unresolved');
   return { state: 'success', updates: body.result } as const;

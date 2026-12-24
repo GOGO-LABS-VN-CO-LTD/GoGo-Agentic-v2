@@ -508,6 +508,8 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
     ...Object.fromEntries(table.foreignKeys.map(name => [name, base[name]])), ...overrides };
   // The app's normal insert relies on the database deadline default.
   if (table.name === 'scheduler_claims') delete fresh.expires_at;
+  // A Topic claim inserts without reply_state (INSERT grant excludes it); the column starts at its 'pending' default.
+  if (table.name === 'telegram_intake_topics') delete fresh.reply_state;
   let keyBound = false;
   for (const key of table.uniques) {
     if (key.includes('attempt') && fresh.attempt === null) continue;

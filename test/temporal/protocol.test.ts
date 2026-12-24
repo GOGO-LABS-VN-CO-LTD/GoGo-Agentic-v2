@@ -20,6 +20,9 @@ import { runPilotCriticActivity, runPilotPlannerActivity } from '../../src/reaso
 import { PilotCriticStore } from '../../src/reasoning/store.ts';
 import { launcherTool, modelIdentity, ROUTES } from '../../src/reasoning/routes.ts';
 import { test } from 'node:test';
+import { assertInjectedFenceRetry, injectFirstStateQueryFault } from '../integration/pilot-fence-fault.ts';
+import type { FenceQueryAttempt } from '../integration/pilot-fence-fault.ts';
+import { readPilotFence } from '../../src/temporal/pilot-fence.ts';
 import { project, ensureEnvelope, workflowQueues } from '../../src/temporal/wire.ts';
 import { allowsWorkflowDispatch, POLL_MS, RECOVERY_POLL_MS, reduce, shouldRollover } from '../../src/temporal/workflows/protocol.ts';
 import type { Recovery, Snapshot, WaitRef } from '../../src/temporal/workflows/protocol.ts';
@@ -222,6 +225,25 @@ void test('pilot planner cannot start the provider while Temporal replays past t
   } }, () => assert.fail('A new recovery generation fenced this grant'), 'test prompt'), /pilot_planning_fence/u);
   await assert.rejects(run(), /fixture provider started/u);
   assert.equal(starts, 1);
+
+  await t.test('#558 the injected final-fence fault passes on a later answer after a slow real query', async t => {
+    const faults = injectFirstStateQueryFault(t.mock);
+    let real = 0;
+    // A real query that outlives its per-query cap ends as a gRPC deadline. The fence retries it (#534).
+    const slow = { ...connection, workflowService: { queryWorkflow: () => ++real === 1
+      ? Promise.reject(Object.assign(new Error('slow'), { code: status.DEADLINE_EXCEEDED, details: 'slow', metadata: new Metadata() }))
+      : Promise.resolve({ queryResult: { payloads: [defaultPayloadConverter.toPayload(fresh)] } }) } } as unknown as Client['connection'];
+    const check = pilotPlanningFence({ connection: slow, workflow: new WorkflowClient({ connection: slow }) } as Client, created, 'dev');
+    const head = { workflow_key: goal, workflow_lineage: lineage, workflow_sequence: 1, workflow_token: token, recovery_generation: 0 };
+    const attempt: FenceQueryAttempt = { queries: [] };
+    const result = await faults.run(attempt, () => readPilotFence(
+      () => Promise.resolve(head as unknown as Parameters<Parameters<typeof readPilotFence>[1]>[0]),
+      (_head, bound) => check(goal, lineage, 1, token, bound), { signal: t.signal, deadline: performance.now() + 5_000 }));
+    assert.equal(result.result, 'match');
+    assert.deepEqual(attempt.queries, ['injected', 'sent', 'answered']);
+    assertInjectedFenceRetry(attempt);
+    assert.equal(real, 2);
+  });
 
   await t.test('(a) projection waits for Temporal to clear pending after the database commit', async () => {
     let polls = 0;

@@ -54,32 +54,8 @@ if (isMainThread) {
     });
     const mode = process.env.G5_TEST_PILOT_CRITIC;
     const trace = process.env.G5_TEST_PILOT_CRITIC_TRACE;
-    const finalFenceQuery = mode === 'prestart-fence-retry' ? await (async () => {
-      const { AsyncLocalStorage } = await import('node:async_hooks');
-      const { mock } = await import('node:test');
-      const { WorkflowClient } = await import('@temporalio/client');
-      const { status } = await import('@grpc/grpc-js');
-      const { STATE_QUERY } = await import('../../src/temporal/workflows/protocol.ts');
-      const context = new AsyncLocalStorage<{ queries: number }>();
-      type GetHandle = InstanceType<typeof WorkflowClient>['getHandle'];
-      const getHandle = Reflect.get(WorkflowClient.prototype, 'getHandle');
-      mock.method(WorkflowClient.prototype, 'getHandle', function (this: InstanceType<typeof WorkflowClient>,
-        ...args: Parameters<GetHandle>) {
-        const handle = getHandle.apply(this, args);
-        const query = handle.query.bind(handle);
-        handle.query = (name, ...args) => {
-          const attempt = context.getStore();
-          if (attempt && name === STATE_QUERY && ++attempt.queries === 1) {
-            return Promise.reject(Object.assign(new Error('fixture query deadline'), {
-              code: status.DEADLINE_EXCEEDED, details: 'fixture query deadline',
-            }));
-          }
-          return query(name, ...args);
-        };
-        return handle;
-      });
-      return context;
-    })() : undefined;
+    const fenceFault = mode === 'prestart-fence-retry' ? await import('./pilot-fence-fault.ts') : undefined;
+    const finalFenceQuery = fenceFault?.injectFirstStateQueryFault((await import('node:test')).mock);
     const fixtureDsn = process.env.G5_TEST_PILOT_CRITIC_DSN;
     const fixtureAdmin = mode && fixtureDsn && trace ? postgresPool(fixtureDsn, 1, { allowExitOnIdle: true }) : undefined;
     process.once('beforeExit', () => { void fixtureAdmin?.end(); });
@@ -152,10 +128,10 @@ if (isMainThread) {
               await fence.checkLease(lifetime);
               if (finalFenceQuery && request.slot === 'ba') {
                 // Scope the fault to the final check. The monitor and retry still reach Temporal.
-                const attempt = { queries: 0 };
+                const attempt: import('./pilot-fence-fault.ts').FenceQueryAttempt = { queries: [] };
                 assert(fence.beforeDispatch);
                 await finalFenceQuery.run(attempt, () => fence.beforeDispatch!(lifetime));
-                assert.equal(attempt.queries, 2);
+                fenceFault!.assertInjectedFenceRetry(attempt);
               } else {
                 await fence.beforeDispatch?.(lifetime);
               }

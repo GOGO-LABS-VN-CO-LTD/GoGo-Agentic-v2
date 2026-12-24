@@ -34,6 +34,17 @@ function installCommand(dir: string, name: string, body: string) {
   writeFileSync(join(dir, 'bin', name), body, { mode: 0o755 });
 }
 
+// #558: the first exec of a freshly written file is slow on macOS (the system assesses it, serialised
+// across processes: about 3 s per file under load). Pay that once here, outside the timed child, so a
+// fixture with several fake tools measures the gate and not the host's first-exec cost. Each fake runs
+// once with FIXTURE_WARM=1 in a throwaway directory; a node fake returns before its first statement.
+function warmCommands(dir: string, names: string[]) {
+  const cwd = mkdtempSync(join(dir, 'warm-'));
+  for (const name of names) {
+    execFileSync(join(dir, 'bin', name), [], { cwd, env: { ...process.env, FIXTURE_WARM: '1' }, stdio: 'ignore' });
+  }
+}
+
 function guestFixture(t: TestContext) {
   const dir = scratch(t);
   const repo = join(dir, 'repo');
@@ -523,12 +534,14 @@ function runGuestDiagnosticsFixture(t: TestContext, stderr: Buffer) {
   installCommand(dir, 'qemu-img', '#!/bin/bash\necho \'{"format":"qcow2"}\'\n');
   const encoded = stderr.toString('base64').match(/.{1,76}/g)?.join('\r\n') ?? '';
   installCommand(dir, 'qemu-system-x86_64', [`#!${process.execPath}`,
+    'if (process.env.FIXTURE_WARM === "1") process.exit(0);',
     'const fs = require("node:fs");',
     'const serial = process.argv.filter((_, index, args) => args[index - 1] === "-serial");',
     `fs.writeFileSync(serial[1].slice(5), ${JSON.stringify(`admission-v1 ${head} fail:gate:143\n`)});`,
     `fs.writeFileSync(serial[3].slice(5), ${JSON.stringify(encoded + '\r\n')});`,
     `process.stdout.write(${JSON.stringify(tap)});`,
   ].join('\n'));
+  warmCommands(dir, ['git', 'xorriso', 'curl', 'sha256sum', 'qemu-img', 'qemu-system-x86_64']);
   const result = runGateFixture(dir, destination, head, {}, undefined, lifecycleSlot);
   assert.equal(result.status, 1, result.stderr);
   return { result, destination, tap };
@@ -1097,14 +1110,20 @@ for (const scenario of qemuCases) {
     const head = 'b'.repeat(40);
     const tap = 'TAP version 13\n1..1\nok 1 - private serial marker\n';
     const stderrMarker = 'private stderr marker';
+    const status = `admission-v1 ${head} 0\n`;
+    // #558: the guest's status port is fixture input, written before boot. The timeout scenario kills the
+    // fake at 1 s, which can land before a loaded host has even started it; the gate must leave it intact.
+    writeFileSync(join(dir, 'status'), status);
     installCommand(dir, 'qemu-system-x86_64', [
       `#!${process.execPath}`,
+      'if (process.env.FIXTURE_WARM === "1") process.exit(0);',
       'const { writeFileSync } = require("node:fs");',
       `writeFileSync(1, ${JSON.stringify(tap)});`,
       `writeFileSync(2, ${JSON.stringify(stderrMarker)});`,
-      `writeFileSync("status", ${JSON.stringify(`admission-v1 ${head} 0\n`)});`,
+      `writeFileSync("status", ${JSON.stringify(status)});`,
       scenario.command,
     ].join('\n'));
+    warmCommands(dir, ['qemu-system-x86_64']);
     const result = runGateFixture(dir, destination, head, {
       tap, timeout: 'timeout' in scenario ? scenario.timeout : undefined,
     }, `{
@@ -1116,7 +1135,7 @@ for (const scenario of qemuCases) {
     assert.ifError(result.error);
     assert.equal(result.status, success ? 0 : 1, result.stderr);
     assert.equal(existsSync(join(destination, 'manifest.json')), success);
-    assert.equal(readFileSync(join(dir, 'status'), 'utf8'), `admission-v1 ${head} 0\n`);
+    assert.equal(readFileSync(join(dir, 'status'), 'utf8'), status);
     assert.equal(result.stdout, '');
     assert.doesNotMatch(result.stderr, /private (serial|stderr) marker/);
     const [diagnostic, ...rest] = result.stderr.split('\n');

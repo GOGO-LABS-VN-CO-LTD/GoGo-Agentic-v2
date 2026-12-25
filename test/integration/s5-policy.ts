@@ -174,6 +174,9 @@ async function decisions(admin: ConnectionPool, where: string, params: unknown[]
 }
 
 const pilotSubjectTables = ['pilot_planner_turns', 'pilot_planning_envelopes', ...criticTables];
+// 0116: the claimed attempt's snapshot, turn, start and handoff, owned (through the attempt) by its worker.
+const claimedTurnTables = ['telegram_planning_snapshots', 'telegram_planning_turns', 'telegram_planning_starts',
+  'telegram_planning_handoffs'];
 const actorInsertTables = ['inbox', 'audit', ...pilotSubjectTables];
 
 // I-MTX-1 seed (G4S5-F-02): one structurally valid row per RLS table in GoGo and in Product B, so every isolation cell is
@@ -186,7 +189,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_planning_attempts', 'telegram_planning_attempt_grants', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_planning_attempts', 'telegram_planning_attempt_grants', ...claimedTurnTables, 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -196,7 +199,8 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'g5_attempt_cancellations.disposition': 'cancelled', 'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
-  'telegram_planning_attempt_grants.binding': 'publish', 'telegram_planning_attempt_grants.resource_kind': 'plan',
+  'telegram_planning_attempt_grants.binding': 'publish', 'telegram_planning_turns.slot': 'synthesis',
+  'telegram_planning_turns.role': 'synthesis', 'telegram_planning_starts.dispatch_state': 'pending', 'telegram_planning_attempt_grants.resource_kind': 'plan',
   'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
   'goal_role_routes.role': 'challenger', 'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected',
   'telegram_review_feedback.subtype': 'question', 'telegram_review_feedback.sender_id': '401', 'workflow_steps.phase': 'planning' };
@@ -235,7 +239,17 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // 0115 binding rows: the seeded attempt's own publish binding (same derived attempt and grant IDs, same TTL rule).
     else if (table === 'telegram_planning_attempt_grants' && ['attempt_id', 'grant_id'].includes(name)) {
       row[name] = `tgp-${name === 'attempt_id' ? 'attempt' : 'publish'}-${sha256(`${name}${scopeKey(scope)}${suffix}`)}`;
-    } else if (key === 'telegram_planning_attempt_grants.revision') row[name] = 1;
+    } else if (claimedTurnTables.includes(table) && name === 'attempt_id') {
+      row[name] = `tgp-attempt-${sha256(`attempt_id${scopeKey(scope)}${suffix}`)}`;
+    } else if (claimedTurnTables.includes(table) && ['turn_id', 'planner_turn_id'].includes(name)) {
+      row[name] = `tgp-turn-${sha256(`turn_id${scopeKey(scope)}${suffix}`)}`;
+    } else if (claimedTurnTables.includes(table) && name === 'invocation_id') {
+      row[name] = `tgp-invocation-${sha256(`invocation_id${scopeKey(scope)}${suffix}`)}`;
+    } else if (key === 'telegram_planning_snapshots.commit_id') row[name] = 'a'.repeat(40);
+    else if (key === 'telegram_planning_snapshots.files') row[name] = [{}];
+    else if (key === 'telegram_planning_handoffs.critique_requests') row[name] = [];
+    else if (key === 'telegram_planning_handoffs.candidate_revision') row[name] = 2;
+    else if (key === 'telegram_planning_attempt_grants.revision') row[name] = 1;
     else if (key === 'telegram_planning_attempt_grants.revoke_epoch') row[name] = 0;
     else if (key === 'telegram_planning_attempt_grants.issued_at') row[name] = early;
     else if (key === 'telegram_planning_attempt_grants.expires_at') row[name] = new Date(Date.parse(early) + 1_800_000).toISOString();
@@ -359,7 +373,8 @@ async function seedTables(admin: ConnectionPool, owners: readonly { scope: Scope
         UNION SELECT a.attname FROM pg_constraint k JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum = ANY(k.conkey)
         WHERE k.conrelid=('v2.' || $1)::regclass AND k.contype='f'`, [table])).rows.map(row => String(row.attname)));
       for (const { scope, goalId, owner } of owners) {
-        const subject = (pilotSubjectTables.includes(table) || table === 'telegram_planning_attempts') && scopeKey(scope) === scopeKey(gogo)
+        const subject = (pilotSubjectTables.includes(table) || table === 'telegram_planning_attempts' || claimedTurnTables.includes(table))
+          && scopeKey(scope) === scopeKey(gogo)
           ? principalId('service') : owner;
         const row = seedRow(table, columns, scope, goalId, subject, '', keys);
         await insertRow(sql, table, row);
@@ -802,7 +817,7 @@ async function matrixCase(f: Fixture, t: TestContext) {
       // row belongs to its attempt's worker.
       const principal = table.columns.some(column => column.name === 'principal_id') ? 'principal_id'
         : table.columns.some(column => column.name === 'worker_principal') ? 'worker_principal'
-          : table.name === 'telegram_planning_attempt_grants' ? `(SELECT a.worker_principal FROM v2.telegram_planning_attempts a
+          : ['telegram_planning_attempt_grants', ...claimedTurnTables].includes(table.name) ? `(SELECT a.worker_principal FROM v2.telegram_planning_attempts a
             WHERE (a.scope_id, a.attempt_id) = (t.scope_id, t.attempt_id))` : 'NULL';
       result[table.name] = (await sql.query(`SELECT t.scope_id AS scope, ${principal}::text AS principal, count(*)::int AS n
         FROM v2.${table.name} t GROUP BY 1,2`)).rows as { scope: string; principal: string | null; n: number }[];

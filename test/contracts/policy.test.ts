@@ -770,3 +770,23 @@ await test('G4S3-F-01 holding an issuer does not mint a token for an allow decis
   await assert.rejects(vouching.authorizeDecision('goal.create', { ...decision }, Date.now() + 30_000, () => Promise.resolve()),
     /operation_not_authorized/);
 });
+
+await test('#574 claimed_preplan admits only its stored turn on the slot launcher', () => {
+  const tool = { kind: 'tool', scope: gogo, resourceId: 'reasoning-launcher-openrouter' } as const;
+  const base = scenario('effect.preplan_read', tool, { channel: 'worker', role: 'service', subject: worker, purpose: 'reason' });
+  const path = { scope: gogo, goalId: 'goal-1', planId: 'tgp-plan-' + '2'.repeat(64) };
+  const turnDigest = 'b'.repeat(64);
+  const approval = { kind: 'claimed_preplan', path, taskId: 'tgp-turn-' + 'c'.repeat(64), revision: 1, scopeEpoch: epoch,
+    turnDigest, role: 'synthesis' } as const;
+  const request = { ...base.request, expectedRevision: 1, approval: { path, taskId: approval.taskId, planDigest: turnDigest } };
+  const binding = { kind: 'attempt', attemptId: 'tgp-invocation-' + 'd'.repeat(64), leaseId: 'tgp-lease-1', leaseEpoch: 1 };
+  const code = (req: unknown, evidence: unknown) => decide(base.context, req, { ...base.authority, approval: evidence }, binding).code;
+  assert.equal(code(request, approval), 'allow');
+  // Another stored turn, another task, a stale revision or the other slot's launcher are refused.
+  assert.equal(code(request, { ...approval, turnDigest: 'e'.repeat(64) }), 'current_owner_approval_required');
+  assert.equal(code({ ...request, approval: { ...request.approval, taskId: 'tgp-turn-' + 'f'.repeat(64) } }, approval),
+    'current_owner_approval_required');
+  assert.equal(code({ ...request, expectedRevision: 2 }, approval), 'current_owner_approval_required');
+  assert.equal(code(request, { ...approval, role: 'challenger' }), 'current_owner_approval_required');
+  assert.equal(code(request, undefined), 'current_owner_approval_required');
+});

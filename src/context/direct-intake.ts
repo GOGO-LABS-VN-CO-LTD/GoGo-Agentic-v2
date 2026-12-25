@@ -63,7 +63,7 @@ function directDocument({ evidence, origin, documents }: SealedGoalArtifact): Do
 // The ACL revision is the only field a revoke changes; everything else must match the request exactly.
 const withoutAcl = (source: Document['source']) => Object.fromEntries(Object.entries(source).filter(([key]) => key !== 'aclRevision'));
 
-async function writeDirectLineage(sql: Sql, document: Document, readers: readonly TelegramIntakeReader[]) {
+export async function writeDirectLineage(sql: Sql, document: Document, readers: readonly TelegramIntakeReader[]) {
   const { source } = document;
   const scope = scopeKey(document.scope);
   const sourceKey = [scope, document.brainId, source.sourceId] as const;

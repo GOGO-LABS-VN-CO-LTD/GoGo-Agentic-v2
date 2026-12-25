@@ -231,6 +231,10 @@ const ApprovalAuthoritySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('pilot_preplan'), path: PlanPathSchema, taskId: id,
     revision, scopeEpoch: revision, envelopeDigest: digest, phase: z.enum(['plan', 'critique']),
     role: z.enum(['synthesis', 'challenger']) }),
+  // TGP-P1b storage commit 1: the physical start of a claimed production planning turn (attempt + slot), bound to its
+  // stored turn digest; the plan path names the attempt's reserved plan ID, the task ID is the turn ID.
+  z.strictObject({ kind: z.literal('claimed_preplan'), path: PlanPathSchema, taskId: id,
+    revision, scopeEpoch: revision, turnDigest: digest, role: z.enum(['synthesis', 'challenger']) }),
   z.strictObject({ kind: z.literal('effect'), effect: EffectAuthoritySchema, arguments: z.json(),
     verifiedBaseRevision: z.string().optional() }),
 ]);
@@ -281,6 +285,19 @@ function ownerApproval(context: TenantContext, request: PolicyRequest,
         || !sameScope(evidence.path.scope, context.principal.scope) || evidence.scopeEpoch !== context.scopeEpoch
         || !samePlan(binding.path, evidence.path) || binding.taskId !== evidence.taskId
         || binding.planDigest !== evidence.envelopeDigest || request.expectedRevision !== evidence.revision) {
+      return deny('current_owner_approval_required');
+    }
+    return;
+  }
+
+  if (evidence.kind === 'claimed_preplan') {
+    const planner = evidence.role === 'synthesis';
+    if (request.operation !== 'effect.preplan_read' || request.purpose !== 'reason'
+        || request.resource.kind !== 'tool' || request.resource.resourceId !==
+          (planner ? 'reasoning-launcher-openrouter' : 'reasoning-launcher-claude')
+        || !sameScope(evidence.path.scope, context.principal.scope) || evidence.scopeEpoch !== context.scopeEpoch
+        || !samePlan(binding.path, evidence.path) || binding.taskId !== evidence.taskId
+        || binding.planDigest !== evidence.turnDigest || request.expectedRevision !== evidence.revision) {
       return deny('current_owner_approval_required');
     }
     return;

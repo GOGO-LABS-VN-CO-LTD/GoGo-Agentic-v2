@@ -10,11 +10,11 @@ import { workflowKey } from '../../src/persistence/commands.ts';
 import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
 import { claimTelegramPlanning, TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
-import type { PlanningGrantBinding } from '../../src/persistence/telegram-planning-claim.ts';
+import type { PlanningClaimReceipt, PlanningClaimRef, PlanningGrantBinding } from '../../src/persistence/telegram-planning-claim.ts';
 import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
-import type { PlanningClaimsBinding } from '../../src/planning/telegram-planning-manifest.ts';
+import type { PlanningClaimsBinding, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
@@ -22,8 +22,10 @@ const sqlState = (error: unknown) => error instanceof Error && 'code' in error ?
 // TGP-P1b step 2 (#574, tgp1b-grant.md) against real roles: the planning claim and its one `plan.publish` grant.
 // The create projection is written here as the workflow store would leave it (this PG case has no Temporal); the
 // Temporal production case projects it for real.
-export async function telegramPlanningClaimCases({ admin, goal, other, owner, commission }: {
+export async function telegramPlanningClaimCases({ admin, goal, other, owner, commission, liveCases }: {
   admin: ConnectionPool; goal: GoalPath; other: GoalPath; owner: TenantContext;
+  // Storage commit 1: cases that need this live attempt run before the manifest revision moves.
+  liveCases?: (receipt: PlanningClaimReceipt, claimRef: PlanningClaimRef, claims: TelegramPlanningClaims) => Promise<unknown>;
   commission: { workerBroker: PrincipalBroker<unknown>; worker: TenantContext;
     readerBroker: { transactions: Pick<ConnectionBroker, 'run'> }; reader: TenantContext; binding: PlanningClaimsBinding;
     install: (revision: number) => Promise<unknown> };
@@ -292,6 +294,7 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
       (error: unknown) => sqlState(error) === '42501');
   }
 
+  if (liveCases) await liveCases(receipt, claimRef, claims);
   // A new manifest revision wins over the receipt: the replay parks and mints nothing.
   await commission.install(3);
   assert.deepEqual(await claimTelegramPlanning(workerBroker.transactions, worker, input, binding), { kind: 'parked', code: 'manifest_changed' });

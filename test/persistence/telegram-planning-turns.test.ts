@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { snapshotTarget, verifySnapshotRead, snapshotArtifact } from '../../src/context/telegram-snapshot.ts';
+import { productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { planningGrantBindings } from '../../src/persistence/telegram-planning-claim.ts';
+import { buildClaimedTurn, claimedInvocationId, claimedTurnId, ClaimedTurnSchema, criticSlot }
+  from '../../src/persistence/telegram-planning-turns.ts';
+import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
+import { planningTestClaims, planningTestKey } from '../fixtures/telegram-planning-manifest.ts';
+import { gogo } from '../contracts/fixtures.ts';
+
+const environmentId = 'tg-production';
+const route = { routeId: telegramIntakeRouteId(environmentId, gogo, '1001', '-2001'), scope: gogo, botId: '1001', chatId: '-2001',
+  ownerUserId: '4001', repository: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox', baseRef: 'main', allowedPaths: ['src', 'test'] };
+const key = planningTestKey();
+const claims = planningTestClaims({ environmentId, scope: gogo, route, signerKeyId: key.signerKeyId });
+const attemptId = 'tgp-attempt-' + '1'.repeat(64);
+const pins = planningGrantBindings.map((name, index) => ({ binding: name,
+  grantId: name === 'publish' ? 'tgp-publish-' + '3'.repeat(64) : 'tgp-grant-' + String(index).repeat(64),
+  revision: 1 as const, revokeEpoch: 0 as const, resourceKind: name === 'publish' ? 'plan' as const : 'tool' as const,
+  resourceId: name === 'publish' ? 'tgp-plan-' + '2'.repeat(64) : 'reasoning-launcher-openrouter',
+  capabilityDigest: String(index).repeat(64), expiresAt: '2026-12-25T00:30:00.000Z' }));
+const receipt = { attemptId, planId: 'tgp-plan-' + '2'.repeat(64), planRevision: 1 as const,
+  grant: { grantId: 'tgp-publish-' + '3'.repeat(64), revision: 1 as const, revokeEpoch: 0 as const }, grants: pins,
+  grantSetDigest: canonicalDigest(pins), manifestRevision: 1, manifestDigest: 'e'.repeat(64), routeId: route.routeId,
+  requestRevision: 1, requestDigest: 'd'.repeat(64), scopeEpoch: 1, membershipEpoch: 1,
+  issuedAt: '2026-12-25T00:00:00.000Z', expiresAt: '2026-12-25T00:30:00.000Z' };
+const commit = 'f'.repeat(40);
+const files = claims.repositories[0]!.snapshotPaths.map((path, index) => {
+  const digest = sha256(`file-${index}`);
+  return { path, digest, evidence: { scope: gogo, brain: claims.providerGrantPolicy.brainId,
+    ref: { evidenceId: `tgp-file-${index}`, revision: 1, digest } } };
+});
+const facts = { goalId: 'tg-' + 'a'.repeat(64), createCursor: { lineage: '00000000-0000-4000-8000-000000000001', sequence: 1,
+  token: 'c'.repeat(64) }, snapshot: { repositoryId: claims.repositories[0]!.repositoryId, commit,
+  files: files.map(({ path, digest }) => ({ path, digest })) }, files,
+input: { scope: gogo, brain: 'telegram-intake', ref: { evidenceId: 'tg-' + 'a'.repeat(64), revision: 1, digest: '9'.repeat(64) } } };
+
+void test('claimed synthesis turn: IDs derive from (attempt, slot) only and match the 0116 derivation', () => {
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  assert.equal(turn.turnId, claimedTurnId(attemptId, 'synthesis'));
+  assert.equal(turn.invocation.invocationId, claimedInvocationId(attemptId, 'synthesis'));
+  assert.match(turn.turnId, /^tgp-turn-[0-9a-f]{64}$/u);
+  assert.match(turn.invocation.invocationId, /^tgp-invocation-[0-9a-f]{64}$/u);
+  assert.deepEqual(turn.invocation.work, { kind: 'planning', planningWorkId: turn.turnId, goalId: facts.goalId });
+  assert.equal(turn.invocation.route, 'api');
+  assert.equal(turn.tool.destination, 'openrouter');
+  assert.deepEqual(turn.businessGrant, { grantId: pins[1]!.grantId, revision: 1, revokeEpoch: 0 });
+  // A retry builds the same bytes: one canonical turn, one invocation.
+  assert.equal(canonicalDigest(buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute })),
+    canonicalDigest(turn));
+  // Another attempt never shares a turn or an invocation, even on the same worker and tool.
+  const other = buildClaimedTurn({ receipt: { ...receipt, attemptId: 'tgp-attempt-' + '7'.repeat(64) }, claims, facts,
+    slot: 'synthesis', route: productionPlannerRoute });
+  assert.notEqual(other.turnId, turn.turnId);
+  assert.notEqual(other.invocation.invocationId, turn.invocation.invocationId);
+});
+
+void test('claimed turn schema refuses rebinding, a synthesis request digest and evidence out of snapshot order', () => {
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const refused = (value: unknown) => assert.equal(ClaimedTurnSchema.safeParse(value).success, false);
+  refused({ ...turn, turnId: claimedTurnId(attemptId, criticSlot('8'.repeat(64))) });
+  refused({ ...turn, invocation: { ...turn.invocation, invocationId: claimedInvocationId('tgp-attempt-' + '7'.repeat(64), 'synthesis') } });
+  refused({ ...turn, requestDigest: '8'.repeat(64) });
+  refused({ ...turn, role: 'challenger' });
+  refused({ ...turn, evidence: [...turn.evidence].reverse() });
+  refused({ ...turn, claim: { ...turn.claim, attemptId: 'tgp-attempt-' + '7'.repeat(64) } });
+  refused({ ...turn, slot: 'critique-x' });
+});
+
+void test('snapshot target is the signed profile of the bound route; reads must match it exactly', () => {
+  const target = snapshotTarget(claims, route);
+  assert.deepEqual(target.paths, claims.repositories[0]!.snapshotPaths);
+  assert.throws(() => snapshotTarget(claims, { ...route, baseRef: 'develop' }), /wrong_repository/u);
+  const bytes = (path: string) => new TextEncoder().encode(`bytes:${path}`);
+  const read = { commit, files: target.paths.map(path => ({ path, bytes: bytes(path) })) };
+  assert.equal(verifySnapshotRead(target, read), read);
+  const mismatch = (value: typeof read) => assert.throws(() => verifySnapshotRead(target, value), /artifact_digest_mismatch/u);
+  mismatch({ ...read, commit: 'f'.repeat(64) });
+  mismatch({ ...read, commit: 'main' });
+  mismatch({ ...read, files: [...read.files].reverse() });
+  mismatch({ ...read, files: read.files.slice(1) });
+  mismatch({ ...read, files: [...read.files, { path: 'src/extra.ts', bytes: bytes('x') }] });
+  mismatch({ ...read, files: read.files.map((file, index) => index ? file : { ...file, bytes: new Uint8Array(256 * 1024 + 1) }) });
+});
+
+void test('snapshot artifact: file origin at the pinned commit in the signed Brain, digest of the exact bytes', () => {
+  const target = snapshotTarget(claims, route);
+  const bytes = new TextEncoder().encode('export {};\n');
+  const artifact = snapshotArtifact({ path: { scope: gogo, goalId: facts.goalId }, attemptId, environmentId,
+    collectorPrincipalId: 'snapshot-writer', observedAt: '2026-12-25T00:00:00.000Z' }, claims, target, commit,
+  { path: target.paths[0]!, bytes }, 'key-1');
+  assert.deepEqual(artifact.origin, { kind: 'file', locator: target.paths[0], repositoryId: target.repositoryId,
+    installationId: target.installationId, sourceRevision: commit });
+  assert.equal(artifact.evidence.brain, claims.providerGrantPolicy.brainId);
+  assert.equal(artifact.evidence.ref.digest, sha256(bytes));
+  assert.equal(artifact.documents[0]!.document.source.sourceRevision, commit);
+  // Another commit of the same path is another evidence ID: a moved branch never overwrites the pin.
+  const moved = snapshotArtifact({ path: { scope: gogo, goalId: facts.goalId }, attemptId, environmentId,
+    collectorPrincipalId: 'snapshot-writer', observedAt: '2026-12-25T00:00:00.000Z' }, claims, target, 'e'.repeat(40),
+  { path: target.paths[0]!, bytes }, 'key-1');
+  assert.notEqual(moved.evidence.ref.evidenceId, artifact.evidence.ref.evidenceId);
+});

@@ -14,13 +14,14 @@ import { G5AttemptReviewSchema, G5WorkerProofSchema, g5PilotEnvironment, verifyG
 import { executionRequest } from '../execution/fixtures.ts';
 import { readBrainInventoryPin } from '../../src/persistence/brain-inventory-pin.ts';
 import { encodeBrainInventory, verifyBrainInventory } from '../../src/persistence/brain-inventory-verifier.ts';
-import { SignedRouteChange, verifyG5RouteChangeSignature, verifyG5OwnerApproval, verifyG5RunRenewalSignature } from '../../src/persistence/g5-owner-key.ts';
+import { g5OwnerSpkiDigest, SignedRouteChange, verifyG5RouteChangeSignature, verifyG5OwnerApproval, verifyG5RunRenewalSignature } from '../../src/persistence/g5-owner-key.ts';
 import type { Sql } from '../../src/persistence/postgres.ts';
 import { verifiedIdentity } from '../../tools/g5-pilot.ts';
 import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { inventoryHex, inventoryVector } from '../brain/inventory-vector.ts';
 import { pilotArtifactSigner } from '../integration/g5-pilot.ts';
 import { evidence, grant, owner, run as runPath } from '../contracts/fixtures.ts';
+import { delegationEnvelope, revokeDelegation } from '../contracts/delegation-fixtures.ts';
 
 const now = Date.parse('2026-12-03T09:00:00Z');
 const expiry = (ttl: number) => new Date(now + ttl).toISOString();
@@ -374,5 +375,52 @@ void test('#545 Owner CLI signs canonical same-deployment caller reissue claims'
     { expiresAt: expiry(15 * 60_000 + 1) }, { expiresAt: expiry(0) }]) {
     await f.file('caller-reissue.json', JSON.stringify({ ...draft, ...invalid }));
     await denied(f.path('invalid-reissue'), signer.pem, 'reissue-caller-grants', signer.key, signer.pub, input);
+  }
+});
+
+void test('#246 enroll-delegation signs the envelope digest only with the pinned Owner key', async t => {
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const other = await f.keys('other');
+  const subject = (name: string) => ({ actorId: name, principalId: name });
+  const draft = delegationEnvelope({ environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
+    rolePolicyId: 'g5-macmini-pilot', ownerKeyDigest: g5OwnerSpkiDigest(signer.publicKey), scope,
+    issuer: subject('g5-delegation-issuer'), builder: subject('g5-worker'), now });
+  const input = await f.file('delegation-envelope.json', JSON.stringify(draft));
+  const output = f.path('delegation-envelope.signed.json');
+  success('enroll-delegation', signer.key, signer.pub, input, output);
+  const signed = JSON.parse(await readFile(output, 'utf8')) as { claims: unknown; signature: string };
+  assert.deepEqual(signed.claims, draft);
+  assert.ok(verify(null, Buffer.from(canonicalDigest(draft), 'ascii'), signer.publicKey, Buffer.from(signed.signature, 'base64url')));
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+  // The key bytes never cross argv: the paths are the only arguments, and a mismatched pin signs nothing.
+  await denied(f.path('wrong-pin.json'), other.pem, 'enroll-delegation', other.key, other.pub, input);
+  for (const [name, invalid] of Object.entries({
+    expired: { ...draft, notBefore: expiry(-2 * 60 * 60_000), expiresAt: expiry(-60_000), lifecycle: { ...draft.lifecycle, horizon: expiry(-60_000) } },
+    unknown: { ...draft, delegate: true },
+    action: { ...draft, action: 'revoke-delegation' },
+  })) {
+    const bad = await f.file('delegation-' + name + '.json', JSON.stringify(invalid));
+    await denied(f.path('delegation-' + name + '.signed.json'), signer.pem, 'enroll-delegation', signer.key, signer.pub, bad);
+  }
+});
+
+void test('#246 revoke-delegation signs a short-lived revoke for the active digest and epoch', async t => {
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const draft = revokeDelegation({ environmentId: deployment.environmentId, activeDigest: 'c'.repeat(64), expectedEpoch: 0, now });
+  const input = await f.file('delegation-revoke.json', JSON.stringify(draft));
+  const output = f.path('delegation-revoke.signed.json');
+  success('revoke-delegation', signer.key, signer.pub, input, output);
+  const signed = JSON.parse(await readFile(output, 'utf8')) as { claims: unknown; signature: string };
+  assert.deepEqual(signed.claims, draft);
+  assert.ok(verify(null, Buffer.from(canonicalDigest(draft), 'ascii'), signer.publicKey, Buffer.from(signed.signature, 'base64url')));
+  for (const [name, invalid] of Object.entries({
+    long: { ...draft, expiresAt: expiry(5 * 60_000 + 1) },
+    expired: { ...draft, issuedAt: expiry(-120_000), expiresAt: expiry(-60_000) },
+    epoch: { ...draft, expectedEpoch: -1 },
+  })) {
+    const bad = await f.file('delegation-revoke-' + name + '.json', JSON.stringify(invalid));
+    await denied(f.path('delegation-revoke-' + name + '.signed.json'), signer.pem, 'revoke-delegation', signer.key, signer.pub, bad);
   }
 });

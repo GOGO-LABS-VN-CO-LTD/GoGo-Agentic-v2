@@ -33,6 +33,13 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     await t.test('#415/A-06 publication evidence requires the independent reader',
       { skip: !optedIn, timeout: 480_000 }, t => g5PilotAdmissionCase(t, 'post-push-successor', 'A-06'));
   }
+  if (group === 'reconcile') {
+    await t.test('#246/B1a concurrent reservations share one receipt; claim writers and late issues do not deadlock or outlive the window',
+      { skip: !optedIn, timeout: 240_000 }, async child => {
+        const { delegationConcurrentReservation } = await import('./g5-delegation.ts');
+        await delegationConcurrentReservation(child);
+      });
+  }
   if (group !== 'publication') {
     for (const conflict of ['run', 'topic'] as const) {
       await t.test('#351 G5 CLI Telegram binding and concurrent ' + conflict + ' conflict',
@@ -40,6 +47,21 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
     }
   }
   if (group !== 'publication') return;
+  await t.test('#246/B1a enrolled envelope issues bound leaves; the builder-usage consumer enforces claim, lease, approval and Run',
+    { skip: !optedIn, timeout: 240_000 }, async child => {
+      const { delegationEnrollScope } = await import('./g5-delegation.ts');
+      await delegationEnrollScope(child);
+    });
+  await t.test('#246/B1a reservations follow the pinned window and binding residual; renewals count against concurrency',
+    { skip: !optedIn, timeout: 240_000 }, async child => {
+      const { delegationTtlAndRenewal } = await import('./g5-delegation.ts');
+      await delegationTtlAndRenewal(child);
+    });
+  await t.test('#246/B1a issuer key rotation, stale prepare, kill fence and revoke deny leaf reuse at the consumer',
+    { skip: !optedIn, timeout: 240_000 }, async child => {
+      const { delegationRevokeRace } = await import('./g5-delegation.ts');
+      await delegationRevokeRace(child);
+    });
   await t.test('#443/A1 provisioning login cannot write verifier receipts',
     { skip: !optedIn, timeout: 120_000 }, async child => {
       const { verificationWritePermissions } = await import('./g5-verifier-authority.ts');

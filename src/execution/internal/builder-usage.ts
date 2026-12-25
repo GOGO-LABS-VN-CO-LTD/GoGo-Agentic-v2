@@ -10,6 +10,7 @@ import type { UsageInvocation, UsageUnit } from '../../contracts/usage.ts';
 import type { PolicyGate, PrincipalBroker } from '../../persistence/policy.ts';
 import { scopeKey } from '../../persistence/postgres.ts';
 import type { Sql } from '../../persistence/postgres.ts';
+import { checkDelegatedUsage, isDelegatedLeaf } from '../../persistence/delegation.ts';
 import { appendUsage } from '../../persistence/usage.ts';
 import type { InventoryRecord } from './inventory.ts';
 
@@ -49,6 +50,9 @@ export function builderUsage(principals: Pick<PrincipalBroker<never>, 'transacti
       const prior = records.find(row => row.kind === 'reservation');
       // A refused launch or a legacy attempt can stop without ever acquiring metering authority.
       if (kind === 'settlement' && !prior) return;
+      // #246: a delegated leaf is valid only for the claim, lease epoch, approval and window it was issued for.
+      // The stock grant check cannot see those, so this request is checked against the leaf's binding first.
+      if (isDelegatedLeaf(grant.grantId)) await checkDelegatedUsage(sql, grant.grantId, request, kind);
       const policyRequest = { version: 1, operation: 'usage.append', purpose: 'metering',
         resource: builderUsageResource(path, billingAccountId, costCenterId), grant, correlationId: recordId(kind) };
       const receiptBinding = { kind: 'invocation', invocationId } as const;

@@ -279,11 +279,13 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
       assert.ok(((await sql.query('UPDATE v2.g5_owner_key_pin SET spki_digest = spki_digest')).rowCount ?? 0) > 0);
     }))],
   ] as const;
+  // The holder is a worker planning transaction on the app pool: the admin pool has one connection, and every write
+  // below takes it (a holder on the admin pool would wait on itself until the idle-in-transaction timeout, PG-A 51823464692).
   for (const [key, write] of fenced) {
-    await withConnection(admin, client => transaction(client, async holder => {
+    await workerBroker.transactions.run(worker, { purpose: 'planning', action: 'read' }, async holder => {
       await holder.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [key]);
       await assert.rejects(write(), (error: unknown) => sqlState(error) === '55P03');
-    }));
+    });
   }
   // Without a holder the same route and pin writes go through (and change nothing).
   await fenced[0][1]();

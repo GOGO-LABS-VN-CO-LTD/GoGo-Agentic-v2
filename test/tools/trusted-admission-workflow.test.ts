@@ -1167,7 +1167,7 @@ void test('#281 fail-fast is enabled for the executor suite matrix', () => {
 void test('TAS4-F-01 the E2E roster is the protected policy.json roster: every shard is required, none is listed twice', t => {
   const file = new URL('../../tools/trusted-admission/policy.json', import.meta.url);
   const all = (JSON.parse(readFileSync(file, 'utf8')) as { roster: { slot: string }[] }).roster.map(gate => gate.slot);
-  assert.equal(all.length, 21);
+  assert.equal(all.length, 22);
   assert.equal(all.filter(slot => slot === 'integration-postgres-c').length, 1);
   const jobs = all.map((name, index) => ({ ...job(200 + index, 300 + index), name }));
   // A legacy run that lacks any one gate of the protected roster is not full evidence.

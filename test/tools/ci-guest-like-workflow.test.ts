@@ -371,7 +371,7 @@ void test('container commands enforce offline install and read-only guest slots'
   ));
   const roster = policy.roster.filter(gate => gate.slot !== 'integration-g5-stop');
   const slots = roster.map(gate => guestSlotArgs(config, gateCommand(gate, roster)));
-  assert.equal(slots.length, 20);
+  assert.equal(slots.length, 21);
   for (const args of [install, ...slots]) {
     for (const flag of ['--network=none', '--pull=never', '--read-only', '--platform=linux/amd64',
       '--cap-drop=ALL', '--security-opt=no-new-privileges']) {

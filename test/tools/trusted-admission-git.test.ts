@@ -247,12 +247,12 @@ void test('policy digest covers mode, action pins and roster data from the prote
   write(policyPath, policyBytes);
   const proposed = snapshot('Proposed Temporal pilot slots', pin);
   const shadow = inspect(dir, 'develop', base, proposed, base);
-  assert.equal(shadow.policy.roster.length, 17);
+  assert.equal(shadow.policy.roster.length, 18);
   assert.equal(shadow.policy.roster.some(gate => pilotSlots.some(slot => slot === gate.slot)), false);
   assert.equal(shadow.evaluation.policyChanged, true);
   assert.notEqual(shadow.evaluation.proposedDigest, original);
   const active = inspect(dir, 'develop', proposed, proposed, proposed);
-  assert.equal(active.policy.roster.length, 21);
+  assert.equal(active.policy.roster.length, 22);
   assert.deepEqual(active.policy, protectedPolicy);
   assert.notEqual(active.evaluation.rosterDigest, shadow.evaluation.rosterDigest);
 });
@@ -362,7 +362,7 @@ void test('S2 DoD 1 rejects forged scope=false in candidate workflow YAML', t =>
   const candidate = snapshot('Candidate workflow claims to skip all suites', base);
   const inspected = inspect(dir, 'develop', base, candidate, base);
   assert.equal(inspected.evaluation.scope, 'full');
-  assert.equal(inspected.policy.roster.length, 21);
+  assert.equal(inspected.policy.roster.length, 22);
   assert.throws(() => requireUnchangedPolicy(inspected.evaluation), /policy changed/);
 });
 
@@ -621,7 +621,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
   const shadow = inspect(dir, 'develop', previous, base, previous);
   const oldRequest = executorRequest({ ...shadow.evaluation, repositoryId: 1, pullRequest: 489 }, shadow.policy,
     { runId: 19, attempt: 1 }, 'a'.repeat(64));
-  assert.equal(oldRequest.roster.length, 19);
+  assert.equal(oldRequest.roster.length, 20);
   assert.ok(oldRequest.roster.every(gate => !unitSlots.includes(gate.slot)));
   assert.equal(gateCommand(oldRequest.roster[0]!, oldRequest.roster), 'check');
 

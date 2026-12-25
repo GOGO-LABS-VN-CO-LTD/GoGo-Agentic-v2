@@ -17,7 +17,7 @@
       "kind": "tap",
       "script": "test:v2:b",
       "title": "V2 unit B",
-      "minimum": 1644,
+      "minimum": 1651,
       "skipped": 67,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
@@ -234,6 +234,13 @@
       "script": "test:temporal-br20:it",
       "title": "BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker",
       "minimum": 9
+    },
+    {
+      "slot": "integration-cognee",
+      "kind": "tap",
+      "script": "test:cognee:it",
+      "title": "B1 F-05 Cognee oracle: native auth, SNI and registration on the real stack",
+      "minimum": 21
     },
     {
       "slot": "integration-launcher",

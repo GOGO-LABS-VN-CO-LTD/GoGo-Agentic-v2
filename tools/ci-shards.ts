@@ -25,7 +25,7 @@ export const v2UnitShards = [
     script: 'test:v2:b',
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
-    minimum: 1644,
+    minimum: 1651,
     skipped: 67,
     gate: 'Run V2 unit B',
   },
@@ -207,6 +207,17 @@ export const integrationShards = [
     script: 'test:temporal-br20:it',
     title: 'BR-20 stock Temporal privilege oracle with PostgreSQL and native Worker',
     minimum: 9,
+  },
+  {
+    // #576 B1 F-05 Cognee oracle on the real stack (deploy/cognee/f05/run-oracle.sh: pinned gate image, PostgreSQL,
+    // mTLS front). Minimum = direct cases of the named oracle suite (probe 14, run 51860761118: 21). The receiver
+    // ledger suite runs in the same TAP stream and must pass (# fail 0) but is not the counted suite.
+    name: 'integration-cognee',
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:cognee:it',
+    title: 'B1 F-05 Cognee oracle: native auth, SNI and registration on the real stack',
+    minimum: 21,
   },
   {
     name: 'integration-launcher',

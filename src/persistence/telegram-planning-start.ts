@@ -4,12 +4,12 @@ import { GrantSchema, ToolManifestSchema } from '../contracts/expansion.ts';
 import type { Grant } from '../contracts/expansion.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { requireContext } from '../contracts/identity.ts';
-import { deny, digest, DomainDenial, EvidenceRefSchema, id, ProductSchema } from '../contracts/scope.ts';
-import type { EvidenceRef, PlanPath } from '../contracts/scope.ts';
+import { deny, digest, DomainDenial, id, ProductSchema } from '../contracts/scope.ts';
+import type { PlanPath } from '../contracts/scope.ts';
 import { UsageInvocationSchema, UsageLedgerRecordSchema } from '../contracts/usage.ts';
-import type { UsageInvocation } from '../contracts/usage.ts';
+import type { UsageInvocation, UsageSettlement } from '../contracts/usage.ts';
 import type { ArtifactEncryption } from './brain.ts';
-import { apiReserveMicros, reserveG3 } from './benchmark.ts';
+import { apiReserveMicros } from './benchmark.ts';
 import { assertControlGrant } from './commands.ts';
 import type { EffectsPolicy } from './effects.ts';
 import { requireEffectsPolicy } from './effects.ts';
@@ -17,10 +17,11 @@ import { ingressRequest } from './ingress-policy.ts';
 import type { ConnectionBroker, Sql } from './postgres.ts';
 import { scopeKey } from './postgres.ts';
 import type { PlanningGrantBinding, TelegramPlanningAttempts } from './telegram-planning-claim.ts';
-import { appendUsage } from './usage.ts';
 import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
 import type { ClaimedTurn } from './telegram-planning-turns.ts';
-import { CliReceipt, hasTerminalReceipt, lost, settlement } from '../reasoning/receipt.ts';
+import { ClaimedObservation, observedSettlement } from './telegram-planning-trusted.ts';
+import type { ClaimedReceiptWriter } from './telegram-planning-trusted.ts';
+import { hasTerminalReceipt } from '../reasoning/receipt.ts';
 import { providerVerifiedModel } from '../contracts/cli.ts';
 import { launcherTool, modelIdentity } from '../reasoning/routes.ts';
 import type { RouteSelection } from '../reasoning/routes.ts';
@@ -29,6 +30,8 @@ import type { RouteSelection } from '../reasoning/routes.ts';
 // settlement. Mirrors the G5 pilot pre-plan start (effects.ts `startPilotRead`), bound to the claimed attempt instead
 // of a Goal-head envelope: no plan, task, execution or delivery row; one invocation per (attempt, slot), never re-minted
 // on retry; the registry allow row links to the 0116 start row (lease epoch 1).
+// Budget (tgp1b-budget.md §1): the reservation and the settlement are 0117 `v2_policy` definers inside the start and
+// settle transactions; the worker profile holds no `finance` and writes no usage row itself.
 
 export class ClaimedTurnInProgress extends DomainDenial {
   constructor(readonly retryAfterMs: number) { super('claimed_planning_in_progress'); }
@@ -52,6 +55,8 @@ export const claimedPlanPath = (turn: ClaimedTurn): PlanPath => {
   return { scope: ProductSchema.parse(turn.invocation.scope), goalId: work.goalId, planId: turn.claim.planId };
 };
 
+const StartedLease = z.strictObject({ leaseId: id, remainingMs: z.number().positive() });
+
 export async function startClaimedPlanningTurn(input: ClaimedStart) {
   const { broker, policy, context, planning, route, signal } = input;
   const gate: EffectsPolicy['gate'] = policy.gate;
@@ -69,7 +74,8 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
       || invocation.route !== (route.provider === 'openrouter' ? 'api' : 'claude_cli')) {
     return deny('claimed_turn_binding');
   }
-  const reserve = route.provider === 'openrouter' ? apiReserveMicros(invocation) ?? deny('budget_reservation_unavailable') : 0;
+  // The ceiling itself is priced by `v2.telegram_planning_reserve_micros` (pinned equal to this one by a unit test).
+  if (route.provider === 'openrouter' && apiReserveMicros(invocation, route) == null) return deny('budget_reservation_unavailable');
   const resource = { kind: 'tool', scope: path.scope, resourceId: tool.manifestId } as const;
   const binding: PlanningGrantBinding = role === 'synthesis' ? 'caller_preplan_synthesis' : 'caller_preplan_challenger';
   const revision = turn.createCursor.sequence;
@@ -118,8 +124,7 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
         || registered.capability.action !== 'read' || !registered.capability.exportAllowed
         || registered.argumentSchemaVersion !== tool.argumentSchemaVersion || registered.capability.capabilityId !== tool.capabilityId
         || canonicalDigest(registered) !== manifest.rows[0]?.digest) return deny('reasoning_launcher_binding_mismatch');
-    await reserveG3(sql, turn.window, invocation, reserve);
-    const live = await readGrant(sql);
+    await readGrant(sql);
     const decision = await gate.authorizeIn(sql, context, { ...lookup, correlationId: invocation.invocationId,
       expectedRevision: revision, approval },
     { kind: 'attempt', attemptId: invocation.invocationId, leaseId, leaseEpoch: 1 }, {
@@ -133,10 +138,13 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
       signal.throwIfAborted();
       await sql.query('SELECT v2.lock_g2_window($1)', [turn.window]);
       const before = performance.now();
-      const started = (await sql.query('SELECT v2.start_telegram_planning_turn($1,$2,$3,$4,$5) AS remaining',
-        [turn.turnId, turn.claim.grantSetDigest, leaseId, input.leaseMs, live.expiresAt])).rows[0]?.remaining;
-      const remaining = z.number().positive().safeParse(started).data ?? deny('claimed_planning_deadline');
-      return { deadline: before + remaining, leaseId, leaseEpoch: 1, attemptId: invocation.invocationId, invocation };
+      // One definer: the G3 reservation (route window, account and signed caps), the ledger row and the start commit
+      // together, or none does. It derives the lease ID and expiry itself and requires this allow row.
+      const started = StartedLease.safeParse((await sql.query('SELECT v2.start_claimed_turn($1,$2,$3,$4) AS started',
+        [turn.turnId, turnDigest, turn.claim.grantSetDigest, input.leaseMs])).rows[0]?.started).data;
+      if (!started) return deny('budget_reservation_unavailable');
+      if (started.leaseId !== leaseId) return deny('claimed_turn_binding');
+      return { deadline: before + started.remainingMs, leaseId, leaseEpoch: 1, attemptId: invocation.invocationId, invocation };
     });
   }, signal);
 
@@ -155,11 +163,13 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
   return { ...lease, checkLease };
 }
 
-const ClaimedObservation = z.strictObject({ output: z.json(), receipt: CliReceipt, billedUsd: z.number().nonnegative().optional() });
-export type ClaimedObservation = z.infer<typeof ClaimedObservation>;
+export type { ClaimedObservation };
 const Envelope = z.strictObject({ keyId: id, digest, ciphertext: z.base64() });
 const ClaimedAuthor = z.strictObject({ replyDigest: digest, outputDigest: digest, observationDigest: digest, invocationId: id,
   providerRequestId: id });
+const ClaimedState = z.strictObject({ dispatchState: z.enum(['pending', 'dispatched', 'absent']), observation: z.unknown(),
+  author: z.unknown(), reconciled: z.boolean(), invocation: z.unknown(), settlement: z.unknown(), receipt: z.boolean(),
+  leaseRemainingMs: z.number().nonnegative() });
 
 function observationBinding(turn: ClaimedTurn, digestValue: string) {
   return { scope: turn.invocation.scope, brainId: 'reasoning-readback', reference: {
@@ -168,24 +178,44 @@ function observationBinding(turn: ClaimedTurn, digestValue: string) {
   } };
 }
 
-// The sealed observation, its one settlement in the usage ledger, and the planner's authorship, all by turn ID. The
-// settlement never calls the live check: an invocation that started always settles.
+// Every reported fact of two settlements of one invocation, without the first settler's recordedAt.
+const settlementFacts = (record: UsageSettlement) => canonicalDigest({ ...record, recordedAt: null });
+
+// The sealed observation, its one settlement and the planner's authorship, all by turn ID. The settlement never calls
+// the live check: an invocation that started always settles. The settlement record is built by the 0117 definer from
+// the stored terminal fact: the trusted receipt of this observation, a verified reconciliation, or an absent start.
 export class ClaimedPlanningStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
-    private readonly turn: ClaimedTurn, private readonly encryption: ArtifactEncryption, private readonly keyId: string) {}
+    private readonly turn: ClaimedTurn, private readonly encryption: ArtifactEncryption, private readonly keyId: string,
+    private readonly receipts: Pick<ClaimedReceiptWriter, 'record'>) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
     return this.broker.run(this.context, { purpose: 'reason', action: 'read' }, work);
   }
 
-  async #row(sql: Sql) {
-    return (await sql.query(`SELECT s.*, r.body AS invocation, l.body AS settlement,
-        GREATEST(0, ceil(extract(epoch FROM (s.lease_expires_at - clock_timestamp())) * 1000))::float8 AS lease_remaining_ms
-      FROM v2.telegram_planning_starts s JOIN v2.usage_reservations r USING (scope_id, invocation_id)
-      LEFT JOIN v2.usage_ledger l ON (l.scope_id, l.invocation_id, l.kind) = (s.scope_id, s.invocation_id, 'settlement')
-      WHERE s.scope_id = v2.selected_scope() AND s.turn_id = $1`, [this.turn.turnId])).rows[0];
+  async #state() {
+    const raw: unknown = await this.#run(async sql => (await sql.query('SELECT v2.claimed_turn_state($1) AS state',
+      [this.turn.turnId])).rows[0]?.state);
+    if (raw == null) return undefined;
+    const state = ClaimedState.parse(raw);
+    if (canonicalDigest(UsageInvocationSchema.parse(state.invocation)) !== canonicalDigest(this.turn.invocation)) {
+      return deny('claimed_turn_binding');
+    }
+    return state;
   }
 
+  async #settleClaimed(observed: string | null) {
+    const record: unknown = await this.#run(async sql => (await sql.query('SELECT v2.settle_claimed_turn($1,$2) AS record',
+      [this.turn.turnId, observed])).rows[0]?.record);
+    if (record == null) return undefined;
+    const parsed = UsageLedgerRecordSchema.parse(record);
+    if (parsed.kind !== 'settlement' || canonicalDigest(parsed.invocation) !== canonicalDigest(this.turn.invocation)) {
+      return deny('claimed_planning_settlement_mismatch');
+    }
+    return parsed;
+  }
+
+  // Seals the observation, then hands the launcher's terminal receipt to the trusted writer bound to its digest.
   async observe(observation: ClaimedObservation) {
     const value = ClaimedObservation.parse(observation);
     if (!hasTerminalReceipt(value.receipt)) return deny('claimed_planning_reconciliation_required');
@@ -196,88 +226,34 @@ export class ClaimedPlanningStore {
     const state = await this.#run(async sql => (await sql.query('SELECT v2.record_telegram_planning_observation($1,$2::jsonb) AS state',
       [this.turn.turnId, JSON.stringify(envelope)])).rows[0]?.state);
     if (state !== 'recorded') return deny('claimed_planning_observation_conflict');
+    await this.receipts.record(this.turn, sealed, value);
   }
 
-  // Settles the one invocation from the stored row: its sealed observation, or `absent` (no dispatch before the lease
-  // ran out) as a failed, unreported settlement. Undefined while nothing settled and nothing can settle yet.
+  // Settles the one invocation from its stored terminal fact. Undefined when nothing ever started; in progress while a
+  // lease runs; a dispatched start with no observation after its lease is parked for the trusted reconciler.
   async settle() {
-    const absent = await this.#run(async sql => (await sql.query('SELECT v2.record_telegram_planning_observation($1, NULL) AS state',
-      [this.turn.turnId])).rows[0]?.state);
-    const snapshot = await this.#run(sql => this.#row(sql));
-    if (!snapshot) return undefined;
-    const invocation = UsageInvocationSchema.parse(snapshot.invocation);
-    if (canonicalDigest(invocation) !== canonicalDigest(this.turn.invocation)) return deny('claimed_turn_binding');
-    if (absent === 'absent' || snapshot.dispatch_state === 'absent') {
-      return this.#settleUnobserved({ ...settlement(invocation, { ...lost, raw: { source: 'unavailable', reason: 'not_reported' } }),
-        outcome: 'failed' as const });
-    }
-    // Reconciled: the provider may have run and nothing was observed. Settled as a lost response, cost unknown.
-    if (snapshot.reconciliation != null) return this.#settleUnobserved(settlement(invocation, lost));
-    const stored = Envelope.safeParse(snapshot.observation).data;
+    const state = await this.#state();
+    if (!state) return undefined;
+    const stored = Envelope.safeParse(state.observation).data;
     if (!stored) {
-      const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
-      if (remaining > 0) throw new ClaimedTurnInProgress(remaining);
+      const usage = await this.#settleClaimed(null);
+      if (usage) return { usage, output: null, outputDigest: canonicalDigest(null), observationDigest: null, author: undefined };
+      if (state.leaseRemainingMs > 0) throw new ClaimedTurnInProgress(state.leaseRemainingMs);
       // Dispatched with no observation after the lease: the provider may have run. Never settled as absent.
       return deny('claimed_planning_reconciliation_required');
     }
     const bytes = await this.encryption.open(stored.keyId, Buffer.from(stored.ciphertext, 'base64'),
       observationBinding(this.turn, stored.digest));
     if (sha256(bytes) !== stored.digest) return deny('artifact_digest_mismatch');
-    const { receipt, output, billedUsd } = ClaimedObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
-    const expected = settlement(invocation, receipt, output !== null && billedUsd !== undefined, billedUsd);
-    return this.#run(async sql => {
-      const row = await this.#row(sql);
-      if (!row || canonicalDigest(row.observation) !== canonicalDigest(stored)) return deny('claimed_planning_observation_conflict');
-      const parsed = UsageLedgerRecordSchema.safeParse(row.settlement).data;
-      // recordedAt and the billing period are the first settler's; every reported fact must match.
-      const cost = (record: typeof expected) => record.cost.kind === 'provider_billed' ? record.cost.amount : null;
-      if (row.settlement != null && (!parsed || parsed.kind !== 'settlement' || parsed.outcome !== expected.outcome
-          || parsed.providerRequestId !== expected.providerRequestId || canonicalDigest(parsed.invocation) !== canonicalDigest(invocation)
-          || canonicalDigest(parsed.raw) !== canonicalDigest(expected.raw) || canonicalDigest(parsed.units) !== canonicalDigest(expected.units)
-          || canonicalDigest(parsed.served) !== canonicalDigest(expected.served) || parsed.servedSource !== expected.servedSource
-          || cost(parsed) !== cost(expected))) {
-        return deny('claimed_planning_settlement_mismatch');
-      }
-      if (!parsed) await appendUsage(sql, expected, claimedPlanPath(this.turn));
-      return { usage: parsed?.kind === 'settlement' ? parsed : expected, output, outputDigest: canonicalDigest(output),
-        observationDigest: stored.digest, author: row.author == null ? undefined : ClaimedAuthor.parse(row.author) };
-    });
-  }
-
-  // A settlement without an observation (absent or reconciled): written once; a later settler converges on the stored
-  // outcome and raw source.
-  async #settleUnobserved(expected: ReturnType<typeof settlement>) {
-    const usage = await this.#run(async sql => {
-      const row = await this.#row(sql);
-      if (!row?.settlement) {
-        await appendUsage(sql, expected, claimedPlanPath(this.turn));
-        return expected;
-      }
-      const parsed = UsageLedgerRecordSchema.safeParse(row.settlement).data;
-      if (parsed?.kind !== 'settlement' || parsed.outcome !== expected.outcome || canonicalDigest(parsed.raw) !== canonicalDigest(expected.raw)
-          || canonicalDigest(parsed.invocation) !== canonicalDigest(expected.invocation)) return deny('claimed_planning_settlement_mismatch');
-      return parsed;
-    });
-    return { usage, output: null, outputDigest: canonicalDigest(null), observationDigest: null, author: undefined };
-  }
-
-  // The reconcile path for `claimed_planning_reconciliation_required` (reasoning reconcile.ts precedent): a dispatched
-  // start whose lease ran out with no observation. The caller brings an independently verified stop; without one the
-  // start stays parked. The definer closes the row once under the observation's row lock: an observation that won the
-  // race is settled from, a late one conflicts. Never a second provider call. Undefined when nothing ever started.
-  async reconcile(verifyStop: () => Promise<EvidenceRef | null>) {
-    const snapshot = await this.#run(sql => this.#row(sql));
-    if (!snapshot) return undefined;
-    if (snapshot.observation != null || snapshot.reconciliation != null || snapshot.dispatch_state !== 'dispatched') return this.settle();
-    const remaining = z.number().nonnegative().parse(snapshot.lease_remaining_ms);
-    if (remaining > 0) throw new ClaimedTurnInProgress(remaining);
-    const stop = await verifyStop();
-    if (!stop) return deny('claimed_planning_stop_unverified');
-    const proof = EvidenceRefSchema.parse(stop);
-    const state = await this.#run(async sql => (await sql.query('SELECT v2.reconcile_telegram_planning_start($1,$2::jsonb) AS state',
-      [this.turn.turnId, JSON.stringify(proof)])).rows[0]?.state);
-    if (state !== 'reconciled' && state !== 'observed' && state !== 'absent') return deny('claimed_planning_reconciliation_required');
-    return this.settle();
+    const observation = ClaimedObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
+    // A crash between the observation and its receipt: the trusted writer records it now (same facts, same digest).
+    if (!state.receipt) await this.receipts.record(this.turn, stored.digest, observation);
+    const usage = await this.#settleClaimed(stored.digest) ?? deny('claimed_planning_receipt_unavailable');
+    if (settlementFacts(usage) !== settlementFacts({ ...observedSettlement(this.turn, observation), recordedAt: usage.recordedAt })) {
+      return deny('claimed_planning_settlement_mismatch');
+    }
+    return { usage, output: observation.output, outputDigest: canonicalDigest(observation.output), observationDigest: stored.digest,
+      author: state.author == null ? undefined : ClaimedAuthor.parse(state.author) };
   }
 
   // The planner's reply is sealed as the attempt's candidate only after a verified, succeeded settlement on the pinned

@@ -9,6 +9,7 @@ import { ClaimedPlanningStore } from '../../src/persistence/telegram-planning-st
 import { runClaimedSynthesis } from '../../src/reasoning/claimed-planning.ts';
 import type { ClaimedSynthesisPorts } from '../../src/reasoning/claimed-planning.ts';
 import { lost } from '../../src/reasoning/receipt.ts';
+import { gogo } from '../contracts/fixtures.ts';
 
 // The ports are fakes: PostgreSQL's start-once, fence and settlement checks are the PG-A case's job (NOT RUN here).
 const turn = { role: 'synthesis', slot: 'synthesis' } as ClaimedStart['turn'];
@@ -18,7 +19,7 @@ const settledAs = (outcome: 'succeeded' | 'failed', output: unknown) =>
   ({ usage: { outcome }, output, outputDigest: canonicalDigest(output), observationDigest: 'o'.repeat(64) } as unknown as Settled);
 
 function ports(options: { before?: Settled; after?: Settled; dispatch?: () => Promise<void>; planner?: PlannerResult;
-  parked?: boolean; reconciled?: Settled }) {
+  parked?: boolean }) {
   const log: string[] = [];
   let settles = 0;
   const value: ClaimedSynthesisPorts = {
@@ -33,8 +34,6 @@ function ports(options: { before?: Settled; after?: Settled; dispatch?: () => Pr
       settle: () => { log.push('settle'); settles += 1;
         if (settles === 1 && options.parked) return Promise.reject(new DomainDenial('claimed_planning_reconciliation_required'));
         return Promise.resolve(settles === 1 ? options.before : options.after); },
-      reconcile: async verifyStop => { const stop = await verifyStop(); log.push(`reconcile:${stop ? 'proof' : 'none'}`);
-        return options.reconciled; },
       author: (replyDigest, settled) => { log.push(`author:${replyDigest === settled.outputDigest}`);
         return Promise.resolve({ replyDigest, usage: settled.usage }); },
     },
@@ -72,39 +71,45 @@ void test('#574 claimed synthesis: a refused planner reply settles as failed and
   assert.deepEqual(log, ['settle', 'start', 'dispatch', 'planner', 'observe:null:-', 'settle']);
 });
 
-void test('#574 claimed synthesis: a dispatched start with a lost reply reconciles only with a verified stop, never re-calls', async () => {
-  // Without a stop port the park stays a park (the caller retries later); nothing starts and nothing is observed.
+void test('#574 claimed synthesis: a dispatched start with a lost reply stays parked; the worker never reconciles it', async () => {
+  // tgp1b-budget.md §3: only the trusted reconciler closes such a start, with a stored terminal proof. The worker run
+  // neither starts again, nor calls the provider, nor brings a proof of its own.
   const parked = ports({ parked: true });
   await assert.rejects(runClaimedSynthesis(input, parked.value, 'Plan this objective'), /claimed_planning_reconciliation_required/u);
   assert.deepEqual(parked.log, ['settle']);
-  // With the verified stop the store closes the start and settles it lost: a failed result, no start, no provider call.
-  const lostUsage = { usage: { outcome: 'lost_response' }, output: null, outputDigest: canonicalDigest(null), observationDigest: null } as unknown as Settled;
-  const proof = { evidenceId: 'stop-1', revision: 1, digest: 'd'.repeat(64) };
-  const closed = ports({ parked: true, reconciled: lostUsage });
-  const result = await runClaimedSynthesis(input, { ...closed.value, verifyStop: () => Promise.resolve(proof) }, 'Plan this objective');
-  assert.equal(result.kind, 'failed');
-  assert.equal(result.usage.outcome, 'lost_response');
-  assert.deepEqual(closed.log, ['settle', 'reconcile:proof']);
+  assert.equal('reconcile' in parked.value.store, false);
 });
 
-void test('#574 claimed store: reconcile asks for the stop only once the lease ran out on a dispatched start', async () => {
-  const rows: Record<string, unknown>[] = [];
+void test('#574 claimed store: settle reads its turn by ID and parks a lost reply without any worker reconcile', async () => {
+  const invocation = { version: 1, invocationId: 'tgp-invocation-1', scope: gogo, costCenterId: 'cost-center-1', brainId: null,
+    work: { kind: 'planning', planningWorkId: 'tgp-turn-1', goalId: 'goal-1' }, issueId: null, agentRole: 'synthesis',
+    phase: 'plan', traceId: 'trace-1', correlationId: 'tgp-invocation-1',
+    requested: { provider: 'openrouter', model: 'openai/gpt-6.2-astra', family: 'gpt' }, route: 'api', billingAccountId: 'account-1',
+    reservedAt: '2026-12-26T00:00:00.000Z' };
+  const claimed = { ...turn, turnId: 'tgp-turn-1', invocation } as unknown as ClaimedStart['turn'];
+  let state: Record<string, unknown> | null = null;
   const queries: string[] = [];
-  const sql = { query: (text: string) => { queries.push(text); return Promise.resolve({ rows }); } };
+  const sql = { query: (text: string) => { queries.push(text);
+    return Promise.resolve({ rows: [text.includes('claimed_turn_state') ? { state } : { record: null }] }); } };
   const broker = { run: (_context: unknown, _access: unknown, work: (s: typeof sql) => Promise<unknown>) => work(sql) };
-  const store = new ClaimedPlanningStore(broker as never, {} as never, turn, {} as never, 'key-1');
-  let asked = 0;
-  const verifyStop = () => { asked += 1; return Promise.resolve(null); };
-  // Never started: nothing to reconcile, no stop asked, no definer called.
-  assert.equal(await store.reconcile(verifyStop), undefined);
-  // Dispatched, lease still running: in progress, no stop asked.
-  rows.push({ dispatch_state: 'dispatched', observation: null, reconciliation: null, lease_remaining_ms: 900 });
-  await assert.rejects(store.reconcile(verifyStop), /claimed_planning_in_progress/u);
-  // Lease over, no verified stop: stays parked, and the reconcile definer is never called.
-  rows[0] = { ...rows[0], lease_remaining_ms: 0 };
-  await assert.rejects(store.reconcile(verifyStop), /claimed_planning_stop_unverified/u);
-  assert.equal(asked, 1);
-  assert.ok(!queries.some(text => text.includes('reconcile_telegram_planning_start')));
+  const receipts = { record: () => Promise.reject(new Error('receipt written without an observation')) };
+  const store = new ClaimedPlanningStore(broker as never, {} as never, claimed, {} as never, 'key-1', receipts);
+  // Never started: nothing to settle and no settlement definer called.
+  assert.equal(await store.settle(), undefined);
+  assert.ok(!queries.some(text => text.includes('settle_claimed_turn')));
+  // Dispatched, lease still running, nothing settled by the definer: in progress.
+  state = { dispatchState: 'dispatched', observation: null, author: null, reconciled: false, invocation, settlement: null,
+    receipt: false, leaseRemainingMs: 900 };
+  await assert.rejects(store.settle(), /claimed_planning_in_progress/u);
+  // Lease over, no verified stop stored by the trusted reconciler: parked.
+  state = { ...state, leaseRemainingMs: 0 };
+  await assert.rejects(store.settle(), /claimed_planning_reconciliation_required/u);
+  // Another invocation under this turn ID is refused before any settlement.
+  state = { ...state, invocation: { ...invocation, invocationId: 'tgp-invocation-2' } };
+  await assert.rejects(store.settle(), /claimed_turn_binding/u);
+  // The worker store has no reconcile entry point, and never reaches a finance table or a reconcile definer directly.
+  assert.equal('reconcile' in store, false);
+  assert.ok(!queries.some(text => /reconcile|usage_reservations|usage_ledger|g3_reservations/u.test(text)));
 });
 
 void test('#574 claimed synthesis: only the synthesis slot, and the prompt bound applies before any start', async () => {
@@ -117,7 +122,8 @@ void test('#574 claimed synthesis: only the synthesis slot, and the prompt bound
 
 void test('#574 claimed store: authorship refuses an unverified or other served model without touching storage', async () => {
   const broker = { run: () => Promise.reject(new Error('storage touched')) };
-  const store = new ClaimedPlanningStore(broker, {} as never, turn, {} as never, 'key-1');
+  const store = new ClaimedPlanningStore(broker, {} as never, turn, {} as never, 'key-1',
+    { record: () => Promise.reject(new Error('storage touched')) });
   const usage = { kind: 'settlement', outcome: 'succeeded', invocation: { invocationId: 'i' }, providerRequestId: 'gen-1',
     cost: { kind: 'provider_billed', amount: '0.05' }, servedSource: 'provider_reported',
     served: { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt' } };

@@ -6,12 +6,12 @@ import { planningWorkerPrivileges, planningWorkerPurposes, requireTelegramPlanni
   telegramPlanningManifestBytes, verifyTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims, VerifiedTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
 import { g5OwnerSpkiDigest, readG5OwnerKey } from './g5-owner-key.ts';
-import { scopeKey, transaction, withConnection } from './postgres.ts';
+import { scopeKey, scopeParts, transaction, withConnection } from './postgres.ts';
 import type { ConnectionPool, Sql } from './postgres.ts';
 
 // TGP-P1b step 2 §2 (#574): installs and reads back the Owner-signed planning manifest of a production Telegram route.
 export const telegramPlanningManifestPinCodes = ['planning_manifest_rollback', 'planning_manifest_conflict',
-  'planning_manifest_unpinned'] as const;
+  'planning_manifest_unpinned', 'planning_manifest_budget'] as const;
 
 // One v2_provision transaction: the signature is checked against the deployment's pinned Owner key read in the same
 // transaction, then the revision is appended. The same signed manifest again is a no-op; another manifest at an
@@ -28,6 +28,7 @@ export async function installTelegramPlanningManifest(pool: ConnectionPool, sign
       WHERE (environment_id, route_id, revision) = ($1,$2,$3)`, [claims.environmentId, claims.routeId, claims.revision]);
     if (saved.rows.length) {
       if (saved.rows[0]?.manifest_digest !== verified.digest) throw new Error('planning_manifest_conflict');
+      await bindRouteWindow(sql, claims);
       return verified;
     }
     try {
@@ -41,8 +42,21 @@ export async function installTelegramPlanningManifest(pool: ConnectionPool, sign
       if (code === '23505') throw new Error('planning_manifest_conflict');
       throw error;
     }
+    await bindRouteWindow(sql, claims);
     return verified;
   }));
+}
+
+// tgp1b-budget.md §2: the signed window becomes this route's own G3 window, shared by every Goal on it. The definer
+// reads scope, window, billing account and cost center from the stored signed revision; a window a pilot or a per-Goal
+// binding owns, another route's window, or one with bookings of unknown owner is refused.
+async function bindRouteWindow(sql: Sql, claims: TelegramPlanningClaims) {
+  const [kind, root, workspace, product] = scopeParts(claims.scope);
+  await sql.query(`SELECT set_config('v2.root_kind', $1, true), set_config('v2.root_id', $2, true),
+    set_config('v2.workspace', $3, true), set_config('v2.product', $4, true), set_config('v2.environment', $5, true)`,
+  [kind, root, workspace, product, claims.environmentId]);
+  const bound = (await sql.query('SELECT v2.bind_telegram_planning_window($1,$2) AS bound', [claims.routeId, claims.revision])).rows[0]?.bound;
+  if (bound !== true) throw new Error('planning_manifest_budget');
 }
 
 // The signed grantor is the route Owner's bound Telegram identity with an active owner membership; the signed worker

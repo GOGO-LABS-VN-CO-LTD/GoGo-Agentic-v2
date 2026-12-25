@@ -140,7 +140,7 @@ void test('#574 TGP-P1b the pinned planning manifest reads back only with its ow
 
 // A recording v2_provision connection: the Owner pin, the installed revisions and the forward-only trigger.
 function installPool(installed: Map<number, string>, pin = key.publicKey, subjects = { owner: true, worker: true },
-  launcher?: Parameters<typeof planningLauncherRows>[2]) {
+  launcher?: Parameters<typeof planningLauncherRows>[2], bound = true) {
   const log: string[] = [];
   const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
     release() {},
@@ -158,6 +158,11 @@ function installPool(installed: Map<number, string>, pin = key.publicKey, subjec
         // The worker's full planning profile (tgp1b-producer.md §0).
         assert.deepEqual([args[6], args[7]], [['command', 'dispatch', 'read', 'export'], ['command', 'planning', 'reason', 'verify']]);
         return Promise.resolve({ rows: [{ owner: subjects.owner, worker: subjects.worker }], rowCount: 1 });
+      }
+      if (statement.includes('v2.bind_telegram_planning_window')) {
+        // tgp1b-budget.md §2: the route window is bound by the stored signed revision, never by argument values.
+        assert.deepEqual(args, [claims.routeId, args[1]]);
+        return Promise.resolve({ rows: [{ bound }], rowCount: 1 });
       }
       if (statement.includes('SELECT manifest_digest')) {
         const saved = installed.get(args[2] as number);
@@ -195,6 +200,10 @@ void test('#574 TGP-P1b the installer verifies against the pinned Owner key, app
   const foreign: SignedTelegramPlanningManifest = signPlanningManifest({ ...claims, revision: 9, signerKeyId: other.signerKeyId }, other.privateKey);
   await assert.rejects(installTelegramPlanningManifest(pool, foreign, binding), { message: 'planning_manifest_signature' });
   assert.deepEqual([...installed.keys()], [1, 3]);
+  assert.ok(log.includes('SELECT v2.bind_telegram_planning_window($1,$2) AS'));
+  // A window the route cannot own (a pilot or per-Goal binding, another route's, foreign bookings) installs nothing.
+  await assert.rejects(installTelegramPlanningManifest(installPool(new Map(), key.publicKey, undefined, undefined, false).pool, signed, binding),
+    { message: 'planning_manifest_budget' });
   // The signed grantor must be the route's bound Owner and the worker a service member for command and planning.
   // tgp1b-producer.md §2a: a disabled launcher installs nothing.
   {

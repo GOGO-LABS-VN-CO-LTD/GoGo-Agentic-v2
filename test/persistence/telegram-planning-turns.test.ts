@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { snapshotTarget, verifySnapshotRead, snapshotArtifact } from '../../src/context/telegram-snapshot.ts';
 import { productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { apiReserveMicros } from '../../src/persistence/benchmark.ts';
 import { planningGrantBindings } from '../../src/persistence/telegram-planning-claim.ts';
 import { buildClaimedTurn, claimedInvocationId, claimedTurnId, ClaimedTurnSchema, criticSlot }
   from '../../src/persistence/telegram-planning-turns.ts';
@@ -55,6 +57,19 @@ void test('claimed synthesis turn: IDs derive from (attempt, slot) only and matc
     slot: 'synthesis', route: productionPlannerRoute });
   assert.notEqual(other.turnId, turn.turnId);
   assert.notEqual(other.invocation.invocationId, turn.invocation.invocationId);
+});
+
+void test('#574 claimed reservation ceiling: the 0117 price rule equals the TypeScript reserve of the pinned planner', () => {
+  // tgp1b-budget.md §1: PostgreSQL prices the reservation from the prepared turn. The SQL rule pins the exact model and
+  // ceiling; a route or price change that is not made in both places fails here.
+  const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
+  const sql = readFileSync(new URL('../../migrations/0117_telegram_planning_budget.sql', import.meta.url), 'utf8');
+  const rule = /invocation#>>'\{requested,model\}' = '([^']+)' AND invocation#>>'\{requested,family\}' = '([^']+)' THEN (\d+)/u.exec(sql);
+  assert.ok(rule);
+  assert.deepEqual([rule[1], rule[2]], [productionPlannerRoute.model, productionPlannerRoute.family]);
+  assert.equal(Number(rule[3]), apiReserveMicros(turn.invocation, productionPlannerRoute));
+  assert.equal(turn.invocation.route, 'api');
+  assert.equal(turn.invocation.requested.provider, 'openrouter');
 });
 
 void test('claimed turn schema refuses rebinding, a synthesis request digest and evidence out of snapshot order', () => {

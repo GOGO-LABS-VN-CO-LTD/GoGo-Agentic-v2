@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1079,
+    minimum: 1088,
     skipped: 53,
     gate: 'Run V2 unit A',
   },
@@ -26,7 +26,7 @@ export const v2UnitShards = [
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
     minimum: 1632,
-    skipped: 70,
+    skipped: 73,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -73,7 +73,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:publication',
     title: 'PostgreSQL G5 publication',
-    minimum: 15,
+    minimum: 18,
     requiredCases: [
       '#415/A-03 publication requires a bound publisher',
       '#415/A-06 publication evidence requires the independent reader',

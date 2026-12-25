@@ -124,6 +124,16 @@ BEGIN
     GRANT EXECUTE ON FUNCTION v2.reserve_delegation(jsonb,jsonb), v2.issue_delegated_leaves(jsonb,text,jsonb,jsonb)
       TO g5_delegation_attestor;
   END IF;
+  -- #246 B3 (0108): the verification leaf commit, its signer context and the delegated ingest, under the same opt-in.
+  IF delegation_opt_in AND to_regprocedure('v2.issue_delegated_verification(jsonb,text,jsonb,jsonb)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION v2.issue_delegated_verification(jsonb,text,jsonb,jsonb) TO g5_delegation_attestor;
+    GRANT USAGE ON SCHEMA v2 TO g5_delegation_issuer;
+    GRANT EXECUTE ON FUNCTION v2.delegation_verification_context(jsonb) TO g5_delegation_issuer;
+    IF login_roles ? 'g5_check_ingest' THEN
+      GRANT USAGE ON SCHEMA v2 TO g5_check_ingest;
+      GRANT EXECUTE ON FUNCTION v2.record_delegated_verification(jsonb,jsonb) TO g5_check_ingest;
+    END IF;
+  END IF;
   IF 'g5_delegation_issuer' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_delegation_issuer', current_database());
   END IF;

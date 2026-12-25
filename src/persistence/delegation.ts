@@ -6,9 +6,10 @@ import { z } from 'zod';
 import { canonicalDigest, planDigest } from '../contracts/digests.ts';
 import type { KeyObject } from 'node:crypto';
 import {
-  clampLeafExpiry, delegationIssueDigest, delegationReserveDigest, DelegationIssueRequestSchema,
-  DelegationReserveRequestSchema, issuerProof, SignedDelegationEnvelopeSchema, SignedDelegationRevokeSchema,
-  verifyDelegationSignature, verifyIssuerProof, type DelegationIssueRequest, type DelegationReserveRequest,
+  clampLeafExpiry, clampVerificationExpiry, delegationIssueDigest, delegationReserveDigest, delegationVerificationIssueDigest,
+  DelegationIssueRequestSchema, DelegationReserveRequestSchema, issuerProof, SignedDelegationEnvelopeAnySchema,
+  SignedDelegationRevokeSchema, verifyDelegationSignature, verifyIssuerProof, type DelegationIssueRequest,
+  type DelegationReserveRequest,
 } from '../contracts/delegation-envelope.ts';
 import type { Approval, PlanVersion } from '../contracts/domain.ts';
 import type { CommandAuthority } from './commands.ts';
@@ -73,9 +74,49 @@ type Leaf = z.infer<typeof LeafSchema>;
 export type PreparedLeaves = z.infer<typeof PreparedStateSchema> & { leaves: Leaf[] };
 export type IssuerKey = { privateKey: KeyObject; publicKey: KeyObject };
 
+// #246 B3: the verification leaf (0108 delegation_leaf_state 'verification'). Same binding as the builder leaf, plus
+// the execution Run of the leased claim; the grant is one direct `verify` on the task for the envelope's verifier.
+const VerificationLeafSchema = z.strictObject({ kind: z.literal('verification'), grant: GrantSchema });
+export const DelegationVerificationReceiptSchema = z.strictObject({
+  version, kind: z.literal('delegation-verification-issuance'), binding: BindingSchema, bindingDigest: digest,
+  preparedDigest: digest, executionRunId: id, leaves: z.tuple([VerificationLeafSchema]), issuedAt: timestamp,
+});
+const VerificationStateSchema = z.strictObject({
+  status: z.literal('ready'), kind: z.literal('verification'), binding: BindingSchema, bindingDigest: digest,
+  executionRunId: id,
+  leafIds: z.strictObject({ verifierGrantId: id, verifierCapabilityId: id }),
+  bounds: z.strictObject({ now: timestamp, envelopeExpiresAt: timestamp, horizon: timestamp, windowEndsAt: timestamp,
+    claimExpiresAt: timestamp, verifierTtlMinutes: z.int() }),
+  grantor: SubjectSchema, verifier: SubjectSchema, rolePolicyId: id, scope: ProductSchema,
+  verifierResource: z.strictObject({ kind: z.literal('task'), scope: ProductSchema, resourceId: id }),
+}).refine(state => canonicalDigest(state.binding) === state.bindingDigest, 'delegation_binding_digest');
+const VerificationResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('awaiting_claim'), reservation: DelegationReservationSchema }),
+  z.strictObject({ status: z.literal('issued'), receipt: DelegationVerificationReceiptSchema }),
+  z.strictObject({ status: z.literal('historical'), receipt: DelegationVerificationReceiptSchema }),
+]);
+export type DelegationVerificationResult = z.infer<typeof VerificationResultSchema>;
+export type PreparedVerification = z.infer<typeof VerificationStateSchema> & { leaves: [z.infer<typeof VerificationLeafSchema>] };
+
+function verificationLeafBody(state: z.infer<typeof VerificationStateSchema>) {
+  const expiresAt = clampVerificationExpiry(state.bounds);
+  if (expiresAt === null) throw new Error('delegation_leaf_expired');
+  return GrantSchema.parse({
+    version: 1, kind: 'direct', grantId: state.leafIds.verifierGrantId,
+    revision: 1, revokeEpoch: 0, policyVersion: state.rolePolicyId, grantor: state.grantor,
+    grantee: state.verifier, granteeScope: state.scope,
+    issuedAt: state.bounds.now, expiresAt, delegationAllowed: false,
+    capability: {
+      version: 1, capabilityId: state.leafIds.verifierCapabilityId,
+      action: 'verify', resource: state.verifierResource, purpose: 'verify', exportAllowed: false,
+    },
+  });
+}
+
 /** Commission attests an Owner-signed envelope (`tools/g5-owner-sign.ts enroll-delegation`) against the enrolled pin. */
 export async function enrollDelegationEnvelope(provision: ConnectionPool, input: unknown, activeRolePolicy: RolePolicy) {
-  const proof = SignedDelegationEnvelopeSchema.parse(input);
+  // B3: version 2 adds the qa-verify verifier; the claims' version picks the schema, and 0108 re-checks the verifier.
+  const proof = SignedDelegationEnvelopeAnySchema.parse(input);
   // The signed rolePolicyId becomes every leaf's policyVersion: it must name the deployment's active role policy,
   // whose digest the SQL entry compares with the deployment row.
   if (activeRolePolicy.policyId !== proof.claims.rolePolicyId
@@ -192,6 +233,44 @@ export class DelegationIssuer {
   async issue(input: DelegationIssueRequest): Promise<DelegationIssueResult> {
     const prepared = await this.context(input);
     return prepared.status === 'ready' ? this.commitLeaves(input, prepared) : prepared;
+  }
+
+  /** B3: reads the authoritative binding of the leased claim and builds the verifier's leaf; nothing is granted yet. */
+  async prepareVerification(input: DelegationIssueRequest): Promise<PreparedVerification> {
+    const prepared = await this.verificationContext(input);
+    if (!('kind' in prepared)) throw new Error('delegation_not_ready:' + prepared.status);
+    return prepared;
+  }
+
+  /** B3: signs the binding, the execution Run and the leaf; SQL recomputes the binding under lock (0108). */
+  async commitVerification(input: DelegationIssueRequest, prepared: PreparedVerification): Promise<DelegationVerificationResult> {
+    const request = DelegationIssueRequestSchema.parse(input);
+    const leaf = prepared.leaves[0];
+    if (prepared.leaves.length !== 1 || leaf.kind !== 'verification') throw new Error('delegation_leaf_binding');
+    const grant = GrantSchema.parse(leaf.grant);
+    const digestValue = delegationVerificationIssueDigest(prepared.bindingDigest, prepared.executionRunId, [grant]);
+    const proof = issuerProof(digestValue, this.key);
+    return this.verified(request, digestValue, proof, async sql => VerificationResultSchema.parse((await sql.query(
+      'SELECT v2.issue_delegated_verification($1,$2,$3,$4) AS result',
+      [request, prepared.bindingDigest, grant, proof])).rows[0]?.result));
+  }
+
+  /**
+   * B3: one verification leaf for the independent verifier per live claim, reservation and epoch. awaiting_claim
+   * without a claim; a v1 envelope, a stale binding or a closed window raise; a replay returns the committed receipt.
+   */
+  async issueVerification(input: DelegationIssueRequest): Promise<DelegationVerificationResult> {
+    const prepared = await this.verificationContext(input);
+    return 'kind' in prepared ? this.commitVerification(input, prepared) : prepared;
+  }
+
+  private async verificationContext(input: DelegationIssueRequest): Promise<DelegationVerificationResult | PreparedVerification> {
+    const request = DelegationIssueRequestSchema.parse(input);
+    const context = await this.call(async sql =>
+      (await sql.query('SELECT v2.delegation_verification_context($1) AS context', [request])).rows[0]?.context);
+    if (!z.object({ status: z.literal('ready') }).safeParse(context).success) return VerificationResultSchema.parse(context);
+    const state = VerificationStateSchema.parse(context);
+    return { ...state, leaves: [{ kind: 'verification', grant: verificationLeafBody(state) }] };
   }
 
   private async context(input: DelegationIssueRequest): Promise<DelegationIssueResult | PreparedLeaves> {

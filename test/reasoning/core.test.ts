@@ -112,10 +112,13 @@ void test('checkpoint loss, old versions, poisoned scratch, stale route and othe
   assert.throws(() => nextScratch(null, claimed), /reasoning_checkpoint_required/);
   assert.throws(() => nextScratch(null, { ...claimed, args: { ...claimed.args, role: 'challenger' } }, true), /reasoning_checkpoint_required/);
   assert.deepEqual(nextScratch(null, claimed, true), { corrections: 0, objection: null, preceding: null });
-  // The claim binds only a create-origin synthesis.
+  // The claim binds a create-origin synthesis, or a challenger critique slot with its exact request digest.
   assert.equal(LaunchArguments.safeParse(claimed.args).success, true);
+  const critic = { ...claimed.args, role: 'challenger', critiqueRequestDigest: '5'.repeat(64) };
+  assert.equal(LaunchArguments.safeParse(critic).success, true);
   for (const wrong of [{ ...claimed.args, role: 'investigator' }, { ...claimed.args, previous: checkpointRef(record) },
-    { ...claimed.args, planningClaim: { ...planningClaim, extra: 1 } }]) {
+    { ...claimed.args, planningClaim: { ...planningClaim, extra: 1 } }, { ...claimed.args, critiqueRequestDigest: '5'.repeat(64) },
+    { ...critic, critiqueRequestDigest: undefined }, { ...critic, previous: checkpointRef(record) }]) {
     assert.equal(LaunchArguments.safeParse(wrong).success, false);
   }
 });

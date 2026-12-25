@@ -24,8 +24,11 @@ export const LaunchArguments = z.strictObject({
   'ambiguous_reasoning_evidence')
   .refine(args => args.critiqueRequestDigest === undefined ? args.evidence.length <= 31 : (args.role === 'challenger' && args.previous === null),
     'invalid_critique_launch_binding')
-  .refine(args => args.planningClaim === undefined || (args.role === 'synthesis' && args.previous === null
-    && args.critiqueRequestDigest === undefined), 'invalid_planning_claim_binding');
+  // A claim binds the create-origin synthesis, or (tgp1b-producer.md §2b.4) a challenger slot of its critique, which
+  // carries the exact critique request digest and starts a fresh session (no previous checkpoint).
+  .refine(args => args.planningClaim === undefined || (args.previous === null && (args.role === 'synthesis'
+    ? args.critiqueRequestDigest === undefined : args.role === 'challenger' && args.critiqueRequestDigest !== undefined)),
+  'invalid_planning_claim_binding');
 export type LaunchArguments = z.infer<typeof LaunchArguments>;
 
 export const Checkpoint = z.strictObject({

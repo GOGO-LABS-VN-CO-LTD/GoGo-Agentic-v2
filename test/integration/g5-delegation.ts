@@ -16,9 +16,9 @@ import { checkDelegatedUsage, DelegationIssuer, enrollDelegationEnvelope, revoke
 import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
-import { postgresPool, migrate, scopeKey, transaction, withConnection, type ConnectionPool, type Sql } from '../../src/persistence/postgres.ts';
+import { ConnectionBroker, postgresPool, migrate, scopeKey, transaction, withConnection, type ConnectionPool, type Sql } from '../../src/persistence/postgres.ts';
 import { bootstrapPilot, identityResolver, provisionPilot, readPilotSecret, recoverPilot, requireDelegationIssuerLogin, type PilotConfig } from '../../tools/g5-pilot.ts';
-import { delegationEnvelope, ownerSigned, revokeDelegation } from '../contracts/delegation-fixtures.ts';
+import { delegationEnvelope, delegationEnvelopeV2, ownerSigned, revokeDelegation } from '../contracts/delegation-fixtures.ts';
 import { pilotFiles } from './g5-pilot.ts';
 import { ownerGrant } from '../contracts/fixtures.ts';
 import { startPostgres, storeGrant } from './pg-fixture.ts';
@@ -30,6 +30,8 @@ const goals = ['dlg-1', 'dlg-2', 'dlg-3', 'dlg-4', 'dlg-5', 'dlg-6', 'dlg-path-o
 type GoalName = typeof goals[number];
 const tasks = ['build-task', 'second-task'];
 const requested = { provider: 'codex', family: 'gpt', model: 'gpt-6.2-sol' } as const;
+// #246 B3: every approved task names these verification checks; the publish guard needs a pass for each.
+export const dodChecks = ['check-diff', 'check-tests'] as const;
 
 type QueryResult = ReturnType<Sql['query']>;
 function watchConnection(pool: ConnectionPool,
@@ -149,7 +151,11 @@ export async function delegationFixture(t: TestContext, upgrade = false) {
     { purpose: 'metering', action: 'read' }, sql => checkDelegatedUsage(sql, grantId, request, 'settlement'));
   const workerTx: DelegationEnv['workerTx'] = (order, work) => worker.broker.transactions.run(worker.context,
     { purpose: 'execution', action: 'read', ...(order && { order }) }, work);
-  return delegationFixtureOn({ workerTx, ownerContext: owner.context, admin, observer, adminUri, open, app, control, provision, issuerPools, reader, config,
+  // #246 B3: the isolated ingest login, bound to the worker's execution context the way record-verification binds it.
+  const ingest = new ConnectionBroker(open(urls.verification!.href), journal, false, config);
+  const verificationTx: DelegationEnv['verificationTx'] = work => ingest.run(worker.context,
+    { purpose: 'execution', action: 'read' }, work);
+  return delegationFixtureOn({ workerTx, verificationTx, ownerContext: owner.context, admin, observer, adminUri, open, app, control, provision, issuerPools, reader, config,
     ownerKey: files.ownerKey, meter, settlementCheck });
 }
 
@@ -158,6 +164,7 @@ type LeafRef = { grantId: string; revision: number; revokeEpoch: number };
 export interface DelegationEnv {
   ownerContext: Awaited<ReturnType<ReturnType<typeof identityResolver>>>['context'];
   workerTx: <T>(order: { lineage: string; sequence: number; token: string } | null, work: (sql: Sql) => Promise<T>) => Promise<T>;
+  verificationTx?: <T>(work: (sql: Sql) => Promise<T>) => Promise<T>;
   admin: ConnectionPool; observer: ConnectionPool; adminUri: string; open: (dsn: string, size?: number) => ConnectionPool;
   app: ConnectionPool; control: ConnectionPool; provision: ConnectionPool; issuerPools: ConnectionPool[]; reader: ConnectionPool;
   config: Pick<PilotConfig, 'scope' | 'environmentId' | 'policyDigest' | 'rolePolicy'> & {
@@ -176,6 +183,8 @@ export async function delegationFixtureOn(env: DelegationEnv) {
   const owner = config.identities.owner.subject;
   const builder = config.identities.worker.subject;
   const issuer = { actorId: 'g5-delegation-issuer', principalId: 'g5-delegation-issuer' };
+  // #246 B3: the independent QA verifier, a service member apart from the builder, issuer and Owner.
+  const verifier = { actorId: 'g5-qa-verifier', principalId: 'g5-qa-verifier' };
   const query = (statement: string, values: unknown[] = []) => withConnection(admin, sql => sql.query(statement, values));
   const runs = {} as Record<GoalName, { goal: { scope: typeof scope; goalId: string }; planId: string; planDigest: string;
     approvalId: string; logicalRunId: string; windowId: string }>;
@@ -206,6 +215,9 @@ export async function delegationFixtureOn(env: DelegationEnv) {
     await tx.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
       VALUES ($1,$2,$3,'service',1,ARRAY['access-control']::v2.id[],ARRAY['command'])`,
     [key, issuer.principalId, issuer.actorId]);
+    await tx.query(`INSERT INTO v2.memberships(scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+      VALUES ($1,$2,$3,'service',1,ARRAY['verify']::v2.id[],ARRAY['read'])`,
+    [key, verifier.principalId, verifier.actorId]);
     await tx.query(`UPDATE v2.memberships SET purposes=ARRAY(SELECT DISTINCT unnest(purposes || ARRAY['metering','execution']::v2.id[])),
       privileges=ARRAY(SELECT DISTINCT unnest(privileges || ARRAY['finance','command','dispatch'])) WHERE (scope_id,principal_id)=($1,$2)`,
     [key, builder.principalId]);
@@ -222,7 +234,8 @@ export async function delegationFixtureOn(env: DelegationEnv) {
       const planBody = goalId === 'dlg-path-only'
         ? { path: plan, revision: 1, scopeEpoch: 1, approvalCapabilityId: ownerGrant.capability.capabilityId, tasks: tasks.map(taskId => ({ path: { ...plan, taskId } })) }
         : { path: plan, revision: 1, scopeEpoch: 1, approvalCapabilityId: ownerGrant.capability.capabilityId,
-          tasks: tasks.map(taskId => ({ path: { ...plan, taskId }, repositoryId: 'repo-1', baseRevision: 'a'.repeat(40) })),
+          tasks: tasks.map(taskId => ({ path: { ...plan, taskId }, repositoryId: 'repo-1', baseRevision: 'a'.repeat(40),
+            dod: dodChecks.map(verificationCheckId => ({ dodId: 'dod-' + verificationCheckId, verificationCheckId })) })),
           planning: { repositories: [{ repositoryId: 'repo-1', installationId: '187497840' }] } };
       const bytes = 'planning' in planBody ? canonicalize(1, planBody) : null;
       const planDigest = canonicalDigest(planBody);
@@ -287,6 +300,7 @@ export async function delegationFixtureOn(env: DelegationEnv) {
   };
   const ownerKeyDigest = g5OwnerSpkiDigest(files.ownerKey.publicKey);
   const issuerKeys = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')] as const;
+  const verifierKeys = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')] as const;
   let envelopeId = 'pilot-delegation';
   const startEnvelope = (name: string) => { envelopeId = name; head = undefined; };
   let head: { revision: number; digest: string } | undefined;
@@ -296,6 +310,14 @@ export async function delegationFixtureOn(env: DelegationEnv) {
     head ? { revision: head.revision + 1, previousDigest: head.digest } : {});
     return { ...claims, envelopeId, limits: { ...claims.limits, totalCap: 200_000_000, ...limits } };
   };
+  // #246 B3: the v2 envelope pins the verifier's own qa-verify key next to the builder and issuer.
+  const envelopeV2 = (issuerKey: IssuerKey = issuerKeys[0], verifierKey: IssuerKey = verifierKeys[0],
+    roles: { verifier?: typeof verifier } = {}) => {
+    const claims = delegationEnvelopeV2({ environmentId, policyDigest, rolePolicyId: config.rolePolicy.policyId, ownerKeyDigest,
+      scope, issuer, builder, verifier: roles.verifier ?? verifier, now: Date.now(), issuerKeyDigest: keyDigest(issuerKey),
+      verifierKeyDigest: keyDigest(verifierKey) }, head ? { revision: head.revision + 1, previousDigest: head.digest } : {});
+    return { ...claims, envelopeId, limits: { ...claims.limits, totalCap: 200_000_000 } };
+  };
   const signed = <T>(claims: T) => ownerSigned(claims, files.ownerKey.privateKey);
   const enroll = async (claims: unknown, rolePolicy = config.rolePolicy) => {
     const receipt = await enrollDelegationEnvelope(provision, signed(claims), rolePolicy);
@@ -303,7 +325,7 @@ export async function delegationFixtureOn(env: DelegationEnv) {
     return receipt;
   };
   const revoke = (expectedEpoch: number, pool = control) => revokeDelegationEnvelope(pool,
-    signed(revokeDelegation({ environmentId, activeDigest: head!.digest, expectedEpoch, now: Date.now() })));
+    signed(revokeDelegation({ environmentId, activeDigest: head!.digest, expectedEpoch, now: Date.now() }, { envelopeId })));
   const reserveRequest = (goalId: GoalName, generation = 0) =>
     ({ environmentId, envelopeId, logicalRunId: runs[goalId].logicalRunId, windowPurpose: 'run' as const,
       generation, goal: runs[goalId].goal });
@@ -335,6 +357,30 @@ export async function delegationFixtureOn(env: DelegationEnv) {
   // workspace-leases.ts:83 releases a lease with this statement; no scheduler_claims trigger runs.
   const setLease = (leaseId: string, state: 'held' | 'released') => query(
     `UPDATE v2.leases SET state=$3, body=jsonb_set(body,'{state}',to_jsonb($3::text)) WHERE scope_id=$1 AND lease_id=$2`, [key, leaseId, state]);
+  // #246 B3: what PostgreSQL holds after a verified stop and the publisher's prepare (workspace-leases.ts recordStop,
+  // reconcile_scheduler_claim, publisher.ts prepare): the lease released by the started attempt, the claim's
+  // verified-stop digest, and the attempt's g5_publish delivery at the prepared SHA under the same lease epoch.
+  const verifiedStop = (goalId: GoalName, taskId: string, requestId: string, leaseId: string) => withConnection(admin, sql =>
+    transaction(sql, async tx => {
+      await tx.query(`UPDATE v2.leases SET launch_intent=$3, launch_started=true WHERE scope_id=$1 AND lease_id=$2`,
+        [key, leaseId, 'att-' + leaseId]);
+      await tx.query(`UPDATE v2.leases SET state='released', body=jsonb_set(body,'{state}','"released"') WHERE scope_id=$1 AND lease_id=$2`,
+        [key, leaseId]);
+      await tx.query(`UPDATE v2.scheduler_claims SET verified_stop_digest=$4
+        WHERE (scope_id,goal_id,task_id,request_id)=($1,$2,$3,$5)`, [key, goalId, taskId, 'c'.repeat(64), requestId]);
+    }));
+  const prepare = (goalId: GoalName, taskId: string, leaseId: string, epoch: number, sha: string, actionId = 'act-' + sha.slice(0, 8)) => {
+    const runId = 'exec-' + leaseId;
+    const path = { scope, goalId, planId: runs[goalId].planId, taskId, executionRunId: runId };
+    const body = { version: 1, kind: 'g5_publish', intent: 'd'.repeat(64), sha };
+    return withConnection(admin, sql => transaction(sql, async tx => {
+      await tx.query('INSERT INTO v2.action_intents (scope_id,goal_id,plan_id,task_id,run_id,action_id,body) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [key, goalId, path.planId, taskId, runId, actionId, { ...body, path, logicalActionId: actionId, state: 'recorded' }]);
+      await tx.query(`INSERT INTO v2.delivery_attempts
+        (scope_id,goal_id,plan_id,task_id,run_id,action_id,attempt_id,sequence,body,lease_id,lease_epoch,g5_publish_fenced)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,1,$8,$9,$10,false)`, [key, goalId, path.planId, taskId, runId, actionId, 'att-' + leaseId, body, leaseId, epoch]);
+    }));
+  };
   const expire = (goalId: GoalName) => query(
     "UPDATE v2.delegation_reservations SET window_ends_at = clock_timestamp() - interval '1 minute' WHERE goal_id=$1", [goalId]);
   const execution = (goalId: GoalName, taskId: string, claimRequestId: string, leaseId: string, leaseEpoch: number, invocationId: string,
@@ -367,8 +413,9 @@ export async function delegationFixtureOn(env: DelegationEnv) {
   const target = { repositoryId: 1476144936, repositoryFullName: 'GOGO-LABS-VN-CO-LTD/GoGo-Agentic-v2-sandbox',
     installationId: 187497840, alias: 'repo-1', baseRef: 'refs/heads/main', baseRevision: 'a'.repeat(40) };
   const setVerdict = (value: typeof verdict) => { verdict = value; };
-  return { workerTx: env.workerTx, target, startEnvelope, admit, bookG3, setVerdict, reader, admin, observer, adminUri, app, control, issuerPools, issuerKeys, key, config, runs, envelope, enroll, revoke,
-    reserveRequest, issueRequest, claim, lease, setLease, expire, activate, execution, meter, settlementCheck, reject, requireRun, confirmRun,
+  return { workerTx: env.workerTx, verificationTx: env.verificationTx, verifier, verifierKeys, envelopeV2, ownerKeyDigest,
+    ownerKey: files.ownerKey, provision, target, startEnvelope, admit, bookG3, setVerdict, reader, admin, observer, adminUri, app, control, issuerPools, issuerKeys, key, config, runs, envelope, enroll, revoke,
+    reserveRequest, issueRequest, claim, lease, setLease, verifiedStop, prepare, expire, activate, execution, meter, settlementCheck, reject, requireRun, confirmRun,
     outcome, epochOf, query, open,
     issuer: (index = 0, pool = issuerPools[0]!) => new DelegationIssuer(reader, issuerKeys[index]!, pool, goal => {
       const run = runs[goal.goalId as GoalName];
@@ -377,7 +424,7 @@ export async function delegationFixtureOn(env: DelegationEnv) {
     }) };
 }
 
-type Fixture = Awaited<ReturnType<typeof delegationFixtureOn>>;
+export type Fixture = Awaited<ReturnType<typeof delegationFixtureOn>>;
 /** The cases run on the PostgreSQL fixture; a caller may pass another one built with delegationFixtureOn. */
 type FixtureFactory = (t: TestContext) => Promise<Fixture>;
 type Issued = Awaited<ReturnType<DelegationIssuer['issue']>>;
@@ -389,7 +436,7 @@ const leaf = (result: Issued, kind: 'builder-usage') => {
 };
 
 /** Reserves, claims, leases (epoch 1) and issues the build-task leaves of one Goal. */
-async function issuedLeaf(f: Fixture, goalId: GoalName, claimId: string, leaseId: string, issuerIndex = 0) {
+export async function issuedLeaf(f: Fixture, goalId: GoalName, claimId: string, leaseId: string, issuerIndex = 0) {
   await f.activate(goalId);
   await f.issuer(issuerIndex).reserve(f.reserveRequest(goalId));
   await f.claim(goalId, 'build-task', claimId);

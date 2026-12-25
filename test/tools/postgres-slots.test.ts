@@ -60,6 +60,9 @@ const delegationCases = [
   '#246/B1a enrolled envelope issues bound leaves; the builder-usage consumer enforces claim, lease, approval and Run',
   '#246/B1a reservations follow the pinned window and binding residual; renewals count against concurrency',
   '#246/B1a issuer key rotation, stale prepare, kill fence and revoke deny leaf reuse at the consumer',
+  '#246/B3 v2 envelope issues one verification leaf per live claim; replay and concurrency return one receipt; v1 issues builder usage only',
+  '#246/B3 wrong purpose pin, self-verifying builder, stale or killed epoch, closed prep window or revoked envelope issue no verification leaf',
+  '#246/B3 delegated verification opens the publish guard only for the live leaf, exact Run and SHA; the Owner-signed path refuses it',
 ];
 const publicationCases = [
   ...authorityCases['b-publication'],
@@ -148,7 +151,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 15], ['b-publication-reconcile', 10], ['b-recovery', 16], ['c', 11]] as const;
+  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 18], ['b-publication-reconcile', 10], ['b-recovery', 16], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
   for (const [suffix, minimum] of expected) {
@@ -185,7 +188,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b:publication', publication, 'PostgreSQL G5 publication', 15, publicationCases],
+    ['b:publication', publication, 'PostgreSQL G5 publication', 18, publicationCases],
     ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 10, reconciliationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 16, recoveryCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
@@ -210,7 +213,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     }
   }
 
-  assert.equal(observedG5Cases.size, 52);
+  assert.equal(observedG5Cases.size, 55);
   assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());

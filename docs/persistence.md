@@ -287,3 +287,32 @@ Commission the optional `delegationIssuer` and `delegationAttestor` DSNs under s
 A G3 booking converts a live hold to committed usage under the account and Goal locks. A new, receipt-linked CLI reservation debits one call in its ledger transaction. Settlement and replay consume no additional call. Renewal carries forward usage across generations. The envelope counts each participating account/Goal lineage once plus remaining live holds.
 
 The consumer uses the selected scope, worker metering purpose and finance membership for business-row reads under forced RLS. Migration 0102 no longer consults `gogo_delegation.reader`. Its policies still apply to functions owned by `v2_owner` under that broker identity. A separate NOLOGIN function owner would also require coordinated membership changes to existing G5 and registry bootstrap rosters and their upgrade checks. The app receives EXECUTE on the consumer and retains its existing table privileges.
+
+### B3 delegated verification (#246, migration 0108)
+
+`DelegationEnvelopeV2` adds a third role to the Owner-signed envelope: an independent `verifier` with its own
+principal, custody reference and `qa-verify` key pin, never the builder, the issuer or the Owner. Envelope v1 stays
+builder-only and is enrolled exactly as before; the Owner signs v2 with `tools/g5-owner-sign.ts enroll-delegation-v2`
+and revokes either version with the existing `revoke-delegation` verb.
+
+- **Leaf.** `DelegationIssuer.issueVerification` grants the verifier one direct `verify` leaf on the task per live
+  leased claim, reservation and epoch (`v2.issue_delegated_verification`, attestor login only, same lock order and
+  replay rules as the builder leaf). The TTL is at most 30 minutes and never past the prep window, the claim/lease, the
+  envelope or its horizon. A replay returns the committed receipt; a stale, killed or revoked binding returns it as
+  `historical` and issues nothing new. A v1 envelope raises `delegation_verification_unavailable`.
+- **Consumer.** The verifier signs `record-delegated-verification` claims with its pinned key.
+  `ingestDelegatedVerification` (isolated `g5_check_ingest` login, worker execution binding) verifies the Ed25519
+  signature; `v2.record_delegated_verification` requires the SPKI to equal the pin and the live predicate below: the
+  leaf's claim is still the current one (request, lease, lease epoch), its attempt is verified stopped (lease released,
+  `verified_stop_digest` set), and that attempt's `g5_publish` delivery was prepared at exactly the checked SHA for the
+  leaf's execution Run. Before prepare, or for another SHA, nothing is recorded. `ingestPilotVerification` is
+  unchanged and refuses delegated claims.
+- **Publication** (Owner exception 2026-12-25). `v2.g5_publish_verified` keeps 0084's predicate verbatim and accepts,
+  per receipt, either the Owner-signed check or `v2.g5_delegated_verification_live`, re-evaluated at every guard call:
+  leaf unretired and unexpired, current envelope, kill epoch, generation and verifier membership, and the same
+  claim/lease/epoch/prepared-SHA facts as at ingest. A new lease epoch, revoke or kill closes the guard for delegated
+  receipts at once. Without the delegation opt-in (no B3 ingest grant) the delegated branch is false; EXECUTE on the
+  helper stays with `v2_app` because PostgreSQL checks it for every guard call. The publisher and its writer call the
+  guard unchanged.
+- Grants follow the 0102 opt-in: the migration grants only where the attestor/issuer already hold the B1a entries, and
+  `deploy/g5/bootstrap.sql` repeats them under `delegation_opt_in`.

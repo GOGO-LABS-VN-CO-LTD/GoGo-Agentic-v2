@@ -258,7 +258,7 @@ BEGIN
   -- Both pinned launchers are the registered, enabled read-only launchers of their slot for the signed window.
   FOREACH slot IN ARRAY ARRAY['synthesis', 'challenger'] LOOP
     pin := provider->'launchers'->slot;
-    IF pin IS NULL OR pin->>'destination' IS DISTINCT FROM CASE slot WHEN 'synthesis' THEN 'openrouter' ELSE 'claude' END
+    IF pin IS NULL OR pin->>'destination' IS DISTINCT FROM (CASE slot WHEN 'synthesis' THEN 'openrouter' ELSE 'claude' END)
         OR NOT EXISTS (SELECT 1 FROM v2.tool_manifests t JOIN v2.tool_enablement e USING (scope_id, manifest_id, manifest_version)
           WHERE (t.scope_id, t.manifest_id, t.manifest_version) = (s, pin->>'manifestId', pin->>'manifestVersion') AND e.enabled
             AND t.digest = pin->>'manifestHash' AND t.body->>'destination' = pin->>'destination'

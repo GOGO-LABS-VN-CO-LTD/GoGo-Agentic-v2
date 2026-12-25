@@ -11,7 +11,7 @@ import { bindJobs, executionSubject, gateJob, hostGateLayouts, hostGateStep, obs
 import { pilotNamesFor, pilotTap } from './temporal-tap-fixtures.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { v2UnitShard } from '../../tools/ci-shards.ts';
-import { gateCommand, hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
+import { failureReceiptSchema, gateCommand, hash, policyPath, policySchema, rosterDigest, schemaVersion } from '../../tools/trusted-admission/contract.ts';
 import type { RequestManifest, ResultManifest } from '../../tools/trusted-admission/contract.ts';
 import { legacyGateEvidence, requireCurrentDecisionRequest, requireLegacyPullRequest } from '../../tools/trusted-admission/e2e.ts';
 import { guestResult, requireGuestImage } from '../../tools/trusted-admission/gate.ts';
@@ -1321,16 +1321,22 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
     assert.ok(reason.length <= 200);
   }
   const slot = 'integration-postgres-b-publication';
-  const runFailure = (manifest: RequestManifest, runId: number) => {
+  const expectedAssertion = (actual: number) =>
+    `#288 G5 publication via worker entry and Owner CLI: two-workers: error=rows mismatch [redacted] ${actual} !== 2 expected=2 actual=${actual}`;
+  const runFailure = (manifest: RequestManifest, runId: number, actual: number | string) => {
     const destination = mkdtempSync(join(tmpdir(), 'ta-failure-receipt-'));
     try {
-      const gate = manifest.roster.find(entry => entry.slot === slot);
-      assert.ok(gate?.kind === 'tap');
-      const tap = [
-        'TAP version 13', `# Subtest: ${gate.title}`, '    not ok 1 - SecretAlpha739', '      ---',
-        "      failureType: 'testCodeFailure'", '      error: SecretError431', '      ...', '    1..1',
-        `not ok 1 - ${gate.title}`, '# pass 0', '# fail 2', '# skipped 0', '',
-      ].join('\n');
+      const reporter = spawnSync(process.execPath, ['--test-reporter=tap', '--input-type=module', '-e', `
+        import assert from 'node:assert/strict';
+        import { test } from 'node:test';
+        test('#288 G5 publication via worker entry and Owner CLI: two-workers',
+          () => assert.strictEqual(${JSON.stringify(actual)}, 2, 'rows mismatch ghp_PublishFixture'));
+        test('LaterCaseCanary', () => assert.strictEqual(9, 2, 'LaterErrorCanary'));
+      `], { env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', timeout: 15_000 });
+      assert.ifError(reporter.error);
+      assert.equal(reporter.status, 1);
+      assert.match(reporter.stdout, /code: 'ERR_ASSERTION'/);
+      const tap = reporter.stdout;
       const input = { request: manifest, slot, record: {
         executor: { runId, attempt: 1 }, nonce: manifest.nonce,
         requestArtifact: { ...manifest.controller, artifactId: 9, contentDigest: hash(JSON.stringify(manifest)) },
@@ -1349,20 +1355,20 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
       assert.ifError(child.error);
       assert.equal(child.status, 1);
       const text = readFileSync(join(destination, 'failure', 'manifest.json'), 'utf8');
-      assert.doesNotMatch(child.stdout + child.stderr + text, /SecretAlpha739|SecretError431/);
+      assert.doesNotMatch(child.stdout + child.stderr + text, /LaterCaseCanary|LaterErrorCanary|PublishFixture|TestContext|\[eval1\]/);
       return JSON.parse(text) as Record<string, unknown>;
     } finally {
       rmSync(destination, { recursive: true, force: true });
     }
   };
-  const failure = runFailure(full, executorRun.id);
+  const failure = runFailure(full, executorRun.id, 1);
   const first = appCheckFixture(subject, approvalPolicy, () => new Date('2026-11-22T00:00:00.000Z'));
   const secondHead = 'd'.repeat(40);
   const secondController = { ...realController, id: realController.id + 1, head_sha: secondHead };
   const secondRequest = { ...full, controller: { ...full.controller, runId: secondController.id },
     binding: { ...full.binding, candidateSha: secondHead } };
   const secondExecutor = { ...executorRun, id: executorRun.id + 1, display_title: `admission-executor/${secondController.id}/1` };
-  const secondFailure = runFailure(secondRequest, secondExecutor.id);
+  const secondFailure = runFailure(secondRequest, secondExecutor.id, 3);
   const second = { ...first, ctx: { ...first.ctx, subject: { ...subject, candidateSha: secondHead } } };
   const complete = async (manifest: RequestManifest, producer: Run, controller: Run, record: Record<string, unknown> | undefined,
     fixture: typeof first) => {
@@ -1381,26 +1387,52 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
     assert.equal(check?.conclusion, 'failure');
     assert.equal(check.head_sha, head);
     assert.ok(check.output.summary);
-    assert.doesNotMatch(check.output.summary, /SecretAlpha739|SecretError431/);
+    assert.doesNotMatch(check.output.summary, /LaterCaseCanary|LaterErrorCanary|PublishFixture|TestContext|\[eval1\]/);
     const summary = decisionSchema.parse(JSON.parse(check.output.summary));
     assert.equal(summary.admit, false);
     return summary;
   };
   assert.equal(await complete(secondRequest, secondExecutor, secondController, secondFailure, second), 'denied');
   const secondSummary = checkSummary(second, secondHead);
+  assert.partialDeepStrictEqual(secondFailure.diagnostic, { firstAssertion: expectedAssertion(3) });
+  assert.partialDeepStrictEqual(secondSummary.guestFailure?.diagnostic, { firstAssertion: expectedAssertion(3) });
   assert.deepEqual(secondSummary.guestFailure?.diagnostic, secondFailure.diagnostic);
   const firstExecutor = { ...executorRun, display_title };
+  for (const [reason, patch] of [
+    ['missing case and ordinal', { name: 'unknown', ordinal: 'unknown' }],
+    ['unknown case', { name: 'unknown' }],
+    ['unknown ordinal', { ordinal: 'unknown' }],
+    ['non-gate step', { step: 'install' }],
+    ['case from another slot', { name: '#415/A-02 Owner quarantine resolution requires trusted proof' }],
+  ] as const) {
+    const invalid = { ...failure, diagnostic: { ...(failure.diagnostic as object), firstAssertion: 'rows mismatch', ...patch } };
+    assert.equal(await complete(full, firstExecutor, realController, invalid, first), 'denied');
+    assert.equal(checkSummary(first, subject.candidateSha).guestFailure, undefined, `F-02 ${reason}`);
+  }
+  const pathFailure = runFailure(full, firstExecutor.id, '/Users/Shared/Client Alpha/report.csv');
+  const pathFixture = appCheckFixture(subject, approvalPolicy, () => new Date('2026-11-22T00:00:00.000Z'));
+  assert.equal(await complete(full, firstExecutor, realController, pathFailure, pathFixture), 'denied');
+  const pathSummary = checkSummary(pathFixture, subject.candidateSha);
+  const pathAssertion = "#288 G5 publication via worker entry and Owner CLI: two-workers: error=rows mismatch [redacted] + actual - expected + '[redacted]' - 2 expected=2 actual=[redacted]";
+  assert.partialDeepStrictEqual(pathFailure.diagnostic, { firstAssertion: pathAssertion }, 'F-01 failure manifest');
+  assert.partialDeepStrictEqual(pathSummary.guestFailure?.diagnostic, { firstAssertion: pathAssertion }, 'F-01 check summary');
+  assert.doesNotMatch(JSON.stringify([pathFailure, pathSummary]), /\/Users\/Shared|Client Alpha|Alpha\/report\.csv/);
   for (const invalid of [
     undefined, secondFailure, { ...failure, measuredSha: secondHead },
+    { ...failure, executor: { runId: secondExecutor.id, attempt: 1 } },
     { ...failure, executor: { runId: executorRun.id, attempt: 2 } },
     { ...failure, nonce: hash('another request') }, { ...failure, checkRunId: 701 },
     { ...failure, diagnostic: { ...(failure.diagnostic as object), slot: 'integration-postgres-a' } },
+    ...[5, 'first\nsecond', 'x '.repeat(151), 'secret ghp_Fixture123', 'error café', '/Users/Shared/Client Alpha/report.csv'].map(firstAssertion =>
+      ({ ...failure, diagnostic: { ...(failure.diagnostic as object), firstAssertion } })),
   ]) {
     assert.equal(await complete(full, firstExecutor, realController, invalid, first), 'denied');
     assert.equal(checkSummary(first, subject.candidateSha).guestFailure, undefined);
   }
   assert.equal(await complete(full, firstExecutor, realController, failure, first), 'denied');
   const firstSummary = checkSummary(first, subject.candidateSha);
+  assert.partialDeepStrictEqual(failure.diagnostic, { firstAssertion: expectedAssertion(1) });
+  assert.partialDeepStrictEqual(firstSummary.guestFailure?.diagnostic, { firstAssertion: expectedAssertion(1) });
   assert.deepEqual(firstSummary.guestFailure?.diagnostic, failure.diagnostic);
   assert.equal(await complete(full, firstExecutor, realController, undefined, first), 'denied');
   assert.deepEqual(checkSummary(first, subject.candidateSha), firstSummary, 'same attempt retains evidence when the artifact is missing');
@@ -1408,6 +1440,11 @@ inGitFixture('TAS4-F-03 the proof-negative executor is bound to the fixture PR a
   assert.equal(await complete(full, differentExecutor, realController, undefined, first), 'denied');
   assert.equal(checkSummary(first, subject.candidateSha).guestFailure, undefined, 'another executor cannot inherit evidence');
   assert.deepEqual(checkSummary(second, secondHead), secondSummary);
+  const legacy = { ...failure, diagnostic: { ...(failure.diagnostic as object), firstAssertion: undefined } };
+  const legacyRecord = JSON.parse(JSON.stringify(legacy)) as Record<string, unknown>;
+  assert.equal(failureReceiptSchema.safeParse(legacyRecord).success, true);
+  assert.equal(await complete(full, firstExecutor, realController, legacyRecord, first), 'denied');
+  assert.deepEqual(checkSummary(first, subject.candidateSha).guestFailure?.diagnostic, legacyRecord.diagnostic);
   const unexpectedSettle = () => assert.fail('Unbound executor must not publish');
   const otherHead = 'c'.repeat(40);
   const otherController = { id: realController.id + 1, head_sha: otherHead, display_title: `admission-request/104/${otherHead}` };

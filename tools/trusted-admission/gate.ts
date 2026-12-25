@@ -8,7 +8,7 @@ import { postgresABaselinePath, requireAdmittedPostgresACases } from '../postgre
 import { digest, gateCommand, protectedCaseLabel, protectedFileLabel, schemaVersion, sha, supervisorStep, testFailureType, unitExpectation, unknownEvidence as unknown } from './contract.ts';
 import type { FailureReceipt, GuestFailure, Policy, RequestManifest, ResultManifest } from './contract.ts';
 import { gateInput, writeGateFailure, writeGateRecord } from './control.ts';
-import { encodedStderrLimit, formatGuestFailure } from './diagnostics.ts';
+import { encodedStderrLimit, formatFirstAssertion, formatGuestFailure } from './diagnostics.ts';
 import { fetchObjects, git } from './github.ts';
 import { parseTree } from './inspect.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, observePilotSlot, pilotCasesForGate, protectedPilotCases } from './temporal-pilot.ts';
@@ -38,11 +38,17 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   let duplicateOrdinal = false;
   let yaml: { indent: string; fields: Fields | undefined } | undefined;
   let diagnostic: Fields | undefined;
+  let assertionBlock: string[] | undefined;
   const footer = new Map<string, number[]>();
   for (const [index, line] of lines.entries()) {
     if (yaml) {
       if (line === `${yaml.indent}...`) {
-        if (yaml.fields) diagnostic = yaml.fields;
+        if (yaml.fields && first) {
+          diagnostic = yaml.fields;
+          const { indent } = yaml;
+          const block = lines.slice(first.line + 2, index);
+          if (block.every(row => row.startsWith(indent) || row.trim() === '')) assertionBlock = block;
+        }
         yaml = undefined;
       } else if (yaml.fields && line.startsWith(yaml.indent)) {
         const field = /^(location|failureType|error):(?: (.*))?$/.exec(line.slice(yaml.indent.length));
@@ -111,6 +117,7 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
     file = !diagnostic?.has('location') || reportedFile === locatedFile ? reportedFile : unknown;
   }
   const name = fileResult ? file : valid ? protectedCaseLabel(gate.slot, valid.name) : unknown;
+  const firstAssertion = name !== unknown && assertionBlock ? formatFirstAssertion(name, assertionBlock.join('\n')) : undefined;
   const type = testFailureType.safeParse(scalar('failureType'));
   let failureType: GuestFailure['diagnostic']['failureType'] =
     valid && type.success && (!fileResult || file !== unknown) ? type.data : unknown;
@@ -134,6 +141,7 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   return {
     ordinal: valid?.ordinal ?? unknown, file, name, failureType,
     pass: complete ? pass : unknown, fail: complete ? fail : unknown, skip: complete ? skip : unknown, tapBytes,
+    ...(firstAssertion && { firstAssertion }),
   };
 }
 
@@ -609,7 +617,8 @@ export function runGate(destinationArg: string | undefined, input = gateInput, r
           throw new Error(`${message} ${JSON.stringify(result.diagnostic)}`);
         }
         const { step, exit } = result.diagnostic;
-        const details = step === 'gate' && gate.kind === 'tap' ? ` ${JSON.stringify(result.diagnostic)}` : '';
+        const details = step === 'gate' && gate.kind === 'tap'
+          ? ` ${JSON.stringify({ ...result.diagnostic, firstAssertion: undefined })}` : '';
         throw new Error(`slot=${slot} step=${step} exit=${exit}${details}`);
       }
       writeGateRecord(destination, { ...record, measuredSha: result.measuredSha, observation: result.observation });

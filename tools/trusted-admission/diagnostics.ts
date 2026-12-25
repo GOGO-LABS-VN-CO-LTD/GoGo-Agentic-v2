@@ -1,6 +1,40 @@
 import { basename } from 'node:path';
 import { constants } from 'node:os';
-import { protectedCaseLabel, protectedFileLabel, unknownEvidence } from './contract.ts';
+import { stripVTControlCharacters } from 'node:util';
+import { isMap, isScalar, parseDocument } from 'yaml';
+import { firstAssertionLimit, protectedCaseLabel, protectedFileLabel, redactAssertionSecrets, unknownEvidence } from './contract.ts';
+
+function assertionLine(value: string) {
+  return redactAssertionSecrets(stripVTControlCharacters(value))
+    .replace(/[^\x20-\x7e]+/gu, ' ').replace(/ +/g, ' ').trim();
+}
+
+const nodeAssertionFields = ['error', 'expected', 'actual'] as const;
+
+export function formatFirstAssertion(name: string, block: string) {
+  try {
+    const document = parseDocument(block, { logLevel: 'silent' });
+    if (document.errors.length || document.warnings.length || !isMap(document.contents)) return undefined;
+    document.contents.items = document.contents.items.filter(({ key }) => isScalar(key) &&
+      (key.value === 'message' || key.value === 'code' || nodeAssertionFields.some(field => field === key.value)));
+    const fields = document.toJS({ maxAliasCount: 0 }) as Record<string, unknown>;
+    const detail = typeof fields.message === 'string' ? assertionLine(fields.message) : '';
+    const parts = detail ? [detail] : [];
+    if (!detail && fields.code === 'ERR_ASSERTION') {
+      for (const key of nodeAssertionFields) {
+        const field = fields[key];
+        if (field === undefined) continue;
+        const line = assertionLine(typeof field === 'string' && field !== '' ? field : JSON.stringify(field));
+        if (line) parts.push(key + '=' + line);
+      }
+    }
+    if (!parts.length) return undefined;
+    return assertionLine(name + ': ' + parts.join(' ')).slice(0, firstAssertionLimit).trimEnd();
+  } catch {
+    // Invalid diagnostics must never prevent a denial.
+    return undefined;
+  }
+}
 
 const stderrLimit = 64 * 1024;
 // Base64 wraps every 76 characters and the guest tty can emit CRLF.

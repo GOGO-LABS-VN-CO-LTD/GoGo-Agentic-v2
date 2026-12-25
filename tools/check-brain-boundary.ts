@@ -20,6 +20,8 @@ const brokerModules = new Map<string, ReadonlySet<string>>([
   [brokerListener, new Set(['node:tls', 'node:net'])],
   [brokerNativeAuth, new Set(['node:https', 'node:net'])],
   ['src/brain/ingress-ipc-client.ts', new Set(['node:tls'])],
+  // tgp1b-adapter.md: the worker's one client of the planner provider adapter (the adapter itself lives outside src/).
+  ['src/reasoning/planner-ipc-client.ts', new Set(['node:tls'])],
   ['src/brain/ingress-ipc-server.ts', new Set(['node:tls', 'node:net', 'node:https'])],
 ]);
 const openRouterTransport = new Set(['src/reasoning/api-turn.ts']);

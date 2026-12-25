@@ -1,0 +1,30 @@
+import { z } from 'zod';
+import { CliReceipt } from '../contracts/cli.ts';
+import { plannerRefusals } from '../entry/production-planning.ts';
+import type { ClaimedDispatchOutcome } from '../persistence/telegram-planning-trusted.ts';
+import { ClaimedTurnSchema } from '../persistence/telegram-planning-turns.ts';
+import { MAX_PROMPT_BYTES } from './routes.ts';
+
+// tgp1b-adapter.md: the worker <-> provider adapter wire (mTLS over a Unix socket, the broker-ipc-wire framing). One
+// request per connection: opcode 1 then the JSON request; the reply is one status byte, then (status ok) the JSON
+// outcome. The adapter keeps the provider key; the worker never sees it.
+export const plannerAdapterSocketPath = '/run/gogo-planner/adapter/rpc.sock';
+export const plannerDispatchOpcode = 1;
+export const plannerRequestCap = 1 + MAX_PROMPT_BYTES + 256 * 1024;
+export const plannerReplyCap = 1 + 4 * 1024 * 1024;
+
+export const PlannerDispatchRequest = z.strictObject({
+  turn: ClaimedTurnSchema,
+  leaseId: z.string().min(1).max(256),
+  prompt: z.string().min(1),
+});
+
+const PlannerResultSchema = z.union([
+  z.strictObject({ ok: z.literal(true), receipt: CliReceipt, proposal: z.unknown(), billedMicros: z.number().int().nonnegative() }),
+  z.strictObject({ ok: z.literal(false), code: z.enum(plannerRefusals), receipt: CliReceipt }),
+]);
+
+export const PlannerDispatchReply: z.ZodType<ClaimedDispatchOutcome> = z.union([
+  z.strictObject({ kind: z.literal('refused') }),
+  z.strictObject({ kind: z.literal('answered'), result: PlannerResultSchema }),
+]);

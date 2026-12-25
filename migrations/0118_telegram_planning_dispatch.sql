@@ -33,7 +33,8 @@ DECLARE
 BEGIN
   IF current_setting('transaction_isolation') <> 'read committed' THEN RETURN NULL; END IF;
   SELECT * INTO t FROM v2.telegram_planning_turns x WHERE (x.scope_id, x.turn_id) = (s, target_turn);
-  IF NOT FOUND THEN RETURN NULL; END IF;
+  -- The adapter dispatches the stored turn only: an API synthesis turn, whatever the worker's request said.
+  IF NOT FOUND OR t.body->>'role' IS DISTINCT FROM 'synthesis' OR t.body#>>'{invocation,route}' IS DISTINCT FROM 'api' THEN RETURN NULL; END IF;
   SELECT * INTO a FROM v2.telegram_planning_attempts x WHERE (x.scope_id, x.attempt_id) = (s, t.attempt_id);
   SELECT r.bot_id INTO bot FROM v2.telegram_intake_routes r WHERE r.route_id = a.route_id;
   IF a.attempt_id IS NULL OR bot IS NULL OR a.environment_id::text IS DISTINCT FROM v2.setting('environment') THEN RETURN NULL; END IF;

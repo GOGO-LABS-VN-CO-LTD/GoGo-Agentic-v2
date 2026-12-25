@@ -209,6 +209,14 @@ export const integrationShards = [
     minimum: 9,
   },
   {
+    name: 'integration-cognee',
+    kind: 'temporal',
+    gate: temporalGate,
+    script: 'test:cognee:it',
+    title: 'PROBE F-05 Cognee stack boot',
+    minimum: 1,
+  },
+  {
     name: 'integration-launcher',
     kind: 'launcher',
     gate: 'Supervised read-only launcher integration',

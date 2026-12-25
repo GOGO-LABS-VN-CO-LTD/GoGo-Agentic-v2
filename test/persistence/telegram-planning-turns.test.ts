@@ -72,6 +72,31 @@ void test('#574 claimed reservation ceiling: the 0117 price rule equals the Type
   assert.equal(turn.invocation.requested.provider, 'openrouter');
 });
 
+// PGlite has one connection and cannot show the race; Linux PG-A run 51848615369 did (40P01 at
+// test/integration/telegram-planning-start.ts:126). Two Goals share the route window row, so the only lock on it is the
+// definer's conditional debit, taken after lock_budget(account, scope/goal): no share lock first, nothing to upgrade.
+void test('#574 claimed start lock order: no window row lock before lock_budget, the debit is the only window lock', () => {
+  const source = readFileSync(new URL('../../src/persistence/telegram-planning-start.ts', import.meta.url), 'utf8');
+  const from = source.indexOf('export async function startClaimedPlanningTurn');
+  const to = source.indexOf('SELECT v2.start_claimed_turn(', from);
+  assert.ok(from >= 0 && to > from);
+  const beforeStart = source.slice(from, to).split('\n').filter(line => !line.trim().startsWith('//')).join('\n');
+  assert.doesNotMatch(beforeStart, /lock_g2_window|reasoning_windows|FOR SHARE|FOR UPDATE/);
+  const sql = readFileSync(new URL('../../migrations/0117_telegram_planning_budget.sql', import.meta.url), 'utf8');
+  const body = (name: string) => {
+    const start = sql.indexOf(`CREATE FUNCTION v2.${name}(`);
+    assert.ok(start >= 0, name);
+    return sql.slice(start, sql.indexOf('END $$;', start)).split('\n').filter(line => !line.trim().startsWith('--')).join('\n');
+  };
+  const reserve = body('reserve_claimed_turn');
+  const locked = reserve.indexOf('PERFORM v2.lock_budget(');
+  const debit = reserve.indexOf('UPDATE v2.reasoning_windows');
+  assert.ok(locked > 0 && debit > locked);
+  assert.doesNotMatch(reserve.slice(0, locked), /reasoning_windows|lock_g2_window|FOR SHARE|FOR UPDATE/);
+  const start = body('start_claimed_turn');
+  assert.doesNotMatch(start.slice(0, start.indexOf('v2.reserve_claimed_turn(')), /reasoning_windows|lock_g2_window|FOR SHARE|FOR UPDATE/);
+});
+
 void test('claimed turn schema refuses rebinding, a synthesis request digest and evidence out of snapshot order', () => {
   const turn = buildClaimedTurn({ receipt, claims, facts, slot: 'synthesis', route: productionPlannerRoute });
   const refused = (value: unknown) => assert.equal(ClaimedTurnSchema.safeParse(value).success, false);

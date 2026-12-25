@@ -114,6 +114,41 @@ export async function telegramIntakeGoalBound(sql: Sql, environmentId: string, r
   return rows.length === 1;
 }
 
+// TGP-P1 (#574): the current binding of an intake Goal's Topic, read under the bot fence. Intake binds it without a
+// review; P2 attaches the review to the same binding row, so the Goal keeps its Topic across that rotation. Only the
+// intake binding family qualifies: any other binding on the bot keeps the whole lane off (telegram_intake_bot_bound).
+export async function telegramIntakeGoalBinding(sql: Sql, environmentId: string, route: TelegramIntakeRoute, topicId: string,
+  path: GoalPath) {
+  requireTransaction(sql);
+  const { rows } = await sql.query(`SELECT review_ref FROM v2.telegram_bindings
+    WHERE (environment_id,bot_id,chat_id,topic_id,scope_id,goal_id)=($1,$2,$3,$4,$5,$6) AND active
+      AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$' AND allowed_user_ids = ARRAY[$7]::text[]`,
+  [environmentId, route.botId, route.chatId, topicId, scopeKey(path.scope), path.goalId, route.ownerUserId]);
+  const row = z.object({ review_ref: z.string().nullable() }).optional().parse(rows.length === 1 ? rows[0] : undefined);
+  return row && { reviewRef: row.review_ref };
+}
+
+// TGP-P1 (#574): the update that claimed a Topic. A production lane leaves that exact update to intake, which
+// resumes its create, wake and ACK; every later update in a bound Topic belongs to the Goal.
+export async function telegramIntakeClaimUpdate(sql: Sql, environmentId: string, route: TelegramIntakeRoute, topicId: string) {
+  requireTransaction(sql);
+  const { rows } = await sql.query(`SELECT generation::text,update_id::text FROM v2.telegram_intake_topics
+    WHERE (environment_id,bot_id,chat_id,topic_id,route_id)=($1,$2,$3,$4,$5)`,
+  [environmentId, route.botId, route.chatId, topicId, route.routeId]);
+  const row = z.object({ generation: z.string(), update_id: z.string() }).optional().parse(rows[0]);
+  return row && { generation: row.generation, updateId: row.update_id };
+}
+
+// TGP-P1 (#574): Topics of this route whose claim names a Goal, in a stable order for the wake relay.
+// Refused claims never name a created Goal; the relay checks the binding before it wakes anything.
+export async function telegramIntakeGoalTopics(sql: Sql, environmentId: string, route: TelegramIntakeRoute, after: string, limit: number) {
+  requireTransaction(sql);
+  const { rows } = await sql.query(`SELECT topic_id FROM v2.telegram_intake_topics
+    WHERE environment_id=$1 AND route_id=$2 AND reply_state IN ('pending','sending','sent') AND topic_id > $3
+    ORDER BY topic_id LIMIT $4`, [environmentId, route.routeId, after, limit]);
+  return z.array(z.object({ topic_id: TelegramAddressSchema.shape.topicId })).parse(rows).map(row => row.topic_id);
+}
+
 // Runs in the Owner's create transaction. SQL resolves the claim, route and Owner identity; it returns no
 // grant unless all three name this session, Topic and Goal.
 export async function telegramIntakeCreateGrant(sql: Sql, path: GoalPath, address: TelegramAddress, policyId: string) {

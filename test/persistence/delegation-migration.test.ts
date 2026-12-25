@@ -80,10 +80,11 @@ const functionBody = (sql: string, fn: string) => {
   return { header: sql.slice(start, open), body: sql.slice(open + 2, sql.indexOf('$$', open + 2)) };
 };
 
-void test('#246/B3 migration 0108 is the pinned registry head and leaves stock grant and Owner verification functions alone', async () => {
+void test('#246/B3 migration 0108 is pinned in the registry and leaves stock grant and Owner verification functions alone', async () => {
   const sql = code(await read('migrations/' + b3));
-  assert.equal(migrationRegistry.migrations.at(-1), b3);
-  assert.ok(migrationRegistry.cuts.at(-1)?.manifest.has(b3));
+  // Later migrations (0110) append after it; 0108 keeps its own pinned cut.
+  assert.ok(migrationRegistry.migrations.includes(b3));
+  assert.ok(migrationRegistry.cuts.some(cut => cut.names.at(-1) === b3 && cut.manifest.has(b3)));
   assert.doesNotMatch(sql, /FUNCTION v2\.(?:live_grant|control_grant|policy_caller_grants|g5_verifier_grant_live|issue_root_grant|record_g5_verification|delegate_grant|issue_delegated_leaves|delegated_usage_check|reserve_delegation)\(/u);
   assert.doesNotMatch(sql, /BYPASSRLS|CREATE ROLE|ALTER ROLE/u);
   assert.doesNotMatch(sql, /CREATE TRIGGER [a-z_]+ [A-Z ]+ ON v2\.(?:scheduler_claims|leases)\b/u);

@@ -29,9 +29,10 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await provision(admin, async sql => {
     await sql.query('INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
       [fixtureDeployment.environmentId, key.signerKeyId, key.publicKey.export({ format: 'der', type: 'spki' })]);
-    for (const [service, privileges] of [['planning-worker', ['command']], ['origin-reader', ['goal_read']]] as const) {
+    for (const [service, privileges, purposes] of [['planning-worker', ['command'], ['command', 'planning']],
+      ['origin-reader', ['goal_read'], ['command']]] as const) {
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
-        VALUES ($1,$2,$2,'service',$3,ARRAY['command'],$4)`, [scope, service, owner.scopeEpoch, privileges]);
+        VALUES ($1,$2,$2,'service',$3,$5,$4)`, [scope, service, owner.scopeEpoch, privileges, purposes]);
       await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
         VALUES ('worker',$1,$2,$3,$2,$4,true)`, [sha256(service), service, scope, owner.scopeEpoch]);
     }
@@ -39,7 +40,8 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   const binding = { environmentId: fixtureDeployment.environmentId, scope: gogo, route, planner: modelIdentity(productionPlannerRoute),
     critic: modelIdentity(productionCriticRoute), now: new Date() };
   const claims = planningTestClaims({ environmentId: fixtureDeployment.environmentId, scope: gogo, route, signerKeyId: key.signerKeyId,
-    worker: { actorId: 'planning-worker', principalId: 'planning-worker' } });
+    worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
+    policyVersion: fixtureDeployment.rolePolicy.policyId });
   const edit = (change: (draft: TelegramPlanningClaims) => void, signer = key.privateKey) => {
     const draft = structuredClone(claims);
     change(draft);
@@ -52,6 +54,13 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
     { message: 'planning_manifest_signature' });
   await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => { draft.scope = { ...workspace, productId: 'other' }; }), binding),
     { message: 'planning_manifest_binding' });
+  // A grantor other than the route's bound Owner, or a worker without the planning purpose, installs nothing.
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => {
+    draft.publishGrantPolicy.grantor = { actorId: 'origin-reader', principalId: 'origin-reader' }; }), binding),
+  { message: 'planning_manifest_subjects' });
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => {
+    draft.worker = { actorId: 'origin-reader', principalId: 'origin-reader' }; }), binding),
+  { message: 'planning_manifest_subjects' });
   await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; }), binding);
   const pinned = await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding);
   await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding);
@@ -102,5 +111,6 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await provision(admin, sql => sql.query(`UPDATE v2.memberships SET epoch=epoch+1 WHERE scope_id=$1 AND principal_id='origin-reader'`,
     [scope]).then(() => undefined));
   assert.notEqual(await readerBroker.transactions.run(reader, command, origins).catch(() => 'denied'), 1);
-  return { pinned: pinned.digest };
+  return { pinned: pinned.digest, workerBroker, worker, readerBroker, reader, binding,
+    install: (revision: number) => installTelegramPlanningManifest(admin, edit(draft => { draft.revision = revision; }), binding) };
 }

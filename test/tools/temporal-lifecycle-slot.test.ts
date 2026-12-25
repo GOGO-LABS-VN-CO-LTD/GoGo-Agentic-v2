@@ -141,7 +141,7 @@ void test('#405 Temporal lifecycle and pilot keep their case registrations and p
   for (const script of [manifest.scripts.test, manifest.scripts['test:temporal:it']]) {
     assert.deepEqual(testFiles(script).filter(file => files.includes(file)), files);
   }
-  for (const [slot, minimum] of [['integration-temporal-lifecycle', 39], [dispatchPlannerSlot, 17], [transitionCloseSlot, 13], [critiqueASlot, 12], [critiqueBSlot, 13]] as const) {
+  for (const [slot, minimum] of [['integration-temporal-lifecycle', 40], [dispatchPlannerSlot, 17], [transitionCloseSlot, 13], [critiqueASlot, 12], [critiqueBSlot, 13]] as const) {
     const shard = integrationShards.find(entry => entry.name === slot);
     const gate = policy.roster.find(entry => entry.slot === slot);
     assert.ok(shard?.kind === 'temporal' && gate?.kind === 'tap');

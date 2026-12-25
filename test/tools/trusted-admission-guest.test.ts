@@ -809,7 +809,7 @@ void test('#405 pilot diagnostics are bound to the pilot slot', t => {
   }
 });
 
-void test('#405 guestResult requires all 39 lifecycle direct cases', () => {
+void test('#405 guestResult requires all 40 lifecycle direct cases', () => {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('../../' + policyPath, import.meta.url), 'utf8')));
   const lifecycle = policy.roster.find(gate => gate.slot === lifecycleSlot);
   assert.ok(lifecycle?.kind === 'tap');
@@ -819,8 +819,8 @@ void test('#405 guestResult requires all 39 lifecycle direct cases', () => {
     `# Subtest: ${lifecycle.title}`, ...Array.from({ length: count }, (_, i) => `    ok ${i + 1} - case ${i + 1}`),
     `    1..${count}`, `ok 1 - ${lifecycle.title}`, `# tests ${count}`, '# fail 0', '# skipped 0', '# todo 0', '',
   ].join('\n');
-  assert.equal(guestResult(head, lifecycle, status, lifecycleTap(39)).kind, 'tap');
-  assert.throws(() => guestResult(head, lifecycle, status, lifecycleTap(38)), /Suite observation/);
+  assert.equal(guestResult(head, lifecycle, status, lifecycleTap(40)).kind, 'tap');
+  assert.throws(() => guestResult(head, lifecycle, status, lifecycleTap(39)), /Suite observation/);
 });
 
 void test('#344 uses nested child evidence and scopes repeated ordinals to their parents', t => {

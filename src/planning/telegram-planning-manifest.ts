@@ -54,6 +54,14 @@ export const TelegramPlanningClaimsSchema = z.strictObject({
   rollback: text.max(500),
   approvalCapabilityId: id,
   grantPolicyRef: id,
+  // The Owner's standing order for the one `plan.publish` grant PostgreSQL mints at the planning claim (0114). The
+  // grantee is `worker`; the TTL is the Owner's, at most the release ceiling.
+  publishGrantPolicy: z.strictObject({
+    grantor: SubjectSchema, policyVersion: id,
+    maxTtlSeconds: z.int().positive().max(3600),
+    operation: z.literal('plan.publish'), resourceKind: z.literal('plan'), purpose: z.literal('planning'),
+    delegationAllowed: z.literal(false), exportAllowed: z.literal(false),
+  }),
   budget: z.strictObject({ windowId: id, billingAccountId: id, costCenterId: id, capMicros: z.int().positive().max(100_000_000) }),
   models: z.strictObject({ planner: model, critic: model }),
   critique: z.strictObject({ profile: Profile }),
@@ -68,7 +76,10 @@ export const SignedTelegramPlanningManifestSchema = z.strictObject({
 });
 export type SignedTelegramPlanningManifest = z.infer<typeof SignedTelegramPlanningManifestSchema>;
 
-export const telegramPlanningManifestCodes = ['planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
+// The release ceiling of the publish grant's lifetime; the Owner signs a TTL at or below it.
+export const publishGrantTtlCeilingSeconds = 3600;
+
+export const telegramPlanningManifestCodes = ['planning_manifest_subjects', 'planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
   'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope'] as const;
 export type TelegramPlanningManifestCode = (typeof telegramPlanningManifestCodes)[number];
 const refuse = (code: TelegramPlanningManifestCode): never => { throw new Error(code); };

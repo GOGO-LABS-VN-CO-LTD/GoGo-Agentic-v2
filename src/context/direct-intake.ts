@@ -14,7 +14,7 @@ import { EvidenceFailure } from './collection.ts';
 // TGP-P1b (#574): the trusted provisioner of a Telegram request's direct evidence. It runs after the Goal's create
 // committed, in ONE v2_provision transaction: source -> document -> source and document ACL per commissioned reader ->
 // artifact -> artifact_documents -> goal_evidence_bindings (`input`) -> goal_evidence_origins (`direct`, through the
-// narrow 0101 function). Only after it commits does the caller clear the Goal's intake digest.
+// narrow 0109 function). Only after it commits does the caller clear the Goal's intake digest.
 //
 // Replay with the same data converges and grants nothing: ACL rows are written only by the transaction that created
 // the source and document, at ACL revision 1. A revoke bumps the revision, so a later replay can never re-grant.

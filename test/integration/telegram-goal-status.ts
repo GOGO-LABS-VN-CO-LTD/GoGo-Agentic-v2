@@ -246,12 +246,14 @@ export async function telegramGoalStatusCases(t: TestContext, { admin, app, jour
   });
 
   await t.test('#353 the host pilot shows the confirmed PR from its publish ledger', async subtest => {
-    // A commissioned pilot Owner holds command and goal_read (tools/g5-pilot-telegram-binding.ts): the host poll
-    // relays queued review cards through the command fence after the reply.
-    const privileges = (value: string[]) => withConnection(admin, sql => sql.query(
-      'UPDATE v2.memberships SET privileges=$3 WHERE scope_id=$1 AND principal_id=$2', [scopeKey(gogo), owner.principalId, value]));
-    await privileges(['goal_read', 'command']);
-    subtest.after(() => privileges(['goal_read']));
+    // The host pilot is commissioned only for an Owner with purposes command + owner-review and privileges
+    // command + goal_read (tools/g5-pilot-telegram-binding.ts): after the reply its poll relays queued review cards,
+    // whose fence and Goal-owner read run under that command membership.
+    const membership = (purposes: string[], privileges: string[]) => withConnection(admin, sql => sql.query(
+      'UPDATE v2.memberships SET purposes=$3::v2.id[],privileges=$4 WHERE scope_id=$1 AND principal_id=$2',
+      [scopeKey(gogo), owner.principalId, purposes, privileges]));
+    await membership(['command', 'owner-review'], ['command', 'goal_read']);
+    subtest.after(() => membership(['owner-review'], ['goal_read']));
     // Seeded here so a fixture error fails this case only.
     await seedPublication(admin, target, plan.path.planId);
     writeLedger(publicationLedgerPath);

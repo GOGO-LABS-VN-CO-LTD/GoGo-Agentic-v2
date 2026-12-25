@@ -23,11 +23,17 @@ const BindingKeySchema = z.object({
 });
 const routeKey = (scope: unknown, brainScope: unknown, brain: string) => canonicalDigest([scope, brainScope, brain]);
 
+// #576 B1: one event per provider result that reached the use checks. `used` means the result passed the
+// reauthorization right before use and is returned to the caller; `discarded` means a check refused it and nothing
+// of it left the gateway. Counts only: no payload, query or candidate is passed.
+export type UseObserver = (event: Readonly<{ outcome: 'used' | 'discarded'; candidates: number }>) => void;
+
 export type RouteConfig = {
   binding: unknown;
   adapter: BrainAdapter;
   maxResults?: number;
   observeRerank?: RerankObserver;
+  observeUse?: UseObserver;
   replayCache?: true;
 };
 type Inspect = ReturnType<typeof createCallRegistry>['inspect'];
@@ -58,7 +64,7 @@ export function createActivityBrainCalls(authority: ActivityBrainAuthority, now 
 
 class BrainGateway implements BrainReadPort {
   #routes = new Map<string, { binding: Binding; adapter: BrainAdapter; manifestDigest: string; routeDigest: string; maxResults: number;
-    observeRerank: RerankObserver | undefined; replayCache: boolean }>();
+    observeRerank: RerankObserver | undefined; observeUse: UseObserver | undefined; replayCache: boolean }>();
   #inspect: Inspect;
 
   #searchAuthorizations: Authorizations;
@@ -80,6 +86,7 @@ class BrainGateway implements BrainReadPort {
       const parsed = BindingSchema.safeParse(route.binding);
       if (parsed.success) this.#routes.set(key, {
         binding: parsed.data, adapter: route.adapter, maxResults: route.maxResults ?? 64, observeRerank: route.observeRerank,
+        observeUse: route.observeUse,
         routeDigest: canonicalDigest(parsed.data), manifestDigest: canonicalDigest(parsed.data.manifest),
         replayCache: route.replayCache === true,
       });
@@ -171,9 +178,13 @@ class BrainGateway implements BrainReadPort {
       }) : undefined;
 
       const complete = async (candidates: readonly RetrievalCandidate[]): Promise<Completion> => {
+        const discard = (kind: Failure): Completion => {
+          route.observeUse?.({ outcome: 'discarded', candidates: candidates.length });
+          return { kind };
+        };
         const current = await bound.reauthorize(signal);
         checkTime();
-        if (!current) return { kind: 'denied' };
+        if (!current) return discard('denied');
         const registered = new Map(current.sources.map(source => [source.locatorDigest, source]));
         const verified: { locatorDigest: string; value: CitedHit | CitedMemory }[] = [];
         const reasons: Failure[] = [];
@@ -189,9 +200,10 @@ class BrainGateway implements BrainReadPort {
           if (result.kind === 'ok') verified.push({ locatorDigest: candidate.locatorDigest, value: result.value });
           else reasons.push(result.kind);
         }
+        // Reauthorize immediately before use: a revoke that landed after the provider answered discards the result.
         const final = await bound.reauthorize(signal);
         checkTime();
-        if (!final) return { kind: 'denied' };
+        if (!final) return discard('denied');
         for (let index = verified.length - 1; index >= 0; index--) {
           const hit = verified[index]?.value;
           if (hit && Date.parse(hit.freshUntil) <= this.now()) {
@@ -201,9 +213,10 @@ class BrainGateway implements BrainReadPort {
         }
         if (!verified.length && reasons.length) {
           const outcome = reasons.every(reason => reason === reasons[0]) ? reasons[0] : 'unverified';
-          return { kind: outcome ?? 'unverified' };
+          return discard(outcome ?? 'unverified');
         }
         const value = operation === 'retrieve' ? rerankAuthorized(verified, route.observeRerank) : verified.map(hit => hit.value);
+        route.observeUse?.({ outcome: 'used', candidates: verified.length });
         return { kind: 'ok', value, reasons };
       };
 

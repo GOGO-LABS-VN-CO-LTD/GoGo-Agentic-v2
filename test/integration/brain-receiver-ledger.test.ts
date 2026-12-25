@@ -105,7 +105,7 @@ void test('Brain receiver ledger (migration 0111)', {
   await t.test('B1 0111 service logins cannot write the ledger or call the other side', async () => {
     await withConnection(receiver, async sql => {
       await assert.rejects(sql.query('SELECT reservation_id FROM v2.brain_receiver_reservations'), { code: '42501' });
-      await assert.rejects(sql.query('SELECT * FROM v2.spend_brain_admission(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)'),
+      await assert.rejects(sql.query('SELECT * FROM v2.spend_brain_admission(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)'),
         { code: '42501' });
       // Not provisioned in v2.brain_read_service_logins: the definer refuses before any lock or write.
       const { rows } = await sql.query(`SELECT * FROM v2.reserve_brain_receiver(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,

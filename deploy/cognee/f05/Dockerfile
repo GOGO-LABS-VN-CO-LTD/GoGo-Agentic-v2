@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1.7
+# #576 B1 F-05: derived Cognee image with the admission gate, the C/E hooks and the recorder, plus the collector.
+# Build context: deploy/cognee/f05. Every RUN that checks something fails the build on mismatch; the CI build is
+# where the entry map is proved against the pinned image (it was mapped from the 1.6.10 sdist, not from a pull).
+#   docker build --target gate      -t gogo-f05-gate      deploy/cognee/f05
+#   docker build --target collector -t gogo-f05-collector deploy/cognee/f05
+
+FROM cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906 AS gate
+USER root
+COPY --chown=root:root --chmod=0444 entrypoints.json retrieval.patch token-vectors.json /opt/gogo-f05/
+COPY --chown=root:root --chmod=0444 verify_entrypoints.py verify_token_test.py /opt/gogo-f05/
+# 1. The image holds exactly the mapped upstream sources, at the mapped lines (and identical mirror copies, if any).
+RUN python -I -B /opt/gogo-f05/verify_entrypoints.py pristine /opt/gogo-f05/entrypoints.json /app
+# 2. Apply the hooks with no fuzz, in the import root and in any mirror copy, so no unpatched fallback remains.
+RUN set -eu; \
+    cd /app && git apply --verbose -p1 /opt/gogo-f05/retrieval.patch; \
+    mirror=/app/.venv/lib/python3.12/site-packages; \
+    present=0; for f in cognee/modules/search/methods/search.py cognee/modules/search/methods/get_retriever_output.py \
+      cognee_db_workers/harness.py; do if [ -e "$mirror/$f" ]; then present=$((present + 1)); fi; done; \
+    if [ "$present" -eq 3 ]; then cd "$mirror" && git apply --verbose -p1 /opt/gogo-f05/retrieval.patch; \
+    elif [ "$present" -ne 0 ]; then echo "F05: partial mirror copy" >&2; exit 1; fi
+COPY --chown=root:root --chmod=0444 gate.py recorder.py verify_token.py /app/gogo_f05/
+RUN set -eu; : > /app/gogo_f05/__init__.py; chmod 0444 /app/gogo_f05/__init__.py; \
+    python -I -B /opt/gogo-f05/verify_entrypoints.py patched /opt/gogo-f05/entrypoints.json /app; \
+    python -B /opt/gogo-f05/verify_entrypoints.py imports /opt/gogo-f05/entrypoints.json; \
+    cp /opt/gogo-f05/token-vectors.json /opt/gogo-f05/verify_token_test.py /app/gogo_f05/; \
+    python -I -B /app/gogo_f05/verify_token_test.py; \
+    rm /app/gogo_f05/token-vectors.json /app/gogo_f05/verify_token_test.py; \
+    python -B -c "import gogo_f05.gate, gogo_f05.recorder, cognee.modules.search.methods.search"
+USER cognee
+ENV PYTHONDONTWRITEBYTECODE=1
+# The gate is the only server. The upstream HTTP healthcheck has no plain-HTTP listener to reach any more.
+HEALTHCHECK NONE
+ENTRYPOINT ["python", "-c", "import sys; from gogo_f05.gate import main; sys.exit(main())"]
+
+# Collector: separate image, separate UID (2000), group 1000 only to let the Cognee UID connect to its socket.
+FROM python:3.12-slim-bookworm@sha256:782412e85d0f0984994c290652577d4018aff08145c85b262bb63dc0c7522254 AS collector
+RUN set -eu; groupadd --system --gid 1000 cognee; groupadd --system --gid 2000 f05; \
+    useradd --system --uid 2000 --gid f05 --groups cognee --no-create-home --shell /usr/sbin/nologin f05; \
+    install -d -o 2000 -g 1000 -m 0750 /run/f05; install -d -o 2000 -g 2000 -m 0750 /var/log/f05
+COPY --chown=root:root --chmod=0444 collector.py /opt/gogo-f05/collector.py
+USER 2000:1000
+ENV PYTHONDONTWRITEBYTECODE=1
+ENTRYPOINT ["python", "-I", "/opt/gogo-f05/collector.py"]

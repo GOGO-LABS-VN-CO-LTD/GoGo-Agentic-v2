@@ -13,12 +13,13 @@ import { sha256 } from '../contracts/digests.ts';
 import { id } from '../contracts/scope.ts';
 import { pinnedCa, pinnedPeerUri, readFrame } from './broker-ipc-wire.ts';
 import type { CaPin, TlsCredentials } from './broker-ipc-wire.ts';
-import { ingressResponseCap } from './ingress-ipc-wire.ts';
 import { BrainIssuanceFailure, filterIssuanceFailure } from './issuance-outcome.ts';
-import type { ReceiverAuthority } from './receiver-authority.ts';
+import type { ReceiverAuthority, Reservation } from './receiver-authority.ts';
 import { jtiDigest, mintAdmissionToken, newJti } from './receiver-token.ts';
 import type { AdmissionIssuer } from './receiver-token.ts';
-import { decodeReceiverFrame, encodeReceiverReply, parseSearchBody, receiverFrameCap, receiverFrameFixedBytes } from './receiver-wire.ts';
+import { decodeReceiverFrame, encodeReceiverReply, parseSearchBody, receiverFrameCap, receiverFrameFixedBytes,
+  sealedPayloadCap, sealResult } from './receiver-wire.ts';
+import type { ExecutionReceipt, ReceiverFrame, SearchBody } from './receiver-wire.ts';
 
 export const admissionHeader = 'x-gogo-brain-admission';
 const frameTimeoutMs = 5_000;
@@ -72,7 +73,7 @@ function forward(backend: Backend, client: TlsCredentials, bearer: string, token
       response.on('data', (chunk: Buffer) => {
         chunks.push(chunk);
         size += chunk.length;
-        if (size > ingressResponseCap) {
+        if (size > sealedPayloadCap) {
           response.destroy();
           reject(new BrainIssuanceFailure('unavailable'));
         }
@@ -87,6 +88,23 @@ function forward(backend: Backend, client: TlsCredentials, bearer: string, token
     req.once('error', reject);
     req.end(body);
   });
+}
+
+// The result is released only with an E receipt read back from the authority: admitted spend, timely execution, and
+// the same dispatch, reservation, request bytes, mode and result bytes. Anything else discards the result unread.
+async function executionReceipt(authority: ReceiverAuthority, frame: ReceiverFrame, search: SearchBody,
+  reservation: Reservation, result: Uint8Array, signal: AbortSignal): Promise<ExecutionReceipt> {
+  const row = await authority.ledger(frame.dispatchId, signal);
+  if (row?.executionOutcome === 'late') throw new BrainIssuanceFailure('timeout');
+  if (!row || row.reservationId !== reservation.reservationId || row.spendOutcome !== 'admitted'
+    || row.executionOutcome !== 'timely' || row.requestDigest !== sha256(frame.body) || row.resultDigest !== sha256(result)
+    || row.deadline !== reservation.deadline || row.searchMode !== search.searchType || row.spendSequence === null
+    || row.executedUpper === null || !(row.executedUpper < row.deadline)) throw new BrainIssuanceFailure('unavailable');
+  return {
+    version: 1, dispatchId: frame.dispatchId, reservationId: row.reservationId, spendSequence: row.spendSequence,
+    requestDigest: row.requestDigest, resultDigest: row.resultDigest, outcome: 'timely', searchMode: row.searchMode,
+    executedUpper: row.executedUpper, deadline: row.deadline,
+  };
 }
 
 export async function listenBrainReceiver(config: {
@@ -135,6 +153,7 @@ export async function listenBrainReceiver(config: {
     const raw = await readFrame(socket, call, receiverFrameFixedBytes, receiverFrameCap).finally(() => clearTimeout(timer));
     let reply: Buffer;
     let payload: Buffer | undefined;
+    let sealed: Buffer | undefined;
     try {
       const frame = decodeReceiverFrame(raw);
       const search = parseSearchBody(frame.body);
@@ -165,13 +184,20 @@ export async function listenBrainReceiver(config: {
         throw new BrainIssuanceFailure('unavailable');
       }
       payload = result.payload;
-      reply = encodeReceiverReply('ok', result.status, payload);
+      if (result.status < 200 || result.status > 299) {
+        // A non-success status carries no result: the error body is never relayed.
+        reply = encodeReceiverReply('ok', result.status);
+      } else {
+        sealed = sealResult(await executionReceipt(authority, frame, search, reservation, payload, signal), payload);
+        reply = encodeReceiverReply('ok', result.status, sealed);
+      }
     } catch (error) {
       signal.throwIfAborted();
       reply = encodeReceiverReply(filterIssuanceFailure(error).kind);
     } finally {
       raw.fill(0);
       payload?.fill(0);
+      sealed?.fill(0);
     }
     const wipe = () => reply.fill(0);
     socket.once('close', wipe);

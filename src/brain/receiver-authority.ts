@@ -23,6 +23,15 @@ export type ReceiverAuthority = Readonly<{
   reserve(input: ReserveInput, signal: AbortSignal): Promise<Reservation | undefined>;
   // Sampled in a later transaction than R: the sample is an upper bound of the commit in authority time.
   mintWindow(reservationId: string, jtiDigest: string, signal: AbortSignal): Promise<{ timely: boolean; upper: number } | undefined>;
+  // Read-only reconciliation of one dispatch. Never re-mints, re-spends or re-runs anything.
+  ledger(dispatchId: string, signal: AbortSignal): Promise<LedgerRow | undefined>;
+}>;
+
+export type LedgerRow = Readonly<{
+  reservationId: string; spendOutcome: 'unknown' | 'admitted' | 'late' | null;
+  executionOutcome: 'checked' | 'timely' | 'late' | null; requestDigest: string; resultDigest: string | null;
+  deadline: number; tokenExpiresAt: number; spendSequence: number | null; searchMode: 'CHUNKS' | 'CHUNKS_LEXICAL' | null;
+  backendOperation: string | null; executedUpper: number | null;
 }>;
 
 const counter = z.coerce.number().pipe(z.int().min(0).max(Number.MAX_SAFE_INTEGER));
@@ -34,6 +43,13 @@ const Row = z.object({
   search_mode_bound: z.enum(['CHUNKS', 'CHUNKS_LEXICAL']), top_k_bound: z.int(), endpoint_id: id,
 });
 const Window = z.object({ timely: z.boolean(), upper: z.date() });
+const Ledger = z.object({
+  reservation_id: z.uuid(), reserved: z.literal(true), spend_outcome: z.enum(['unknown', 'admitted', 'late']).nullable(),
+  execution_outcome: z.enum(['checked', 'timely', 'late']).nullable(), result_digest: digest.nullable(),
+  request_digest: digest, deadline: z.date(), token_expires_at: z.date(), spend_sequence: counter.nullable(),
+  search_mode: z.enum(['CHUNKS', 'CHUNKS_LEXICAL']).nullable(), backend_operation: z.string().nullable(),
+  executed_upper: z.date().nullable(),
+});
 
 export function createReceiverAuthority(config: { pool: ConnectionPool; denials: DenialAuthority; inventoryDigest: string }): ReceiverAuthority {
   const inventory = digest.parse(config.inventoryDigest);
@@ -77,6 +93,24 @@ export function createReceiverAuthority(config: { pool: ConnectionPool; denials:
         if (rows.length !== 1) return undefined;
         const row = Window.parse(rows[0]);
         return { timely: row.timely, upper: row.upper.getTime() };
+      } catch (error) {
+        throw error instanceof BrainIssuanceFailure ? error : new BrainIssuanceFailure('unavailable');
+      }
+    },
+    async ledger(dispatchId: string, signal: AbortSignal) {
+      try {
+        const rows = await withConnection(config.pool, client => transaction(client, async sql => {
+          await sql.query('SET LOCAL ROLE v2_brain_receiver');
+          return (await sql.query('SELECT * FROM v2.read_brain_dispatch_ledger($1)', [id.parse(dispatchId)])).rows;
+        }), signal);
+        if (rows.length !== 1) return undefined;
+        const row = Ledger.parse(rows[0]);
+        return Object.freeze({
+          reservationId: row.reservation_id, spendOutcome: row.spend_outcome, executionOutcome: row.execution_outcome,
+          requestDigest: row.request_digest, resultDigest: row.result_digest, deadline: row.deadline.getTime(),
+          tokenExpiresAt: row.token_expires_at.getTime(), spendSequence: row.spend_sequence, searchMode: row.search_mode,
+          backendOperation: row.backend_operation, executedUpper: row.executed_upper?.getTime() ?? null,
+        });
       } catch (error) {
         throw error instanceof BrainIssuanceFailure ? error : new BrainIssuanceFailure('unavailable');
       }

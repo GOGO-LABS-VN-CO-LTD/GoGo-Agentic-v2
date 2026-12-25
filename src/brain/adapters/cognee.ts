@@ -10,6 +10,7 @@ import type { BrainAdapter } from '../adapter.ts';
 import { MemoryKey } from '../call.ts';
 import type { createActivityBrainCalls } from '../gateway.ts';
 import { CapabilityManifestSchema, EvidenceQuerySchema } from '../port.ts';
+import { openSealedResult, sealedResultCap, searchBodyBytes } from '../receiver-wire.ts';
 import type { CapabilityManifest, Failure } from '../port.ts';
 
 const Mode = z.enum(['CHUNKS', 'CHUNKS_LEXICAL']);
@@ -154,7 +155,7 @@ function discover(spec: unknown, allow: readonly z.infer<typeof Mode>[]) {
 
 class ResponseLimit extends Error {}
 
-async function readJson(response: Response, maximum: number, signal: AbortSignal): Promise<JsonBody> {
+async function readBytes(response: Response, maximum: number, signal: AbortSignal): Promise<Buffer> {
   const reader = response.body?.getReader();
   if (!reader) throw new SyntaxError();
   const bytes = [];
@@ -168,15 +169,41 @@ async function readJson(response: Response, maximum: number, signal: AbortSignal
       if (size > maximum) throw new ResponseLimit();
       bytes.push(part.value);
     }
-    const body = Buffer.concat(bytes, size);
-    try {
-      const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
-      return { value, body };
-    } catch {
-      throw new SyntaxError();
-    }
+    return Buffer.concat(bytes, size);
   } finally {
     void reader.cancel().catch(() => undefined);
+  }
+}
+
+function parseJson(body: Buffer): JsonBody {
+  try {
+    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+    return { value, body };
+  } catch {
+    throw new SyntaxError();
+  }
+}
+
+async function readJson(response: Response, maximum: number, signal: AbortSignal): Promise<JsonBody> {
+  return parseJson(await readBytes(response, maximum, signal));
+}
+
+type SealedSearch = Readonly<{ body: Buffer; mode: string; deadline: number; maxResponseBytes: number }>;
+// #576 B1: a result from the receiver path is sealed with the E receipt. Nothing of it is parsed, cached or used
+// unless the receipt binds a timely E to the request bytes this adapter sent, the result bytes it received, the
+// mode and a deadline no later than the caller's. A missing or inconsistent receipt discards the result.
+async function readSealed(response: Response, sealed: SealedSearch, signal: AbortSignal): Promise<JsonBody | Failure> {
+  const bytes = await readBytes(response, sealedResultCap, signal);
+  try {
+    const { receipt, result } = openSealedResult(bytes);
+    if (receipt.requestDigest !== sha256(sealed.body) || receipt.searchMode !== sealed.mode
+      || receipt.resultDigest !== sha256(result)) return 'unavailable';
+    if (receipt.deadline > sealed.deadline || !(receipt.executedUpper < receipt.deadline)) return 'timeout';
+    if (result.byteLength > sealed.maxResponseBytes) return 'invalid';
+    // The result is a view of `bytes`, which is wiped below: parse an owned copy.
+    return parseJson(Buffer.from(result));
+  } finally {
+    bytes.fill(0);
   }
 }
 
@@ -264,9 +291,14 @@ function buildSearch(config: z.infer<typeof Config>, manifest: CapabilityManifes
       const bearer = 'Bearer ' + credential.secret;
       const body = { datasetIds: [config.datasetId] as [string], searchType: mode, query: text, topK: limit };
       let response: Response;
+      let sealed: SealedSearch | undefined;
       if (material) {
         try {
           if (!ingress) return fail('denied');
+          const searchType = Mode.safeParse(mode).data;
+          if (!searchType) return fail('unsupported');
+          sealed = { mode, deadline: request.deadline, maxResponseBytes: request.maxResponseBytes,
+            body: searchBodyBytes({ datasetIds: body.datasetIds, searchType, queryText: text, topK: limit }) };
           response = await ingress.search({
             origin: new URL(config.endpoint).origin, method: 'POST', path: '/api/v1/search', deadline: request.deadline,
             correlationId: material.correlationId, invocationDigest: material.invocationDigest,
@@ -287,7 +319,9 @@ function buildSearch(config: z.infer<typeof Config>, manifest: CapabilityManifes
         void response.body?.cancel().catch(() => undefined);
         return fail(httpFailure(response.status));
       }
-      const raw = await readJson(response, request.maxResponseBytes, signal);
+      const read = sealed ? await readSealed(response, sealed, signal) : await readJson(response, request.maxResponseBytes, signal);
+      if (typeof read === 'string') return fail(read);
+      const raw = read;
       signal.throwIfAborted();
       const modeSchema = Mode.safeParse(mode).data;
       if (!modeSchema) return fail('unsupported');

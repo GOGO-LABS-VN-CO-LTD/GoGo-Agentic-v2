@@ -1,0 +1,116 @@
+# #576 B1 F-05 qualification stack, driven only by run-oracle.sh. Cognee limits follow deploy/cognee/compose.yml.
+# F05_RUN_DIR holds the per-run PKI, admission public key, gate DSN, collector log and front log; it is created
+# fresh per run and never committed. Secrets enter only as read-only files.
+name: gogo-f05
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.1-pg17@sha256:3e8b3adfd27b5707128f60956f62a793c3c9326ea8cfaf0eab7adccb5d700b21
+    command: ["postgres", "-c", "max_prepared_transactions=8"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/f05-secrets/pg-admin-password
+      POSTGRES_DB: test
+    volumes:
+      - ${F05_RUN_DIR:?}/secrets/pg-admin-password:/run/f05-secrets/pg-admin-password:ro
+    ports: ["127.0.0.1:${F05_PG_PORT:?}:5432"]
+    networks: [f05-core, f05-edge]
+    restart: "no"
+
+  collector:
+    build: { context: ., target: collector }
+    image: gogo-f05-collector:${F05_RUN_ID:?}
+    command: ["serve", "--socket", "/run/f05/recorder.sock", "--log", "/var/log/f05/events-${F05_RUN_ID:?}.jsonl",
+      "--run", "${F05_RUN_ID:?}"]
+    volumes:
+      - recorder:/run/f05
+      - ${F05_RUN_DIR:?}/collector:/var/log/f05
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  cognee-gate:
+    build: { context: ., target: gate }
+    image: gogo-f05-gate:${F05_RUN_ID:?}
+    depends_on: [collector, postgres]
+    environment:
+      ENV: production
+      DEBUG: "false"
+      ENABLE_BACKEND_ACCESS_CONTROL: "true"
+      REQUIRE_AUTHENTICATION: "true"
+      HASH_API_KEY: "true"
+      TELEMETRY_DISABLED: "1"
+      CORS_ALLOWED_ORIGINS: ""
+      ALLOW_CYPHER_QUERY: "false"
+      ALLOW_DATABASE_INGESTION: "false"
+      ACCEPT_LOCAL_FILE_PATH: "false"
+      GRAPH_EXTRACTOR: gliner_demo
+      AUTO_FEEDBACK: "false"
+      COGNEE_LOG_FILE: "false"
+      HF_HOME: /models
+      HF_HUB_OFFLINE: "1"
+      FASTEMBED_CACHE_PATH: /models/hub
+      DATASET_QUEUE_MAX_CONCURRENT: "1"
+      DATABASE_MAX_LRU_CACHE_SIZE: "8"
+      GLINER_INFERENCE_THREADS: "2"
+      EMBEDDING_BATCH_SIZE: "8"
+      FASTAPI_USERS_JWT_SECRET: ${BRAIN_JWT_SECRET:?}
+      F05_RECORDER_SOCKET: /run/f05/recorder.sock
+      F05_ENTRYPOINTS: /opt/gogo-f05/entrypoints.json
+      F05_GATE_HOST: 0.0.0.0
+      F05_GATE_PORT: "8443"
+      F05_GATE_CERT: /run/f05-pki/gate.crt
+      F05_GATE_KEY: /run/f05-pki/gate.key
+      F05_RECEIVER_CA: /run/f05-pki/receiver-ca.crt
+      F05_ADMIN_HOST: 0.0.0.0
+      F05_ADMIN_PORT: "9443"
+      F05_ADMIN_CERT: /run/f05-pki/gate.crt
+      F05_ADMIN_KEY: /run/f05-pki/gate.key
+      F05_ADMIN_CA: /run/f05-pki/admin-ca.crt
+      F05_ADMISSION_ISSUER: ${F05_ADMISSION_ISSUER:?}
+      F05_ADMISSION_KID: ${F05_ADMISSION_KID:?}
+      F05_ADMISSION_AUDIENCE: ${F05_ADMISSION_AUDIENCE:?}
+      F05_ADMISSION_PUBLIC_KEY: /run/f05-pki/admission.pub
+      F05_PG_DSN_FILE: /run/f05-secrets/gate-dsn
+    volumes:
+      - data:/cognee-storage
+      - models:/models:ro
+      - recorder:/run/f05
+      - ${F05_RUN_DIR:?}/pki:/run/f05-pki:ro
+      - ${F05_RUN_DIR:?}/secrets/gate-dsn:/run/f05-secrets/gate-dsn:ro
+    ports: ["127.0.0.1:${F05_ADMIN_PORT:?}:9443"]
+    networks:
+      f05-core: {}
+      f05-edge: {}
+    cpus: 2
+    mem_limit: 6g
+    memswap_limit: 6g
+    pids_limit: 512
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  front:
+    image: nginx:1.29.3-alpine@sha256:b3c656d55d7ad751196f21b7fd2e8d4da9cb430e32f646adcf92441b72f82b14
+    depends_on: [cognee-gate]
+    volumes:
+      - ./tls-front.conf:/etc/nginx/nginx.conf:ro
+      - ${F05_RUN_DIR:?}/front:/var/log/f05-front
+    ports: ["127.0.0.1:${F05_FRONT_PORT:?}:8443"]
+    networks: [f05-core, f05-edge]
+    restart: "no"
+
+networks:
+  # Gate, collector socket and PostgreSQL traffic. No egress.
+  f05-core:
+    internal: true
+  # Loopback publishing for the host-side suite only.
+  f05-edge: {}
+
+volumes:
+  data: {}
+  recorder: {}
+  models:
+    external: true
+    name: gogo-brain_models

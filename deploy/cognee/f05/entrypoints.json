@@ -1,0 +1,146 @@
+{
+  "version": 1,
+  "note": "#576 B1 F-05 entry map for the pinned Cognee image. Lines and hashes are of the 1.6.10 sdist (sha256 below) and are re-verified inside the image by verify_entrypoints.py during the CI build; any mismatch fails the build. Mapped from source inspection only; the image itself was never pulled or run on the authoring host.",
+  "release": "1.6.10",
+  "image": "cognee/cognee:1.6.10@sha256:b000b272e7216d55e8e961b1badf8961d9f978d5d84b20e69a7757bac21d6906",
+  "sdist": { "file": "cognee-1.6.10.tar.gz", "sha256": "a4a40e05ad9904d6fa8a572058d4d6ea1bcf1bec9ba7214bf7d19b4d9aa2f3fb" },
+  "python": "3.12",
+  "import_root": "/app",
+  "mirror_roots": ["/app/.venv/lib/python3.12/site-packages"],
+  "files": {
+    "cognee/api/v1/search/routers/get_search_router.py": { "pristine": "3b30d828d39b80ec967815968dd522ba4d55e110f616bfc707069bbf879d5e46" },
+    "cognee/modules/search/methods/search.py": { "pristine": "d28a2544138a45506324e3a35023d1e359b6b4d22375c356aaaade67abc5d841", "patched": "238bb9eeb3418299a6008333b33635a6a5420c723e16e9753dc0989fd959f7a0" },
+    "cognee/modules/search/methods/get_retriever_output.py": { "pristine": "d8462cb4f554bd099123bfcc132c6be861b34b464319581bbd0a52ffb2d896b0", "patched": "55fdd85eed72972c7e4957dda049fa5705a446656379c4de7331d6ad657c485c" },
+    "cognee/modules/search/methods/get_search_type_retriever_instance.py": { "pristine": "08062e463916d8e90513ac1e24c6877c4de6089296b6778e7656bdb1a2788c80" },
+    "cognee/modules/retrieval/session_aware_completion.py": { "pristine": "b228cc6388e682e5d755ed0e5ff2f561fe42a1850e2097200576e4478a668ab9" },
+    "cognee/modules/retrieval/chunks_retriever.py": { "pristine": "0a99b87ade580f27445de9304b2dbfe27ab6fb16bb38e8f9e5ffeb9e6beccb7f" },
+    "cognee/modules/retrieval/bm25_retriever.py": { "pristine": "2211743aebbadca0546417c02b29307387ab38f43d0b52479a77006521aa652c" },
+    "cognee/modules/retrieval/lexical_retriever.py": { "pristine": "e4027b7b1b9684fbb97eed0773836f8b864f732c717d10bf641fc4b6c5591def" },
+    "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py": { "pristine": "03384c26e1f2eb440c22932f802b8bc09a4739604b23fb5751786037c9bdd1c2" },
+    "cognee/infrastructure/databases/vector/lancedb/subprocess/proxy.py": { "pristine": "01d49bfdb7a1b505e4deb6ec79add4d56effb14d893350114ef92e062c8647c4" },
+    "cognee/infrastructure/databases/graph/ladybug/adapter.py": { "pristine": "4b927dcdd7dcc99a154eb5e7467a68002c460fc245e55d4ad85dd695a8c0975f" },
+    "cognee/api/client.py": { "pristine": "420bc3ba9845ad0f90b909c8e0c751f2139aa3860f0c37571cf0295291671513" },
+    "cognee_db_workers/harness.py": { "pristine": "ea0c0e1fbbf1cecd41f398d38a91d9a81b084089bdb5e9055210b8010c296aa6", "patched": "28316c6560c6dd2a6a74a8ae6f6d1e7404726c54e1997a24329e969cb884db97" },
+    "cognee_db_workers/kuzu_protocol.py": { "pristine": "3288946f59955f9242995c87a62cda453692d7f9646d2b84f0175d0292239c52" },
+    "cognee_db_workers/lancedb_protocol.py": { "pristine": "292d4033a04d7fc87335ba8439ab6c9c6a2fc10e0245694a2d01c596d622ba66" }
+  },
+  "symbols": [
+    { "file": "cognee/api/v1/search/routers/get_search_router.py", "symbol": "get_search_router.search", "line": 262 },
+    { "file": "cognee/modules/search/methods/search.py", "symbol": "search", "line": 57 },
+    { "file": "cognee/modules/search/methods/search.py", "symbol": "authorized_search", "line": 221 },
+    { "file": "cognee/modules/search/methods/search.py", "symbol": "search_in_datasets_context", "line": 402 },
+    { "file": "cognee/modules/search/methods/search.py", "symbol": "search_in_datasets_context._search_in_dataset_context", "line": 437 },
+    { "file": "cognee/modules/search/methods/search.py", "symbol": "search_in_datasets_context._search_without_context", "line": 619 },
+    { "file": "cognee/modules/search/methods/get_retriever_output.py", "symbol": "get_retriever_output", "line": 95 },
+    { "file": "cognee/modules/search/methods/get_search_type_retriever_instance.py", "symbol": "get_search_type_retriever_instance", "line": 88 },
+    { "file": "cognee/modules/retrieval/session_aware_completion.py", "symbol": "run_session_aware_completion", "line": 478 },
+    { "file": "cognee/modules/retrieval/session_aware_completion.py", "symbol": "run_sequential_session_turn", "line": 403 },
+    { "file": "cognee/modules/retrieval/chunks_retriever.py", "symbol": "ChunksRetriever.get_retrieved_objects", "line": 119 },
+    { "file": "cognee/modules/retrieval/bm25_retriever.py", "symbol": "BM25ChunksRetriever.initialize", "line": 60 },
+    { "file": "cognee/modules/retrieval/lexical_retriever.py", "symbol": "LexicalRetriever.initialize", "line": 57 },
+    { "file": "cognee/modules/retrieval/lexical_retriever.py", "symbol": "LexicalRetriever.get_retrieved_objects", "line": 102 },
+    { "file": "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py", "symbol": "LanceDBAdapter.search", "line": 1545 },
+    { "file": "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py", "symbol": "LanceDBAdapter.get_collection", "line": 505 },
+    { "file": "cognee/infrastructure/databases/graph/ladybug/adapter.py", "symbol": "LadybugAdapter.is_empty", "line": 739 },
+    { "file": "cognee/infrastructure/databases/graph/ladybug/adapter.py", "symbol": "LadybugAdapter.query", "line": 750 },
+    { "file": "cognee/infrastructure/databases/graph/ladybug/adapter.py", "symbol": "LadybugAdapter.get_filtered_graph_data", "line": 3337 },
+    { "file": "cognee_db_workers/harness.py", "symbol": "SubprocessSession._issue", "line": 1068 },
+    { "file": "cognee_db_workers/harness.py", "symbol": "SubprocessSession._issue_async", "line": 1104 },
+    { "file": "cognee_db_workers/harness.py", "symbol": "SubprocessSession._raw_call_locked", "line": 1417 },
+    { "file": "cognee_db_workers/harness.py", "symbol": "SubprocessSession.call", "line": 1166 },
+    { "file": "cognee_db_workers/harness.py", "symbol": "SubprocessSession.call_async", "line": 1195 }
+  ],
+  "call_sites": [
+    { "file": "cognee/modules/search/methods/search.py", "line": 469, "text": "is_empty = await graph_engine.is_empty()" },
+    { "file": "cognee/modules/search/methods/search.py", "line": 475, "text": "dataset_data = await get_dataset_data(dataset.id)" },
+    { "file": "cognee/modules/search/methods/get_retriever_output.py", "line": 99, "text": "graph_is_empty = await graph_engine.is_empty()" },
+    { "file": "cognee/modules/search/methods/get_search_type_retriever_instance.py", "line": 177, "text": "SearchType.CHUNKS: (" },
+    { "file": "cognee/modules/search/methods/get_search_type_retriever_instance.py", "line": 408, "text": "SearchType.CHUNKS_LEXICAL: (BM25ChunksRetriever, {\"top_k\": top_k})," },
+    { "file": "cognee/modules/retrieval/session_aware_completion.py", "line": 430, "text": "retrieved_objects = await retriever.get_retrieved_objects(query=effective_query)" },
+    { "file": "cognee/modules/retrieval/session_aware_completion.py", "line": 439, "text": "await update_node_access_timestamps(retrieved_objects)" },
+    { "file": "cognee/modules/retrieval/chunks_retriever.py", "line": 141, "text": "found_chunks = await search_scoped_chunks(" },
+    { "file": "cognee/modules/retrieval/chunks_retriever.py", "line": 151, "text": "found_chunks = await vector_engine.search(" },
+    { "file": "cognee/modules/retrieval/chunks_retriever.py", "line": 164, "text": "await attach_chunk_conflicts(found_chunks, graph_engine=unified.graph)" },
+    { "file": "cognee/modules/retrieval/lexical_retriever.py", "line": 67, "text": "nodes, _ = await graph_engine.get_filtered_graph_data([{\"type\": [\"DocumentChunk\"]}])" },
+    { "file": "cognee/modules/retrieval/lexical_retriever.py", "line": 144, "text": "await attach_chunk_conflicts(scored_hits)" },
+    { "file": "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py", "line": 1564, "text": "query_vector = (await self.embedding_engine.embed_text([query_text]))[0]" },
+    { "file": "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py", "line": 1566, "text": "collection = await self.get_collection(collection_name)" },
+    { "file": "cognee/infrastructure/databases/vector/lancedb/LanceDBAdapter.py", "line": 1610, "text": "await collection.vector_search(query_vector)" },
+    { "file": "cognee/infrastructure/databases/graph/ladybug/adapter.py", "line": 747, "text": "query_result = await self.query(query)" }
+  ],
+  "hooks": [
+    { "file": "cognee/modules/search/methods/search.py", "patched_line": 469, "text": "await _f05_gate.check_execution(", "role": "C: last authority clock check, committed before the first protected read of the dataset (pristine search.py:468)" },
+    { "file": "cognee/modules/search/methods/search.py", "patched_line": 634, "text": "_f05_gate.refuse_unscoped()", "role": "deny: access-control-off path (pristine search.py:619) never reaches a backend" },
+    { "file": "cognee/modules/search/methods/get_retriever_output.py", "patched_line": 100, "text": "_f05_gate.require_checked(query_type, kwargs.get(\"dataset\"))", "role": "deny: any path into get_retriever_output without a committed C for this dataset and mode" },
+    { "file": "cognee_db_workers/harness.py", "patched_line": 1090, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: sync worker request" },
+    { "file": "cognee_db_workers/harness.py", "patched_line": 1123, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: async worker request" },
+    { "file": "cognee_db_workers/harness.py", "patched_line": 1439, "text": "_f05_recorder.observe_backend(self, req_to_send)", "role": "recorder: respawn replay" }
+  ],
+  "modes": {
+    "CHUNKS": {
+      "entry_chain": [
+        "cognee.api.v1.search.routers.get_search_router:get_search_router.search:262",
+        "cognee.modules.search.methods.search:search:57",
+        "cognee.modules.search.methods.search:authorized_search:221",
+        "cognee.modules.search.methods.search:search_in_datasets_context:402",
+        "cognee.modules.search.methods.search:search_in_datasets_context._search_in_dataset_context:437"
+      ],
+      "first_protected_read": "cognee.modules.search.methods.search:search_in_datasets_context._search_in_dataset_context:469 -> cognee.infrastructure.databases.graph.ladybug.adapter:LadybugAdapter.is_empty:739 -> LadybugAdapter.query:750 -> KuzuSubprocessSession op 12",
+      "mode_reads": [
+        "cognee.modules.search.methods.get_retriever_output:get_retriever_output:99 (graph is_empty, op 12)",
+        "cognee.modules.retrieval.session_aware_completion:run_sequential_session_turn:430",
+        "cognee.modules.retrieval.chunks_retriever:ChunksRetriever.get_retrieved_objects:151 -> cognee.infrastructure.databases.vector.lancedb.LanceDBAdapter:LanceDBAdapter.search:1545 (embed 1564, open_table op 112 via get_collection 1566, vector_search op 131 at 1610)",
+        "cognee.modules.retrieval.chunks_retriever:ChunksRetriever.get_retrieved_objects:164 (attach_chunk_conflicts, graph op 12)"
+      ],
+      "after_result": ["cognee.modules.retrieval.session_aware_completion:run_sequential_session_turn:439 (update_node_access_timestamps, graph write)"],
+      "fallbacks": [
+        { "at": "cognee/modules/retrieval/chunks_retriever.py:141", "path": "search_scoped_chunks (node_name with a non-NodeSet node_type)", "disposition": "closed: check_execution refuses any node_name or non-NodeSet node_type" },
+        { "at": "cognee/modules/search/methods/search.py:475", "path": "empty graph -> get_dataset_data (relational read)", "disposition": "after C; counted by the recorder only if it reaches a worker" },
+        { "at": "cognee/modules/retrieval/chunks_retriever.py:159", "path": "CollectionNotFoundError -> NoDataError -> DatasetNoDataError", "disposition": "after C and after open_table; E receipt still finished, body never released (non-2xx)" },
+        { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
+      ],
+      "backend_operation": "ladybug.is_empty:lancedb.vector_search"
+    },
+    "CHUNKS_LEXICAL": {
+      "entry_chain": [
+        "cognee.api.v1.search.routers.get_search_router:get_search_router.search:262",
+        "cognee.modules.search.methods.search:search:57",
+        "cognee.modules.search.methods.search:authorized_search:221",
+        "cognee.modules.search.methods.search:search_in_datasets_context:402",
+        "cognee.modules.search.methods.search:search_in_datasets_context._search_in_dataset_context:437"
+      ],
+      "first_protected_read": "cognee.modules.search.methods.search:search_in_datasets_context._search_in_dataset_context:469 -> cognee.infrastructure.databases.graph.ladybug.adapter:LadybugAdapter.is_empty:739 -> LadybugAdapter.query:750 -> KuzuSubprocessSession op 12",
+      "mode_reads": [
+        "cognee.modules.search.methods.get_retriever_output:get_retriever_output:99 (graph is_empty, op 12)",
+        "cognee.modules.retrieval.session_aware_completion:run_sequential_session_turn:430",
+        "cognee.modules.retrieval.bm25_retriever:BM25ChunksRetriever.initialize:60 -> cognee.modules.retrieval.lexical_retriever:LexicalRetriever.initialize:67 -> cognee.infrastructure.databases.graph.ladybug.adapter:LadybugAdapter.get_filtered_graph_data:3337 (op 12)",
+        "cognee.modules.retrieval.lexical_retriever:LexicalRetriever.get_retrieved_objects:144 (attach_chunk_conflicts, graph op 12)"
+      ],
+      "after_result": ["cognee.modules.retrieval.session_aware_completion:run_sequential_session_turn:439 (update_node_access_timestamps, graph write)"],
+      "fallbacks": [
+        { "at": "cognee/modules/retrieval/lexical_retriever.py:68", "path": "graph engine failure -> NoDataError", "disposition": "after C; E receipt finished, body never released (non-2xx)" },
+        { "at": "cognee/modules/retrieval/lexical_retriever.py:95", "path": "no chunks -> NoDataError", "disposition": "after C; E receipt finished, body never released (non-2xx)" },
+        { "at": "cognee/modules/search/methods/search.py:619", "path": "access control off: _search_without_context", "disposition": "closed: refuse_unscoped" }
+      ],
+      "backend_operation": "ladybug.is_empty:ladybug.get_filtered_graph_data"
+    }
+  },
+  "refused": {
+    "other_search_types": "check_execution refuses every SearchType except CHUNKS and CHUNKS_LEXICAL, and any type other than the admitted one",
+    "recall_and_internal_search": "every cognee search() call reaches _search_in_dataset_context or _search_without_context; without a gate admission both refuse before any backend read",
+    "admin_listener": "serves ingestion only; search through it carries no admission and is refused by the same hooks",
+    "per_instance_cache": "get_search_type_retriever_instance builds a new retriever per call (pristine line 503); no instance survives a request"
+  },
+  "for_review": [
+    "The first protected read is the dataset graph is_empty() at search.py:469 for both modes, before any mode-specific retriever runs; C sits immediately before it, inside the dataset context. The mode-specific first reads (vector search, graph chunk load) come later.",
+    "set_database_global_context_variables (search.py:461) may start the worker processes (open ops 1/2/10/100) before C; the recorder records them, and the collector does not count open ops as reads.",
+    "Authority clock continuity for PostgreSQL clock_timestamp() remains unproved (open for B3)."
+  ],
+  "recorder": {
+    "read_ops": { "KuzuSubprocessSession": [12], "LanceDBSubprocessSession": [110, 112, 120, 121, 126, 130, 131] },
+    "known_ops": {
+      "KuzuSubprocessSession": [1, 2, 3, 10, 11, 12, 20, 21],
+      "LanceDBSubprocessSession": [100, 110, 111, 112, 113, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132]
+    }
+  }
+}

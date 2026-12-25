@@ -184,8 +184,14 @@ login executes only `spend_brain_admission` (A), `witness_brain_admission`, `che
 and `finish_brain_execution` (E receipt). Both read `read_brain_dispatch_ledger`, which never re-mints or
 re-runs. Every writer takes the 0037 order: recovery gate share lock, issuance keys, re-read of the current
 binding. The ingress gains `lock_brain_forward_v2`, which also returns the registry incarnation carried in
-the receiver frame. No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay
-pinned. The factory stays `refuse-to-arm`; no deployment serves search on this ledger before B3.
+the receiver frame. R stores the journal head and inventory digest it proved; A takes no proof argument and
+re-proves that stored head under the gate/keys lock, so a denial applied after R refuses A. The ledger read
+returns the deadline, token expiry, spend sequence, mode, backend operation and `executed_upper`. The
+receiver releases a 2xx body only with a timely E whose request and result digests, mode and deadline match,
+sealed as `GBR1` + u16 length + receipt JSON + body; the Cognee adapter opens the seal and re-checks every
+binding before it parses, and the gateway reauthorizes immediately before use and reports `used`/`discarded`.
+No table stores a query, handle, bearer, token or response. The 0035–0037 bytes stay pinned. The factory stays
+`refuse-to-arm`; no deployment serves search on this ledger before B3.
 
 **D2b-2 · Prepared dispatch (CI only).** The Testcontainers PostgreSQL 17 suite starts with
 `max_prepared_transactions=8` and verifies the version, capacity, and pinned image reference.

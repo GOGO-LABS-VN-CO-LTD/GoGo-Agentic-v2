@@ -144,3 +144,55 @@ export function decodeReceiverReply(body: Buffer): ReceiverReply {
   if (httpStatus < 100 || httpStatus > 599) throw new BrainIssuanceFailure('unavailable');
   return { status, httpStatus, payload: body.subarray(receiverReplyPrefixBytes) };
 }
+
+// E receipt that seals a backend result. The receiver builds it only from the authority ledger after the gate
+// recorded a timely E bound to this dispatch, request and result digest; the adapter re-checks it against the bytes
+// it sent and received before any byte of the result is used. Upper bound and deadline are authority milliseconds.
+const counter = z.int().min(0).max(Number.MAX_SAFE_INTEGER);
+const hex = z.string().regex(/^[0-9a-f]{64}$/);
+export const ExecutionReceipt = z.strictObject({
+  version: z.literal(1), dispatchId: z.uuid(), reservationId: z.uuid(), spendSequence: counter.min(1),
+  requestDigest: hex, resultDigest: hex, outcome: z.literal('timely'),
+  searchMode: z.enum(['CHUNKS', 'CHUNKS_LEXICAL']), executedUpper: counter, deadline: counter,
+}).refine(receipt => receipt.executedUpper < receipt.deadline);
+export type ExecutionReceipt = z.infer<typeof ExecutionReceipt>;
+
+const sealMagic = Buffer.from('GBR1', 'ascii');
+const sealPrefixBytes = sealMagic.length + 2;
+const sealReceiptCap = 1_024;
+// Equal to ingressResponseCap (ingress.ts), written out because ingress.ts imports this module (test pins equality).
+export const sealedResultCap = 1_048_576;
+export const sealedPayloadCap = sealedResultCap - sealPrefixBytes - sealReceiptCap;
+
+export function sealResult(receipt: ExecutionReceipt, result: Uint8Array): Buffer {
+  const parsed = ExecutionReceipt.safeParse(receipt);
+  if (!parsed.success) throw new BrainIssuanceFailure('unavailable');
+  const head = Buffer.from(JSON.stringify(parsed.data), 'utf8');
+  if (head.length > sealReceiptCap || result.byteLength > sealedPayloadCap) throw new BrainIssuanceFailure('unavailable');
+  const output = Buffer.alloc(sealPrefixBytes + head.length + result.byteLength);
+  sealMagic.copy(output, 0);
+  output.writeUInt16BE(head.length, sealMagic.length);
+  head.copy(output, sealPrefixBytes);
+  output.set(result, sealPrefixBytes + head.length);
+  return output;
+}
+
+// Throws `unavailable` on any malformed seal: a result without an intact receipt is discarded, never used.
+export function openSealedResult(bytes: Uint8Array): { receipt: ExecutionReceipt; result: Buffer } {
+  const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (input.length < sealPrefixBytes || input.length > sealedResultCap
+    || !input.subarray(0, sealMagic.length).equals(sealMagic)) throw new BrainIssuanceFailure('unavailable');
+  const length = input.readUInt16BE(sealMagic.length);
+  if (length === 0 || length > sealReceiptCap || sealPrefixBytes + length > input.length) {
+    throw new BrainIssuanceFailure('unavailable');
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input.subarray(sealPrefixBytes, sealPrefixBytes + length)));
+  } catch {
+    throw new BrainIssuanceFailure('unavailable');
+  }
+  const receipt = ExecutionReceipt.safeParse(value);
+  if (!receipt.success) throw new BrainIssuanceFailure('unavailable');
+  return { receipt: receipt.data, result: input.subarray(sealPrefixBytes + length) };
+}

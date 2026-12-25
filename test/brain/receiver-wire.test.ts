@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
-import { decodeReceiverFrame, decodeReceiverReply, encodeReceiverFrame, encodeReceiverReply, parseSearchBody,
-  receiverBodyCap, receiverFrameCap, receiverFrameFixedBytes, searchBodyBytes } from '../../src/brain/receiver-wire.ts';
+import { ingressResponseCap } from '../../src/brain/ingress.ts';
+import { decodeReceiverFrame, decodeReceiverReply, encodeReceiverFrame, encodeReceiverReply, openSealedResult, parseSearchBody,
+  receiverBodyCap, receiverFrameCap, receiverFrameFixedBytes, sealedResultCap, sealResult, searchBodyBytes } from '../../src/brain/receiver-wire.ts';
 import type { ReceiverFrame } from '../../src/brain/receiver-wire.ts';
 
 const dataset = '40970bfd-337f-45e5-9844-5df537179e54';
@@ -73,4 +74,21 @@ void test('B1 receiver reply carries a status, an HTTP status and a capped paylo
   assert.throws(() => decodeReceiverReply(Buffer.from([0, 0])), { message: 'brain_read_unavailable' });
   assert.throws(() => decodeReceiverReply(Buffer.from([9])), { message: 'brain_read_unavailable' });
   assert.throws(() => decodeReceiverReply(Buffer.from([1, 0, 200])), { message: 'brain_read_unavailable' });
+});
+
+void test('B1 sealed result opens only with an intact, timely E receipt', () => {
+  const result = Buffer.from('[{"dataset_id":"' + dataset + '","search_result":[]}]');
+  const receipt = { version: 1 as const, dispatchId: valid().dispatchId, reservationId: 'f3a0c1d2-1111-4222-8333-944455556666',
+    spendSequence: 7, requestDigest: sha256(searchBodyBytes(search)), resultDigest: sha256(result), outcome: 'timely' as const,
+    searchMode: 'CHUNKS' as const, executedUpper: 1_767_000_000_000, deadline: 1_767_000_000_123 };
+  assert.equal(sealedResultCap, ingressResponseCap);
+  const sealed = sealResult(receipt, result);
+  assert.deepEqual(openSealedResult(sealed), { receipt, result });
+  const unavailable = { message: 'brain_read_unavailable' };
+  assert.throws(() => sealResult({ ...receipt, executedUpper: receipt.deadline }, result), unavailable);
+  assert.throws(() => openSealedResult(result), unavailable);
+  const tampered = Buffer.from(sealed);
+  tampered.writeUInt8(tampered.readUInt8(8) ^ 1, 8);
+  assert.throws(() => openSealedResult(tampered), unavailable);
+  assert.throws(() => openSealedResult(sealed.subarray(0, 10)), unavailable);
 });

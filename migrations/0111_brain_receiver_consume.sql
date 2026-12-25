@@ -42,6 +42,10 @@ CREATE TABLE v2.brain_receiver_reservations (
   jti_digest v2.digest NOT NULL UNIQUE,
   reserve_xid xid8 NOT NULL UNIQUE,
   reserved_at timestamptz NOT NULL CHECK (reserved_at < token_expires_at),
+  -- The journal head R proved. A (spend) re-proves it under the gate lock, so any denial applied after R refuses A.
+  proof_watermark v2.counter NOT NULL,
+  proof_head_hash v2.digest NOT NULL,
+  proof_inventory_digest v2.digest NOT NULL,
   UNIQUE (claim_id),
   UNIQUE (reservation_id, jti_digest),
   FOREIGN KEY (claim_id, issuance_id) REFERENCES v2.brain_forward_claims(claim_id, issuance_id)
@@ -210,11 +214,13 @@ BEGIN
   IF v2.brain_issuance_live(t,clock_timestamp()) IS NULL THEN RETURN; END IF;
   INSERT INTO v2.brain_receiver_reservations AS r (claim_id, issuance_id, dispatch_id, receiver_login, ingress_peer,
     token_peer_digest, request_digest, scope_binding_digest, scope_epoch, grant_epoch, grant_revision, credential_epoch,
-    registry_incarnation, deadline, token_expires_at, jti_digest, reserve_xid, reserved_at)
+    registry_incarnation, deadline, token_expires_at, jti_digest, reserve_xid, reserved_at, proof_watermark,
+    proof_head_hash, proof_inventory_digest)
   VALUES (f.claim_id, j.issuance_id, dispatch, session_user, reserve_brain_receiver.ingress_peer,
     reserve_brain_receiver.token_peer_digest, reserve_brain_receiver.request_digest, v2.brain_admission_scope_digest(t),
     t.scope_epoch, t.grant_epoch, t.grant_revision, t.credential_epoch, t.registry_incarnation, limit_at, expiry,
-    reserve_brain_receiver.jti_digest, pg_current_xact_id(), clock_timestamp())
+    reserve_brain_receiver.jti_digest, pg_current_xact_id(), clock_timestamp(), proof.watermark, proof.head_hash,
+    proof.inventory_digest)
   ON CONFLICT DO NOTHING RETURNING r.reservation_id INTO key;
   IF key IS NULL THEN RETURN; END IF;
   RETURN QUERY SELECT key, limit_at, expiry, v2.brain_admission_scope_digest(t), t.environment_id, t.caller_scope_id,
@@ -254,9 +260,9 @@ REVOKE ALL ON FUNCTION v2.brain_receiver_mint_window(uuid,v2.digest) FROM PUBLIC
 GRANT EXECUTE ON FUNCTION v2.brain_receiver_mint_window(uuid,v2.digest) TO v2_brain_receiver;
 
 -- A. Only the backend gate login, under the same gate/keys order as revoke. Returns a row only to the winner.
+-- The gate holds no denial journal: it re-proves the head R proved, so a denial applied since R closes A.
 CREATE FUNCTION v2.spend_brain_admission(reservation uuid, jti_digest v2.digest, request_digest v2.digest,
-  token_peer_digest v2.digest, scope_binding_digest v2.digest, proof v2.brain_read_head, search_mode text,
-  top_k integer, dataset_id uuid)
+  token_peer_digest v2.digest, scope_binding_digest v2.digest, search_mode text, top_k integer, dataset_id uuid)
 RETURNS TABLE (spend_sequence bigint, token_expires_at timestamptz, deadline timestamptz)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
@@ -265,8 +271,13 @@ DECLARE
   incarnation bigint;
   environment v2.id := v2.brain_issuance_service_environment('v2_brain_gate');
   sequence bigint;
+  proof v2.brain_read_head;
 BEGIN
   IF environment IS NULL THEN RETURN; END IF;
+  -- Reservation rows are append-only; reading the proven head before the gate lock reads an immutable value.
+  SELECT ROW(x.proof_watermark, x.proof_head_hash, x.proof_inventory_digest)::v2.brain_read_head INTO proof
+    FROM v2.brain_receiver_reservations x WHERE x.reservation_id = reservation;
+  IF NOT FOUND THEN RETURN; END IF;
   incarnation := v2.brain_issuance_lock_gate(proof);
   IF incarnation IS NULL THEN RETURN; END IF;
   t := v2.brain_reservation_ticket(reservation);
@@ -298,11 +309,11 @@ BEGIN
   RETURN QUERY SELECT sequence, r.token_expires_at, r.deadline;
 END
 $$;
-ALTER FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,v2.brain_read_head,text,integer,uuid)
+ALTER FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)
   OWNER TO v2_brain_issuance_definer;
-REVOKE ALL ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,v2.brain_read_head,text,integer,uuid)
+REVOKE ALL ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)
   FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,v2.brain_read_head,text,integer,uuid)
+GRANT EXECUTE ON FUNCTION v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)
   TO v2_brain_gate;
 
 -- Commit witness for A, in a later transaction than the spend: admitted only when upper < token expiry <= D.
@@ -386,9 +397,11 @@ GRANT EXECUTE ON FUNCTION v2.finish_brain_execution(uuid,v2.digest,text,v2.diges
 -- Read-only reconciliation. Recovery never re-mints, re-spends or re-runs.
 CREATE FUNCTION v2.read_brain_dispatch_ledger(dispatch v2.id)
 RETURNS TABLE (reservation_id uuid, reserved boolean, spend_outcome text, execution_outcome text,
-  result_digest v2.digest, request_digest v2.digest)
+  result_digest v2.digest, request_digest v2.digest, deadline timestamptz, token_expires_at timestamptz,
+  spend_sequence bigint, search_mode text, backend_operation text, executed_upper timestamptz)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
-  SELECT r.reservation_id, true, s.outcome, e.outcome, e.result_digest, r.request_digest
+  SELECT r.reservation_id, true, s.outcome, e.outcome, e.result_digest, r.request_digest, r.deadline,
+    r.token_expires_at, s.spend_sequence, e.search_mode, e.backend_operation, e.executed_upper
   FROM v2.brain_receiver_reservations r
   LEFT JOIN v2.brain_admission_spends s USING (reservation_id)
   LEFT JOIN v2.brain_execution_receipts e USING (reservation_id)

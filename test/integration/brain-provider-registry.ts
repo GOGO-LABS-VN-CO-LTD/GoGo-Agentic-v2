@@ -5,6 +5,11 @@ import { ZodError } from 'zod';
 import { createBrainCredentialBroker } from '../../src/brain/credential-broker.ts';
 import type { DispatchClock } from '../../src/brain/ingress.ts';
 import { createBrainIngress } from '../../src/brain/ingress.ts';
+import { createReceiverAuthority } from '../../src/brain/receiver-authority.ts';
+import type { ReserveInput } from '../../src/brain/receiver-authority.ts';
+import { admissionScopeDigest, jtiDigest, newJti } from '../../src/brain/receiver-token.ts';
+import { parseSearchBody } from '../../src/brain/receiver-wire.ts';
+import type { ReceiverFrame } from '../../src/brain/receiver-wire.ts';
 import { BrainIssuanceFailure } from '../../src/brain/issuance-outcome.ts';
 import { createBrainAuthority } from '../../src/brain/authority.ts';
 import { readBrainRegistrations } from '../../src/brain/registrations.ts';
@@ -1124,7 +1129,8 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
     assert.equal(sha256(Buffer.from(String(sqlInventoryVector.rows[0]?.bytes), 'hex')), inventoryHash);
     await inspect(`INSERT INTO v2.brain_read_worker_logins VALUES ('v2_app_fixture',$1,'d2-worker-workload')`, [environmentId]);
     await inspect(`INSERT INTO v2.brain_read_service_logins VALUES
-      ('v2_brain_broker_fixture',$1,'v2_brain_broker'), ('v2_brain_ingress_fixture',$1,'v2_brain_ingress')`, [environmentId]);
+      ('v2_brain_broker_fixture',$1,'v2_brain_broker'), ('v2_brain_ingress_fixture',$1,'v2_brain_ingress'),
+      ('v2_brain_receiver_fixture',$1,'v2_brain_receiver'), ('v2_brain_gate_fixture',$1,'v2_brain_gate')`, [environmentId]);
 
     const temporal = { workflowId: 'd2-workflow', runId: 'd2-run', activityId: 'd2-activity', attempt: 513 };
     const makeReader = async (suffix: string, nativeId: string) => {
@@ -2079,6 +2085,100 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
       await assert.rejects(broker(null, raw, phase.hash, suite.signal), { message: 'brain_read_timeout' });
       assert.equal((await inspect(`SELECT c.consume_id FROM v2.brain_ticket_consumptions c
         JOIN v2.brain_read_tickets t USING (ticket_id) WHERE t.ticket_digest=$1`, [phase.ticket])).rowCount, 0);
+    });
+
+    await suite.test('B1 receiver authority reserves once, then A, C and a timely E receipt land once each', async race => {
+      const raw = randomBytes(32);
+      const phase = await acquire('b1-receiver-authority', { raw });
+      const material = await brokerFor(db.brainBroker, () => Promise.resolve(nativeJwt(native)))(null, raw, phase.hash, race.signal);
+      let sent: ReceiverFrame | undefined;
+      const forward = createBrainIngress({
+        dispatchClock, dispatch, claimPool: brainClaim, denials: db.journal, inventoryDigest: inventory, endpoints: [endpointPin],
+        prepare: () => Promise.resolve({ close() {}, handoff: (frame: ReceiverFrame) => {
+          sent = { ...frame, handle: Buffer.from(frame.handle), body: Buffer.from(frame.body) };
+          return Promise.resolve({ response: Promise.resolve(new Response(null, { status: 204 })) });
+        } }),
+      });
+      assert.equal((await forward(peerA, requestForIngress(phase), material.handle, 'Bearer ' + material.jwt, race.signal)).status, 204);
+      assert.ok(sent);
+      const frame = sent;
+      const search = parseSearchBody(frame.body);
+      // The process pool budget is full here (postgres.test.ts D1/D2 base + claim), so each login borrows the
+      // admin connection under its own session authorization and destroys it on release: session_user is the
+      // provisioned fixture login, exactly as for a dedicated pool, and nothing leaks back into the admin pool.
+      const asLogin = (login: 'v2_brain_receiver_fixture' | 'v2_brain_gate_fixture'): ConnectionPool => ({
+        end: () => Promise.resolve(),
+        async connect() {
+          const client = await db.admin.connect();
+          try {
+            await client.query('SET SESSION AUTHORIZATION ' + login);
+          } catch (error) {
+            client.release(true);
+            throw error;
+          }
+          return { ...client, query: client.query.bind(client), release: () => client.release(true) };
+        },
+      });
+      const authority = createReceiverAuthority({ pool: asLogin('v2_brain_receiver_fixture'), denials: db.journal,
+        inventoryDigest: inventory });
+      const gatePool = asLogin('v2_brain_gate_fixture');
+      const gate = (statement: string, params: unknown[]) =>
+        withConnection(gatePool, client => transaction(client, sql => sql.query(statement, params)));
+      const input: ReserveInput = {
+        handleDigest: sha256(frame.handle), claimId: frame.claimId, dispatchId: frame.dispatchId, ingressPeer: 'urn:gogo:ingress',
+        tokenPeerDigest: sha256('b1-backend-client-certificate'), requestDigest: sha256(frame.body), origin,
+        jwtFingerprint: sha256(frame.bearer.slice(7)), datasetId: search.datasetIds[0], queryDigest: sha256(search.queryText),
+        searchMode: search.searchType, topK: search.topK, deadline: frame.deadline, incarnation: frame.incarnation,
+        jtiDigest: jtiDigest(newJti()),
+      };
+      // Bindings rebuilt from the ticket refuse a different query, origin, mode or deadline: no row, no write.
+      for (const changed of [{ queryDigest: sha256('other query') }, { origin: 'https://other.invalid' },
+        { searchMode: 'CHUNKS_LEXICAL' as const }, { deadline: frame.deadline + 1 }, { incarnation: frame.incarnation + 1n }]) {
+        assert.equal(await authority.reserve({ ...input, ...changed }, race.signal), undefined);
+      }
+      assert.equal(await authority.ledger(frame.dispatchId, race.signal), undefined);
+      const won = await authority.reserve(input, race.signal);
+      assert.ok(won);
+      assert.equal(won.scopeDigest, admissionScopeDigest(won.scope), 'SQL and TS scope digests agree');
+      assert.deepEqual([won.deadline, won.tokenExpiresAt], [frame.deadline, Math.floor(frame.deadline / 1_000) * 1_000]);
+      // Replaying the frame, with or without a fresh token id, never reserves a second time.
+      assert.equal(await authority.reserve(input, race.signal), undefined);
+      assert.equal(await authority.reserve({ ...input, jtiDigest: jtiDigest(newJti()) }, race.signal), undefined);
+      assert.equal(await authority.mintWindow(won.reservationId, jtiDigest(newJti()), race.signal), undefined);
+      assert.equal((await authority.mintWindow(won.reservationId, input.jtiDigest, race.signal))?.timely, true);
+      const spend = () => gate('SELECT * FROM v2.spend_brain_admission($1,$2,$3,$4,$5,$6,$7,$8)', [won.reservationId,
+        input.jtiDigest, input.requestDigest, input.tokenPeerDigest, won.scopeDigest, search.searchType, search.topK,
+        search.datasetIds[0]]);
+      // A wrong request digest or peer is no spend; the single winner burns the token.
+      assert.equal((await gate('SELECT * FROM v2.spend_brain_admission($1,$2,$3,$4,$5,$6,$7,$8)', [won.reservationId,
+        input.jtiDigest, sha256('other bytes'), input.tokenPeerDigest, won.scopeDigest, search.searchType, search.topK,
+        search.datasetIds[0]])).rowCount, 0);
+      assert.equal((await spend()).rowCount, 1);
+      assert.equal((await spend()).rowCount, 0);
+      assert.equal((await authority.ledger(frame.dispatchId, race.signal))?.spendOutcome, 'unknown');
+      const witness = async () => (await gate('SELECT v2.witness_brain_admission($1,$2) AS outcome',
+        [won.reservationId, input.jtiDigest])).rows[0]?.outcome;
+      assert.equal(await witness(), 'admitted');
+      assert.equal(await witness(), null);
+      const check = async () => (await gate('SELECT v2.check_brain_execution($1,$2,$3) AS ok',
+        [won.reservationId, input.jtiDigest, search.searchType])).rows[0]?.ok;
+      assert.equal(await check(), true);
+      assert.equal(await check(), false);
+      const result = sha256('b1 seeded result bytes');
+      const finish = () => gate('SELECT * FROM v2.finish_brain_execution($1,$2,$3,$4)',
+        [won.reservationId, input.jtiDigest, 'ladybug.is_empty:lancedb.vector_search', result]);
+      const finished = await finish();
+      assert.equal(finished.rows[0]?.outcome, 'timely');
+      assert.equal((await finish()).rowCount, 0);
+      const ledger = await authority.ledger(frame.dispatchId, race.signal);
+      assert.ok(ledger && ledger.executedUpper !== null);
+      assert.deepEqual([ledger.reservationId, ledger.spendOutcome, ledger.executionOutcome, ledger.resultDigest,
+        ledger.requestDigest, ledger.searchMode, ledger.deadline], [won.reservationId, 'admitted', 'timely', result,
+        input.requestDigest, search.searchType, frame.deadline]);
+      assert.ok(ledger.executedUpper < ledger.deadline);
+      // Each login reaches only its own functions.
+      await assert.rejects(gate('SELECT * FROM v2.brain_receiver_mint_window($1,$2)', [won.reservationId, input.jtiDigest]),
+        { code: '42501' });
     });
 
     await suite.test('F-06 lost COMMIT ACK never returns material or sends a second time', async () => {

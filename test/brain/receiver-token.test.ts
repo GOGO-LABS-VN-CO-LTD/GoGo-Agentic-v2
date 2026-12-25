@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { admissionScopeDigest, jtiDigest, mintAdmissionToken, signAdmissionClaims, verifyAdmissionToken } from '../../src/brain/receiver-token.ts';
@@ -99,4 +100,21 @@ void test('B1 admission token is never minted at or after the deadline', () => {
   assert.throws(() => mintAdmissionToken(issuer, grant(base + 999), base + 500), denied, 'floored expiry would not exceed now');
   assert.throws(() => mintAdmissionToken(issuer, grant(now + 300_001), now), denied, 'lifetime is bounded');
   assert.throws(() => mintAdmissionToken(issuer, { ...grant(), audience: '' }, now), denied);
+});
+
+void test('B1 admission token golden vector is the one the Python gate verifier checks', () => {
+  const vector = JSON.parse(readFileSync(new URL('../../deploy/cognee/f05/token-vectors.json', import.meta.url), 'utf8')) as {
+    publicKeySpkiBase64: string; kid: string; issuer: string; audience: string; token: string; requestBase64: string;
+    peerDerBase64: string; verifyAtMs: number; expiredAtMs: number;
+    expected: { scopeDigest: string; jtiDigest: string; requestDigest: string; peerDigest: string };
+  };
+  const publicKey = createPublicKey({ key: Buffer.from(vector.publicKeySpkiBase64, 'base64'), format: 'der', type: 'spki' });
+  const requestBytes = Buffer.from(vector.requestBase64, 'base64');
+  const peerDigest = sha256(Buffer.from(vector.peerDerBase64, 'base64'));
+  const vectorPin = { issuer: vector.issuer, kid: vector.kid, publicKey, audience: vector.audience };
+  const claims = verifyAdmissionToken(vectorPin, vector.token, { requestBytes, peerDigest, now: vector.verifyAtMs });
+  assert.deepEqual([admissionScopeDigest(claims.scp), jtiDigest(claims.jti), sha256(requestBytes), peerDigest],
+    [vector.expected.scopeDigest, vector.expected.jtiDigest, vector.expected.requestDigest, vector.expected.peerDigest]);
+  assert.throws(() => verifyAdmissionToken(vectorPin, vector.token, { requestBytes, peerDigest, now: vector.expiredAtMs }),
+    { message: 'brain_read_denied' });
 });

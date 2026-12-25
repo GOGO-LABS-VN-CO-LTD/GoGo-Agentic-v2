@@ -21,7 +21,7 @@ import type { PilotConfig } from '../../tools/g5-pilot.ts';
 import { inventoryHex, inventoryVector } from '../brain/inventory-vector.ts';
 import { pilotArtifactSigner } from '../integration/g5-pilot.ts';
 import { evidence, grant, owner, run as runPath } from '../contracts/fixtures.ts';
-import { delegationEnvelope, revokeDelegation } from '../contracts/delegation-fixtures.ts';
+import { delegationEnvelope, delegationEnvelopeV2, revokeDelegation } from '../contracts/delegation-fixtures.ts';
 
 const now = Date.parse('2026-12-03T09:00:00Z');
 const expiry = (ttl: number) => new Date(now + ttl).toISOString();
@@ -423,4 +423,31 @@ void test('#246 revoke-delegation signs a short-lived revoke for the active dige
     const bad = await f.file('delegation-revoke-' + name + '.json', JSON.stringify(invalid));
     await denied(f.path('delegation-revoke-' + name + '.signed.json'), signer.pem, 'revoke-delegation', signer.key, signer.pub, bad);
   }
+});
+
+void test('#246/B3 enroll-delegation-v2 signs the v2 envelope only with the pinned Owner key; v1 verb refuses it', async t => {
+  const f = await fixture(t);
+  const signer = await f.keys('owner');
+  const other = await f.keys('other');
+  const subject = (name: string) => ({ actorId: name, principalId: name });
+  const draft = delegationEnvelopeV2({ environmentId: deployment.environmentId, policyDigest: deployment.policyDigest,
+    rolePolicyId: 'g5-macmini-pilot', ownerKeyDigest: g5OwnerSpkiDigest(signer.publicKey), scope,
+    issuer: subject('g5-delegation-issuer'), builder: subject('g5-worker'), verifier: subject('g5-qa-verifier'), now });
+  const input = await f.file('delegation-envelope-v2.json', JSON.stringify(draft));
+  const output = f.path('delegation-envelope-v2.signed.json');
+  success('enroll-delegation-v2', signer.key, signer.pub, input, output);
+  const signed = JSON.parse(await readFile(output, 'utf8')) as { claims: unknown; signature: string };
+  assert.deepEqual(signed.claims, draft);
+  assert.ok(verify(null, Buffer.from(canonicalDigest(draft), 'ascii'), signer.publicKey, Buffer.from(signed.signature, 'base64url')));
+  assert.equal((await stat(output)).mode & 0o777, 0o600);
+  await denied(f.path('v2-wrong-pin.json'), other.pem, 'enroll-delegation-v2', other.key, other.pub, input);
+  // The v1 verb never signs a v2 envelope, and the v2 verb never signs a v1 one.
+  await denied(f.path('v2-by-v1.json'), signer.pem, 'enroll-delegation', signer.key, signer.pub, input);
+  const v1 = await f.file('delegation-envelope-v1.json', JSON.stringify(delegationEnvelope({ environmentId: deployment.environmentId,
+    policyDigest: deployment.policyDigest, rolePolicyId: 'g5-macmini-pilot', ownerKeyDigest: g5OwnerSpkiDigest(signer.publicKey),
+    scope, issuer: subject('g5-delegation-issuer'), builder: subject('g5-worker'), now })));
+  await denied(f.path('v1-by-v2.json'), signer.pem, 'enroll-delegation-v2', signer.key, signer.pub, v1);
+  const sameAsBuilder = await f.file('delegation-v2-self.json', JSON.stringify({ ...draft,
+    roles: draft.roles.map(role => role.role === 'verifier' ? { ...role, subject: subject('g5-worker') } : role) }));
+  await denied(f.path('delegation-v2-self.signed.json'), signer.pem, 'enroll-delegation-v2', signer.key, signer.pub, sameAsBuilder);
 });

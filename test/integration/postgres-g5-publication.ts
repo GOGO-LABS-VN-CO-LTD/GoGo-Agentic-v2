@@ -108,6 +108,21 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
       const { delegationRevokeRace } = await import('./g5-delegation.ts');
       await delegationRevokeRace(child);
     });
+  await t.test('#246/B3 v2 envelope issues one verification leaf per live claim; replay and concurrency return one receipt; v1 issues builder usage only',
+    { skip: !optedIn, timeout: 240_000 }, async child => {
+      const { delegationVerificationIssue } = await import('./g5-delegation-verification.ts');
+      await delegationVerificationIssue(child);
+    });
+  await t.test('#246/B3 wrong purpose pin, self-verifying builder, stale or killed epoch, closed prep window or revoked envelope issue no verification leaf',
+    { skip: !optedIn, timeout: 240_000 }, async child => {
+      const { delegationVerificationDenied } = await import('./g5-delegation-verification.ts');
+      await delegationVerificationDenied(child);
+    });
+  await t.test('#246/B3 delegated verification opens the publish guard only for the live leaf, exact Run and SHA; the Owner-signed path refuses it',
+    { skip: !optedIn, timeout: 240_000 }, async child => {
+      const { delegationVerificationPublish } = await import('./g5-delegation-verification.ts');
+      await delegationVerificationPublish(child);
+    });
   await t.test('#443/A1 provisioning login cannot write verifier receipts',
     { skip: !optedIn, timeout: 120_000 }, async child => {
       const { verificationWritePermissions } = await import('./g5-verifier-authority.ts');

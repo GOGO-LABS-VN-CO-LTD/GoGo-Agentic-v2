@@ -153,10 +153,11 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   const restoreWindow = () => superuser(`UPDATE v2.reasoning_windows SET starts_at = $3, ends_at = $4, max_calls = $5,
     openrouter_cap_micros = $6 WHERE scope_id = $1 AND window_id = $2 AND lane = 'g3'`,
   [scope, windowId, opened.starts, opened.ends, opened.max, opened.cap]);
-  const expect = async (live: { turn: ClaimedTurn; turnDigest: string }, outcome: string, label: string) => {
+  // `baseline` is the ledger the fixture write itself left (the window counter the superuser set), unchanged by the probe.
+  const expect = async (live: { turn: ClaimedTurn; turnDigest: string }, outcome: string, label: string, baseline = empty) => {
     const result = await probe(live);
     assert.equal(result.outcome, outcome, label);
-    assert.deepEqual(await ledger(), empty, label);
+    assert.deepEqual(await ledger(), baseline, label);
     return result;
   };
   // The signed route total is two planner turns (851968); the provisioned window cap is larger.
@@ -166,7 +167,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
 
   // Row 4 boundaries. Window calls: the last call fits, none past it.
   await setWindow('calls = 1, max_calls = 1');
-  await expect(first, 'budget_reservation_unavailable', 'window calls exhausted');
+  await expect(first, 'budget_reservation_unavailable', 'window calls exhausted', { ...empty, calls: 1 });
   await setWindow('calls = 0, max_calls = 1');
   await expect(first, 'started', 'last window call');
   await setWindow('calls = 0');

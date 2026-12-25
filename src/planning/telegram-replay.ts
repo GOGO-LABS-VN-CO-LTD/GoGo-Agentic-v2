@@ -61,6 +61,8 @@ export interface TelegramReplaySource {
     roster: TelegramRoleCatalog;
     readPublication?: ReadLedgerPublication;
   };
+  // #353: the deployment's publish ledger, also present on the host pilot, which has no roster.
+  readPublication?: ReadLedgerPublication;
   help?: {
     profile: TelegramHelpProfile;
     // Present when Goals are enabled. Only this bot displays Goal/Dashboard commands.
@@ -120,6 +122,7 @@ export class TelegramReplay {
         { replyTo: reply.reply_to_message.message_id, text: reply.text }, poll);
     }
     const readCommand = command === 'status' || command === 'team' ? command : undefined;
+    const goalStatus = command === 'goal-status';
     const subtype = command === 'goal-question' ? 'question' : command === 'goal-suggest-change' ? 'change_suggestion' : undefined;
     let feedback: ReviewFeedback | undefined;
     if (subtype && poll) {
@@ -137,7 +140,7 @@ export class TelegramReplay {
       ? text.startsWith(reviewPrefix) : text === reviewPrefix + this.source.reviewRef);
     const disposition = telegramCommandCatalog.find(([name]) => name === command)?.[5];
     if (!feedback && !review && !helpCommand && (!disposition || disposition === 'MERGE' || command === 'help'
-        || command === 'commands' || command === 'goal-review' || (readCommand && addressed?.args))) {
+        || command === 'commands' || command === 'goal-review' || ((readCommand || goalStatus) && addressed?.args))) {
       if (poll) return { ignored: 'rejected' } as const;
       return deny('unsupported_telegram_replay_command');
     }
@@ -177,10 +180,11 @@ export class TelegramReplay {
     if (!review) {
       const product = this.source.catalogProduct;
       if (context.channel !== 'gogo_telegram' || !product || !sameScope(path.scope, product)) {
-        if (poll && readCommand) return { ignored: 'rejected' } as const;
+        if (poll && (readCommand || goalStatus)) return { ignored: 'rejected' } as const;
         return deny('review_topic_mismatch');
       }
       requireContext(context, product, context.scopeEpoch);
+      if (goalStatus) return this.#goalStatus(context, path, address.data, binding.binding, poll);
       await this.source.authorizeCatalog?.(context, path);
       if (readCommand) {
         const catalog = this.#catalog;
@@ -222,5 +226,32 @@ export class TelegramReplay {
         || canonicalDigest(binding.context.telegram) !== canonicalDigest(address.data)) return { ignored: 'rejected' } as const;
     const gateway = { verify: () => Promise.resolve({ ...binding, input, updateId: update.updateId }) };
     return telegramReviewReplay(this.reviews, gateway, envelope, { ...poll, binding: binding.binding, replyTo: input.replyTo });
+  }
+
+  // #353: Goal commands belong to the Goal coordinator: the roster's AgentManager, or the host pilot's bot, whose
+  // deployment pins it to the AgentManager token and allows only /goal-status.
+  async #goalStatus(context: TenantContext, path: GoalPath, address: TelegramAddress, binding: TelegramBinding | undefined,
+    poll: TelegramPollUpdate | undefined) {
+    const coordinator = this.#catalog?.roster.agentManager;
+    const served = coordinator
+      ? coordinator.botId === address.botId && coordinator.username.toLowerCase() === this.source.botUsername.toLowerCase()
+      : !this.#catalog && this.source.commands?.includes('goal-status') === true && this.source.authorizeCatalog !== undefined;
+    if (!served || !binding) {
+      if (poll) return { ignored: 'rejected' } as const;
+      return deny(served ? 'telegram_poll_binding_mismatch' : 'telegram_role_binding_unavailable');
+    }
+    // The host gate authorizes its only command. Elsewhere the command's own operation is checked first.
+    await (this.source.authorizeCatalog?.(context, path)
+      ?? this.reviews.authorizeTelegram(context, path, 'telegram.command.goal-status'));
+    const readPublication = this.source.readPublication ?? this.#catalog?.readPublication;
+    try {
+      const text = await this.reviews.telegramGoalStatus(context, path, { binding, ...(readPublication && { readPublication }) });
+      // The caller sends the reply through this fence: the same binding must still be the active route at send time.
+      const fence = (send: () => Promise<void>) => this.reviews.telegramReplyFence(context, path, binding, send);
+      return { code: 'telegram_command_goal_status', text, fence, ...(poll && { replyTo: address }) };
+    } catch (error) {
+      if (poll && error instanceof PolicyDenied && error.code === 'policy_sql_recheck_denied') return { ignored: 'rejected' } as const;
+      throw error;
+    }
   }
 }

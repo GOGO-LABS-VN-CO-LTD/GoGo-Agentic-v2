@@ -413,11 +413,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await migrate(admin);
     const currentHistory = (await history()).rows;
     assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
-    assert.deepEqual(currentHistory.slice(-11).map(row => row.name),
+    assert.deepEqual(currentHistory.slice(-13).map(row => row.name),
       ['0091_pilot_telegram_binding.sql', '0092_telegram_transition_checkpoint.sql', '0093_g5_owner_recovery.sql',
         '0094_g5_pre_publish_release.sql', '0095_g5_same_deployment_caller_reissue.sql', '0096_telegram_review_feedback.sql',
         '0097_telegram_catalog_read.sql', '0098_telegram_outbox.sql', '0099_telegram_intake_route.sql',
-        '0100_telegram_intake_goal.sql', '0101_telegram_owner_callback.sql']);
+        '0100_telegram_intake_goal.sql', '0101_telegram_owner_callback.sql', '0102_delegation_envelope.sql',
+        '0103_telegram_goal_status_usage.sql']);
     assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT pg_get_userbyid(proowner) AS owner,
       has_schema_privilege('v2_policy','v2','CREATE') AS can_create FROM pg_proc
       WHERE oid='v2.release_stopped_claim(text,jsonb,v2.digest,v2.digest)'::regprocedure`))).rows,

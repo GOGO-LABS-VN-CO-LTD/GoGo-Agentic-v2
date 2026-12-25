@@ -261,7 +261,9 @@ export async function bindTenantSettings(sql: Sql, context: TenantContext, reque
     String(scopeEpoch), principal.role, String(head.sequence), head.hash, sessionId,
     environmentId, policyDigest, context.channel, externalDigest,
   ]);
-  if (context.telegram) await sql.query("SELECT set_config('v2.telegram_bot', $1, true)", [context.telegram.botId]);
+  if (context.telegram) await sql.query(`SELECT set_config('v2.telegram_bot', $1, true),
+    set_config('v2.telegram_chat', $2, true), set_config('v2.telegram_topic', $3, true),
+    set_config('v2.telegram_sender', $4, true)`, [context.telegram.botId, context.telegram.chatId, context.telegram.topicId, context.telegram.userId]);
   if (request.order) {
     const { lineage, sequence, token } = request.order;
     await sql.query(`SELECT set_config('v2.order_lineage', $1, true), set_config('v2.order_sequence', $2, true),
@@ -376,7 +378,8 @@ const recovery098Migrations = [...recovery097Migrations, '0098_telegram_outbox.s
 const recovery099Migrations = [...recovery098Migrations, '0099_telegram_intake_route.sql'] as const;
 const recovery100Migrations = [...recovery099Migrations, '0100_telegram_intake_goal.sql'] as const;
 const recovery101Migrations = [...recovery100Migrations, '0101_telegram_owner_callback.sql'] as const;
-export const migrations = [...recovery101Migrations, '0102_delegation_envelope.sql'] as const;
+const recovery102Migrations = [...recovery101Migrations, '0102_delegation_envelope.sql'] as const;
+export const migrations = [...recovery102Migrations, '0103_telegram_goal_status_usage.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -638,6 +641,8 @@ const recovery100Manifest = new Map([...recovery099Manifest,
   ['0100_telegram_intake_goal.sql', '119cf36375e9f35270549867f0c31fee70ab774d6fd6a565b02ad32736d3aa9a']]);
 const recovery101Manifest = new Map([...recovery100Manifest,
   ['0101_telegram_owner_callback.sql', '8d376b72343339b4b58af1a7b2a87d463a2600d6421be9bd01c218221b899227']]);
+const recovery102Manifest = new Map([...recovery101Manifest,
+  ['0102_delegation_envelope.sql', '410c38d9f83892485d7158c446be18b94f9d844cacbfc536bf4adec20cc14cac']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -703,8 +708,9 @@ const registryRecoveryCuts = {
   'recovery/099': { names: recovery099Migrations, manifest: recovery099Manifest, failure: 'recovery_099' },
   'recovery/100': { names: recovery100Migrations, manifest: recovery100Manifest, failure: 'recovery_100' },
   'recovery/101': { names: recovery101Migrations, manifest: recovery101Manifest, failure: 'recovery_101' },
-  'recovery/102': { names: migrations, manifest: new Map([...recovery101Manifest,
-    ['0102_delegation_envelope.sql', '410c38d9f83892485d7158c446be18b94f9d844cacbfc536bf4adec20cc14cac']]), failure: 'recovery_102' },
+  'recovery/102': { names: recovery102Migrations, manifest: recovery102Manifest, failure: 'recovery_102' },
+  'recovery/103': { names: migrations, manifest: new Map([...recovery102Manifest,
+    ['0103_telegram_goal_status_usage.sql', '694b10629fad6a9f40a9447da38c7f1ed141602e14f2a3954e875b1c24a1b135']]), failure: 'recovery_103' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

@@ -89,7 +89,8 @@ const pending = {
   publish: '',
 };
 
-type CatalogDatabase = { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority };
+// `session` opens one more single-connection admin pool, closed with the database (#353 lock choreography).
+type CatalogDatabase = { admin: ConnectionPool; app: ConnectionPool; journal: DenialAuthority; session: () => ConnectionPool };
 
 export async function withCatalogDatabase(host: ConnectionPool, adminUri: string, temporary: string,
   run: (db: CatalogDatabase) => Promise<void>) {
@@ -120,7 +121,7 @@ export async function withCatalogDatabase(host: ConnectionPool, adminUri: string
     await migrate(admin);
     await seedDeployment(admin);
     await restoreEmptyFixture(pool('recovery'), pool('brain_inventory_verifier'), journal);
-    await run({ admin, app: pool('app'), journal });
+    await run({ admin, app: pool('app'), journal, session: () => pool() });
   } finally {
     await Promise.all(pools.map(connection => connection.end()));
     await withConnection(host, sql => sql.query(`DROP DATABASE ${database}`));
@@ -254,10 +255,12 @@ export async function telegramCatalogReplayCases(t: TestContext, db: CatalogData
     }
   });
 
-  // Keep the protected PostgreSQL A TAP label. Two of the original 39 now have read handlers.
+  // Keep the protected PostgreSQL A TAP label. Three of the original 39 now have read handlers.
   await t.test('each of the 39 KEEP commands without a handler has its own reply', async () => {
-    const unimplemented = keep.filter(name => !['help', 'commands', 'goal-review', 'status', 'team'].includes(name));
-    assert.equal(unimplemented.length, 37);
+    const unimplemented = keep.filter(name => !['help', 'commands', 'goal-review', 'status', 'team', 'goal-status'].includes(name));
+    assert.equal(unimplemented.length, 36);
+    // #353: /goal-status belongs to the AgentManager. A role bot refuses it instead of the placeholder.
+    await assert.rejects(replay.dispatch(envelope('/goal-status@DevBot', 249)), /telegram_role_binding_unavailable/);
     for (const [index, name] of unimplemented.entries()) {
       const text = `/${name}@DevBot`;
       assert.deepEqual(await replay.dispatch(envelope(text, 250 + index)),

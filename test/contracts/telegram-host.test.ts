@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
 import { takeTelegramOnceConfig } from '../../src/entry/telegram-config.ts';
-import { telegramOnce } from '../../src/entry/telegram.ts';
+import { readLedgerPublication, telegramOnce } from '../../src/entry/telegram.ts';
 import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { scopeKey } from '../../src/persistence/postgres.ts';
 import { sendTopicMessage, sendTopicReply, TelegramSendRejected } from '../../src/telegram/get-updates.ts';
@@ -18,6 +18,7 @@ import type { TelegramHttps } from '../../src/telegram/host-transport.ts';
 import { drainTelegramOutbox, planReadyPayload } from '../../src/telegram/outbox.ts';
 import type { TelegramOutboxStore } from '../../src/telegram/outbox.ts';
 import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
+import { publication, pull, writeLedger } from '../fixtures/telegram-goal-publication.ts';
 import { launcher, stageTelegramRelease } from '../integration/fixtures/telegram-host-release.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../integration/pg-fixture.ts';
 import { gogo, owner, hash, planPath, grant, grantRef, now } from './fixtures.ts';
@@ -79,13 +80,18 @@ void test('Telegram preload reuses a journal signed with a 64-byte key', async t
     },
   });
   const { preloadG5TelegramOnce } = await import('../../src/entry/g5-telegram-preload.ts').finally(() => hooks.deregister());
+  const publicationLedgerPath = join(root, 'publish.sqlite');
   const preload = () => preloadG5TelegramOnce(config, join(root, 'release'), () => assert.fail('preload contacted HTTPS'));
   await writeFile(journal.keyFile, key.subarray(0, 31), { mode: 0o600 });
   await assert.rejects(preload(), { message: 'telegram_host_custody' });
   await writeFile(journal.keyFile, key, { mode: 0o600 });
-  await preload();
+  await preloadG5TelegramOnce({ ...config, publicationLedgerPath }, join(root, 'release'), () => assert.fail('preload contacted HTTPS'));
   const configured = takeTelegramOnceConfig();
   t.after(() => configured.pool.end());
+  assert.ok(configured.publicationLedgerPath);
+  writeLedger(publicationLedgerPath);
+  assert.deepEqual(readLedgerPublication(configured.publicationLedgerPath, publication.actionId, publication.attemptId, publication.intent),
+    { conflict: false, receipt: pull });
   assert.ok(configured.journal instanceof FileDenialJournal);
   assert.deepEqual(await configured.journal.read(), await existing.read());
 });

@@ -16,6 +16,8 @@ import { postgresPool, scopeKey, scopeParts, transaction, withConnection } from 
 import { ReviewTicket } from '../../../src/planning/owner-review.ts';
 import { pilotPlanPath } from '../../../tools/g5-pilot-dispatch.ts';
 import { launcher, requireProtectedRelease, stageTelegramRelease } from './telegram-host-release.ts';
+import { task } from '../../contracts/fixtures.ts';
+import { pull, seedPublication, writeLedger } from '../../fixtures/telegram-goal-publication.ts';
 import { pilotFiles } from '../g5-pilot.ts';
 
 const exec = promisify(execFile);
@@ -29,7 +31,6 @@ const tokenRef = '/gogo-agentic/telegram/bots/agent-manager/token';
 const tokenFile = credentialRoot + tokenRef;
 const token = '1001:PrivateTokenMarker';
 const privateUpdate = 'PrivateUpdateMarker';
-const replyText = 'chưa có trong V2';
 const botId = '1001';
 const route = { chatId: '-2001', topicId: '301', userId: '4001' };
 const uid = 1000;
@@ -46,9 +47,10 @@ const policy = RolePolicySchema.parse({ version: 1, policyId: 'g5-macmini-pilot'
 
 function update(updateId: number) {
   return { update_id: updateId, message: {
-    text: '/goal-status@AgentManagerBot ' + privateUpdate,
+    text: '/goal-status@AgentManagerBot',
     chat: { id: Number(route.chatId) }, message_thread_id: Number(route.topicId), is_topic_message: true,
-    from: { id: Number(route.userId), is_bot: false },
+    // #353 rejects a /goal-status argument, so the private update marker rides in the sender's display name.
+    from: { id: Number(route.userId), is_bot: false, first_name: privateUpdate },
   } };
 }
 
@@ -88,6 +90,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   const { config } = files;
   const telegram = { botId, chatId: route.chatId, topicId: route.topicId, ownerUserId: route.userId };
   const dispatch = { ...config.dispatch, telegram,
+    attempt: { ...config.dispatch.attempt, ledgerPath: join(credentialRoot, 'app', 'publish.sqlite') },
     grantExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString() };
   const path = pilotPlanPath(config, dispatch.runId);
   const scope = scopeKey(path.scope);
@@ -111,7 +114,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
     await sql.query(`UPDATE v2.memberships SET purposes=ARRAY['g5-readiness','command','owner-review']::v2.id[],
       privileges=ARRAY['goal_read','command'] WHERE scope_id=$1 AND principal_id=$2 AND role='owner'`, [scope, owner.principalId]);
     await sql.query('INSERT INTO v2.goals (scope_id,goal_id,owner_id,owner_actor,body) VALUES ($1,$2,$3,$4,$5)',
-      [...keys, owner.principalId, owner.actorId, { path: goal, owner }]);
+      [...keys, owner.principalId, owner.actorId, { path: goal, owner, environmentId: config.environmentId }]);
     await sql.query('INSERT INTO v2.plan_versions (scope_id,goal_id,plan_id,revision,digest,body) VALUES ($1,$2,$3,1,$4,$5)',
       [...keys, path.planId, digest, plan]);
     await sql.query(`INSERT INTO v2.goal_heads (scope_id,goal_id,plan_id,revision,scope_epoch,sequence,workflow_key)
@@ -180,7 +183,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
     preloadSha256: pin, environmentId: config.environmentId, rolePolicy: policy, scope: path.scope,
     runId: dispatch.runId, bot: { botId, username: 'AgentManagerBot', tokenRef }, route,
     reviewRef: reviewId, senderSessionId: 'tg4-owner-session', grants, gateFile, credentialRoot,
-    forbiddenRoots: ['/checkout', '/host-share'], appDsnFile, journal,
+    forbiddenRoots: ['/checkout', '/host-share'], appDsnFile, journal, publicationLedgerPath: dispatch.attempt.ledgerPath,
   };
   const configure = (overrides = {}) => writeFile(configFile, JSON.stringify({ ...serviceConfig, ...overrides }), { mode: 0o644 });
   await configure();
@@ -222,6 +225,21 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
   assert.ok(endpoint && typeof endpoint !== 'string');
   const { port } = endpoint;
   await writeFile('/opt/tg4-boundary-port', String(port));
+  const published = scenario === 'lease';
+  if (published) {
+    const run = { ...path, taskId: task.path.taskId, executionRunId: path.goalId + '-run' };
+    await query('INSERT INTO v2.plan_tasks (scope_id,goal_id,plan_id,task_id) VALUES ($1,$2,$3,$4)',
+      [...keys, path.planId, run.taskId]);
+    await query('INSERT INTO v2.executions (scope_id,goal_id,plan_id,task_id,run_id,body) VALUES ($1,$2,$3,$4,$5,$6)',
+      [...keys, path.planId, run.taskId, run.executionRunId, { path: run, agentId: 'builder', planDigest: digest,
+        scopeEpoch: 1, leaseEpoch: 1, state: 'running' }]);
+    await seedPublication(admin, goal, path.planId);
+    writeLedger(dispatch.attempt.ledgerPath);
+    await chown(dispatch.attempt.ledgerPath, uid, uid);
+  }
+  const replyText = [`Goal: ${path.goalId}`, 'Giai đoạn: intake', 'Chặn: không', `Plan: ${path.planId} · revision 1`,
+    ...(published ? [`Task ${task.path.taskId}: running · agent builder`, `PR: #${pull.number} ${pull.url} · head ${pull.sha}`] : ['PR: chưa có']),
+    'Usage đã settle: chưa có'].join('\n');
   const markers = [token, privateUpdate, 'PrivateReplyMarker', 'PrivateHttpsMarker', 'PrivateConfigMarker',
     replyText, appDsn.password, appDsn.href, 'api.telegram.org/bot', 'Content-Length'];
   function launch(mode = 'once', configPath = configFile) {
@@ -310,7 +328,9 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
     poll = res => success(res, update(101));
     assert.equal((await launch()).code, 0);
     assert.deepEqual(await ledger(), [{ update_id: 101, disposition: 'reply' }]);
-    assert.deepEqual(await dispatches(), [{ operation: 'telegram.command.goal-status', outcome: 'allow' }]);
+    // #353: one goal.read for the projection and one for the fence that holds the binding while the reply is sent.
+    assert.deepEqual(await dispatches(), [{ operation: 'telegram.command.goal-status', outcome: 'allow' },
+      { operation: 'goal.read', outcome: 'allow' }, { operation: 'goal.read', outcome: 'allow' }]);
     assert.deepEqual(pollRequests().map(({ body }) => (body as { offset: number }).offset), [0, 0]);
 
     const nextRequest = hold();

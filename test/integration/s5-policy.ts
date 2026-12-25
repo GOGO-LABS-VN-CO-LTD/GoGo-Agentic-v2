@@ -220,6 +220,9 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (ENUMS[key]) row[name] = ENUMS[key];
     // The matrix seeds metered effects, which still require an invocation even when G5 rows allow NULL.
     else if (key === 'action_intents.invocation_id' || key === 'delivery_attempts.invocation_id') row[name] = 's5-invocation_id';
+    // 0100 relaxed NOT NULL for intake history; new rows still carry both (a review, a valid intake Goal).
+    else if (key === 'telegram_bindings.review_ref') row[name] = `s5-review_ref${suffix}`;
+    else if (key === 'telegram_intake_topics.goal_id') row[name] = 'tg-' + sha256(`${goalId}${suffix}`);
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'g5_attempt_cancellations.claim_request_id') row[name] = 's5-request_id';
     else if (key === 'g5_publish_dispatches.attempt_id') row[name] = 's5-publish-attempt';
@@ -510,6 +513,8 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
   if (table.name === 'scheduler_claims') delete fresh.expires_at;
   // A Topic claim inserts without reply_state (INSERT grant excludes it); the column starts at its 'pending' default.
   if (table.name === 'telegram_intake_topics') delete fresh.reply_state;
+  // 0100: close_result is written only by the refusal outbox (no INSERT grant); a new claim leaves it NULL.
+  if (table.name === 'telegram_intake_topics') delete fresh.close_result;
   let keyBound = false;
   for (const key of table.uniques) {
     if (key.includes('attempt') && fresh.attempt === null) continue;

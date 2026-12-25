@@ -11,7 +11,7 @@ const direct = z.object({
   update_id: z.int().nonnegative(),
   callback_query: z.never().optional(), edited_message: z.never().optional(),
   message: z.object({
-    message_id: z.int().positive(), from: sender, chat: z.object({ id: z.int() }),
+    message_id: z.int().positive(), date: z.int().positive(), from: sender, chat: z.object({ id: z.int() }),
     message_thread_id: z.int().positive(), is_topic_message: z.literal(true), text: z.string().min(1).max(4096),
     forward_origin: z.never().optional(), forward_from: z.never().optional(), forward_from_chat: z.never().optional(),
     forward_sender_name: z.never().optional(), forward_date: z.never().optional(), sender_chat: z.never().optional(),
@@ -21,6 +21,8 @@ const direct = z.object({
 
 export type TelegramIntakeCandidate = {
   address: TelegramAddress; messageId: number; objective: string; repository: string; baseRef: string;
+  // Telegram's send time: the Goal's createdAt, identical on every redelivery.
+  sentAt: string;
   // Stable identity of the original message; A2 keys the request receipt on it.
   messageDigest: string;
 };
@@ -63,6 +65,7 @@ export function classifyTelegramIntake(envelope: unknown, route: TelegramIntakeR
   const { objective } = selected;
   return { candidate: {
     address: address.data, messageId: message.message_id, objective, repository: route.repository, baseRef: route.baseRef,
+    sentAt: new Date(message.date * 1000).toISOString(),
     messageDigest: canonicalDigest({ address: address.data, messageId: message.message_id, text: message.text }),
   } };
 }

@@ -196,7 +196,8 @@ void test('#355 Topic sender returns message_id and separates rejection from an 
   assert.equal(await sendTopicReply(transport, '-2001', '301', 'status'), 77);
   const keyboard = { inline_keyboard: [[{ text: 'Approve', callback_data: 'review.token' }]] };
   assert.equal(await sendTopicMessage(transport, '-2001', '301', 'card', keyboard), 78);
-  await assert.rejects(sendTopicMessage(transport, '-2001', '301', 'card'), TelegramSendRejected);
+  await assert.rejects(sendTopicMessage(transport, '-2001', '301', 'card'),
+    (error: unknown) => error instanceof TelegramSendRejected && error.status === 400);
   await assert.rejects(sendTopicMessage(transport, '-2001', '301', 'card'), /^Error: telegram_reply_unconfirmed$/u);
   await assert.rejects(sendTopicMessage(transport, '-2001', '301', 'card'), /^Error: telegram_reply_unconfirmed$/u);
   assert.deepEqual(sent[0], { chat_id: '-2001', message_thread_id: 301, text: 'status' });

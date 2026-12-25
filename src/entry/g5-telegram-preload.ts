@@ -83,7 +83,9 @@ export async function preloadG5TelegramOnce(input: unknown, release: string, htt
       const { chatId } = intake.intake;
       const intakeRoute = TelegramIntakeRouteSchema.parse({ ...intake.intake, scope, botId: bot.botId,
         routeId: telegramIntakeRouteId(environmentId, scope, bot.botId, chatId) });
-      configureTelegramOnce({ ...shared, host: { gate, verifyBot: credentials.verifyBot, intakeRoute },
+      // A Telegram request carries no attached artifacts. No Temporal client here: the Goal stays flush-eligible.
+      configureTelegramOnce({ ...shared, intake: { ...shared.intake, resolve: () => Promise.resolve([]) },
+        host: { gate, verifyBot: credentials.verifyBot, intakeRoute },
         authority: { reviewTelegramProduct: scope, resolvePlanDigests: unavailable, resolveDecision: unavailable,
           resolveReplan: unavailable, verifyReviewTopic: () => Promise.resolve(false) },
         grant: () => Promise.resolve(undefined) });

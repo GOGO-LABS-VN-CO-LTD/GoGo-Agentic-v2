@@ -179,7 +179,7 @@ export function unitPartitionProblems(scripts: Record<string, string>, cwd: stri
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('./trusted-admission/policy.json', import.meta.url), 'utf8')));
-  const [slot, file] = process.argv.slice(2);
+  const [slot, file, target] = process.argv.slice(2);
   if (!slot) {
     const { scripts } = JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> };
     const problems = [...registryProblems(policy, integrationShards), ...unitPartitionProblems(scripts, process.cwd())];
@@ -190,11 +190,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const gate = policy.roster.find(entry => entry.slot === slot);
   if (gate?.kind !== 'tap' || !file) {
-    console.error('Usage: slot-report.ts [<slot> <tap-log>]  (no arguments: registry consistency check)');
+    console.error('Usage: slot-report.ts [<slot> <tap-log> [<target-sha>]]  (no arguments: registry consistency check)');
     process.exit(2);
   }
-  // #578: the standing bans of the measured checkout's ledger (CI runs from its root), as TA binds them.
-  const retiredCases = checkoutBans(process.cwd(), gate.slot);
+  const retiredCases = checkoutBans(process.cwd(), gate.slot, target);
   const report = slotReport(gate, readFileSync(file, 'utf8'), retiredCases);
   console.log(JSON.stringify(report, null, 2));
   // Owner 2026-12-10: the minimum covers every observed case. A pending raise fails like a lost case.

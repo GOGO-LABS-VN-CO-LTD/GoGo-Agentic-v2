@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -66,9 +66,9 @@ void test('#426 ci-shards.ts and policy.json describe every counted slot identic
   mkdirSync(join(cwd, 'test/brain'), { recursive: true });
   const file = join(cwd, 'unit.tap');
   writeFileSync(file, unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[6]}\n`));
-  const cli = (ledger: object[]) => {
+  const cli = (ledger: object[], ...target: string[]) => {
     writeFileSync(join(cwd, ledgerPath), JSON.stringify({ version: 1, retired: ledger }));
-    return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), new URL('../../tools/slot-report.ts', import.meta.url).pathname, slotB, file],
+    return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), new URL('../../tools/slot-report.ts', import.meta.url).pathname, slotB, file, ...target],
       { cwd, encoding: 'utf8' });
   };
   const entry = { slot: slotB, file: rule.testFile, blob: '1'.repeat(40), cases: rule.cases };
@@ -79,6 +79,21 @@ void test('#426 ci-shards.ts and policy.json describe every counted slot identic
   assert.equal(cli([{ ...entry, slot: 'integration-v2-unit-a' }]).status, 0);
   writeFileSync(join(cwd, rule.testFile), '');
   assert.equal(cli([entry]).status, 1);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  git('add', '--', ledgerPath);
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Target bans retired cases');
+  const target = git('rev-parse', 'HEAD');
+  const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.ok(workflow.includes('RETIREMENT_TARGET_SHA: ${{ github.event.pull_request.base.sha }}'));
+  assert.match(workflow, /docker run [^\n]*-e RETIREMENT_TARGET_SHA /u);
+  assert.match(workflow, /tools\/slot-report\.ts [^\n]*v2-unit\.tap [^\n]*RETIREMENT_TARGET_SHA/u);
+  const behind = cli([], target);
+  assert.equal(behind.status, 1, behind.stderr);
+  assert.match(behind.stderr, /V2 unit TAP reports a retired case/);
+  const candidateOnly = 'new candidate retirement';
+  writeFileSync(file, unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${candidateOnly}\n`));
+  assert.match(cli([{ ...entry, cases: [candidateOnly] }], target).stderr, /V2 unit TAP reports a retired case/);
 });
 
 void test('#426 registry drift is reported per field', () => {

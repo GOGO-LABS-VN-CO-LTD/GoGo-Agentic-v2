@@ -8,6 +8,7 @@ import type { TestContext } from 'node:test';
 import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, failureReceiptSchema, hash, policyPath, policySchema, rosterDigest } from '../../tools/trusted-admission/contract.ts';
+import { withRetiredCaseBans } from '../../tools/trusted-admission/effective-policy.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 
@@ -143,6 +144,12 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
   const rule = { slot: ruleSlot, cases: retiredNames, to: activeB.minimum - 7 };
   const retiredB = { ...activeB, minimum: rule.to, retiredCases: [...rule.cases] };
   const cutPolicy = { ...policy, roster: policy.roster.map(gate => gate.slot === rule.slot ? retiredB : gate) };
+  const bans = new Map([[ruleSlot, retiredNames]]);
+  for (const list of [{ conditionalCases: [...activeB.conditionalCases, retiredNames[0]!] },
+    { requiredCase: retiredNames[1]! }, { requiredCases: [retiredNames[2]!] }, { pilotCases: [retiredNames[3]!] }]) {
+    const proposed = { ...policy, roster: policy.roster.map(gate => gate.slot === ruleSlot ? { ...activeB, ...list } : gate) };
+    assert.throws(() => withRetiredCaseBans(policy, bans, proposed), /protected list contains a retired case/i);
+  }
   const cutRequest = executorRequest({ ...request.binding, pullRequest: 577, rosterDigest: rosterDigest(cutPolicy.roster) }, cutPolicy,
     request.controller, request.nonce);
   assert.deepEqual(cutRequest.roster.find(gate => gate.slot === rule.slot), retiredB);

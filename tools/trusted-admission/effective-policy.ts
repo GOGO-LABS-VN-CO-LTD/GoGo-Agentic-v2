@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { policySchema, unitExpectation, type Policy } from './contract.ts';
-import { resolvePolicyRetirements, type MeasureBase, type RetirementTrees, type SlotCut } from './retirement.ts';
+import { protectedNamesOf, resolvePolicyRetirements, type MeasureBase, type RetirementTrees, type SlotCut } from './retirement.ts';
 import { pilotCasesForGate, temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export function parsePolicyBlob(blob: Buffer): Policy {
@@ -63,13 +63,19 @@ function retirementCut(source: TapGate, next: TapGate, cut: SlotCut): TapGate | 
 }
 
 /** #578 F-01: the standing bans of the ledger bind every effective gate they name, whether or not the policy changed. */
-export function withRetiredCaseBans(policy: Policy, bans: ReadonlyMap<string, readonly string[]>): Policy {
+export function withRetiredCaseBans(policy: Policy, bans: ReadonlyMap<string, readonly string[]>, proposed = policy): Policy {
   if (bans.size === 0) return policy;
+  const protectedName = protectedNamesOf(policy);
+  const proposedName = proposed === policy ? protectedName : protectedNamesOf(proposed);
+  for (const [slot, names] of bans) {
+    if (names.some(name => protectedName(slot, name) || proposedName(slot, name))) {
+      throw new Error(`Protected list contains a retired case from ${slot}`);
+    }
+  }
   return { ...policy, roster: policy.roster.map(gate => {
     const names = bans.get(gate.slot);
     if (gate.kind !== 'tap' || !names?.length) return gate;
-    const kept = names.filter(name => !(gate.conditionalCases ?? []).includes(name));
-    return kept.length ? { ...gate, retiredCases: [...kept] } : gate;
+    return { ...gate, retiredCases: [...names] };
   }) };
 }
 
@@ -130,5 +136,5 @@ export function effectivePolicy(active: Policy, proposed: Policy, cuts: readonly
 export function admittedPolicy(trees: RetirementTrees, readBlob: (oid: string) => Buffer, active: Policy,
   proposed: Policy | undefined, measure: MeasureBase | undefined): Policy {
   const { cuts, bans } = resolvePolicyRetirements(trees, readBlob, active, measure);
-  return withRetiredCaseBans(proposed ? effectivePolicy(active, proposed, cuts) : active, bans);
+  return withRetiredCaseBans(proposed ? effectivePolicy(active, proposed, cuts) : active, bans, proposed);
 }

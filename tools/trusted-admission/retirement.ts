@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -129,11 +129,33 @@ export function forwardsToSurvivor(path: string, source: string, candidate: Tree
   const ownValue = file.statements.some(statement => !declare(statement) && (ts.isFunctionDeclaration(statement) ||
     ts.isClassDeclaration(statement) || ts.isVariableStatement(statement) || ts.isEnumDeclaration(statement)));
   if (ownValue) return false;
-  return file.statements.some(statement => {
-    const specifier = (ts.isExportDeclaration(statement) || ts.isImportDeclaration(statement)) &&
-      statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier.text : undefined;
-    const target = specifier ? relative(path, specifier) : undefined;
+  const survives = (specifier: import('typescript').Expression | undefined) => {
+    const target = specifier && ts.isStringLiteral(specifier) ? relative(path, specifier.text) : undefined;
     return target !== undefined && occupies(candidate, target);
+  };
+  const imported = new Set<string>();
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !survives(statement.moduleSpecifier)) continue;
+    const clause = statement.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    if (clause.name) imported.add(clause.name.text);
+    const bindings = clause.namedBindings;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings)) imported.add(bindings.name.text);
+    else for (const element of bindings.elements) if (!element.isTypeOnly) imported.add(element.name.text);
+  }
+  return file.statements.some(statement => {
+    if (ts.isExportAssignment(statement)) {
+      let value = statement.expression;
+      while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) ||
+          ts.isNonNullExpression(value) || ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)) value = value.expression;
+      return ts.isIdentifier(value) && imported.has(value.text);
+    }
+    if (!ts.isExportDeclaration(statement) || statement.isTypeOnly) return false;
+    const clause = statement.exportClause;
+    if (!clause || ts.isNamespaceExport(clause)) return survives(statement.moduleSpecifier);
+    return clause.elements.some(element => !element.isTypeOnly && (statement.moduleSpecifier
+      ? survives(statement.moduleSpecifier) : imported.has((element.propertyName ?? element.name).text)));
   });
 }
 
@@ -142,14 +164,15 @@ const implementationLines = (source: string) => new Set(source.split('\n').map(l
   .filter(line => line.length >= 10 && !line.startsWith('import ')));
 
 /**
- * F-07: an added `src/` or `tools/` TypeScript file of the candidate that carries at least half of the module's
+ * F-07: a changed `src/` or `tools/` TypeScript file of the candidate that carries at least half of the module's
  * implementation lines is an (edited) move or rename, as Git's default rename threshold would read it.
  */
 function movedTo(trees: RetirementTrees, source: string, readBlob: (oid: string) => Buffer): string | undefined {
   const lines = implementationLines(source);
   if (lines.size === 0) return undefined;
   for (const [path, entry] of trees.candidate) {
-    if (!/^(?:src|tools)\/.+\.ts$/.test(path) || trees.base.has(path) || entry.mode !== '100644') continue;
+    if (!/^(?:src|tools)\/.+\.ts$/.test(path) || trees.base.get(path)?.oid === entry.oid ||
+        (entry.mode !== '100644' && entry.mode !== '100755')) continue;
     let shared = 0;
     for (const line of implementationLines(decoder.decode(readBlob(entry.oid)))) if (lines.has(line)) shared++;
     if (shared * 2 >= lines.size) return path;
@@ -159,7 +182,7 @@ function movedTo(trees: RetirementTrees, source: string, readBlob: (oid: string)
 
 /**
  * Production witnesses of one deleted test file: imported modules under src/ or tools/ that are the same blob in the
- * three protected trees, gone from the candidate (path and below), not moved or renamed (same blob anywhere, or an added
+ * three protected trees, gone from the candidate (path and below), not moved or renamed (same blob anywhere, or a changed
  * file with most of its lines) and not a mere re-export of a surviving module.
  */
 function witnesses(trees: RetirementTrees, path: string, source: string, readBlob: (oid: string) => Buffer) {
@@ -280,16 +303,19 @@ export function derivePolicyRetirements(trees: RetirementTrees, readBlob: (oid: 
   return derive(trees, readBlob, unitSlots(active), protectedNamesOf(active), measure);
 }
 
-/**
- * slot-report (F-08): the bans of the measured checkout's ledger. TA admits a candidate only when that ledger equals the
- * protected merge-base ledger plus the derived entries, so for a current branch this is the protected ban set; a branch
- * behind the tip can only miss newer bans, never ban a name TA admits.
- */
-export function checkoutBans(root: string, slot: string): string[] | undefined {
+/** CI measures the checkout with both its own retirements and the event target's standing bans. */
+export function checkoutBans(root: string, slot: string, target?: string): string[] {
   const path = join(root, ledgerPath);
-  if (!existsSync(path)) return undefined;
-  const names = bannedNames(ledgerSchema.parse(JSON.parse(readFileSync(path, 'utf8'))).retired, slot);
-  return names.length > 0 ? names : undefined;
+  const entries = existsSync(path) ? ledgerSchema.parse(JSON.parse(readFileSync(path, 'utf8'))).retired : [];
+  if (target) {
+    if (!oid.safeParse(target).success) throw new Error('Invalid retirement target SHA');
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    // Before the ledger was introduced, a valid target tree had no entries.
+    if (git('ls-tree', target, '--', ledgerPath).trim()) {
+      entries.push(...ledgerSchema.parse(JSON.parse(git('show', `${target}:${ledgerPath}`))).retired);
+    }
+  }
+  return bannedNames(entries, slot);
 }
 
 const record = z.strictObject({ outcome: z.enum(['pass', 'fail']), name: z.string(), nesting: z.number().int().nonnegative(),
@@ -315,8 +341,8 @@ export function fileMeasurement(lines: readonly string[]): FileMeasurement | und
   return { counted, skipped, todo };
 }
 
-/** Per-file limit of the protected base measurement. A slower file earns no credit; nothing else waits on it. */
-const measureFileTimeout = 120_000;
+// Leave at least four of the controller's eight minutes for other work.
+const measurementBudgetMs = 240_000;
 const codeRoot = fileURLToPath(new URL('../..', import.meta.url));
 
 /**
@@ -326,12 +352,19 @@ const codeRoot = fileURLToPath(new URL('../..', import.meta.url));
  * command and file, so re-inspections reuse them.
  */
 const measured = new Map<string, FileMeasurement | null>();
-export function gitBaseMeasurer(repository: string, commit: string): MeasureBase {
+export function gitBaseMeasurer(repository: string, commit: string, budgetMs = measurementBudgetMs): MeasureBase {
   const cache = measured;
+  let deadline: number | undefined;
   return (script, files) => {
     const key = (file: string) => `${repository}\0${commit}\0${script}\0${file}`;
     const missing = files.filter(file => !cache.has(key(file)));
     if (missing.length > 0) {
+      const end = deadline ??= Date.now() + Math.min(budgetMs, measurementBudgetMs);
+      const remaining = () => {
+        const ms = end - Date.now();
+        if (ms <= 0) throw new Error('Retirement measurement budget exhausted');
+        return ms;
+      };
       const tokens = script.split(' ');
       const runner = tokens.indexOf('node');
       const prefix = tokens.slice(0, runner);
@@ -345,8 +378,10 @@ export function gitBaseMeasurer(repository: string, commit: string): MeasureBase
         const home = join(directory, 'home');
         mkdirSync(tree);
         mkdirSync(home);
-        const archive = spawnSync('git', ['-C', repository, 'archive', '--format=tar', `--output=${join(directory, 'tree.tar')}`, commit]);
-        if (archive.status !== 0 || spawnSync('tar', ['-xf', join(directory, 'tree.tar'), '-C', tree]).status !== 0) return undefined;
+        const archive = spawnSync('git', ['-C', repository, 'archive', '--format=tar', `--output=${join(directory, 'tree.tar')}`, commit],
+          { timeout: remaining(), killSignal: 'SIGKILL' });
+        if (archive.status !== 0 || spawnSync('tar', ['-xf', join(directory, 'tree.tar'), '-C', tree],
+          { timeout: remaining(), killSignal: 'SIGKILL' }).status !== 0) return undefined;
         symlinkSync(join(codeRoot, 'node_modules'), join(tree, 'node_modules'), 'dir');
         const env: Record<string, string> = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: tmpdir(),
           npm_config_update_notifier: 'false' };
@@ -355,14 +390,16 @@ export function gitBaseMeasurer(repository: string, commit: string): MeasureBase
           env[variable] = value.join('=');
         }
         const reporter = fileURLToPath(new URL('./inventory-reporter.ts', import.meta.url));
-        for (const [index, file] of missing.entries()) {
-          const output = join(directory, `${index}.jsonl`);
-          const args = [...flags.flatMap(token => token === '--test-reporter=tap'
-            ? [`--test-reporter=${reporter}`, `--test-reporter-destination=${output}`] : [token]), file];
-          const run = spawnSync(process.execPath, args, { cwd: tree, env, stdio: 'ignore', timeout: measureFileTimeout });
-          const result = run.status === 0 && existsSync(output) ? fileMeasurement(readFileSync(output, 'utf8').split('\n')) : undefined;
-          cache.set(key(file), result ?? null);
-        }
+        const output = (index: number) => join(directory, `${index}.jsonl`);
+        const commands = missing.map((file, index) => [...flags.flatMap(token => token === '--test-reporter=tap'
+          ? [`--test-reporter=${reporter}`, `--test-reporter-destination=${output(index)}`] : [token]), file]);
+        const worker = fileURLToPath(new URL('./measure-files.ts', import.meta.url));
+        const run = spawnSync(process.execPath, [worker], { cwd: tree, env, input: JSON.stringify({ commands, deadline: end - 1000 }),
+          timeout: remaining(), killSignal: 'SIGKILL' });
+        if (run.status !== 0) return undefined;
+        const batch = missing.map((_, index) => fileMeasurement(readFileSync(output(index), 'utf8').split('\n')));
+        remaining();
+        for (const [index, file] of missing.entries()) cache.set(key(file), batch[index] ?? null);
       } catch {
         return undefined;
       } finally {

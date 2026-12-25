@@ -208,6 +208,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && matrix.name != 'v2-verify' && '0' || '1' }}
           persist-credentials: false
       - name: Check Docker on the runner
         run: &check_docker |
@@ -223,12 +224,13 @@ jobs:
       - name: ${{ matrix.gate }} (${{ env.CANDIDATE_SHA }})
         if: steps.receipt.outputs.reused != 'true'
         env:
+          RETIREMENT_TARGET_SHA: ${{ github.event.pull_request.base.sha }}
           V2_SCRIPT: ${{ matrix.script }}
           V2_SLOT: ${{ matrix.name }}
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           printf 'Candidate %s on %s\n' "$(git rev-parse HEAD)" "$RUNNER_NAME"
-          docker run --rm -v "$PWD":/src:ro -e V2_SCRIPT -e V2_SLOT node:22.22.2 sh -ec '
+          docker run --rm -v "$PWD":/src:ro -e RETIREMENT_TARGET_SHA -e V2_SCRIPT -e V2_SLOT node:22.22.2 sh -ec '
             mkdir -p /check
             cp -a /src/. /check/
             chown -R node:node /check
@@ -241,7 +243,7 @@ jobs:
                 npm run \"\$V2_SCRIPT\"
               else
                 npm run \"\$V2_SCRIPT\" | tee /tmp/v2-unit.tap
-                node --import tsx tools/slot-report.ts \"\$V2_SLOT\" /tmp/v2-unit.tap
+                node --import tsx tools/slot-report.ts \"\$V2_SLOT\" /tmp/v2-unit.tap \"\$RETIREMENT_TARGET_SHA\"
               fi"'
 
   v2:

@@ -9,7 +9,7 @@ import type { TestContext } from 'node:test';
 import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
-import { ledgerPath, readLedger, valueImports } from '../../tools/trusted-admission/retirement.ts';
+import { forwardsToSurvivor, gitBaseMeasurer, ledgerPath, readLedger, valueImports } from '../../tools/trusted-admission/retirement.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
@@ -834,6 +834,19 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   const gateB = (policy: typeof protectedPolicy) => policy.roster.find((gate): gate is Tap => gate.kind === 'tap' && gate.slot === slotB)!;
 
   // GREEN: one file, the measured N (a helper-registered case included), proof and bans bound into the request digest.
+  // A cold batch that runs out of time cannot publish or cache partial measurements.
+  const fixtureScript = command([alpha, beta, gamma, delta]);
+  assert.equal(gitBaseMeasurer(dir, retireBase, 1)(fixtureScript, [alpha, beta]), undefined);
+  const measureSlots = gitBaseMeasurer(dir, retireBase);
+  assert.deepEqual(measureSlots(fixtureScript, [alpha])?.get(alpha)?.counted, counted[alpha]);
+  // Simulate time spent in the first slot. The next cold file cannot start a fresh controller budget.
+  const later = Date.now() + 8 * 60_000;
+  const clock = t.mock.method(Date, 'now', () => later);
+  try {
+    assert.equal(measureSlots(fixtureScript, [beta]), undefined);
+  } finally {
+    clock.mock.restore();
+  }
   const alphaHead = cut('Retire alpha', retireBase);
   const alphaCut = admit(alphaHead);
   const alphaGate = gateB(alphaCut.policy);
@@ -865,6 +878,13 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   const viaEntryLedger = [{ ...entry(alpha), blob: blobOid(alphaSource('', '../../src/alpha-entry.ts')) }];
   assert.equal(gateB(admit(cut('Retire alpha and its re-export', viaEntry, { remove: [alpha, 'src/alpha.ts', 'src/alpha-entry.ts'],
     ledger: viaEntryLedger }), viaEntry).policy).minimum, FROM - 2);
+  const survivor = new Map([['src/shared.ts', { mode: '100644', oid: blobOid(sources['src/shared.ts']!) }]]);
+  const forwards = (source: string) => forwardsToSurvivor('src/config.ts', source, survivor);
+  assert.equal(forwards("import type { Shared } from './shared.ts'; export default { value: 1 } satisfies Shared;"), false);
+  assert.equal(forwards("import { type Shared } from './shared.ts'; export type { Shared };"), false);
+  assert.equal(forwards("export { type Shared } from './shared.ts';"), false);
+  assert.equal(forwards("import { config as original } from './shared.ts'; export { original as default };"), true);
+  assert.equal(forwards("import config from './shared.ts'; export default config;"), true);
   // GREEN: an ordinary PR under the stage rule gains no field and keeps the protected roster digest.
   reset(retireBase);
   write('README.md', '# Ordinary\n');
@@ -893,6 +913,9 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   const next = admit(nextHead, alphaHead);
   assert.deepEqual(gateB(next.policy), { ...activeB, minimum: FROM - 2, retiredCases: ['alpha one', 'alpha two'] });
   assert.throws(() => observeSuite(gateB(next.policy), withName('ok 1 - alpha one\n')), /retired case/);
+  reset(alphaHead);
+  write(policyPath, policyWithB({ ...activeB, minimum: FROM - 2, conditionalCases: [...activeB.conditionalCases!, 'alpha one'] }));
+  assert.throws(() => admit(snapshot('Propose a retired conditional name', alphaHead), alphaHead), /protected list contains a retired case/i);
   // F-04: restoring the old test path outside the slot command exempts nothing.
   reset(alphaHead);
   write(alpha, sources[alpha]!);
@@ -921,6 +944,8 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   refused('Module moved outside src/tools', bare('Move the module', retireBase, { extra: () => write('lib/alpha.ts', alphaModule) }));
   refused('Module renamed with edits', bare('Rename the module with edits', retireBase,
     { extra: () => write('src/impl/alpha-impl.ts', `${alphaModule}export const alphaNote = 'edited while moving';\n`) }));
+  refused('Implementation appended to an existing module', bare('Fold alpha into beta', retireBase,
+    { extra: () => write('src/beta.ts', sources['src/beta.ts']! + alphaModule) }));
   refused('Re-export of a surviving module', bare('Delete only the re-export', viaEntry, { remove: [alpha, 'src/alpha-entry.ts'] }), viaEntry);
   refused('One of two files has no witness', bare('Alpha with beta but beta module kept', retireBase, {
     remove: [alpha, beta, 'src/alpha.ts'], files: [gamma, delta], b: { ...activeB, minimum: FROM - 4 } }));

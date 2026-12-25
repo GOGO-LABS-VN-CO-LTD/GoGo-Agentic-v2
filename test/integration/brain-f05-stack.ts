@@ -8,6 +8,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { join } from 'node:path';
 import { sha256 } from '../../src/contracts/digests.ts';
+import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
+import { bootstrap, seedDeployment } from './pg-fixture.ts';
 
 // Reserved, non-deliverable (RFC 2606 example.org; no MX for the subdomain). Cognee validates registration with
 // pydantic EmailStr / email-validator, which refuses special-use names such as `.invalid` or `.test` outright.
@@ -233,4 +236,88 @@ export async function exportF05Registrations(stack: F05Stack, seed: NativeSeed) 
   const graph = await f05Call(stack, stack.adminOrigin, `/api/v1/datasets/${seed.datasetId}/graph`,
     { client: stack.operator, headers: { authorization: 'Bearer ' + seed.token } });
   return f05RegistrationsFromGraph(json(graph, 'graph export'), seed.documents);
+}
+
+/**
+ * The compose PostgreSQL the gate's DSN points at, migrated and provisioned exactly like PG-A (pg-fixture bootstrap:
+ * roles, migrations, fixture logins incl. v2_brain_gate_fixture). Waits, bounded, for the server to accept logins.
+ */
+export async function bootstrapF05Postgres(stack: F05Stack, timeoutMs = 60_000): Promise<ConnectionPool> {
+  const password = readFileSync(join(stack.runDir, 'secrets', 'pg-admin-password'), 'utf8').trim();
+  const admin = postgresPool(`postgres://postgres:${password}@127.0.0.1:${stack.pgPort}/test`, 2,
+    { connectionTimeoutMillis: 5_000 });
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const ready = await withConnection(admin, client => client.query('SELECT 1')).then(() => true, () => false);
+    if (ready) break;
+    if (Date.now() >= deadline) {
+      await admin.end();
+      throw new Error('f05: compose PostgreSQL not ready');
+    }
+    await pause(1_000);
+  }
+  await bootstrap(admin);
+  await seedDeployment(admin);
+  return admin;
+}
+
+// Worker ops that read dataset storage; mirrors collector.py READ_OPS (pinned in entrypoints.json).
+const readOps: Readonly<Record<string, readonly number[]>> = {
+  KuzuSubprocessSession: [12], LanceDBSubprocessSession: [110, 112, 120, 121, 126, 130, 131],
+};
+export type CollectorEvent = Readonly<{
+  kind: string; request?: string | null; dispatch?: string | null; listener?: string; path?: string; status?: number | null;
+  session?: string; op?: number; incarnation?: string; seq?: number;
+}>;
+export type CollectorRecord = Readonly<{ collectorSeq: number; kind: string; event?: CollectorEvent }>;
+
+export function collectorRecords(stack: F05Stack): CollectorRecord[] {
+  let text = '';
+  try { text = readFileSync(stack.collectorLog, 'utf8'); } catch { return []; }
+  return text.split('\n').filter(Boolean).map(line => {
+    const record = JSON.parse(line) as { collector_seq?: unknown; kind?: unknown; event?: CollectorEvent };
+    assert.ok(typeof record.collector_seq === 'number' && typeof record.kind === 'string', 'collector record shape');
+    return { collectorSeq: record.collector_seq, kind: record.kind, ...(record.event ? { event: record.event } : {}) };
+  });
+}
+
+/**
+ * An acknowledged sequence boundary. The recorder emits a request's `exit` only after the collector fsynced and
+ * acknowledged every earlier event of that process, so once the exit of a marker request (admin listener,
+ * `/openapi.json`, nothing else in flight) is in the log, every read before the marker sits below its sequence.
+ * Measured windows start after it; setup reads (seed, cognify, export) can never be counted in them.
+ */
+export async function collectorBoundary(stack: F05Stack, timeoutMs = 15_000): Promise<number> {
+  const before = collectorRecords(stack).at(-1)?.collectorSeq ?? 0;
+  const marker = await f05Call(stack, stack.adminOrigin, '/openapi.json', { client: stack.operator });
+  assert.equal(marker.status, 200, 'collector marker request');
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const records = collectorRecords(stack).filter(record => record.collectorSeq > before);
+    const entry = records.find(record => record.event?.kind === 'entry' && record.event.listener === 'admin'
+      && record.event.path === '/openapi.json');
+    const exit = entry && records.find(record => record.event?.kind === 'exit' && record.event.request === entry.event?.request);
+    if (exit) return exit.collectorSeq;
+    if (Date.now() >= deadline) throw new Error('f05: collector boundary not acknowledged');
+    await pause(250);
+  }
+}
+
+/** Events after a boundary: gate-listener entries, read-op backend events, and any gap/restart that voids the window. */
+export function collectorWindow(stack: F05Stack, after: number) {
+  const records = collectorRecords(stack);
+  const window = records.filter(record => record.collectorSeq > after);
+  const sequence = records.every((record, index) => record.collectorSeq === index + 1);
+  const voided = window.some(record => record.kind === 'gap' || record.kind === 'collector_start');
+  const events = window.flatMap(record => record.kind === 'event' && record.event ? [record.event] : []);
+  return {
+    complete: sequence && !voided,
+    entries: events.filter(event => event.kind === 'entry'),
+    reads: events.filter(event => event.kind === 'backend' && (readOps[event.session ?? ''] ?? []).includes(event.op ?? -1)),
+  };
+}
+
+/** Front attempt lines (one per connection); `waitForLines` covers the session-end write delay. */
+export function frontAttempts(stack: F05Stack): string[] {
+  try { return readFileSync(stack.frontAttempts, 'utf8').split('\n').filter(Boolean); } catch { return []; }
 }

@@ -4,8 +4,20 @@
 //
 // Commit 1 of the oracle design (night/brainb1-oracle-design.md): native auth on the shared gate origin (decision 1),
 // SNI from the pin through the front (decision 2), and the native user, seed and registration export from a real
-// cognify (decisions 5 and 6). The R/A/E/U cells are added by commit 2.
+// cognify (decisions 5 and 6). Commit 2 adds the cells this stack runs deterministically without the GoGo issuance
+// chain: an acknowledged collector boundary after setup reads, the direct-route binding rejections at the gate
+// (A = 0 by ledger, E = 0 by recorder, one front attempt each) and the admin-listener search refusal.
+//
+// BLOCKED here, with the reason and where each runs once unblocked:
+// - Seeded search 1/1/1/1 per mode, late R/spend, revoke (three orders, role/scope/epoch/gate), A->C and C->E,
+//   reservation uniqueness and token race through the receiver, restart replay, crash before E and lost ACK after E,
+//   real U: every R needs a live 0037 claim, which needs the D1 tenants and the D2 registry route, worker login,
+//   inventory receipt and broker issuance on this compose PostgreSQL (postgres.test.ts seed and the
+//   brain-provider-registry.ts setup the D2 fixture does not yet cover). CI + mini once that setup is ported.
+// - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
+//   (brain-real) on the isolated deployment; CI only checks fail-closed on missing evidence.
 import assert from 'node:assert/strict';
+import { createPrivateKey, generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,9 +25,16 @@ import { test } from 'node:test';
 import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-auth.ts';
 import { createBrainIngressClient } from '../../src/brain/ingress-ipc-client.ts';
 import { listenBrainIngress } from '../../src/brain/ingress-ipc-server.ts';
+import { admissionHeader } from '../../src/brain/receiver.ts';
+import { mintAdmissionToken } from '../../src/brain/receiver-token.ts';
+import type { AdmissionIssuer, AdmissionScope } from '../../src/brain/receiver-token.ts';
+import { searchBodyBytes } from '../../src/brain/receiver-wire.ts';
+import { sha256 } from '../../src/contracts/digests.ts';
+import { withConnection } from '../../src/persistence/postgres.ts';
+import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
-import { exportF05Registrations, f05Call, f05NativeEmail, loadF05Stack, seedF05Native, waitF05Ready,
-  waitForLines } from './brain-f05-stack.ts';
+import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
+  frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
 import type { F05Stack, NativeSeed } from './brain-f05-stack.ts';
 
 const optedIn = process.env.V2_COGNEE_IT === '1';
@@ -41,6 +60,9 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   assert.ok(runDir && buildDir, 'F05_RUN_DIR and F05_BUILD_DIR are required in the cognee lane');
   const stack: F05Stack = loadF05Stack(runDir);
   await waitF05Ready(stack);
+  // The gate's ledger functions exist only once the compose PostgreSQL is provisioned like PG-A.
+  const admin: ConnectionPool = await bootstrapF05Postgres(stack);
+  t.after(() => admin.end());
   const front = (path: string, options: Parameters<typeof f05Call>[3] = {}) => f05Call(stack, stack.frontOrigin, path, options);
   let seed: NativeSeed | undefined;
   let servedOpenApi: unknown;
@@ -133,5 +155,82 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       assert.equal(evidence.includes(password), false, file);
       assert.equal(evidence.includes(jwt), false, file);
     }
+  });
+  await t.test('B1 F-05 direct route: forged, mis-bound and unreserved admission tokens at the gate admit and read nothing',
+    async () => {
+      assert.ok(seed, 'seed step ran');
+      // Setup reads (register, cognify, export) end below an acknowledged boundary; only the window after it counts.
+      const boundary = await collectorBoundary(stack);
+      const attemptsBefore = frontAttempts(stack).length;
+      const issuer: AdmissionIssuer = { issuer: stack.issuer, kid: stack.kid, privateKey: createPrivateKey(stack.admissionKey) };
+      const peer = (pem: { cert: Buffer }) => sha256(new X509Certificate(pem.cert).raw);
+      const scope = (topK = 1): AdmissionScope => ({ environmentId: 'dev-fixture', callerScopeId: 'f05/gogo/brain',
+        brainScopeId: 'f05-brain-scope', brainId: 'f05-brain', datasetId: seed!.datasetId, action: 'search',
+        actorId: 'f05-actor', principalId: 'f05-principal', role: 'service', scopeEpoch: 1, grantId: 'f05-grant',
+        grantRevision: 1, grantEpoch: 1, credentialEpoch: 1, registryIncarnation: 1, searchMode: 'CHUNKS', topK });
+      const body = (topK = 1) => searchBodyBytes({ datasetIds: [seed!.datasetId], searchType: 'CHUNKS', queryText: 'ferry', topK });
+      const mint = (overrides: Partial<{ issuer: AdmissionIssuer; audience: string; peer: string; bytes: Buffer;
+        scope: AdmissionScope; deadline: number }> = {}) => mintAdmissionToken(overrides.issuer ?? issuer, {
+        audience: overrides.audience ?? stack.audience, reservationId: randomUUID(), dispatchId: randomUUID(),
+        requestDigest: sha256(overrides.bytes ?? body()), peerDigest: overrides.peer ?? peer(stack.receivers[0]),
+        deadline: overrides.deadline ?? Date.now() + 20_000, scope: overrides.scope ?? scope(),
+      }, Date.now()).token;
+      const otherKey = generateKeyPairSync('ed25519').privateKey;
+      const expiring = mint({ deadline: Date.now() + 1_200 });
+      await new Promise(resolve => setTimeout(resolve, 2_500));
+      // [label, token or null, presenting receiver leaf, body]. Every case is one connection through the front.
+      const cases: [string, string | null, { cert: Buffer; key: Buffer }, Buffer][] = [
+        ['unreserved, otherwise valid', mint(), stack.receivers[0], body()],
+        ['signature by another key', mint({ issuer: { ...issuer, privateKey: otherKey } }), stack.receivers[0], body()],
+        ['unknown kid', mint({ issuer: { ...issuer, kid: 'f05-other-kid' } }), stack.receivers[0], body()],
+        ['other issuer', mint({ issuer: { ...issuer, issuer: 'urn:gogo:f05:other' } }), stack.receivers[0], body()],
+        ['other audience', mint({ audience: 'urn:gogo:f05:other-gate' }), stack.receivers[0], body()],
+        ['bound to the other receiver leaf', mint({ peer: peer(stack.receivers[1]) }), stack.receivers[0], body()],
+        ['bytes differ from the bound digest', mint(), stack.receivers[0], body(2)],
+        ['body scope differs from the token scope', mint({ bytes: body(2) }), stack.receivers[0], body(2)],
+        ['expired at the gate clock', expiring, stack.receivers[0], body()],
+        ['no admission header', null, stack.receivers[0], body()],
+        ['unpinned same-CA receiver leaf', mint({ peer: peer(stack.unpinnedReceiver) }), stack.unpinnedReceiver, body()],
+      ];
+      for (const [label, token, client, bytes] of cases) {
+        const response = await front('/api/v1/search', { method: 'POST', client, body: bytes,
+          headers: { 'content-type': 'application/json', ...(token ? { [admissionHeader]: token } : {}) } });
+        assert.equal(response.status, 403, label);
+        assert.equal(response.body.length, 0, label + ': nothing released');
+      }
+      // A = 0: no spend row. E = 0: no gate-listener request reached Cognee and no dataset read happened.
+      const spends = await withConnection(admin, client => client.query('SELECT count(*)::int AS n FROM v2.brain_admission_spends'));
+      assert.equal(spends.rows[0]?.n, 0);
+      const end = await collectorBoundary(stack);
+      const window = collectorWindow(stack, boundary);
+      assert.equal(window.complete, true, 'collector window has no gap or restart');
+      assert.deepEqual(window.entries.filter(event => event.listener === 'gate'), [], 'no request reached Cognee');
+      assert.deepEqual(window.reads, [], 'no dataset read, correlated or not');
+      assert.ok(end > boundary);
+      // Zero resend: exactly one front attempt per request, each on the gate route.
+      const deadline = Date.now() + 15_000;
+      while (frontAttempts(stack).length < attemptsBefore + cases.length && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      const attempts = frontAttempts(stack).slice(attemptsBefore);
+      assert.equal(attempts.length, cases.length);
+      for (const line of attempts) assert.match(line, new RegExp(`sni=${stack.gateIdentity.replaceAll('.', '\\.')} upstream=\\S+:8443`));
+      t.diagnostic(`f05 direct-route cases=${cases.length} A=0 E=0 attempts=${attempts.length}`);
+    });
+
+  await t.test('B1 F-05 direct route: the admin listener never runs a search, even for the dataset owner', async () => {
+    assert.ok(seed, 'seed step ran');
+    const boundary = await collectorBoundary(stack);
+    const response = await f05Call(stack, stack.adminOrigin, '/api/v1/search', { client: stack.operator, method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + seed.token },
+      body: searchBodyBytes({ datasetIds: [seed.datasetId], searchType: 'CHUNKS', queryText: 'ferry', topK: 1 }) });
+    assert.notEqual(response.status, 200, 'refused by the patched retrieval');
+    assert.equal(response.body.includes('ferry'), false, 'no passage in the refusal');
+    await collectorBoundary(stack);
+    const window = collectorWindow(stack, boundary);
+    assert.equal(window.complete, true);
+    assert.equal(window.entries.filter(event => event.listener === 'admin' && event.path === '/api/v1/search').length, 1);
+    assert.deepEqual(window.reads, [], 'refused before the first protected read');
+    t.diagnostic(`f05 admin-search status=${response.status} E=0`);
   });
 });

@@ -101,7 +101,10 @@ export async function startF05Use(t: TestContext, stack: F05Stack, chain: F05Cha
   }
   const goalIds = new Set([...goals.values()].map(path => path.goalId));
   /** Marks `path`'s segment the one running segment (the others of this fixture first complete, in one transaction). */
+  // Same fixture rule as the seed: the segment rows have no workflow history, so the status switch also runs with
+  // foreign keys off for these fixture rows only.
   const runSegment = (path: GoalPath) => withConnection(admin, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL session_replication_role = replica');
     await sql.query(`UPDATE v2.reasoning_segments SET status='complete' WHERE scope_id=$1 AND goal_id = ANY($2) AND status='running'`,
       [scopeKey(gogo), [...goalIds]]);
     const { rowCount } = await sql.query(`UPDATE v2.reasoning_segments SET status='running'

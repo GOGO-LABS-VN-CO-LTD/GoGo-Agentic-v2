@@ -263,6 +263,10 @@ async def _call_app(app, request: Request, peer: tuple | None, allowed: set[byte
         "query_string": b"", "root_path": "", "headers": headers, "client": peer, "server": None,
         "gogo_f05_listener": "gate",
     }
+    # Recorder correlation (recorder.CORRELATION_SCOPE_KEY): the raw token, unverified, for the recorder only.
+    admission = _header(request.headers, ADMISSION_HEADER)
+    if admission:
+        scope["gogo_f05_admission"] = admission
     delivered = False
 
     async def receive():

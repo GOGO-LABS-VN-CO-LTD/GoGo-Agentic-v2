@@ -28,6 +28,9 @@ import uuid
 SOCKET_ENV = "F05_RECORDER_SOCKET"
 ACK_TIMEOUT_S = 2.0
 ADMISSION_HEADER = b"x-gogo-brain-admission"
+# The gate strips the admission header before Cognee sees the request (no identity header reaches the app), so it
+# hands the raw, unverified token to the recorder in this ASGI scope key instead. Correlation only; removed here.
+CORRELATION_SCOPE_KEY = "gogo_f05_admission"
 
 # Correlation only. Set by `wrap` from the raw request; the gate keeps its own verified context.
 _CORRELATION: contextvars.ContextVar[dict | None] = contextvars.ContextVar("gogo_f05_recorder", default=None)
@@ -131,8 +134,10 @@ def wrap(app):
         if scope.get("type") != "http":
             return await app(scope, receive, send)
         headers = dict(scope.get("headers") or [])
+        raw = scope.get(CORRELATION_SCOPE_KEY) or headers.get(ADMISSION_HEADER)
+        scope = {key: value for key, value in scope.items() if key != CORRELATION_SCOPE_KEY}
         request_id = str(uuid.uuid4())
-        correlation = {"request": request_id, "dispatch": _dispatch_from_token(headers.get(ADMISSION_HEADER))}
+        correlation = {"request": request_id, "dispatch": _dispatch_from_token(raw)}
         token = _CORRELATION.set(correlation)
         inbound = hashlib.sha256()
         outbound = hashlib.sha256()

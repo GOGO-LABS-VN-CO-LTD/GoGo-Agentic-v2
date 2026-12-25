@@ -97,6 +97,32 @@ function json(response: F05Response, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** The gate image has no healthcheck: poll the admin listener (never the front, whose attempts log is evidence). */
+export async function waitF05Ready(stack: F05Stack, timeoutMs = 300_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const status = await f05Call(stack, stack.adminOrigin, '/openapi.json', { client: stack.operator,
+      signal: AbortSignal.timeout(10_000) }).then(response => response.status, () => 0);
+    if (status === 200) return;
+    if (Date.now() >= deadline) throw new Error(`f05: gate not ready (last status ${status})`);
+    await pause(2_000);
+  }
+}
+
+/** nginx writes an attempt line when the session ends, after the client already has its response: poll for it. */
+export async function waitForLines(file: string, patterns: readonly RegExp[], timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let text = '';
+    try { text = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
+    if (patterns.every(pattern => pattern.test(text))) return text;
+    if (Date.now() >= deadline) throw new Error(`f05: ${file} lacks ${patterns.filter(p => !p.test(text)).join(', ')}`);
+    await pause(250);
+  }
+}
+
 export type SeedDocument = Readonly<{ name: string; text: string }>;
 export type NativeSeed = Readonly<{
   nativeId: string; datasetId: string; credentialFile: string; documents: readonly SeedDocument[];

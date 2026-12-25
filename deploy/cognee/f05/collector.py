@@ -37,7 +37,7 @@ MAX_LINE = 64 * 1024
 class _Log:
     def __init__(self, path: str, run: str) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW
-        self._fd = os.open(path, flags, 0o640)
+        self._fd = os.open(path, flags, 0o644)  # world-readable: the host suite reads it; only UID 2000 writes
         self._lock = threading.Lock()
         self._sequence = 0
         self.write({"kind": "collector_start", "run": run, "boot_id": _boot_id(), "pid": os.getpid()})

@@ -7,3 +7,5 @@ dist/
 __pycache__/
 *.pyc
 /.f05-build/
+/.f05-run/
+/.f05-models/

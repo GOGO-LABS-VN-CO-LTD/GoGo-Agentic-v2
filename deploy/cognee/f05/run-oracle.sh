@@ -14,12 +14,13 @@
 #        run-oracle.sh models <models-dir>   fetch the pinned weights into <models-dir>, or re-verify a restored one
 #        run-oracle.sh pki <run-dir>         fresh per-run PKI, admission key, secrets and stack.env (refuses reuse)
 #        run-oracle.sh up <run-dir> <images.env> <models-dir> | down <run-dir>
+#        run-oracle.sh run <build-dir> <models-dir>   build, models, pki, up, both suites (one TAP stream), down
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 command=${1:-}
 out=${2:-}
-usage="usage: $0 build <out-dir> | models <models-dir> | pki <run-dir> | up <run-dir> <images.env> <models-dir> | down <run-dir>"
+usage="usage: $0 build <out-dir> | models <models-dir> | pki <run-dir> | up <run-dir> <images.env> <models-dir> | down <run-dir> | run <build-dir> <models-dir>"
 if [[ "$command" == models && -n "$out" ]]; then
   if [[ -e "$out" ]]; then exec python3 -I -B "$here/fetch_models.py" verify "$here/models.json" "$out"; fi
   exec python3 -I -B "$here/fetch_models.py" fetch "$here/models.json" "$out"
@@ -112,7 +113,7 @@ if [[ "$command" == up && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   free() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
   printf 'F05_PG_PORT=%s\nF05_ADMIN_PORT=%s\nF05_FRONT_PORT=%s\nF05_MODELS_DIR=%s\n' "$(free)" "$(free)" "$(free)" "$models" \
     > "$run/ports.env"
-  compose "$run" up --detach --no-build --pull never --wait-timeout 300 postgres collector cognee-gate front \
+  compose "$run" up --detach --no-build --pull never postgres collector cognee-gate front \
     > "$run/compose-up.log" 2>&1 || { tail -n 40 "$run/compose-up.log" >&2; exit 1; }
   echo "F05 up: $run"
   exit 0
@@ -122,6 +123,24 @@ if [[ "$command" == down && -n "$out" ]]; then
   compose "$run" logs --no-color > "$run/compose.log" 2>&1 || true
   compose "$run" down --volumes --timeout 20 > "$run/compose-down.log" 2>&1
   echo "F05 down: $run"
+  exit 0
+fi
+# The integration-cognee lane. stdout carries the image identities, then exactly one TAP stream; everything else goes
+# to stderr or to files under the run directory. The stack is torn down on every exit path.
+if [[ "$command" == run && -n "$out" && -n "${3:-}" ]]; then
+  repo=$(cd "$here/../../.." && pwd)
+  "$0" build "$out"
+  build=$(cd "$out" && pwd)
+  "$0" models "$3" >&2
+  root=${F05_RUN_ROOT:-$repo/.f05-run}
+  mkdir -p "$root"
+  run="$root/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  "$0" pki "$run" >&2
+  trap '"$0" down "$run" >&2 || echo "F05 run: compose down failed" >&2' EXIT
+  "$0" up "$run" "$build/images.env" "$3" >&2
+  cd "$repo"
+  V2_PG_IT=1 V2_COGNEE_IT=1 F05_RUN_DIR="$run" F05_BUILD_DIR="$build" node --import tsx --test --test-reporter=tap \
+    --test-concurrency=1 test/integration/brain-receiver-ledger.test.ts test/integration/brain-f05-cognee.test.ts
   exit 0
 fi
 [[ "$command" == build && -n "$out" ]] || { echo "$usage" >&2; exit 2; }
@@ -141,6 +160,7 @@ grep -Fq 'F05 entrypoints: pristine ok' "$log"
 grep -Fq 'F05 entrypoints: patched ok' "$log"
 grep -Fq 'F05 entrypoints: imports ok' "$log"
 grep -Fq 'F05 routes: ok' "$log"
+grep -Fq 'F05 recorder: correlation ok' "$log"
 
 {
   printf 'run_id=%s\n' "$run_id"

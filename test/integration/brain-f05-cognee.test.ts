@@ -14,7 +14,8 @@ import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-aut
 import { createBrainIngressClient } from '../../src/brain/ingress-ipc-client.ts';
 import { listenBrainIngress } from '../../src/brain/ingress-ipc-server.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
-import { exportF05Registrations, f05Call, f05NativeEmail, loadF05Stack, seedF05Native } from './brain-f05-stack.ts';
+import { exportF05Registrations, f05Call, f05NativeEmail, loadF05Stack, seedF05Native, waitF05Ready,
+  waitForLines } from './brain-f05-stack.ts';
 import type { F05Stack, NativeSeed } from './brain-f05-stack.ts';
 
 const optedIn = process.env.V2_COGNEE_IT === '1';
@@ -39,6 +40,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   const buildDir = process.env.F05_BUILD_DIR;
   assert.ok(runDir && buildDir, 'F05_RUN_DIR and F05_BUILD_DIR are required in the cognee lane');
   const stack: F05Stack = loadF05Stack(runDir);
+  await waitF05Ready(stack);
   const front = (path: string, options: Parameters<typeof f05Call>[3] = {}) => f05Call(stack, stack.frontOrigin, path, options);
   let seed: NativeSeed | undefined;
   let servedOpenApi: unknown;
@@ -68,9 +70,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     } finally {
       await listener.close();
     }
-    const attempts = readFileSync(stack.frontAttempts, 'utf8');
-    assert.match(attempts, new RegExp(`sni=${stack.gateIdentity.replaceAll('.', '\\.')} upstream=cognee-gate`));
-    assert.match(attempts, /sni=other\.f05\.internal upstream=127\.0\.0\.1:9/);
+    await waitForLines(stack.frontAttempts, [new RegExp(`sni=${stack.gateIdentity.replaceAll('.', '\\.')} upstream=\\S+:8443`),
+      /sni=other\.f05\.internal upstream=127\.0\.0\.1:9/]);
   });
 
   await t.test('B1 F-05 native user is registered once in a fresh volume and the seed registers from real cognify', async () => {

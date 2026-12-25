@@ -88,10 +88,10 @@ export async function telegramPlanningTurnCases({ admin, goal, receipt, claimRef
   const other = { ...turn, evidence: turn.evidence.map((item, index) => index ? item : { ...item, ref: { ...item.ref, revision: 2 } }) };
   await assert.rejects(turns.prepare(other), (error: unknown) => sqlState(error) === '23505');
   assert.deepEqual(await turns.read(claimRef, 'synthesis'), turn);
-  // No reservation, no start: the start CAS refuses without the turn's G3 reservation in its window.
+  // No policy allow for this lease, no reservation: the 0117 start entry refuses and writes nothing (tgp1b-budget.md §1).
   const started = await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read', recoveryShared: true }, async sql =>
-    (await sql.query(`SELECT v2.start_telegram_planning_turn($1,$2,$3,$4,now() + interval '1 hour') AS remaining`,
-      [turn.turnId, claimRef.grantSetDigest, 'tgp-lease-test', 60_000])).rows[0]?.remaining);
+    (await sql.query('SELECT v2.start_claimed_turn($1,$2,$3,$4) AS started',
+      [turn.turnId, prepared.kind === 'prepared' ? prepared.turnDigest : '', claimRef.grantSetDigest, 60_000])).rows[0]?.started);
   assert.equal(started, null);
   assert.deepEqual(await counts(), { snapshots: 1, turns: 1, starts: 0, plans: 0 });
   return { turn, prepared };

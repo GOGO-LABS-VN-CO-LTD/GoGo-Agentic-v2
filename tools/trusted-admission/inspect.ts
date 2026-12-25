@@ -6,6 +6,8 @@ import { distPath } from '../inputs.ts';
 import { hash, policyPath, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
 import { effectivePolicy, parsePolicyBlob } from './effective-policy.ts';
+import { provenRetirements, retiredCaseRules } from './retired-cases.ts';
+import type { RetiredCaseRule } from './retired-cases.ts';
 
 type Entry = { mode: string; oid: string };
 type Tree = Map<string, Entry>;
@@ -173,7 +175,7 @@ function proofHistory(git: ReadGit, before: string, tip: string): string[][] | n
 /** The caller resolves the protected target tip and trusted control revision before inspecting Git objects. */
 export function inspect(
   directory: string, targetName: unknown, base: unknown, candidate: unknown, control: unknown,
-  boundedPushHistory = false,
+  boundedPushHistory = false, retirementRules: readonly RetiredCaseRule[] = retiredCaseRules,
 ): { evaluation: Evaluation; policy: Policy; changedPaths: string[]; policyPaths: string[] } {
   if (!isAbsolute(directory)) throw new Error('Expected an absolute path to the trusted Git repository');
   const baseSha = sha.parse(base);
@@ -233,7 +235,10 @@ export function inspect(
   const activeEntry = treeFor(policySha).get(policyPath);
   const activePolicy = readPolicy(activeEntry);
   const policyEdit = changes.find(change => change.path === policyPath);
-  const policy = policyEdit ? effectivePolicy(activePolicy, readPolicy(policyEdit.after)) : activePolicy;
+  const retired = () => provenRetirements({
+    control: treeFor(policySha), base: treeFor(baseSha), mergeBase: treeFor(mergeBaseSha), candidate: treeFor(candidateSha),
+  }, oid => git(['cat-file', 'blob', oid]), retirementRules);
+  const policy = policyEdit ? effectivePolicy(activePolicy, readPolicy(policyEdit.after), retired()) : activePolicy;
   const changedPaths = changes.map(change => change.path);
   const classified = classify(changedPaths, () => true);
   const scope = classified.integration ? 'full' : classified.v2 || !allPlainMarkdown(changes, git) ? 'v2' : 'none';

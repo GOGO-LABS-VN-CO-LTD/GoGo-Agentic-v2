@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { policySchema, unitExpectation, type Policy } from './contract.ts';
+import type { RetiredCaseRule } from './retired-cases.ts';
 import { pilotCasesForGate, temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export function parsePolicyBlob(blob: Buffer): Policy {
@@ -42,9 +43,27 @@ function recoverySplit(source: TapGate, next: TapGate, destination: TapGate | un
   return isDeepStrictEqual(next, reduced) ? reduced : undefined;
 }
 
+/**
+ * #578: a V2 unit slot may drop exactly the cases of a protected retirement rule that Git already proved: the active
+ * minimum is the rule's origin, the proposal changes nothing but the minimum to the rule's target, and no retired name
+ * is a conditional, required or pilot case. The reduced gate carries the retired names so every TAP parser rejects them.
+ */
+function retiredCasesCut(source: TapGate, next: TapGate, rule: RetiredCaseRule): TapGate | undefined {
+  const unit = unitExpectation(source);
+  const protectedNames = [...(unit?.conditionalCases ?? []), ...(source.requiredCases ?? []),
+    ...(source.requiredCase ? [source.requiredCase] : []), ...(source.pilotCases ?? [])];
+  if (!unit || source.skipped === undefined || source.conditionalCases === undefined || source.retiredCases !== undefined ||
+      source.slot !== rule.slot || source.script !== rule.script || source.minimum !== rule.from ||
+      next.minimum !== rule.to || rule.from - rule.to !== rule.cases.length || new Set(rule.cases).size !== rule.cases.length ||
+      rule.cases.some(name => protectedNames.includes(name)) ||
+      !isDeepStrictEqual(next, { ...source, minimum: rule.to })) return undefined;
+  return { ...source, minimum: rule.to, retiredCases: [...rule.cases] };
+}
+
 // Proposed TAP expectations can cross the candidate boundary under the guards below. Commands, suite titles,
 // required cases, gate version and slot selection remain owned by the protected checkout.
-export function effectivePolicy(active: Policy, proposed: Policy): Policy {
+// `retired` lists only rules proven from the protected Git trees (retired-cases.ts).
+export function effectivePolicy(active: Policy, proposed: Policy, retired: readonly RetiredCaseRule[] = []): Policy {
   const destination = (policy: Policy) => policy.roster.find(
     (gate): gate is TapGate => gate.kind === 'tap' && gate.slot === temporalPilotTransitionCloseSlot,
   );
@@ -61,6 +80,9 @@ export function effectivePolicy(active: Policy, proposed: Policy): Policy {
       const split = gate.slot === recoverySlot && next?.kind === 'tap'
         ? recoverySplit(gate, next, resume(active), resume(proposed)) : undefined;
       if (split) return split;
+      const rule = next?.kind === 'tap' ? retired.find(entry => entry.slot === gate.slot) : undefined;
+      const cut = rule && next?.kind === 'tap' ? retiredCasesCut(gate, next, rule) : undefined;
+      if (cut) return cut;
       throw new Error(`Proposed ${gate.slot} minimum must be at least ${gate.minimum}`);
     }
     const minimum = next.minimum;

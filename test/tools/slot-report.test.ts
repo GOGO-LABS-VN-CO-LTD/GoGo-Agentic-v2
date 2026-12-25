@@ -8,6 +8,7 @@ import { integrationShards, v2UnitShard } from '../../tools/ci-shards.ts';
 import { registryProblems, slotReport } from '../../tools/slot-report.ts';
 import { policySchema, type Policy } from '../../tools/trusted-admission/contract.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
+import { closedPortsRetirement, retiredCasesForScripts } from '../../tools/trusted-admission/retired-cases.ts';
 import { pilotCasesBySlot, temporalPilotCritiqueASlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 
@@ -29,10 +30,49 @@ const casesFor = (gate: Gate, count: number) => {
   return [...required, ...Array.from({ length: Math.max(0, count - required.length) }, (_, index) => `case ${index}`)];
 };
 
-void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
+void test('#426 ci-shards.ts and policy.json describe every counted slot identically', t => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
   assert.ok(tapGate('integration-v2-unit-a').minimum >= 1033, '#527 unit A fence coverage');
   assert.ok(tapGate('integration-v2-unit-b').minimum >= 1611, '#527 unit B planning coverage');
+
+  // #578: once the B command no longer runs the retired file, CI rejects any record that still carries a retired name.
+  const rule = closedPortsRetirement;
+  const b = tapGate(rule.slot);
+  const unit = v2UnitShard(rule.slot)!;
+  const command = (files: string[]) => ({ [rule.script]: ['node --import tsx --test', ...files].join(' ') });
+  assert.equal(retiredCasesForScripts(b, command([rule.testFile, 'test/guards.test.ts'])), undefined);
+  assert.deepEqual(retiredCasesForScripts(b, command(['test/guards.test.ts'])), rule.cases);
+  assert.deepEqual(retiredCasesForScripts(b, {}), rule.cases);
+  assert.equal(retiredCasesForScripts(tapGate('integration-v2-unit-a'), {}), undefined);
+  const after = { ...b, minimum: rule.to };
+  const reduced = unitTap({ ...unit, minimum: rule.to });
+  assert.deepEqual(slotReport(after, reduced, rule.cases).problems, []);
+  for (const tap of [
+    reduced.replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[0]}\n`),
+    reduced.replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[1]} # TODO\n`),
+    reduced.replace(/^(ok \d+) - offline case # SKIP offline$/mu, `$1 - ${rule.cases[2]} # SKIP offline`),
+    reduced.replace('ok 1 - case 1\n', ['# Subtest: suite', `    ok 1 - ${rule.cases[3]}`, '    1..1', 'ok 1 - suite',
+      '  ---', "  type: 'suite'", '  ...', ''].join('\n')).replace('# suites 0', '# suites 1'),
+  ]) {
+    assert.deepEqual(slotReport(after, tap, rule.cases).problems, ['V2 unit TAP reports a retired case']);
+  }
+  // Without the ban (the stage still runs the retired file) the same names count as ordinary cases.
+  const stage = unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[0]}\n`);
+  assert.deepEqual(slotReport(b, stage).problems, []);
+  // The CLI derives the ban from the package.json of the measured checkout.
+  const cwd = mkdtempSync(join(tmpdir(), 'slot-report-retired-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const file = join(cwd, 'unit.tap');
+  writeFileSync(file, unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[6]}\n`));
+  const cli = (files: string[]) => {
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: command(files) }));
+    return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'),
+      new URL('../../tools/slot-report.ts', import.meta.url).pathname, rule.slot, file], { cwd, encoding: 'utf8' });
+  };
+  const banned = cli(['test/guards.test.ts']);
+  assert.equal(banned.status, 1, banned.stderr);
+  assert.match(banned.stderr, new RegExp(`::error::${rule.slot}: V2 unit TAP reports a retired case`, 'u'));
+  assert.equal(cli([rule.testFile, 'test/guards.test.ts']).status, 0);
 });
 
 void test('#426 registry drift is reported per field', () => {

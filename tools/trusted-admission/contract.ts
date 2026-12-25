@@ -27,13 +27,19 @@ const tapGate = z.strictObject({
   skipped: count.optional(),
   conditionalCases: z.array(label).refine(names => new Set(names).size === names.length, 'Duplicate conditional case').optional(),
   pilotCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate pilot case').optional(),
+  // #578: derived only by a protected retirement rule, never read from a policy file.
+  retiredCases: z.array(label).min(1).refine(names => new Set(names).size === names.length, 'Duplicate retired case').optional(),
 }).refine(({ slot, skipped, conditionalCases, pilotCases }) =>
   (skipped === undefined && conditionalCases === undefined) ||
   (v2UnitShard(slot) !== undefined && skipped !== undefined && conditionalCases !== undefined &&
     skipped >= conditionalCases.length && pilotCases === undefined),
-  'Unit skip expectations require both skipped and conditionalCases on a V2 unit slot');
+  'Unit skip expectations require both skipped and conditionalCases on a V2 unit slot')
+  .refine(({ skipped, conditionalCases, retiredCases }) => retiredCases === undefined ||
+    (skipped !== undefined && conditionalCases !== undefined && retiredCases.every(name => !conditionalCases.includes(name))),
+  'Retired cases require unit skip expectations and cannot name a conditional case');
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
-export const policySchema = z.strictObject({
+/** The policy the protected checkout enforces, including gate fields only protected code derives. */
+export const effectivePolicySchema = z.strictObject({
   version: id,
   gateVersion: id,
   roster: z.array(gate).min(2).max(256).refine(
@@ -41,6 +47,11 @@ export const policySchema = z.strictObject({
     'Policy requires v2 first and unique slot IDs',
   ),
 });
+/** A policy file. A candidate cannot declare retired cases. */
+export const policySchema = effectivePolicySchema.refine(
+  policy => policy.roster.every(entry => entry.kind !== 'tap' || entry.retiredCases === undefined),
+  'Retired cases come only from a protected retirement rule',
+);
 
 export const scopeSchema = z.enum(['none', 'v2', 'full']);
 export const evaluationSchema = z.strictObject({
@@ -303,7 +314,7 @@ const payload = z.strictObject({
 export const contextSchema = z.strictObject({
   // Resolved from the current protected policy, PR and bound execution request.
   binding: requestBinding,
-  policy: policySchema,
+  policy: effectivePolicySchema,
   controller: expectedRun,
   executor: expectedRun,
   // Protected scheduler assignment for this attempt. Job/step display names carry no identity.

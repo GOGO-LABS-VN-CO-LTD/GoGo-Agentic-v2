@@ -9,6 +9,7 @@ import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 import { executorRequest, failureReceiptSchema, hash, policyPath, policySchema, rosterDigest } from '../../tools/trusted-admission/contract.ts';
 import { runGuest } from '../../tools/trusted-admission/gate.ts';
+import { closedPortsRetirement } from '../../tools/trusted-admission/retired-cases.ts';
 import type { GuestHost } from '../../tools/trusted-admission/gate.ts';
 
 const head = 'a'.repeat(40);
@@ -133,6 +134,47 @@ void test('GOGO-82 T5 runGuest boots a pinned standalone qcow2 with only the see
     slot, kind: 'host-rejection', reason: 'observation',
     counts: { directPassed: unit.minimum, skipped: unexpectedSkips, conditionalPassed: 0, failed: 0, todo: 0 },
   } });
+
+  // #578: the guest gate of the cut-over binds the retired names. The host parser rejects one that is still reported,
+  // even when the B total is exactly the reduced minimum, and admits the same total without it.
+  const rule = closedPortsRetirement;
+  const activeB = policy.roster.find(gate => gate.slot === rule.slot);
+  assert.ok(activeB?.kind === 'tap' && activeB.skipped !== undefined && activeB.conditionalCases !== undefined);
+  const retiredB = { ...activeB, minimum: rule.to, retiredCases: [...rule.cases] };
+  const cutPolicy = { ...policy, roster: policy.roster.map(gate => gate.slot === rule.slot ? retiredB : gate) };
+  const cutRequest = executorRequest({ ...request.binding, pullRequest: 577, rosterDigest: rosterDigest(cutPolicy.roster) }, cutPolicy,
+    request.controller, request.nonce);
+  assert.deepEqual(cutRequest.roster.find(gate => gate.slot === rule.slot), retiredB);
+  const reducedTap = unitTap({ minimum: rule.to, skipped: activeB.skipped, conditionalCases: activeB.conditionalCases });
+  const runs = [
+    reducedTap.replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[6]}\n`),
+    reducedTap.replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[5]} # SKIP retired\n`),
+    reducedTap,
+  ].map((tap, index) => {
+    const target = join(destination, `retired-${index}`);
+    mkdirSync(target);
+    return { destination: target, request: cutRequest, record: { ...record, slot: rule.slot,
+      requestArtifact: { ...record.requestArtifact, contentDigest: hash(JSON.stringify(cutRequest)) } },
+    guest: { head, status: `admission-v1 ${head} 0\n`, tap } };
+  });
+  const retiredRun = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { readFileSync } from 'node:fs';
+    import { runGate } from ${JSON.stringify(gateUrl.href)};
+    for (const { destination, request, record, guest } of JSON.parse(readFileSync(0, 'utf8'))) {
+      runGate(destination, () => ({ request, slot: record.slot, record }), () => guest);
+    }
+  `], { encoding: 'utf8', input: JSON.stringify(runs) });
+  assert.ifError(retiredRun.error);
+  assert.equal(retiredRun.status, 1, retiredRun.stderr);
+  for (const run of runs.slice(0, 2)) {
+    assert.equal(existsSync(join(run.destination, 'manifest.json')), false);
+    const rejected = failureReceiptSchema.parse(JSON.parse(readFileSync(join(run.destination, 'failure', 'manifest.json'), 'utf8')));
+    assert.deepEqual(rejected.diagnostic, { slot: rule.slot, kind: 'host-rejection', reason: 'tap' });
+  }
+  const admitted = JSON.parse(readFileSync(join(runs[2]!.destination, 'manifest.json'), 'utf8')) as
+    { observation: { directPassed: number; conditionalPassed: number } };
+  assert.equal(admitted.observation.directPassed - admitted.observation.conditionalPassed, rule.to);
+  assert.equal(existsSync(join(runs[2]!.destination, 'failure')), false);
 
   const tools = fakeTools(t, { content: 'standalone image', info: qcow2 });
   assert.deepEqual(runGuest(image('standalone image'), input), { status: `admission-v1 ${head} 0\n`, tap: 'TAP fixture\n' });

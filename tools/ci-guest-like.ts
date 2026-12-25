@@ -10,6 +10,8 @@ import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
   requireGuestImage, systemHost } from './trusted-admission/gate.ts';
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { effectivePolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
+import { parseTree } from './trusted-admission/inspect.ts';
+import { provenRetirements } from './trusted-admission/retired-cases.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
@@ -372,7 +374,14 @@ function main(protectedPath: string, candidatePath: string, head: string) {
       cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024,
     });
     const proposedPolicy = parsePolicyBlob(blob);
-    fullRoster = effectivePolicy(activePolicy, proposedPolicy).roster;
+    // The protected tip is both the control revision and the target base here, as in the admission request.
+    const tree = (revision: string) => parseTree(execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', revision], {
+      cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024,
+    }));
+    const protectedTree = tree(protectedHead);
+    const retired = provenRetirements({ control: protectedTree, base: protectedTree, mergeBase: tree(mergeBase), candidate: tree(head) },
+      oid => execFileSync('git', ['cat-file', 'blob', oid], { cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024 }));
+    fullRoster = effectivePolicy(activePolicy, proposedPolicy, retired).roster;
   }
   const lock = inputsSchema.parse(readJson(admission, 'guest-image/inputs.lock.json'));
   const nodeImage = lock.images.find(image => image.source === 'src/launcher/pins.ts NODE_BASE');

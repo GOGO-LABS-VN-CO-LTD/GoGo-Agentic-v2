@@ -137,16 +137,23 @@ function tapFailure(gate: Extract<Gate, { kind: 'tap' }>, tap: string, tapBytes:
   };
 }
 
-function observeUnitTap(lines: string[], conditionalCases: readonly string[]) {
+function observeUnitTap(lines: string[], conditionalCases: readonly string[], retiredCases: readonly string[] = []) {
   const counts = { pass: 0, fail: 0, skipped: 0, todo: 0, suites: 0 };
   const scopes = [{ records: 0, planned: false }];
   const conditional = new Map<string, boolean>();
   const invalid = 'V2 unit TAP case records do not match their plan';
+  // #578: a retired name in any record, at any depth and with any directive, rejects the slot.
+  const retired = new Set(retiredCases);
+  const requireNotRetired = (...names: string[]) => {
+    if (names.some(name => retired.has(name) || retired.has(name.trimEnd()))) throw new Error('V2 unit TAP reports a retired case');
+  };
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? '';
     const plan = /^((?: {4})*)1\.\.(\d+)$/.exec(line);
     const record = /^((?: {4})*)(ok|not ok) ([1-9]\d*) - (.+)$/.exec(line);
     if (!plan && !record) {
+      const subtest = /^(?: {4})*# Subtest: (.+)$/.exec(line)?.[1];
+      if (subtest !== undefined) requireNotRetired(subtest.replaceAll('\\#', '#'));
       if (/^\s*(?:Bail out!|(?:ok|not ok)(?:\s|$)|1\.\.)/i.test(line)) throw new Error(invalid);
       continue;
     }
@@ -172,6 +179,7 @@ function observeUnitTap(lines: string[], conditionalCases: readonly string[]) {
     const outcome = directive?.[1]?.toUpperCase() === 'TODO' ? 'todo'
       : directive ? 'skipped' : record[2] === 'ok' ? 'pass' : 'fail';
     const name = label.slice(0, directive?.index ?? label.length).replaceAll('\\#', '#');
+    requireNotRetired(name, label.replaceAll('\\#', '#'));
     const diagnosticIndent = indent + '  ';
     let suite = false;
     if (lines[index + 1] === diagnosticIndent + '---') {
@@ -214,7 +222,7 @@ export function observeSuite(gate: Gate, tap: string, command = gate.script): Ob
     const failed = summary('fail');
     const skipped = summary('skipped');
     const todo = summary('todo');
-    const records = observeUnitTap(lines, unit.conditionalCases);
+    const records = observeUnitTap(lines, unit.conditionalCases, gate.retiredCases);
     if (summary('cancelled') !== 0 || tests !== passed + failed + skipped + todo ||
         passed !== records.pass || failed !== records.fail || skipped !== records.skipped ||
         todo !== records.todo || summary('suites') !== records.suites) {

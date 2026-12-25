@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { v2UnitShards } from '../../tools/ci-shards.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
-import { executorRequest, gateCommand, hash, policyPath, policySchema, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { executorRequest, gateCommand, hash, policyPath, policySchema, protectedCaseLabel, rosterDigest, selectRoster } from '../../tools/trusted-admission/contract.ts';
+import { closedPortsRetirement } from '../../tools/trusted-admission/retired-cases.ts';
 import { requireUnchangedPolicy } from '../../tools/trusted-admission/control.ts';
 import { fixtures } from '../../tools/trusted-admission/e2e-fixtures.ts';
 import { inspect, parseTree, verifiedChanges } from '../../tools/trusted-admission/inspect.ts';
@@ -685,7 +687,7 @@ void test('#489 inspect binds a V2-only executor request to every V2 slot', t =>
 });
 
 void test('#558 inspect admits only the exact recovery cut-over to the protected resume slot', t => {
-  const { dir, write, snapshot } = newRepo(t);
+  const { dir, write, snapshot, reset } = newRepo(t);
   type Tap = Extract<(typeof protectedPolicy.roster)[number], { kind: 'tap' }>;
   // The stage-1 protected gates, fixed so the cut-over keeps proving its own admission after it merges.
   const kept = ['#415/A-02 Owner quarantine resolution requires trusted proof', '#415/A-05 abandon decision belongs to its Owner command'];
@@ -758,4 +760,119 @@ void test('#558 inspect admits only the exact recovery cut-over to the protected
   // The resume slot can only move cases it already names in the protected policy.
   assert.throws(() => inspect(dir, 'develop', staged, snapshot('Move through an unprotected resume edit', widened), staged),
     /recovery minimum must be at least 16/);
+
+  // #578: the protected retirement of the closed-ports cases follows the same pattern from data the rule owns.
+  // Kept inside this test so the stage does not change the unit A count; the B pin requires B to stay 1650.
+  const rule = closedPortsRetirement;
+  const blobOid = (bytes: string) => createHash('sha1').update(`blob ${Buffer.byteLength(bytes)}\0`).update(bytes).digest('hex');
+  assert.deepEqual([rule.slot, rule.script, rule.from, rule.to, rule.testFile, rule.cases.length],
+    ['integration-v2-unit-b', 'test:v2:b', 1650, 1643, 'test/brain/closed-ports.test.ts', 7]);
+  assert.deepEqual(rule.files.map(({ path }) => path), ['src/brain/closed-ports.ts', rule.testFile]);
+  assert.deepEqual(rule.files.map(({ oid }) => oid),
+    ['4db494857d219f7fa7192c9b8c01fcc59924898d', 'b266934edf3c250fa59f39626080263e4beece3f']);
+  const unitB = find(rule.slot);
+  assert.ok(unitB?.kind === 'tap' && unitB.skipped !== undefined && unitB.conditionalCases !== undefined);
+  for (const name of rule.cases) {
+    assert.equal(unitB.conditionalCases.includes(name), false, name);
+    for (const gate of protectedPolicy.roster) assert.equal(protectedCaseLabel(gate.slot, name), 'unknown', name);
+  }
+  // Until #577 deletes them, the live files are exactly the pinned blobs and name each case once.
+  for (const { path, oid } of rule.files) {
+    if (existsSync(join(root, path))) assert.equal(blobOid(readFileSync(join(root, path), 'utf8')), oid, path);
+  }
+  if (existsSync(join(root, rule.testFile))) {
+    const source = readFileSync(join(root, rule.testFile), 'utf8');
+    for (const name of rule.cases) assert.equal(source.split(`void test('${name}'`).length, 2, name);
+  }
+
+  const activeB: Tap = { ...unitB, minimum: rule.from };
+  const policyWithUnits = (b: Tap, a?: Tap) => JSON.stringify({ ...protectedPolicy, roster: protectedPolicy.roster.map(gate =>
+    gate.slot === rule.slot ? b : a && gate.slot === a.slot ? a : gate) });
+  const prefix = 'V2_PG_IT=0 V2_G5_WORKSPACE_IT=0 V2_TEMPORAL_IT=0 V2_TEMPORAL_UNIT=0 node --import tsx --test --test-reporter=tap --test-concurrency=1';
+  const unitFiles = [rule.testFile, 'test/brain/cognee.test.ts', 'test/guards.test.ts'];
+  const packageJson = (files: string[]) => JSON.stringify({ scripts: { [rule.script]: [prefix, ...files].join(' ') } }, null, 2);
+  const moduleBytes = 'export const closedPorts = true;\n';
+  const testBytes = "void test('closed ports fixture', () => {});\n";
+  write(policyPath, policyWithUnits(activeB));
+  write('package.json', packageJson(unitFiles));
+  write(rule.files[0]!.path, moduleBytes);
+  write(rule.testFile, testBytes);
+  const retireBase = snapshot('#578 protected base with the closed ports');
+  // Only the blob OIDs differ from the protected rule: the fixture cannot reproduce the deleted bytes.
+  const fixtureRule = { ...rule, files: [{ path: rule.files[0]!.path, oid: blobOid(moduleBytes) }, { path: rule.testFile, oid: blobOid(testBytes) }] };
+  const retiredB: Tap = { ...activeB, minimum: rule.to };
+  const cut = (message: string, { remove = rule.files.map(({ path }) => path), files = unitFiles.slice(1), b = retiredB,
+    a }: { remove?: string[]; files?: string[]; b?: Tap; a?: Tap } = {}) => {
+    reset(retireBase);
+    for (const path of remove) rmSync(join(dir, path));
+    write('package.json', packageJson(files));
+    write(policyPath, policyWithUnits(b, a));
+    return snapshot(message, retireBase);
+  };
+  const admit = (head: string, base = retireBase, rules = [fixtureRule]) => inspect(dir, 'develop', base, head, base, false, rules);
+  const exactHead = cut('#577 retires the closed ports');
+  const exact = admit(exactHead);
+  const effectiveB = exact.policy.roster.find((gate): gate is Tap => gate.kind === 'tap' && gate.slot === rule.slot)!;
+  assert.deepEqual(effectiveB, { ...retiredB, retiredCases: [...rule.cases] });
+  assert.throws(() => requireUnchangedPolicy(exact.evaluation), /policy changed/);
+  const request = executorRequest({ ...exact.evaluation, repositoryId: 1, pullRequest: 577 }, exact.policy,
+    { runId: 21, attempt: 1 }, 'a'.repeat(64));
+  assert.equal(rosterDigest(request.roster), exact.evaluation.rosterDigest);
+  assert.deepEqual(request.roster.find(gate => gate.slot === rule.slot), effectiveB);
+  assert.notEqual(rosterDigest(request.roster.map(gate => gate === effectiveB || gate.slot !== rule.slot ? gate
+    : { ...effectiveB, retiredCases: rule.cases.slice(1) })), exact.evaluation.rosterDigest);
+  // The protected pin does not match the fixture bytes, so the real rule denies the same diff.
+  assert.throws(() => inspect(dir, 'develop', retireBase, exactHead, retireBase), /unit-b minimum must be at least 1650/);
+  // A candidate cannot declare the names itself.
+  assert.throws(() => policySchema.parse(JSON.parse(policyWithUnits(effectiveB))), /protected retirement rule/);
+  assert.throws(() => admit(cut('Candidate declares retired cases', { b: effectiveB })), /protected retirement rule/);
+
+  const counts = { minimum: rule.to, skipped: activeB.skipped!, conditionalCases: activeB.conditionalCases! };
+  requireObservation(observeSuite(effectiveB, unitTap(counts)), effectiveB);
+  const withRetired = (tap: string, line: string) => tap.replace('ok 1 - case 1\n', line);
+  const retiredTaps = [
+    withRetired(unitTap(counts), `ok 1 - ${rule.cases[0]}\n`),
+    withRetired(unitTap(counts), `ok 1 - ${rule.cases[1]} # TODO later\n`),
+    unitTap(counts).replace(/^(ok \d+) - offline case # SKIP offline$/m, `$1 - ${rule.cases[2]} # SKIP offline`),
+    withRetired(unitTap(counts), ['# Subtest: closed ports', `    ok 1 - ${rule.cases[3]}`, '    1..1', 'ok 1 - closed ports',
+      '  ---', "  type: 'suite'", '  ...', ''].join('\n')).replace('# suites 0', '# suites 1'),
+    withRetired(unitTap(counts), `not ok 1 - ${rule.cases[4]}\n`),
+  ];
+  // The total stays 1643 in the first case: only the retired name turns the gate red.
+  for (const tap of retiredTaps) assert.throws(() => observeSuite(effectiveB, tap), /V2 unit TAP reports a retired case/);
+  // On the stage the cases still pass under the protected 1650 gate.
+  const stageTap = withRetired(unitTap({ ...counts, minimum: rule.from }), `ok 1 - ${rule.cases[0]}\n`);
+  requireObservation(observeSuite(activeB, stageTap), activeB);
+
+  const unitA = find('integration-v2-unit-a') as Tap;
+  const deniedCuts: [string, Parameters<typeof cut>[1], RegExp][] = [
+    ['Lowers B by 6', { b: { ...activeB, minimum: rule.to + 1 } }, /unit-b minimum must be at least 1650/],
+    ['Lowers B by 8', { b: { ...activeB, minimum: rule.to - 1 } }, /unit-b minimum must be at least 1650/],
+    ['Keeps the module', { remove: [rule.testFile] }, /unit-b minimum must be at least 1650/],
+    ['Keeps the test file', { remove: [rule.files[0]!.path] }, /unit-b minimum must be at least 1650/],
+    ['Drops another file from B', { files: unitFiles.slice(2) }, /unit-b minimum must be at least 1650/],
+    ['Still runs the retired file', { files: unitFiles }, /unit-b minimum must be at least 1650/],
+    ['Reorders B', { files: unitFiles.slice(1).reverse() }, /unit-b minimum must be at least 1650/],
+    ['Changes the skip count', { b: { ...retiredB, skipped: activeB.skipped! - 1 } }, /unit-b minimum must be at least 1650/],
+    ['Drops a conditional case', { b: { ...retiredB, conditionalCases: activeB.conditionalCases!.slice(1) } },
+      /unit-b minimum must be at least 1650/],
+    ['Changes the B title', { b: { ...retiredB, title: 'V2 unit B retired' } }, /unit-b minimum must be at least 1650/],
+    ['Lowers A instead', { b: activeB, a: { ...unitA, minimum: unitA.minimum - 7 } }, /unit-a minimum must be at least/],
+  ];
+  for (const [reason, change, error] of deniedCuts) assert.throws(() => admit(cut(reason, change)), error, reason);
+  // A candidate that deletes the files without the policy edit keeps the protected 1650 gate and no ban.
+  reset(retireBase);
+  for (const { path } of rule.files) rmSync(join(dir, path));
+  write('package.json', packageJson(unitFiles.slice(1)));
+  const unedited = admit(snapshot('Deletes without lowering', retireBase));
+  assert.deepEqual(unedited.policy.roster.find(gate => gate.slot === rule.slot), activeB);
+
+  // After the cut-over the active minimum is 1643: a second decrease is denied and the next PR carries no ban.
+  reset(exactHead);
+  write(policyPath, policyWithUnits({ ...retiredB, minimum: rule.to - 7 }));
+  assert.throws(() => admit(snapshot('Second decrease', exactHead), exactHead), /unit-b minimum must be at least 1643/);
+  reset(exactHead);
+  write('README.md', '# Next PR\n');
+  const next = admit(snapshot('Next PR after the cut-over', exactHead), exactHead);
+  assert.deepEqual(next.policy.roster.find(gate => gate.slot === rule.slot), retiredB);
 });

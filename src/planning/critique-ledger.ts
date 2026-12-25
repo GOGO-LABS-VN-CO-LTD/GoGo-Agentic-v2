@@ -256,8 +256,23 @@ export type PlanReviewAuthority = {
   findingClosure?: Pick<FindingClosureSources, 'readFix' | 'readVerification'>;
 };
 
-export async function requirePlanCritique(sql: Sql, context: TenantContext, plan: PlanVersion,
-  authority: PlanReviewAuthority | undefined, publishing = false) {
+export type PlanCritiqueChecks = {
+  records: CritiqueRecord[]; schedule: z.infer<typeof Schedule>; mapped: PlanVersion['planning']['checks'][number]['bindings'][number]['acceptance'];
+  requirements: z.infer<typeof ContextRequirements>; current: CritiqueEntry[];
+};
+
+/** Digest of the attested critique ledger a decision saw: any later entry (verdict, disposition) changes it. */
+export function critiqueHistoryDigest(records: readonly CritiqueRecord[]) {
+  return canonicalDigest(records.map(record => canonicalDigest(record)).sort());
+}
+
+/**
+ * The SQL-local half of the plan critique (#575): ledger history and completeness, freshness by the database clock,
+ * the requirements digest, acceptance mapping and Owner questions. A Telegram decision runs this live; only the
+ * evidence re-read is replaced by a consumed critique attestation.
+ */
+export async function planCritiqueChecks(sql: Sql, plan: PlanVersion, authority: PlanReviewAuthority | undefined,
+  publishing = false): Promise<PlanCritiqueChecks> {
   const records = await history(sql, plan);
   const state = critiqueState(plan, records);
   if (!state.ready || !state.schedule) return deny('independent_plan_critique_required');
@@ -277,9 +292,16 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
   if (canonicalDigest(questions(plan.planning.ownerQuestions)) !== canonicalDigest(questions(authority.ownerQuestions))) {
     return deny('unbound_plan_question');
   }
+  return { records, schedule: state.schedule, mapped, requirements, current: state.current };
+}
+
+/** The evidence half: re-export the scheduled and cited sources under `context` and check contracts and closures. */
+export async function readPlanCritiqueEvidence(context: TenantContext, plan: PlanVersion, authority: PlanReviewAuthority,
+  checks: PlanCritiqueChecks, publishing = false) {
+  const { records, schedule, mapped, requirements } = checks;
   await withTimeout(async signal => {
-    const observed = await authority.readEvidence(context, plan.path, state.schedule!.evidence, signal);
-    if (observed.manifestDigest !== state.schedule!.manifestDigest) return deny('stale_critique_evidence');
+    const observed = await authority.readEvidence(context, plan.path, schedule.evidence, signal);
+    if (observed.manifestDigest !== schedule.manifestDigest) return deny('stale_critique_evidence');
     const acceptance = new Set(observed.acceptance.map(({ assertionId, ref }) => canonicalDigest({ assertionId, ref })));
     if (mapped.some(({ assertionId, evidence: ref }) => !acceptance.has(canonicalDigest({ assertionId, ref })))) {
       return deny('invalid_plan_acceptance_mapping');
@@ -308,7 +330,7 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
         return deny('invalid_plan_contract_binding');
       }
     }
-    for (const entry of state.current) {
+    for (const entry of checks.current) {
       if ('proofDigest' in entry && (await authority.readEvidence(context, plan.path, [entry.source], signal, 'citation')).manifestDigest !== entry.proofDigest) {
         return deny('stale_critique_evidence');
       }
@@ -324,7 +346,13 @@ export async function requirePlanCritique(sql: Sql, context: TenantContext, plan
       }
     }
   }, 4_500, 'planning_evidence_timeout');
-  return state.schedule;
+}
+
+export async function requirePlanCritique(sql: Sql, context: TenantContext, plan: PlanVersion,
+  authority: PlanReviewAuthority | undefined, publishing = false) {
+  const checks = await planCritiqueChecks(sql, plan, authority, publishing);
+  await readPlanCritiqueEvidence(context, plan, authority!, checks, publishing);
+  return checks.schedule;
 }
 
 export async function readPlanCritique(sql: Sql, plan: PlanVersion) {

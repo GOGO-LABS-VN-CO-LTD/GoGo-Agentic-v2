@@ -412,7 +412,7 @@ CREATE FUNCTION v2.telegram_planning_grant(target_attempt text, target_binding t
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT g.body FROM v2.telegram_planning_attempts a
     JOIN v2.telegram_planning_attempt_grants b USING (scope_id, attempt_id)
-    JOIN v2.grants g USING (scope_id, grant_id, revision, revoke_epoch)
+    JOIN v2.grants g ON (g.scope_id, g.grant_id, g.revision, g.revoke_epoch) = (b.scope_id, b.grant_id, b.revision, b.revoke_epoch)
   WHERE (a.scope_id, a.attempt_id, a.environment_id) = (v2.selected_scope(), target_attempt, v2.setting('environment'))
     AND b.binding = target_binding AND v2.setting('channel') = 'worker' AND v2.setting('role') = 'service'
     AND (a.worker_actor::text, a.worker_principal::text) = (v2.setting('actor'), v2.setting('principal'))

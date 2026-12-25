@@ -234,7 +234,11 @@ type BrokerRequest = { purpose: string; action: 'read' | 'export'; snapshot?: bo
   preplanCloseIssuance?: true; order?: { lineage: string; sequence: number; token: string };
   // TGP-P1b: a transaction that mints a grant (0114). It takes the shared recovery lock first, then binds its tenant,
   // then the recovery gate exclusively, before any Goal lock.
-  planningClaim?: true };
+  planningClaim?: true;
+  // TGP-P1b: a claimed planning attempt's provider start (and later publish). It takes the shared recovery lock before
+  // the journal head and the normal shared gate, so recovery's exclusive lock order is never inverted; the transaction
+  // then fences the route/binding/pin keys and rechecks the attempt on this same connection.
+  recoveryShared?: true };
 
 const tenantBindings = new WeakMap<Sql, { context: TenantContext; request: BrokerRequest; head: JournalHead;
   deployment: DeploymentBinding | undefined }>();
@@ -299,6 +303,7 @@ export class ConnectionBroker {
         if (locked.rows[0]?.ready !== true) return deny('denial_authority_unavailable');
         return work(sql);
       }
+      if (request.recoveryShared) await sql.query('SELECT pg_advisory_xact_lock_shared(171, 2)');
       const head = JournalHeadSchema.parse(await transactionIO(() => this.denials.head()));
       const gate = await sql.query(request.preplanCloseIssuance
         ? 'SELECT v2.lock_preplan_close_gate($1, $2) AS ready'
@@ -719,7 +724,7 @@ const registryRecoveryCuts = {
   'recovery/109': { names: recovery109Migrations, manifest: recovery109Manifest, failure: 'recovery_109' },
   'recovery/112': { names: recovery112Migrations, manifest: recovery112Manifest, failure: 'recovery_112' },
   'recovery/114': { names: migrations, manifest: new Map([...recovery112Manifest,
-    ['0114_telegram_planning_attempts.sql', '7b50625ffb30123047ab229ef3474f297405712050b01e9d839f23ee574da358']]), failure: 'recovery_114' },
+    ['0114_telegram_planning_attempts.sql', '9c7544bf7396f70864eb06f4a83ed8e16d49fc59b4dfc7a64d5d6b0da89b1a64']]), failure: 'recovery_114' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

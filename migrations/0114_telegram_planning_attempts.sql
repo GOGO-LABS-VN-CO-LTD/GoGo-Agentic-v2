@@ -86,8 +86,12 @@ CREATE POLICY telegram_planning_publish_epoch_append ON v2.grant_epochs FOR INSE
   WITH CHECK (grant_id ~ '^tgp-publish-[0-9a-f]{64}$' AND revision = 1 AND revoke_epoch = 0 AND v2.telegram_planning_actor(scope_id));
 
 -- What the definer reads beyond earlier grants: the create projection and the active intake Topic of this Goal.
+-- Columns the claim and live definers read that earlier grants to v2_policy do not cover. Row policies exist already
+-- (routes/topics 0099); goal_heads, goals, the pin and outbox scope/goal/control columns come from 0068/0085/0093.
+GRANT SELECT (route_id) ON v2.telegram_intake_routes TO v2_policy;
+GRANT SELECT (generation, route_id, goal_id) ON v2.telegram_intake_topics TO v2_policy;
 GRANT SELECT (sequence) ON v2.outbox TO v2_policy;
-GRANT SELECT (sequence, lineage, token) ON v2.workflow_steps TO v2_policy;
+GRANT SELECT (scope_id, goal_id, sequence, lineage, token) ON v2.workflow_steps TO v2_policy;
 CREATE POLICY telegram_planning_outbox_read ON v2.outbox FOR SELECT TO v2_policy USING (v2.telegram_planning_actor(scope_id));
 CREATE POLICY telegram_planning_step_read ON v2.workflow_steps FOR SELECT TO v2_policy USING (v2.telegram_planning_actor(scope_id));
 
@@ -227,6 +231,113 @@ END $$;
 ALTER FUNCTION v2.claim_telegram_planning(text,text,bigint,text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.claim_telegram_planning(text,text,bigint,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.claim_telegram_planning(text,text,bigint,text) TO v2_app;
+
+-- Live authority of a claimed attempt, rechecked inside every provider-start (and later publish) transaction on that
+-- transaction's own connection. The caller holds the shared recovery lock, the open gate and the route/binding/pin keys.
+-- Any purpose of the signed worker may ask (the start transaction runs under `reason`); only the attempt's own worker
+-- session gets an answer about it. Returns 'live' or the parking code; it never writes and never extends anything.
+CREATE FUNCTION v2.telegram_planning_live(target_attempt text, target_plan text, target_grant text) RETURNS text
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  s text := v2.selected_scope();
+  env text := v2.setting('environment');
+  a v2.telegram_planning_attempts;
+  g record;
+  latest record;
+BEGIN
+  IF v2.setting('channel') IS DISTINCT FROM 'worker' OR v2.setting('role') IS DISTINCT FROM 'service'
+      OR NOT EXISTS (SELECT 1 FROM v2.deployment d WHERE d.singleton AND (d.environment_id, d.policy_digest) = (env, v2.setting('policy'))) THEN
+    RETURN 'unclaimable';
+  END IF;
+  SELECT * INTO a FROM v2.telegram_planning_attempts x WHERE (x.scope_id, x.attempt_id, x.environment_id) = (s, target_attempt, env)
+    AND (x.plan_id::text, x.grant_id::text) = (target_plan, target_grant)
+    AND (x.worker_actor::text, x.worker_principal::text) = (v2.setting('actor'), v2.setting('principal'));
+  IF NOT FOUND THEN RETURN 'unclaimable'; END IF;
+  SELECT x.owner_actor, x.owner_id INTO g FROM v2.goals x WHERE (x.scope_id, x.goal_id) = (s, a.goal_id);
+  IF NOT EXISTS (SELECT 1 FROM v2.goal_heads h WHERE (h.scope_id, h.goal_id) = (s, a.goal_id) AND h.plan_id IS NULL
+      AND NOT h.workflow_fenced AND NOT h.workflow_terminal_pending AND h.scope_epoch = a.scope_epoch
+      AND h.workflow_lineage = a.create_lineage AND ('goal-' || h.workflow_key) = a.logical_run_id) THEN
+    RETURN 'unclaimable';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM v2.telegram_intake_routes r WHERE r.route_id = a.route_id AND r.active AND (r.environment_id, r.scope_id) = (env, s))
+      OR NOT EXISTS (SELECT 1 FROM v2.telegram_bindings tb WHERE tb.binding_id = a.binding_id AND tb.active
+        AND (tb.environment_id, tb.scope_id, tb.goal_id) = (env, s, a.goal_id)) THEN
+    RETURN 'unclaimable';
+  END IF;
+  SELECT m.revision, m.manifest_digest INTO latest FROM v2.telegram_planning_manifests m
+    WHERE (m.environment_id, m.route_id, m.scope_id) = (env, a.route_id, s) ORDER BY m.revision DESC LIMIT 1;
+  IF NOT FOUND OR (latest.revision, latest.manifest_digest::text) IS DISTINCT FROM (a.manifest_revision, a.manifest_digest::text) THEN
+    RETURN 'manifest_changed';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM v2.g5_owner_key_pin k WHERE (k.environment_id, k.spki_digest) = (env, a.signer_digest)) THEN
+    RETURN 'manifest_unpinned';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM v2.memberships m WHERE (m.scope_id, m.actor_id, m.principal_id) = (s, a.worker_actor, a.worker_principal)
+        AND m.active AND m.role = 'service' AND m.epoch = a.membership_epoch
+        AND 'command' = ANY(m.privileges::text[]) AND m.purposes::text[] @> ARRAY['command','planning'])
+      OR NOT EXISTS (SELECT 1 FROM v2.memberships m WHERE (m.scope_id, m.actor_id, m.principal_id) = (s, g.owner_actor, g.owner_id)
+        AND m.active AND m.role = 'owner') THEN
+    RETURN 'manifest_mismatch';
+  END IF;
+  IF a.expires_at <= clock_timestamp() THEN RETURN 'grant_expired'; END IF;
+  IF EXISTS (SELECT 1 FROM v2.denials d WHERE (d.scope_id, d.kind, d.target_id) = (s, 'revoke_grant', a.grant_id))
+      OR NOT EXISTS (SELECT 1 FROM v2.grant_epochs e WHERE (e.scope_id, e.grant_id, e.revision, e.revoke_epoch)
+        = (s, a.grant_id, a.grant_revision, a.grant_revoke_epoch)) THEN
+    RETURN 'grant_revoked';
+  END IF;
+  RETURN 'live';
+END $$;
+ALTER FUNCTION v2.telegram_planning_live(text,text,text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.telegram_planning_live(text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.telegram_planning_live(text,text,text) TO v2_app;
+
+-- Write-side fence (tgp1b-grant.md "thứ tự revoke"). Memberships, grants, grant epochs, identity bindings and the
+-- deployment already take the recovery gate FOR UPDATE (0003/0026 lock_policy_change), which a planning transaction holds
+-- exclusively. The route, its Topic binding and the Owner key pin do not: each writer here takes the exclusive form of the
+-- advisory key the planning transaction holds shared, so a deactivation or rotation either commits first and is seen,
+-- or waits for the claim, provider start or publish to commit.
+CREATE FUNCTION v2.telegram_planning_route_fence() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
+BEGIN
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended('telegram-planning-manifest:' || OLD.environment_id || ':' || OLD.route_id, 0));
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('telegram-planning-manifest:' || NEW.environment_id || ':' || NEW.route_id, 0));
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER telegram_planning_route_fence BEFORE INSERT OR UPDATE OR DELETE ON v2.telegram_intake_routes
+  FOR EACH ROW EXECUTE FUNCTION v2.telegram_planning_route_fence();
+REVOKE ALL ON FUNCTION v2.telegram_planning_route_fence() FROM PUBLIC;
+
+-- 0099 fences only bindings that become active; a deactivation (or delete) must wait for a planning holder too.
+CREATE FUNCTION v2.telegram_planning_binding_fence() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('telegram-intake-binding:' || OLD.bot_id, 0));
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER telegram_planning_binding_fence BEFORE UPDATE OR DELETE ON v2.telegram_bindings
+  FOR EACH ROW EXECUTE FUNCTION v2.telegram_planning_binding_fence();
+REVOKE ALL ON FUNCTION v2.telegram_planning_binding_fence() FROM PUBLIC;
+
+CREATE FUNCTION v2.telegram_planning_pin_fence() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, v2, pg_temp AS $$
+BEGIN
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended('telegram-planning-pin:' || OLD.environment_id, 0));
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('telegram-planning-pin:' || NEW.environment_id, 0));
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER telegram_planning_pin_fence BEFORE INSERT OR UPDATE OR DELETE ON v2.g5_owner_key_pin
+  FOR EACH ROW EXECUTE FUNCTION v2.telegram_planning_pin_fence();
+REVOKE ALL ON FUNCTION v2.telegram_planning_pin_fence() FROM PUBLIC;
 
 -- The claim takes the recovery gate exclusively before the Goal lock, because its grant insert must (0003
 -- lock_policy_change), so no shared gate holder can be waiting on this Goal. The caller holds the shared recovery

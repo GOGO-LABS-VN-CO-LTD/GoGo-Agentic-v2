@@ -36,6 +36,7 @@ import type { OwnerTask } from './prompt.ts';
 import { launcherTool, LAUNCH_MS, MAX_PROMPT_BYTES } from './routes.ts';
 import type { ReasoningProvider, Role } from './routes.ts';
 import { baseTurn, boundInvocation, LaunchArguments, nextScratch, turnRoute } from './store.ts';
+import type { TelegramPlanningAttempts } from '../persistence/telegram-planning-claim.ts';
 import type { Observation, ReasoningStore, TurnRequest } from './store.ts';
 
 const Notice = z.enum(['provider_busy','v1_reserved','budget_exhausted','provider_unavailable','provider_quarantined',
@@ -57,6 +58,9 @@ type Config = {
   };
   requirements(path: GoalPath): Promise<ContextRequirements>;
   decision?: (path: GoalPath, questionId: string, signal: AbortSignal) => Promise<DecisionNeed | undefined>;
+  // TGP-P1b: the claimed production Telegram attempt (0114). `verify` rechecks it before a claimed synthesis may start
+  // without a checkpoint; `fence` rechecks it inside every provider-start transaction on that transaction's connection.
+  planning?: Pick<TelegramPlanningAttempts, 'verify' | 'fence'>;
   recipient(path: GoalPath, role: Role): Subject;
   // A trusted operator adapter ensures the shared V1 credential slot and measured host reserve.
   v1Permit(provider: Provider): Promise<(() => void) | null>;
@@ -77,7 +81,8 @@ function reconcileStartup(launcher: DockerLauncher, slots: ProviderSlots) {
 // Pass this adapter to Effects for the dedicated read-only tool. #43 invokes
 // it again in its start transaction, after asynchronous launch preparation.
 export function authorizeReasoningEvidence(store: ReasoningStore, resolve: ResolveEffect, turn: TurnRequest,
-  window: string, manifestDigest: string, nonce: string, parent: AbortSignal, candidateRef?: EvidenceRef, claim?: Turn): ResolveEffect {
+  window: string, manifestDigest: string, nonce: string, parent: AbortSignal, candidateRef?: EvidenceRef, claim?: Turn,
+  planning?: Config['planning']): ResolveEffect {
   return async (context, intent, input, state, readout) => {
     if (context !== store.context) return deny('wrong_reasoning_context');
     const args = LaunchArguments.parse(input);
@@ -104,6 +109,10 @@ export function authorizeReasoningEvidence(store: ReasoningStore, resolve: Resol
     });
     const facts = await resolve(context, intent, args, state, readout);
     signal.throwIfAborted();
+    if (args.planningClaim) {
+      if (!planning) return deny('planning_claim_unverified');
+      await planning.fence(readout.sql, args.planningClaim);
+    }
     const reasoning = await store.authorizeStart(intent.path, intent.expectedRevision, window, turn, manifestDigest, nonce, readout, claim);
     return { ...facts, reasoning };
   };
@@ -159,7 +168,11 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
     const prior = args.previous && await store.readCheckpoint(path, args.previous, signal);
     // A plan critique starts from its verified request. A graph Challenger
     // continues the preceding reasoning checkpoint.
-    const scratch = critique ? EMPTY_SCRATCH : nextScratch(prior, turn);
+    // A claimed create-origin synthesis is verified live before it may run without a preceding checkpoint.
+    const planning = config.planning;
+    const claimVerified = args.planningClaim === undefined ? false
+      : planning ? await planning.verify(args.planningClaim, signal) : deny('planning_claim_unverified');
+    const scratch = critique ? EMPTY_SCRATCH : nextScratch(prior, turn, claimVerified);
 
     const attemptId = attempt.deliveryAttemptId;
     const notify = async (code: Notice, failure?: LaunchFailure) => {
@@ -296,7 +309,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
         return persist(wait('budget_exhausted'), null);
       }
 
-      const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal, candidateRef, claim),
+      const effects = new Effects(config.broker, authorizeReasoningEvidence(store, config.resolveEffect, turn, config.window, manifestDigest, slot.nonce, signal, candidateRef, claim, config.planning),
         config.resolvePlanDigests, config.effectPolicy, input.checkWorkflowDispatch);
       let observation: Observation | undefined;
       let apiResult: Awaited<ReturnType<ApiTurn>> | undefined;
@@ -384,7 +397,7 @@ export async function createReasoningActivity(config: Config): Promise<RunReason
           if (!hasTerminalReceipt(parsed.receipt)) return { kind: 'response_lost' };
           const receipt = { evidenceId: attemptId, revision: attempt.sequence, digest: canonicalDigest(observation) };
           return { kind: 'single_match', receipt };
-        }, { invokeTimeoutMs: LAUNCH_MS, prePlan }) === 'confirmed';
+        }, { invokeTimeoutMs: LAUNCH_MS, prePlan, recoveryShared: args.planningClaim !== undefined }) === 'confirmed';
       } catch (error) {
         const start = await store.attemptStart(turn);
         if (!didStart() && start !== 'started') {

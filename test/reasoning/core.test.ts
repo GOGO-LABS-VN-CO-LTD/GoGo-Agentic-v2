@@ -20,6 +20,7 @@ import { EMPTY_SCRATCH, evaluate, GRAPH_VERSION } from '../../src/reasoning/grap
 import { hasTerminalReceipt, readCli, settlement } from '../../src/reasoning/receipt.ts';
 import { CLI_ROUTES, defaultSelection, launcherTool, loadRouteRegistry, modelIdentity, ROUTES, type Role, type RouteBinding } from '../../src/reasoning/routes.ts';
 import { boundInvocation, Checkpoint, checkpointRef, nextScratch, parseTurn, ReasoningStore as RoutedStore } from '../../src/reasoning/store.ts';
+import { LaunchArguments } from '../../src/reasoning/checkpoint.ts';
 import { reconcileReasoning } from '../../src/reasoning/reconcile.ts';
 import { reduce } from '../../src/temporal/workflows/protocol.ts';
 import type { Snapshot } from '../../src/temporal/workflows/protocol.ts';
@@ -101,6 +102,21 @@ void test('checkpoint loss, old versions, poisoned scratch, stale route and othe
   assert.throws(() => nextScratch(null, { ...turn, args: { ...turn.args, role: 'challenger' } }), /reasoning_checkpoint_required/);
   assert.throws(() => nextScratch(record, turn), /stale_reasoning_checkpoint/);
   assert.throws(() => nextScratch({ ...record, path: { ...record.path, scope: productB } }, turn), /stale_reasoning_checkpoint/);
+  // #574 TGP-P1b: only a synthesis carrying a 0114 claim that the caller verified live starts without a checkpoint.
+  const planningClaim = { attemptId: 'tgp-attempt-' + '1'.repeat(64), planId: 'tgp-plan-' + '2'.repeat(64), grantId: 'tgp-publish-' + '3'.repeat(64) };
+  const synthesis = { ...turn, args: { ...turn.args, role: 'synthesis' as const, previous: null } };
+  const claimed = { ...synthesis, args: { ...synthesis.args, planningClaim } };
+  assert.throws(() => nextScratch(null, synthesis), /reasoning_checkpoint_required/);
+  assert.throws(() => nextScratch(null, synthesis, true), /reasoning_checkpoint_required/);
+  assert.throws(() => nextScratch(null, claimed), /reasoning_checkpoint_required/);
+  assert.throws(() => nextScratch(null, { ...claimed, args: { ...claimed.args, role: 'challenger' } }, true), /reasoning_checkpoint_required/);
+  assert.deepEqual(nextScratch(null, claimed, true), { corrections: 0, objection: null, preceding: null });
+  // The claim binds only a create-origin synthesis.
+  assert.equal(LaunchArguments.safeParse(claimed.args).success, true);
+  for (const wrong of [{ ...claimed.args, role: 'investigator' }, { ...claimed.args, previous: checkpointRef(record) },
+    { ...claimed.args, planningClaim: { ...planningClaim, extra: 1 } }]) {
+    assert.equal(LaunchArguments.safeParse(wrong).success, false);
+  }
 });
 
 void test('approved workflow waits are epoch-bound and replan fences reasoning', () => {

@@ -17,10 +17,14 @@ export type ContentStage = 'observed' | 'checkpoint';
 export const LaunchArguments = z.strictObject({
   role: Role, snapshot: snapshotSpec, input: ScopedEvidence, evidence: z.array(ScopedEvidence).max(63),
   grantEpoch: revision, previous: EvidenceRefSchema.nullable(), critiqueRequestDigest: digest.optional(),
+  // TGP-P1b: the create-origin synthesis of a claimed production Telegram attempt (0114 receipt identifiers).
+  planningClaim: z.strictObject({ attemptId: id, planId: id, grantId: id }).optional(),
 }).refine(args => new Set([args.input, ...args.evidence].map(item => canonicalDigest(item.ref))).size === args.evidence.length + 1,
   'ambiguous_reasoning_evidence')
   .refine(args => args.critiqueRequestDigest === undefined ? args.evidence.length <= 31 : (args.role === 'challenger' && args.previous === null),
-    'invalid_critique_launch_binding');
+    'invalid_critique_launch_binding')
+  .refine(args => args.planningClaim === undefined || (args.role === 'synthesis' && args.previous === null
+    && args.critiqueRequestDigest === undefined), 'invalid_planning_claim_binding');
 export type LaunchArguments = z.infer<typeof LaunchArguments>;
 
 export const Checkpoint = z.strictObject({

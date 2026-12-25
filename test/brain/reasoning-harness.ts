@@ -14,6 +14,9 @@ import { ProviderSlots } from '../../src/launcher/slots.ts';
 import { critiqueRequests } from '../../src/planning/critique.ts';
 import type { PlanCritic } from '../../src/planning/critique.ts';
 import { ConnectionBroker } from '../../src/persistence/postgres.ts';
+import { Effects } from '../../src/persistence/effects.ts';
+import type { PlanningClaimRef, TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
+import type { ApiTurn } from '../../src/reasoning/api-turn.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { createReasoningActivity } from '../../src/reasoning/activity.ts';
@@ -33,9 +36,10 @@ const policy = { effectiveConfigDigest: hash, ownerEnabledCompact: false, infras
   skillDigest: hash };
 const requirements = { acceptance: [], contracts: [] };
 
-function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: string) {
+function turnFor(role: Role, input: ScopedEvidence, critiqueRequestDigest?: string, planningClaim?: PlanningClaimRef) {
   const args = { role, snapshot: { repositoryId: 'repo-1', commit, files: [{ path: 'README.md', digest: input.ref.digest }] },
-    input, evidence: [], grantEpoch: epoch, previous: null, ...(critiqueRequestDigest ? { critiqueRequestDigest } : {}) };
+    input, evidence: [], grantEpoch: epoch, previous: null, ...(critiqueRequestDigest ? { critiqueRequestDigest } : {}),
+    ...(planningClaim ? { planningClaim } : {}) };
   const bound = effectAuthority(planAuthority(), null).recordedIntent;
   const intent = { ...bound, approvedAction: { ...bound.approvedAction, argumentsDigest: canonicalDigest(args) } };
   const deliveryAttemptId = `${role}-attempt`;
@@ -69,8 +73,18 @@ function committed(broker: Pick<ConnectionBroker, 'run'>, outcomes: BrainTurnOut
 
 // The real reasoning Activity with a stub store: the Brain gate must run before
 // assembly, budget reservation and any model launch.
+// TGP-P1b options: `planningClaim` puts a 0114 receipt into the synthesis arguments and `planning` is the worker's
+// attempt port; `reserve` lets the budget reservation succeed; `dispatch` replaces the effect dispatch (a real Effects
+// needs PostgreSQL) and `apiTurn` the provider call, so the start/settle path of the Activity itself is observable.
+export type PlanningHarness = {
+  planningClaim?: PlanningClaimRef; planning?: Pick<TelegramPlanningAttempts, 'verify' | 'fence'>; reserve?: boolean;
+  dispatch?: (invoke: Parameters<Effects['dispatch']>[4]) => Promise<'confirmed' | 'unknown'>;
+  apiTurn?: ApiTurn; attemptStart?: 'started' | 'pending' | 'absent';
+};
+
 export async function harness(t: TestContext, role: Role,
-  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string; v1Reserved?: boolean; production?: Production } = {}) {
+  options: { critique?: boolean; stopAtAssembly?: boolean; text?: string; v1Reserved?: boolean; production?: Production }
+    & PlanningHarness = {}) {
   const world = brainWorld(options.text);
   const outcomes: BrainTurnOutcome[] = [];
   const brain: BrainTurns = async (turn, signal) => {
@@ -81,14 +95,14 @@ export async function harness(t: TestContext, role: Role,
   const { plan } = planAuthority();
   const request = critiqueRequests({ ...plan, pinnedModels: [...plan.pinnedModels, modelIdentity(ROUTES.challenger)] }, policy, requirements, [world.evidence], hash)[0];
   assert.ok(request);
-  const turn = turnFor(role, world.evidence, options.critique ? canonicalDigest(request) : undefined);
+  const turn = turnFor(role, world.evidence, options.critique ? canonicalDigest(request) : undefined, options.planningClaim);
   const item: Collected = { bytes: world.bytes, ref: world.evidence.ref, provenance: {
     ref: world.evidence.ref, ownershipRoot: gogo, brain: world.evidence.brain,
     origin: { kind: 'file', repositoryId: 'repo-1', installationId: 'install-1', sourceRevision: commit, locator: 'README.md' },
     collector: 'fixture', collectedAt: start, freshUntil: '2026-12-31T00:00:00Z', corpusRevision: 'fixture',
     brainAclRevision: hash, lineage: [], contentDigest: world.evidence.ref.digest } };
   const calls = { stages: [] as string[], reserve: 0, checkpoints: [] as Checkpoint[], notices: [] as string[], noticeProviders: [] as unknown[], apiTurn: 0,
-    finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0 };
+    finish: 0, defer: 0, prepare: 0, effects: 0, planDigests: 0, recipients: 0, settle: 0, retryable: 0, observe: 0, dispatch: 0 };
   const methods = {
     load: () => Promise.resolve({ kind: 'ready' as const, turn, ownerTask: { objective: 'Read the frozen Brain evidence.' }, prePlan: true }),
     evidence: <T>(_path: unknown, _args: unknown, stage: string, signal: AbortSignal,
@@ -100,7 +114,11 @@ export async function harness(t: TestContext, role: Role,
     },
     deliverNotice: () => Promise.resolve(false),
     confirmedCritique: () => Promise.resolve(null),
-    reserve: () => { calls.reserve++; return Promise.resolve(false); },
+    reserve: () => { calls.reserve++; return Promise.resolve(options.reserve === true); },
+    attemptStart: () => Promise.resolve(options.attemptStart ?? 'absent'),
+    settle: () => { calls.settle++; return Promise.resolve(); },
+    retryable: () => { calls.retryable++; return Promise.resolve(); },
+    observe: () => { calls.observe++; return Promise.resolve(); },
     checkpoint: (record: Checkpoint) => {
       calls.checkpoints.push(record);
       return Promise.resolve({ evidenceId: `checkpoint-${calls.checkpoints.length}`, revision: 1, digest: hash });
@@ -144,12 +162,21 @@ export async function harness(t: TestContext, role: Role,
     recipient: () => { calls.recipients++; return fail(); }, notify: fail,
     requirements: () => Promise.resolve(requirements),
     v1Permit: () => Promise.resolve(options.v1Reserved ? null : () => {}),
-    apiTurn: () => { calls.apiTurn++; return fail(); },
+    apiTurn: ((...input: Parameters<ApiTurn>) => { calls.apiTurn++; return options.apiTurn ? options.apiTurn(...input) : fail(); }) as ApiTurn,
+    ...(options.planning ? { planning: options.planning } : {}),
     critique: { critic: critic as unknown as PlanCritic, resolve: () => Promise.resolve({
       candidate: { plan: planAuthority().plan, canonicalBytes: '', digest: hash },
       authority: { live: planAuthority(), policy, requirements, evidence: [world.evidence], readAuthor: fail },
     }) },
   };
+  const dispatch = options.dispatch;
+  if (dispatch) {
+    t.mock.method(Effects.prototype, 'dispatch', (...input: Parameters<Effects['dispatch']>) => {
+      calls.dispatch++;
+      assert.equal(input[5]?.recoveryShared, options.planningClaim !== undefined);
+      return dispatch(input[4]);
+    });
+  }
   const production = options.production;
   const createRun = () => {
     if (!production) return createReasoningActivity({ ...deps, store, brain });

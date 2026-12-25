@@ -640,9 +640,12 @@ export class ReasoningStore {
 
 }
 
-export function nextScratch(previous: Checkpoint | null, turn: TurnRequest) {
+// `claimVerified`: the caller rechecked, in PostgreSQL, the live 0114 attempt named by `args.planningClaim`. Only that
+// lets a synthesis start without a preceding checkpoint; an unclaimed synthesis still needs one.
+export function nextScratch(previous: Checkpoint | null, turn: TurnRequest, claimVerified = false) {
   if (!previous) {
-    if (turn.args.role !== 'supervisor' && turn.args.role !== 'investigator') return deny('reasoning_checkpoint_required');
+    const claimed = claimVerified && turn.args.role === 'synthesis' && turn.args.planningClaim !== undefined;
+    if (turn.args.role !== 'supervisor' && turn.args.role !== 'investigator' && !claimed) return deny('reasoning_checkpoint_required');
     return { corrections: 0, objection: null, preceding: null };
   }
   if (previous.args.grantEpoch !== turn.args.grantEpoch || previous.sequence >= turn.intent.expectedRevision

@@ -100,7 +100,7 @@ export class Effects {
   async dispatch(context: TenantContext, requested: ActionIntent, attemptInput: DeliveryAttempt, args: unknown,
     invoke: (attempt: DeliveryAttempt, token: EffectFenceToken, signal: AbortSignal,
       checkLease: (signal: AbortSignal) => Promise<void>) => Promise<DispatchObservation>,
-    options: { invokeTimeoutMs?: number; prePlan?: boolean } = {}): Promise<'confirmed' | 'unknown'> {
+    options: { invokeTimeoutMs?: number; prePlan?: boolean; recoveryShared?: boolean } = {}): Promise<'confirmed' | 'unknown'> {
     const intent = ActionIntentSchema.parse(requested);
     const attempt = DeliveryAttemptSchema.parse(attemptInput);
     requireContext(context, attempt.path.scope, context.scopeEpoch);
@@ -112,7 +112,8 @@ export class Effects {
     const prePlan = options.prePlan === true;
     const operation = prePlan ? 'effect.preplan_read' : 'effect.dispatch';
     const purpose = capability.purpose === 'verify' ? 'verify' : prePlan ? 'reason' : 'execution';
-    const brokerRequest = { purpose, action: 'read' } as const;
+    const brokerRequest: { purpose: typeof purpose; action: 'read'; recoveryShared?: true } = options.recoveryShared === true
+      ? { purpose, action: 'read', recoveryShared: true } : { purpose, action: 'read' };
     const gate: EffectsPolicy['gate'] = this.policy.gate;
     const { scope, goalId, planId, taskId } = intent.path;
     const buildRequest = () => ingressRequest(this.policy, context, operation, capability.resource, purpose, {

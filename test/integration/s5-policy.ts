@@ -186,7 +186,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_planning_attempts', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -223,6 +223,14 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     // 0100 relaxed NOT NULL for intake history; new rows still carry both (a review, a valid intake Goal).
     else if (key === 'telegram_bindings.review_ref') row[name] = `s5-review_ref${suffix}`;
     else if (key === 'telegram_intake_topics.goal_id') row[name] = 'tg-' + sha256(`${goalId}${suffix}`);
+    // 0114 receipts carry DB-derived identifiers, revision 1 / epoch 0, and a TTL within 3600 s; the worker owns the row.
+    else if (table === 'telegram_planning_attempts' && ['attempt_id', 'plan_id', 'grant_id'].includes(name)) {
+      row[name] = `tgp-${{ attempt_id: 'attempt', plan_id: 'plan', grant_id: 'publish' }[name]}-${sha256(`${name}${scopeKey(scope)}${suffix}`)}`;
+    } else if (table === 'telegram_planning_attempts' && ['plan_revision', 'grant_revision'].includes(name)) row[name] = 1;
+    else if (key === 'telegram_planning_attempts.grant_revoke_epoch') row[name] = 0;
+    else if (key === 'telegram_planning_attempts.issued_at') row[name] = early;
+    else if (key === 'telegram_planning_attempts.expires_at') row[name] = new Date(Date.parse(early) + 1_800_000).toISOString();
+    else if (key === 'telegram_planning_attempts.worker_actor' || key === 'telegram_planning_attempts.worker_principal') row[name] = owner;
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'g5_attempt_cancellations.claim_request_id') row[name] = 's5-request_id';
     else if (key === 'g5_publish_dispatches.attempt_id') row[name] = 's5-publish-attempt';
@@ -343,7 +351,8 @@ async function seedTables(admin: ConnectionPool, owners: readonly { scope: Scope
         UNION SELECT a.attname FROM pg_constraint k JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum = ANY(k.conkey)
         WHERE k.conrelid=('v2.' || $1)::regclass AND k.contype='f'`, [table])).rows.map(row => String(row.attname)));
       for (const { scope, goalId, owner } of owners) {
-        const subject = pilotSubjectTables.includes(table) && scopeKey(scope) === scopeKey(gogo) ? principalId('service') : owner;
+        const subject = (pilotSubjectTables.includes(table) || table === 'telegram_planning_attempts') && scopeKey(scope) === scopeKey(gogo)
+          ? principalId('service') : owner;
         const row = seedRow(table, columns, scope, goalId, subject, '', keys);
         await insertRow(sql, table, row);
         if (table === 'delivery_attempts') {
@@ -781,7 +790,9 @@ async function matrixCase(f: Fixture, t: TestContext) {
     const result: Record<string, { scope: string; principal: string | null; n: number }[]> = {};
     for (const table of tables) {
       if (!table.scoped) continue;
-      const principal = table.columns.some(column => column.name === 'principal_id') ? 'principal_id' : 'NULL';
+      // 0114 names its owning worker worker_principal; it is the actor column of the `actor: true` rule.
+      const principal = table.columns.some(column => column.name === 'principal_id') ? 'principal_id'
+        : table.columns.some(column => column.name === 'worker_principal') ? 'worker_principal' : 'NULL';
       result[table.name] = (await sql.query(`SELECT scope_id AS scope, ${principal}::text AS principal, count(*)::int AS n
         FROM v2.${table.name} GROUP BY 1,2`)).rows as { scope: string; principal: string | null; n: number }[];
     }

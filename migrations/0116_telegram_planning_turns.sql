@@ -66,13 +66,18 @@ CREATE TABLE v2.telegram_planning_starts (
   dispatch_state text NOT NULL CHECK (dispatch_state IN ('pending', 'dispatched', 'absent')),
   observation jsonb,
   author jsonb,
+  -- A dispatched start whose lease ran out with no observation is closed once, with an independently verified stop
+  -- proof (reasoning reconcile.ts precedent); after that no observation is accepted and it settles as lost_response.
+  reconciliation jsonb,
   PRIMARY KEY (scope_id, turn_id),
   UNIQUE (scope_id, invocation_id),
   FOREIGN KEY (scope_id, turn_id) REFERENCES v2.telegram_planning_turns (scope_id, turn_id),
   FOREIGN KEY (scope_id, invocation_id) REFERENCES v2.usage_reservations (scope_id, invocation_id),
   CHECK (lease_expires_at > started_at),
   CHECK (author IS NULL OR observation IS NOT NULL),
-  CHECK (observation IS NULL OR (jsonb_typeof(observation) = 'object' AND observation ? 'digest'))
+  CHECK (observation IS NULL OR (jsonb_typeof(observation) = 'object' AND observation ? 'digest')),
+  CHECK (reconciliation IS NULL OR (dispatch_state = 'dispatched' AND observation IS NULL AND author IS NULL
+    AND jsonb_typeof(reconciliation) = 'object' AND reconciliation ?& ARRAY['evidenceId', 'revision', 'digest']))
 );
 
 CREATE TABLE v2.telegram_planning_handoffs (
@@ -124,7 +129,7 @@ CREATE POLICY telegram_planning_handoffs_worker_read ON v2.telegram_planning_han
     WHERE (a.scope_id, a.attempt_id) = (telegram_planning_handoffs.scope_id, telegram_planning_handoffs.attempt_id)
       AND (a.worker_actor, a.worker_principal) = (v2.setting('actor'), v2.setting('principal'))));
 -- Starts move only forward through their definers: dispatch state, then one observation, then one authorship.
-GRANT UPDATE (dispatch_state, observation, author) ON v2.telegram_planning_starts TO v2_policy;
+GRANT UPDATE (dispatch_state, observation, author, reconciliation) ON v2.telegram_planning_starts TO v2_policy;
 CREATE POLICY telegram_planning_starts_definer_update ON v2.telegram_planning_starts FOR UPDATE TO v2_policy
   USING (scope_id = v2.selected_scope()) WITH CHECK (scope_id = v2.selected_scope());
 CREATE FUNCTION v2.freeze_telegram_planning_start() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, v2 AS $$
@@ -132,6 +137,7 @@ BEGIN
   IF (OLD.dispatch_state <> 'pending' AND NEW.dispatch_state IS DISTINCT FROM OLD.dispatch_state)
       OR (OLD.observation IS NOT NULL AND NEW.observation IS DISTINCT FROM OLD.observation)
       OR (OLD.author IS NOT NULL AND NEW.author IS DISTINCT FROM OLD.author)
+      OR (OLD.reconciliation IS NOT NULL AND NEW.reconciliation IS DISTINCT FROM OLD.reconciliation)
       OR (NEW.scope_id, NEW.turn_id, NEW.invocation_id, NEW.actor_id, NEW.principal_id, NEW.lease_id, NEW.started_at,
         NEW.lease_expires_at) IS DISTINCT FROM (OLD.scope_id, OLD.turn_id, OLD.invocation_id, OLD.actor_id, OLD.principal_id,
         OLD.lease_id, OLD.started_at, OLD.lease_expires_at) THEN
@@ -463,7 +469,7 @@ BEGIN
   expires := LEAST(window_end, grant_expires_at, a.expires_at, granted + lease_ms * interval '1 millisecond');
   IF expires <= granted THEN RETURN NULL; END IF;
   INSERT INTO v2.telegram_planning_starts VALUES (s, target_turn, t.invocation_id, a.worker_actor, a.worker_principal, lease_key,
-    granted, expires, 'pending', NULL, NULL);
+    granted, expires, 'pending', NULL, NULL, NULL);
   RETURN extract(epoch FROM (expires - granted)) * 1000;
 END $$;
 ALTER FUNCTION v2.start_telegram_planning_turn(text,text,text,integer,timestamptz) OWNER TO v2_policy;
@@ -531,13 +537,53 @@ BEGIN
     IF st.observation = envelope THEN RETURN 'recorded'; END IF;
     RAISE EXCEPTION 'telegram_planning_observation_conflict' USING ERRCODE = '23505';
   END IF;
-  IF st.dispatch_state = 'absent' THEN RAISE EXCEPTION 'telegram_planning_observation_conflict' USING ERRCODE = '23505'; END IF;
+  IF st.dispatch_state = 'absent' OR st.reconciliation IS NOT NULL THEN
+    RAISE EXCEPTION 'telegram_planning_observation_conflict' USING ERRCODE = '23505';
+  END IF;
   UPDATE v2.telegram_planning_starts SET observation = envelope WHERE (scope_id, turn_id) = (s, target_turn);
   RETURN 'recorded';
 END $$;
 ALTER FUNCTION v2.record_telegram_planning_observation(text,jsonb) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.record_telegram_planning_observation(text,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.record_telegram_planning_observation(text,jsonb) TO v2_app;
+
+-- Reconciliation of a dispatched start whose lease ran out with no observation: the provider may have run, so it is
+-- never settled as absent. The caller brings an independently verified stop proof (an evidence ref); the row is closed
+-- once under the same row lock the observation takes, so a late observation after it conflicts and an observation
+-- before it wins. Returns the state the caller settles from: 'observed', 'absent', 'in_progress' or 'reconciled'.
+CREATE FUNCTION v2.reconcile_telegram_planning_start(target_turn text, proof jsonb) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  s text := v2.selected_scope();
+  st v2.telegram_planning_starts;
+BEGIN
+  IF jsonb_typeof(proof) IS DISTINCT FROM 'object' OR NOT proof ?& ARRAY['evidenceId', 'revision', 'digest']
+      OR proof->>'digest' !~ '^[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'telegram_planning_reconciliation_invalid' USING ERRCODE = '22023';
+  END IF;
+  IF NOT v2.owned(s, 'dispatch') OR v2.setting('channel') IS DISTINCT FROM 'worker' THEN
+    RAISE EXCEPTION 'telegram_planning_reconciliation_denied' USING ERRCODE = '42501';
+  END IF;
+  SELECT * INTO st FROM v2.telegram_planning_starts x WHERE (x.scope_id, x.turn_id) = (s, target_turn)
+    AND (x.actor_id::text, x.principal_id::text) = (v2.setting('actor'), v2.setting('principal')) FOR UPDATE;
+  IF NOT FOUND THEN RETURN 'unknown_turn'; END IF;
+  IF st.observation IS NOT NULL THEN RETURN 'observed'; END IF;
+  IF st.reconciliation IS NOT NULL THEN
+    IF st.reconciliation = proof THEN RETURN 'reconciled'; END IF;
+    RAISE EXCEPTION 'telegram_planning_reconciliation_conflict' USING ERRCODE = '23505';
+  END IF;
+  IF st.dispatch_state = 'absent' THEN RETURN 'absent'; END IF;
+  IF st.lease_expires_at > clock_timestamp() THEN RETURN 'in_progress'; END IF;
+  IF st.dispatch_state = 'pending' THEN
+    UPDATE v2.telegram_planning_starts SET dispatch_state = 'absent' WHERE (scope_id, turn_id) = (s, target_turn);
+    RETURN 'absent';
+  END IF;
+  UPDATE v2.telegram_planning_starts SET reconciliation = proof WHERE (scope_id, turn_id) = (s, target_turn);
+  RETURN 'reconciled';
+END $$;
+ALTER FUNCTION v2.reconcile_telegram_planning_start(text,jsonb) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.reconcile_telegram_planning_start(text,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.reconcile_telegram_planning_start(text,jsonb) TO v2_app;
 
 -- The planner's authorship of its sealed reply, once, after the verified settlement exists in the usage ledger.
 CREATE FUNCTION v2.record_telegram_planning_author(target_turn text, author_body jsonb) RETURNS boolean

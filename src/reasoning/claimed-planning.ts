@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
-import { deny } from '../contracts/scope.ts';
+import { deny, DomainDenial } from '../contracts/scope.ts';
+import type { EvidenceRef } from '../contracts/scope.ts';
 import type { PlannerTurn } from '../entry/production-planning.ts';
 import { ClaimedPlanningStore, startClaimedPlanningTurn } from '../persistence/telegram-planning-start.ts';
 import type { ClaimedStart } from '../persistence/telegram-planning-start.ts';
@@ -14,8 +15,11 @@ import type { RouteSelection } from './routes.ts';
 
 export type ClaimedSynthesisPorts = {
   start: (input: ClaimedStart) => ReturnType<typeof startClaimedPlanningTurn>;
-  store: Pick<ClaimedPlanningStore, 'observe' | 'settle' | 'author'>;
+  store: Pick<ClaimedPlanningStore, 'observe' | 'settle' | 'author' | 'reconcile'>;
   planner: PlannerTurn;
+  // The independently verified stop of an earlier attempt that dispatched and lost its reply (commit 3: the workflow's
+  // activity evidence). Without it such a start stays parked on `claimed_planning_reconciliation_required`.
+  verifyStop?: () => Promise<EvidenceRef | null>;
 };
 
 export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSynthesisPorts, prompt: string) {
@@ -23,7 +27,7 @@ export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSyn
   if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
   const route: RouteSelection = input.route;
   // A turn that already started (crash after CAS, lost ACK, retry) never calls the provider again: settle it.
-  const settledBefore = await ports.store.settle();
+  const settledBefore = await settleOrReconcile(ports);
   if (settledBefore) return seal(ports, settledBefore, route);
   const lease = await ports.start(input);
   const remaining = Math.floor(lease.deadline - performance.now());
@@ -42,6 +46,15 @@ export async function runClaimedSynthesis(input: ClaimedStart, ports: ClaimedSyn
   }
   const settled = await ports.store.settle() ?? deny('claimed_planning_reconciliation_required');
   return seal(ports, settled, route);
+}
+
+async function settleOrReconcile(ports: ClaimedSynthesisPorts) {
+  try {
+    return await ports.store.settle();
+  } catch (error) {
+    if (!(error instanceof DomainDenial) || error.message !== 'claimed_planning_reconciliation_required' || !ports.verifyStop) throw error;
+    return ports.store.reconcile(ports.verifyStop);
+  }
 }
 
 async function seal(ports: ClaimedSynthesisPorts, settled: NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settle']>>>,

@@ -46,6 +46,8 @@ DECLARE
   m v2.telegram_planning_manifests;
   budget jsonb;
   saved v2.telegram_planning_route_windows;
+  planner_ceiling integer;
+  provisioned bigint;
 BEGIN
   SELECT * INTO m FROM v2.telegram_planning_manifests x
     WHERE (x.environment_id, x.route_id, x.revision) = (v2.setting('environment'), route, manifest_revision);
@@ -55,7 +57,13 @@ BEGIN
     RETURN false;
   END IF;
   PERFORM v2.lock_g3_window_owner(m.scope_id, budget->>'windowId');
-  IF NOT EXISTS (SELECT 1 FROM v2.reasoning_windows w WHERE (w.scope_id, w.window_id, w.lane) = (m.scope_id, budget->>'windowId', 'g3')) THEN
+  -- tgp1b-cap.md §1: the signed cap is the route window's total. Both it and the provisioned window cap must hold at
+  -- least one full planner ceiling (priced for the signed planner model), checked before an existing binding returns.
+  planner_ceiling := v2.telegram_planning_reserve_micros(jsonb_build_object('route', 'api', 'requested', m.body#>'{claims,models,planner}'));
+  SELECT w.openrouter_cap_micros::bigint INTO provisioned FROM v2.reasoning_windows w
+    WHERE (w.scope_id, w.window_id, w.lane) = (m.scope_id, budget->>'windowId', 'g3');
+  IF NOT FOUND OR planner_ceiling IS NULL OR planner_ceiling <= 0 OR (budget->>'capMicros') IS NULL
+      OR LEAST(provisioned, (budget->>'capMicros')::bigint) < planner_ceiling THEN
     RETURN false;
   END IF;
   SELECT * INTO saved FROM v2.telegram_planning_route_windows b WHERE (b.scope_id, b.window_id) = (m.scope_id, budget->>'windowId');
@@ -295,6 +303,61 @@ CREATE POLICY telegram_planning_proof_definer ON v2.telegram_planning_stop_proof
   USING (scope_id = v2.selected_scope()) WITH CHECK (scope_id = v2.selected_scope());
 GRANT SELECT, INSERT ON v2.telegram_planning_receipts, v2.telegram_planning_stop_proofs TO v2_policy;
 
+-- tgp1b-cap.md §2: the provider request a dispatched turn produced, bound by the independent provider adapter (its own
+-- UID and credential) the moment the provider returns the ID, never by the worker (for the Claude CLI: the session the
+-- launcher supervisor ran). A request ID is bound to one turn only,
+-- so a real generation of another turn can never settle this one. The receipt verifier reads it back by this ID.
+CREATE TABLE v2.telegram_planning_provider_requests (
+  scope_id text NOT NULL,
+  turn_id v2.id NOT NULL,
+  invocation_id v2.id NOT NULL,
+  lease_id v2.id NOT NULL,
+  provider_request_id v2.id NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (scope_id, turn_id),
+  UNIQUE (scope_id, provider_request_id),
+  FOREIGN KEY (scope_id, turn_id) REFERENCES v2.telegram_planning_starts (scope_id, turn_id)
+);
+ALTER TABLE v2.telegram_planning_provider_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE v2.telegram_planning_provider_requests FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON v2.telegram_planning_provider_requests FROM PUBLIC;
+CREATE POLICY telegram_planning_provider_request_definer ON v2.telegram_planning_provider_requests TO v2_policy
+  USING (scope_id = v2.selected_scope()) WITH CHECK (scope_id = v2.selected_scope());
+GRANT SELECT, INSERT ON v2.telegram_planning_provider_requests TO v2_policy;
+
+CREATE FUNCTION v2.record_telegram_planning_provider_request(target_turn text, lease_key text, provider_request text) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  s text := v2.selected_scope();
+  st v2.telegram_planning_starts;
+  saved v2.telegram_planning_provider_requests;
+BEGIN
+  SELECT * INTO st FROM v2.telegram_planning_starts x WHERE (x.scope_id, x.turn_id) = (s, target_turn) FOR UPDATE;
+  IF NOT FOUND OR st.dispatch_state <> 'dispatched' OR st.lease_id::text IS DISTINCT FROM lease_key OR st.reconciliation IS NOT NULL THEN
+    RETURN false;
+  END IF;
+  SELECT * INTO saved FROM v2.telegram_planning_provider_requests x WHERE (x.scope_id, x.turn_id) = (s, target_turn);
+  IF FOUND THEN
+    IF saved.provider_request_id::text = provider_request THEN RETURN true; END IF;
+    RAISE EXCEPTION 'telegram_planning_provider_request_conflict' USING ERRCODE = '23505';
+  END IF;
+  INSERT INTO v2.telegram_planning_provider_requests (scope_id, turn_id, invocation_id, lease_id, provider_request_id)
+    VALUES (s, target_turn, st.invocation_id, st.lease_id, provider_request);
+  RETURN true;
+END $$;
+ALTER FUNCTION v2.record_telegram_planning_provider_request(text,text,text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.record_telegram_planning_provider_request(text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.record_telegram_planning_provider_request(text,text,text) TO v2_provision;
+
+CREATE FUNCTION v2.claimed_provider_request(target_turn text) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+  SELECT r.provider_request_id::text FROM v2.telegram_planning_provider_requests r
+  WHERE (r.scope_id, r.turn_id) = (v2.selected_scope(), target_turn)
+$$;
+ALTER FUNCTION v2.claimed_provider_request(text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.claimed_provider_request(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.claimed_provider_request(text) TO v2_provision;
+
 CREATE FUNCTION v2.record_telegram_planning_receipt(target_turn text, envelope text, settlement_body jsonb) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
 DECLARE
@@ -316,9 +379,18 @@ BEGIN
       OR settlement_body->>'kind' IS DISTINCT FROM 'settlement' OR settlement_body->>'outcome' NOT IN ('succeeded', 'failed') THEN
     RAISE EXCEPTION 'telegram_planning_receipt_invalid' USING ERRCODE = '22023';
   END IF;
+  -- The facts are the independent readback of exactly the run the adapter bound to this turn: its provider request (a
+  -- generation), or for a run with no provider-side ID (a Claude CLI session, a refusal before any generation) the
+  -- identity the adapter or launcher supervisor bound, with no request ID claimed in the settlement.
+  IF NOT EXISTS (SELECT 1 FROM v2.telegram_planning_provider_requests r
+      WHERE (r.scope_id, r.turn_id, r.invocation_id, r.lease_id) = (s, target_turn, st.invocation_id, st.lease_id)
+        AND (settlement_body->>'providerRequestId' IS NULL OR r.provider_request_id::text = settlement_body->>'providerRequestId')) THEN
+    RETURN false;
+  END IF;
   SELECT * INTO saved FROM v2.telegram_planning_receipts x WHERE (x.scope_id, x.turn_id) = (s, target_turn);
   IF FOUND THEN
-    IF (saved.envelope_digest::text, saved.settlement) = (envelope, settlement_body) THEN RETURN true; END IF;
+    -- A verifier retry with the same facts converges on the stored record (its first recordedAt).
+    IF saved.envelope_digest::text = envelope AND (saved.settlement - 'recordedAt') = (settlement_body - 'recordedAt') THEN RETURN true; END IF;
     RAISE EXCEPTION 'telegram_planning_receipt_conflict' USING ERRCODE = '23505';
   END IF;
   INSERT INTO v2.telegram_planning_receipts (scope_id, turn_id, envelope_digest, settlement) VALUES (s, target_turn, envelope, settlement_body);
@@ -345,6 +417,10 @@ BEGIN
   IF launcher IS DISTINCT FROM t.tool_manifest_id::text
       OR terminal IS DISTINCT FROM (CASE t.body#>>'{invocation,route}' WHEN 'api' THEN 'provider_terminal' ELSE 'session_ended' END)
       OR jsonb_typeof(evidence_ref) IS DISTINCT FROM 'object' OR evidence_ref->>'digest' !~ '^[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'telegram_planning_stop_proof_invalid' USING ERRCODE = '22023';
+  END IF;
+  IF terminal = 'provider_terminal' AND EXISTS (SELECT 1 FROM v2.telegram_planning_provider_requests r
+      WHERE (r.scope_id, r.turn_id) = (s, target_turn) AND r.provider_request_id::text IS DISTINCT FROM provider_request) THEN
     RAISE EXCEPTION 'telegram_planning_stop_proof_invalid' USING ERRCODE = '22023';
   END IF;
   SELECT * INTO saved FROM v2.telegram_planning_stop_proofs x WHERE (x.scope_id, x.turn_id) = (s, target_turn);

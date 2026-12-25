@@ -64,7 +64,7 @@ export function planningTestClaims(input: { environmentId: string; scope: Produc
       operation: 'plan.publish', resourceKind: 'plan', purpose: 'planning', delegationAllowed: false, exportAllowed: false },
     providerGrantPolicy: { policyVersion: input.policyVersion ?? 'role-policy-1', ttlSeconds: 1800, brainId: input.brainId ?? planningTestBrain,
       launchers: { synthesis: planningLauncherPin(input.scope, 'openrouter'), challenger: planningLauncherPin(input.scope, 'claude') } },
-    budget: { windowId: planningTestWindow, billingAccountId: 'account-1', costCenterId: 'cost-center-1', capMicros: input.capMicros ?? 300_000 },
+    budget: { windowId: planningTestWindow, billingAccountId: 'account-1', costCenterId: 'cost-center-1', capMicros: input.capMicros ?? 425_984 },
     models: { planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute) },
     critique: { profile: 'standard' },
     skillDigests: ['a'.repeat(64)],

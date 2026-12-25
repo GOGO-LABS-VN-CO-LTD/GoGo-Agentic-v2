@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { CliReceipt, hasTerminalReceipt, settlement } from '../reasoning/receipt.ts';
+import { canonicalDigest, canonicalize, sha256 } from '../contracts/digests.ts';
 import { deny, digest, EvidenceRefSchema, id } from '../contracts/scope.ts';
 import type { EvidenceRef } from '../contracts/scope.ts';
 import type { ConnectionPool, Sql } from './postgres.ts';
@@ -7,15 +8,17 @@ import { scopeParts, transaction, withConnection } from './postgres.ts';
 import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
 import type { ClaimedTurn } from './telegram-planning-turns.ts';
 
-// TGP-P1b budget (#574, tgp1b-budget.md §1, §3): the trusted side of a claimed turn. The worker session never writes a
-// settlement fact or a stop proof; these writers run on the provisioning identity (as the snapshot writer does) under
-// the turn's Product and environment, and the 0117 definers bind every fact to the stored start, invocation and lease.
-// Dedicated database roles for the receipt writer and the reconciler are an infrastructure item (Owner).
+// TGP-P1b budget (#574, tgp1b-budget.md §1, §3; tgp1b-cap.md §2): the trusted side of a claimed turn. The worker
+// session never writes a settlement fact, a provider request ID or a stop proof; these run on the provisioning identity
+// (interim, as the snapshot writer does) under the turn's Product and environment, and the 0117 definers bind every fact
+// to the stored start, invocation and lease. Owner/infra: dedicated DB roles for the adapter, the receipt verifier and
+// the reconciler (EXECUTE on their definer only), and the adapter/verifier UID holding the billing account credential.
 
 export const ClaimedObservation = z.strictObject({ output: z.json(), receipt: CliReceipt, billedUsd: z.number().nonnegative().optional() });
 export type ClaimedObservation = z.infer<typeof ClaimedObservation>;
 
-// The canonical settlement of an observed turn: what the receipt writer stores and the worker checks it against.
+// What the worker's own observation says about the provider call: checked against the independent settlement (same
+// request, same served model, same outcome) before the reply is used. Cost and units come only from the verifier.
 export function observedSettlement(turn: ClaimedTurn, observation: ClaimedObservation) {
   const { receipt, output, billedUsd } = ClaimedObservation.parse(observation);
   return settlement(turn.invocation, receipt, output !== null && billedUsd !== undefined, billedUsd);
@@ -32,21 +35,58 @@ function provision<T>(pool: ConnectionPool, turn: ClaimedTurn, environmentId: st
   }));
 }
 
-// The launcher's receipt of one dispatched turn, bound to the sealed observation's digest. Only a terminal receipt is
-// recorded: a lost reply is never settled from here (it needs a verified stop, below).
-export class ClaimedReceiptWriter {
+// tgp1b-cap.md §2: the provider adapter, running under its own UID with the provider credential, binds the request ID
+// the provider returned for a dispatched turn the moment it receives it. The worker never names a request ID.
+export class ClaimedProviderRequests {
   constructor(private readonly pool: ConnectionPool, private readonly environmentId: string) {}
 
-  async record(input: ClaimedTurn, envelopeDigest: string, observation: ClaimedObservation) {
+  async bind(input: ClaimedTurn, leaseId: string, providerRequestId: string) {
     const turn = ClaimedTurnSchema.parse(input);
-    const value = ClaimedObservation.parse(observation);
-    if (!hasTerminalReceipt(value.receipt)) return deny('claimed_planning_reconciliation_required');
-    const record = observedSettlement(turn, value);
+    const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.record_telegram_planning_provider_request($1,$2,$3) AS ok', [turn.turnId, id.parse(leaseId), id.parse(providerRequestId)]))
+      .rows[0]?.ok);
+    if (ok !== true) return deny('claimed_planning_provider_request_unbound');
+  }
+}
+
+// The authenticated readback of one provider request on the billing account's own credential (OpenRouter: the
+// generation by ID). A port: the transport lives with the verifier's process, never in the worker.
+export type ProviderRequestReadback = (providerRequestId: string, signal: AbortSignal) => Promise<
+  | { kind: 'terminal'; receipt: CliReceipt; billedUsd?: number }
+  | { kind: 'pending' | 'missing' }>;
+
+// The worker's only call into receipt verification: the turn, the digest of the observation it sealed, and that
+// observation itself (checked against the digest, used only for comparison: a disagreement parks, it never sets a fact).
+export type ClaimedReceiptVerification = {
+  verify: (turn: ClaimedTurn, envelopeDigest: string, observation: ClaimedObservation) => Promise<void>;
+};
+
+// Settles from an independent source: the run the adapter bound to this turn, read back on the billing credential.
+// Pending, missing, another request, another served model or another billed amount than the sealed observation: parked,
+// nothing recorded, the reservation stays. The same facts again converge on the stored receipt.
+export class ClaimedReceiptVerifier implements ClaimedReceiptVerification {
+  constructor(private readonly pool: ConnectionPool, private readonly environmentId: string,
+    private readonly readback: ProviderRequestReadback, private readonly timeoutMs = 15_000) {}
+
+  async verify(input: ClaimedTurn, envelopeDigest: string, sealed: ClaimedObservation) {
+    const turn = ClaimedTurnSchema.parse(input);
+    const observation = ClaimedObservation.parse(sealed);
+    if (sha256(Buffer.from(canonicalize(1, observation))) !== digest.parse(envelopeDigest)) return deny('artifact_digest_mismatch');
+    const bound: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.claimed_provider_request($1) AS request', [turn.turnId])).rows[0]?.request);
+    const requestId = id.safeParse(bound).data ?? deny('claimed_planning_reconciliation_required');
+    const read = await this.readback(requestId, AbortSignal.timeout(this.timeoutMs));
+    if (read.kind !== 'terminal') return deny('claimed_planning_reconciliation_required');
+    const receipt = CliReceipt.parse(read.receipt);
+    if ((receipt.providerRequestId !== null && receipt.providerRequestId !== requestId) || !hasTerminalReceipt(receipt)
+        || receipt.providerRequestId !== observation.receipt.providerRequestId
+        || canonicalDigest(receipt.served) !== canonicalDigest(observation.receipt.served)
+        || read.billedUsd !== observation.billedUsd) return deny('claimed_planning_reconciliation_required');
+    const record = settlement(turn.invocation, receipt, observation.output !== null && read.billedUsd !== undefined, read.billedUsd);
     const ok: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
       'SELECT v2.record_telegram_planning_receipt($1,$2,$3::jsonb) AS ok',
-      [turn.turnId, digest.parse(envelopeDigest), JSON.stringify(record)])).rows[0]?.ok);
-    if (ok !== true) return deny('claimed_planning_receipt_unavailable');
-    return record;
+      [turn.turnId, envelopeDigest, JSON.stringify(record)])).rows[0]?.ok);
+    if (ok !== true) return deny('claimed_planning_reconciliation_required');
   }
 }
 

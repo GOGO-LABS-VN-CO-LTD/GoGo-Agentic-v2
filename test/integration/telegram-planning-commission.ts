@@ -5,7 +5,7 @@ import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey } from '../../src/persistence/postgres.ts';
+import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool, DenialAuthority } from '../../src/persistence/postgres.ts';
 import type { TelegramIntakeRoute } from '../../src/persistence/telegram-intake.ts';
 import { installTelegramPlanningManifest, readTelegramPlanningManifest } from '../../src/persistence/telegram-planning-manifest.ts';
@@ -99,9 +99,24 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
     otherWindow.providerGrantPolicy.launchers[slot] = planningLauncherPin(gogo, destination, 'window-2');
   }
   await assert.rejects(installTelegramPlanningManifest(admin, claimsFor(otherWindow), binding), { message: 'planning_manifest_launchers' });
+  // tgp1b-cap.md §1: the signed cap is the route window's total. A signed or a provisioned window cap one micro below a
+  // full planner reservation (425984) installs nothing; so does reinstalling once the window is bound.
+  // The provisioned cap is changed by the superuser (no runtime role updates a window's cap).
+  const provisionedCap = (micros: number) => withConnection(admin, sql => sql.query(`UPDATE v2.reasoning_windows
+    SET openrouter_cap_micros = $3 WHERE scope_id = $1 AND window_id = $2`, [scope, planningTestWindow, micros]).then(() => undefined));
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; draft.budget.capMicros = 425_983; }), binding),
+    { message: 'planning_manifest_budget' });
+  await provisionedCap(425_983);
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; }), binding),
+    { message: 'planning_manifest_budget' });
+  await provisionedCap(5_000_000);
   await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; }), binding);
   const pinned = await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding);
   await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding);
+  await provisionedCap(425_983);
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding),
+    { message: 'planning_manifest_budget' });
+  await provisionedCap(5_000_000);
   await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; draft.rollback = 'Older.'; }), binding),
     { message: 'planning_manifest_conflict' });
   // A row written around the installer: a signer that is not the pinned Owner key fails RLS, a lower revision the trigger.

@@ -58,7 +58,7 @@ export async function intakeEvidenceState(admin: ConnectionPool, goal: { scope: 
 
 const sqlState = (error: unknown) => error instanceof Error && 'code' in error ? error.code : undefined;
 
-// After the production lane created `goal` from a Telegram request: the 0101 function under real roles, a replay after
+// After the production lane created `goal` from a Telegram request: the 0109 function under real roles, a replay after
 // a revoke, a rollback midway and an uncommissioned Product, all against the rows the lane itself wrote.
 export async function intakeEvidenceCases(admin: ConnectionPool, app: ConnectionPool, commissioned: Awaited<ReturnType<typeof commissionTelegramIntakeEvidence>>,
   goal: Goal, route: TelegramIntakeRoute, readerCount: number) {

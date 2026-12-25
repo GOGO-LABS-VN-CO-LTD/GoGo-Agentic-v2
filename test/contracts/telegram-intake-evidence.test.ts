@@ -15,7 +15,7 @@ import { gogo, owner, productB } from './fixtures.ts';
 
 // TGP-P1b (#574): the Telegram request is the Goal's direct evidence. These unit tests pin the builder and the
 // provisioner's single transaction against a recording connection; the PostgreSQL behaviour (RLS, real roles,
-// rollback, revoke + replay, the 0101 function) is covered by the integration cases in
+// rollback, revoke + replay, the 0109 function) is covered by the integration cases in
 // test/integration/telegram-intake-evidence.ts.
 
 const route = TelegramIntakeRouteSchema.parse({ routeId: 'g5-telegram-intake-' + 'c'.repeat(64), scope: gogo, botId: '1001',

@@ -51,17 +51,18 @@ CREATE POLICY telegram_planning_manifest_policy_read ON v2.telegram_planning_man
   USING (environment_id = v2.setting('environment'));
 
 GRANT CREATE ON SCHEMA v2 TO v2_policy;
--- The latest revision of the route in the caller's environment and selected Product, for a `command` member, while
--- the deployment's Owner pin is still the key that signed it. A rotated Owner key voids every older pin.
+-- The latest revision of the route in the caller's environment and selected Product, for a `command` member, and only
+-- while the deployment's Owner pin is still the key that signed it. The highest revision is chosen first and its signer
+-- checked after, so pinning an earlier key again never resurrects an older revision: it returns nothing.
 CREATE FUNCTION v2.telegram_planning_manifest(route text)
   RETURNS TABLE (revision bigint, manifest_digest text, signer_digest text, body jsonb)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
-  SELECT m.revision, m.manifest_digest::text, m.signer_digest::text, m.body
-  FROM v2.telegram_planning_manifests m
-  JOIN v2.g5_owner_key_pin k ON k.environment_id = m.environment_id AND k.spki_digest = m.signer_digest
-  WHERE m.environment_id = v2.setting('environment') AND m.route_id = route
-    AND v2.owned(m.scope_id, 'command')
-  ORDER BY m.revision DESC LIMIT 1
+  SELECT latest.revision, latest.manifest_digest::text, latest.signer_digest::text, latest.body
+  FROM (SELECT m.environment_id, m.revision, m.manifest_digest, m.signer_digest, m.body
+    FROM v2.telegram_planning_manifests m
+    WHERE m.environment_id = v2.setting('environment') AND m.route_id = route AND v2.owned(m.scope_id, 'command')
+    ORDER BY m.revision DESC LIMIT 1) latest
+  JOIN v2.g5_owner_key_pin k ON k.environment_id = latest.environment_id AND k.spki_digest = latest.signer_digest
 $$;
 ALTER FUNCTION v2.telegram_planning_manifest(text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.telegram_planning_manifest(text) FROM PUBLIC;

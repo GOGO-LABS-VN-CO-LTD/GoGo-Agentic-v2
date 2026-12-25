@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1147,
+    minimum: 1149,
     skipped: 53,
     gate: 'Run V2 unit A',
   },
@@ -146,7 +146,7 @@ export const integrationShards = [
     gate: temporalGate,
     script: 'test:temporal-lifecycle:it',
     title: 'Temporal 1.32.2 and PostgreSQL durable Goal lifecycle',
-    minimum: 39,
+    minimum: 40,
   },
   {
     name: 'integration-temporal-pilot-dispatch-planner',

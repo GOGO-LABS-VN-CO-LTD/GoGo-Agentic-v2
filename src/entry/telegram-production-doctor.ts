@@ -153,9 +153,10 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
   // The route Owner holds an active owner membership reachable from Telegram in this Product.
   const owners = new PrincipalBroker(pool, journal, policyDeployment, (address: TelegramAddress) => Promise.resolve({
     channel: 'gogo_telegram', externalId: address.userId, sessionId: config.senderSessionId, telegram: address }), config.scope);
-  await check(async () => {
+  const routeOwner = await check(async () => {
     const owner = await owners.resolve({ botId: bot.botId, chatId: route.chatId, topicId: '1', userId: route.ownerUserId }, config.scope);
     if (owner.channel !== 'gogo_telegram' || owner.principal.role !== 'owner') throw new Error('owner');
+    return owner.principal.subject;
   }, 'telegram_production_owner');
   // The intake definers that commit a Goal and bind its Topic are reachable from this login.
   await check(async () => {
@@ -182,20 +183,26 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
     const providers = await check(() => new Promise<ReturnType<typeof requireProductionPlanningProviders>>(done =>
       done(requireProductionPlanningProviders(config.planning))), 'telegram_production_planning_providers');
     // TGP-P1b step 2 §3: one membership both reads the direct intake origin and writes the Brain `none` audit, so the
-    // worker holds privilege `command` for purpose `command` in this Product. Read from its own membership facts.
+    // worker holds privilege `command` for purpose `command`; it publishes under purpose `planning`. Read from its own
+    // membership facts.
     await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
       const facts = membershipFacts.parse((await sql.query('SELECT privileges, purposes::text[] AS purposes FROM v2.policy_facts()')).rows);
-      if (facts.length !== 1 || !facts[0]!.privileges.includes('command') || !facts[0]!.purposes.includes('command')) {
+      if (facts.length !== 1 || !facts[0]!.privileges.includes('command') || !facts[0]!.purposes.includes('command')
+          || !facts[0]!.purposes.includes('planning')) {
         throw new Error('membership');
       }
     }), 'telegram_production_worker_membership');
     // TGP-P1b step 2 §2: the Owner-signed planning manifest is pinned for this route, still in its window, names this
-    // worker, the release's planner and critic, and the same cap and privacy review the provider config carries.
+    // worker, the release's planner and critic, the same cap and privacy review the provider config carries, and a
+    // publish-grant policy whose grantor is the route's bound Owner under this profile's role policy.
     await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
       const { claims } = await readTelegramPlanningManifest(sql, { environmentId: config.environmentId, scope: config.scope,
         route, planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute), now: new Date() });
       if (claims.worker.actorId !== worker.principal.subject.actorId || claims.worker.principalId !== worker.principal.subject.principalId
-          || claims.budget.capMicros !== providers.planner.capMicros || claims.privacyReviewId !== providers.privacyReviewId) {
+          || claims.budget.capMicros !== providers.planner.capMicros || claims.privacyReviewId !== providers.privacyReviewId
+          || claims.publishGrantPolicy.grantor.actorId !== routeOwner.actorId
+          || claims.publishGrantPolicy.grantor.principalId !== routeOwner.principalId
+          || claims.publishGrantPolicy.policyVersion !== config.rolePolicy.policyId) {
         throw new Error('manifest');
       }
     }), 'telegram_production_planning_manifest');

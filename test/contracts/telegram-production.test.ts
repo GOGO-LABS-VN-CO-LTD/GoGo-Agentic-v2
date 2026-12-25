@@ -62,7 +62,7 @@ type Facts = { appOnly?: boolean; login?: string; database?: string; dbDigest?: 
 const ownerKey = planningTestKey();
 const manifestFor = (config: TelegramProductionConfig, change: (claims: TelegramPlanningClaims) => void = () => {}) => {
   const claims = planningTestClaims({ environmentId: config.environmentId, scope: config.scope, route: telegramProductionRoute(config),
-    signerKeyId: ownerKey.signerKeyId });
+    signerKeyId: ownerKey.signerKeyId, policyVersion: config.rolePolicy.policyId });
   change(claims);
   return signPlanningManifest(claims, ownerKey.privateKey);
 };
@@ -82,7 +82,7 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
           if (signed) rows.push({ revision: signed.claims.revision, manifest_digest: sha256(telegramPlanningManifestBytes(signed.claims)),
             signer_digest: signed.claims.signerKeyId, body: signed });
         } else if (statement.includes('privileges, purposes::text[] AS purposes FROM v2.policy_facts') && actor === 'worker') {
-          rows.push({ privileges: facts.workerPrivileges ?? ['command'], purposes: facts.workerPurposes ?? ['command'] });
+          rows.push({ privileges: facts.workerPrivileges ?? ['command'], purposes: facts.workerPurposes ?? ['command', 'planning'] });
         } else if (statement.includes('pg_has_role')) rows.push({ app_only: facts.appOnly ?? true });
         else if (statement.includes('current_user AS login')) rows.push({ login: facts.login ?? config.database.login,
           database: facts.database ?? config.database.name });
@@ -222,7 +222,7 @@ void test('#574 TGP-P1b doctor refuses without planning providers, without a pri
 
 void test('#574 TGP-P1b doctor refuses without the worker command membership or a matching pinned planning manifest', async () => {
   // Origin read alone (goal_read) or another purpose cannot write the Brain `none` audit.
-  for (const facts of [{ workerPrivileges: ['goal_read'] }, { workerPurposes: ['reason'] }]) {
+  for (const facts of [{ workerPrivileges: ['goal_read'] }, { workerPurposes: ['reason'] }, { workerPurposes: ['command'] }]) {
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), facts), installed()), { message: 'telegram_production_worker_membership' });
   }
   for (const manifest of [
@@ -232,6 +232,9 @@ void test('#574 TGP-P1b doctor refuses without the worker command membership or 
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.privacyReviewId = 'privacy-review-2'; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.notAfter = '2026-01-01T00:00:00.000Z'; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.routeDigest = 'd'.repeat(64); }),
+    // The publish grant's grantor is not the route Owner, or its policy is another role policy.
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.publishGrantPolicy.grantor = { actorId: 'poll', principalId: 'poll' }; }),
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.publishGrantPolicy.policyVersion = 'role-policy-1'; }),
   ]) {
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), { manifest }), installed()),
       { message: 'telegram_production_planning_manifest' });

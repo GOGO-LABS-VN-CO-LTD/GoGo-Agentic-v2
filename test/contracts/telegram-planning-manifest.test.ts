@@ -103,7 +103,7 @@ void test('#574 TGP-P1b the pinned planning manifest reads back only with its ow
 });
 
 // A recording v2_provision connection: the Owner pin, the installed revisions and the forward-only trigger.
-function installPool(installed: Map<number, string>, pin = key.publicKey) {
+function installPool(installed: Map<number, string>, pin = key.publicKey, subjects = { owner: true, worker: true }) {
   const log: string[] = [];
   const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
     release() {},
@@ -112,6 +112,9 @@ function installPool(installed: Map<number, string>, pin = key.publicKey) {
       if (statement.includes('FROM v2.g5_owner_key_pin')) {
         return Promise.resolve({ rows: [{ spki: pin.export({ format: 'der', type: 'spki' }),
           spki_digest: sha256(pin.export({ format: 'der', type: 'spki' })) }], rowCount: 1 });
+      }
+      if (statement.includes('FROM v2.identity_bindings i')) {
+        return Promise.resolve({ rows: [{ owner: subjects.owner, worker: subjects.worker }], rowCount: 1 });
       }
       if (statement.includes('SELECT manifest_digest')) {
         const saved = installed.get(args[2] as number);
@@ -149,4 +152,22 @@ void test('#574 TGP-P1b the installer verifies against the pinned Owner key, app
   const foreign: SignedTelegramPlanningManifest = signPlanningManifest({ ...claims, revision: 9, signerKeyId: other.signerKeyId }, other.privateKey);
   await assert.rejects(installTelegramPlanningManifest(pool, foreign, binding), { message: 'planning_manifest_signature' });
   assert.deepEqual([...installed.keys()], [1, 3]);
+  // The signed grantor must be the route's bound Owner and the worker a service member for command and planning.
+  for (const subjects of [{ owner: false, worker: true }, { owner: true, worker: false }]) {
+    const fresh = new Map<number, string>();
+    await assert.rejects(installTelegramPlanningManifest(installPool(fresh, key.publicKey, subjects).pool, signed, binding),
+      { message: 'planning_manifest_subjects' });
+    assert.equal(fresh.size, 0);
+  }
+  // No publish-grant policy, a TTL above the release ceiling, or a delegable grant never parses.
+  for (const change of [
+    (draft: Record<string, unknown>) => { delete draft.publishGrantPolicy; },
+    (draft: Record<string, unknown>) => { (draft.publishGrantPolicy as { maxTtlSeconds: number }).maxTtlSeconds = 3601; },
+    (draft: Record<string, unknown>) => { (draft.publishGrantPolicy as { delegationAllowed: boolean }).delegationAllowed = true; },
+  ]) {
+    const draft = structuredClone(claims) as unknown as Record<string, unknown>;
+    change(draft);
+    assert.throws(() => verifyTelegramPlanningManifest({ claims: draft, signature: signed.signature }, verifying),
+      { message: 'planning_manifest_invalid' });
+  }
 });

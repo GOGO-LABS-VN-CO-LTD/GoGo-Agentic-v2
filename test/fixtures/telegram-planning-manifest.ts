@@ -18,7 +18,8 @@ export const planningTestNow = new Date('2026-12-25T00:00:00.000Z');
 export const planningWorker = { actorId: 'worker', principalId: 'worker' };
 
 export function planningTestClaims(input: { environmentId: string; scope: Product; route: TelegramIntakeRoute; signerKeyId: string;
-  worker?: { actorId: string; principalId: string }; capMicros?: number; privacyReviewId?: string }): TelegramPlanningClaims {
+  worker?: { actorId: string; principalId: string }; grantor?: { actorId: string; principalId: string }; policyVersion?: string;
+  capMicros?: number; privacyReviewId?: string }): TelegramPlanningClaims {
   const owner = { actorId: 'owner', principalId: 'owner' };
   return {
     version: 1, kind: 'telegram-planning-manifest', environmentId: input.environmentId, scope: input.scope,
@@ -38,6 +39,8 @@ export function planningTestClaims(input: { environmentId: string; scope: Produc
     requirements: { acceptance: ['AC-1'], contracts: [] },
     rollback: 'Revert the merge commit.',
     approvalCapabilityId: 'approval-capability-1', grantPolicyRef: 'grant-policy-1',
+    publishGrantPolicy: { grantor: input.grantor ?? owner, policyVersion: input.policyVersion ?? 'role-policy-1', maxTtlSeconds: 1800,
+      operation: 'plan.publish', resourceKind: 'plan', purpose: 'planning', delegationAllowed: false, exportAllowed: false },
     budget: { windowId: 'window-1', billingAccountId: 'account-1', costCenterId: 'cost-center-1', capMicros: input.capMicros ?? 300_000 },
     models: { planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute) },
     critique: { profile: 'standard' },

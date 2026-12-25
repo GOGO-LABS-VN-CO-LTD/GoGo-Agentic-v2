@@ -275,7 +275,8 @@ DECLARE
 BEGIN
   IF environment IS NULL THEN RETURN; END IF;
   -- Reservation rows are append-only; reading the proven head before the gate lock reads an immutable value.
-  SELECT ROW(x.proof_watermark, x.proof_head_hash, x.proof_inventory_digest)::v2.brain_read_head INTO proof
+  -- Three columns into the three fields of the composite variable (a ROW(...) would land whole in the first field).
+  SELECT x.proof_watermark, x.proof_head_hash, x.proof_inventory_digest INTO proof
     FROM v2.brain_receiver_reservations x WHERE x.reservation_id = reservation;
   IF NOT FOUND THEN RETURN; END IF;
   incarnation := v2.brain_issuance_lock_gate(proof);

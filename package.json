@@ -34,7 +34,7 @@
     "check:verify": "npm run check:static && npm run build && npm run check:build",
     "check": "npm run check:static && npm test && npm run build && npm run check:build",
     "test:it": "V2_PG_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/postgres-a-entry.test.ts test/integration/postgres.test.ts test/integration/postgres-g5-publication.test.ts test/integration/postgres-g5-publication-reconcile.test.ts test/integration/postgres-g5-recovery.test.ts test/integration/postgres-g5-recovery-resume.test.ts test/integration/postgres-g5-admission.test.ts",
-    "test:cognee:it": "V2_PG_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/brain-receiver-ledger.test.ts",
+    "test:cognee:it": "bash deploy/cognee/f05/run-oracle.sh build .f05-build && V2_PG_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/brain-receiver-ledger.test.ts",
     "test:it:a": "V2_PG_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/postgres.test.ts",
     "test:it:a:entry": "V2_PG_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/postgres-a-entry.test.ts",
     "test:it:b": "V2_PG_IT=1 node --import tsx --test --test-reporter=tap --test-concurrency=1 test/integration/postgres-g5.test.ts",

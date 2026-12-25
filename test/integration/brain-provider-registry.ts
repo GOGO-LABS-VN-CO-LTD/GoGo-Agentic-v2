@@ -2137,6 +2137,12 @@ export async function brainProviderRegistryCases(t: TestContext, db: BrainProvid
         assert.equal(await authority.reserve({ ...input, ...changed }, race.signal), undefined);
       }
       assert.equal(await authority.ledger(frame.dispatchId, race.signal), undefined);
+      // R stores the head it proved as three columns typed like v2.brain_read_head; A re-reads them field by field
+      // (PG-A 51780807514 failed when A cast them into one composite value).
+      assert.deepEqual((await inspect(`SELECT format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a
+        WHERE a.attrelid = 'v2.brain_receiver_reservations'::regclass
+          AND a.attname = ANY('{proof_watermark,proof_head_hash,proof_inventory_digest}') ORDER BY a.attnum`)).rows,
+      [{ type: 'v2.counter' }, { type: 'v2.digest' }, { type: 'v2.digest' }]);
       const won = await authority.reserve(input, race.signal);
       assert.ok(won);
       assert.equal(won.scopeDigest, admissionScopeDigest(won.scope), 'SQL and TS scope digests agree');

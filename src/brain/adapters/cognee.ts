@@ -188,20 +188,30 @@ async function readJson(response: Response, maximum: number, signal: AbortSignal
   return parseJson(await readBytes(response, maximum, signal));
 }
 
-type SealedSearch = Readonly<{ body: Buffer; mode: string; deadline: number; maxResponseBytes: number }>;
+export type SealedSearch = Readonly<{ body: Buffer; mode: string; deadline: number; maxResponseBytes: number }>;
 // #576 B1: a result from the receiver path is sealed with the E receipt. Nothing of it is parsed, cached or used
 // unless the receipt binds a timely E to the request bytes this adapter sent, the result bytes it received, the
 // mode and a deadline no later than the caller's. A missing or inconsistent receipt discards the result.
+export function openSealedSearch(bytes: Uint8Array, sealed: SealedSearch): JsonBody | Failure {
+  let opened: ReturnType<typeof openSealedResult>;
+  try {
+    opened = openSealedResult(bytes);
+  } catch {
+    return 'unavailable';
+  }
+  const { receipt, result } = opened;
+  if (receipt.requestDigest !== sha256(sealed.body) || receipt.searchMode !== sealed.mode
+    || receipt.resultDigest !== sha256(result)) return 'unavailable';
+  if (receipt.deadline > sealed.deadline || !(receipt.executedUpper < receipt.deadline)) return 'timeout';
+  if (result.byteLength > sealed.maxResponseBytes) return 'invalid';
+  // The result is a view of `bytes`, which the caller wipes: parse an owned copy.
+  return parseJson(Buffer.from(result));
+}
+
 async function readSealed(response: Response, sealed: SealedSearch, signal: AbortSignal): Promise<JsonBody | Failure> {
   const bytes = await readBytes(response, sealedResultCap, signal);
   try {
-    const { receipt, result } = openSealedResult(bytes);
-    if (receipt.requestDigest !== sha256(sealed.body) || receipt.searchMode !== sealed.mode
-      || receipt.resultDigest !== sha256(result)) return 'unavailable';
-    if (receipt.deadline > sealed.deadline || !(receipt.executedUpper < receipt.deadline)) return 'timeout';
-    if (result.byteLength > sealed.maxResponseBytes) return 'invalid';
-    // The result is a view of `bytes`, which is wiped below: parse an owned copy.
-    return parseJson(Buffer.from(result));
+    return openSealedSearch(bytes, sealed);
   } finally {
     bytes.fill(0);
   }
@@ -216,7 +226,7 @@ function httpFailure(status: number): Failure {
   return 'unavailable';
 }
 
-type JsonBody = { value: unknown; body: Buffer };
+export type JsonBody = { value: unknown; body: Buffer };
 type VerifySearch = ReturnType<typeof createActivityBrainCalls>['verifySearchAuthorization'];
 type Search = BrainAdapter['search'];
 

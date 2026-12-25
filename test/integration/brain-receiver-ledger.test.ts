@@ -71,6 +71,25 @@ void test('Brain receiver ledger (migration 0111)', {
     await withConnection(admin, catalog);
   });
 
+  await t.test('B1 0111 stored proof columns are v2.brain_read_head field by field and A reads them as fields', async () => {
+    await withConnection(admin, async sql => {
+      const typeOf = `SELECT a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS type FROM pg_attribute a
+        WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY($2) ORDER BY a.attnum`;
+      const head = await sql.query(typeOf, ['v2.brain_read_head', ['watermark', 'head_hash', 'inventory_digest']]);
+      const stored = await sql.query(typeOf, ['v2.brain_receiver_reservations',
+        ['proof_watermark', 'proof_head_hash', 'proof_inventory_digest']]);
+      assert.deepEqual(head.rows.map(row => row.type), ['v2.counter', 'v2.digest', 'v2.digest']);
+      assert.deepEqual(stored.rows.map(row => [row.name, row.type]), [['proof_watermark', 'v2.counter'],
+        ['proof_head_hash', 'v2.digest'], ['proof_inventory_digest', 'v2.digest']]);
+      // PG-A 51780807514: `SELECT ROW(...)::v2.brain_read_head INTO proof` put the whole row into the bigint watermark
+      // field. A must select the three columns into the composite variable.
+      const { rows: [spend] } = await sql.query(`SELECT pg_get_functiondef(
+        'v2.spend_brain_admission(uuid,v2.digest,v2.digest,v2.digest,v2.digest,text,integer,uuid)'::regprocedure) AS body`);
+      assert.match(String(spend?.body), /SELECT x\.proof_watermark, x\.proof_head_hash, x\.proof_inventory_digest INTO proof/);
+      assert.doesNotMatch(String(spend?.body), /ROW\([^)]*proof_watermark/);
+    });
+  });
+
   await t.test('B1 0111 definer lookups resolve the receiver and gate service environments', async () => {
     await withConnection(admin, async sql => {
       const { rows: [row] } = await sql.query(`SELECT pg_get_functiondef('v2.brain_issuance_environment()'::regprocedure) AS body,

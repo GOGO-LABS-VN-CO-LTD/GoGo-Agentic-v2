@@ -75,7 +75,8 @@ services:
       F05_PG_DSN_FILE: /run/f05-secrets/gate-dsn
     volumes:
       - data:/cognee-storage
-      - models:/models:ro
+      # Offline hub cache from fetch_models.py (models.json: exact revisions, sha256 per file).
+      - ${F05_MODELS_DIR:?}:/models:ro
       - recorder:/run/f05
       - ${F05_RUN_DIR:?}/pki:/run/f05-pki:ro
       - ${F05_RUN_DIR:?}/secrets/gate-dsn:/run/f05-secrets/gate-dsn:ro
@@ -111,6 +112,3 @@ networks:
 volumes:
   data: {}
   recorder: {}
-  models:
-    external: true
-    name: gogo-brain_models

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createActivityBrainCalls } from '../../src/brain/gateway.ts';
+import type { UseObserver } from '../../src/brain/gateway.ts';
 import { BrainIssuanceFailure } from '../../src/brain/issuance-outcome.ts';
 import type { AuthorizedBrainCall, BrainCallRequest, RegisteredSource } from '../../src/brain/call.ts';
 import type { Binding, Candidate, CredentialProvider } from '../../src/brain/adapter.ts';
@@ -161,8 +162,10 @@ function fixture(options: { use?: RegisteredSource['use']; forMemory?: boolean; 
     kind: 'principal', principalId: context.principal.subject.principalId, secret: 'scoped-secret',
   });
   const gateway = (adapter: ScriptedAdapter, config: unknown = { ...binding, brainScope: sourceScope },
-    credentialProvider = credentials, additional: { binding: Binding; adapter: ScriptedAdapter }[] = []) =>
-    calls.createGateway(collector, credentialProvider, [{ binding: config, adapter }, ...additional]);
+    credentialProvider = credentials, additional: { binding: Binding; adapter: ScriptedAdapter }[] = [],
+    observeUse?: UseObserver) =>
+    calls.createGateway(collector, credentialProvider, [{ binding: config, adapter, ...(observeUse && { observeUse }) },
+      ...additional]);
   const mint = (change: Partial<BrainCallRequest> = {}) => calls.mint({
     brain, brainScope: sourceScope, operation: 'retrieve', purpose,
     correlationId: 'correlation-1', budget: { requests: 4 }, deadline: state.now + 10_000, ...change,
@@ -443,6 +446,27 @@ void test('recheck after credential resolution, before retry and before publishi
     assert.equal(drift.calls.length, 1);
     assert.equal(next.state.reads, 0);
   }
+});
+
+void test('B1 use observer counts a result as used only after the final reauthorization, else discarded', async () => {
+  const used = fixture();
+  const events: Parameters<UseObserver>[0][] = [];
+  const ok = await used.gateway(new ScriptedAdapter(manifest, () => success([used.candidate])), binding, undefined, [],
+    event => events.push(event)).retrieve(await used.mint(), query, signal);
+  assert.equal(ok.kind, 'ok');
+  assert.deepEqual(events, [{ outcome: 'used', candidates: 1 }]);
+  // A revoke that lands after the provider answered: the result is discarded, never used, and nothing is read.
+  const revoked = fixture();
+  const discarded: Parameters<UseObserver>[0][] = [];
+  const late = new ScriptedAdapter(manifest, () => {
+    revoked.state.revoked = true;
+    return success([revoked.candidate]);
+  });
+  const denied = await revoked.gateway(late, binding, undefined, [], event => discarded.push(event))
+    .retrieve(await revoked.mint(), query, signal);
+  assert.equal(denied.kind, 'denied');
+  assert.deepEqual(discarded, [{ outcome: 'discarded', candidates: 1 }]);
+  assert.equal(revoked.state.reads, 0);
 });
 
 void test('timeout and cancellation fence late provider replies before verification', async () => {

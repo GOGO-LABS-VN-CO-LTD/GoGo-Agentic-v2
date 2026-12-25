@@ -6,9 +6,12 @@ import type { TenantContext } from '../../src/contracts/identity.ts';
 import { GrantSchema } from '../../src/contracts/expansion.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { workflowKey } from '../../src/persistence/commands.ts';
-import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionBroker, ConnectionPool } from '../../src/persistence/postgres.ts';
-import { claimTelegramPlanning } from '../../src/persistence/telegram-planning-claim.ts';
+import { claimTelegramPlanning, TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
+import { ingressRequest } from '../../src/persistence/ingress-policy.ts';
+import { PolicyGate } from '../../src/persistence/policy.ts';
+import type { PrincipalBroker } from '../../src/persistence/policy.ts';
 import type { PlanningClaimsBinding } from '../../src/planning/telegram-planning-manifest.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
 
@@ -19,7 +22,7 @@ const sqlState = (error: unknown) => error instanceof Error && 'code' in error ?
 // Temporal production case projects it for real.
 export async function telegramPlanningClaimCases({ admin, goal, owner, commission }: {
   admin: ConnectionPool; goal: GoalPath; owner: TenantContext;
-  commission: { workerBroker: { transactions: Pick<ConnectionBroker, 'run'> }; worker: TenantContext;
+  commission: { workerBroker: PrincipalBroker<unknown>; worker: TenantContext;
     readerBroker: { transactions: Pick<ConnectionBroker, 'run'> }; reader: TenantContext; binding: PlanningClaimsBinding;
     install: (revision: number) => Promise<unknown> };
 }) {
@@ -76,6 +79,18 @@ export async function telegramPlanningClaimCases({ admin, goal, owner, commissio
   assert.ok(body.kind === 'direct' && body.capability.resource.resourceId === receipt.planId && body.capability.purpose === 'planning'
     && body.capability.action === 'publish' && !body.capability.exportAllowed && !body.delegationAllowed);
 
+  // The worker's attempt port: live verification, the plan.publish grant reference, and PolicyGate accepting it.
+  const attempts = new TelegramPlanningAttempts(workerBroker.transactions, worker, () => binding);
+  const claimRef = { attemptId: receipt.attemptId, planId: receipt.planId, grantId: receipt.grant.grantId };
+  assert.equal(await attempts.verify(claimRef), true);
+  await assert.rejects(attempts.verify({ ...claimRef, planId: 'tgp-plan-' + '9'.repeat(64) }), { message: 'planning_unclaimable' });
+  const planResource = { scope: goal.scope, kind: 'plan' as const, resourceId: receipt.planId };
+  const publish = await ingressRequest({ grant: attempts.grant }, worker, 'plan.publish', planResource, 'planning');
+  assert.deepEqual(publish.grant, receipt.grant);
+  assert.equal(await attempts.grant(worker, { ...publish, resource: { ...planResource, resourceId: 'tgp-plan-' + '9'.repeat(64) } }), undefined);
+  assert.equal(await attempts.grant(worker, { ...publish, operation: 'goal.read' }), undefined);
+  await new PolicyGate(workerBroker as never).authorize(worker, publish, { kind: 'read' }, () => Promise.resolve());
+
   // No runtime role writes claims or publish grants directly.
   for (const statement of [`INSERT INTO v2.telegram_planning_attempts (attempt_id) VALUES ('tgp-attempt-${'0'.repeat(64)}')`,
     'DELETE FROM v2.telegram_planning_attempts', `UPDATE v2.telegram_planning_attempts SET expires_at = expires_at + interval '1 hour'`]) {
@@ -84,6 +99,39 @@ export async function telegramPlanningClaimCases({ admin, goal, owner, commissio
   }
   await assert.rejects(provision(admin, sql => sql.query('DELETE FROM v2.telegram_planning_attempts').then(() => undefined)),
     (error: unknown) => sqlState(error) === '42501');
+
+  // Write-side fence: while a planning transaction holds its shared keys, a route write, a Topic binding deactivation
+  // (0099 fences only activations) and an Owner pin write wait. The pin is written by the superuser: no runtime role may
+  // rewrite a filled pin, and the trigger fires for every role.
+  const env = fixtureDeployment.environmentId;
+  const asProvision = (write: string) => provision(admin, async sql => {
+    await sql.query("SET LOCAL lock_timeout = '300ms'");
+    assert.ok(((await sql.query(write)).rowCount ?? 0) > 0, write);
+  });
+  const fenced = [
+    [`telegram-planning-manifest:${env}:${binding.route.routeId}`,
+      () => asProvision(`UPDATE v2.telegram_intake_routes SET active = active WHERE route_id = '${binding.route.routeId}'`)],
+    [`telegram-intake-binding:${binding.route.botId}`, () => asProvision(`UPDATE v2.telegram_bindings SET active = false
+      WHERE environment_id = '${env}' AND bot_id = '${binding.route.botId}' AND active`)],
+    [`telegram-planning-pin:${env}`, () => withConnection(admin, client => transaction(client, async sql => {
+      await sql.query("SET LOCAL lock_timeout = '300ms'");
+      assert.ok(((await sql.query('UPDATE v2.g5_owner_key_pin SET spki_digest = spki_digest')).rowCount ?? 0) > 0);
+    }))],
+  ] as const;
+  for (const [key, write] of fenced) {
+    await withConnection(admin, client => transaction(client, async holder => {
+      await holder.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [key]);
+      await assert.rejects(write(), (error: unknown) => sqlState(error) === '55P03');
+    }));
+  }
+  // Without a holder the same route and pin writes go through (and change nothing).
+  await fenced[0][1]();
+  await fenced[2][1]();
+  // DELETE is fenced too, and unreachable: no runtime role holds DELETE on a route, a Topic binding or the pin.
+  for (const table of ['telegram_intake_routes', 'telegram_bindings', 'g5_owner_key_pin']) {
+    await assert.rejects(provision(admin, sql => sql.query(`DELETE FROM v2.${table}`).then(() => undefined)),
+      (error: unknown) => sqlState(error) === '42501');
+  }
 
   // A new manifest revision wins over the receipt: the replay parks and mints nothing.
   await commission.install(3);

@@ -81,9 +81,10 @@ void test('#574 TGP-P1b the planning claim runs in the recovery lock order and r
   const { outcome, log } = await claim();
   assert.equal(outcome.kind, 'claimed');
   assert.deepEqual(outcome.kind === 'claimed' && outcome.receipt, receipt);
-  // Shared recovery lock -> tenant (purpose planning) -> gate exclusively -> manifest fence -> Goal head -> claim.
+  // Shared recovery lock -> tenant (purpose planning) -> gate exclusively -> manifest/route/binding/pin fence -> Goal head -> claim.
   assert.deepEqual(log, ['recovery-shared', 'tenant:planning', 'gate-exclusive',
-    `manifest-fence:telegram-planning-manifest:${environmentId}:${route.routeId}`, 'manifest-read', 'goal-head', 'claim']);
+    `manifest-fence:telegram-planning-manifest:${environmentId}:${route.routeId}`, `manifest-fence:telegram-intake-binding:${route.botId}`,
+    `manifest-fence:telegram-planning-pin:${environmentId}`, 'manifest-read', 'goal-head', 'claim']);
 });
 
 void test('#574 TGP-P1b a planning claim the definer refuses, or one pinned to another manifest, parks without a receipt', async () => {

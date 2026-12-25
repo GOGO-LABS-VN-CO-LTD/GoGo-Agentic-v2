@@ -186,7 +186,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -220,6 +220,9 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (ENUMS[key]) row[name] = ENUMS[key];
     // The matrix seeds metered effects, which still require an invocation even when G5 rows allow NULL.
     else if (key === 'action_intents.invocation_id' || key === 'delivery_attempts.invocation_id') row[name] = 's5-invocation_id';
+    // 0100 relaxed NOT NULL for intake history; new rows still carry both (a review, a valid intake Goal).
+    else if (key === 'telegram_bindings.review_ref') row[name] = `s5-review_ref${suffix}`;
+    else if (key === 'telegram_intake_topics.goal_id') row[name] = 'tg-' + sha256(`${goalId}${suffix}`);
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'g5_attempt_cancellations.claim_request_id') row[name] = 's5-request_id';
     else if (key === 'g5_publish_dispatches.attempt_id') row[name] = 's5-publish-attempt';
@@ -233,6 +236,23 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'telegram_bindings.topic_id') row[name] = '301';
     else if (key === 'telegram_bindings.allowed_user_ids') row[name] = ['401'];
     else if (key === 'telegram_bindings.active') row[name] = true;
+    else if (key === 'telegram_intake_routes.route_id') row[name] = `${goalId}-telegram-intake${suffix}`;
+    else if (key === 'telegram_intake_routes.environment_id') row[name] = fixtureDeployment.environmentId;
+    else if (key === 'telegram_intake_routes.bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';
+    else if (key === 'telegram_intake_routes.chat_id') row[name] = '-2001';
+    else if (key === 'telegram_intake_routes.owner_user_id') row[name] = '401';
+    else if (key === 'telegram_intake_routes.repository') row[name] = 'GOGO-LABS-VN-CO-LTD/s5-sandbox';
+    else if (key === 'telegram_intake_routes.base_ref') row[name] = 'main';
+    else if (key === 'telegram_intake_routes.allowed_paths') row[name] = ['src'];
+    else if (key === 'telegram_intake_routes.active') row[name] = true;
+    // A Topic claim references its Product's one active route; each probe claims its own Topic.
+    else if (key === 'telegram_intake_topics.reply_state') row[name] = 'pending';
+    else if (key === 'telegram_intake_topics.route_id') row[name] = `${goalId}-telegram-intake`;
+    else if (key === 'telegram_intake_topics.environment_id') row[name] = fixtureDeployment.environmentId;
+    else if (key === 'telegram_intake_topics.bot_id') row[name] = goalId === 's5-gogo-goal' ? '1001' : '1002';
+    else if (key === 'telegram_intake_topics.chat_id') row[name] = '-2001';
+    else if (key === 'telegram_intake_topics.topic_id') row[name] = suffix ? '602' : '601';
+    else if (key === 'telegram_intake_topics.generation' || key === 'telegram_intake_topics.update_id') row[name] = 0;
     // Each product has its own bot; its ledger rows reference the same poll.
     else if (name === 'bot_id') row[name] = `s5-bot-${goalId}${suffix}`;
     // The Goal's own create command is the inbox/outbox parent every seeded scope already holds.
@@ -491,6 +511,10 @@ function payload(table: Table, target: Target, overrides: Record<string, unknown
     ...Object.fromEntries(table.foreignKeys.map(name => [name, base[name]])), ...overrides };
   // The app's normal insert relies on the database deadline default.
   if (table.name === 'scheduler_claims') delete fresh.expires_at;
+  // A Topic claim inserts without reply_state (INSERT grant excludes it); the column starts at its 'pending' default.
+  if (table.name === 'telegram_intake_topics') delete fresh.reply_state;
+  // 0100: close_result is written only by the refusal outbox (no INSERT grant); a new claim leaves it NULL.
+  if (table.name === 'telegram_intake_topics') delete fresh.close_result;
   let keyBound = false;
   for (const key of table.uniques) {
     if (key.includes('attempt') && fresh.attempt === null) continue;

@@ -1,15 +1,20 @@
 import { z } from 'zod';
 
 const update = z.looseObject({ update_id: z.int().nonnegative().max(Number.MAX_SAFE_INTEGER - 1) });
+const rejectedReply = z.object({ ok: z.literal(false), error_code: z.int(), description: z.string() });
 const reply = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(true), result: z.array(update) }),
-  z.object({ ok: z.literal(false), error_code: z.int(), description: z.string() }),
+  rejectedReply,
 ]);
+
+export type TelegramInlineKeyboard = { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
 
 export type TelegramBotTransport = (request: {
   method: 'getUpdates'; body: { offset: number; timeout: number; allowed_updates: ['message', 'callback_query'] };
 } | {
-  method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string };
+  method: 'closeForumTopic'; body: { chat_id: string; message_thread_id: number };
+} | {
+  method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string; reply_markup?: TelegramInlineKeyboard };
 }) => Promise<{ status: number; body: unknown }>;
 
 export async function getUpdates(transport: TelegramBotTransport, offset: number) {
@@ -25,9 +30,41 @@ export async function getUpdates(transport: TelegramBotTransport, offset: number
   return { state: 'success', updates: body.result } as const;
 }
 
-export async function sendTopicReply(transport: TelegramBotTransport, chatId: string, topicId: string, text: string) {
-  const response = await transport({ method: 'sendMessage', body: { chat_id: chatId, message_thread_id: Number(topicId), text } });
-  if (response.status !== 200 || !z.object({ ok: z.literal(true), result: z.object({ message_id: z.int() }) }).safeParse(response.body).success) {
-    throw new Error('telegram_reply_unconfirmed');
+const sentMessage = z.object({ ok: z.literal(true), result: z.object({ message_id: z.int().positive() }) });
+
+// Telegram answered with an explicit client error, so it did not accept the message.
+export class TelegramSendRejected extends Error {
+  constructor(readonly status: number) { super('telegram_reply_rejected'); }
+}
+
+export async function sendTopicMessage(transport: TelegramBotTransport, chatId: string, topicId: string, text: string,
+  replyMarkup?: TelegramInlineKeyboard) {
+  const response = await transport({ method: 'sendMessage', body: {
+    chat_id: chatId, message_thread_id: Number(topicId), text, ...(replyMarkup && { reply_markup: replyMarkup }) } });
+  if (response.status >= 400 && response.status < 500
+      && rejectedReply.safeParse(response.body).data?.error_code === response.status) throw new TelegramSendRejected(response.status);
+  const parsed = sentMessage.safeParse(response.body);
+  if (response.status !== 200 || !parsed.success) throw new Error('telegram_reply_unconfirmed');
+  return parsed.data.result.message_id;
+}
+
+export function sendTopicReply(transport: TelegramBotTransport, chatId: string, topicId: string, text: string) {
+  return sendTopicMessage(transport, chatId, topicId, text);
+}
+
+export async function closeForumTopic(transport: TelegramBotTransport, chatId: string, topicId: string) {
+  const response = await transport({ method: 'closeForumTopic', body: { chat_id: chatId, message_thread_id: Number(topicId) } });
+  if (response.status === 200 && z.object({ ok: z.literal(true), result: z.literal(true) }).safeParse(response.body).success) {
+    return 'closed';
   }
+  const error = rejectedReply.safeParse(response.body).data;
+  if (error?.error_code === response.status) {
+    if (response.status === 403) return 'forbidden';
+    if (response.status === 400) {
+      if (/^(?:Bad Request: )?(?:TOPIC_NOT_MODIFIED|TOPIC_CLOSED|topic is (?:already )?closed)$/iu.test(error.description)) return 'already_closed';
+      if (/CHAT_ADMIN_REQUIRED|not enough rights|administrator rights/iu.test(error.description)) return 'insufficient_rights';
+      return 'bad_request';
+    }
+  }
+  return 'unconfirmed';
 }

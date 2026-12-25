@@ -55,6 +55,7 @@ const telegramBindingCases = [
   '#351 G5 CLI Telegram binding and concurrent run conflict',
   '#351 G5 CLI Telegram binding and concurrent topic conflict',
 ];
+const p08ReadbackCase = '#506 P08 independent readback binds the original publication receipt';
 const qualificationCase = '#504 P06 saved work binds P07 publication input';
 const publicationCases = [
   ...authorityCases['b-publication'],
@@ -76,6 +77,7 @@ const reconciliationCases = [
   '#289 G5 attempt cancellation via Owner CLI and worker entry: stop_before_cancel',
   '#411 builder usage survives execution worker death before settlement',
   '#384 G5 lost PR acknowledgement reconciles the original attempt',
+  p08ReadbackCase,
 ];
 const diagnosticCase = '#473 execution entry diagnostics preserve PostgreSQL and SQLite boundaries';
 const stoppedClaimReleaseCase = '#497 Owner releases a stopped claim after caller grant expiry';
@@ -143,7 +145,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 202], ['b-publication', 12], ['b-publication-reconcile', 10], ['b-recovery', 10],
+  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 12], ['b-publication-reconcile', 11], ['b-recovery', 10],
     ['b-recovery-resume', 6], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
@@ -183,7 +185,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
 
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 12, publicationCases],
-    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 10, [...reconciliationCases, p09Case]],
+    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 11, [...reconciliationCases, p09Case]],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
     ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 6, recoveryResumeCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
@@ -218,7 +220,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...reconciliationCases, ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase), ...recoveryCases].sort());
+    [...reconciliationCases.filter(name => name !== p08ReadbackCase), ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase), ...recoveryCases].sort());
   const files = [aEntry, a, publication, reconcile, recovery, recoveryResume, c].map(script => script.split(' ').at(-1));
   const args = a.split(' ').slice(0, -1);
   assert.equal(scripts['test:it'], [...args, ...files].join(' '));
@@ -315,7 +317,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     'a-entry': authorityCases['a-entry'],
     a: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     'b-publication': [...authorityCases['b-publication'], qualificationCase],
-    'b-publication-reconcile': [p09Case, ...telegramBindingCases],
+    'b-publication-reconcile': [p09Case, ...telegramBindingCases, p08ReadbackCase],
     'b-recovery': authorityCases['b-recovery'],
     'b-recovery-resume': recoveryResumeCases,
     c: [...telegramHostCases, ...authorityCases.c],
@@ -369,7 +371,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
 void test('#272 catalog poll cases run only in the workspace slot, with the replay suite retained in A', () => {
   const policy = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
   for (const [slot, registrations, minimum, requiredCases] of [
-    ['integration-postgres-a', ['telegramCatalogReplayCases'], 202, ['G4 #272 Telegram catalog replay with PostgreSQL']],
+    ['integration-postgres-a', ['telegramCatalogReplayCases'], 203, ['G4 #272 Telegram catalog replay with PostgreSQL']],
     ['integration-g5-workspace', ['telegramCatalogPollCases'], 11, ['G4 #272 Telegram catalog poll and publication replay']],
   ] as const) {
     const shard = integrationShards.find(({ name }) => name === slot);

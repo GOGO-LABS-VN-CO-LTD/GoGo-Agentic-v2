@@ -7,6 +7,7 @@ import { RolePolicySchema } from '../contracts/policy.ts';
 import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import { FileDenialJournal } from '../persistence/journal.ts';
 import { postgresPool, scopeKey } from '../persistence/postgres.ts';
+import { TelegramIntakeRouteSchema, telegramIntakeRouteId } from '../persistence/telegram-intake.ts';
 import { telegramHostTransport } from '../telegram/host-transport.ts';
 import type { TelegramHttps } from '../telegram/host-transport.ts';
 import { requireG5AppLogin } from './g5-app-login.ts';
@@ -26,11 +27,20 @@ const config = z.strictObject({
   journal: z.strictObject({ directory: absolute, witness: absolute, keyFile: absolute }),
 });
 
+// #269: an intake host has no Goal yet. It names the commissioned route instead of a run, review and grants.
+const intakeConfig = config.omit({ runId: true, route: true, reviewRef: true, grants: true }).extend({
+  intake: TelegramIntakeRouteSchema.pick({ chatId: true, ownerUserId: true, repository: true, baseRef: true, allowedPaths: true }),
+});
+
 export async function preloadG5TelegramOnce(input: unknown, release: string, https: TelegramHttps) {
-  const host = config.safeParse(input).data;
-  if (!host || !['goal.read', 'telegram.command.goal-status', 'telegram.command.goal-question'].every(operation =>
+  const bound = config.safeParse(input).data;
+  const intake = bound ? undefined : intakeConfig.safeParse(input).data;
+  const host = bound ?? intake;
+  const required = bound ? ['goal.read', 'telegram.command.goal-status', 'telegram.command.goal-question'].map(id => [id, 'owner-review'])
+    : [['goal.create', 'planning']];
+  if (!host || !required.every(([operation, purpose]) =>
     host.rolePolicy.operations.some(row => row.operationId === operation && row.channels.includes('gogo_telegram')
-      && row.roles.includes('owner') && row.resourceKinds.includes('goal') && row.purposes.includes('owner-review')))) {
+      && row.roles.includes('owner') && row.resourceKinds.includes('goal') && row.purposes.includes(purpose!)))) {
     throw new Error('telegram_host_config');
   }
   const forbidden = [release, ...host.forbiddenRoots];
@@ -41,14 +51,10 @@ export async function preloadG5TelegramOnce(input: unknown, release: string, htt
   };
   await gate();
 
-  const { bot, scope, runId, environmentId, rolePolicy } = host;
+  const { bot, scope, environmentId, rolePolicy } = host;
   const credentials = await telegramHostTransport(bot, host.credentialRoot, forbidden, https);
-  const goalId = 'g5-' + canonicalDigest({ scope, runId });
   const scopeId = scopeKey(scope);
-  const bindingId = 'g5-telegram-' + canonicalDigest({ environmentId, scope: scopeId, goalId });
   const externalId = 'telegram-poll-' + canonicalDigest({ environmentId, scope: scopeId, botId: bot.botId });
-  const address = { botId: bot.botId, ...host.route };
-  const path = { scope, goalId };
   const read = (file: string) => readHostCredential(file, forbidden, 'telegram_host_custody')
     .catch(() => { throw new Error('telegram_host_custody'); });
   const dsn = await read(host.appDsnFile);
@@ -70,23 +76,41 @@ export async function preloadG5TelegramOnce(input: unknown, release: string, htt
   try {
     await requireG5AppLogin(pool).catch(() => { throw new Error('telegram_app_login_required'); });
     const unavailable = (): Promise<never> => Promise.reject(new Error('telegram_pilot_operation_denied'));
-    configureTelegramOnce({
-      pool, journal, bot, deployment: { environmentId, rolePolicy, telegramProduct: scope },
+    const shared = { pool, journal, bot, deployment: { environmentId, rolePolicy, telegramProduct: scope },
       senderSessionId: host.senderSessionId, pollOperator: { externalId, sessionId: externalId },
-      host: { gate, verifyBot: credentials.verifyBot, binding: { address, path, bindingId, reviewRef: host.reviewRef } },
+      intake: { pool, encryption: { seal: unavailable }, resolve: unavailable }, transportForBot: () => credentials.transport };
+    if (intake) {
+      const { chatId } = intake.intake;
+      const intakeRoute = TelegramIntakeRouteSchema.parse({ ...intake.intake, scope, botId: bot.botId,
+        routeId: telegramIntakeRouteId(environmentId, scope, bot.botId, chatId) });
+      // A Telegram request carries no attached artifacts. No Temporal client here: the Goal stays flush-eligible.
+      configureTelegramOnce({ ...shared, intake: { ...shared.intake, resolve: () => Promise.resolve([]) },
+        host: { gate, verifyBot: credentials.verifyBot, intakeRoute },
+        authority: { reviewTelegramProduct: scope, resolvePlanDigests: unavailable, resolveDecision: unavailable,
+          resolveReplan: unavailable, verifyReviewTopic: () => Promise.resolve(false) },
+        grant: () => Promise.resolve(undefined) });
+      return;
+    }
+    if (!bound) throw new Error('telegram_host_config');
+    const goalId = 'g5-' + canonicalDigest({ scope, runId: bound.runId });
+    const bindingId = 'g5-telegram-' + canonicalDigest({ environmentId, scope: scopeId, goalId });
+    const address = { botId: bot.botId, ...bound.route };
+    const path = { scope, goalId };
+    const { grants, reviewRef } = bound;
+    configureTelegramOnce({
+      ...shared,
+      host: { gate, verifyBot: credentials.verifyBot, binding: { address, path, bindingId, reviewRef } },
       authority: {
         reviewTelegramProduct: scope, resolvePlanDigests: unavailable, resolveDecision: unavailable, resolveReplan: unavailable,
         verifyReviewTopic: (_context, target, sender) => Promise.resolve(
           target.goalId === goalId && sameScope(target.scope, scope) && canonicalDigest(sender) === canonicalDigest(address)),
       },
-      intake: { pool, encryption: { seal: unavailable }, resolve: unavailable },
       grant: (_context, { operation, resource }) => {
         if (resource.kind !== 'goal' || resource.resourceId !== goalId || !sameScope(resource.scope, scope)) return Promise.resolve(undefined);
-        if (operation === 'goal.read' || operation === 'telegram.command.goal-status') return Promise.resolve(host.grants.read);
-        if (operation === 'telegram.command.goal-question') return Promise.resolve(host.grants.question);
+        if (operation === 'goal.read' || operation === 'telegram.command.goal-status') return Promise.resolve(grants.read);
+        if (operation === 'telegram.command.goal-question') return Promise.resolve(grants.question);
         return Promise.resolve(undefined);
       },
-      transportForBot: () => credentials.transport,
     });
   } catch (error) {
     await pool.end();

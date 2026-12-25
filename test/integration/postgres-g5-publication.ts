@@ -44,6 +44,13 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
         { skip: !optedIn, timeout: 240_000 }, t => g5PilotTelegramBindingCase(t, conflict));
     }
   }
+  if (group === 'reconcile') {
+    await t.test('#506 P08 independent readback binds the original publication receipt',
+      { skip: !optedIn, timeout: 240_000 }, async child => {
+        const { g5P08ReadbackCase } = await import('./g5-entry.ts');
+        await g5P08ReadbackCase(child);
+      });
+  }
   if (group !== 'publication') return;
   await t.test('#443/A1 provisioning login cannot write verifier receipts',
     { skip: !optedIn, timeout: 120_000 }, async child => {

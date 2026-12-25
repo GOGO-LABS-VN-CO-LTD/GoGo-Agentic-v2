@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1063,
+      "minimum": 1110,
       "skipped": 53,
       "conditionalCases": []
     },
@@ -45,7 +45,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 202,
+      "minimum": 203,
       "requiredCases": ["G4 #272 Telegram catalog replay with PostgreSQL"]
     },
     {
@@ -68,11 +68,12 @@
       "kind": "tap",
       "script": "test:it:b:publication:reconcile",
       "title": "PostgreSQL G5 publication reconciliation",
-      "minimum": 10,
+      "minimum": 11,
       "requiredCases": [
         "#507 P09 builder usage and terminal Owner report survive replay",
         "#351 G5 CLI Telegram binding and concurrent run conflict",
-        "#351 G5 CLI Telegram binding and concurrent topic conflict"
+        "#351 G5 CLI Telegram binding and concurrent topic conflict",
+        "#506 P08 independent readback binds the original publication receipt"
       ]
     },
     {

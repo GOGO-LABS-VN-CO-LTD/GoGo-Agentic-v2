@@ -21,10 +21,13 @@ import { FileDenialJournal, genesis } from '../../src/persistence/journal.ts';
 import { bootstrapPilot, pilotDispatchPools, pilotGitHubReadback, provisionPilot, readPilotReadiness, readPilotSecret, requirePilotCustody, runPilotCli,
   verifiedIdentity } from '../../tools/g5-pilot.ts';
 import { PilotBlocked, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
+import { reconcileAttempt, verifyRemoteReceipt } from '../../tools/g5-pilot-attempt.ts';
 import { renderTemporalConfig, temporalProbeDsn, temporalSchema } from '../../tools/g5-pilot-temporal.ts';
 import { productionClosePreload } from '../integration/g5-preplan-close.ts';
 import { pilotFiles } from '../integration/g5-pilot.ts';
 import { assertPilotWindowPrepare, transitionDispatchEnv } from '../integration/g5-pilot-dispatch.ts';
+import { fixtureToken, githubReadbackRoutes } from '../integration/fixtures/g5-token.ts';
+import { executionRequest } from '../execution/fixtures.ts';
 
 const temporal = {
   configFile: '/unused/production.yaml', serverDbHost: 'pg', serverDbPort: 5432, probeDbHost: '127.0.0.1', probeDbPort: 55432,
@@ -430,6 +433,52 @@ const readbackSha = 'a'.repeat(40);
 const readbackArgs = [pilotTarget, 'refs/heads/g5/fixture', 'g5-proof.txt', readbackSha, 'main'] as const;
 const readbackToken = 'fixture-installation-token';
 const readbackBlocked = (error: unknown) => error instanceof PilotBlocked && error.message === 'remote_readback';
+
+void test('#506 readback rejects publisher credentials and binds the observed bytes', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'g5-p08-readback-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const githubReadbackTokenFile = join(root, 'token');
+  await writeFile(githubReadbackTokenFile, fixtureToken + '\n', { mode: 0o600 });
+  const target = pilotTarget;
+  const runId = 'p08-proof';
+  const write = { key: 'p08-publication', baseRef: 'refs/heads/main', baseSha: 'b'.repeat(40), file: 'g5-proof.txt' };
+  const request = executionRequest({ write });
+  const manifest = { request } as Parameters<typeof verifyRemoteReceipt>[1];
+  const pull = { number: 7, sha: readbackSha, url: `https://github.com/${target.owner}/${target.repo}/pull/7` };
+  const remote = { refSha: pull.sha, parents: [write.baseSha], pulls: [pull], content: runId + '\n' };
+  const published = { status: 'published' as const, ...pull };
+  const { attemptId, leaseId, leaseEpoch, invocationId, sessionId, path: runPath } = request;
+  const receipt = { attemptId, leaseId, leaseEpoch, writeKey: write.key, invocationId, sessionId, path: runPath,
+    containerId: 'fixture-container', imageId: 'fixture-image', hostId: 'fixture-host',
+    daemonId: 'fixture-daemon', bootId: 'fixture-boot', stop: 'verified_stopped' as const,
+    hostProcesses: 0, preparedSha: pull.sha, published };
+  const routes = githubReadbackRoutes(write, target, remote, pull.sha);
+  const requests: string[] = [];
+  const readRemote = pilotGitHubReadback({ githubReadbackTokenFile }, userInfo(), (path, options) => {
+    requests.push(path);
+    if (new Headers(options.headers).get('authorization') !== 'Bearer ' + readbackToken) {
+      return Promise.resolve(new Response(null, { status: 401 }));
+    }
+    assert.equal(options.method ?? 'GET', 'GET');
+    assert.ok(routes.has(path), path);
+    return Promise.resolve(Response.json(routes.get(path)));
+  });
+  await assert.rejects(reconcileAttempt({ runId }, manifest, target, receipt, readRemote, 'dev-fixture',
+    () => Promise.reject(new Error('Unauthorized readback reached the attestation writer'))), readbackBlocked);
+  assert.deepEqual(requests, ['/installation/repositories?per_page=2']);
+
+  await writeFile(githubReadbackTokenFile, readbackToken + '\n');
+  const observed = await verifyRemoteReceipt({ runId }, manifest, target, receipt, readRemote);
+  const ref = 'refs/heads/g5/' + canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+  assert.deepEqual(observed.published, published);
+  assert.equal(observed.readbackDigest, canonicalDigest({ target, ref, file: write.file, baseRef: write.baseRef, remote }),
+    'readback digest binds bytes at the original head');
+  assert.deepEqual(requests.slice(1).sort(), [...routes.keys()].sort());
+  for (const [path, body] of githubReadbackRoutes(write, target, { ...remote, content: 'Q' + remote.content.slice(1) }, pull.sha)) {
+    routes.set(path, body);
+  }
+  await assert.rejects(verifyRemoteReceipt({ runId }, manifest, target, receipt, readRemote), /remote_receipt_binding/u);
+});
 
 void test('control readback blocks unsafe token custody before any HTTP request', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'g5-readback-custody-')));

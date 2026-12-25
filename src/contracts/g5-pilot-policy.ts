@@ -40,10 +40,18 @@ const telegramV3Allowlist: typeof allowlist = {
   'telegram.command.goal-question': telegramGoal,
 };
 
-export const pilotEnvironmentId = 'g5-macmini-pilot';
+// #269: v3 plus Goal creation from the Owner's Telegram intake Topic. v3 keeps its pinned digest.
+const telegramV4Allowlist: typeof allowlist = {
+  ...telegramV3Allowlist,
+  'goal.create': { ...owner(['goal'], 'planning'), channels: ['cli', 'gogo_telegram'] },
+};
 
-export function pilotRolePolicy(policyProfile?: 'telegram-v3'): RolePolicy {
-  const profile = policyProfile === 'telegram-v3' ? telegramV3Allowlist : allowlist;
+export const pilotEnvironmentId = 'g5-macmini-pilot';
+export type PilotPolicyProfile = 'telegram-v3' | 'telegram-v4';
+
+export function pilotRolePolicy(policyProfile?: PilotPolicyProfile): RolePolicy {
+  const profile = policyProfile === 'telegram-v4' ? telegramV4Allowlist
+    : policyProfile === 'telegram-v3' ? telegramV3Allowlist : allowlist;
   return {
     version: 1, policyId: pilotEnvironmentId,
     operations: OPERATION_REGISTRY.flatMap(row => {

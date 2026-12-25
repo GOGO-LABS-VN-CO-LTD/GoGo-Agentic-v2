@@ -65,7 +65,7 @@ import { ownerContext, workerContext } from '../integration/temporal-fixture.ts'
 import { admittedSuccessorSchema, prepareD1RecoveryLedger, seedEmptyPublishLedger } from '../fixtures/g5-claim-successor.ts';
 import { legacyAbsenceProof, legacyReceiptBytes } from '../fixtures/g5-legacy-absence.ts';
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
-import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, decision, dispatch, fixture, issuer, path, plan, ref, repo, repository,
+import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
 
 void test('P09 counts receiver calls even when the same event ID yields one durable ACK', async t => {
@@ -2159,15 +2159,15 @@ void test('#327 review checks deployment repository binding after plan readback'
 void test('Fable F-01 requires an Owner signature bound to the goal, review, digest and expiry', async t => {
   const pilot = fixture(t, 'review');
   await assert.rejects(pilot.approve(), blocked('owner_approval_signature'));
-  await assert.rejects(pilot.approve(decision, signed(decision, issuer.privateKey)),
+  await assert.rejects(pilot.approve(pilot.decision, pilot.signed(pilot.decision, issuer.privateKey)),
     blocked('owner_approval_signature'));
   for (const claims of [
-    { ...decision, goalId: 'other-goal' },
-    { ...decision, reviewId: randomUUID() },
-    { ...decision, planDigest: canonicalDigest('different-plan') },
-    { ...decision, expiresAt: new Date(Date.now() + 120_000).toISOString() },
+    { ...pilot.decision, goalId: 'other-goal' },
+    { ...pilot.decision, reviewId: randomUUID() },
+    { ...pilot.decision, planDigest: canonicalDigest('different-plan') },
+    { ...pilot.decision, expiresAt: new Date(Date.now() + 120_000).toISOString() },
   ]) {
-    await assert.rejects(pilot.approve(decision, signed(claims)), blocked('owner_approval_signature'));
+    await assert.rejects(pilot.approve(pilot.decision, pilot.signed(claims)), blocked('owner_approval_signature'));
   }
   assert.equal(pilot.responses(), 0);
 });
@@ -2175,8 +2175,8 @@ void test('Fable F-01 requires an Owner signature bound to the goal, review, dig
 void test('Fable F-01 rejects expired and overlong signed approvals', async t => {
   const pilot = fixture(t, 'review');
   for (const timestamp of [Date.now() - 1_000, Date.now() + 6 * 60_000]) {
-    const claims = { ...decision, expiresAt: new Date(timestamp).toISOString() };
-    await assert.rejects(pilot.approve(claims, signed(claims)), blocked('owner_approval_signature'));
+    const claims = { ...pilot.decision, expiresAt: new Date(timestamp).toISOString() };
+    await assert.rejects(pilot.approve(claims, pilot.signed(claims)), blocked('owner_approval_signature'));
   }
   assert.equal(pilot.responses(), 0);
 });
@@ -2184,16 +2184,25 @@ void test('Fable F-01 rejects expired and overlong signed approvals', async t =>
 void test('approve reads the commission pin through the control connection', async t => {
   const replacement = generateKeyPairSync('ed25519');
   const pilot = fixture(t, 'review', rolePolicy, replacement.publicKey);
-  await assert.rejects(pilot.approve(decision, signed()), blocked('owner_approval_signature'));
-  await pilot.approve(decision, signed(decision, replacement.privateKey));
+  await assert.rejects(pilot.approve(pilot.decision, pilot.signed()), blocked('owner_approval_signature'));
+  await pilot.approve(pilot.decision, pilot.signed(pilot.decision, replacement.privateKey));
   assert.equal(pilot.responses(), 1);
 });
 
 void test('Fable F-01 consumes a signed review only once', async t => {
   const pilot = fixture(t, 'review');
-  const signature = signed();
-  await pilot.approve(decision, signature);
-  await assert.rejects(pilot.approve(decision, signature), { message: 'owner_review_unavailable_or_consumed' });
+  const signature = pilot.signed();
+  await pilot.approve(pilot.decision, signature);
+  await assert.rejects(pilot.approve(pilot.decision, signature), { message: 'owner_review_unavailable_or_consumed' });
+  assert.equal(pilot.responses(), 1);
+});
+
+void test('#569 a fixture built after the file ran past the approval window still approves', async t => {
+  // The verifier accepts only an expiry 0-5 min ahead of the wall clock. Advance the clock past the old shared
+  // decision's 60 s, as a long unit run does, before the fixture is built.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61_000 });
+  const pilot = fixture(t, 'review');
+  await pilot.approve(pilot.decision, pilot.signed());
   assert.equal(pilot.responses(), 1);
 });
 

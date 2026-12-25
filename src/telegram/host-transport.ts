@@ -7,7 +7,7 @@ const identity = z.object({ ok: z.literal(true), result: z.object({
   id: z.int().positive(), is_bot: z.literal(true), username: z.string(),
 }) });
 
-export type TelegramHttps = (token: string, method: 'getMe' | 'getUpdates' | 'sendMessage', body: object)
+export type TelegramHttps = (token: string, method: 'getMe' | 'getUpdates' | 'sendMessage' | 'closeForumTopic', body: object)
   => Promise<{ status: number; body: unknown }>;
 
 export async function telegramHostTransport(bot: ManagedTelegramBot, credentialRoot: string,

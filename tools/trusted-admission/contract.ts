@@ -119,6 +119,7 @@ const caseLabels = {
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
     p09TerminalReportCase,
+    '#506 P08 independent readback binds the original publication receipt',
   ],
   'integration-postgres-b-recovery': [
     '#415/A-02 Owner quarantine resolution requires trusted proof',

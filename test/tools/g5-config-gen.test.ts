@@ -146,13 +146,13 @@ void test('the explicit Telegram policy profile changes only Goal status and que
     return { destination, result };
   }
 
-  const purpose = 'owner-review';
+  const reviewPurpose = 'owner-review';
   const goalId = 'g5-pilot-goal';
   const status = 'telegram.command.goal-status';
   const question = 'telegram.command.goal-question';
   async function authorize(pilot: ReturnType<typeof configSchema.parse>, operation: OperationId, expected: string,
-    { channel = 'gogo_telegram', role = 'owner', hasGrant = true }: {
-      channel?: 'gogo_telegram' | 'cli'; role?: 'owner' | 'employee'; hasGrant?: boolean;
+    { channel = 'gogo_telegram', role = 'owner', hasGrant = true, purpose = reviewPurpose }: {
+      channel?: 'gogo_telegram' | 'cli'; role?: 'owner' | 'employee'; hasGrant?: boolean; purpose?: string;
     } = {}) {
     const { environmentId, policyDigest, rolePolicy, scope } = pilot;
     const { subject: goalOwner, epoch: scopeEpoch } = pilot.identities.owner;
@@ -227,7 +227,7 @@ void test('the explicit Telegram policy profile changes only Goal status and que
   for (const operation of [status, 'goal.read', question] as const) await authorize(v2, operation, 'role_not_allowed');
   await authorize(v2, 'goal.read', 'allow', { channel: 'cli' });
 
-  const unknown = await generateProfile('unknown', 'telegram-v4');
+  const unknown = await generateProfile('unknown', 'telegram-v9');
   assert.equal(unknown.result.status, 1);
   assert.match(unknown.result.stderr, /policyProfile/);
   await assert.rejects(lstat(unknown.destination), { code: 'ENOENT' });
@@ -236,7 +236,7 @@ void test('the explicit Telegram policy profile changes only Goal status and que
   assert.equal(telegramProfile.result.status, 0, telegramProfile.result.stderr);
   const v3 = configSchema.parse(await readArtifact(telegramProfile.destination, 'pilot.json'));
   const telegramRows = new Map(v3.rolePolicy.operations.map(row => [row.operationId, row]));
-  const common = { version: 1, roles: ['owner'], resourceKinds: ['goal'], purposes: [purpose],
+  const common = { version: 1, roles: ['owner'], resourceKinds: ['goal'], purposes: [reviewPurpose],
     grantSubject: 'caller', order: 'none', sharedRead: false };
   for (const [operationId, channels, action, privilege, approvalClass] of [
     ['goal.read', ['cli', 'gogo_telegram'], 'read', 'goal_read', 'read_only'],
@@ -269,6 +269,22 @@ void test('the explicit Telegram policy profile changes only Goal status and que
     'telegram.command.goal-request-changes'] as const) await authorize(v3, operation, 'role_not_allowed');
   await authorize(v3, status, 'role_not_allowed', { role: 'employee' });
   await authorize(v3, status, 'grant_invalid_or_expired', { hasGrant: false });
+
+  // #269: v4 adds only Telegram Goal creation to v3; v3 keeps its digest and still refuses it.
+  const intakeProfile = await generateProfile('v4', 'telegram-v4');
+  assert.equal(intakeProfile.result.status, 0, intakeProfile.result.stderr);
+  const v4 = configSchema.parse(await readArtifact(intakeProfile.destination, 'pilot.json'));
+  const create = (pilot: typeof v4) => pilot.rolePolicy.operations.find(row => row.operationId === 'goal.create');
+  assert.deepEqual(create(v4), { ...create(v3), channels: ['cli', 'gogo_telegram'] });
+  assert.deepEqual(v4.rolePolicy.operations.filter(row => row.operationId !== 'goal.create'),
+    v3.rolePolicy.operations.filter(row => row.operationId !== 'goal.create'));
+  assert.notEqual(rolePolicyDigest(v4.rolePolicy), policyDigest);
+  assert.equal(rolePolicyDigest(v3.rolePolicy), policyDigest);
+  await authorize(v4, 'goal.create', 'allow', { purpose: 'planning' });
+  await authorize(v4, 'goal.create', 'allow', { purpose: 'planning', channel: 'cli' });
+  await authorize(v3, 'goal.create', 'role_not_allowed', { purpose: 'planning' });
+  await authorize(v4, 'goal.create', 'role_not_allowed', { purpose: 'planning', role: 'employee' });
+  await authorize(v4, 'goal.create', 'grant_invalid_or_expired', { purpose: 'planning', hasGrant: false });
 });
 
 void test('Owner can revoke builder grants and the verifier grant in the revoke fixture', async t => {

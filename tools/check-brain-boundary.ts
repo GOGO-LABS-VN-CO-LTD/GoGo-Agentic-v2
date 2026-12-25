@@ -5,6 +5,24 @@ import ts from 'typescript';
 import { javascriptPath, repoRoot, runCheck, typescriptPath } from './inputs.ts';
 
 export const brainAdapterPath = 'src/brain/adapters/cognee.ts';
+// #576, Owner 2026-12-25: the production reasoning worker binds the real G8 route factory. This is the only adapter
+// import outside the adapter: one static named import of `createCogneeBrainRoutes` with this exact specifier, in this
+// file, once. Dynamic import, re-export, raw transport and every other caller stay forbidden.
+const entryRoutesPath = 'src/entry/reasoning-worker.ts';
+const entryRoutesSpecifier = '../brain/adapters/cognee.ts';
+
+function entryRoutesImport(path: string, node: ts.Node, source: ts.SourceFile): node is ts.ImportDeclaration {
+  if (path !== entryRoutesPath || !ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)
+      || node.moduleSpecifier.text !== entryRoutesSpecifier) return false;
+  const clause = node.importClause;
+  const named = clause?.namedBindings;
+  if (!clause || clause.isTypeOnly || clause.name || !named || !ts.isNamedImports(named) || named.elements.length !== 1) return false;
+  const element = named.elements[0];
+  if (!element || element.isTypeOnly || element.propertyName || element.name.text !== 'createCogneeBrainRoutes') return false;
+  return source.statements.filter(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement))
+    && statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)
+    && statement.moduleSpecifier.text === entryRoutesSpecifier).length === 1;
+}
 const applicationPackages = new Set([
   'zod', 'pg', '@grpc/grpc-js', '@langchain/langgraph', '@langchain/core/messages',
   '@temporalio/activity', '@temporalio/client', '@temporalio/worker', '@temporalio/workflow',
@@ -335,6 +353,8 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
     };
     function checkModule(node: ts.Node, specifier: ts.Expression | undefined) {
       const modules = moduleTargets(analysis, path, specifier);
+      if (entryRoutesImport(path, node, source) && modules?.length === 1 && modules[0]?.specifier === entryRoutesSpecifier
+          && modules[0].target === brainAdapterPath) return;
       if (!modules?.length || modules.some(({ specifier, target }) => !moduleAllowed(path, specifier, adapter, target))) {
         report(node, 'provider SDK, MCP or unapproved module boundary');
       }
@@ -374,7 +394,8 @@ export function brainBoundaryViolations(files: ReadonlyMap<string, string>): str
       }
       if (!adapter && (ts.isIdentifier(node) || ts.isStringLiteralLike(node))
           && ((rawTransport.test(node.text) && !fetchDefault && !githubFetch && !(openRouterFetch && fetchType))
-            || searchCode.test(node.text) || (providerLiteral.test(node.text) && !openRouterEndpoint))) {
+            || searchCode.test(node.text) || (providerLiteral.test(node.text) && !openRouterEndpoint
+              && !(ts.isStringLiteral(node) && entryRoutesImport(path, node.parent, source) && node.parent.moduleSpecifier === node)))) {
         report(node, 'direct transport or retrieval implementation outside the Brain adapter');
       }
       if (ts.isExpression(node)) {

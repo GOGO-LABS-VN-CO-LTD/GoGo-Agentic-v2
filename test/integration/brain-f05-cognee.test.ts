@@ -9,13 +9,11 @@
 // (A = 0 by ledger, E = 0 by recorder, one front attempt each) and the admin-listener search refusal.
 //
 // The seeded chain (brain-f05-chain.ts, decision 6 disposition: tenants via tenant-seed-fixture.ts, D2 via
-// brain-d2-fixture.ts) runs the decision 3 control per mode: R/A/E/U = 1/1/1/1 on the seed, strict bounds, one send.
+// brain-d2-fixture.ts) runs the decision 3 control per mode and per D source (ticket, JWT): R/A/E/U = 1/1/1/1 on the seed, strict bounds, one send.
 // U is measured at the adapter boundary (openSealedSearch + hit mapping onto the registered chunk).
 //
 // Not yet in this suite, with the reason and where each runs:
 // - Real U through a Temporal worker and Activity (decision 4): next commit on this chain; CI + mini.
-// - JWT-limited D for the control: Cognee's native JWT outlives any ticket; needs a shorter native token lifetime on
-//   the candidate configuration (never a clock or token change). BLOCKED; CI + mini once the knob is pinned.
 // - Late R/spend, revoke orders, A->C, C->E late E, two replicas/restart/replay, crash/lost ACK: need the
 //   arrived -> release barriers of decision 3 on this chain; next commits; CI + mini.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
@@ -40,7 +38,7 @@ import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
 import { startF05Chain } from './brain-f05-chain.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
-  frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
+  f05NativeJwtLifetimeSeconds, frontAttempts, loadF05Stack, seedF05Native, waitF05Ready, waitForLines } from './brain-f05-stack.ts';
 import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
 
 const optedIn = process.env.V2_COGNEE_IT === '1';
@@ -243,52 +241,63 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     t.diagnostic(`f05 admin-search status=${response.status} E=0`);
   });
   // Decision 3 control: one fresh invocation per mode through broker -> ingress -> receiver -> front -> gate -> Cognee.
-  // D is the ticket deadline here (Cognee's JWT outlives it); the JWT-limited source is BLOCKED (suite header).
+  // Both D sources: a 90 s ticket under the 180 s native JWT (D = ticket), and the default 240 s ticket over it
+  // (D = JWT exp). JWT_LIFETIME_SECONDS is a pinned compose value, never a clock or token change.
   await t.test('B1 F-05 seeded control: each mode runs R/A/E/U = 1/1/1/1 on the seed, once, inside D', async () => {
     assert.ok(seed, 'seed step ran');
     const target = registrations.find(entry => entry.sourceName === f05SeedDocuments[0].name);
     assert.ok(target, 'the marker document has a persisted chunk');
     const built: F05Chain = await startF05Chain(t, stack, admin, { seed, registered: target, openApi: servedOpenApiText,
       servedOpenApi, imageDigest: imageDigest(buildDir) });
-    for (const mode of ['CHUNKS', 'CHUNKS_LEXICAL'] as const) {
+    for (const [mode, source] of [['CHUNKS', 'ticket'], ['CHUNKS', 'jwt'], ['CHUNKS_LEXICAL', 'ticket'],
+      ['CHUNKS_LEXICAL', 'jwt']] as const) {
+      const label = `${mode}/${source}`;
       const before = (await built.ledger()).length;
       const sendsBefore = built.sends.count;
       const loginsBefore = built.logins.count;
       const boundary = await collectorBoundary(stack);
-      const result = await built.dispatchOnce('control-' + mode.toLowerCase(), { mode, topK: 1,
-        query: 'harbour ferry for tenant gogo sails at nine' });
-      assert.equal(result.status, 200, mode + ': released');
+      const result = await built.dispatchOnce(`control-${mode.toLowerCase()}-${source}`, { mode, topK: 1,
+        query: 'harbour ferry for tenant gogo sails at nine' }, source === 'ticket' ? new Date(Date.now() + 90_000) : undefined);
+      const jwtExp = (JSON.parse(Buffer.from(result.jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp: number }).exp;
+      assert.ok(jwtExp * 1_000 <= Date.now() + (f05NativeJwtLifetimeSeconds + 5) * 1_000, label + ': pinned JWT lifetime');
+      assert.equal(result.status, 200, label + ': released');
       // U at the adapter boundary: the receipt binds the bytes, and the one hit is the registered seed passage.
       const opened = built.openResult(result);
-      assert.equal(opened.kind, 'ok', mode + ': sealed receipt opens');
+      assert.equal(opened.kind, 'ok', label + ': sealed receipt opens');
       assert.ok(opened.kind === 'ok');
       assert.equal(opened.datasetId, seed.datasetId);
-      assert.equal(opened.verified, 1, mode + ': exactly the seeded chunk');
+      assert.equal(opened.verified, 1, label + ': exactly the seeded chunk');
       // R/A/E from the ledger: one row each for this dispatch, admitted and timely, bounds strict.
       const rows = await built.ledger();
-      assert.equal(rows.length, before + 1, mode + ': R = 1');
+      assert.equal(rows.length, before + 1, label + ': R = 1');
       const row = rows.at(-1)!;
-      assert.equal(row.spend, 'admitted', mode + ': A = 1');
-      assert.equal(row.execution, 'timely', mode + ': E = 1');
-      assert.equal(row.result_digest, opened.resultDigest, mode + ': E binds the released bytes');
-      assert.ok(row.witnessed_upper && row.witnessed_upper < row.token_expires_at, mode + ': upper(A) < exp');
-      assert.ok(row.token_expires_at <= row.deadline, mode + ': exp <= D');
-      assert.ok(row.executed_upper && row.executed_upper < row.deadline, mode + ': upper(E) < D');
-      assert.equal(row.deadline.getTime(), result.deadline, mode + ': D is the ticket deadline');
+      assert.equal(row.spend, 'admitted', label + ': A = 1');
+      assert.equal(row.execution, 'timely', label + ': E = 1');
+      assert.equal(row.result_digest, opened.resultDigest, label + ': E binds the released bytes');
+      assert.ok(row.witnessed_upper && row.witnessed_upper < row.token_expires_at, label + ': upper(A) < exp');
+      assert.ok(row.token_expires_at <= row.deadline, label + ': exp <= D');
+      assert.ok(row.executed_upper && row.executed_upper < row.deadline, label + ': upper(E) < D');
+      if (source === 'ticket') {
+        assert.ok(result.deadline < jwtExp * 1_000, label + ': ticket ends before the JWT');
+        assert.equal(row.deadline.getTime(), result.deadline, label + ': D is the ticket deadline');
+      } else {
+        assert.ok(jwtExp * 1_000 < result.deadline, label + ': JWT ends before the ticket');
+        assert.equal(row.deadline.getTime(), jwtExp * 1_000, label + ': D is the JWT expiry');
+      }
       // Zero resend: one prepared send, one search request at the gate, every correlated read on this dispatch.
-      assert.equal(built.sends.count - sendsBefore, 1, mode + ': one send');
+      assert.equal(built.sends.count - sendsBefore, 1, label + ': one send');
       await collectorBoundary(stack);
       const window = collectorWindow(stack, boundary);
-      assert.equal(window.complete, true, mode + ': collector window complete');
+      assert.equal(window.complete, true, label + ': collector window complete');
       const searches = window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/search');
-      assert.equal(searches.length, 1, mode + ': one search reached Cognee');
-      assert.equal(searches[0]?.dispatch, row.dispatch_id, mode + ': recorder dispatch = ledger dispatch');
+      assert.equal(searches.length, 1, label + ': one search reached Cognee');
+      assert.equal(searches[0]?.dispatch, row.dispatch_id, label + ': recorder dispatch = ledger dispatch');
       assert.equal(window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/auth/login').length,
-        built.logins.count - loginsBefore, mode + ': one native login per broker call');
-      assert.ok(window.reads.length > 0, mode + ': the search read the dataset');
+        built.logins.count - loginsBefore, label + ': one native login per broker call');
+      assert.ok(window.reads.length > 0, label + ': the search read the dataset');
       assert.deepEqual(window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
-        mode + ': no read attributed to another dispatch');
-      t.diagnostic(`f05 control ${mode} R/A/E/U=1/1/1/1 reads=${window.reads.length} dispatch=${row.dispatch_id}`);
+        label + ': no read attributed to another dispatch');
+      t.diagnostic(`f05 control ${label} R/A/E/U=1/1/1/1 reads=${window.reads.length} dispatch=${row.dispatch_id}`);
     }
   });
 });

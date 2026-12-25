@@ -57,6 +57,8 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   await mkdir(directory + '/witness', { mode: 0o700 });
   const journal = new FileDenialJournal(directory + '/ledger', directory + '/witness/head.json', randomBytes(32));
   await journal.initialize();
+  // postgresPool caps a process at 16 connections: admin 1 + these 13 + the reserved claim 1 = 15, like PG-A's D1 path
+  // (which borrows admin for the receiver) with one-connection writers, since no cell here holds a writer lock.
   const pools: ConnectionPool[] = [];
   const open = (user: string, max = 2) => { const pool = fixtureLogin(stack, user, max); pools.push(pool); return pool; };
   t.after(() => Promise.all(pools.map(pool => pool.end())));
@@ -70,7 +72,7 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
     return resolveFixtureIdentity(admin, context, journal);
   };
   const db: D2FixtureDb = {
-    admin, app: open('app'), route: open('route_writer'), credential: open('credential_writer'), recovery: open('recovery', 1),
+    admin, app: open('app'), route: open('route_writer', 1), credential: open('credential_writer', 1), recovery: open('recovery', 1),
     brainBroker: open('brain_broker'), brainIngress: open('brain_ingress'), inventoryVerifier: open('brain_inventory_verifier'),
     journal, owner: await bound(contexts.gogo), companyOwner: await bound(contexts.company),
     openBrainClaim(scope) {
@@ -118,7 +120,7 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
 
   // Receiver (real authority on the receiver login) and the ingress -> receiver hop on a host-local fixture PKI.
   const pki = brokerFixtureCertificates(directory);
-  const authority = createReceiverAuthority({ pool: open('brain_receiver'), denials: journal, inventoryDigest: inventory });
+  const authority = createReceiverAuthority({ pool: open('brain_receiver', 1), denials: journal, inventoryDigest: inventory });
   const receiver = await listenBrainReceiver({ authority, issuer: { issuer: stack.issuer, kid: stack.kid,
     privateKey: createPrivateKey(stack.admissionKey) }, pin: {
     ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],

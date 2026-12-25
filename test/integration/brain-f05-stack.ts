@@ -14,6 +14,8 @@ import { bootstrap, fixtureDeployment } from './pg-fixture.ts';
 
 // Reserved, non-deliverable (RFC 2606 example.org; no MX for the subdomain). Cognee validates registration with
 // pydantic EmailStr / email-validator, which refuses special-use names such as `.invalid` or `.test` outright.
+/** compose.yml JWT_LIFETIME_SECONDS for the gate's Cognee: below the five-minute ticket cap. */
+export const f05NativeJwtLifetimeSeconds = 180;
 export const f05NativeEmail = 'brain-native@f05.example.org';
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxAdminResponse = 8 * 1024 * 1024;
@@ -244,7 +246,7 @@ export async function exportF05Registrations(stack: F05Stack, seed: NativeSeed) 
  */
 export async function bootstrapF05Postgres(stack: F05Stack, timeoutMs = 60_000): Promise<ConnectionPool> {
   const password = readFileSync(join(stack.runDir, 'secrets', 'pg-admin-password'), 'utf8').trim();
-  const admin = postgresPool(`postgres://postgres:${password}@127.0.0.1:${stack.pgPort}/test`, 2,
+  const admin = postgresPool(`postgres://postgres:${password}@127.0.0.1:${stack.pgPort}/test`, 1,
     { connectionTimeoutMillis: 5_000 });
   const deadline = Date.now() + timeoutMs;
   for (;;) {

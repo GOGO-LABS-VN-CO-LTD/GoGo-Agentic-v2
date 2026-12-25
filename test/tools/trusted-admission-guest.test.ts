@@ -34,6 +34,17 @@ function installCommand(dir: string, name: string, body: string) {
   writeFileSync(join(dir, 'bin', name), body, { mode: 0o755 });
 }
 
+// #558: the first exec of a freshly written file is slow on macOS (the system assesses it, serialised
+// across processes: about 3 s per file under load). Pay that once here, outside the timed child, so a
+// fixture with several fake tools measures the gate and not the host's first-exec cost. Each fake runs
+// once with FIXTURE_WARM=1 in a throwaway directory; a node fake returns before its first statement.
+function warmCommands(dir: string, names: string[]) {
+  const cwd = mkdtempSync(join(dir, 'warm-'));
+  for (const name of names) {
+    execFileSync(join(dir, 'bin', name), [], { cwd, env: { ...process.env, FIXTURE_WARM: '1' }, stdio: 'ignore' });
+  }
+}
+
 function guestFixture(t: TestContext) {
   const dir = scratch(t);
   const repo = join(dir, 'repo');
@@ -516,19 +527,23 @@ function runGuestDiagnosticsFixture(t: TestContext, stderr: Buffer) {
     '    # Subtest: nested case\n    ok 1 - nested case\n' +
     '# tests 5\n# pass 1\n# fail 0\n# cancelled 2\n# skipped 1\n# todo 1\n';
   const imagePin = JSON.parse(readFileSync(new URL('../../tools/trusted-admission/guest-image.json', import.meta.url), 'utf8')) as { sha256: string };
-  installCommand(dir, 'git', `#!/bin/bash\ncase "$1" in rev-parse) echo ${head};; pack-objects) echo fixture;; esac\n`);
+  // #558: like the real command, pack-objects reads its revision list before exiting. A fake that exits
+  // first can close the pipe before the gate writes it, and the gate then fails with EPIPE.
+  installCommand(dir, 'git', `#!/bin/bash\ncase "$1" in rev-parse) echo ${head};; pack-objects) cat >/dev/null; echo fixture;; esac\n`);
   installCommand(dir, 'xorriso', '#!/bin/bash\nexit 0\n');
   installCommand(dir, 'curl', '#!/bin/bash\ntouch guest.qcow2\n');
   installCommand(dir, 'sha256sum', `#!/bin/bash\necho '${imagePin.sha256}  guest.qcow2'\n`);
   installCommand(dir, 'qemu-img', '#!/bin/bash\necho \'{"format":"qcow2"}\'\n');
   const encoded = stderr.toString('base64').match(/.{1,76}/g)?.join('\r\n') ?? '';
   installCommand(dir, 'qemu-system-x86_64', [`#!${process.execPath}`,
+    'if (process.env.FIXTURE_WARM === "1") process.exit(0);',
     'const fs = require("node:fs");',
     'const serial = process.argv.filter((_, index, args) => args[index - 1] === "-serial");',
     `fs.writeFileSync(serial[1].slice(5), ${JSON.stringify(`admission-v1 ${head} fail:gate:143\n`)});`,
     `fs.writeFileSync(serial[3].slice(5), ${JSON.stringify(encoded + '\r\n')});`,
     `process.stdout.write(${JSON.stringify(tap)});`,
   ].join('\n'));
+  warmCommands(dir, ['git', 'xorriso', 'curl', 'sha256sum', 'qemu-img', 'qemu-system-x86_64']);
   const result = runGateFixture(dir, destination, head, {}, undefined, lifecycleSlot);
   assert.equal(result.status, 1, result.stderr);
   return { result, destination, tap };
@@ -1077,7 +1092,9 @@ void test('GOGO-82 an unvalidated seed head never reaches the status port', t =>
 const qemuCases = [
   { name: 'exit 7', command: 'process.exit(7);', outcome: 'nonzero-exit', exitStatus: 7, signal: null },
   { name: 'signal', command: 'process.kill(process.pid, "SIGTERM");', outcome: 'signal', exitStatus: null, signal: 'SIGTERM' },
-  { name: 'timeout', command: 'setTimeout(() => process.exit(7), 2_500);',
+  // #558: a shell fake reaches its writes within milliseconds of exec; a node fake needs its runtime to boot
+  // first, which a loaded host can stretch past the 1 s guest timeout. `exec sleep` keeps the PID that is killed.
+  { name: 'timeout', command: 'exec sleep 2.5', shell: true,
     outcome: 'ETIMEDOUT', exitStatus: null, signal: 'SIGKILL', timeout: 1_000 },
   { name: 'success', command: '', outcome: 'success', exitStatus: 0, signal: null },
 ] as const;
@@ -1097,14 +1114,25 @@ for (const scenario of qemuCases) {
     const head = 'b'.repeat(40);
     const tap = 'TAP version 13\n1..1\nok 1 - private serial marker\n';
     const stderrMarker = 'private stderr marker';
-    installCommand(dir, 'qemu-system-x86_64', [
+    const status = `admission-v1 ${head} 0\n`;
+    installCommand(dir, 'qemu-system-x86_64', 'shell' in scenario ? [
+      '#!/bin/sh',
+      '[ "$FIXTURE_WARM" = 1 ] && exit 0',
+      `printf ${JSON.stringify(tap)}`,
+      `printf %s ${JSON.stringify(stderrMarker)} >&2`,
+      `printf 'admission-v1 %s 0\\n' ${head} > status`,
+      scenario.command,
+      '',
+    ].join('\n') : [
       `#!${process.execPath}`,
+      'if (process.env.FIXTURE_WARM === "1") process.exit(0);',
       'const { writeFileSync } = require("node:fs");',
       `writeFileSync(1, ${JSON.stringify(tap)});`,
       `writeFileSync(2, ${JSON.stringify(stderrMarker)});`,
-      `writeFileSync("status", ${JSON.stringify(`admission-v1 ${head} 0\n`)});`,
+      `writeFileSync("status", ${JSON.stringify(status)});`,
       scenario.command,
     ].join('\n'));
+    warmCommands(dir, ['qemu-system-x86_64']);
     const result = runGateFixture(dir, destination, head, {
       tap, timeout: 'timeout' in scenario ? scenario.timeout : undefined,
     }, `{
@@ -1116,7 +1144,7 @@ for (const scenario of qemuCases) {
     assert.ifError(result.error);
     assert.equal(result.status, success ? 0 : 1, result.stderr);
     assert.equal(existsSync(join(destination, 'manifest.json')), success);
-    assert.equal(readFileSync(join(dir, 'status'), 'utf8'), `admission-v1 ${head} 0\n`);
+    assert.equal(readFileSync(join(dir, 'status'), 'utf8'), status);
     assert.equal(result.stdout, '');
     assert.doesNotMatch(result.stderr, /private (serial|stderr) marker/);
     const [diagnostic, ...rest] = result.stderr.split('\n');

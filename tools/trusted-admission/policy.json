@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1076,
+      "minimum": 1093,
       "skipped": 53,
       "conditionalCases": []
     },
@@ -45,7 +45,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 202,
+      "minimum": 203,
       "requiredCases": ["G4 #272 Telegram catalog replay with PostgreSQL"]
     },
     {

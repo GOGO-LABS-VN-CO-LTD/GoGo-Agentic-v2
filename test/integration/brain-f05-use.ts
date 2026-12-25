@@ -84,20 +84,30 @@ export async function startF05Use(t: TestContext, stack: F05Stack, chain: F05Cha
   const service: TenantContext = await resolveFixtureIdentity(admin, admission, db.journal);
   const services = fixtureBroker(db.app, db.journal, true);
 
-  // Goals, each with a running reasoning segment (seeded without workflow history, as S6a-1) and one frozen partition.
+  // Goals, each with a reasoning segment (seeded without workflow history, as S6a-1) and one frozen partition. The
+  // database admits one live reasoning segment at a time (0007 one_live_reasoning_segment), as production runs one
+  // reasoning turn at a time: segments are seeded `complete` and each invocation marks only its own Goal `running`.
   const goals = new Map<Mode, GoalPath>();
   for (const mode of ['CHUNKS', 'CHUNKS_LEXICAL'] as const) {
     const path: GoalPath = { scope: gogo, goalId: 'f05-real-u-' + mode.toLowerCase().replace('_', '-') };
     goals.set(mode, path);
     await withConnection(admin, client => transaction(client, async sql => {
       await sql.query('SET LOCAL session_replication_role = replica');
-      await sql.query(`INSERT INTO v2.reasoning_segments (scope_id,goal_id,sequence,status) VALUES ($1,$2,1,'running')`,
+      await sql.query(`INSERT INTO v2.reasoning_segments (scope_id,goal_id,sequence,status) VALUES ($1,$2,1,'complete')`,
         [scopeKey(path.scope), path.goalId]);
       await freezePartition(sql, path, { brain: brainId, brainScope: organization, purpose,
         search: { text: query, mode, limit: 1 }, refs: [seedEvidence] });
     }));
   }
   const goalIds = new Set([...goals.values()].map(path => path.goalId));
+  /** Marks `path`'s segment the one running segment (the others of this fixture first complete, in one transaction). */
+  const runSegment = (path: GoalPath) => withConnection(admin, client => transaction(client, async sql => {
+    await sql.query(`UPDATE v2.reasoning_segments SET status='complete' WHERE scope_id=$1 AND goal_id = ANY($2) AND status='running'`,
+      [scopeKey(gogo), [...goalIds]]);
+    const { rowCount } = await sql.query(`UPDATE v2.reasoning_segments SET status='running'
+      WHERE (scope_id,goal_id,sequence)=($1,$2,1)`, [scopeKey(path.scope), path.goalId]);
+    assert.equal(rowCount, 1, 'the Goal\'s segment is running');
+  }));
 
   // Executions: the participant's assigned agent is the D2 reader; its `worker` binding resolves through PrincipalBroker.
   const credentials = createWorkerCredentialIssuer();
@@ -231,8 +241,8 @@ export async function startF05Use(t: TestContext, stack: F05Stack, chain: F05Cha
       evidence: [seedEvidence] };
     const environment = new MockActivityEnvironment({ workflowExecution: { workflowId: temporal.workflowId, runId: temporal.runId },
       activityId: temporal.activityId, attempt: temporal.attempt });
-    const run = environment.run<[BrainTurn], BrainTurnOutcome, (value: BrainTurn) => Promise<BrainTurnOutcome>>(
-      value => turns(value, t.signal), input);
+    const run = runSegment(path).then(() => environment.run<[BrainTurn], BrainTurnOutcome, (value: BrainTurn) => Promise<BrainTurnOutcome>>(
+      value => turns(value, t.signal), input));
     const result = run.then((outcome): RealUse => ({
       outcome, uses, responses: [...responses], temporal, path, jwt, reads: state.reads,
       sealedBody: searchBodyBytes({ datasetIds: [seed.datasetId], searchType: options.mode, queryText: query, topK: 1 }),

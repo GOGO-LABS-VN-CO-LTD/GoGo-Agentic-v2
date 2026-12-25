@@ -78,6 +78,12 @@ export type SignedTelegramPlanningManifest = z.infer<typeof SignedTelegramPlanni
 
 // The release ceiling of the publish grant's lifetime; the Owner signs a TTL at or below it.
 export const publishGrantTtlCeilingSeconds = 3600;
+// The commissioned planning worker's one membership: `command` reads the direct intake origin and writes the Brain
+// `none` audit (purpose `command`) and publishes the plan (purpose `planning`); the claimed synthesis starts through
+// the generic preplan effect `effect.preplan_read`, which the registry admits only with privilege `dispatch` under
+// purpose `reason`. Installer and doctor require all of them; nothing is implied.
+export const planningWorkerPrivileges = ['command', 'dispatch'] as const;
+export const planningWorkerPurposes = ['command', 'planning', 'reason'] as const;
 
 export const telegramPlanningManifestCodes = ['planning_manifest_subjects', 'planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
   'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope'] as const;

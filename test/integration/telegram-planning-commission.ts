@@ -29,7 +29,7 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await provision(admin, async sql => {
     await sql.query('INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
       [fixtureDeployment.environmentId, key.signerKeyId, key.publicKey.export({ format: 'der', type: 'spki' })]);
-    for (const [service, privileges, purposes] of [['planning-worker', ['command'], ['command', 'planning']],
+    for (const [service, privileges, purposes] of [['planning-worker', ['command', 'dispatch'], ['command', 'planning', 'reason']],
       ['origin-reader', ['goal_read'], ['command']]] as const) {
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$2,'service',$3,$5,$4)`, [scope, service, owner.scopeEpoch, privileges, purposes]);

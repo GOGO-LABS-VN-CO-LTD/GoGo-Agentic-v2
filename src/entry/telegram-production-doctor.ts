@@ -20,6 +20,7 @@ import { TelegramProductionConfigSchema, telegramPollOperator, telegramProductio
 import { provisionedGrant, telegramProductionProviderKeys, within } from './telegram-production-config.ts';
 import { modelIdentity } from '../reasoning/routes.ts';
 import { readTelegramPlanningManifest } from '../persistence/telegram-planning-manifest.ts';
+import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/telegram-planning-manifest.ts';
 import { productionCriticRoute, productionPlannerRoute, productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
 import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
 
@@ -182,13 +183,14 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
     // TGP-P1b: planner and critic commissioned with independent families, and the privacy/DPA review recorded.
     const providers = await check(() => new Promise<ReturnType<typeof requireProductionPlanningProviders>>(done =>
       done(requireProductionPlanningProviders(config.planning))), 'telegram_production_planning_providers');
-    // TGP-P1b step 2 §3: one membership both reads the direct intake origin and writes the Brain `none` audit, so the
-    // worker holds privilege `command` for purpose `command`; it publishes under purpose `planning`. Read from its own
-    // membership facts.
+    // TGP-P1b step 2 §3: one membership reads the direct intake origin and writes the Brain `none` audit (`command`),
+    // publishes (`planning`) and starts the claimed synthesis through effect.preplan_read (`dispatch` under `reason`).
+    // Read from its own membership facts.
     await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
       const facts = membershipFacts.parse((await sql.query('SELECT privileges, purposes::text[] AS purposes FROM v2.policy_facts()')).rows);
-      if (facts.length !== 1 || !facts[0]!.privileges.includes('command') || !facts[0]!.purposes.includes('command')
-          || !facts[0]!.purposes.includes('planning')) {
+      const held = facts[0];
+      if (facts.length !== 1 || !held || planningWorkerPrivileges.some(privilege => !held.privileges.includes(privilege))
+          || planningWorkerPurposes.some(purpose => !held.purposes.includes(purpose))) {
         throw new Error('membership');
       }
     }), 'telegram_production_worker_membership');

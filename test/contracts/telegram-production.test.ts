@@ -82,7 +82,7 @@ function fakePool(config: TelegramProductionConfig, facts: Facts = {}): Connecti
           if (signed) rows.push({ revision: signed.claims.revision, manifest_digest: sha256(telegramPlanningManifestBytes(signed.claims)),
             signer_digest: signed.claims.signerKeyId, body: signed });
         } else if (statement.includes('privileges, purposes::text[] AS purposes FROM v2.policy_facts') && actor === 'worker') {
-          rows.push({ privileges: facts.workerPrivileges ?? ['command'], purposes: facts.workerPurposes ?? ['command', 'planning'] });
+          rows.push({ privileges: facts.workerPrivileges ?? ['command', 'dispatch'], purposes: facts.workerPurposes ?? ['command', 'planning', 'reason'] });
         } else if (statement.includes('pg_has_role')) rows.push({ app_only: facts.appOnly ?? true });
         else if (statement.includes('current_user AS login')) rows.push({ login: facts.login ?? config.database.login,
           database: facts.database ?? config.database.name });
@@ -222,7 +222,9 @@ void test('#574 TGP-P1b doctor refuses without planning providers, without a pri
 
 void test('#574 TGP-P1b doctor refuses without the worker command membership or a matching pinned planning manifest', async () => {
   // Origin read alone (goal_read) or another purpose cannot write the Brain `none` audit.
-  for (const facts of [{ workerPrivileges: ['goal_read'] }, { workerPurposes: ['reason'] }, { workerPurposes: ['command'] }]) {
+  // Every planning privilege and purpose is required: dropping any one (dispatch/reason start the claimed synthesis).
+  for (const facts of [{ workerPrivileges: ['goal_read'] }, { workerPrivileges: ['command'] }, { workerPurposes: ['reason'] },
+    { workerPurposes: ['command'] }, { workerPurposes: ['command', 'planning'] }]) {
     await assert.rejects(doctorTelegramProduction(fakeHost(configInput(), facts), installed()), { message: 'telegram_production_worker_membership' });
   }
   for (const manifest of [

@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { sha256 } from '../contracts/digests.ts';
 import { digest, revision } from '../contracts/scope.ts';
-import { requireTelegramPlanningClaims, SignedTelegramPlanningManifestSchema, telegramPlanningManifestBytes,
-  verifyTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
+import { planningWorkerPrivileges, planningWorkerPurposes, requireTelegramPlanningClaims, SignedTelegramPlanningManifestSchema,
+  telegramPlanningManifestBytes, verifyTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
 import type { PlanningClaimsBinding, TelegramPlanningClaims, VerifiedTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
 import { g5OwnerSpkiDigest, readG5OwnerKey } from './g5-owner-key.ts';
 import { scopeKey, transaction, withConnection } from './postgres.ts';
@@ -44,7 +44,7 @@ export async function installTelegramPlanningManifest(pool: ConnectionPool, sign
 }
 
 // The signed grantor is the route Owner's bound Telegram identity with an active owner membership; the signed worker
-// is an active service member holding `command` for both the audit (`command`) and the publish (`planning`) purposes.
+// is an active service member holding every planning privilege and purpose (planningWorkerPrivileges/Purposes).
 async function requireManifestSubjects(sql: Sql, claims: TelegramPlanningClaims, ownerUserId: string) {
   const { grantor } = claims.publishGrantPolicy;
   const { rows } = await sql.query(`SELECT
@@ -52,8 +52,9 @@ async function requireManifestSubjects(sql: Sql, claims: TelegramPlanningClaims,
         WHERE i.scope_id=$1 AND i.channel='gogo_telegram' AND i.external_digest=$2 AND i.active AND i.named_by IS NULL
           AND (i.actor_id, i.principal_id)=($3,$4) AND m.active AND m.role='owner') AS owner,
       EXISTS (SELECT 1 FROM v2.memberships m WHERE m.scope_id=$1 AND (m.actor_id, m.principal_id)=($5,$6) AND m.active
-        AND m.role='service' AND 'command'=ANY(m.privileges::text[]) AND m.purposes::text[] @> ARRAY['command','planning']) AS worker`,
-  [scopeKey(claims.scope), sha256(ownerUserId), grantor.actorId, grantor.principalId, claims.worker.actorId, claims.worker.principalId]);
+        AND m.role='service' AND m.privileges::text[] @> $7::text[] AND m.purposes::text[] @> $8::text[]) AS worker`,
+  [scopeKey(claims.scope), sha256(ownerUserId), grantor.actorId, grantor.principalId, claims.worker.actorId, claims.worker.principalId,
+    [...planningWorkerPrivileges], [...planningWorkerPurposes]]);
   if (rows[0]?.owner !== true || rows[0]?.worker !== true) throw new Error('planning_manifest_subjects');
 }
 

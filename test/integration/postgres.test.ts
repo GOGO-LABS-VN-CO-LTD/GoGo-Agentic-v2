@@ -1180,6 +1180,13 @@ void test('PostgreSQL + pgvector persistence and restore', {
     await telegramIntakeCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo });
   });
 
+  await t.test('#574 TGP-P1 one production lane serves bound Goal Topics, accepts new Topics and relays a Goal left behind',
+    { timeout: 60_000 }, async suite => {
+      const { db, caseJournal } = await telegramDatabase(suite, 'v2_telegram_production');
+      const { telegramProductionLaneCase } = await import('./telegram-production.ts');
+      await telegramProductionLaneCase(suite, { admin: db.admin, app: db.app, journal: caseJournal, owner: contexts.gogo });
+    });
+
   await t.test('S10 the durable BrainRecord sink commits, reads back after a restart and stays append-only', async () => {
     const binding = (activityId: string, attempt = 1) => Object.freeze({
       temporal: Object.freeze({ workflowId: 'goal-' + 'f'.repeat(64), runId: 'run-s10', activityId, attempt }),

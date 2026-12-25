@@ -14,6 +14,9 @@ import { DatabaseError } from 'pg';
 import { DomainDenial } from '../../src/contracts/scope.ts';
 import { telegramIntakeGoalCreatedReply, telegramIntakeRepoUnclearReply, telegramOnce } from '../../src/entry/telegram.ts';
 import { telegramIntakeGoalPath } from '../../src/persistence/telegram-intake.ts';
+import { OPERATION_REGISTRY } from '../../src/contracts/policy.ts';
+import type { TelegramProductionHost } from '../../src/entry/telegram-production-config.ts';
+import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { ArtifactEncryption, BrainQueries } from '../../src/persistence/brain.ts';
 import { Commands, workflowKey } from '../../src/persistence/commands.ts';
 import type { CommandAuthority } from '../../src/persistence/commands.ts';
@@ -248,15 +251,54 @@ type IntakeClaim = { generation: string; update_id: string; message_digest: stri
 
 // #376 A2: committed Goal state behind the intake lane. A transaction that rolls back leaves no trace.
 type IntakeGoals = { goals: Map<string, number>; inbox: Map<string, Record<string, unknown>>;
-  requests: Map<string, Record<string, unknown>>; bindings: Map<string, string> };
-const emptyIntakeGoals = (): IntakeGoals => ({ goals: new Map(), inbox: new Map(), requests: new Map(), bindings: new Map() });
+  requests: Map<string, Record<string, unknown>>; bindings: Map<string, string>; wakes: Map<string, number>; keys: Map<string, string> };
+const emptyIntakeGoals = (): IntakeGoals => ({ goals: new Map(), inbox: new Map(), requests: new Map(), bindings: new Map(), wakes: new Map(), keys: new Map() });
 const copyIntakeGoals = (state: IntakeGoals): IntakeGoals => ({ goals: new Map(state.goals), inbox: new Map(state.inbox),
-  requests: new Map(state.requests), bindings: new Map(state.bindings) });
+  requests: new Map(state.requests), bindings: new Map(state.bindings), wakes: new Map(state.wakes), keys: new Map(state.keys) });
+
+type ProductionProvisioning = { statusGrants: string[]; gateOpen?: boolean; onRead?: () => void;
+  // Fires once the bound reply row commits, between the two send-fence transactions.
+  onReplyPending?: () => void;
+  // The next bound reply's sendMessage fails with no answer (an unknown ACK).
+  failSend?: boolean; rejectSend?: boolean; failReplyReceipt?: boolean; closeAfterSending?: boolean };
+
+// TGP-P1 (#574): the production composition over the fixture database. Only Telegram and Temporal are faked.
+// Loaded on use, so the cases before #574 do not depend on the production modules.
+async function productionFixtureHost(pool: ConnectionPool, transport: TelegramBotTransport, client: Client, route: typeof intakeRoute,
+  provisioning: ProductionProvisioning): Promise<TelegramProductionHost> {
+  const { provisionedGrant, TelegramProductionConfigSchema } = await import('../../src/entry/telegram-production-config.ts');
+  const config = TelegramProductionConfigSchema.parse({
+    profile: 'telegram-production', environmentId: fixtureDeployment.environmentId, scope: gogo, rolePolicy: fixtureDeployment.rolePolicy,
+    pins: { policyDigest: fixturePolicyDigest, registryDigest: canonicalDigest(OPERATION_REGISTRY) },
+    bot: { botId: route.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
+    intake: { chatId: route.chatId, ownerUserId: route.ownerUserId, repository: route.repository, baseRef: route.baseRef,
+      allowedPaths: route.allowedPaths },
+    senderSessionId: 'tg-intake-owner',
+    database: { appDsnFile: '/fixture/custody/app.dsn', login: 'gogo_telegram_app', name: 'gogo_production' },
+    temporal: { address: '127.0.0.1:7233', namespace: 'gogo-telegram-production', controlBuildId: 'control-1', reasoningBuildId: 'reasoning-1' },
+    journal: { directory: '/fixture/custody/journal', witness: '/fixture/custody/witness.json', keyFile: '/fixture/custody/journal.key' },
+    gateFile: '/fixture/custody/gate', credentialRoot: '/fixture/custody/credentials', grantsFile: '/fixture/custody/grants.json',
+    custodyRoot: '/fixture/custody', g5CustodyRoots: ['/fixture/g5'], forbiddenRoots: ['/fixture/share'],
+    pollIntervalMs: 1000, relayIntervalMs: 1000,
+  });
+  // The provisioning file, read on every lookup: a test provisions or removes a Goal's grant between polls.
+  const grant = provisionedGrant(config, () => {
+    provisioning.onRead?.();
+    return Promise.resolve(Buffer.from(JSON.stringify({ version: 1, grants: provisioning.statusGrants.map(topic => ({
+      goalId: intakeGoal(Number(topic)).goalId, operation: 'telegram.command.goal-status',
+      grant: { grantId: 's4a-status-' + topic, revision: 1, revokeEpoch: 1 } })) })));
+  });
+  return { config, route, bot: config.bot, pool, journal: { head: () => Promise.resolve(genesis) }, transport,
+    verifyBot: () => Promise.resolve(), client, grant,
+    gate: () => provisioning.gateOpen === false ? Promise.reject(new Error('telegram_gate_closed')) : Promise.resolve(),
+    pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, close: () => Promise.resolve() };
+}
 
 async function telegramIntakeFixture({ routeRows = true, botBound = false, owner = true, route = intakeRoute,
   claims = new Map<string, IntakeClaim>(), failLedgerOnce = false, afterGate, loseAck = false, grantRef = true,
-  closeResponse, replyResponse, bindConflict = false, wake, stopAfterCreate = false, revokeAfterCreate = false, revokeAfterSending = false, bindError }:
-  { routeRows?: boolean; botBound?: boolean; owner?: boolean; route?: typeof intakeRoute; claims?: Map<string, IntakeClaim>;
+  closeResponse, replyResponse, bindConflict = false, wake, stopAfterCreate = false, revokeAfterCreate = false, revokeAfterSending = false, bindError,
+  production, temporalDown = false }:
+  { production?: ProductionProvisioning; temporalDown?: boolean; routeRows?: boolean; botBound?: boolean; owner?: boolean; route?: typeof intakeRoute; claims?: Map<string, IntakeClaim>;
     failLedgerOnce?: boolean; afterGate?: (claims: Map<string, IntakeClaim>, pollStarted: boolean) => boolean; loseAck?: boolean;
     closeResponse?: { status: number; body: unknown }; replyResponse?: { status: number; body: unknown }; grantRef?: boolean; bindConflict?: boolean; wake?: (path: unknown) => Promise<'sent' | 'pending' | 'closed'>;
     stopAfterCreate?: boolean; revokeAfterCreate?: boolean; revokeAfterSending?: boolean; bindError?: Error } = {}) {
@@ -264,8 +306,10 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
   let fenced = false;
   let checkedUnderFence = false;
   let ledgerFailure = failLedgerOnce;
+  let pendingReceipt = false;
   let stopCreate = stopAfterCreate;
   const revoked = new Set<string>();
+  const reviewRefs = new Map<string, string>();
   const recorded = new Map<number, string>();
   const requests: { method: string; body: Record<string, unknown> }[] = [];
   let state = emptyIntakeGoals();
@@ -284,6 +328,15 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       begun = undefined;
       throw Object.assign(new Error('fixture_host_stopped'), { afterCommit: true });
     }
+    if (sql === 'COMMIT' && pendingReceipt) {
+      pendingReceipt = false;
+      production?.onReplyPending?.();
+    }
+    if (sql === 'COMMIT' && production?.closeAfterSending && [...claims.values()].some(claim =>
+      claim !== 'foreign' && claim.reply_state === 'sending')) {
+      production.gateOpen = false;
+      delete production.closeAfterSending;
+    }
     if (sql === 'COMMIT' && revokeAfterSending) {
       for (const [topic, claim] of claims) if (claim !== 'foreign' && claim.reply_state === 'sending') revoked.add(topic);
     }
@@ -294,6 +347,10 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     if (sql.includes('v2.telegram_intake_create_grant')) {
       grantCalls.push([...args]);
       return [{ ref: grantRef ? { grantId: createGrant(String(args[1])).grantId, revision: 1, revokeEpoch: 0 } : null }];
+    }
+    if (sql.includes('v2.policy_caller_grants') && args[6] === 'telegram.command.goal-status') {
+      return [{ body: { ...direct({ scope: gogo, kind: 'goal', resourceId: String(args[5]) }, 'owner-review', 'read', false, cli),
+        grantId: String(args[1]) } }];
     }
     if (sql.includes('v2.policy_caller_grants')) return [{ body: createGrant(String(args[5])) }];
     if (sql.includes('v2.bind_telegram_intake_goal')) {
@@ -308,7 +365,12 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     }
     if (sql.includes('SELECT 1 AS bound FROM v2.telegram_bindings')) {
       const topic = String(args[3]);
-      return state.bindings.get(topic) === args[5] && !revoked.has(topic) ? [{ bound: 1 }] : [];
+      return state.bindings.get(topic) === args[5] && !revoked.has(topic) && !reviewRefs.has(topic) ? [{ bound: 1 }] : [];
+    }
+    // TGP-P1 (#574): the current intake binding, before and after P2 attaches a review to the same row.
+    if (sql.includes('SELECT review_ref FROM v2.telegram_bindings')) {
+      const topic = String(args[3]);
+      return state.bindings.get(topic) === args[5] && !revoked.has(topic) ? [{ review_ref: reviewRefs.get(topic) ?? null }] : [];
     }
     if (sql.includes('FROM v2.request_bindings')) {
       const saved = state.requests.get(String(args[3]));
@@ -332,12 +394,33 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     if (sql.includes('SELECT * FROM v2.goal_heads')) {
       const sequence = state.goals.get(String(args[1]));
       return sequence === undefined ? [] : [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch, plan_id: null,
-        admission_open: false, intake_digest: null, workflow_terminal_pending: false }];
+        admission_open: false, intake_digest: null, workflow_terminal_pending: false,
+        workflow_wake_sequence: state.wakes.get(String(args[1])) ?? 0, workflow_key: state.keys.get(String(args[1])) ?? null }];
+    }
+    // TGP-P1 (#574): GoalIngress.wake reads the Goal's environment and records the wake cursor after Temporal accepted it.
+    if (sql.includes('AS environment FROM v2.goals')) {
+      return state.goals.has(String(args[1])) ? [{ environment: fixtureDeployment.environmentId }] : [];
+    }
+    if (sql.includes('SET workflow_key=$3')) {
+      state.keys.set(String(args[1]), String(args[2]));
+      return [{}];
+    }
+    if (sql.includes('SET workflow_wake_sequence=GREATEST')) {
+      state.wakes.set(String(args[1]), Math.max(state.wakes.get(String(args[1])) ?? 0, Number(args[2])));
+      return [{}];
+    }
+    if (sql.includes('SELECT topic_id FROM v2.telegram_intake_topics')) {
+      return [...claims].filter(([topic, claim]) => claim !== 'foreign' && topic > String(args[2])
+        && ['pending', 'sending', 'sent'].includes(claim.reply_state ?? '')).map(([topic_id]) => ({ topic_id }))
+        .sort((a, b) => a.topic_id.localeCompare(b.topic_id)).slice(0, Number(args[3]));
     }
     if (sql.includes('SET revision=$3')) { state.goals.set(String(args[1]), Number(args[3])); return [{}]; }
     if (sql.includes('v2.policy_command_replay')) return [{ linked: true }];
     if (sql.includes('SELECT owner_id,owner_actor')) return [{ owner_id: cli.principal.subject.principalId,
       owner_actor: cli.principal.subject.actorId }];
+    // OwnerReview's Goal Owner check behind a bound Topic command.
+    if (sql.includes('SELECT owner_actor,owner_id FROM v2.goals')) return state.goals.has(String(args[1])) ? [{
+      owner_actor: cli.principal.subject.actorId, owner_id: cli.principal.subject.principalId }] : [];
     if (sql.includes('SELECT clock_timestamp')) return [{ now: new Date('2026-12-23T00:00:00Z') }];
     if (sql.includes("pg_advisory_xact_lock(hashtextextended('telegram-intake-binding:'")) fenced = true;
     if (sql.includes('v2.resolve_principal') && args[0] === 'worker') return [{
@@ -384,6 +467,13 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     if (sql.includes("SET state='conflict'")) return [{}];
     if (sql.includes('v2.finish_telegram_poll')) return [{ finished: true }];
     if (sql.includes('INSERT INTO v2.telegram_polls')) return [{}];
+    if (sql.includes('UPDATE v2.telegram_updates SET disposition=')) {
+      const key = Number(args[2]);
+      if (recorded.get(key) !== 'reply_pending') return [];
+      if (args[3] === 'reply' && production?.failReplyReceipt) throw new Error('fixture_receipt_write_failed');
+      recorded.set(key, String(args[3]));
+      return [{}];
+    }
     if (sql.includes('FROM v2.telegram_updates')) {
       const disposition = recorded.get(Number(args[2]));
       return disposition ? [{ disposition, event_id: null }] : [];
@@ -396,10 +486,51 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       // The host stops after Telegram accepted the reply and before the ledger commits.
       if (ledgerFailure) { ledgerFailure = false; throw new Error('fixture_host_stopped'); }
       recorded.set(Number(args[1]), String(args[3]));
+      pendingReceipt = args[3] === 'reply_pending';
       return [{}];
     }
   } });
-  const run = (updates: unknown[]) => telegramOnce({
+  const starts: unknown[] = [];
+  const temporal = { connection: { withDeadline: (_deadline: number, work: () => Promise<unknown>) => work() },
+    workflow: { signalWithStart: (...args: unknown[]) => {
+      if (temporalDown) return Promise.reject(new Error('fixture_temporal_unavailable'));
+      starts.push(args);
+      return Promise.resolve();
+    } } } as unknown as Client;
+  const transport: TelegramBotTransport = request => {
+    requests.push(request);
+    if (request.method === 'getUpdates') return Promise.resolve({ status: 200, body: { ok: true, result: pending } });
+    if (request.method === 'closeForumTopic') {
+      assert.ok(fenced);
+      assert.equal(recorded.get(Number((claims.get(String(request.body.message_thread_id)) as { update_id: string }).update_id)), 'rejected');
+      return Promise.resolve(closeResponse ?? { status: 200, body: { ok: true, result: true } });
+    }
+    if (request.body.text === telegramIntakeGoalCreatedReply.text) assert.ok(fenced, 'ACK must hold the revocation fence');
+    if (loseAck) throw new Error('fixture_ack_lost');
+    if (production?.rejectSend) return Promise.resolve({ status: 403, body: { ok: false, error_code: 403, description: 'Forbidden' } });
+    if (production?.failSend && request.body.text !== telegramIntakeGoalCreatedReply.text) {
+      production.failSend = false;
+      return Promise.reject(new Error('fixture_send_unknown'));
+    }
+    return Promise.resolve(replyResponse ?? { status: 200, body: { ok: true, result: { message_id: 1 } } });
+  };
+  let pending: unknown[] = [];
+  // One long-lived host and lane per fixture, as in the serving process: provisioning changes reach it live.
+  let lanes574: Promise<{ once: Parameters<typeof telegramOnce>[0]; lane: { relay(): Promise<{ checked: number; woken: number }> } }> | undefined;
+  const production574 = production && (() => lanes574 ??= (async () => {
+    const { telegramProductionLanes } = await import('../../src/entry/telegram-production.ts');
+    return telegramProductionLanes(await productionFixtureHost(f.pool, transport, temporal, route, production),
+      { control: { goalArtifacts: emptyGoalIntake } }, temporal);
+  })());
+  // The relay runs on its own timer in production: here one pass, with no Telegram call at all.
+  const relay = async () => {
+    if (!production574) throw new Error('fixture_production_required');
+    const before = requests.length;
+    const pass = await (await production574()).lane.relay();
+    assert.equal(requests.length, before, 'the relay calls no Bot API');
+    return pass;
+  };
+  const run = async (updates: unknown[]) => production574 ? (pending = updates, telegramOnce((await production574()).once)) : telegramOnce({
     pool: f.pool, journal: { head: () => Promise.resolve(genesis) }, deployment: { ...fixtureDeployment, telegramProduct: gogo },
     bot: { botId: address.botId, username: 'ProjectBot', tokenRef: '/fixture/telegram/project' },
     pollOperator: { externalId: 'poll-service', sessionId: 'poll-service' }, senderSessionId: 'tg-intake-owner',
@@ -432,7 +563,9 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
   const sent = () => requests.filter(({ method }) => method === 'sendMessage');
   const committed = () => state;
   const revoke = (topic: string) => revoked.add(topic);
-  return { ...f, run, requests, goalWrites, ledger, sent, claims, committed, grantCalls, bindCalls, wakes, revoke };
+  return { ...f, run, requests, goalWrites, ledger, sent, claims, committed, grantCalls, bindCalls, wakes, revoke, starts,
+    revived: () => { temporalDown = false; }, stopNextCreate: () => { stopCreate = true; }, relay,
+    attachReview: (topic: string, ref: string) => { reviewRefs.set(topic, ref); }, revokeTopic: (topic: string) => { revoked.add(topic); } };
 }
 
 const intakeGoal = (topicId: number) => telegramIntakeGoalPath(fixtureDeployment.environmentId, intakeRoute, String(topicId));
@@ -628,6 +761,7 @@ void test('#376 A2 a restart between the create commit and the ACK replays the s
   await assert.rejects(f.run(batch), /fixture_host_stopped/);
   assert.equal(f.committed().goals.size, 1, 'the create committed');
   assert.deepEqual([f.sent().length, f.wakes.length, f.ledger().length], [0, 0, 0], 'no wake, ACK or cursor move yet');
+  f.attachReview('801', 'GoGo-BE#907');
   const result = await f.run(batch);
   const again = await f.run(batch);
   assert.deepEqual([...result.dispositions, ...again.dispositions].map(({ disposition, eventId }) => [disposition, eventId]),
@@ -1868,4 +2002,247 @@ void test('Goal ingress and command entry points reject malformed payloads befor
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.decisions, []);
   assert.deepEqual(f.signals, []);
+});
+
+// TGP-P1 (#574): the production composition polls one bot through the intake route and serves its bound Goal Topics in
+// the same lane. GoalIngress.wake is real; Temporal records signalWithStart calls and Telegram is faked.
+const productionLane = () => ({ production: { statusGrants: ['501'] } });
+const lanes = (result: { dispositions: readonly { updateId: number; disposition: string }[] }) =>
+  result.dispositions.map(({ updateId, disposition }) => [updateId, disposition]);
+const goalStatus = (updateId: number, topicId: number, overrides: Record<string, unknown> = {}) =>
+  intakeText(updateId, '/goal-status@ProjectBot', { message_thread_id: topicId, ...overrides });
+
+void test('#574 TGP-P1 one production poll reads a bound Goal Topic and accepts a new Topic', async () => {
+  const f = await telegramIntakeFixture(productionLane());
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const result = await f.run([goalStatus(2, 501), intakeText(3, 'Thêm regression test cho validation', { message_thread_id: 503 })]);
+  assert.deepEqual(lanes(result), [[2, 'reply'], [3, 'reply']]);
+  const status = result.dispositions[0]?.reply as { code: string; text: string } | undefined;
+  assert.ok(status && status.code !== telegramIntakeGoalCreatedReply.code && status.text.length > 0);
+  assert.deepEqual(f.sent().map(({ body }) => [body.message_thread_id, body.text]), [
+    [501, telegramIntakeGoalCreatedReply.text], [501, status.text], [503, telegramIntakeGoalCreatedReply.text]]);
+  assert.deepEqual([...f.committed().goals.keys()], [intakeGoal(501).goalId, intakeGoal(503).goalId]);
+  assert.deepEqual(f.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.create'],
+    ['allow', 'telegram.command.goal-status'], ['allow', 'goal.create']]);
+  // One workflow per Goal, started with the Goal's own workflow ID; a relay pass finds both already notified.
+  assert.deepEqual(await f.relay(), { checked: 2, woken: 0 });
+  assert.deepEqual(f.starts.map(args => ((args as unknown[])[1] as { workflowId: string }).workflowId),
+    [501, 503].map(topic => opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, intakeGoal(topic)))));
+  assert.deepEqual([...f.committed().wakes], [[intakeGoal(501).goalId, 1], [intakeGoal(503).goalId, 1]]);
+});
+
+void test('#574 TGP-P1 a duplicate intake update and a later Topic message keep one Goal and one workflow', async () => {
+  const f = await telegramIntakeFixture(productionLane());
+  const request = intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 });
+  await f.run([request]);
+  const again = await f.run([request, intakeText(2, 'Thêm validation cho input', { message_thread_id: 501 })]);
+  assert.deepEqual(lanes(again), [[1, 'reply'], [2, 'rejected']]);
+  assert.equal(f.committed().goals.size, 1);
+  assert.equal(f.grantCalls.length, 1);
+  assert.equal(f.writes.filter(sql => sql.includes('INSERT INTO v2.goals')).length, 1);
+  assert.equal(f.sent().length, 1);
+  assert.equal(f.starts.length, 1);
+});
+
+void test('#574 TGP-P1 a Goal committed before its workflow started is started once by the relay', async () => {
+  // The host stops right after the create commit: no wake, no ACK. The restarted lane relays it with no update at all.
+  const stopped = await telegramIntakeFixture({ ...productionLane(), stopAfterCreate: true });
+  const request = intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 });
+  await assert.rejects(stopped.run([request]), /fixture_host_stopped/);
+  assert.deepEqual([stopped.committed().goals.size, stopped.starts.length, stopped.sent().length], [1, 0, 0]);
+  // The relay is not tied to a Telegram batch: it starts the Goal with no getUpdates at all.
+  await stopped.relay();
+  assert.equal(stopped.starts.length, 1);
+  // Telegram redelivers the request later: the ACK is sent once and nothing starts again.
+  assert.deepEqual(lanes(await stopped.run([request])), [[1, 'reply']]);
+  await stopped.relay();
+  assert.deepEqual([stopped.starts.length, stopped.sent().length, stopped.grantCalls.length], [1, 1, 1]);
+  // Temporal is down when the create commits: the ACK is sent and the Goal stays behind its workflow until the relay.
+  const down = await telegramIntakeFixture({ ...productionLane(), temporalDown: true });
+  assert.deepEqual(lanes(await down.run([request])), [[1, 'reply']]);
+  assert.deepEqual([down.starts.length, down.committed().wakes.size], [0, 0]);
+  assert.deepEqual(await down.relay(), { checked: 1, woken: 0 });
+  assert.equal(down.starts.length, 0, 'still down: nothing recorded as woken');
+  down.revived();
+  await down.relay();
+  await down.relay();
+  assert.equal(down.starts.length, 1);
+  assert.deepEqual([...down.committed().wakes], [[intakeGoal(501).goalId, 1]]);
+});
+
+void test('#574 TGP-P1 a foreign sender, an unbound Topic, another chat and a callback write nothing', async () => {
+  const f = await telegramIntakeFixture({ production: { statusGrants: [] } });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const goals = f.goalWrites().length;
+  const updates = [
+    goalStatus(2, 501, { from: { id: 999, is_bot: false } }),
+    goalStatus(3, 777),
+    goalStatus(4, 501, { chat: { id: -9999 } }),
+    { update_id: 5, callback_query: { id: 'cb', from: { id: Number(address.userId), is_bot: false }, data: 'approve',
+      message: goalStatus(5, 501).message } },
+    // The Owner in the bound Topic, but no provisioned grant covers this Goal's status: denied, recorded, no reply.
+    goalStatus(6, 501),
+    intakeText(7, 'Bot echo', { message_thread_id: 501, from: { id: Number(address.botId), is_bot: true } }),
+  ];
+  const result = await f.run(updates);
+  assert.deepEqual(lanes(result), [[2, 'rejected'], [3, 'rejected'], [4, 'rejected'], [5, 'rejected'], [6, 'rejected'], [7, 'bot_origin']]);
+  assert.equal(f.sent().length, 1, 'only the first ACK');
+  assert.equal(f.goalWrites().length, goals);
+  assert.equal(f.committed().goals.size, 1);
+  assert.equal(f.starts.length, 1);
+  assert.deepEqual(f.decisions.filter(({ operation }) => operation === 'telegram.command.goal-status').map(({ outcome }) => outcome), ['deny']);
+  // A lost route stops the production lane before getUpdates.
+  const lost = await telegramIntakeFixture({ ...productionLane(), routeRows: false });
+  await assert.rejects(lost.run([intakeText(1, 'x')]), /telegram_host_route_lost/);
+  assert.deepEqual(lost.requests, []);
+});
+
+void test('#574 TGP-P1 the relay starts a committed Goal while getUpdates keeps failing', async () => {
+  const f = await telegramIntakeFixture({ ...productionLane(), temporalDown: true });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  assert.equal(f.starts.length, 0);
+  f.revived();
+  // Telegram is unreachable from here on; the relay needs no poll and no Bot API call.
+  assert.deepEqual(await f.relay(), { checked: 1, woken: 1 });
+  assert.deepEqual(f.starts.map(args => ((args as unknown[])[1] as { workflowId: string }).workflowId),
+    [opaqueWorkflowId(workflowKey(fixtureDeployment.environmentId, intakeGoal(501)))]);
+});
+
+void test('#574 TGP-P1 goal-status follows live provisioning: granted later, refused after removal', async () => {
+  const provisioning = { statusGrants: [] as string[] };
+  const f = await telegramIntakeFixture({ production: provisioning });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  assert.deepEqual(lanes(await f.run([goalStatus(2, 501)])), [[2, 'rejected']]);
+  // Provisioning grants the new Goal's status read; the running lane picks it up with no restart.
+  provisioning.statusGrants.push('501');
+  const granted = await f.run([goalStatus(3, 501)]);
+  assert.deepEqual(lanes(granted), [[3, 'reply']]);
+  const reply = granted.dispositions[0]?.reply as { code: string; text: string };
+  assert.equal(reply.code, 'telegram_command_goal_status');
+  const sentStatus = f.sent().at(-1)?.body;
+  assert.equal(sentStatus?.message_thread_id, 501);
+  assert.equal(sentStatus?.text, reply.text);
+  assert.deepEqual(reply.text.split('\n').slice(0, 2), ['Goal: ' + intakeGoal(501).goalId, 'Giai đoạn: intake']);
+  // Provisioning removes it again: the next read is refused and nothing is sent.
+  provisioning.statusGrants.length = 0;
+  const sent = f.sent().length;
+  assert.deepEqual(lanes(await f.run([goalStatus(4, 501)])), [[4, 'rejected']]);
+  assert.equal(f.sent().length, sent);
+  assert.deepEqual(f.decisions.filter(({ operation }) => operation === 'telegram.command.goal-status').map(({ outcome }) => outcome),
+    ['deny', 'allow', 'deny']);
+});
+
+void test('#574 TGP-P1 a review attached to an intake binding keeps its Goal Topic while new Topics are accepted', async () => {
+  const f = await telegramIntakeFixture({ ...productionLane(), temporalDown: true });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  // P2 attaches the first review to the same binding row: the Topic still belongs to its Goal.
+  f.attachReview('501', 'GoGo-BE#907');
+  const result = await f.run([goalStatus(2, 501), intakeText(3, 'Thêm regression test cho validation', { message_thread_id: 503 })]);
+  assert.deepEqual(lanes(result), [[2, 'reply'], [3, 'reply']]);
+  assert.deepEqual([...f.committed().goals.keys()], [intakeGoal(501).goalId, intakeGoal(503).goalId]);
+  // The relay keeps serving the rotated Goal too.
+  f.revived();
+  assert.deepEqual(await f.relay(), { checked: 2, woken: 2 });
+  assert.deepEqual(await f.relay(), { checked: 2, woken: 0 });
+});
+
+void test('#574 TGP-P1 a bound reply is not sent when the binding is revoked or the gate closes before the send', async () => {
+  // Revoked while the status read is authorized: the update is refused under the send fence and nothing is sent.
+  const provisioning: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production: provisioning });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const sent = f.sent().length;
+  provisioning.onRead = () => f.revokeTopic('501');
+  assert.deepEqual(lanes(await f.run([goalStatus(2, 501)])), [[2, 'rejected']]);
+  assert.equal(f.sent().length, sent);
+  // The Owner closes the gate while the read is authorized: the poll stops under the send fence with nothing
+  // recorded or sent; after the gate reopens the redelivered update is answered once.
+  const gated: ProductionProvisioning = { statusGrants: ['501'] };
+  const h = await telegramIntakeFixture({ production: gated });
+  await h.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const before = h.sent().length;
+  gated.onRead = () => { gated.gateOpen = false; };
+  await assert.rejects(h.run([goalStatus(2, 501)]), /telegram_gate_closed/);
+  assert.equal(h.sent().length, before);
+  delete gated.onRead;
+  gated.gateOpen = true;
+  assert.deepEqual(lanes(await h.run([goalStatus(2, 501)])), [[2, 'reply']]);
+  assert.equal(h.sent().length, before + 1);
+});
+
+void test('#574 TGP-P1 the send fence rechecks the binding and the gate after the pending receipt commits', async () => {
+  // Revoked after the first transaction reserved the send: the second transaction finds no binding and sends nothing.
+  const revoked: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production: revoked });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const sent = f.sent().length;
+  revoked.onReplyPending = () => { delete revoked.onReplyPending; f.revokeTopic('501'); };
+  assert.deepEqual(lanes(await f.run([goalStatus(2, 501)])), [[2, 'blocked_before_send']]);
+  assert.equal(f.sent().length, sent);
+  // The gate closes in the same window: the poll stops, nothing is sent, and redelivery reports the blocked attempt.
+  const gated: ProductionProvisioning = { statusGrants: ['501'] };
+  const g = await telegramIntakeFixture({ production: gated });
+  await g.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const before = g.sent().length;
+  gated.onReplyPending = () => { delete gated.onReplyPending; gated.gateOpen = false; };
+  await assert.rejects(g.run([goalStatus(2, 501)]), /telegram_gate_closed/);
+  assert.equal(g.sent().length, before);
+  gated.gateOpen = true;
+  assert.deepEqual(lanes(await g.run([goalStatus(2, 501)])), [[2, 'blocked_before_send']]);
+  assert.equal(g.sent().length, before, 'a blocked send is never retried');
+});
+
+void test('#574 TGP-P1 a bound reply whose send fails is not retried on redelivery', async () => {
+  const provisioning: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production: provisioning });
+  await f.run([intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 })]);
+  const before = f.sent().length;
+  provisioning.failSend = true;
+  assert.deepEqual(lanes(await f.run([goalStatus(2, 501)])), [[2, 'reply_pending']]);
+  assert.equal(f.sent().length, before + 1, 'one attempt');
+  // Telegram redelivers the same update: the ledger row is the receipt, so no second send.
+  assert.deepEqual(lanes(await f.run([goalStatus(2, 501)])), [[2, 'reply_pending']]);
+  assert.equal(f.sent().length, before + 1);
+});
+
+void test('#574 a gate closed after create ACK reservation suppresses that ACK on redelivery', async () => {
+  const production: ProductionProvisioning = { statusGrants: [], closeAfterSending: true };
+  const f = await telegramIntakeFixture({ production });
+  const batch = [intakeText(1, 'Fix validation', { message_thread_id: 501 })];
+  await assert.rejects(f.run(batch), /telegram_gate_closed/);
+  production.gateOpen = true;
+  assert.deepEqual(lanes(await f.run(batch)), [[1, 'rejected']]);
+  assert.deepEqual([f.sent().length, f.committed().goals.size, f.grantCalls.length], [0, 1, 1]);
+});
+
+void test('#574 a Telegram refusal finalizes the pending attempt without reporting a reply', async () => {
+  const production: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production });
+  await f.run([intakeText(1, 'Fix validation', { message_thread_id: 501 })]);
+  production.rejectSend = true;
+  const batch = [goalStatus(2, 501)];
+  for (let pass = 0; pass < 2; pass++) assert.deepEqual(lanes(await f.run(batch)), [[2, 'send_rejected']]);
+  assert.equal(f.sent().length, 2);
+});
+
+void test('#574 a crash after the pending receipt commits leaves redelivery unconfirmed', async () => {
+  const production: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production });
+  await f.run([intakeText(1, 'Fix validation', { message_thread_id: 501 })]);
+  production.onReplyPending = () => { throw Object.assign(new Error('fixture_host_stopped'), { afterCommit: true }); };
+  const batch = [goalStatus(2, 501)];
+  await assert.rejects(f.run(batch), /fixture_host_stopped/);
+  assert.deepEqual(lanes(await f.run(batch)), [[2, 'reply_pending']]);
+  assert.equal(f.sent().length, 1);
+});
+
+void test('#574 a lost final receipt after a confirmed ACK leaves redelivery pending', async () => {
+  const production: ProductionProvisioning = { statusGrants: ['501'], failReplyReceipt: true };
+  const f = await telegramIntakeFixture({ production });
+  await f.run([intakeText(1, 'Fix validation', { message_thread_id: 501 })]);
+  const batch = [goalStatus(2, 501)];
+  await assert.rejects(f.run(batch), /fixture_receipt_write_failed/);
+  assert.equal(f.sent().length, 2);
+  assert.deepEqual(lanes(await f.run(batch)), [[2, 'reply_pending']]);
+  assert.equal(f.sent().length, 2);
 });

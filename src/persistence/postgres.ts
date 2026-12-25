@@ -381,7 +381,8 @@ const recovery101Migrations = [...recovery100Migrations, '0101_telegram_owner_ca
 const recovery102Migrations = [...recovery101Migrations, '0102_delegation_envelope.sql'] as const;
 const recovery103Migrations = [...recovery102Migrations, '0103_telegram_goal_status_usage.sql'] as const;
 const recovery107Migrations = [...recovery103Migrations, '0107_critique_attestation.sql'] as const;
-export const migrations = [...recovery107Migrations, '0108_delegation_verification.sql'] as const;
+const recovery108Migrations = [...recovery107Migrations, '0108_delegation_verification.sql'] as const;
+export const migrations = [...recovery108Migrations, '0110_telegram_bound_reply.sql'] as const;
 const recoveryScript = '0027_policy_recovery.sql';
 export const recovery014Migrations = [...migrationsThroughS2, recoveryScript] as const;
 const recoveryManifests = [recovery014Migrations, [...migrationsThroughS3, recoveryScript]] as const;
@@ -649,6 +650,8 @@ const recovery103Manifest = new Map([...recovery102Manifest,
   ['0103_telegram_goal_status_usage.sql', '694b10629fad6a9f40a9447da38c7f1ed141602e14f2a3954e875b1c24a1b135']]);
 const recovery107Manifest = new Map([...recovery103Manifest,
   ['0107_critique_attestation.sql', '2c368cae4c1c178d07f19317403af9fc5207dce66dd5529794fb8d08e8378579']]);
+const recovery108Manifest = new Map([...recovery107Manifest,
+  ['0108_delegation_verification.sql', '6d3611880ead4c45adbf33dfbc2ea5c68047441cc7c02ba2af9b78b9ea13d5b0']]);
 const registryRecoveryCuts = {
   'recovery/033': { names: recovery033Migrations, manifest: recovery033Manifest, failure: 'recovery_033' },
   'recovery/035': { names: recovery035Migrations, manifest: recovery035Manifest, failure: 'recovery_035' },
@@ -717,8 +720,9 @@ const registryRecoveryCuts = {
   'recovery/102': { names: recovery102Migrations, manifest: recovery102Manifest, failure: 'recovery_102' },
   'recovery/103': { names: recovery103Migrations, manifest: recovery103Manifest, failure: 'recovery_103' },
   'recovery/107': { names: recovery107Migrations, manifest: recovery107Manifest, failure: 'recovery_107' },
-  'recovery/108': { names: migrations, manifest: new Map([...recovery107Manifest,
-    ['0108_delegation_verification.sql', '6d3611880ead4c45adbf33dfbc2ea5c68047441cc7c02ba2af9b78b9ea13d5b0']]), failure: 'recovery_108' },
+  'recovery/108': { names: recovery108Migrations, manifest: recovery108Manifest, failure: 'recovery_108' },
+  'recovery/110': { names: migrations, manifest: new Map([...recovery108Manifest,
+    ['0110_telegram_bound_reply.sql', 'c514a713eaac7783dabac983b36acfad69e03beea08397141676c17e68240994']]), failure: 'recovery_110' },
 } as const;
 
 // Issue #424: callers derive registry slices instead of re-typing migration names per change.

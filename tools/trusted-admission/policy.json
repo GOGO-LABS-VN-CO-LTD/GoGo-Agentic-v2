@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1181,
+      "minimum": 1207,
       "skipped": 53,
       "conditionalCases": []
     },
@@ -45,7 +45,7 @@
       "kind": "tap",
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
-      "minimum": 205,
+      "minimum": 206,
       "requiredCases": ["G4 #272 Telegram catalog replay with PostgreSQL"]
     },
     {
@@ -121,7 +121,7 @@
       "kind": "tap",
       "script": "test:temporal-lifecycle:it",
       "title": "Temporal 1.32.2 and PostgreSQL durable Goal lifecycle",
-      "minimum": 39
+      "minimum": 40
     },
     {
       "slot": "integration-temporal-pilot-dispatch-planner",

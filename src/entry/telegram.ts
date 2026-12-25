@@ -18,14 +18,14 @@ import { resolveTelegramBinding, TelegramSenderDenied } from '../persistence/tel
 import type { TelegramBinding } from '../persistence/telegram-binding.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { advanceTelegramRefusal, pendingTelegramRefusals, telegramIntakeCanClose, advanceTelegramIntakeReply, bindTelegramIntakeGoal, claimTelegramIntakeTopic, resolveTelegramIntakeRoute, telegramIntakeBotBound,
-  telegramIntakeCreateGrant, telegramIntakeGoalBound, telegramIntakeGoalPath, telegramIntakeRequestNamespace, TelegramIntakeRouteSchema,
+  telegramIntakeCreateGrant, telegramIntakeGoalBinding, telegramIntakeGoalPath, telegramIntakeRequestNamespace, TelegramIntakeRouteSchema,
   telegramIntakeTopicTaken } from '../persistence/telegram-intake.ts';
 import type { TelegramIntakeRoute } from '../persistence/telegram-intake.ts';
 import { TELEGRAM_DECISION_KINDS } from '../persistence/telegram-callback.ts';
 import { PostgresTelegramOutbox } from '../persistence/telegram-outbox.ts';
 import { resetTelegramPoll, TelegramPoll } from '../persistence/telegram-poll.ts';
 import { DatabaseError } from 'pg';
-import type { TelegramPollReset } from '../persistence/telegram-poll.ts';
+import type { TelegramPollReset, TelegramUpdateDisposition } from '../persistence/telegram-poll.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import type { LedgerPublication } from '../planning/review-ingress.ts';
 import { classifyTelegramIntake } from '../planning/telegram-intake.ts';
@@ -320,7 +320,7 @@ export async function telegramOnce(config: TelegramOnceConfig) {
   });
 }
 
-type IntakeDisposition = { updateId: number; disposition: 'bot_origin' | 'rejected' | 'reply' | 'command';
+type IntakeDisposition = { updateId: number; disposition: TelegramUpdateDisposition;
   eventId: string | null; reply?: { code: string; text: string } };
 
 export const telegramIntakeGoalCreatedReply = Object.freeze({
@@ -492,6 +492,12 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
         continue;
       }
       if (updateId < offset) return lane.markCursorConflict(poll);
+      // TGP-P1 (#574): one lane per bot. A Topic already bound to an intake Goal is served before intake classifies it.
+      const served = await config.host?.bound?.dispatch({ lane, envelope, update, fence: withIntakeFence });
+      if (served) {
+        dispositions.push(served);
+        continue;
+      }
       const result = await authorize(envelope);
       if (result.ignored) {
         const disposition = result.ignored;
@@ -530,7 +536,7 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
       if (claim === 'pending') {
         await host.gate();
         const path = telegramIntakeGoalPath(deployment.environmentId, expected, address.topicId);
-        const bound = (sql: Sql) => telegramIntakeGoalBound(sql, deployment.environmentId, expected, address.topicId, path);
+        const bound = (sql: Sql) => telegramIntakeGoalBinding(sql, deployment.environmentId, expected, address.topicId, path);
         // The cursor stays at this update until the ACK and its ledger row commit. A restart after the create
         // committed finds its binding and resumes at the ACK without authorizing the create again.
         const committed = await withIntakeFence(bound);
@@ -570,10 +576,16 @@ async function telegramIntakeOnce(config: TelegramOnceConfig, host: TelegramHost
             await lane.discardIn(sql, update, 'rejected');
             return false;
           }
+          try { await host.gate(); } catch (error) {
+            if (!(error instanceof Error && error.message === 'telegram_gate_closed')) throw error;
+            await lane.discardIn(sql, update, 'rejected');
+            return 'gate_closed';
+          }
           await sendTopicReply(transport, address.chatId, address.topicId, telegramIntakeGoalCreatedReply.text);
           await advance(sql, 'sent');
           return true;
         });
+        if (sent === 'gate_closed') throw new Error('telegram_gate_closed');
         if (!sent) {
           dispositions.push({ updateId, disposition: 'rejected', eventId: null });
           continue;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import { integrationShards, v2UnitShard } from '../../tools/ci-shards.ts';
 import { registryProblems, slotReport } from '../../tools/slot-report.ts';
 import { policySchema, type Policy } from '../../tools/trusted-admission/contract.ts';
 import { observeSuite } from '../../tools/trusted-admission/gate.ts';
+import { ledgerPath, ledgerSchema } from '../../tools/trusted-admission/retirement.ts';
 import { pilotCasesBySlot, temporalPilotCritiqueASlot } from '../../tools/trusted-admission/temporal-pilot.ts';
 import { unitTap } from './unit-tap-fixtures.ts';
 
@@ -29,10 +30,70 @@ const casesFor = (gate: Gate, count: number) => {
   return [...required, ...Array.from({ length: Math.max(0, count - required.length) }, (_, index) => `case ${index}`)];
 };
 
-void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
+void test('#426 ci-shards.ts and policy.json describe every counted slot identically', t => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
   assert.ok(tapGate('integration-v2-unit-a').minimum >= 1033, '#527 unit A fence coverage');
   assert.ok(tapGate('integration-v2-unit-b').minimum >= 1611, '#527 unit B planning coverage');
+
+  // #578: the ledger's standing bans make CI reject any record that still carries a retired name.
+  const slotB = 'integration-v2-unit-b';
+  const b = tapGate(slotB);
+  const unit = v2UnitShard(slotB)!;
+  const rule = { slot: slotB, to: b.minimum - 7, cases: Array.from({ length: 7 }, (_, index) => `retired case ${index}`),
+    testFile: 'test/brain/retired.test.ts' };
+  // The live ledger is append-only data of the protected checkout; it must parse.
+  ledgerSchema.parse(JSON.parse(readFileSync(new URL(`../../${ledgerPath}`, import.meta.url), 'utf8')));
+  const after = { ...b, minimum: rule.to };
+  const reduced = unitTap({ ...unit, minimum: rule.to });
+  assert.deepEqual(slotReport(after, reduced, rule.cases).problems, []);
+  for (const tap of [
+    reduced.replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[0]}\n`),
+    reduced.replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[1]} # TODO\n`),
+    reduced.replace(/^(ok \d+) - offline case # SKIP offline$/mu, `$1 - ${rule.cases[2]} # SKIP offline`),
+    reduced.replace('ok 1 - case 1\n', ['# Subtest: suite', `    ok 1 - ${rule.cases[3]}`, '    1..1', 'ok 1 - suite',
+      '  ---', "  type: 'suite'", '  ...', ''].join('\n')).replace('# suites 0', '# suites 1'),
+  ]) {
+    assert.deepEqual(slotReport(after, tap, rule.cases).problems, ['V2 unit TAP reports a retired case']);
+  }
+  // Without the ban (the stage still runs the retired file) the same names count as ordinary cases.
+  const stage = unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[0]}\n`);
+  assert.deepEqual(slotReport(b, stage).problems, []);
+  // The CLI reads the ledger of the checkout it runs in: an empty ledger bans nothing, another slot's entry bans
+  // nothing here, and a retired path that exists again exempts nothing (F-04).
+  const cwd = mkdtempSync(join(tmpdir(), 'slot-report-retired-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, 'tools/trusted-admission'), { recursive: true });
+  mkdirSync(join(cwd, 'test/brain'), { recursive: true });
+  const file = join(cwd, 'unit.tap');
+  writeFileSync(file, unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[6]}\n`));
+  const cli = (ledger: object[], ...target: string[]) => {
+    writeFileSync(join(cwd, ledgerPath), JSON.stringify({ version: 1, retired: ledger }));
+    return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), new URL('../../tools/slot-report.ts', import.meta.url).pathname, slotB, file, ...target],
+      { cwd, encoding: 'utf8' });
+  };
+  const entry = { slot: slotB, file: rule.testFile, blob: '1'.repeat(40), cases: rule.cases };
+  const banned = cli([entry]);
+  assert.equal(banned.status, 1, banned.stderr);
+  assert.match(banned.stderr, new RegExp(`::error::${slotB}: V2 unit TAP reports a retired case`, 'u'));
+  assert.equal(cli([]).status, 0);
+  assert.equal(cli([{ ...entry, slot: 'integration-v2-unit-a' }]).status, 0);
+  writeFileSync(join(cwd, rule.testFile), '');
+  assert.equal(cli([entry]).status, 1);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  git('add', '--', ledgerPath);
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Target bans retired cases');
+  const target = git('rev-parse', 'HEAD');
+  const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  assert.ok(workflow.includes('RETIREMENT_TARGET_SHA: ${{ github.event.pull_request.base.sha }}'));
+  assert.match(workflow, /docker run [^\n]*-e RETIREMENT_TARGET_SHA /u);
+  assert.match(workflow, /tools\/slot-report\.ts [^\n]*v2-unit\.tap [^\n]*RETIREMENT_TARGET_SHA/u);
+  const behind = cli([], target);
+  assert.equal(behind.status, 1, behind.stderr);
+  assert.match(behind.stderr, /V2 unit TAP reports a retired case/);
+  const candidateOnly = 'new candidate retirement';
+  writeFileSync(file, unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${candidateOnly}\n`));
+  assert.match(cli([{ ...entry, cases: [candidateOnly] }], target).stderr, /V2 unit TAP reports a retired case/);
 });
 
 void test('#426 registry drift is reported per field', () => {

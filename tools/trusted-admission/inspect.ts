@@ -5,7 +5,8 @@ import { classify } from '../ci-scope.ts';
 import { distPath } from '../inputs.ts';
 import { hash, policyPath, rosterDigest, schemaVersion, selectRoster, sha, target } from './contract.ts';
 import type { Evaluation, Policy } from './contract.ts';
-import { effectivePolicy, parsePolicyBlob } from './effective-policy.ts';
+import { admittedPolicy, parsePolicyBlob } from './effective-policy.ts';
+import { gitBaseMeasurer } from './retirement.ts';
 
 type Entry = { mode: string; oid: string };
 type Tree = Map<string, Entry>;
@@ -233,7 +234,11 @@ export function inspect(
   const activeEntry = treeFor(policySha).get(policyPath);
   const activePolicy = readPolicy(activeEntry);
   const policyEdit = changes.find(change => change.path === policyPath);
-  const policy = policyEdit ? effectivePolicy(activePolicy, readPolicy(policyEdit.after)) : activePolicy;
+  // #578: every evaluation checks the retirement ledger and binds its standing bans, with or without a policy edit.
+  const policy = admittedPolicy({
+    control: treeFor(policySha), base: treeFor(baseSha), mergeBase: treeFor(mergeBaseSha), candidate: treeFor(candidateSha),
+  }, oid => git(['cat-file', 'blob', oid]), activePolicy, policyEdit ? readPolicy(policyEdit.after) : undefined,
+  gitBaseMeasurer(directory, baseSha));
   const changedPaths = changes.map(change => change.path);
   const classified = classify(changedPaths, () => true);
   const scope = classified.integration ? 'full' : classified.v2 || !allPlainMarkdown(changes, git) ? 'v2' : 'none';

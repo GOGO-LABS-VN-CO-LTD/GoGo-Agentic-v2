@@ -210,7 +210,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     }
   }
 
-  assert.equal(observedG5Cases.size, 49);
+  assert.equal(observedG5Cases.size, 50);
   assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());

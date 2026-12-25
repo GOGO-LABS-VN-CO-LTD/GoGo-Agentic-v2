@@ -114,6 +114,8 @@ function installPool(installed: Map<number, string>, pin = key.publicKey, subjec
           spki_digest: sha256(pin.export({ format: 'der', type: 'spki' })) }], rowCount: 1 });
       }
       if (statement.includes('FROM v2.identity_bindings i')) {
+        // The worker must hold command+dispatch for command, planning and reason (claimed synthesis start).
+        assert.deepEqual([args[6], args[7]], [['command', 'dispatch'], ['command', 'planning', 'reason']]);
         return Promise.resolve({ rows: [{ owner: subjects.owner, worker: subjects.worker }], rowCount: 1 });
       }
       if (statement.includes('SELECT manifest_digest')) {

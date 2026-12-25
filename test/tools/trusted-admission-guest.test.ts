@@ -688,12 +688,17 @@ void test('#409 failure receipts expose PostgreSQL case and file labels only in 
   const entryCase = '#415/A-01 dispatched pilot turns keep their slot';
   const reconcileFile = 'postgres-g5-publication.ts';
   const reconcileCase = '#351 G5 CLI Telegram binding and concurrent run conflict';
+  const p09File = 'g5-p09-terminal-report.ts';
+  const p09Case = '#507 P09 builder usage and terminal Owner report survive replay';
   for (const [slot, title, file, name, expectedFile, expectedName] of [
     ['integration-postgres-a-entry', 'PostgreSQL + pgvector admission entry', entryFile, entryCase, entryFile, entryCase],
     ['integration-postgres-a', 'PostgreSQL + pgvector persistence and restore', entryFile, entryCase, 'unknown', 'unknown'],
     ['integration-postgres-b-publication-reconcile', 'PostgreSQL G5 publication reconciliation',
       reconcileFile, reconcileCase, reconcileFile, reconcileCase],
+    ['integration-postgres-b-publication-reconcile', 'PostgreSQL G5 publication reconciliation',
+      p09File, p09Case, p09File, p09Case],
     [pgSlot, pgTitle, reconcileFile, reconcileCase, reconcileFile, 'unknown'],
+    [pgSlot, pgTitle, p09File, p09Case, 'unknown', 'unknown'],
     [admissionSlot, admissionTitle, admissionFile, ready, admissionFile, ready],
     [admissionSlot, admissionTitle, admissionFile, window, admissionFile, window],
     [admissionSlot, admissionTitle, telegramFile, telegramCase, telegramFile, telegramCase],

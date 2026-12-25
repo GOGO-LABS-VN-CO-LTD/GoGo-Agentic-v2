@@ -23,6 +23,7 @@ import { msToNumber } from '@temporalio/common/time';
 import { transitionRetry } from '../../src/temporal/workflows/retry.ts';
 import { activityDefaults } from '../../src/temporal/workflows/timing.ts';
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import nativeFs, { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -66,6 +67,31 @@ import { legacyAbsenceProof, legacyReceiptBytes } from '../fixtures/g5-legacy-ab
 import { verifyPilotProofBytes } from '../fixtures/g5-proof-bytes.ts';
 import { queue, legacyRequestId, taskPath, agent, approval, attempt, baseSha, button, config, dispatch, fixture, issuer, path, plan, ref, repo, repository,
   repositoryId, reviewId, rolePolicy, root, signatureCount, signed, stopAuthorityKey, workerProofPublicKey, write } from './g5-pilot-dispatch-fixture.ts';
+
+void test('P09 counts receiver calls even when the same event ID yields one durable ACK', async t => {
+  const { observeP09OwnerNotice } = await import('../integration/g5-pilot-dispatch.ts');
+  const tenantRoot = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'g5-p09-receiver-')));
+  t.after(() => fs.rm(tenantRoot, { recursive: true, force: true }));
+  const inbox = join(tenantRoot, 'notices');
+  const trace = join(tenantRoot, 'deliveries.jsonl');
+  await fs.mkdir(inbox, { mode: 0o700 });
+  await fs.writeFile(trace, '');
+  const priorInbox = process.env.G5_OWNER_NOTICE_INBOX;
+  process.env.G5_OWNER_NOTICE_INBOX = inbox;
+  t.after(() => {
+    if (priorInbox === undefined) delete process.env.G5_OWNER_NOTICE_INBOX;
+    else process.env.G5_OWNER_NOTICE_INBOX = priorInbox;
+  });
+  const host = { tenantRoot, worktreeRoot: join(tenantRoot, 'work'), plan: path };
+  const notice = { path, eventId: 'p09-notice', code: 'GOAL_REASONING_RECONCILIATION_REQUIRED' as const };
+  await observeP09OwnerNotice(host, trace, notice);
+  await observeP09OwnerNotice(host, trace, notice);
+  const ack = canonicalDigest(notice.eventId) + '.json';
+  assert.deepEqual(await fs.readdir(inbox), [ack]);
+  assert.deepEqual(JSON.parse(await fs.readFile(join(inbox, ack), 'utf8')), notice);
+  const delivery = JSON.stringify(notice) + '\n';
+  assert.equal(await fs.readFile(trace, 'utf8'), delivery.repeat(2));
+});
 
 void test('concurrent busy critic retries preserve an unexpected prepare failure', () => {
   const blocked = (reason: string) => Object.assign(new Error('prepare failed: BLOCKED ' + reason), { code: 1, stderr: 'BLOCKED ' + reason + '\n' });

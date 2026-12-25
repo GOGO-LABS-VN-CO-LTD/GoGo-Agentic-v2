@@ -67,6 +67,7 @@ const publicationCases = [
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-push',
   '#288 G5 publication via worker entry and Owner CLI: two-workers',
 ];
+const p09Case = '#507 P09 builder usage and terminal Owner report survive replay';
 const reconciliationCases = [
   ...telegramBindingCases,
   '#289 G5 attempt cancellation via Owner CLI and worker entry: before_launch',
@@ -144,7 +145,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 12], ['b-publication-reconcile', 10], ['b-recovery', 10],
+  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 12], ['b-publication-reconcile', 11], ['b-recovery', 10],
     ['b-recovery-resume', 6], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
@@ -184,7 +185,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
 
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 12, publicationCases],
-    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 10, reconciliationCases],
+    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 11, [...reconciliationCases, p09Case]],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
     ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 6, recoveryResumeCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
@@ -209,7 +210,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     }
   }
 
-  assert.equal(observedG5Cases.size, 49);
+  assert.equal(observedG5Cases.size, 50);
   assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
@@ -316,7 +317,7 @@ void test('Trusted admission requires every authority case in exactly one Postgr
     'a-entry': authorityCases['a-entry'],
     a: ['G4 #272 Telegram catalog replay with PostgreSQL'],
     'b-publication': [...authorityCases['b-publication'], qualificationCase],
-    'b-publication-reconcile': [...telegramBindingCases, p08ReadbackCase],
+    'b-publication-reconcile': [p09Case, ...telegramBindingCases, p08ReadbackCase],
     'b-recovery': authorityCases['b-recovery'],
     'b-recovery-resume': recoveryResumeCases,
     c: [...telegramHostCases, ...authorityCases.c],

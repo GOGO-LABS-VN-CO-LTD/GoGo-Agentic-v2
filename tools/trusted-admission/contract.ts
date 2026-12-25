@@ -87,6 +87,8 @@ const cancellationCases = ['before_launch', 'running', 'probe_lost', 'publish_di
   .map(boundary => `#289 G5 attempt cancellation via Owner CLI and worker entry: ${boundary}`);
 const publicationCases = ['two-workers', 'cancel-before-push', 'cancel-before-pull', 'revoke-before-push', 'revoke-before-pull', 'read-after-push']
   .map(boundary => `#288 G5 publication via worker entry and Owner CLI: ${boundary}`);
+const p09TerminalReportCase = '#507 P09 builder usage and terminal Owner report survive replay';
+
 const caseLabels = {
   'integration-postgres-a-entry': [
     '#381 pilot checkpoint keeps legacy turn refs through attempt migration',
@@ -116,6 +118,7 @@ const caseLabels = {
     ...cancellationCases,
     '#411 builder usage survives execution worker death before settlement',
     '#384 G5 lost PR acknowledgement reconciles the original attempt',
+    p09TerminalReportCase,
     '#506 P08 independent readback binds the original publication receipt',
   ],
   'integration-postgres-b-recovery': [
@@ -180,7 +183,7 @@ const fileLabels = {
   'integration-postgres-a': ['postgres.test.ts', 'postgres-persistence-fixture.ts'],
   'integration-postgres-b': ['postgres-g5.test.ts'],
   'integration-postgres-b-publication': ['postgres-g5-publication.test.ts', 'postgres-g5-publication.ts'],
-  'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts'],
+  'integration-postgres-b-publication-reconcile': ['postgres-g5-publication-reconcile.test.ts', 'postgres-g5-publication.ts', 'g5-p09-terminal-report.ts'],
   'integration-postgres-b-recovery': ['postgres-g5-recovery.test.ts', 'postgres-g5-recovery.ts'],
   'integration-postgres-b-recovery-resume': ['postgres-g5-recovery-resume.test.ts', 'postgres-g5-recovery-resume.ts'],
   'integration-postgres-c': ['postgres-g5-admission.test.ts', 'telegram-host-poll.test.ts'],
@@ -247,7 +250,8 @@ export const guestFailureSchema = guestFailure.extend({
     const companion = new Map([['integration-postgres-b-publication', 'integration-postgres-b-publication-reconcile'],
       ['integration-postgres-b-recovery', 'integration-postgres-b-recovery-resume']]).get(slot);
     const transitionFile = slot === 'integration-postgres-b-recovery' && file === 'postgres-g5-recovery-resume.ts';
-    return companion !== undefined &&
+    // #507's P09 case is new; no pre-#480 decision can carry it under the publication slot.
+    return companion !== undefined && !(slot === 'integration-postgres-b-publication' && name === p09TerminalReportCase) &&
       (file === undefined || protectedFileLabel(slot, file) === file || transitionFile) &&
       protectedCaseLabel(companion, name) === name;
   }),

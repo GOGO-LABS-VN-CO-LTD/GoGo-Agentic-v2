@@ -5,7 +5,8 @@ import type { ReplanDecision } from '../../src/contracts/domain.ts';
 import type { ReplanEvidence } from '../../src/contracts/replan.ts';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, fork, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -51,6 +52,7 @@ import { fields } from './temporal-fixture.ts';
 import { pilotPlanPath, pilotTarget } from '../../tools/g5-pilot-dispatch.ts';
 import { g5CliReadback, prepareG5CliCustody } from './fixtures/g5-entry-readback.ts';
 import { fixtureBasic, fixtureInstallation, fixtureToken } from './fixtures/g5-token.ts';
+import type { G5EntryInput } from './fixtures/g5-entry-worker.ts';
 
 const claimUpgradeDispositions = {
   leased_claim_upgrade: 'leased', cancelled_claim_upgrade: 'cancelled', released_claim_upgrade: 'released',
@@ -96,7 +98,8 @@ const entryFaults = {
   launch: { code: 'G5_UNCLASSIFIED', at: 'launch.start' },
 } as const;
 type EntryFault = keyof typeof entryFaults;
-export type G5EntryVariant = typeof g5EntryVariants[number] | 'host_preload_diagnostics';
+const p08ReadbackVariants = ['p08_lost_pull_ack', 'p08_wrong_readback'] as const;
+export type G5EntryVariant = typeof g5EntryVariants[number] | 'host_preload_diagnostics' | typeof p08ReadbackVariants[number];
 
 export function assertMigrationUpgrade(before: readonly Record<string, unknown>[], upgraded: readonly Record<string, unknown>[],
   expected: readonly string[]) {
@@ -154,6 +157,71 @@ export async function g5EntryDiagnosticCase(t: TestContext) {
   }
 }
 
+export async function g5P08ReadbackCase(t: TestContext) {
+  const pg = await startPostgres();
+  try {
+    const template = postgresPool(pg.getConnectionUri(), 1);
+    const appPassword = randomBytes(24).toString('hex');
+    const controlPassword = randomBytes(24).toString('hex');
+    const doctorPassword = randomBytes(24).toString('hex');
+    try {
+      await withConnection(template, sql => sql.query(`
+        CREATE ROLE g5_exec_app LOGIN PASSWORD '${appPassword}';
+        CREATE ROLE g5_control LOGIN NOINHERIT PASSWORD '${controlPassword}';
+        CREATE ROLE g5_doctor LOGIN PASSWORD '${doctorPassword}'
+      `));
+      await bootstrap(template);
+      await withConnection(template, sql => sql.query(`
+        GRANT v2_app TO g5_exec_app;
+        GRANT v2_app,v2_runtime_admin TO g5_control;
+        GRANT USAGE ON SCHEMA v2 TO g5_doctor;
+        GRANT SELECT (singleton,is_open,watermark,head,pending,restore_required,
+          brain_inventory_proof_id,registry_incarnation) ON v2.recovery_gate TO g5_doctor
+      `));
+    } finally { await template.end(); }
+    const coordinator = new URL(pg.getConnectionUri());
+    coordinator.pathname = '/postgres';
+    const databases = postgresPool(coordinator.href, 1);
+    try {
+      for (const variant of p08ReadbackVariants) {
+        await t.test(variant, async child => {
+          await withConnection(databases, sql => sql.query(`CREATE DATABASE ${variant} TEMPLATE test`));
+          const admin = new URL(pg.getConnectionUri());
+          admin.pathname = '/' + variant;
+          const login = (user: string, secret: string) => {
+            const url = new URL(admin);
+            url.username = user;
+            url.password = secret;
+            return url.href;
+          };
+          const worker = fork(new URL('./fixtures/g5-entry-worker.ts', import.meta.url), {
+            execArgv: ['--import', 'tsx'], env: { ...process.env, NODE_TEST_CONTEXT: '' },
+            stdio: ['ignore', 'pipe', 'inherit', 'ipc'], signal: child.signal,
+          });
+          let output = '';
+          worker.stdout?.setEncoding('utf8').on('data', (chunk: string) => { output += chunk; });
+          const exited = once(worker, 'close');
+          try {
+            worker.send({ variant, admin: admin.href, app: login('g5_exec_app', appPassword),
+              control: login('g5_control', controlPassword), doctor: login('g5_doctor', doctorPassword), restore: {
+                recovery: login('v2_recovery_fixture', 'v2-recovery-fixture'),
+                verifier: login('v2_brain_inventory_verifier_fixture', 'v2-brain_inventory_verifier-fixture'),
+              } } satisfies G5EntryInput);
+            assert.deepEqual(await exited, [0, null], output);
+            for (const line of output.split('\n')) {
+              const diagnostic = /^\s*# (P08 .+)$/u.exec(line)?.[1];
+              if (diagnostic) child.diagnostic(diagnostic);
+            }
+          } finally {
+            if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+            await withConnection(databases, sql => sql.query(`DROP DATABASE ${variant} WITH (FORCE)`));
+          }
+        });
+      }
+    } finally { await databases.end(); }
+  } finally { await pg.stop(); }
+}
+
 export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: ConnectionPool,
   scenario: G5EntryVariant | { entryFault: EntryFault } = 'publish', appUri?: string, adminUri?: string,
   controlConnection?: string | ConnectionPool, restore?: { recovery: ConnectionPool; verifier: ConnectionPool }, doctorUri?: string) {
@@ -168,11 +236,12 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   const stopAuthorityKey = randomBytes(32);
   const verifierCredentials = { privateKey: generateKeyPairSync('ed25519').privateKey,
     policyVersion: fixtureDeployment.rolePolicy.policyId };
-  const schedulerGate = schedulerGateVariants.some(candidate => candidate === variant);
+  const p08 = p08ReadbackVariants.some(candidate => candidate === variant);
+  const schedulerGate = p08 || schedulerGateVariants.some(candidate => candidate === variant);
   const dependency = variant === 'dependency_before_lease';
   const readbackUpgrade = variant === 'completion_readback_upgrade';
-  const cliReadback = variant === 'completion_dependency';
-  const readbackDependency = cliReadback || readbackUpgrade;
+  const cliReadback = variant === 'completion_dependency' || p08;
+  const readbackDependency = variant === 'completion_dependency' || readbackUpgrade;
   const terminalRace = variant.startsWith('completion_') && !readbackDependency ? variant.slice('completion_'.length) : null;
   const reassignedDependency = variant === 'dependency_after_reassignment' || variant.startsWith('completion_');
   const usageBeforePublish = variant === 'usage_before_publish';
@@ -967,6 +1036,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
   let creates = 0;
   let branch: string | null = null;
   let pull: Pull | undefined;
+  const mutations: ({ kind: 'push'; ref: string; sha: string } | { kind: 'pull'; head: string; base: string; pull: Pull })[] = [];
   let readbackUnavailable = false;
   let headReadsAfterPush = 0;
   const revoke = () => withConnection(admin, sql => sql.query(
@@ -1176,6 +1246,11 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           }
           pushes++;
           branch = sha;
+          if (p08) mutations.push({ kind: 'push', ref, sha });
+          if (variant === 'p08_lost_pull_ack') {
+            readbackUnavailable = true;
+            return Promise.reject(new Error('push_response_lost'));
+          }
           return schedulerGate ? Promise.resolve() : Promise.reject(new Error('push_response_lost'));
         },
         createPull: (head, base) => {
@@ -1183,9 +1258,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
           assert.match(head, /^g5\/[a-f0-9]{64}$/u);
           assert.equal(base, baseBranch);
           creates++;
-          readbackUnavailable = !schedulerGate;
+          readbackUnavailable = p08 || !schedulerGate;
           pull = { number: 7, url: `https://github.com/${target.owner}/${target.repo}/pull/7`, sha: branch };
-          return schedulerGate ? Promise.resolve() : Promise.reject(new Error('pull_response_lost'));
+          if (p08) mutations.push({ kind: 'pull', head, base, pull });
+          return schedulerGate && !p08 ? Promise.resolve() : Promise.reject(new Error('pull_response_lost'));
         },
       });
     },
@@ -1540,6 +1616,135 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.equal(fake.calls.length, 0);
     return;
   }
+  const attempt = { inventoryRoot, ledgerPath: executionDeployment.ledgerPath, hostId: 'g5-fixture', bootId, daemonId: 'daemon-1' };
+  const service = { purpose: 'execution', action: 'read' } as const;
+  const snapshotRemote = (preparedSha: string) => ({
+    refSha: branch, pulls: pull ? [pull] : [],
+    parents: [execFileSync('git', ['-C', tree, 'rev-parse', preparedSha + '^'], { encoding: 'utf8' }).trim()],
+    content: execFileSync('git', ['-C', tree, 'show', preparedSha + ':' + file], { encoding: 'utf8' }),
+  });
+  const cliReader = (preparedSha: string, remote: ReturnType<typeof snapshotRemote>) => {
+    assert.ok(cliCustody && appUri && doctorUri && typeof controlConnection === 'string');
+    return g5CliReadback(t, { control: cliCustody, appUri, doctorUri, controlUri: controlConnection,
+      manifest: { request, workspace: workspaceSpec, subject: worker, queueId: binding.queueId,
+        agentId: executionDeployment.agentId, agentGrant: executionDeployment.agentGrant,
+        approvalGrantPolicyVersion: policyVersion, prompt: executionDeployment.prompt, timeoutMs: 60_000 },
+      attempt, runId, repository, target, remote, preparedSha });
+  };
+  if (p08) {
+    const blocked = { status: 'blocked', reason: 'publish_recovery_required' };
+    assert.deepEqual(await submitExecution(request), blocked);
+    assert.ok(branch);
+    const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
+    const ref = 'refs/heads/g5/' + action;
+    const correlation = { action_id: action, attempt_id: request.attemptId, run_id: request.path.executionRunId,
+      logical_run_id: 'goal-' + workflowKey(fixtureDeployment.environmentId, request.path) };
+    const pendingReader = variant === 'p08_lost_pull_ack' ? await cliReader(branch, snapshotRemote(branch)) : undefined;
+    if (pendingReader) {
+      const push = { kind: 'push', ref, sha: branch };
+      assert.deepEqual(mutations, [push]);
+      assert.equal(pull, undefined);
+      const held = await withConnection(admin, sql => sql.query(
+        "SELECT 1 FROM v2.leases WHERE lease_id=$1 AND state='held' AND expires_at>clock_timestamp()", [request.leaseId]));
+      assert.equal(held.rowCount, 1);
+      t.diagnostic('P08 ' + JSON.stringify({ stage: 'push ACK lost', claimRequestId: request.claimRequestId, ...correlation, mutations }));
+      assert.deepEqual(await pendingReader.reconcile(),
+        { status: 'pull_pending', attemptId: request.attemptId, ref, preparedSha: branch });
+      assert.deepEqual(mutations, [push]);
+      assert.deepEqual(await submitExecution(request), blocked);
+    }
+    assert.ok(pull);
+    const remote = snapshotRemote(branch);
+    const published = { status: 'published', ...pull };
+    const baseline = structuredClone(mutations);
+    assert.deepEqual(baseline, [
+      { kind: 'push', ref, sha: pull.sha },
+      { kind: 'pull', head: ref.slice('refs/heads/'.length), base: baseBranch, pull },
+    ]);
+    assert.deepEqual({ ...remote, content: Buffer.from(remote.content) },
+      { refSha: pull.sha, pulls: [pull], parents: [baseSha], content: Buffer.from(runId + '\n') });
+    const rows = async (statement: string) => (await withConnection(admin, sql => sql.query(statement, keys.slice(0, 2)))).rows;
+    const deliveries = () => rows(`SELECT d.action_id,d.attempt_id,d.run_id,d.logical_run_id,d.effect_kind
+      FROM v2.g5_publish_effect_deliveries d WHERE (scope_id,goal_id)=($1,$2) ORDER BY effect_kind`);
+    const claims = () => rows(`SELECT request_id,disposition FROM v2.scheduler_claims
+      WHERE (scope_id,goal_id)=($1,$2) ORDER BY request_id`);
+    const receipts = () => rows(`SELECT * FROM v2.effect_receipts
+      WHERE (scope_id,goal_id)=($1,$2) ORDER BY sequence`);
+    const statuses = async () => (await receipts()).map(({ status }) => ({ status }));
+    const attestations = () => withConnection(admin, async sql => (await sql.query(
+      'SELECT * FROM v2.g5_readback_attestations WHERE scope_id=$1', [scope])).rows);
+    const delivered = [{ ...correlation, effect_kind: 'pull' }, { ...correlation, effect_kind: 'push' }];
+    const leased = [{ request_id: request.claimRequestId, disposition: 'leased' }];
+    assert.deepEqual(await deliveries(), delivered);
+    assert.deepEqual(await claims(), leased);
+    assert.deepEqual(await attestations(), []);
+    const pendingReceipts = await statuses();
+    assert.ok(pendingReceipts.every(row => row.status === 'unknown'));
+    t.diagnostic('P08 ' + JSON.stringify({ stage: 'before', claimRequestId: request.claimRequestId, ...correlation, mutations: baseline }));
+
+    if (variant === 'p08_wrong_readback') {
+      const wrong = { ...remote, content: 'Q' + remote.content.slice(1) };
+      const reader = await cliReader(branch, wrong);
+      await reader.rejectWrongBytes();
+      const receiptRows = await statuses();
+      assert.deepEqual(receiptRows, [...pendingReceipts, { status: 'quarantined' }]);
+      const fences = () => rows(`SELECT q.action_id,q.evidence_digest FROM v2.g5_publish_quarantines q
+        WHERE (scope_id,goal_id)=($1,$2) AND NOT EXISTS (
+          SELECT 1 FROM v2.g5_publish_quarantine_resolutions r
+          WHERE (r.scope_id,r.goal_id,r.task_id,r.action_id,r.evidence_digest)=
+            (q.scope_id,q.goal_id,q.task_id,q.action_id,q.evidence_digest))`);
+      const fenced = await fences();
+      assert.equal(fenced.length, 1);
+      assert.equal(fenced[0]?.action_id, action);
+      reader.observe(remote);
+      await reader.rejectQuarantinedReplay();
+      assert.deepEqual(await fences(), fenced);
+      assert.deepEqual(await claims(), leased);
+      assert.deepEqual(await statuses(), receiptRows);
+      assert.deepEqual(await attestations(), []);
+      t.diagnostic('P08 ' + JSON.stringify({ stage: 'fenced replay', ...correlation, fence: fenced[0], mutations }));
+    } else {
+      const receiptDigest = canonicalDigest(published);
+      const readbackDigest = canonicalDigest({ target, ref, file, baseRef, remote });
+      const requestDigest = canonicalDigest(request);
+      const { environmentId } = fixtureDeployment;
+      await assert.rejects(principals.transactions.run(context, service, sql => sql.query(
+        'SELECT v2.attest_g5_readback($1,$2,$3,$4,$5,$6,$7,$8)',
+        [1, environmentId, request, requestDigest, action, receiptDigest, readbackDigest, policyVersion])), { code: '42501' });
+      assert.ok(pendingReader);
+      const reader = pendingReader;
+      reader.observe(remote);
+      await reader.rejectPublisher();
+      assert.deepEqual(await claims(), leased);
+      assert.deepEqual(await attestations(), []);
+      assert.deepEqual(await statuses(), pendingReceipts);
+      assert.deepEqual(mutations, baseline);
+
+      const [first, second] = await reader.concurrentReconcile();
+      assert.deepEqual(second, first);
+      assert.partialDeepStrictEqual(first, { attemptId: request.attemptId, path: request.path, preparedSha: pull.sha, ref, published });
+      assert.deepEqual({ ...await reader.receipt() as object, ref }, first);
+      const proof = [{ proof_version: 1, environment_id: environmentId, scope_id: scope,
+        request_id: request.claimRequestId, request_digest: requestDigest, attempt_id: request.attemptId,
+        action_id: action, receipt_digest: receiptDigest, readback_digest: readbackDigest }];
+      assert.deepEqual(await attestations(), proof);
+      const confirmedReceipts = await receipts();
+      assert.equal(confirmedReceipts.filter(row => row.status === 'confirmed').length, 1);
+      assert.deepEqual(await reader.reconcile(), first);
+      assert.deepEqual(await receipts(), confirmedReceipts, 'replay must preserve the full receipt history');
+      assert.deepEqual({ ...await reader.receipt() as object, ref }, first);
+      assert.deepEqual(await attestations(), proof);
+      assert.deepEqual(await claims(), [{ ...leased[0], disposition: 'succeeded' }]);
+      t.diagnostic('P08 ' + JSON.stringify({ stage: 'confirmed replay', ...correlation, claimRequestId: request.claimRequestId,
+        receiptDigest, readbackDigest, mutations }));
+    }
+    assert.deepEqual(await deliveries(), delivered);
+    assert.deepEqual(await rows('SELECT action_id,attempt_id,run_id FROM v2.delivery_attempts WHERE (scope_id,goal_id)=($1,$2)'),
+      [{ action_id: action, attempt_id: request.attemptId, run_id: request.path.executionRunId }]);
+    assert.deepEqual(mutations, baseline);
+    assert.deepEqual(await taskWrites(), { executions: 1, leases: 1, launch_intents: 1 });
+    return;
+  }
   if (reassignedDependency) {
     const published = await submitExecution(request);
     assert.equal(published.status, 'published');
@@ -1550,8 +1755,6 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     assert.deepEqual(rows, [{ state: 'released', run_id: request.path.executionRunId, launch_intent: request.attemptId }]);
     await expireClaim(scheduled.requestId);
     assert.equal(await claim('g5-after-release'), null, 'lease history still fences T and release does not complete T');
-    const service = { purpose: 'execution', action: 'read' } as const;
-    const attempt = { inventoryRoot, ledgerPath: executionDeployment.ledgerPath, hostId: 'g5-fixture', bootId, daemonId: 'daemon-1' };
     const manifest = { ...executionDeployment, request };
     const receipt = await principals.transactions.run(context, service, sql => readReceipt({ attempt }, manifest, target, sql));
     const states = () => withConnection(admin, sql => sql.query(`SELECT c.disposition,e.body->>'state' AS state
@@ -1563,9 +1766,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     const control = typeof controlConnection === 'string' ? postgresPool(controlConnection, 2) : controlConnection;
     if (typeof controlConnection === 'string') t.after(() => control.end());
     const broker = new ConnectionBroker(control, journal, true, fixtureDeployment);
-    const readback = { refSha: branch, pulls: pull ? [pull] : [],
-      parents: [execFileSync('git', ['-C', tree, 'rev-parse', receipt.preparedSha + '^'], { encoding: 'utf8' }).trim()],
-      content: execFileSync('git', ['-C', tree, 'show', receipt.preparedSha + ':' + file], { encoding: 'utf8' }) };
+    const readback = snapshotRemote(receipt.preparedSha);
     const reconcile = (authority = broker, workerContext = context) => reconcileAttempt({ runId }, manifest, target,
       receipt, () => Promise.resolve(readback), fixtureDeployment.environmentId, work => authority.run(workerContext, service, work));
     const action = canonicalDigest({ repositoryId: target.repositoryId, key: write.key });
@@ -1684,14 +1885,7 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
       assert.deepEqual(await successor.submitExecution(nextRequest), { status: 'denied', reason: 'approval_required' });
       assert.deepEqual(await successorLeases(), []);
 
-      const complete = cliReadback ? await (async () => {
-        assert.ok(cliCustody && appUri && doctorUri && typeof controlConnection === 'string');
-        return g5CliReadback(t, { control: cliCustody, appUri, doctorUri, controlUri: controlConnection,
-          manifest: { request, workspace: workspaceSpec, subject: worker, queueId: binding.queueId,
-            agentId: executionDeployment.agentId, agentGrant: executionDeployment.agentGrant,
-            approvalGrantPolicyVersion: policyVersion, prompt: executionDeployment.prompt, timeoutMs: 60_000 },
-          attempt, runId, repository, target, remote: readback, preparedSha: receipt.preparedSha });
-      })() : reconcile;
+      const complete = cliReadback ? (await cliReader(receipt.preparedSha, readback)).reconcile : reconcile;
       const first = await complete();
       assert.deepEqual(first, { ...receipt, ref: 'refs/heads/g5/' + action });
       const succeeded = [{ disposition: 'succeeded', state: 'succeeded' }];

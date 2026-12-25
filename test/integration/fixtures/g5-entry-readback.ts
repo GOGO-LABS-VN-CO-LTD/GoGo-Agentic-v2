@@ -14,7 +14,7 @@ import { FileDenialJournal } from '../../../src/persistence/journal.ts';
 import { configSchema } from '../../../tools/g5-pilot.ts';
 import type { ControlReadback } from '../../../tools/g5-pilot-attempt.ts';
 import { gogo, owner, worker } from '../../contracts/fixtures.ts';
-import { githubReadbackRoutes } from './g5-token.ts';
+import { fixtureToken, githubReadbackRoutes } from './g5-token.ts';
 import { fixtureDeployment, fixturePolicyDigest } from '../pg-fixture.ts';
 
 const exec = promisify(execFile);
@@ -53,22 +53,33 @@ export async function g5CliReadback(t: TestContext, input: {
   const { request, workspace } = manifest;
   assert.ok(request.write);
   const { baseSha } = request.write;
-  assert.equal(remote.pulls.length, 1);
-  const routes = githubReadbackRoutes(request.write, target, remote, preparedSha);
+  const write = request.write;
+  let routes = githubReadbackRoutes(write, target, remote, preparedSha);
   const token = randomBytes(32).toString('hex');
   const githubReadbackTokenFile = await save('github-readback.token', token + '\n');
-  const observed: string[] = [];
+  const observed: { path: string; method: string | undefined; accepted: boolean }[] = [];
+  const firstReadPath = '/installation/repositories?per_page=2';
+  let concurrentStarts: (() => void)[] | undefined;
   // The Mac mini acceptance run measures real GitHub readback. This loopback
   // server serves the sandbox snapshot over HTTP and requires the control token.
   const server = createServer((req, res) => {
-    const body = routes.get(req.url ?? '');
-    if (req.headers.authorization !== 'Bearer ' + token) {
+    const path = req.url ?? '';
+    const body = routes.get(path);
+    const accepted = req.headers.authorization === 'Bearer ' + token;
+    observed.push({ path, method: req.method, accepted });
+    if (!accepted) {
       res.writeHead(401).end();
     } else if (req.method !== 'GET' || !body) {
       res.writeHead(404).end();
     } else {
-      observed.push(req.url!);
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      const reply = () => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+      if (concurrentStarts && path === firstReadPath) {
+        // Each CLI awaits this GET before proceeding to readback and attestation.
+        concurrentStarts.push(reply);
+        if (concurrentStarts.length === 2) concurrentStarts.forEach(send => send());
+      } else {
+        reply();
+      }
     }
   });
   await new Promise<void>((resolve, reject) => {
@@ -106,6 +117,8 @@ export async function g5CliReadback(t: TestContext, input: {
     },
   });
   const configPath = await save('pilot.json', JSON.stringify(config));
+  const receiptConfig = await save('pilot-receipt.json',
+    JSON.stringify({ ...config, githubReadbackApiOrigin: undefined, githubReadbackTokenFile: undefined }));
   const attempts = join(workspace.tenantRoot, 'g5-attempts');
   const directory = join(attempts, request.attemptId);
   await mkdir(attempts, { mode: 0o700 });
@@ -113,13 +126,63 @@ export async function g5CliReadback(t: TestContext, input: {
   await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
   await writeFile(join(directory, 'request.json'), JSON.stringify(request), { mode: 0o600 });
 
-  return async () => {
-    observed.length = 0;
+  const invoke = async (args: string[], path: string) => {
     const { stdout } = await exec(process.execPath, ['--import', 'tsx', '--import', './test/integration/fixtures/g5-entry-readback-preload.ts',
-      'tools/g5-pilot.ts', '--test-loopback-readback', 'reconcile', configPath, request.path.goalId,
+      ...args, path, request.path.goalId,
       request.planDigest, String(request.scopeEpoch), request.claimRequestId],
     { env: { PATH: process.env.PATH }, signal: t.signal, timeout: 12_000 });
-    assert.deepEqual(observed.toSorted(), [...routes.keys()].sort());
     return JSON.parse(stdout) as unknown;
+  };
+  const reconcile = (path = configPath) => invoke(['tools/g5-pilot.ts', '--test-loopback-readback', 'reconcile'], path);
+  const expected = [...routes.keys()].map(path => ({ path, method: 'GET', accepted: true }));
+  const compareReads = (from: number, reads: typeof expected) => {
+    assert.deepEqual(observed.slice(from).sort((a, b) => a.path.localeCompare(b.path)),
+      reads.toSorted((a, b) => a.path.localeCompare(b.path)));
+  };
+  return {
+    observe(next: Awaited<ReturnType<ControlReadback>>) {
+      routes = githubReadbackRoutes(write, target, next, preparedSha);
+    },
+    async reconcile(this: void) {
+      const from = observed.length;
+      const result = await reconcile();
+      compareReads(from, expected);
+      return result;
+    },
+    async concurrentReconcile() {
+      const from = observed.length;
+      concurrentStarts = [];
+      try {
+        const results = await Promise.all([reconcile(), reconcile()]);
+        compareReads(from, [...expected, ...expected]);
+        return results;
+      } finally {
+        concurrentStarts = undefined;
+      }
+    },
+    async receipt() {
+      const from = observed.length;
+      const result = await invoke(['test/integration/g5-pilot-cli.ts', receiptConfig, 'receipt'], receiptConfig);
+      compareReads(from, []);
+      return result;
+    },
+    async rejectPublisher() {
+      const publisherTokenFile = await save('github-publisher.token', fixtureToken + '\n');
+      const publisherConfig = await save('pilot-publisher.json',
+        JSON.stringify({ ...config, githubReadbackTokenFile: publisherTokenFile }));
+      const from = observed.length;
+      await assert.rejects(reconcile(publisherConfig), /BLOCKED remote_readback(?:\r?\n|$)/u);
+      compareReads(from, [{ path: firstReadPath, method: 'GET', accepted: false }]);
+    },
+    async rejectWrongBytes() {
+      const from = observed.length;
+      await assert.rejects(reconcile(), /BLOCKED remote_receipt_binding/u);
+      compareReads(from, expected);
+    },
+    async rejectQuarantinedReplay() {
+      const from = observed.length;
+      await assert.rejects(reconcile(), /BLOCKED publish_dispatch_binding/u);
+      compareReads(from, []);
+    },
   };
 }

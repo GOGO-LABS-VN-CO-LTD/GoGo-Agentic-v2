@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { sha256 } from '../../src/contracts/digests.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
-import { bootstrap, seedDeployment } from './pg-fixture.ts';
+import { bootstrap, fixtureDeployment } from './pg-fixture.ts';
 
 // Reserved, non-deliverable (RFC 2606 example.org; no MX for the subdomain). Cognee validates registration with
 // pydantic EmailStr / email-validator, which refuses special-use names such as `.invalid` or `.test` outright.
@@ -256,8 +256,15 @@ export async function bootstrapF05Postgres(stack: F05Stack, timeoutMs = 60_000):
     }
     await pause(1_000);
   }
+  // bootstrap() migrates and seeds the deployment row itself (probe 5: a second seedDeployment hit 23505).
+  // A fresh compose volume holds no v2 roles yet; any other state is refused rather than re-seeded.
+  const { rows } = await withConnection(admin, client => client.query(
+    "SELECT count(*)::int AS roles FROM pg_roles WHERE rolname = 'v2_owner'"));
+  assert.equal(rows[0]?.roles, 0, 'f05: compose PostgreSQL must be fresh');
   await bootstrap(admin);
-  await seedDeployment(admin);
+  const deployment = await withConnection(admin, client => client.query(
+    'SELECT environment_id FROM v2.deployment'));
+  assert.deepEqual(deployment.rows, [{ environment_id: fixtureDeployment.environmentId }]);
   return admin;
 }
 

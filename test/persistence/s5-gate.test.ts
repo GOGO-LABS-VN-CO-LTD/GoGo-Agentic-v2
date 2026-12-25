@@ -57,6 +57,7 @@ const PINNED_GATE_CALLS: Readonly<Record<string, Readonly<Partial<Record<typeof 
   'persistence/effects.ts': { 'ingressRequest(': 3, 'authorizeIn(': 3, 'checkIn(': 5 },
   'persistence/policy.ts': { 'adminRequest(': 5, 'authorizeIn(': 4, 'checkIn(': 1 },
   'persistence/run-checkpoint.ts': { 'ingressRequest(': 1, 'checkIn(': 1 },
+  'persistence/telegram-planning-start.ts': { 'ingressRequest(': 1, 'authorizeIn(': 1 },
   'persistence/trace-readback.ts': { 'ingressRequest(': 1, '.authorize(': 1 },
   // #354 exercises the command-bound receipt and the stale-route rollback in PostgreSQL C.
   // #355 rechecks goal.read for queued cards; telegram-host covers the allow and revoked grant.

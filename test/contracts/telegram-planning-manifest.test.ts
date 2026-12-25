@@ -73,6 +73,20 @@ void test('#574 TGP-P1b the planning manifest catalog resolves and the route sta
     (draft: TelegramPlanningClaims) => { draft.repositories[0]!.baseRef = 'develop'; },
     (draft: TelegramPlanningClaims) => { draft.repositories[0]!.repository = 'GOGO-LABS-VN-CO-LTD/other'; },
   ]) assert.throws(() => verifyTelegramPlanningManifest(edit(change), verifying), { message: 'planning_manifest_route_scope' });
+  // tgp1b-storage.md §2.1: snapshot files are unique, exact files inside both the repository ceilings and the route.
+  for (const change of [
+    (draft: TelegramPlanningClaims) => { draft.repositories[0]!.snapshotPaths = ['src/index.ts', 'src/index.ts']; },
+    (draft: TelegramPlanningClaims) => { draft.repositories[0]!.snapshotPaths = ['docs/readme.md']; },
+    (draft: TelegramPlanningClaims) => { draft.repositories[0]!.allowedPaths = ['src', 'test', 'docs'];
+      draft.repositories[0]!.snapshotPaths = ['docs/readme.md']; },
+  ]) assert.throws(() => verifyTelegramPlanningManifest(edit(change), verifying), { message: 'planning_manifest_snapshot_paths' });
+  for (const snapshotPaths of [[], ['src/'], ['src/../x']]) {
+    assert.throws(() => verifyTelegramPlanningManifest(edit(draft => { draft.repositories[0]!.snapshotPaths = snapshotPaths; }), verifying),
+      { message: 'planning_manifest_invalid' });
+  }
+  assert.throws(() => verifyTelegramPlanningManifest(edit(draft => {
+    delete (draft.repositories[0] as Partial<TelegramPlanningClaims['repositories'][number]>).snapshotPaths; }), verifying),
+  { message: 'planning_manifest_invalid' });
   // A ceiling with a `.` or `..` segment never parses.
   for (const ceiling of ['src/../secrets', '.', 'src//x']) {
     assert.throws(() => verifyTelegramPlanningManifest(edit(draft => { draft.repositories[0]!.allowedPaths = [ceiling]; }), verifying),

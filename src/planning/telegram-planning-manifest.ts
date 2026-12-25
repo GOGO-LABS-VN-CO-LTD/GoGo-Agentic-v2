@@ -31,6 +31,9 @@ const Repository = z.strictObject({
   repository: TelegramIntakeRouteSchema.shape.repository, baseRef: TelegramIntakeRouteSchema.shape.baseRef,
   allowedPaths: z.array(ceiling).min(1).max(32), riskFloor: RiskSchema,
   commandIds: ids.min(1), checkIds: ids.min(1), actionIds: ids,
+  // tgp1b-storage.md §2.1: the exact files (not directories) the snapshot reader may read at the resolved base commit
+  // for a claimed planning turn. The Owner signs this read scope; it lies inside the route and manifest path ceilings.
+  snapshotPaths: z.array(ceiling).min(1).max(32),
 });
 
 // A registered read-only launcher manifest, pinned by exact id, version, registered digest and destination.
@@ -105,7 +108,7 @@ export const planningLauncherSlots = { synthesis: 'openrouter', challenger: 'cla
 
 export const telegramPlanningManifestCodes = ['planning_manifest_subjects', 'planning_manifest_invalid', 'planning_manifest_signature', 'planning_manifest_binding',
   'planning_manifest_expired', 'planning_manifest_models', 'planning_manifest_catalog', 'planning_manifest_route_scope',
-  'planning_manifest_launchers'] as const;
+  'planning_manifest_launchers', 'planning_manifest_snapshot_paths'] as const;
 export type TelegramPlanningManifestCode = (typeof telegramPlanningManifestCodes)[number];
 const refuse = (code: TelegramPlanningManifestCode): never => { throw new Error(code); };
 
@@ -170,7 +173,13 @@ export function requireTelegramPlanningClaims(claims: TelegramPlanningClaims, bi
   const repo = repos.length === 1 ? repos[0] : undefined;
   if (!repo || repo.baseRef !== binding.route.baseRef
       || !binding.route.allowedPaths.every(requested => repo.allowedPaths.some(top => within(top, requested)))) {
-    refuse('planning_manifest_route_scope');
+    return refuse('planning_manifest_route_scope');
+  }
+  // Snapshot files: unique, each inside its repository's ceilings, and for the bound route also inside the route's paths.
+  if (!claims.repositories.every(item => unique(item.snapshotPaths)
+      && item.snapshotPaths.every(path => item.allowedPaths.some(top => within(top, path))))
+      || !repo.snapshotPaths.every(path => binding.route.allowedPaths.some(top => within(top, path)))) {
+    refuse('planning_manifest_snapshot_paths');
   }
   // Each pinned launcher is the registered read-only launcher of its slot for the signed budget window.
   for (const [slot, destination] of Object.entries(planningLauncherSlots) as [keyof typeof planningLauncherSlots, ReasoningProvider][]) {

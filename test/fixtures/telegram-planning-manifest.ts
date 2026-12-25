@@ -49,7 +49,7 @@ export function planningTestClaims(input: { environmentId: string; scope: Produc
     worker: input.worker ?? planningWorker,
     repositories: [{ repositoryId: 'sandbox', installationId: 'installation-1', repository: input.route.repository,
       baseRef: input.route.baseRef, allowedPaths: ['src', 'test'], riskFloor: 'medium',
-      commandIds: ['unit'], checkIds: ['unit-green'], actionIds: [] }],
+      commandIds: ['unit'], checkIds: ['unit-green'], actionIds: [], snapshotPaths: ['src/index.ts', 'test/index.test.ts'] }],
     catalog: {
       commands: [{ commandId: 'unit', argv: ['npm', 'test'] }],
       checks: [{ checkId: 'unit-green', commandId: 'unit', requiredCommands: ['unit'], owner, environmentId: input.environmentId,

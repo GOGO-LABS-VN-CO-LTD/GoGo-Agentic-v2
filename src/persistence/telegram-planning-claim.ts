@@ -110,10 +110,13 @@ const Live = z.union([z.literal('live'), z.enum(planningLiveCodes)]);
 
 export type PlanningClaimRef = { attemptId: string; planId: string; grantId: string; grantSetDigest: string };
 
-export async function requireTelegramPlanningLive(sql: Sql, binding: PlanningClaimsBinding, claim: PlanningClaimRef) {
+export async function requireTelegramPlanningLive(sql: Sql, binding: PlanningClaimsBinding, claim: PlanningClaimRef, goal?: GoalPath) {
   for (const key of telegramPlanningFenceKeys(binding)) {
     await sql.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [key]);
   }
+  // Storage commit 1: a claimed turn's prepare/start/dispatch takes the Goal head next, in the claim's lock order (route
+  // keys -> Goal head -> attempt), so no control commits between the fence read and the write.
+  if (goal) await lockGoal(sql, GoalPathSchema.parse(goal), 'metadata');
   // The definer matches the attempt, its plan, its publish grant and its grant-set digest together: the receipt the turn
   // carries must name exactly them.
   const { rows } = await sql.query('SELECT v2.telegram_planning_live($1, $2, $3, $4) AS live',
@@ -134,8 +137,8 @@ export class TelegramPlanningAttempts {
       async sql => { await requireTelegramPlanningLive(sql, this.binding(), claim); return true; }, signal);
   }
 
-  fence(sql: Sql, claim: PlanningClaimRef): Promise<void> {
-    return requireTelegramPlanningLive(sql, this.binding(), claim);
+  fence(sql: Sql, claim: PlanningClaimRef, goal?: GoalPath): Promise<void> {
+    return requireTelegramPlanningLive(sql, this.binding(), claim, goal);
   }
 
   // One grant of the attempt's set by (attempt, binding), read on the caller's transaction when given: never looked up

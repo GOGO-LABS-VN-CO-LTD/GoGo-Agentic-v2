@@ -87,13 +87,14 @@ BEGIN
   RETURN NEW;
 END $$;
 ALTER FUNCTION v2.refuse_route_window_owner() OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.refuse_route_window_owner() FROM PUBLIC;
 CREATE TRIGGER refuse_route_window_owner BEFORE INSERT ON v2.budget_window_bindings
   FOR EACH ROW EXECUTE FUNCTION v2.refuse_route_window_owner();
 CREATE TRIGGER refuse_route_window_owner BEFORE INSERT ON v2.pilot_window_owners
   FOR EACH ROW EXECUTE FUNCTION v2.refuse_route_window_owner();
 
 -- 2. The model's reservation ceiling, as src/reasoning/routes.ts `reasoningApiReserveMicros` prices the pinned planner
--- (test/persistence/telegram-planning-budget.test.ts pins the two equal). The CLI critic books a call at 0 micros.
+-- (test/persistence/telegram-planning-turns.test.ts pins the two equal). The CLI critic books a call at 0 micros.
 CREATE FUNCTION v2.telegram_planning_reserve_micros(invocation jsonb) RETURNS integer
 LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT CASE
@@ -102,6 +103,8 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, v2, pg_temp AS $$
     WHEN invocation->>'route' = 'claude_cli' AND invocation#>>'{requested,provider}' = 'claude' THEN 0
   END
 $$;
+REVOKE ALL ON FUNCTION v2.telegram_planning_reserve_micros(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.telegram_planning_reserve_micros(jsonb) TO v2_policy;
 
 -- The reservation's writes, all as the definer owner under the selected scope.
 CREATE POLICY telegram_planning_window_debit ON v2.reasoning_windows FOR UPDATE TO v2_policy
@@ -129,6 +132,8 @@ CREATE FUNCTION v2.iso_instant(instant timestamptz) RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
   SELECT to_char(instant AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
 $$;
+REVOKE ALL ON FUNCTION v2.iso_instant(timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.iso_instant(timestamptz) TO v2_policy;
 
 -- Private: called only from the start below, after authorization and before the start row, in its transaction. Every
 -- value is derived from the prepared turn, the attempt's exact signed manifest, its route window and the price rule.
@@ -299,7 +304,10 @@ DECLARE
   saved v2.telegram_planning_receipts;
 BEGIN
   SELECT * INTO st FROM v2.telegram_planning_starts x WHERE (x.scope_id, x.turn_id) = (s, target_turn) FOR UPDATE;
-  IF NOT FOUND OR st.dispatch_state <> 'dispatched' OR st.reconciliation IS NOT NULL OR envelope !~ '^[0-9a-f]{64}$' THEN
+  -- Bound to the observation the worker sealed for this start: a receipt for any other envelope is refused, so a wrong
+  -- digest can never be stored first and wedge the settlement.
+  IF NOT FOUND OR st.dispatch_state <> 'dispatched' OR st.reconciliation IS NOT NULL OR st.observation IS NULL
+      OR st.observation->>'digest' IS DISTINCT FROM envelope THEN
     RETURN false;
   END IF;
   SELECT r.body INTO inv FROM v2.usage_reservations r WHERE (r.scope_id, r.invocation_id) = (s, st.invocation_id);
@@ -404,6 +412,8 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, v2, pg_temp AS $$
     'cost', jsonb_build_object('kind', 'unknown', 'reason', reason))
   FROM u
 $$;
+REVOKE ALL ON FUNCTION v2.claimed_unobserved_settlement(jsonb,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.claimed_unobserved_settlement(jsonb,text,text) TO v2_policy;
 
 CREATE FUNCTION v2.settle_claimed_turn(target_turn text, observed_digest text) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
@@ -471,5 +481,37 @@ $$;
 ALTER FUNCTION v2.claimed_turn_state(text) OWNER TO v2_policy;
 REVOKE ALL ON FUNCTION v2.claimed_turn_state(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION v2.claimed_turn_state(text) TO v2_app;
+
+-- 5. The facts a claimed turn is built from, read for the worker by a definer (PG-A 51829893623): the Goal's direct
+-- intake input carries no artifact document a worker grant could reach (`can_artifact` is false for it), so the worker
+-- session never sees that binding under RLS. Only the worker's own attempt (own_attempt: actor, principal, channel,
+-- role, environment) is read; the result is exactly what `prepare_telegram_planning_turn` later checks.
+CREATE FUNCTION v2.claimed_turn_facts(target_attempt text, target_plan text, target_grant text) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, v2, pg_temp AS $$
+DECLARE
+  s text := v2.selected_scope();
+  a v2.telegram_planning_attempts;
+  snap v2.telegram_planning_snapshots;
+  input record;
+  inputs integer;
+BEGIN
+  IF NOT v2.owned(s, 'command') THEN RETURN NULL; END IF;
+  a := v2.telegram_planning_own_attempt(target_attempt, target_plan, target_grant);
+  IF a.attempt_id IS NULL THEN RETURN NULL; END IF;
+  SELECT * INTO snap FROM v2.telegram_planning_snapshots x WHERE (x.scope_id, x.attempt_id) = (s, target_attempt);
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT count(*) INTO inputs FROM v2.goal_evidence_bindings b WHERE (b.scope_id, b.goal_id, b.artifact_scope_id, b.brain_id) = (s, a.goal_id, s, 'telegram-intake')
+    AND b.origin->>'kind' = 'input';
+  IF inputs <> 1 THEN RETURN NULL; END IF;
+  SELECT b.brain_id, b.evidence_id, b.revision, b.digest INTO input FROM v2.goal_evidence_bindings b
+    WHERE (b.scope_id, b.goal_id, b.artifact_scope_id, b.brain_id) = (s, a.goal_id, s, 'telegram-intake') AND b.origin->>'kind' = 'input';
+  RETURN jsonb_build_object('goalId', a.goal_id, 'lineage', a.create_lineage::text, 'sequence', a.create_sequence::bigint,
+    'token', a.create_token::text, 'repositoryId', snap.repository_id, 'commitId', snap.commit_id, 'files', snap.files,
+    'input', jsonb_build_object('brain', input.brain_id, 'evidenceId', input.evidence_id, 'revision', input.revision::bigint,
+      'digest', input.digest));
+END $$;
+ALTER FUNCTION v2.claimed_turn_facts(text,text,text) OWNER TO v2_policy;
+REVOKE ALL ON FUNCTION v2.claimed_turn_facts(text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION v2.claimed_turn_facts(text,text,text) TO v2_app;
 
 REVOKE CREATE ON SCHEMA v2 FROM v2_policy;

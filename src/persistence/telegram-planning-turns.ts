@@ -110,6 +110,9 @@ export type ClaimedPrepareOutcome = { kind: 'prepared'; turnId: string; turnDige
   | { kind: 'parked'; code: (typeof claimedPrepareCodes)[number] };
 
 const reasonRequest = { purpose: 'reason', action: 'read', recoveryShared: true } as const;
+const StoredFacts = z.strictObject({ goalId: id, lineage: z.string(), sequence: z.number().int().positive(), token: z.string(),
+  repositoryId: z.string(), commitId: z.string(), files: z.array(z.strictObject({ path: z.string(), digest, evidence: ScopedEvidence })),
+  input: z.strictObject({ brain: id, evidenceId: id, revision: z.number().int().positive(), digest }) });
 
 // The route/binding/pin keys shared, in the claim's lock order, before any definer of the attempt reads them.
 async function shareFence(sql: Sql, binding: PlanningClaimsBinding) {
@@ -126,28 +129,21 @@ export class TelegramPlanningTurns {
   facts(claim: PlanningClaimRef, signal?: AbortSignal): Promise<ClaimedTurnFacts | undefined> {
     return this.broker.run(this.worker, reasonRequest, async sql => {
       await shareFence(sql, this.binding());
-      const attempt = (await sql.query(`SELECT goal_id, create_lineage::text AS lineage, create_sequence::bigint AS sequence,
-          create_token::text AS token FROM v2.telegram_planning_attempts
-        WHERE scope_id = v2.selected_scope() AND attempt_id = $1 AND plan_id = $2 AND grant_id = $3`,
-      [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId)])).rows[0];
-      if (!attempt) return undefined;
-      const snapshot = (await sql.query(`SELECT repository_id, commit_id, files FROM v2.telegram_planning_snapshots
-        WHERE scope_id = v2.selected_scope() AND attempt_id = $1`, [claim.attemptId])).rows[0];
-      if (!snapshot) return undefined;
-      const inputs = (await sql.query(`SELECT brain_id, evidence_id, revision::bigint AS revision, digest FROM v2.goal_evidence_bindings
-        WHERE scope_id = v2.selected_scope() AND goal_id = $1 AND brain_id = 'telegram-intake' AND origin->>'kind' = 'input'`,
-      [attempt.goal_id])).rows;
-      if (inputs.length !== 1) return undefined;
+      // One definer read (0117 `claimed_turn_facts`): the Goal's direct intake input is not reachable through the
+      // worker's artifact grants under RLS, so the attempt, its pin and that input are read for the worker's own attempt.
+      const raw: unknown = (await sql.query('SELECT v2.claimed_turn_facts($1,$2,$3) AS facts',
+        [id.parse(claim.attemptId), id.parse(claim.planId), id.parse(claim.grantId)])).rows[0]?.facts;
+      if (raw == null) return undefined;
+      const row = StoredFacts.parse(raw);
       const scope = this.worker.principal.scope;
-      const files = z.array(z.strictObject({ path: z.string(), digest, evidence: ScopedEvidence })).parse(snapshot.files);
       return ClaimedTurnFactsSchema.parse({
-        goalId: attempt.goal_id,
-        createCursor: { lineage: attempt.lineage, sequence: Number(attempt.sequence), token: attempt.token },
-        snapshot: { repositoryId: snapshot.repository_id, commit: snapshot.commit_id,
-          files: files.map(file => ({ path: file.path, digest: file.digest })) },
-        files,
-        input: { scope, brain: inputs[0]!.brain_id, ref: { evidenceId: inputs[0]!.evidence_id, revision: Number(inputs[0]!.revision),
-          digest: inputs[0]!.digest } },
+        goalId: row.goalId,
+        createCursor: { lineage: row.lineage, sequence: row.sequence, token: row.token },
+        snapshot: { repositoryId: row.repositoryId, commit: row.commitId,
+          files: row.files.map(file => ({ path: file.path, digest: file.digest })) },
+        files: row.files,
+        input: { scope, brain: row.input.brain, ref: { evidenceId: row.input.evidenceId, revision: row.input.revision,
+          digest: row.input.digest } },
       });
     }, signal);
   }

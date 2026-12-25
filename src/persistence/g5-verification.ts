@@ -1,6 +1,7 @@
-import { verify, type KeyObject } from 'node:crypto';
+import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalDigest } from '../contracts/digests.ts';
+import { SignedDelegatedVerificationSchema } from '../contracts/delegation-envelope.ts';
 import { id, sameGoal, sameScope, sameSubject, type GoalPath, type RunPath, type Subject } from '../contracts/scope.ts';
 import { assertControlGrant } from './commands.ts';
 import { g5OwnerSpkiDigest } from './g5-owner-key.ts';
@@ -34,6 +35,40 @@ export async function ingestPilotVerification(input: unknown, environmentId: str
   await sql.query('SELECT v2.record_g5_verification($1,$2,$3)', [claims, signature, g5OwnerSpkiDigest(key)]);
   return { path, verificationCheckId: check.verificationCheckId, exactRevision: check.exactRevision };
 }
+
+/**
+ * #246 B3: the delegated path. The independent verifier (the qa-verify pin of a v2 envelope) signs the check; this
+ * verifies the Ed25519 signature with the presented SPKI, then the isolated ingest login's entry
+ * (v2.record_delegated_verification, 0108) requires that SPKI to be the pin, the live verification leaf, its current
+ * claim, lease epoch, reservation and kill/revoke epochs, and the leaf's exact execution Run. The Owner-signed path
+ * above is unchanged; publication still waits for v2.g5_publish_verified at the exact SHA.
+ */
+export async function ingestDelegatedVerification(input: unknown, environmentId: string, goal: GoalPath, sql: Sql) {
+  const proof = SignedDelegatedVerificationSchema.parse(input);
+  const { claims } = proof;
+  const { check } = claims;
+  let key: KeyObject;
+  try {
+    key = createPublicKey({ key: Buffer.from(proof.spki, 'base64url'), format: 'der', type: 'spki' });
+  } catch {
+    throw new Error('verification_signature');
+  }
+  if (key.asymmetricKeyType !== 'ed25519' || !verify(null, Buffer.from(canonicalDigest(claims), 'ascii'), key,
+    Buffer.from(proof.signature, 'base64url'))) throw new Error('verification_signature');
+  const { grant } = check;
+  if (claims.environmentId !== environmentId || !sameGoal(check.path, goal) || !sameSubject(check.verifiedBy, grant.grantee)
+      || !sameScope(grant.granteeScope, goal.scope) || grant.kind !== 'direct' || grant.delegationAllowed
+      || grant.capability.action !== 'verify' || grant.capability.purpose !== 'verify'
+      || grant.capability.resource.kind !== 'task' || grant.capability.resource.resourceId !== check.path.taskId
+      || !sameScope(grant.capability.resource.scope, check.path.scope)) throw new Error('verification_binding');
+  const { rows } = await sql.query('SELECT v2.record_delegated_verification($1,$2) AS ack',
+    [claims, { spki: proof.spki, signature: proof.signature }]);
+  const ack = DelegatedAckSchema.parse(rows[0]?.ack);
+  if (canonicalDigest(ack.path) !== canonicalDigest(check.path) || ack.verificationCheckId !== check.verificationCheckId
+      || ack.exactRevision !== check.exactRevision) throw new Error('verification_binding');
+  return { path: check.path, verificationCheckId: check.verificationCheckId, exactRevision: check.exactRevision };
+}
+const DelegatedAckSchema = z.strictObject({ path: z.unknown(), verificationCheckId: id, exactRevision: id, keyDigest: z.string() });
 
 export async function g5PublishVerified(sql: Sql, path: RunPath, planDigest: string, head: string) {
   const { rows } = await sql.query('SELECT v2.g5_publish_verified($1,$2,$3,$4,$5,$6,$7) AS verified',

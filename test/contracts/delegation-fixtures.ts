@@ -1,4 +1,4 @@
-// Plain-data builders for DelegationEnvelopeV1 (#246 B1a). They import no delegation module, so a test that
+// Plain-data builders for DelegationEnvelopeV1 (#246 B1a) and V2 (#246 B3). They import no delegation module, so a test that
 // uses them fails on the missing schema or entry, not while loading the fixture.
 import { sign, type KeyObject } from 'node:crypto';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
@@ -35,6 +35,25 @@ export function delegationEnvelope(input: DelegationFixtureInput, overrides: Rec
       windowCap: 10_000_000, windowCalls: 40, maxConcurrentRuns: 1, windowMinutes: 120, builderTtlMinutes: 1440 },
     lifecycle: { renewal: 'equivalent-only', maxGenerations: 1, horizon: expiresAt, revokeAuthority: 'owner',
       killGateRef: 'recovery-gate', failClosed: true },
+    ...overrides,
+  };
+}
+
+// #246 B3: DelegationEnvelopeV2 adds the independent verifier role with its own `qa-verify` pin and the verification
+// TTL. The builder, issuer and target fields stay those of v1; every role names the purpose its pin signs for.
+export type DelegationV2FixtureInput = DelegationFixtureInput & { verifier: DelegationSubject; verifierKeyDigest?: string };
+export function delegationEnvelopeV2(input: DelegationV2FixtureInput, overrides: Record<string, unknown> = {}) {
+  const v1 = delegationEnvelope(input);
+  return {
+    ...v1, version: 2,
+    roles: [
+      { ...v1.roles[0]!, purpose: 'build' },
+      { ...v1.roles[1]!, operations: ['issue:builder-usage', 'issue:verification'], purpose: 'delegation-issue' },
+      { role: 'verifier', subject: input.verifier, operations: ['verification:record'],
+        keyDigest: input.verifierKeyDigest ?? hex('verifier'), custodyRef: 'mini/verifier', location: 'mini',
+        serviceIdentity: 'g5-qa-verifier', purpose: 'qa-verify' },
+    ],
+    limits: { ...v1.limits, verifierTtlMinutes: 30 },
     ...overrides,
   };
 }

@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import { canonicalDigest } from '../../src/contracts/digests.ts';
 import { g5OwnerSpkiDigest } from '../../src/persistence/g5-owner-key.ts';
-import { delegationEnvelope, ownerSigned, revokeDelegation } from './delegation-fixtures.ts';
+import { delegationEnvelope, delegationEnvelopeV2, ownerSigned, revokeDelegation } from './delegation-fixtures.ts';
 
 // Loaded per test: before B1a each case fails on the missing schema, not on a file-level import crash.
 const contract = () => import('../../src/contracts/delegation-envelope.ts');
@@ -257,4 +257,97 @@ void test('#246 leaf TTL clamps to the claim, the prep window, the envelope and 
   assert.equal(clampLeafExpiry({ ...bounds, claimExpiresAt: at(0) }), null);
   assert.equal(clampLeafExpiry({ ...bounds, windowEndsAt: at(-minute) }), null);
   assert.throws(() => clampLeafExpiry({ ...bounds, builderTtlMinutes: 1441 }));
+});
+
+// #246 B3: envelope v2 and the delegated verification leaf (tgfull-design §2 rows 60/65, §4 P4).
+const verifierSubject = { actorId: 'g5-qa-verifier', principalId: 'g5-qa-verifier' };
+const claimsV2 = (overrides: Record<string, unknown> = {}) => delegationEnvelopeV2({ ...input, verifier: verifierSubject }, overrides);
+type EnvelopeV2 = ReturnType<typeof claimsV2>;
+const editV2 = (change: (envelope: EnvelopeV2) => void) => {
+  const envelope = structuredClone(claimsV2());
+  change(envelope);
+  return envelope;
+};
+
+void test('#246/B3 envelope v2 adds the qa-verify verifier pin; v1 stays builder-only and unchanged', async () => {
+  const { DelegationEnvelopeSchema, DelegationEnvelopeV2Schema, SignedDelegationEnvelopeAnySchema, delegationEnvelopeDigest } = await contract();
+  const parsed = DelegationEnvelopeV2Schema.parse(claimsV2());
+  assert.equal(delegationEnvelopeDigest(parsed), canonicalDigest(claimsV2()));
+  assert.equal(parsed.limits.verifierTtlMinutes, 30);
+  assert.deepEqual(parsed.roles.map(role => [role.role, role.purpose, role.operations.join()]), [
+    ['builder', 'build', 'metering:append'], ['issuer', 'delegation-issue', 'issue:builder-usage,issue:verification'],
+    ['verifier', 'qa-verify', 'verification:record']]);
+  // Neither version parses as the other, and the v1 digest is the B1a digest.
+  assert.equal(DelegationEnvelopeSchema.safeParse(claimsV2()).success, false);
+  assert.equal(DelegationEnvelopeV2Schema.safeParse(claims()).success, false);
+  assert.equal(delegationEnvelopeDigest(DelegationEnvelopeSchema.parse(claims())), canonicalDigest(claims()));
+  for (const value of [claims(), claimsV2()]) {
+    assert.equal(SignedDelegationEnvelopeAnySchema.parse(ownerSigned(value, owner.privateKey)).claims.version, value.version);
+  }
+});
+
+void test('#246/B3 envelope v2 rejects a verifier that is the builder or issuer, reuses a pin or custody, or pins another purpose', async () => {
+  const { DelegationEnvelopeV2Schema } = await contract();
+  assert.equal(DelegationEnvelopeV2Schema.safeParse(claimsV2()).success, true);
+  const rejected: Record<string, unknown> = {
+    verifierIsBuilder: editV2(envelope => { envelope.roles[2]!.subject = input.builder; }),
+    verifierIsIssuer: editV2(envelope => { envelope.roles[2]!.subject = input.issuer; }),
+    verifierBuilderPin: editV2(envelope => { envelope.roles[2]!.keyDigest = envelope.roles[0]!.keyDigest; }),
+    verifierIssuerPin: editV2(envelope => { envelope.roles[2]!.keyDigest = envelope.roles[1]!.keyDigest; }),
+    verifierOwnerPin: editV2(envelope => { envelope.roles[2]!.keyDigest = input.ownerKeyDigest; }),
+    verifierSharedCustody: editV2(envelope => { envelope.roles[2]!.custodyRef = envelope.roles[0]!.custodyRef; }),
+    verifierAttestPurpose: editV2(envelope => { envelope.roles[2]!.purpose = 'attempt-attest'; }),
+    builderQaPurpose: editV2(envelope => { envelope.roles[0]!.purpose = 'qa-verify'; }),
+    verifierIssues: editV2(envelope => { envelope.roles[2]!.operations = ['issue:verification', 'verification:record']; }),
+    issuerWithoutVerification: editV2(envelope => { envelope.roles[1]!.operations = ['issue:builder-usage']; }),
+    missingVerifier: editV2(envelope => { envelope.roles.splice(2, 1); }),
+    verifierOffHost: editV2(envelope => { envelope.roles[2]!.location = 'macbook'; }),
+    verifierTtlOver30: editV2(envelope => { envelope.limits.verifierTtlMinutes = 31; }),
+    verifierTtlMissing: editV2(envelope => { Reflect.deleteProperty(envelope.limits, 'verifierTtlMinutes'); }),
+    v1Action: editV2(envelope => { Object.assign(envelope, { action: 'revoke-delegation' }); }),
+  };
+  for (const [name, value] of Object.entries(rejected)) {
+    assert.equal(DelegationEnvelopeV2Schema.safeParse(value).success, false, name);
+  }
+});
+
+void test('#246/B3 verification leaf TTL is at most 30 minutes and never past the prep window, claim or envelope', async () => {
+  const { clampVerificationExpiry } = await contract();
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const bounds = { now: at(0), envelopeExpiresAt: at(7 * 24 * 60 * minute), horizon: at(7 * 24 * 60 * minute),
+    windowEndsAt: at(120 * minute), claimExpiresAt: at(100 * minute), verifierTtlMinutes: 30 };
+  assert.equal(clampVerificationExpiry(bounds), at(30 * minute));
+  assert.equal(clampVerificationExpiry({ ...bounds, verifierTtlMinutes: 10 }), at(10 * minute));
+  assert.equal(clampVerificationExpiry({ ...bounds, windowEndsAt: at(12 * minute) }), at(12 * minute));
+  assert.equal(clampVerificationExpiry({ ...bounds, claimExpiresAt: at(8 * minute) }), at(8 * minute));
+  assert.equal(clampVerificationExpiry({ ...bounds, envelopeExpiresAt: at(5 * minute) }), at(5 * minute));
+  assert.equal(clampVerificationExpiry({ ...bounds, horizon: at(3 * minute) }), at(3 * minute));
+  assert.equal(clampVerificationExpiry({ ...bounds, windowEndsAt: at(-minute) }), null);
+  assert.equal(clampVerificationExpiry({ ...bounds, claimExpiresAt: at(0) }), null);
+  assert.throws(() => clampVerificationExpiry({ ...bounds, verifierTtlMinutes: 31 }));
+  assert.throws(() => clampVerificationExpiry({ ...bounds, claimExpiresAt: null as unknown as string }));
+});
+
+void test('#246/B3 delegated verification claims carry their own action and verify only against the verifier pin', async () => {
+  const { DelegatedVerificationSchema, delegatedVerificationProof, verifyDelegatedVerification } = await contract();
+  const verifierKey = generateKeyPairSync('ed25519');
+  const issuerKey = generateKeyPairSync('ed25519');
+  const pin = createHash('sha256').update(verifierKey.publicKey.export({ format: 'der', type: 'spki' })).digest('hex');
+  const path = { scope, goalId: 'g', planId: 'p', taskId: 't', executionRunId: 'exec-1' };
+  const leafGrant = { version: 1, kind: 'direct', grantId: 'dlg-' + 'a'.repeat(64), revision: 1, revokeEpoch: 0,
+    policyVersion: 'g5-macmini-pilot', grantor: input.issuer, grantee: verifierSubject, granteeScope: scope,
+    issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + 30 * minute).toISOString(), delegationAllowed: false,
+    capability: { version: 1, capabilityId: 'g5-delegated-' + 'b'.repeat(64), action: 'verify', purpose: 'verify',
+      exportAllowed: false, resource: { kind: 'task', scope, resourceId: 't' } } };
+  const claimsValue = { action: 'record-delegated-verification', environmentId: 'pilot', check: { path, verificationCheckId: 'check-diff',
+    exactRevision: 'c'.repeat(40), result: 'pass', verifiedBy: verifierSubject, grant: leafGrant,
+    evidence: { evidenceId: 'diff', revision: 1, digest: 'd'.repeat(64) } } };
+  const proof = delegatedVerificationProof(DelegatedVerificationSchema.parse(claimsValue), verifierKey);
+  assert.equal(verifyDelegatedVerification(proof, pin), true);
+  assert.equal(verifyDelegatedVerification(delegatedVerificationProof(DelegatedVerificationSchema.parse(claimsValue), issuerKey), pin), false);
+  assert.equal(verifyDelegatedVerification({ ...proof, claims: { ...proof.claims, check: { ...proof.claims.check,
+    exactRevision: 'e'.repeat(40) } } }, pin), false);
+  // The Owner-signed action is not a delegated verification, and a failed check is not recorded.
+  assert.equal(DelegatedVerificationSchema.safeParse({ ...claimsValue, action: 'record-verification' }).success, false);
+  assert.equal(DelegatedVerificationSchema.safeParse({ ...claimsValue, check: { ...claimsValue.check, result: 'fail' } }).success, false);
 });

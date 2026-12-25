@@ -9,7 +9,7 @@ import { DeploymentTransitionClaimsSchema, deploymentTransitionBytes, TelegramTr
 import { PreplanGoalCloseClaimsSchema, preplanGoalCloseBytes } from '../src/contracts/preplan-goal-close.ts';
 import { PilotOwnerRecoveryClaims, pilotOwnerRecoveryBytes } from '../src/contracts/pilot-owner-recovery.ts';
 import { canonicalDigest } from '../src/contracts/digests.ts';
-import { DelegationEnvelopeSchema, DelegationRevokeSchema, delegationSigningBytes, delegationLimitsV1 }
+import { DelegationEnvelopeSchema, DelegationEnvelopeV2Schema, DelegationRevokeSchema, delegationSigningBytes, delegationLimitsV1 }
   from '../src/contracts/delegation-envelope.ts';
 import { RenewRunAuthorizationSchema, runRenewalBytes } from '../src/contracts/run-renewal.ts';
 import { G5AttemptReviewSchema, verifyG5WorkerSignature, workerProofMaxTtlMs } from '../src/entry/g5-attempt-contracts.ts';
@@ -92,8 +92,8 @@ async function signAttempt(privatePath: string, publicPath: string, inputPath: s
 async function main(args: string[]) {
   const [command, privatePath, verificationPath, inputPath, outputPath] = args;
   if (args.length !== 5 || !command || !privatePath || !verificationPath || !inputPath || !outputPath
-    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'release-stopped-claim', 'close-unadmitted-goal', 'reissue-caller-grants', 'route-change', 'enroll-delegation', 'revoke-delegation'].includes(command)) {
-    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|release-stopped-claim|close-unadmitted-goal|reissue-caller-grants|route-change|enroll-delegation|revoke-delegation> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
+    || !['proof', 'inventory', 'approval', 'run', 'attempt', 'renew', 'verification', 'grant', 'transition-deployment', 'close-preplan-goal', 'release-stopped-claim', 'close-unadmitted-goal', 'reissue-caller-grants', 'route-change', 'enroll-delegation', 'enroll-delegation-v2', 'revoke-delegation'].includes(command)) {
+    process.stderr.write('Usage: g5-owner-sign <proof|inventory|approval|run|attempt|renew|verification|grant|transition-deployment|close-preplan-goal|release-stopped-claim|close-unadmitted-goal|reissue-caller-grants|route-change|enroll-delegation|enroll-delegation-v2|revoke-delegation> PRIVATE_KEY PUBLIC_KEY_OR_PIN INPUT OUTPUT\n');
     process.exitCode = 1;
     return;
   }
@@ -155,11 +155,13 @@ async function main(args: string[]) {
     await publish(outputPath, JSON.stringify({ claims, signature: signature.toString('base64url') }) + '\n');
     return;
   }
-  if (command === 'enroll-delegation' || command === 'revoke-delegation') {
-    // #246: the Owner signs the envelope (or its revoke) only with the key the envelope itself pins.
+  if (command === 'enroll-delegation' || command === 'enroll-delegation-v2' || command === 'revoke-delegation') {
+    // #246: the Owner signs the envelope (or its revoke) only with the key the envelope itself pins. B3: the v2 verb
+    // signs only a v2 envelope (with the qa-verify verifier); a revoke names the active digest of either version.
     const draft: unknown = JSON.parse(input.toString('utf8'));
     const now = Date.now();
-    const claims = command === 'enroll-delegation' ? DelegationEnvelopeSchema.parse(draft) : DelegationRevokeSchema.parse(draft);
+    const claims = command === 'enroll-delegation' ? DelegationEnvelopeSchema.parse(draft)
+      : command === 'enroll-delegation-v2' ? DelegationEnvelopeV2Schema.parse(draft) : DelegationRevokeSchema.parse(draft);
     if (publicKey.asymmetricKeyType !== 'ed25519' || Date.parse(claims.expiresAt) <= now) throw new Error('signing_claims_or_key');
     if (claims.action === 'enroll-delegation' && claims.ownerKeyDigest !== g5OwnerSpkiDigest(publicKey)) {
       throw new Error('signing_claims_or_key');

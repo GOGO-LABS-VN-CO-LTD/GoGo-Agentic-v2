@@ -5,6 +5,7 @@ import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
 import type { DenialAuthority, DeploymentPolicy } from '../persistence/postgres.ts';
 import type { createProductionReasoning } from '../reasoning/root.ts';
+import type { ReasoningWorkerBrain } from './reasoning-worker-brain.ts';
 
 type ReasoningConfig = Parameters<typeof createProductionReasoning>[0];
 
@@ -16,6 +17,8 @@ export type ReasoningWorkerDeployment = {
   workerCredential: string;
   verifyWorker: CredentialVerifier<string>;
   assignments: BrainAssignments;
+  // #576: the real G8 binding (broker and ingress client pins, route pins, inventory pin). Checked at startup.
+  brain: ReasoningWorkerBrain;
   grant: IngressPolicy['grant'];
   goalArtifacts: GoalArtifactIntake;
   commands?: CommandAuthority;

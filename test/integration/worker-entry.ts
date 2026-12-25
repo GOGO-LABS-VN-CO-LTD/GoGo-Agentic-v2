@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomBytes, randomInt } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
@@ -45,6 +45,7 @@ import { gogo, grant, hash, owner, worker } from '../contracts/fixtures.ts';
 import { effectGrantRef, fixtureDeployment, provision, storeGrant } from './pg-fixture.ts';
 import { closeWindow, openWindow, reasoningFixture, seedReasoningScope } from './reasoning-fixture.ts';
 import { handoffRecipients, recipientA, verifyHandoffRestart } from './handoff-bind.ts';
+import { readBrainMaterial, writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
 import { fields, namespace } from './temporal-fixture.ts';
 import type { TemporalTopology } from './temporal-topology.ts';
 
@@ -105,7 +106,7 @@ type Cases = Record<string, {
 }>;
 
 type FixtureConfig = {
-  directory: string; key: string; grants: Record<string, GrantRef>; cases: Cases;
+  directory: string; brainDirectory: string; key: string; grants: Record<string, GrantRef>; cases: Cases;
   handoff?: HandoffMode; br07?: Br07Markers;
 };
 
@@ -227,6 +228,9 @@ export function integrationDeployment(): ReasoningWorkerDeployment {
   });
   return {
     ...control,
+    // #576: a valid G8 binding for both processes. The `direct` turns of these cases finish before any route is
+    // resolved, so the broker and ingress sockets are never dialled.
+    brain: readBrainMaterial(config.brainDirectory),
     assignments: (path, participant) => Promise.resolve(Object.hasOwn(decisions, path.goalId)
       && participant.kind === 'builder' && participant.role === 'investigator' ? worker : undefined),
     reasoning: {
@@ -291,7 +295,19 @@ function child(t: TestContext, file: string, env: NodeJS.ProcessEnv) {
 async function writePreloads(directory: string) {
   const normal = join(directory, 'deployment.mjs');
   const incomplete = join(directory, 'incomplete-deployment.mjs');
+  // #576 F-02: resolve the entry's inventory-pin module to the test reader, in this child only.
+  const hooks = join(directory, 'inventory-pin-hooks.mjs');
+  const url = (path: string) => new URL(path, import.meta.url).href;
+  await writeFile(hooks, `const target = ${JSON.stringify(url('../../src/persistence/brain-inventory-pin.ts'))};
+const parent = ${JSON.stringify(url('../../src/entry/reasoning-worker-brain.ts'))};
+const replacement = ${JSON.stringify(url('./worker-entry-inventory-pin.ts'))};
+export async function resolve(specifier, context, next) {
+  const result = await next(specifier, context);
+  return result.url === target && context.parentURL === parent ? { ...result, url: replacement, shortCircuit: true } : result;
+}
+`);
   const preload = `import ${JSON.stringify(import.meta.resolve('tsx'))};\n`
+    + `import { register } from 'node:module';\nregister(${JSON.stringify(pathToFileURL(hooks).href)});\n`
     + `const { integrationDeployment } = await import(${JSON.stringify(import.meta.url)});\n`
     + `const { configureReasoningWorker } = await import(${JSON.stringify(new URL('../../src/entry/reasoning-worker-config.ts', import.meta.url).href)});\n`;
   await writeFile(normal, preload + 'configureReasoningWorker(integrationDeployment());\n');
@@ -301,6 +317,8 @@ switch (process.env.V2_REASONING_IDENTITY) {
   case 'entry-missing-slots': delete deployment.reasoning.slots; break;
   case 'entry-missing-intake': delete deployment.goalArtifacts; break;
   case 'entry-missing-recovery': delete deployment.reasoning.artifactAccess.recovery; break;
+  case 'entry-missing-brain': delete deployment.brain; break;
+  case 'entry-missing-credential': delete deployment.brain.broker; break;
 }
 configureReasoningWorker(deployment);
 `);
@@ -312,7 +330,8 @@ function nodeOptions(file: string) {
 }
 
 const startupDenials = {
-  'entry-expired': 'closed_ports_window_expired',
+  'entry-missing-brain': 'reasoning_worker_brain_config_required',
+  'entry-missing-credential': 'brain_credential_binding_required',
   'entry-missing-port': 'brain_port_required:assignments',
   'entry-missing-intake': 'goal_artifact_intake_required',
   'entry-missing-recovery': 'goal_artifact_recovery_required',
@@ -322,9 +341,7 @@ const startupDenialIdentities = Object.keys(startupDenials) as Array<keyof typeo
 
 async function startupDenial(t: TestContext, env: NodeJS.ProcessEnv, identity: keyof typeof startupDenials,
   preloads: Awaited<ReturnType<typeof writePreloads>>) {
-  const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: identity, ...(identity === 'entry-expired'
-    ? { V2_PILOT_C1_NOT_AFTER: '2026-01-01' }
-    : { NODE_OPTIONS: nodeOptions(preloads.incomplete) }) });
+  const worker = child(t, entry, { ...env, V2_REASONING_IDENTITY: identity, NODE_OPTIONS: nodeOptions(preloads.incomplete) });
   assert.deepEqual(await worker.closed, { code: 1, signal: null });
   assert.ok(worker.stderr().includes('Error: ' + startupDenials[identity]), worker.stderr());
 }
@@ -333,11 +350,25 @@ export async function workerEntryStartupCase(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'v2-worker-entry-startup-'));
   t.after(() => rm(directory, { force: true, recursive: true }));
   const file = join(directory, 'config.json');
-  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {} };
+  const config: FixtureConfig = { directory, brainDirectory: await brainMaterial(directory), key: randomBytes(32).toString('hex'),
+    grants: {}, cases: {} };
   await writeFile(file, JSON.stringify(config), { mode: 0o600 });
   const preloads = await writePreloads(directory);
-  const env = { ...process.env, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/startup', V2_PILOT_C1_NOT_AFTER: '2026-12-31', WORKER_ENTRY_CONFIG: file };
+  const env = { ...process.env, FIXTURE_PROVISION_DB: 'postgresql://localhost:1/startup', WORKER_ENTRY_CONFIG: file };
   for (const identity of startupDenialIdentities) await startupDenial(t, env, identity, preloads);
+  // A complete G8 binding passes every Brain check, including the inventory pin, and the entry stops at the next
+  // input: the Temporal environment it reads only after them. No pool or Temporal connection was opened by the entry.
+  const valid: NodeJS.ProcessEnv = { ...env, V2_REASONING_IDENTITY: 'entry-valid-brain', NODE_OPTIONS: nodeOptions(preloads.normal) };
+  for (const name of ['V2_TEMPORAL_NAMESPACE', 'V2_TEMPORAL_ADDRESS', 'V2_REASONING_BUILD_ID', 'V2_REASONING_APP_DB']) delete valid[name];
+  const worker = child(t, entry, valid);
+  assert.deepEqual(await worker.closed, { code: 1, signal: null });
+  assert.ok(worker.stderr().includes('Error: reasoning_worker_config_required:V2_TEMPORAL_NAMESPACE'), worker.stderr());
+}
+
+async function brainMaterial(directory: string) {
+  const brain = join(directory, 'brain');
+  await mkdir(brain, { mode: 0o700 });
+  return writeBrainMaterial(brain, environmentId);
 }
 
 async function waitFor<T>(t: TestContext, label: string, read: () => Promise<T | null>): Promise<T> {
@@ -371,7 +402,8 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
     await Promise.all(cleanup.map(worker => worker.stop()));
     await rm(directory, { force: true, recursive: true });
   });
-  const config: FixtureConfig = { directory, key: randomBytes(32).toString('hex'), grants: {}, cases: {}, ...(handoff && { handoff }),
+  const config: FixtureConfig = { directory, brainDirectory: await brainMaterial(directory), key: randomBytes(32).toString('hex'),
+    grants: {}, cases: {}, ...(handoff && { handoff }),
     ...(br07 && { br07: br07Markers }) };
   const key = Buffer.from(config.key, 'hex');
   const denials = journal(directory, key);
@@ -382,7 +414,7 @@ export async function workerEntryCase(t: TestContext, topology: TemporalTopology
   const client = new Client({ connection: endpoint.connection, namespace });
   const queues = workflowQueues(environmentId, scope);
   const env = {
-    ...process.env, V2_PILOT_C1_NOT_AFTER: '2026-12-31',
+    ...process.env,
     V2_TEMPORAL_ADDRESS: endpoint.address, V2_TEMPORAL_NAMESPACE: namespace,
     FIXTURE_PROVISION_DB: topology.provision, V2_REASONING_APP_DB: topology.app, V2_REASONING_BUILD_ID: 'entry-test', WORKER_ENTRY_CONFIG: files.config,
   };

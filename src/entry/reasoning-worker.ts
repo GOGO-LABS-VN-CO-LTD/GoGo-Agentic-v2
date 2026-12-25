@@ -1,7 +1,10 @@
 import { NativeConnection } from '@temporalio/worker';
+import { createCogneeBrainRoutes } from '../brain/adapters/cognee.ts';
 import { createBrainAuthority } from '../brain/authority.ts';
-import { providerNotBound } from '../brain/closed-ports.ts';
+import { createBrainBrokerClient } from '../brain/broker-ipc-client.ts';
 import { createBrainExecutions, createWorkerCredentialIssuer, reasoningSegmentOrder } from '../brain/executions.ts';
+import { createBrainIngressClient } from '../brain/ingress-ipc-client.ts';
+import { createBrainCredentialProvider } from '../brain/issuance.ts';
 import { id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import { PostgresBrainSnapshots } from '../persistence/brain-snapshots.ts';
 import { Commands } from '../persistence/commands.ts';
@@ -10,6 +13,7 @@ import { postgresPool } from '../persistence/postgres.ts';
 import { createProductionReasoning } from '../reasoning/root.ts';
 import { GoalOrder } from '../temporal/store.ts';
 import { createGoalWorker, runGoalWorkers } from '../temporal/worker.ts';
+import { verifiedBrainConfig } from './reasoning-worker-brain.ts';
 import { reasoningWorkerDeployment } from './reasoning-worker-config.ts';
 
 function required(name: string): string {
@@ -19,9 +23,6 @@ function required(name: string): string {
 }
 
 async function run() {
-  const notAfter = process.env.V2_PILOT_C1_NOT_AFTER;
-  if (notAfter && notAfter > '2026-12-31') throw new Error('closed_ports_window_expired');
-  const closed = providerNotBound({ id: 'C1-OD5', notAfter });
   const deployment = reasoningWorkerDeployment();
   const { effectGrant, artifactAccess, ...reasoning } = deployment.reasoning;
   const { assignments, grant, verifyWorker } = deployment;
@@ -41,6 +42,18 @@ async function run() {
   const recovery = artifactAccess.recovery;
   if (typeof recovery?.origin !== 'function' || typeof recovery.pool?.connect !== 'function') {
     throw new Error('goal_artifact_recovery_required');
+  }
+  // #576: the real G8 binding. Every input is checked here, before any pool, environment read or Temporal poll.
+  const brain = await verifiedBrainConfig(deployment.brain, deployment.policy.environmentId);
+  const brainCredentials = createBrainCredentialProvider(createBrainBrokerClient(brain.broker));
+  let brainRoutes: ReturnType<typeof createCogneeBrainRoutes>;
+  try {
+    // The factory parses every pin with its strict probe schema; a malformed pin throws here.
+    brainRoutes = createCogneeBrainRoutes({ pins: brain.routes.pins as Parameters<typeof createCogneeBrainRoutes>[0]['pins'],
+      imageDigest: brain.routes.imageDigest,
+      audience: brain.routes.audience, ingress: createBrainIngressClient(brain.ingress) });
+  } catch {
+    throw new Error('brain_route_pin_invalid');
   }
   const scope = ProductSchema.parse(deployment.scope);
   const namespace = required('V2_TEMPORAL_NAMESPACE');
@@ -65,9 +78,9 @@ async function run() {
         executions: createBrainExecutions({ principals, credentials, assignments,
           workerContext: callerScope => sameScope(context.principal.scope, callerScope) ? context : undefined,
           order: reasoningSegmentOrder(broker, context) }),
-        policy: createBrainAuthority({ ...policy, registrations: closed.registrations }),
+        policy: createBrainAuthority({ ...policy, inventoryDigest: brain.inventoryDigest }),
         snapshots: new PostgresBrainSnapshots(broker, context),
-        routes: closed.routes, credentials: closed.credentials,
+        routes: brainRoutes, credentials: brainCredentials,
       },
     });
     const connection = await NativeConnection.connect({ address });

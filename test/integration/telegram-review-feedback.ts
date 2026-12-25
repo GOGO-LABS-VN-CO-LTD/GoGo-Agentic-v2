@@ -115,6 +115,7 @@ export async function telegramReviewFeedbackCase(t: TestContext, mode: FeedbackC
     let nextAck = 0;
     const transport: TelegramBotTransport = async request => {
       if (request.method === 'getUpdates') return { status: 200, body: { ok: true, result: updates } };
+      assert.equal(request.method, 'sendMessage');
       assert.deepEqual(request.body, { chat_id: route.chatId, message_thread_id: Number(route.topicId), text: 'feedback_recorded' });
       const sent = z.object({ update_id: z.number() }).parse(updates[nextAck++]);
       const committed = (await feedbackRows()).find(row => row.update_id === sent.update_id);

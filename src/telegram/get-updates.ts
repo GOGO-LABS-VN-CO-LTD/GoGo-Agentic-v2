@@ -12,6 +12,8 @@ export type TelegramInlineKeyboard = { inline_keyboard: Array<Array<{ text: stri
 export type TelegramBotTransport = (request: {
   method: 'getUpdates'; body: { offset: number; timeout: number; allowed_updates: ['message', 'callback_query'] };
 } | {
+  method: 'closeForumTopic'; body: { chat_id: string; message_thread_id: number };
+} | {
   method: 'sendMessage'; body: { chat_id: string; message_thread_id: number; text: string; reply_markup?: TelegramInlineKeyboard };
 }) => Promise<{ status: number; body: unknown }>;
 
@@ -32,7 +34,7 @@ const sentMessage = z.object({ ok: z.literal(true), result: z.object({ message_i
 
 // Telegram answered with an explicit client error, so it did not accept the message.
 export class TelegramSendRejected extends Error {
-  constructor() { super('telegram_reply_rejected'); }
+  constructor(readonly status: number) { super('telegram_reply_rejected'); }
 }
 
 export async function sendTopicMessage(transport: TelegramBotTransport, chatId: string, topicId: string, text: string,
@@ -40,7 +42,7 @@ export async function sendTopicMessage(transport: TelegramBotTransport, chatId: 
   const response = await transport({ method: 'sendMessage', body: {
     chat_id: chatId, message_thread_id: Number(topicId), text, ...(replyMarkup && { reply_markup: replyMarkup }) } });
   if (response.status >= 400 && response.status < 500
-      && rejectedReply.safeParse(response.body).data?.error_code === response.status) throw new TelegramSendRejected();
+      && rejectedReply.safeParse(response.body).data?.error_code === response.status) throw new TelegramSendRejected(response.status);
   const parsed = sentMessage.safeParse(response.body);
   if (response.status !== 200 || !parsed.success) throw new Error('telegram_reply_unconfirmed');
   return parsed.data.result.message_id;
@@ -48,4 +50,21 @@ export async function sendTopicMessage(transport: TelegramBotTransport, chatId: 
 
 export function sendTopicReply(transport: TelegramBotTransport, chatId: string, topicId: string, text: string) {
   return sendTopicMessage(transport, chatId, topicId, text);
+}
+
+export async function closeForumTopic(transport: TelegramBotTransport, chatId: string, topicId: string) {
+  const response = await transport({ method: 'closeForumTopic', body: { chat_id: chatId, message_thread_id: Number(topicId) } });
+  if (response.status === 200 && z.object({ ok: z.literal(true), result: z.literal(true) }).safeParse(response.body).success) {
+    return 'closed';
+  }
+  const error = rejectedReply.safeParse(response.body).data;
+  if (error?.error_code === response.status) {
+    if (response.status === 403) return 'forbidden';
+    if (response.status === 400) {
+      if (/^(?:Bad Request: )?(?:TOPIC_NOT_MODIFIED|TOPIC_CLOSED|topic is (?:already )?closed)$/iu.test(error.description)) return 'already_closed';
+      if (/CHAT_ADMIN_REQUIRED|not enough rights|administrator rights/iu.test(error.description)) return 'insufficient_rights';
+      return 'bad_request';
+    }
+  }
+  return 'unconfirmed';
 }

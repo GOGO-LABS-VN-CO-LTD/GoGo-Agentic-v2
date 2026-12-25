@@ -14,21 +14,25 @@ import { createBrainNativeAuthEndpoint } from '../../src/brain/broker-native-aut
 import { createBrainIngress } from '../../src/brain/ingress.ts';
 import type { DispatchClock } from '../../src/brain/ingress.ts';
 import { createPreparedBrainForward } from '../../src/brain/prepared-brain-forward.ts';
+import type { PreparedBrainForward } from '../../src/brain/ingress.ts';
 import { listenBrainReceiver } from '../../src/brain/receiver.ts';
 import { createReceiverAuthority } from '../../src/brain/receiver-authority.ts';
+import type { ReceiverAuthority } from '../../src/brain/receiver-authority.ts';
 import { cogneeSearchResponse, openSealedSearch } from '../../src/brain/adapters/cognee.ts';
 import { searchBodyBytes } from '../../src/brain/receiver-wire.ts';
+import type { ReceiverFrame } from '../../src/brain/receiver-wire.ts';
 import { sha256 } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { FileDenialJournal } from '../../src/persistence/journal.ts';
+import { PrincipalBroker, RegistryRecovery } from '../../src/persistence/policy.ts';
 import { postgresPool, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
-import { commissionD2, d2Broker, d2Dispatch, d2Issuance, d2Readers, d2Registry, command, provisionD2Logins, reasonGrant,
-  registration, route, signD2Inventory } from './brain-d2-fixture.ts';
+import { brainId, callerScopeId, commissionD2, companyScopeId, d2Broker, d2Dispatch, d2Issuance, d2Readers, d2Registry, command,
+  environmentId, provisionD2Logins, reasonGrant, registration, route, signD2Inventory } from './brain-d2-fixture.ts';
 import type { D2FixtureDb, D2Search } from './brain-d2-fixture.ts';
 import type { F05Registration, F05Stack, NativeSeed } from './brain-f05-stack.ts';
-import { provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
+import { fixtureDeployment, provision, resolveFixtureIdentity, seedFixtureIdentity, storeGrant } from './pg-fixture.ts';
 import { seedTenants, tenantContexts } from './tenant-seed-fixture.ts';
 
 const generation = 1;
@@ -57,8 +61,9 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   await mkdir(directory + '/witness', { mode: 0o700 });
   const journal = new FileDenialJournal(directory + '/ledger', directory + '/witness/head.json', randomBytes(32));
   await journal.initialize();
-  // postgresPool caps a process at 16 connections: admin 1 + these 13 + the reserved claim 1 = 15, like PG-A's D1 path
-  // (which borrows admin for the receiver) with one-connection writers, since no cell here holds a writer lock.
+  // postgresPool caps a process at 16 connections: admin 1 + these 12 + the reserved claim 1 = 14, like PG-A's D1 path
+  // (which borrows admin for the receiver) with one-connection writers, since no cell here holds a writer lock. The
+  // barrier holder (brain-f05-barrier.ts) is the 15th; a second, independent receiver for the replica cell the 16th.
   const pools: ConnectionPool[] = [];
   const open = (user: string, max = 2) => { const pool = fixtureLogin(stack, user, max); pools.push(pool); return pool; };
   t.after(() => Promise.all(pools.map(pool => pool.end())));
@@ -119,42 +124,85 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   };
 
   // Receiver (real authority on the receiver login) and the ingress -> receiver hop on a host-local fixture PKI.
+  // Receivers can be closed (crash) and started again on the same ledger; the ingress always dials the current one.
   const pki = brokerFixtureCertificates(directory);
   const authority = createReceiverAuthority({ pool: open('brain_receiver', 1), denials: journal, inventoryDigest: inventory });
-  const receiver = await listenBrainReceiver({ authority, issuer: { issuer: stack.issuer, kid: stack.kid,
-    privateKey: createPrivateKey(stack.admissionKey) }, pin: {
-    ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
-    backend: { ca: stack.gateCa, caFingerprint: stack.gateCaFingerprint, endpointId, origin: stack.frontOrigin,
-      serverIdentity: stack.gateIdentity, audience: stack.audience },
-    backendClient: stack.receivers[0],
-  } });
-  t.after(() => receiver.close());
+  const receivers = new Set<Awaited<ReturnType<typeof listenBrainReceiver>>>();
+  t.after(() => Promise.all([...receivers].map(running => running.close().catch(() => undefined))));
+  async function startReceiver(options: { authority?: ReceiverAuthority; backendClient?: { cert: Buffer; key: Buffer } } = {}) {
+    const running = await listenBrainReceiver({ authority: options.authority ?? authority, issuer: { issuer: stack.issuer,
+      kid: stack.kid, privateKey: createPrivateKey(stack.admissionKey) }, pin: {
+      ...pki.trust, ...pki.broker, host: '127.0.0.1', port: 0, ingressPeers: ['urn:gogo:worker'],
+      backend: { ca: stack.gateCa, caFingerprint: stack.gateCaFingerprint, endpointId, origin: stack.frontOrigin,
+        serverIdentity: stack.gateIdentity, audience: stack.audience },
+      backendClient: options.backendClient ?? stack.receivers[0],
+    } });
+    receivers.add(running);
+    const port = (running.address() as AddressInfo).port;
+    return { port, close: async () => { receivers.delete(running); await running.close(); } };
+  }
+  let receiver = await startReceiver();
   const dispatchClock: DispatchClock = { domain: 'CLOCK_MONOTONIC', nowMs: () => performance.now() };
-  const prepare = createPreparedBrainForward({ ...pki.trust, ...pki.worker, receiverUri: 'urn:gogo:broker', host: '127.0.0.1',
-    port: (receiver.address() as AddressInfo).port, origins: [stack.frontOrigin], dispatchClock });
+  /** The worker-side prepared forward to one receiver port (the production sender, fixture PKI). */
+  const preparedTo = (port: number) => createPreparedBrainForward({ ...pki.trust, ...pki.worker, receiverUri: 'urn:gogo:broker',
+    host: '127.0.0.1', port, origins: [stack.frontOrigin], dispatchClock });
   const sends = { count: 0 };
+  // Oracle observation of the one frame the ingress hands off (a copy; the ingress wipes its own buffers), and an
+  // optional tee that delivers the same frame to a second receiver at the same moment (replica race).
+  let captured: ReceiverFrame | undefined;
+  let tee: ((frame: ReceiverFrame) => void) | undefined;
+  // Read through a function: the handoff closure sets it, so control-flow narrowing must not pin it to `undefined`.
+  const observedFrame = (): ReceiverFrame | undefined => captured;
+  const copyFrame = (frame: ReceiverFrame): ReceiverFrame => ({ ...frame, handle: Buffer.from(frame.handle), body: Buffer.from(frame.body) });
   const forward = createBrainIngress({ dispatchClock, dispatch: dispatchFor(db.brainIngress), claimPool: broker.brainClaim,
     denials: journal, inventoryDigest: inventory, endpoints: [endpointPin],
-    prepare: async (origin, path, signal, sender) => { sends.count++; return prepare(origin, path, signal, sender); } });
+    prepare: async (origin, path, signal, sender) => {
+      sends.count++;
+      const inner: PreparedBrainForward = await preparedTo(receiver.port)(origin, path, signal, sender);
+      return { close: () => inner.close(), handoff(request, handoffSignal, expiresAt, clock) {
+        captured = copyFrame(request);
+        tee?.(copyFrame(request));
+        return inner.handoff(request, handoffSignal, expiresAt, clock);
+      } };
+    } });
 
-  /** One fresh invocation end to end: ticket, broker material, ingress dispatch. Returns the HTTP-level result. */
-  async function dispatchOnce(label: string, search: D2Search & { query: string }, expires?: Date) {
+  type Outcome = { kind: 'response'; status: number; bytes: Buffer } | { kind: 'error'; error: string };
+  /**
+   * One fresh invocation end to end: ticket, broker material, ingress dispatch. The outcome is what the caller sees
+   * (an HTTP status and bytes, or the failure kind); `frame` is the observed handoff (dispatch ID, handle, bytes).
+   */
+  async function dispatch(label: string, search: D2Search & { query: string }, expires?: Date) {
     const issuance = d2Issuance(t, db, d2, { route: pinned, reader, inventory, search: { ...search, origin: stack.frontOrigin },
       ...(expires ? { deadline: expires } : {}) });
     const raw = randomBytes(32);
     const phase = await issuance.acquire('f05-' + label, { raw, ...(expires ? { expires } : {}) });
     const material = await broker.brokerFor(db.brainBroker, login, seed.nativeId)(null, raw, phase.hash, t.signal);
     const request = issuance.requestForIngress(phase);
-    const response = await forward(peerA, request, material.handle, 'Bearer ' + material.jwt, t.signal);
-    const bytes = Buffer.from(await response.arrayBuffer());
+    captured = undefined;
+    let outcome: Outcome;
+    try {
+      const response = await forward(peerA, request, material.handle, 'Bearer ' + material.jwt, t.signal);
+      outcome = { kind: 'response', status: response.status, bytes: Buffer.from(await response.arrayBuffer()) };
+    } catch (error) {
+      outcome = { kind: 'error', error: error instanceof Error ? (('kind' in error ? String(error.kind) : '') || error.message) : 'error' };
+    }
     const mode = search.mode ?? 'CHUNKS';
     const sealedBody = searchBodyBytes({ datasetIds: [seed.datasetId], searchType: mode, queryText: search.query,
       topK: search.topK ?? 1 });
-    return { status: response.status, bytes, sealedBody, mode, deadline: request.deadline, jwt: material.jwt };
+    return { outcome, frame: observedFrame(), sealedBody, mode, deadline: request.deadline, jwt: material.jwt };
+  }
+
+  /** The control's shape: a released HTTP response is required (a caller-side failure fails the cell). */
+  async function dispatchOnce(label: string, search: D2Search & { query: string }, expires?: Date) {
+    const result = await dispatch(label, search, expires);
+    if (result.outcome.kind !== 'response') assert.fail(`${label}: caller failure ${result.outcome.error}`);
+    const { status, bytes } = result.outcome;
+    return { status, bytes, sealedBody: result.sealedBody, mode: result.mode, deadline: result.deadline, jwt: result.jwt,
+      frame: result.frame };
   }
 
   /** The adapter's own sealed-result check plus hit mapping onto the one registered chunk (the U side at the adapter). */
-  function openResult(result: Awaited<ReturnType<typeof dispatchOnce>>) {
+  function openResult(result: Readonly<{ bytes: Buffer; sealedBody: Buffer; mode: 'CHUNKS' | 'CHUNKS_LEXICAL'; deadline: number }>) {
     const opened = openSealedSearch(result.bytes, { body: result.sealedBody, mode: result.mode, deadline: result.deadline,
       maxResponseBytes: 1_048_576 });
     if (typeof opened === 'string') return { kind: opened } as const;
@@ -168,16 +216,52 @@ export async function startF05Chain(t: TestContext, stack: F05Stack, admin: Conn
   /** R/A/E straight from the ledger tables (superuser read; RLS bypassed for the oracle only). */
   async function ledger() {
     const { rows } = await withConnection(admin, sql => sql.query(`SELECT r.dispatch_id, r.deadline, r.token_expires_at,
-      s.outcome AS spend, s.witnessed_upper, e.outcome AS execution, e.executed_upper, e.result_digest
+      s.outcome AS spend, s.witnessed_upper, s.spent_at, e.outcome AS execution, e.executed_upper, e.result_digest
       FROM v2.brain_receiver_reservations r
       LEFT JOIN v2.brain_admission_spends s USING (reservation_id)
       LEFT JOIN v2.brain_execution_receipts e USING (reservation_id) ORDER BY r.reserved_at`));
     return rows as {
       dispatch_id: string; deadline: Date; token_expires_at: Date; spend: string | null; witnessed_upper: Date | null;
-      execution: string | null; executed_upper: Date | null; result_digest: string | null;
+      spent_at: Date | null; execution: string | null; executed_upper: Date | null; result_digest: string | null;
     }[];
   }
 
-  return { db, journal, pinned, reader, inventory, authority, receiver, forward, dispatchOnce, openResult, ledger, logins,
-    sends, registered };
+  /** Whole-ledger totals: every R, A (spend row, any outcome) and E receipt row, whatever dispatch it belongs to. */
+  async function totals() {
+    const { rows } = await withConnection(admin, sql => sql.query(`SELECT
+      (SELECT count(*)::int FROM v2.brain_receiver_reservations) AS reservations,
+      (SELECT count(*)::int FROM v2.brain_admission_spends) AS spends,
+      (SELECT count(*)::int FROM v2.brain_execution_receipts) AS receipts`));
+    return rows[0] as { reservations: number; spends: number; receipts: number };
+  }
+
+  /**
+   * A real revoke of this reader's D1 credential through Recovery.apply (journaled denial; advances the head every
+   * R proved, so a spend after it fails the gate lock). Ends the reader: only the last cells of the suite use it.
+   */
+  const registry = new RegistryRecovery(new PrincipalBroker(db.app, journal, fixtureDeployment,
+    () => Promise.reject(new Error('fixture context already verified'))), signed.recovery(), db.route, db.credential);
+  async function revokeReaderCredential(label: string) {
+    const receipt = command(label, { reason: 'grant_revoked' });
+    const denial = await registry.revokeCredential(db.owner, { scope: db.owner.principal.scope, environmentId, callerScopeId,
+      brainScopeId: companyScopeId, brainId, idempotencyKey: receipt.commandId, eventId: receipt.eventId,
+      correlationId: receipt.correlationId, reason: 'grant_revoked', generation, principalId: reader.subject.principalId,
+      actorId: reader.subject.actorId, expectedEpoch: 0,
+      grant: { grantId: reader.ref.grantId, revision: reader.ref.revision, revokeEpoch: reader.ref.revokeEpoch } });
+    assert.equal(denial.kind, 'revoke_brain_principal_credential');
+    return Date.now();
+  }
+
+  return { db, journal, pinned, reader, inventory, authority, forward, dispatch, dispatchOnce, openResult, ledger, totals,
+    logins, sends, registered, revokeReaderCredential,
+    receiver: () => receiver,
+    /** The frame of the dispatch in flight (set at handoff, before R), for barrier cells that need its dispatch ID. */
+    lastFrame: observedFrame,
+    /** Closes the current receiver (a crash from the ingress's view) and starts a fresh one on the same ledger. */
+    async restartReceiver() {
+      await receiver.close();
+      receiver = await startReceiver();
+      return receiver;
+    },
+    startReceiver, preparedTo, copyFrame, setTee(next: ((frame: ReceiverFrame) => void) | undefined) { tee = next; } };
 }

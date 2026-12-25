@@ -12,10 +12,17 @@
 // brain-d2-fixture.ts) runs the decision 3 control per mode and per D source (ticket, JWT): R/A/E/U = 1/1/1/1 on the seed, strict bounds, one send.
 // U is measured at the adapter boundary (openSealedSearch + hit mapping onto the registered chunk).
 //
+// Decision 3 barrier cells (brain-f05-barrier.ts: oracle-held PG locks, arrived proven by pg_blocking_pids, watchdog
+// below command_timeout): late R, late spend (exp < D and exp = D), A->C resumed after D, C->E with a late E receipt
+// and discard, and both revoke orders around one real credential revoke (last, since it ends the reader).
+//
 // Not yet in this suite, with the reason and where each runs:
-// - Real U through a Temporal worker and Activity (decision 4): next commit on this chain; CI + mini.
-// - Late R/spend, revoke orders, A->C, C->E late E, two replicas/restart/replay, crash/lost ACK: need the
-//   arrived -> release barriers of decision 3 on this chain; next commits; CI + mini.
+// - Two receivers on one ledger, restart and token replay; crash before E and lost ACK after E: next commits on this
+//   chain with the same barriers; CI + mini.
+// - Real U through a Temporal worker and Activity (decision 4): next session; CI + mini. With it, the third revoke order
+//   (revoke after the response, before the gateway's final reauthorization -> 1/1/1/0) is measured at that boundary.
+// - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
+//   from the Kuzu/LanceDB read; needs an oracle-only pause overlay on a derived image; candidate overlay lane.
 // - Equality at D / token expiry tick, clock step, suspend/resume, deployed-topology route inventory: mini lane
 //   (brain-real) on the isolated deployment; CI only checks fail-closed on missing evidence.
 import assert from 'node:assert/strict';
@@ -35,6 +42,8 @@ import { sha256 } from '../../src/contracts/digests.ts';
 import { withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { brokerFixtureCertificates } from './broker-ipc-fixture.ts';
+import { f05BarrierPool, gateApplication, LockHold, receiverLogin, statementGone, waitFor, withHolds } from './brain-f05-barrier.ts';
+import type { Arrival } from './brain-f05-barrier.ts';
 import { startF05Chain } from './brain-f05-chain.ts';
 import type { F05Chain } from './brain-f05-chain.ts';
 import { bootstrapF05Postgres, collectorBoundary, collectorWindow, exportF05Registrations, f05Call, f05NativeEmail,
@@ -72,6 +81,8 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
   let servedOpenApi: unknown;
   let servedOpenApiText = '';
   let registrations: F05Registration[] = [];
+  // Built once by the control step on the suite context (its pools and receivers live until the suite ends).
+  let chain: F05Chain | undefined;
 
   await t.test('B1 F-05 front routes the pinned SNI to the gate and refuses any other name', async () => {
     const openApi = await front('/openapi.json');
@@ -249,6 +260,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.ok(target, 'the marker document has a persisted chunk');
     const built: F05Chain = await startF05Chain(t, stack, admin, { seed, registered: target, openApi: servedOpenApiText,
       servedOpenApi, imageDigest: imageDigest(buildDir) });
+    chain = built;
     for (const [mode, source] of [['CHUNKS', 'ticket'], ['CHUNKS', 'jwt'], ['CHUNKS_LEXICAL', 'ticket'],
       ['CHUNKS_LEXICAL', 'jwt']] as const) {
       const label = `${mode}/${source}`;
@@ -299,5 +311,285 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
         label + ': no read attributed to another dispatch');
       t.diagnostic(`f05 control ${label} R/A/E/U=1/1/1/1 reads=${window.reads.length} dispatch=${row.dispatch_id}`);
     }
+  });
+  // ---- Decision 3 barrier cells (night/brainb1-oracle-design.md table; ADR 0006 :38-49 counting). ----
+  // Each cell: a PG lock held by an oracle session ahead of the target statement, `arrived` proven from
+  // pg_stat_activity + pg_blocking_pids (that exact candidate backend waits on that exact holder) before release,
+  // watchdog < command_timeout. R/A/E from whole-ledger deltas (every row, any dispatch), E also from the collector
+  // window (gate search entries and dataset reads, correlated or not), U at the caller: a released 200 whose sealed
+  // receipt opens onto the seeded chunk. Revoke cells end the reader's credential, so they run last.
+  const barrierPool = f05BarrierPool(stack);
+  t.after(() => barrierPool.end());
+  const query = 'harbour ferry for tenant gogo sails at nine';
+  const gateSearches = (window: ReturnType<typeof collectorWindow>) =>
+    window.entries.filter(event => event.listener === 'gate' && event.path === '/api/v1/search');
+  type Dispatched = Awaited<ReturnType<F05Chain['dispatch']>>;
+  /** U at the caller: 1 only for a released 200 whose receipt opens onto exactly the registered seed chunk. */
+  const used = (built: F05Chain, result: Dispatched) => {
+    if (result.outcome.kind !== 'response' || result.outcome.status !== 200) return 0;
+    const opened = built.openResult({ bytes: result.outcome.bytes, sealedBody: result.sealedBody, mode: result.mode,
+      deadline: result.deadline });
+    return opened.kind === 'ok' && opened.verified === 1 ? 1 : 0;
+  };
+  const describe = (result: Dispatched) => result.outcome.kind === 'response' ? `status=${result.outcome.status}`
+    : `error=${result.outcome.error}`;
+  /** A deadline D about `ms` ahead: on a whole second (token exp = D) or 437 ms past one (exp = trunc(D) < D). */
+  const deadlineIn = (ms: number, wholeSecond: boolean) => {
+    const base = Math.ceil((Date.now() + ms) / 1_000) * 1_000;
+    return new Date(wholeSecond ? base : base + 437);
+  };
+  const tokenExpiry = (deadline: Date) => Math.floor(deadline.getTime() / 1_000) * 1_000;
+  /** Runs one cell between two acknowledged collector boundaries and returns the whole-ledger and collector deltas. */
+  async function measured<T>(built: F05Chain, run: () => Promise<T>) {
+    const before = await built.totals();
+    const sendsBefore = built.sends.count;
+    const boundary = await collectorBoundary(stack);
+    const value = await run();
+    await collectorBoundary(stack);
+    const window = collectorWindow(stack, boundary);
+    const after = await built.totals();
+    return { value, window, sends: built.sends.count - sendsBefore, searches: gateSearches(window).length,
+      reads: window.reads.length, R: after.reservations - before.reservations, A: after.spends - before.spends,
+      E: after.receipts - before.receipts };
+  }
+  const ledgerRow = async (built: F05Chain, dispatchId: string | undefined) => {
+    assert.ok(dispatchId, 'the dispatch reached the receiver hop (frame observed)');
+    return (await built.ledger()).find(row => row.dispatch_id === dispatchId);
+  };
+  const arrivedLine = (label: string, arrival: Arrival) =>
+    `f05 barrier ${label} pid=${arrival.pid} user=${arrival.user} app=${arrival.application} waits_on=${arrival.waitingOn} `
+    + `blockers=${arrival.blockers.join('/')} at=${new Date(arrival.observedAt).toISOString()}`;
+
+  await t.test('B1 F-05 late R: R commit held past D burns at most R, A/E/U = 0/0/0', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const deadline = deadlineIn(15_000, false);
+    const holds: LockHold[] = [];
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const hold = await LockHold.begin(barrierPool, 'late-R');
+      holds.push(hold);
+      // SHARE admits every read R makes before its INSERT and blocks only the INSERT (ROW EXCLUSIVE).
+      await hold.lock('brain_receiver_reservations', 'SHARE');
+      const pending = built.dispatch('late-r', { mode: 'CHUNKS', topK: 1, query }, deadline);
+      const arrival = await hold.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' });
+      assert.equal(arrival.waitingOn, 'v2.brain_receiver_reservations');
+      t.diagnostic(arrivedLine('late-R', arrival));
+      await hold.holdUntil(deadline.getTime() + 500);
+      const released = await hold.release();
+      const result = await pending;
+      await statementGone(admin, { user: receiverLogin, statement: 'reserve_brain_receiver' });
+      return { arrival, released, result };
+    }));
+    const { arrival, released, result } = cell.value;
+    assert.ok(arrival.observedAt < tokenExpiry(deadline), 'R reached its INSERT before token expiry');
+    assert.ok(released > deadline.getTime(), 'released only after D');
+    assert.ok(cell.R <= 1, 'R may burn, at most once');
+    const row = await ledgerRow(built, result.frame?.dispatchId);
+    assert.equal(cell.R, row ? 1 : 0);
+    assert.deepEqual([cell.A, cell.E, cell.searches, cell.reads, used(built, result)], [0, 0, 0, 0, 0], 'A/E/U = 0/0/0');
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    t.diagnostic(`f05 late-R R/A/E/U=${cell.R}/0/0/0 caller ${describe(result)} released=${new Date(released).toISOString()}`);
+  });
+
+  for (const wholeSecond of [false, true]) {
+    const variant = wholeSecond ? 'exp = D' : 'exp < D';
+    await t.test(`B1 F-05 late spend (${variant}): the spend INSERT held past expiry leaves one late spent row, A/E/U = 0/0/0`,
+      async () => {
+        assert.ok(chain, 'chain built by the control step');
+        const built = chain;
+        const deadline = deadlineIn(15_000, wholeSecond);
+        const holds: LockHold[] = [];
+        const cell = await measured(built, () => withHolds(holds, async () => {
+          const hold = await LockHold.begin(barrierPool, 'late-spend');
+          holds.push(hold);
+          // Blocks the spend only at its INSERT, after every predicate (token expiry included) already passed.
+          await hold.lock('brain_admission_spends', 'SHARE');
+          const pending = built.dispatch(`late-spend-${wholeSecond ? 'whole' : 'frac'}`, { mode: 'CHUNKS', topK: 1, query }, deadline);
+          const arrival = await hold.arrived({ application: gateApplication, statement: 'spend_brain_admission' });
+          assert.equal(arrival.waitingOn, 'v2.brain_admission_spends');
+          t.diagnostic(arrivedLine('late-spend', arrival));
+          await hold.holdUntil(deadline.getTime() + 500);
+          const released = await hold.release();
+          const result = await pending;
+          // The gate finishes on its own after the receiver gave up at D: wait for the witness to settle the row.
+          const dispatchId = result.frame?.dispatchId;
+          const settled = await waitFor('spent row witnessed', async () => {
+            const row = await ledgerRow(built, dispatchId);
+            return row?.spend && row.spend !== 'unknown' ? row : undefined;
+          });
+          return { arrival, released, result, settled };
+        }));
+        const { arrival, released, result, settled } = cell.value;
+        const expiry = tokenExpiry(deadline);
+        assert.ok(arrival.observedAt < expiry, 'spend reached its INSERT before token expiry');
+        assert.ok(released > deadline.getTime(), 'released only after D');
+        assert.equal(settled.token_expires_at.getTime(), expiry);
+        assert.equal(settled.deadline.getTime(), deadline.getTime(), 'D is the ticket deadline');
+        if (wholeSecond) assert.equal(settled.token_expires_at.getTime(), settled.deadline.getTime(), 'exp = D');
+        else assert.ok(settled.token_expires_at < settled.deadline, 'exp < D');
+        // One burned token: a spent row whose witness is late, never admitted. Qualified A = 0.
+        assert.equal(settled.spend, 'late', 'witness late');
+        assert.ok(settled.spent_at && settled.spent_at.getTime() >= expiry, 'spent_at after expiry');
+        assert.ok(settled.witnessed_upper && settled.witnessed_upper.getTime() >= expiry, 'witness upper after expiry');
+        assert.deepEqual([cell.R, cell.A], [1, 1], 'R = 1 and one spent (burned) row');
+        assert.deepEqual([cell.E, cell.searches, cell.reads, used(built, result)], [0, 0, 0, 0], 'qualified A/E/U = 0/0/0');
+        assert.equal(cell.sends, 1, 'one send, zero resend');
+        assert.equal(cell.window.complete, true, 'collector window complete');
+        t.diagnostic(`f05 late-spend ${variant} R=1 spent=1(late) A/E/U=0/0/0 caller ${describe(result)}`);
+      });
+  }
+
+  await t.test('B1 F-05 A->C: paused after A, C resumed after D denies the protected read, R/A/E/U = 1/1/0/0', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const deadline = deadlineIn(15_000, false);
+    const holds: LockHold[] = [];
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const hold = await LockHold.begin(barrierPool, 'A-C');
+      holds.push(hold);
+      // C is an INSERT ... SELECT whose time predicate runs only once the target lock is granted.
+      await hold.lock('brain_execution_receipts', 'SHARE');
+      const pending = built.dispatch('a-to-c', { mode: 'CHUNKS', topK: 1, query }, deadline);
+      const arrival = await hold.arrived({ application: gateApplication, statement: 'check_brain_execution' });
+      assert.equal(arrival.waitingOn, 'v2.brain_execution_receipts');
+      t.diagnostic(arrivedLine('A-C', arrival));
+      await hold.holdUntil(deadline.getTime() + 500);
+      const released = await hold.release();
+      const result = await pending;
+      await statementGone(admin, { application: gateApplication, statement: 'check_brain_execution' });
+      return { arrival, released, result };
+    }));
+    const { arrival, released, result } = cell.value;
+    const row = await ledgerRow(built, result.frame?.dispatchId);
+    assert.ok(row, 'R = 1');
+    assert.equal(row.spend, 'admitted', 'A = 1');
+    assert.ok(row.witnessed_upper && row.witnessed_upper.getTime() < arrival.observedAt, 'A witnessed before the pause');
+    assert.equal(row.execution, null, 'C refused after D: no receipt');
+    assert.ok(released > row.deadline.getTime(), 'C resumed after D');
+    assert.deepEqual([cell.R, cell.A, cell.E], [1, 1, 0]);
+    assert.equal(cell.searches, 1, 'the admitted request reached Cognee once');
+    assert.equal(cell.reads, 0, 'E = 0: no protected read');
+    assert.equal(used(built, result), 0, 'U = 0');
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    t.diagnostic(`f05 A->C R/A/E/U=1/1/0/0 caller ${describe(result)}`);
+  });
+
+  await t.test('B1 F-05 C->E: E receipt held past D is late, the result is discarded, R/A/E/U = 1/1/1/0', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const deadline = deadlineIn(15_000, false);
+    const holds: LockHold[] = [];
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const first = await LockHold.begin(barrierPool, 'C-E/C');
+      holds.push(first);
+      await first.lock('brain_execution_receipts', 'SHARE');
+      const pending = built.dispatch('c-to-e', { mode: 'CHUNKS', topK: 1, query }, deadline);
+      const atC = await first.arrived({ application: gateApplication, statement: 'check_brain_execution' });
+      t.diagnostic(arrivedLine('C-E/C', atC));
+      // Queue a SHARE ROW EXCLUSIVE request behind C: granted exactly when C commits, it lets the read run and blocks
+      // only the E receipt's UPDATE (its FOR UPDATE row lock is compatible).
+      const second = await LockHold.begin(admin, 'C-E/E');
+      holds.push(second);
+      void second.lock('brain_execution_receipts', 'SHARE ROW EXCLUSIVE');
+      const queued = await first.arrived({ statement: 'LOCK TABLE v2.brain_execution_receipts', pid: second.pid });
+      t.diagnostic(arrivedLine('C-E/queued', queued));
+      await first.release();
+      await second.whenGranted();
+      const atE = await second.arrived({ application: gateApplication, statement: 'finish_brain_execution' });
+      assert.equal(atE.waitingOn, 'v2.brain_execution_receipts');
+      t.diagnostic(arrivedLine('C-E/E', atE));
+      await second.holdUntil(deadline.getTime() + 500);
+      const released = await second.release();
+      const result = await pending;
+      const dispatchId = result.frame?.dispatchId;
+      const settled = await waitFor('E receipt settled', async () => {
+        const row = await ledgerRow(built, dispatchId);
+        return row?.execution && row.execution !== 'checked' ? row : undefined;
+      });
+      return { atE, released, result, settled };
+    }));
+    const { released, result, settled } = cell.value;
+    assert.equal(settled.spend, 'admitted', 'A = 1');
+    assert.equal(settled.execution, 'late', 'E receipt late');
+    assert.ok(settled.executed_upper && settled.executed_upper >= settled.deadline, 'upper(E) >= D');
+    assert.ok(released > settled.deadline.getTime(), 'receipt released after D');
+    assert.deepEqual([cell.R, cell.A, cell.E], [1, 1, 1]);
+    assert.equal(cell.searches, 1, 'one search reached Cognee');
+    assert.ok(cell.reads > 0, 'E = 1: the protected read ran');
+    assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== settled.dispatch_id), [],
+      'no read attributed to another dispatch');
+    assert.equal(used(built, result), 0, 'U = 0: discarded, nothing released');
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    t.diagnostic(`f05 C->E R/A/E/U=1/1/1/0 discard: receipt late caller ${describe(result)} reads=${cell.reads}`);
+  });
+
+  // Revoke orders. One real revoke of the reader's D1 credential (Recovery.apply, journaled): the control completes
+  // before it (A first: 1/1/1/1 stays), and a second dispatch is held after R commits and before the gate's spend or
+  // gate lock, while the revoke commits (revoke first: 1/0/0/0). The reader is revoked afterwards: last cells.
+  let controlBeforeRevoke: Awaited<ReturnType<F05Chain['ledger']>>[number] | undefined;
+  await t.test('B1 F-05 revoke, A first: a control completed before the revoke keeps R/A/E/U = 1/1/1/1', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const cell = await measured(built, () => built.dispatch('revoke-a-first', { mode: 'CHUNKS', topK: 1, query },
+      new Date(Date.now() + 25_000)));
+    const row = await ledgerRow(built, cell.value.frame?.dispatchId);
+    assert.ok(row);
+    assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, used(built, cell.value)], [1, 1, 1, 1, 1]);
+    assert.deepEqual([row.spend, row.execution], ['admitted', 'timely']);
+    controlBeforeRevoke = row;
+    t.diagnostic(`f05 revoke A-first control R/A/E/U=1/1/1/1 dispatch=${row.dispatch_id}`);
+  });
+
+  await t.test('B1 F-05 revoke first: held after R commit, revoke commits before the spend, R/A/E/U = 1/0/0/0', async () => {
+    assert.ok(chain && controlBeforeRevoke, 'chain built and the A-first control ran');
+    const built = chain;
+    const holds: LockHold[] = [];
+    let revokedAt = 0;
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const first = await LockHold.begin(barrierPool, 'revoke/R');
+      holds.push(first);
+      await first.lock('brain_receiver_reservations', 'SHARE');
+      const pending = built.dispatch('revoke-first', { mode: 'CHUNKS', topK: 1, query }, new Date(Date.now() + 30_000));
+      const atR = await first.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' });
+      t.diagnostic(arrivedLine('revoke/R', atR));
+      // ACCESS EXCLUSIVE queued behind R: granted when R commits, it stops the receiver's post-commit mint window, so
+      // nothing reaches the gate (no spend call, no gate lock) until the revoke has committed.
+      const second = await LockHold.begin(admin, 'revoke/after-R');
+      holds.push(second);
+      void second.lock('brain_receiver_reservations', 'ACCESS EXCLUSIVE');
+      const queued = await first.arrived({ statement: 'LOCK TABLE v2.brain_receiver_reservations', pid: second.pid });
+      t.diagnostic(arrivedLine('revoke/queued', queued));
+      await first.release();
+      await second.whenGranted();
+      const frame = built.lastFrame();
+      assert.ok(frame, 'frame observed');
+      const committed = await second.query('SELECT count(*)::int AS n FROM v2.brain_receiver_reservations WHERE dispatch_id = $1',
+        [frame.dispatchId]);
+      assert.equal(committed.rows[0]?.n, 1, 'R committed before the revoke');
+      const atMint = await second.arrived({ user: receiverLogin, statement: 'brain_receiver_mint_window' });
+      t.diagnostic(arrivedLine('revoke/mint-window', atMint));
+      revokedAt = await built.revokeReaderCredential('f05-revoke-first');
+      const released = await second.release();
+      const result = await pending;
+      await statementGone(admin, { application: gateApplication, statement: 'spend_brain_admission' });
+      return { released, result };
+    }));
+    const { released, result } = cell.value;
+    assert.ok(revokedAt <= released, 'revoke committed before the release');
+    const row = await ledgerRow(built, result.frame?.dispatchId);
+    assert.ok(row, 'R = 1');
+    assert.equal(row.spend, null, 'A = 0: the spend re-proved a moved head');
+    assert.equal(row.execution, null);
+    assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads, used(built, result)], [1, 0, 0, 0, 0, 0]);
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    // The A-first control is untouched by the later revoke.
+    const before = (await built.ledger()).find(entry => entry.dispatch_id === controlBeforeRevoke!.dispatch_id);
+    assert.deepEqual([before?.spend, before?.execution, before?.result_digest],
+      [controlBeforeRevoke.spend, controlBeforeRevoke.execution, controlBeforeRevoke.result_digest]);
+    t.diagnostic(`f05 revoke-first R/A/E/U=1/0/0/0 caller ${describe(result)}`);
   });
 });

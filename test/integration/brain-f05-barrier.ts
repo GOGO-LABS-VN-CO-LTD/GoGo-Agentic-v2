@@ -18,7 +18,7 @@ export const barrierArrivalMs = 12_000;
 export const barrierHoldCapMs = 22_000;
 
 export type LedgerTable = 'brain_receiver_reservations' | 'brain_admission_spends' | 'brain_execution_receipts';
-export type LockMode = 'SHARE' | 'SHARE ROW EXCLUSIVE' | 'ACCESS EXCLUSIVE';
+export type LockMode = 'SHARE' | 'SHARE ROW EXCLUSIVE' | 'EXCLUSIVE' | 'ACCESS EXCLUSIVE';
 
 /** One candidate backend observed waiting on a heavyweight lock, with the pids that block it. */
 export type Arrival = Readonly<{

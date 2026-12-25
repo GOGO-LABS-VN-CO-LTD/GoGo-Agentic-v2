@@ -13,8 +13,8 @@
 // U is measured at the adapter boundary (openSealedSearch + hit mapping onto the registered chunk).
 //
 // Decision 3 barrier cells (brain-f05-barrier.ts: oracle-held PG locks, arrived proven by pg_blocking_pids, watchdog
-// below command_timeout): late R, late spend (exp < D and exp = D), A->C resumed after D, C->E with a late E receipt
-// and discard, two receiver replicas on one ledger racing one frame, the spent token replayed directly at the gate,
+// below command_timeout): late R, late spend (exp < D and exp = D), A->C resumed after D, C->E with the E receipt sample held
+// past D and discard, two receiver replicas on one ledger racing one frame, the spent token replayed directly at the gate,
 // restart with the ledger intact and frame replays through receivers, and both revoke orders around one real
 // credential revoke (last, since it ends the reader).
 //
@@ -478,7 +478,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     t.diagnostic(`f05 A->C R/A/E/U=1/1/0/0 caller ${describe(result)}`);
   });
 
-  await t.test('B1 F-05 C->E: E receipt held past D is late, the result is discarded, R/A/E/U = 1/1/1/0', async () => {
+  await t.test('B1 F-05 C->E: E receipt sample held past D is late, the result is discarded, R/A/E/U = 1/1/1/0', async () => {
     assert.ok(chain, 'chain built by the control step');
     const built = chain;
     const deadline = deadlineIn(15_000, false);
@@ -490,11 +490,13 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       const pending = built.dispatch('c-to-e', { mode: 'CHUNKS', topK: 1, query }, deadline);
       const atC = await first.arrived({ application: gateApplication, statement: 'check_brain_execution' });
       t.diagnostic(arrivedLine('C-E/C', atC));
-      // Queue a SHARE ROW EXCLUSIVE request behind C: granted exactly when C commits, it lets the read run and blocks
-      // only the E receipt's UPDATE (its FOR UPDATE row lock is compatible).
+      // Queue an EXCLUSIVE request behind C: granted exactly when C commits, it lets the read run and blocks the E
+      // receipt at its first statement (SELECT ... FOR UPDATE OF e needs ROW SHARE), before finish_brain_execution
+      // samples upper(E) (0111:383-385). Probe 10 held only the later UPDATE (SHARE ROW EXCLUSIVE): the sample, taken
+      // after the read and before D, correctly said `timely`; delaying the receipt's commit does not delay E.
       const second = await LockHold.begin(admin, 'C-E/E');
       holds.push(second);
-      void second.lock('brain_execution_receipts', 'SHARE ROW EXCLUSIVE');
+      void second.lock('brain_execution_receipts', 'EXCLUSIVE');
       const queued = await first.arrived({ statement: 'LOCK TABLE v2.brain_execution_receipts', pid: second.pid });
       t.diagnostic(arrivedLine('C-E/queued', queued));
       await first.release();

@@ -31,7 +31,7 @@ const casesFor = (gate: Gate, count: number) => {
 
 void test('#426 ci-shards.ts and policy.json describe every counted slot identically', () => {
   assert.deepEqual(registryProblems(policy, integrationShards), []);
-  assert.ok(tapGate('integration-v2-unit-a').minimum >= 1033, '#527 unit A fence coverage');
+  assert.equal(tapGate('integration-v2-unit-a').minimum, 1135, '#574 unit A coverage');
   assert.ok(tapGate('integration-v2-unit-b').minimum >= 1611, '#527 unit B planning coverage');
 });
 

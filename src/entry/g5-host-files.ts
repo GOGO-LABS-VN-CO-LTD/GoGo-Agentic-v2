@@ -8,7 +8,7 @@ function inside(root: string, candidate: string) {
   return delta === '' || (!isAbsolute(delta) && delta !== '..' && !delta.startsWith('../'));
 }
 
-export async function readHostCredential(path: string, forbiddenRoots: readonly string[], code: string) {
+export async function readHostCredential(path: string, forbiddenRoots: readonly string[], code: string, maxBytes = 4096) {
   const uid = process.getuid?.();
   requirePilot(uid !== undefined && isAbsolute(path) && resolve(path) === path && await realpath(path) === path
     && forbiddenRoots.every(root => !inside(root, path)), code);
@@ -24,7 +24,7 @@ export async function readHostCredential(path: string, forbiddenRoots: readonly 
     const actual = await fd.stat();
     const currentParent = await lstat(directory);
     requirePilot(expected.isFile() && actual.isFile() && actual.uid === uid && (actual.mode & 0o7777) === 0o600
-      && actual.nlink === 1 && actual.size > 0 && actual.size <= 4096 && actual.dev === expected.dev && actual.ino === expected.ino
+      && actual.nlink === 1 && actual.size > 0 && actual.size <= maxBytes && actual.dev === expected.dev && actual.ino === expected.ino
       && currentParent.dev === parent.dev && currentParent.ino === parent.ino && await realpath(path) === path, code);
     const bytes = Buffer.alloc(actual.size + 1);
     const { bytesRead } = await fd.read(bytes, 0, bytes.length, 0);

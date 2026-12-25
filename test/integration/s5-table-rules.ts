@@ -105,7 +105,7 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_bindings: rule(rows([])),
   // 0099: same filter as telegram_bindings; only the commission (v2_provision) writes routes.
   telegram_intake_routes: rule(rows([])), telegram_intake_topics: rule(rows([]), insert([]), update([])),
-  telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([])),
+  telegram_polls: rule(rows([]), insert([]), update([])), telegram_updates: rule(rows([]), insert([]), update([])),
   // The matrix has no Telegram seat. Slot C exercises the owner-review Telegram insert.
   telegram_review_feedback: rule(rows(['command'], { roles: ['owner'], goalOwner: true }), insert([])),
   // Only the owner-review reset function writes this audit. v2_app has no direct table privileges.
@@ -167,5 +167,6 @@ export const S5_COLUMN_GRANTS: Readonly<Record<string, { readonly [privilege in 
   INSERT: ['environment_id', 'bot_id', 'chat_id', 'topic_id', 'scope_id', 'route_id', 'generation', 'update_id', 'message_digest',
     'goal_id'] },
   // migrations 0052
+  telegram_updates: { UPDATE: ['disposition'] },
   telegram_polls: { UPDATE: ['epoch', 'state', 'next_offset', 'confirmed_offset', 'request_digest'] },
 };

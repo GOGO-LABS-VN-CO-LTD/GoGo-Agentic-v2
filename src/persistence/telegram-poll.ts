@@ -12,8 +12,9 @@ import type { TelegramBinding } from './telegram-binding.ts';
 const ownerAccess = { purpose: 'owner-review', action: 'read' } as const;
 const pollAccess = { purpose: 'telegram-poll', action: 'read' } as const;
 const offset = z.coerce.number().pipe(z.int().nonnegative());
-const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'reply', 'command']), event_id: z.string().nullable() });
-type DiscardDisposition = Exclude<z.infer<typeof receipt>['disposition'], 'command'>;
+const receipt = z.object({ disposition: z.enum(['bot_origin', 'rejected', 'reply', 'reply_pending', 'blocked_before_send', 'send_rejected', 'command']), event_id: z.string().nullable() });
+export type TelegramUpdateDisposition = z.infer<typeof receipt>['disposition'];
+type DiscardDisposition = 'bot_origin' | 'rejected' | 'reply' | 'reply_pending';
 
 type Lease = { offset: number; epoch: string; generation: string };
 export type TelegramPollUpdate = Omit<Lease, 'offset'> & { botId: string; updateId: number; redelivery?: boolean; binding?: TelegramBinding };
@@ -130,6 +131,15 @@ export class TelegramPoll {
     requireTransaction(sql);
     if (update.botId !== this.botId) throw new Error('telegram_poll_binding_mismatch');
     return writeUpdate(sql, scopeKey(this.context.principal.scope), update, disposition);
+  }
+
+  async finishReplyIn(sql: Sql, update: TelegramPollUpdate, outcome: 'reply' | 'blocked_before_send' | 'send_rejected') {
+    requireTransaction(sql);
+    if (update.botId !== this.botId) throw new Error('telegram_poll_binding_mismatch');
+    const result = await sql.query(`UPDATE v2.telegram_updates SET disposition=$4
+      WHERE (bot_id,generation,update_id)=($1,$2,$3) AND disposition='reply_pending'`,
+    [this.botId, update.generation, update.updateId, outcome]);
+    if (result.rowCount !== 1) throw new Error('telegram_poll_cursor_conflict');
   }
 
   discard(update: TelegramPollUpdate, disposition: DiscardDisposition) {

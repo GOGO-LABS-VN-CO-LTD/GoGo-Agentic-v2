@@ -206,11 +206,16 @@ export class GoalIngress {
   }
 
   async wake(context: TenantContext, path: GoalPath, explicitRequest = false): Promise<'sent' | 'pending' | 'closed'> {
+    const outcome = await this.wakeIfBehind(context, path, explicitRequest);
+    return outcome === 'current' ? 'sent' : outcome;
+  }
+
+  async wakeIfBehind(context: TenantContext, path: GoalPath, explicitRequest = false): Promise<'sent' | 'pending' | 'closed' | 'current'> {
     const bound = await bindGoal(this.broker, context, path, this.environmentId, explicitRequest);
     if (bound === 'closed') return bound;
     if (!bound) return 'pending';
     const { goal, sequence, notified, preplanLineage } = bound;
-    if (notified >= sequence) return 'sent';
+    if (notified >= sequence) return 'current';
     let status: 'sent' | 'closed' = 'sent';
     try {
       if (preplanLineage) {

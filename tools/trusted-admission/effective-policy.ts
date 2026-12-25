@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { policySchema, unitExpectation, type Policy } from './contract.ts';
-import { resolvePolicyRetirements, type RetirementTrees, type SlotCut } from './retirement.ts';
+import { resolvePolicyRetirements, type MeasureBase, type RetirementTrees, type SlotCut } from './retirement.ts';
 import { pilotCasesForGate, temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './temporal-pilot.ts';
 
 export function parsePolicyBlob(blob: Buffer): Policy {
@@ -44,20 +44,22 @@ function recoverySplit(source: TapGate, next: TapGate, destination: TapGate | un
 }
 
 /**
- * #578: a V2 unit slot may drop exactly the counted cases of the test files the retirement resolver proved deleted with
+ * #578: a V2 unit slot may drop at most the counted cases of the test files the retirement resolver proved deleted with
  * their production code. The proposal changes nothing but the minimum. The reduced gate binds the proof; the bans are
  * added for every gate afterwards.
  */
 function retirementCut(source: TapGate, next: TapGate, cut: SlotCut): TapGate | undefined {
   // Protected names never reach a cut: the resolver refuses them (retirement.ts protectedNamesOf).
+  // F-06: the proposal may lower by at most the proven count, so new cases added in the same PR keep counting;
+  // the guest still verifies the proposed total exactly.
   const unit = unitExpectation(source);
-  const to = source.minimum - cut.count;
+  const to = next.minimum;
   if (!unit || source.skipped === undefined || source.conditionalCases === undefined ||
       source.retiredCases !== undefined || source.retirement !== undefined || cut.count < 1 || to < 1 ||
-      cut.names.length !== cut.count ||
+      to >= source.minimum || to < source.minimum - cut.count || cut.names.length !== cut.count ||
       !isDeepStrictEqual(next, { ...source, minimum: to })) return undefined;
   return { ...source, minimum: to, retirement: { from: source.minimum, to, count: cut.count,
-    inventoryDigest: cut.inventoryDigest, proofDigest: cut.proofDigest } };
+    measurementDigest: cut.measurementDigest, proofDigest: cut.proofDigest } };
 }
 
 /** #578 F-01: the standing bans of the ledger bind every effective gate they name, whether or not the policy changed. */
@@ -126,7 +128,7 @@ export function effectivePolicy(active: Policy, proposed: Policy, cuts: readonly
  * effective gate, with or without a proposed policy (F-01); a proposal may use only the cuts Git proves.
  */
 export function admittedPolicy(trees: RetirementTrees, readBlob: (oid: string) => Buffer, active: Policy,
-  proposed: Policy | undefined): Policy {
-  const { cuts, bans } = resolvePolicyRetirements(trees, readBlob, active);
+  proposed: Policy | undefined, measure: MeasureBase | undefined): Policy {
+  const { cuts, bans } = resolvePolicyRetirements(trees, readBlob, active, measure);
   return withRetiredCaseBans(proposed ? effectivePolicy(active, proposed, cuts) : active, bans);
 }

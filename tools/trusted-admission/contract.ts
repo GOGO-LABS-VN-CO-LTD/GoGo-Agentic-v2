@@ -30,7 +30,7 @@ const tapGate = z.strictObject({
   // #578: derived only by the protected retirement rule (retirement.ts), never read from a policy file.
   retiredCases: z.array(z.string().min(1).max(4096)).min(1)
     .refine(names => new Set(names).size === names.length, 'Duplicate retired case').optional(),
-  retirement: z.strictObject({ from: id, to: id, count: id, inventoryDigest: z.string().regex(/^[0-9a-f]{64}$/),
+  retirement: z.strictObject({ from: id, to: id, count: id, measurementDigest: z.string().regex(/^[0-9a-f]{64}$/),
     proofDigest: z.string().regex(/^[0-9a-f]{64}$/) }).optional(),
 }).refine(({ slot, skipped, conditionalCases, pilotCases }) =>
   (skipped === undefined && conditionalCases === undefined) ||
@@ -42,8 +42,8 @@ const tapGate = z.strictObject({
       (retiredCases ?? []).every(name => !conditionalCases.includes(name))),
   'Retired cases require unit skip expectations and cannot name a conditional case')
   .refine(({ minimum, retirement }) => retirement === undefined ||
-    (retirement.to === minimum && retirement.from - retirement.count === retirement.to),
-  'A retirement must lower the minimum by exactly its counted cases');
+    (retirement.to === minimum && retirement.to < retirement.from && retirement.from - retirement.count <= retirement.to),
+  'A retirement must lower the minimum by at most its counted cases');
 const gate = z.discriminatedUnion('kind', [checkGate, tapGate]);
 /** The policy the protected checkout enforces, including gate fields only protected code derives. */
 export const effectivePolicySchema = z.strictObject({

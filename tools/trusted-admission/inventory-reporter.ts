@@ -1,4 +1,4 @@
-// #578: node:test reporter that attributes every test record of a slot run to its file, for case-inventory.ts.
+// #578: node:test reporter for the protected base measurement of deleted test files (retirement.ts gitBaseMeasurer).
 interface TestEvent { type: string; data: { name?: unknown; nesting?: unknown; file?: unknown; skip?: unknown; todo?: unknown;
   details?: { type?: unknown } } }
 

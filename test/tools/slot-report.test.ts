@@ -58,24 +58,16 @@ void test('#426 ci-shards.ts and policy.json describe every counted slot identic
   // Without the ban (the stage still runs the retired file) the same names count as ordinary cases.
   const stage = unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[0]}\n`);
   assert.deepEqual(slotReport(b, stage).problems, []);
-  // The CLI reads the ledger and inventory of the checkout it runs in: an empty ledger bans nothing, and a ban is skipped
-  // for a name a surviving file still reports.
+  // The CLI reads the ledger of the checkout it runs in: an empty ledger bans nothing, another slot's entry bans
+  // nothing here, and a retired path that exists again exempts nothing (F-04).
   const cwd = mkdtempSync(join(tmpdir(), 'slot-report-retired-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, 'tools/trusted-admission'), { recursive: true });
   mkdirSync(join(cwd, 'test/brain'), { recursive: true });
   const file = join(cwd, 'unit.tap');
   writeFileSync(file, unitTap(unit).replace('ok 1 - case 1\n', `ok 1 - ${rule.cases[6]}\n`));
-  const cli = (ledger: object[], survivor?: string[]) => {
+  const cli = (ledger: object[]) => {
     writeFileSync(join(cwd, ledgerPath), JSON.stringify({ version: 1, retired: ledger }));
-    rmSync(join(cwd, 'tools/trusted-admission/case-inventory.json'), { force: true });
-    rmSync(join(cwd, 'test/brain/survivor.test.ts'), { force: true });
-    if (survivor) {
-      writeFileSync(join(cwd, 'test/brain/survivor.test.ts'), '');
-      writeFileSync(join(cwd, 'tools/trusted-admission/case-inventory.json'), JSON.stringify({ version: 1, slots: { [slotB]: {
-        script: 'test:v2:b', commandDigest: '0'.repeat(64),
-        files: { 'test/brain/survivor.test.ts': { blob: '0'.repeat(40), counted: survivor, skipped: 0, todo: 0 } } } } }));
-    }
     return spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), new URL('../../tools/slot-report.ts', import.meta.url).pathname, slotB, file],
       { cwd, encoding: 'utf8' });
   };
@@ -85,7 +77,8 @@ void test('#426 ci-shards.ts and policy.json describe every counted slot identic
   assert.match(banned.stderr, new RegExp(`::error::${slotB}: V2 unit TAP reports a retired case`, 'u'));
   assert.equal(cli([]).status, 0);
   assert.equal(cli([{ ...entry, slot: 'integration-v2-unit-a' }]).status, 0);
-  assert.equal(cli([entry], [rule.cases[6]!]).status, 0);
+  writeFileSync(join(cwd, rule.testFile), '');
+  assert.equal(cli([entry]).status, 1);
 });
 
 void test('#426 registry drift is reported per field', () => {

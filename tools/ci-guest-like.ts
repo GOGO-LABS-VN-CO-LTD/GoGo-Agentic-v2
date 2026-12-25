@@ -11,6 +11,7 @@ import { downloadMaxTime, downloadTimeout, hostTimeout, observeSuite,
 import { localImageHost } from './trusted-admission/guest-image/accept.ts';
 import { admittedPolicy, parsePolicyBlob } from './trusted-admission/effective-policy.ts';
 import { parseTree } from './trusted-admission/inspect.ts';
+import { gitBaseMeasurer } from './trusted-admission/retirement.ts';
 import { requireObservation } from './trusted-admission/verify.ts';
 import { callerReissueBaseSha, needsCallerReissueBase, temporalPilotCritiqueASlot, temporalPilotCritiqueBSlot, temporalPilotCritiqueSlot,
   temporalPilotDispatchPlannerSlot, temporalPilotTransitionCloseSlot } from './trusted-admission/temporal-pilot.ts';
@@ -381,7 +382,7 @@ function main(protectedPath: string, candidatePath: string, head: string) {
   // The protected tip is both the control revision and the target base here, as in the admission request.
   const fullRoster = admittedPolicy({ control: protectedTree, base: protectedTree, mergeBase: tree(mergeBase), candidate: tree(head) },
     oid => execFileSync('git', ['cat-file', 'blob', oid], { cwd: candidate, env: gitEnv, maxBuffer: 64 * 1024 * 1024 }),
-    activePolicy, proposed).roster;
+    activePolicy, proposed, gitBaseMeasurer(candidate, protectedHead)).roster;
   const lock = inputsSchema.parse(readJson(admission, 'guest-image/inputs.lock.json'));
   const nodeImage = lock.images.find(image => image.source === 'src/launcher/pins.ts NODE_BASE');
   if (!nodeImage?.ref.startsWith(`node:${lock.node.version.slice(1)}-alpine@sha256:`)) {

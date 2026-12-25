@@ -230,6 +230,29 @@ function fixturePool(query: Sql['query']): ConnectionPool {
   return { end: () => Promise.resolve(), connect: () => Promise.resolve({ query, release() {} }) };
 }
 
+void test('#246 F-11 commission takes the optional issuer DSN and checks the issuer login it created', async t => {
+  const { configSchema, requireDelegationIssuerLogin } = await import('../../tools/g5-pilot.ts');
+  const { config } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
+  const optedIn = { ...config, temporal, database: { ...config.database, delegationIssuer: join(tmpdir(), 'issuer.dsn') } };
+  assert.equal(configSchema.safeParse({ ...config, temporal }).success, true, 'opt-in stays optional');
+  assert.equal(configSchema.safeParse(optedIn).success, true, 'the issuer DSN is a custody file in the pilot config');
+  const good = { login: 'g5_delegation_issuer', reserve: false, context: true, issue: false, authority: false, writes: false,
+    grouped: false, bypass: false };
+  const pool = (row: Record<string, unknown>) => fixturePool(statement => {
+    assert.match(statement, /has_function_privilege\('v2\.reserve_delegation\(jsonb,jsonb\)'/u);
+    return Promise.resolve({ rows: [row], rowCount: 1 });
+  });
+  await requireDelegationIssuerLogin(pool(good));
+  const attestor = { ...good, login: 'g5_delegation_attestor', reserve: true, issue: true, context: false };
+  await requireDelegationIssuerLogin(pool(attestor), true);
+  await assert.rejects(requireDelegationIssuerLogin(pool(attestor)), /delegation_issuer_login/u);
+  await assert.rejects(requireDelegationIssuerLogin(pool(good), true), /delegation_issuer_login/u);
+  for (const change of [{ login: 'g5_exec_app' }, { reserve: true }, { context: false }, { issue: true }, { authority: true },
+    { writes: true }, { grouped: true }, { bypass: true }]) {
+    await assert.rejects(requireDelegationIssuerLogin(pool({ ...good, ...change })), /delegation_issuer_login/u, JSON.stringify(change));
+  }
+});
+
 void test('Fable F-02 commission retry checks the stored pin before writing bindings', async t => {
   const { config, workerIssuer } = await pilotFiles(t, 'postgresql://fixture:fixture@localhost/runtime');
   const candidate = generateKeyPairSync('ed25519').publicKey;

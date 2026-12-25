@@ -17,7 +17,16 @@ DECLARE
     "g5_recovery":["v2_recovery"], "g5_inventory_verifier":["v2_brain_inventory_verifier"],
     "g5_doctor":[]
   }'::jsonb || CASE WHEN verifiers ? 'g5_check_ingest' OR EXISTS (SELECT FROM pg_roles WHERE rolname='g5_check_ingest')
-    THEN '{"g5_check_ingest":[]}'::jsonb ELSE '{}'::jsonb END;
+    THEN '{"g5_check_ingest":[]}'::jsonb ELSE '{}'::jsonb END
+  -- #246: the delegation issuer is its own login with no group; it reaches only the 0102 entries.
+  || CASE WHEN verifiers ? 'g5_delegation_issuer' OR EXISTS (SELECT FROM pg_roles WHERE rolname='g5_delegation_issuer')
+    THEN '{"g5_delegation_issuer":[]}'::jsonb ELSE '{}'::jsonb END
+  || CASE WHEN verifiers ? 'g5_delegation_attestor' OR EXISTS (SELECT FROM pg_roles WHERE rolname='g5_delegation_attestor')
+    THEN '{"g5_delegation_attestor":[]}'::jsonb ELSE '{}'::jsonb END;
+  -- Validate existing cluster roles for drift, but admit delegation logins only for a configured DSN pair.
+  delegation_opt_in constant boolean := verifiers ?& ARRAY['g5_delegation_issuer','g5_delegation_attestor'];
+  admitted_logins constant jsonb := CASE WHEN delegation_opt_in THEN login_roles
+    ELSE login_roles - 'g5_delegation_issuer' - 'g5_delegation_attestor' END;
   owner_grants constant text[] := ARRAY[
     'v2_brain_receipt_definer', 'v2_brain_issuance_definer', 'v2_brain_inventory_definer',
     'v2_policy', 'v2_recovery', 'v2_registry_controller', 'v2_credential_provisioner', 'v2_registry_audit'
@@ -33,6 +42,9 @@ DECLARE
 BEGIN
   IF current_setting('server_version_num')::integer NOT BETWEEN 170000 AND 179999 THEN
     RAISE EXCEPTION 'g5_pg17_required';
+  END IF;
+  IF (verifiers ? 'g5_delegation_issuer') <> (verifiers ? 'g5_delegation_attestor') THEN
+    RAISE EXCEPTION 'delegation_dsn_pair';
   END IF;
   FOR role_name IN SELECT unnest(names) LOOP
     login_required := login_roles ? role_name;
@@ -97,12 +109,31 @@ BEGIN
   -- Once migrated, database admission belongs to the restore custodian.
   IF to_regclass('public.v2_migration_history') IS NULL THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO %s', current_database(),
-      (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(login_roles) AS name));
+      (SELECT string_agg(quote_ident(name), ',') FROM jsonb_object_keys(admitted_logins) AS name));
   ELSIF 'g5_doctor' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_doctor', current_database());
   END IF;
   IF 'g5_check_ingest' = ANY(fresh) THEN
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_check_ingest', current_database());
+  END IF;
+  IF 'g5_delegation_attestor' = ANY(fresh) THEN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_delegation_attestor', current_database());
+  END IF;
+  IF delegation_opt_in AND to_regprocedure('v2.issue_delegated_leaves(jsonb,text,jsonb,jsonb)') IS NOT NULL THEN
+    GRANT USAGE ON SCHEMA v2 TO g5_delegation_attestor;
+    GRANT EXECUTE ON FUNCTION v2.reserve_delegation(jsonb,jsonb), v2.issue_delegated_leaves(jsonb,text,jsonb,jsonb)
+      TO g5_delegation_attestor;
+  END IF;
+  IF 'g5_delegation_issuer' = ANY(fresh) THEN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO g5_delegation_issuer', current_database());
+  END IF;
+  IF delegation_opt_in THEN
+    IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='v2' AND p.proname='issue_delegated_leaves') THEN
+      GRANT USAGE ON SCHEMA v2 TO g5_delegation_issuer;
+      GRANT EXECUTE ON FUNCTION v2.delegation_issue_context(jsonb), v2.delegation_environment() TO g5_delegation_issuer;
+      GRANT SELECT ON v2.delegation_envelopes, v2.delegation_reservations, v2.delegation_issuances TO g5_delegation_issuer;
+    END IF;
   END IF;
   IF login_roles ? 'g5_check_ingest' THEN
     IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace

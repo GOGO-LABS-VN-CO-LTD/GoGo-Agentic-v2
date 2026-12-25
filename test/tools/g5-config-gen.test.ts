@@ -40,6 +40,25 @@ const operations = [
   ['grant.issue_root', ['cli'], ['owner'], 'access-control', ['agent', 'repository', 'task', 'usage']],
 ] as const;
 
+void test('#246 F-11 the opt-in delegation issuer DSN reaches commission.json and never pilot.json', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = join(root, 'decisions.json');
+  const destination = join(root, 'generated');
+  const chosen = decisions(root);
+  const issuer = join(root, 'custody', 'delegation-issuer.dsn');
+  await writeFile(input, JSON.stringify({ ...chosen, database: { ...chosen.database, delegationIssuer: issuer, delegationAttestor: issuer + '.attestor' } }));
+  const result = generate(input, destination);
+  assert.equal(result.status, 0, `exit=${result.status}\n${result.stderr}`);
+  const read = async (name: string) => configSchema.parse(JSON.parse(await readFile(join(destination, name), 'utf8')));
+  assert.equal((await read('commission.json')).database.delegationIssuer, issuer);
+  assert.equal((await read('commission.json')).database.delegationAttestor, issuer + '.attestor');
+  assert.equal((await read('doctor.json')).database.delegationAttestor, undefined);
+  assert.equal((await read('pilot.json')).database.delegationAttestor, undefined);
+  assert.equal((await read('pilot.json')).database.delegationIssuer, undefined);
+  assert.equal((await read('doctor.json')).database.delegationIssuer, undefined);
+});
+
 void test('generator writes the pilot allowlist and scope through its CLI', async t => {
   const root = await mkdtemp(join(tmpdir(), 'g5-config-gen-'));
   t.after(() => rm(root, { recursive: true, force: true }));

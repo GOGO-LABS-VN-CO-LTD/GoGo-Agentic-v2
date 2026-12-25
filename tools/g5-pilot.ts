@@ -55,6 +55,9 @@ export const configSchema = z.strictObject({
     provision: z.string().min(1).optional(), control: z.string().min(1).optional(),
     app: z.string().min(1), recovery: z.string().min(1).optional(), verifier: z.string().min(1).optional(),
     verification: z.string().min(1).optional(), doctor: z.string().min(1),
+    // #246: optional opt-in. The custody file holds the g5_delegation_issuer DSN; commission creates and checks the login.
+    delegationAttestor: z.string().min(1).optional(),
+    delegationIssuer: z.string().min(1).optional(),
   }),
   custody: z.strictObject({ directory: z.string().min(1), witness: z.string().min(1), keyFile: z.string().min(1) }),
   legacyDeploymentReceiptDigest: digest.optional(),
@@ -68,6 +71,8 @@ export type PilotConfig = z.infer<typeof configSchema>;
 const loginNames = {
   migrator: 'g5_migrate', provision: 'g5_provision', control: 'g5_control',
   app: 'g5_exec_app', recovery: 'g5_recovery', verifier: 'g5_inventory_verifier', verification: 'g5_check_ingest', doctor: 'g5_doctor',
+  delegationAttestor: 'g5_delegation_attestor',
+  delegationIssuer: 'g5_delegation_issuer',
 } as const;
 const purpose = 'g5-readiness';
 const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, approve: 7, 'run-card': 4, run: 7, 'await-claim': 6, revoke: 4, export: 6,
@@ -155,6 +160,26 @@ export async function bootstrapPilot(admin: ConnectionPool, passwords: Record<st
     await sql.query("SELECT set_config('g5.bootstrap_verifiers', $1, true)", [JSON.stringify(verifiers)]);
     await sql.query(setup);
   }));
+}
+
+/**
+ * #246: the reader prepares context and the proof attestor can commit. Neither can enroll/revoke,
+ * no table write, no runtime group, no BYPASSRLS. Commission runs this after migration and bootstrap grants.
+ */
+export async function requireDelegationIssuerLogin(issuer: ConnectionPool, attestor = false) {
+  const { rows: [row] } = await withConnection(issuer, sql => sql.query(`SELECT session_user::text AS login,
+    has_function_privilege('v2.reserve_delegation(jsonb,jsonb)', 'EXECUTE') AS reserve,
+    has_function_privilege('v2.delegation_issue_context(jsonb)', 'EXECUTE') AS context,
+    has_function_privilege('v2.issue_delegated_leaves(jsonb,text,jsonb,jsonb)', 'EXECUTE') AS issue,
+    has_function_privilege('v2.enroll_delegation_envelope(jsonb,text,v2.digest)', 'EXECUTE')
+      OR has_function_privilege('v2.revoke_delegation_envelope(jsonb,text,v2.digest)', 'EXECUTE') AS authority,
+    has_table_privilege('v2.delegation_reservations', 'INSERT') OR has_table_privilege('v2.delegation_issuances', 'INSERT')
+      OR has_table_privilege('v2.grants', 'INSERT') AS writes,
+    EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = session_user) AS grouped,
+    (SELECT rolbypassrls OR rolsuper FROM pg_roles WHERE rolname = session_user) AS bypass`));
+  requireCheck(row?.login === (attestor ? loginNames.delegationAttestor : loginNames.delegationIssuer)
+    && row.reserve === attestor && row.context === !attestor && row.issue === attestor
+    && row.authority === false && row.writes === false && row.grouped === false && row.bypass === false, 'delegation_issuer_login');
 }
 
 export async function provisionPilot(pool: ConnectionPool, config: PilotConfig, ownerKey: KeyObject, workerKey: KeyObject) {
@@ -1100,8 +1125,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
         dsn('bootstrap'), dsn('migrator'), dsn('provision'), dsn('control'), dsn('verifier'), dsn('recovery'),
       ]));
     const verificationUrl = config.database.verification ? await dsn('verification') : undefined;
+    const attestorUrl = config.database.delegationAttestor ? await dsn('delegationAttestor') : undefined;
+    const delegationIssuerUrl = config.database.delegationIssuer ? await dsn('delegationIssuer') : undefined;
+    requireCheck(Boolean(attestorUrl) === Boolean(delegationIssuerUrl), 'delegation_dsn_pair');
     const urls = [migrateUrl, provisionUrl, controlUrl, appUrl, recoveryUrl, verifierUrl, doctorUrl,
-      ...(verificationUrl ? [verificationUrl] : [])];
+      ...(verificationUrl ? [verificationUrl] : []), ...(delegationIssuerUrl ? [delegationIssuerUrl] : []), ...(attestorUrl ? [attestorUrl] : [])];
     requireCheck(urls.every(url => url.host === adminUrl.host && url.pathname === adminUrl.pathname), 'database_target');
     const recovery = pool(recoveryUrl.href);
     const admin = pool(adminUrl.href);
@@ -1124,7 +1152,8 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
             } finally { await connection.end(); }
           }
         });
-        await check('migration', () => migrate(pool(migrateUrl.href)));
+        await check('migration', () => migrate(pool(migrateUrl.href), undefined, undefined,
+          { delegationOptIn: Boolean(attestorUrl && delegationIssuerUrl) }));
         await check('doctor_grants', () => withConnection(admin, sql => sql.query(`
           GRANT USAGE ON SCHEMA v2 TO g5_doctor;
           GRANT SELECT (ordinal, name, digest) ON public.v2_migration_history TO g5_doctor;
@@ -1135,6 +1164,8 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
           GRANT SELECT ON v2.deployment, v2.deployment_transition_receipts TO g5_doctor
         `)));
         await check('app_login', () => requireG5AppLogin(app));
+        if (attestorUrl) await check('delegation_attestor_login', () => requireDelegationIssuerLogin(pool(attestorUrl.href), true));
+        if (delegationIssuerUrl) await check('delegation_issuer_login', () => requireDelegationIssuerLogin(pool(delegationIssuerUrl.href)));
         await check('recovery_commission', async () => {
           const state = await gateState(recovery);
           if (state.is_open) await requireCommittedInventoryPin(admin, state, pin);

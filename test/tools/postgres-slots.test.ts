@@ -57,8 +57,14 @@ const telegramBindingCases = [
 ];
 const p08ReadbackCase = '#506 P08 independent readback binds the original publication receipt';
 const qualificationCase = '#504 P06 saved work binds P07 publication input';
+const delegationCases = [
+  '#246/B1a enrolled envelope issues bound leaves; the builder-usage consumer enforces claim, lease, approval and Run',
+  '#246/B1a reservations follow the pinned window and binding residual; renewals count against concurrency',
+  '#246/B1a issuer key rotation, stale prepare, kill fence and revoke deny leaf reuse at the consumer',
+];
 const publicationCases = [
   ...authorityCases['b-publication'],
+  ...delegationCases,
   qualificationCase,
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-pull',
   '#288 G5 publication via worker entry and Owner CLI: cancel-before-push',
@@ -67,8 +73,10 @@ const publicationCases = [
   '#288 G5 publication via worker entry and Owner CLI: revoke-before-push',
   '#288 G5 publication via worker entry and Owner CLI: two-workers',
 ];
+const delegationReservationCase = '#246/B1a concurrent reservations share one receipt; claim writers and late issues do not deadlock or outlive the window';
 const reconciliationCases = [
   ...telegramBindingCases,
+  delegationReservationCase,
   '#289 G5 attempt cancellation via Owner CLI and worker entry: before_launch',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: probe_lost',
   '#289 G5 attempt cancellation via Owner CLI and worker entry: publish_dispatched',
@@ -144,7 +152,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 204], ['b-publication', 12], ['b-publication-reconcile', 10], ['b-recovery', 10],
+  const expected = [['a-entry', 12], ['a', 204], ['b-publication', 15], ['b-publication-reconcile', 11], ['b-recovery', 10],
     ['b-recovery-resume', 6], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
@@ -183,8 +191,8 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   const observedG5Cases = new Set<string>();
 
   for (const [suffix, script, title, minimum, expected] of [
-    ['b:publication', publication, 'PostgreSQL G5 publication', 12, publicationCases],
-    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 10, reconciliationCases],
+    ['b:publication', publication, 'PostgreSQL G5 publication', 15, publicationCases],
+    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 11, reconciliationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
     ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 6, recoveryResumeCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
@@ -209,7 +217,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     }
   }
 
-  assert.equal(observedG5Cases.size, 49);
+  assert.equal(observedG5Cases.size, 53);
   assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
@@ -219,7 +227,9 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    [...reconciliationCases.filter(name => name !== p08ReadbackCase), ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase), ...recoveryCases].sort());
+    // Split-only cases (#443, #504, #506, #246) register only under a named publication group.
+    [...reconciliationCases.filter(name => name !== p08ReadbackCase && name !== delegationReservationCase),
+      ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase && !delegationCases.includes(name)), ...recoveryCases].sort());
   const files = [aEntry, a, publication, reconcile, recovery, recoveryResume, c].map(script => script.split(' ').at(-1));
   const args = a.split(' ').slice(0, -1);
   assert.equal(scripts['test:it'], [...args, ...files].join(' '));

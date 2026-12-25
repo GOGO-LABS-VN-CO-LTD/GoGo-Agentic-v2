@@ -89,40 +89,55 @@ export type ExistingGoalArtifact = Pick<GoalArtifact, 'evidence' | 'origin'> & {
 
 // The provisioning caller supplies the authorized Goal and its trusted source adapter supplies the origin.
 export async function provisionGoalArtifact(pool: ConnectionPool, encryption: Pick<ArtifactEncryption, 'seal'>, artifact: GoalArtifact) {
+  const sealed = await sealGoalArtifact(encryption, artifact);
+  await withConnection(pool, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_provision');
+    await writeGoalArtifact(sql, sealed);
+  }));
+}
+
+export type SealedGoalArtifact = Omit<GoalArtifact, 'bytes'> & { ciphertext: Buffer };
+
+// Parses the artifact and seals its bytes with the exact scoped reference, outside any transaction.
+export async function sealGoalArtifact(encryption: Pick<ArtifactEncryption, 'seal'>, artifact: GoalArtifact): Promise<SealedGoalArtifact> {
   const path = GoalPathSchema.parse(artifact.path);
   const evidence = ScopedEvidence.parse(artifact.evidence);
   const origin = Origin.parse(artifact.origin);
   const keyId = id.parse(artifact.keyId);
   if (!sameScope(path.scope, evidence.scope)) throw new EvidenceFailure('evidence_denied');
   const { scope, brain, ref } = evidence;
-  const key = [scopeKey(scope), brain, ref.evidenceId, ref.revision];
   const ciphertext = await encryption.seal(keyId, artifact.bytes, { scope, brainId: brain, reference: ref });
-  await withConnection(pool, client => transaction(client, async sql => {
-    await sql.query('SET LOCAL ROLE v2_provision');
-    const inserted = await sql.query(`INSERT INTO v2.artifacts (scope_id,brain_id,evidence_id,revision,digest,ciphertext,key_id)
-      VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,brain_id,evidence_id,revision) DO NOTHING`,
-    [...key, ref.digest, ciphertext, keyId]);
-    const links = artifact.documents.map(({ document, revision }) => [scopeKey(document.scope), document.brainId,
-      document.documentId, document.source.sourceRevision, document.digest, revision]);
-    if (inserted.rowCount === 1) {
-      for (const link of links) {
-        await sql.query(`INSERT INTO v2.artifact_documents (scope_id,brain_id,evidence_id,revision,
-          document_scope_id,document_brain_id,document_id,source_revision,document_digest,document_revision)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [...key, ...link]);
-      }
-    } else {
-      const stored = await sql.query(`SELECT jsonb_build_array(l.document_scope_id,l.document_brain_id,l.document_id,
-        l.source_revision,l.document_digest,l.document_revision) AS link
-        FROM v2.artifacts a JOIN v2.artifact_documents l USING (scope_id,brain_id,evidence_id,revision)
-        WHERE (a.scope_id,a.brain_id,a.evidence_id,a.revision,a.digest,a.key_id)=($1,$2,$3,$4,$5,$6)`,
-      [...key, ref.digest, keyId]);
-      const remaining = new Set(stored.rows.map(row => JSON.stringify(row.link)));
-      if (!remaining.size || remaining.size !== links.length || !links.every(link => remaining.delete(JSON.stringify(link)))) {
-        throw new EvidenceFailure('invalid_evidence_metadata');
-      }
+  return { path, evidence, origin, keyId, documents: artifact.documents, ciphertext };
+}
+
+// Writes the artifact, its document links and the Goal binding inside the caller's v2_provision transaction. The same
+// artifact again converges; another key, digest or lineage is `invalid_evidence_metadata`.
+export async function writeGoalArtifact(sql: Sql, { path, evidence, origin, keyId, documents, ciphertext }: SealedGoalArtifact) {
+  const { scope, brain, ref } = evidence;
+  const key = [scopeKey(scope), brain, ref.evidenceId, ref.revision];
+  const inserted = await sql.query(`INSERT INTO v2.artifacts (scope_id,brain_id,evidence_id,revision,digest,ciphertext,key_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (scope_id,brain_id,evidence_id,revision) DO NOTHING`,
+  [...key, ref.digest, ciphertext, keyId]);
+  const links = documents.map(({ document, revision }) => [scopeKey(document.scope), document.brainId,
+    document.documentId, document.source.sourceRevision, document.digest, revision]);
+  if (inserted.rowCount === 1) {
+    for (const link of links) {
+      await sql.query(`INSERT INTO v2.artifact_documents (scope_id,brain_id,evidence_id,revision,
+        document_scope_id,document_brain_id,document_id,source_revision,document_digest,document_revision)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [...key, ...link]);
     }
-    await registerGoalArtifact(sql, path, evidence, origin);
-  }));
+  } else {
+    const stored = await sql.query(`SELECT jsonb_build_array(l.document_scope_id,l.document_brain_id,l.document_id,
+      l.source_revision,l.document_digest,l.document_revision) AS link
+      FROM v2.artifacts a JOIN v2.artifact_documents l USING (scope_id,brain_id,evidence_id,revision)
+      WHERE (a.scope_id,a.brain_id,a.evidence_id,a.revision,a.digest,a.key_id)=($1,$2,$3,$4,$5,$6)`,
+    [...key, ref.digest, keyId]);
+    const remaining = new Set(stored.rows.map(row => JSON.stringify(row.link)));
+    if (!remaining.size || remaining.size !== links.length || !links.every(link => remaining.delete(JSON.stringify(link)))) {
+      throw new EvidenceFailure('invalid_evidence_metadata');
+    }
+  }
+  await registerGoalArtifact(sql, path, evidence, origin);
 }
 
 function acceptsArtifactScope(path: GoalPath, item: ScopedEvidence) {

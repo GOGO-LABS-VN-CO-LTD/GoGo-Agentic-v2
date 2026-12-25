@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Client } from '@temporalio/client';
 import { NativeConnection, Worker } from '@temporalio/worker';
+import type { Goal } from '../contracts/domain.ts';
 import type { TenantContext } from '../contracts/identity.ts';
 import { rolePolicyDigest } from '../contracts/policy.ts';
 import { sameScope } from '../contracts/scope.ts';
@@ -13,6 +14,8 @@ import { PolicyGate, PrincipalBroker } from '../persistence/policy.ts';
 import { GoalIngress } from '../temporal/ingress.ts';
 import { GoalOrder } from '../temporal/store.ts';
 import { goalWorkerOptions, runGoalWorkers } from '../temporal/worker.ts';
+import { telegramIntakeArtifact } from '../planning/telegram-intake-evidence.ts';
+import { directIntakeProvisioner } from '../context/direct-intake.ts';
 import { createReasoningGoalWorker } from './reasoning-worker.ts';
 import { telegramOnce } from './telegram.ts';
 import type { TelegramOnceConfig } from './telegram-config.ts';
@@ -28,21 +31,27 @@ const disabled = (code: string) => (): Promise<never> => Promise.reject(new Erro
 // Topic binding; GoalIngress.wake starts exactly that workflow; the lane serves bound Goal Topics and relays every
 // committed Goal that is behind its workflow. Decisions, critique attestation and reservation open in P2+.
 export function telegramProductionOnceConfig(host: TelegramProductionHost,
-  deployment: { control: Pick<TelegramProductionDeployment['control'], 'goalArtifacts'> },
+  deployment: { control: Pick<TelegramProductionDeployment['control'], 'goalArtifacts' | 'intakeKeyId' | 'intakeReaders'> },
   client: Client = host.client): TelegramOnceConfig {
   return telegramProductionLanes(host, deployment, client).once;
 }
 
 // The poll configuration and the lane it serves bound Topics with; the lane's relay runs on its own timer.
 export function telegramProductionLanes(host: TelegramProductionHost,
-  deployment: { control: Pick<TelegramProductionDeployment['control'], 'goalArtifacts'> },
+  deployment: { control: Pick<TelegramProductionDeployment['control'], 'goalArtifacts' | 'intakeKeyId' | 'intakeReaders'> },
   client: Client = host.client): { once: TelegramOnceConfig; lane: TelegramProductionLane } {
   const { config, route, bot, pool, journal } = host;
   const product = config.scope;
   const policyDeployment = { environmentId: config.environmentId, rolePolicy: config.rolePolicy, telegramProduct: product };
   const grant = host.grant;
-  // Telegram requests carry no attachments: the create stages an empty artifact manifest with the real sealer.
-  const intake = { ...deployment.control.goalArtifacts, resolve: () => Promise.resolve([]) };
+  // TGP-P1b: a Telegram request carries no attachment; the create seals the Owner's request itself as the Goal's
+  // direct evidence, with its exact digest, so the planner and critic cite it without any Brain retrieval. `resolve`
+  // only builds the manifest; after the create commits, the trusted provisioner writes the lineage, the commissioned
+  // readers' ACLs, the binding and the `direct` origin in one transaction.
+  const { goalArtifacts, intakeKeyId, intakeReaders } = deployment.control;
+  const intake = { ...goalArtifacts,
+    resolve: (_context: TenantContext, goal: Goal) => Promise.resolve([telegramIntakeArtifact(goal, route, intakeKeyId)]),
+    provision: directIntakeProvisioner(goalArtifacts.pool, goalArtifacts.encryption, intakeReaders) };
   const authority: CommandAuthority = { reviewTelegramProduct: product,
     resolvePlanDigests: disabled(telegramProductionDisabled.decisions), resolveDecision: disabled(telegramProductionDisabled.decisions),
     resolveReplan: disabled(telegramProductionDisabled.decisions), verifyReviewTopic: () => Promise.resolve(false) };

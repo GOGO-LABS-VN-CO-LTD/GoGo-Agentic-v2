@@ -9,6 +9,7 @@ import { RolePolicySchema } from '../contracts/policy.ts';
 import type { PolicyRequest } from '../contracts/policy.ts';
 import { digest, id, ProductSchema, sameScope } from '../contracts/scope.ts';
 import type { CommandAuthority, GoalArtifactIntake } from '../persistence/commands.ts';
+import type { TelegramIntakeReader } from '../planning/telegram-intake-evidence.ts';
 import type { IngressPolicy } from '../persistence/ingress-policy.ts';
 import type { CredentialVerifier } from '../persistence/policy.ts';
 import type { ConnectionPool, DenialAuthority } from '../persistence/postgres.ts';
@@ -21,6 +22,7 @@ import type { ReasoningWorkerDeployment } from './reasoning-worker-config.ts';
 import type { ReasoningBrainPorts } from './reasoning-worker.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import type { ManagedTelegramBot } from './telegram-config.ts';
+import { ProductionPlanningProvidersSchema } from './production-planning.ts';
 
 const absolute = z.string().refine(path => isAbsolute(path) && resolve(path) === path && path !== '/');
 // A PostgreSQL role or database name that a DSN can carry without quoting.
@@ -57,6 +59,8 @@ export const TelegramProductionConfigSchema = z.strictObject({
   forbiddenRoots: z.array(absolute).min(1),
   pollIntervalMs: z.int().min(250).max(60_000),
   relayIntervalMs: z.int().min(250).max(60_000),
+  // TGP-P1b: the planner and critic providers. Required by the doctor before the workers start.
+  planning: ProductionPlanningProvidersSchema.optional(),
 }).superRefine((config, issue) => {
   if (config.database.login === g5PilotReserved.appLogin) issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   if (g5PilotReserved.namespaces.includes(config.temporal.namespace)) {
@@ -67,12 +71,17 @@ export const TelegramProductionConfigSchema = z.strictObject({
   }
   // Lexical containment here; the doctor repeats it on real paths.
   const custody = [config.database.appDsnFile, config.journal.directory, config.journal.witness, config.journal.keyFile,
-    config.gateFile, config.credentialRoot, config.grantsFile];
+    config.gateFile, config.credentialRoot, config.grantsFile, ...telegramProductionProviderKeys(config)];
   if (!custody.every(path => within(config.custodyRoot, path))
       || config.g5CustodyRoots.some(root => within(root, config.custodyRoot) || within(config.custodyRoot, root))) {
     issue.addIssue({ code: 'custom', message: 'telegram_production_isolation' });
   }
 });
+
+// Each provider purpose's key file: under the custody root like every other custody path.
+export function telegramProductionProviderKeys(config: { planning?: { planner: { keyFile: string } } | undefined }) {
+  return config.planning ? [config.planning.planner.keyFile] : [];
+}
 
 export function within(root: string, path: string) {
   return path === root || path.startsWith(root.endsWith('/') ? root : root + '/');
@@ -120,6 +129,10 @@ export type TelegramProductionDeployment = {
     grant: IngressPolicy['grant'];
     commands: CommandAuthority;
     goalArtifacts: GoalArtifactIntake;
+    // TGP-P1b: the artifact key the Telegram request is sealed with, in the Product's commissioned `telegram-intake`
+    // Brain, and the commissioned memberships that read it (planner, critic, critique verifier, Owner).
+    intakeKeyId: string;
+    intakeReaders: readonly TelegramIntakeReader[];
     notifyWorkflow: OwnerNoticeReceiver;
   };
   reasoning: ReasoningWorkerDeployment;

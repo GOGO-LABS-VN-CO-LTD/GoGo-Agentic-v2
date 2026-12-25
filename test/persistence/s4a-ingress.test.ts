@@ -251,10 +251,13 @@ type IntakeClaim = { generation: string; update_id: string; message_digest: stri
 
 // #376 A2: committed Goal state behind the intake lane. A transaction that rolls back leaves no trace.
 type IntakeGoals = { goals: Map<string, number>; inbox: Map<string, Record<string, unknown>>;
-  requests: Map<string, Record<string, unknown>>; bindings: Map<string, string>; wakes: Map<string, number>; keys: Map<string, string> };
-const emptyIntakeGoals = (): IntakeGoals => ({ goals: new Map(), inbox: new Map(), requests: new Map(), bindings: new Map(), wakes: new Map(), keys: new Map() });
+  requests: Map<string, Record<string, unknown>>; bindings: Map<string, string>; wakes: Map<string, number>; keys: Map<string, string>;
+  intake: Map<string, string>; bodies: Map<string, unknown> };
+const emptyIntakeGoals = (): IntakeGoals => ({ goals: new Map(), inbox: new Map(), requests: new Map(), bindings: new Map(), wakes: new Map(), keys: new Map(),
+  intake: new Map(), bodies: new Map() });
 const copyIntakeGoals = (state: IntakeGoals): IntakeGoals => ({ goals: new Map(state.goals), inbox: new Map(state.inbox),
-  requests: new Map(state.requests), bindings: new Map(state.bindings), wakes: new Map(state.wakes), keys: new Map(state.keys) });
+  requests: new Map(state.requests), bindings: new Map(state.bindings), wakes: new Map(state.wakes), keys: new Map(state.keys),
+  intake: new Map(state.intake), bodies: new Map(state.bodies) });
 
 type ProductionProvisioning = { statusGrants: string[]; gateOpen?: boolean; onRead?: () => void;
   // Fires once the bound reply row commits, between the two send-fence transactions.
@@ -264,6 +267,21 @@ type ProductionProvisioning = { statusGrants: string[]; gateOpen?: boolean; onRe
 
 // TGP-P1 (#574): the production composition over the fixture database. Only Telegram and Temporal are faked.
 // Loaded on use, so the cases before #574 do not depend on the production modules.
+// The commissioned intake evidence of the production lane: its provisioner writes through this recording connection,
+// which accepts the lineage, binding and direct origin of each request and logs the Goal it provisioned.
+function intakeEvidenceControl(provisioned: string[]) {
+  const connection = { release: () => undefined, query: (statement: string, parameters: unknown[] = []) => {
+    if (statement.includes('record_direct_intake_origin')) provisioned.push(String(parameters[1]));
+    if (statement.includes('jsonb_agg')) return Promise.resolve({ rows: [{ lineage: [] }], rowCount: 1 });
+    return Promise.resolve({ rows: [], rowCount: /^\s*INSERT/u.test(statement) ? 1 : 0 });
+  } };
+  const pool = { connect: () => Promise.resolve(connection), end: () => Promise.resolve() };
+  const encryption = new ArtifactEncryption(() => Promise.resolve(Buffer.alloc(32, 7)));
+  return { goalArtifacts: { ...emptyGoalIntake, pool, encryption }, intakeKeyId: 'telegram-intake-key',
+    intakeReaders: [{ scope: gogo, principalId: cli.principal.subject.principalId, actorId: cli.principal.subject.actorId,
+      purpose: 'command', export: false }] };
+}
+
 async function productionFixtureHost(pool: ConnectionPool, transport: TelegramBotTransport, client: Client, route: typeof intakeRoute,
   provisioning: ProductionProvisioning): Promise<TelegramProductionHost> {
   const { provisionedGrant, TelegramProductionConfigSchema } = await import('../../src/entry/telegram-production-config.ts');
@@ -380,11 +398,15 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       return [{}];
     }
     if (sql.includes('SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)')) return state.goals.has(String(args[1])) ? [{}] : [];
-    if (sql.includes('INSERT INTO v2.goals')) { state.goals.set(String(args[1]), 0); return [{}]; }
+    if (sql.includes('INSERT INTO v2.goals')) { state.goals.set(String(args[1]), 0); state.bodies.set(String(args[1]), args[4]); return [{}]; }
+    if (sql.includes('SELECT body FROM v2.goals') && state.bodies.has(String(args[1]))) return [{ body: state.bodies.get(String(args[1])) }];
+    // TGP-P1b: the create pins the intake manifest; the provisioner's finish clears it after the evidence committed.
+    if (sql.includes('SET intake_digest=$3')) { state.intake.set(String(args[1]), String(args[2])); return [{}]; }
+    if (sql.includes('SET intake_digest=NULL')) { state.intake.delete(String(args[1])); return [{}]; }
     if (sql.includes('SELECT * FROM v2.goal_heads')) {
       const sequence = state.goals.get(String(args[1]));
       return sequence === undefined ? [] : [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch, plan_id: null,
-        admission_open: false, intake_digest: null, workflow_terminal_pending: false,
+        admission_open: false, intake_digest: state.intake.get(String(args[1])) ?? null, workflow_terminal_pending: false,
         workflow_wake_sequence: state.wakes.get(String(args[1])) ?? 0, workflow_key: state.keys.get(String(args[1])) ?? null }];
     }
     // TGP-P1 (#574): GoalIngress.wake reads the Goal's environment and records the wake cursor after Temporal accepted it.
@@ -499,10 +521,12 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
   let pending: unknown[] = [];
   // One long-lived host and lane per fixture, as in the serving process: provisioning changes reach it live.
   let lanes574: Promise<{ once: Parameters<typeof telegramOnce>[0]; lane: { relay(): Promise<{ checked: number; woken: number }> } }> | undefined;
+  // TGP-P1b: the direct intake provisioner runs against a recording connection; each create provisions once.
+  const provisioned: string[] = [];
   const production574 = production && (() => lanes574 ??= (async () => {
     const { telegramProductionLanes } = await import('../../src/entry/telegram-production.ts');
     return telegramProductionLanes(await productionFixtureHost(f.pool, transport, temporal, route, production),
-      { control: { goalArtifacts: emptyGoalIntake } }, temporal);
+      { control: intakeEvidenceControl(provisioned) }, temporal);
   })());
   // The relay runs on its own timer in production: here one pass, with no Telegram call at all.
   const relay = async () => {
@@ -545,7 +569,7 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
   const sent = () => requests.filter(({ method }) => method === 'sendMessage');
   const committed = () => state;
   const revoke = (topic: string) => revoked.add(topic);
-  return { ...f, run, requests, goalWrites, ledger, sent, claims, committed, grantCalls, bindCalls, wakes, revoke, starts,
+  return { ...f, provisioned, run, requests, goalWrites, ledger, sent, claims, committed, grantCalls, bindCalls, wakes, revoke, starts,
     revived: () => { temporalDown = false; }, stopNextCreate: () => { stopCreate = true; }, relay,
     attachReview: (topic: string, ref: string) => { reviewRefs.set(topic, ref); }, revokeTopic: (topic: string) => { revoked.add(topic); } };
 }
@@ -2031,11 +2055,17 @@ void test('#574 TGP-P1 a Goal committed before its workflow started is started o
   const request = intakeText(1, '/goal-new@ProjectBot Thêm validation cho input', { message_thread_id: 501 });
   await assert.rejects(stopped.run([request]), /fixture_host_stopped/);
   assert.deepEqual([stopped.committed().goals.size, stopped.starts.length, stopped.sent().length], [1, 0, 0]);
-  // The relay is not tied to a Telegram batch: it starts the Goal with no getUpdates at all.
+  // TGP-P1b: the host stopped before its direct intake evidence was provisioned, so the Goal's intake digest is still
+  // pinned and the relay leaves it alone: no workflow for a Goal without its evidence.
+  assert.deepEqual([...stopped.committed().intake.keys()], [intakeGoal(501).goalId]);
+  assert.deepEqual(stopped.provisioned, []);
   await stopped.relay();
-  assert.equal(stopped.starts.length, 1);
-  // Telegram redelivers the request later: the ACK is sent once and nothing starts again.
+  assert.equal(stopped.starts.length, 0);
+  // Telegram redelivers the unacknowledged request: the create replays, provisions the evidence once and clears the
+  // digest, the ACK is sent once, and the relay starts the Goal once.
   assert.deepEqual(lanes(await stopped.run([request])), [[1, 'reply']]);
+  assert.deepEqual([stopped.provisioned, stopped.committed().intake.size], [[intakeGoal(501).goalId], 0]);
+  await stopped.relay();
   await stopped.relay();
   assert.deepEqual([stopped.starts.length, stopped.sent().length, stopped.grantCalls.length], [1, 1, 1]);
   // Temporal is down when the create commits: the ACK is sent and the Goal stays behind its workflow until the relay.

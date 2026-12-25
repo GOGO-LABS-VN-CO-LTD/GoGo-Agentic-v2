@@ -3,6 +3,7 @@ import type { TestContext } from 'node:test';
 import type { Client } from '@temporalio/client';
 import { z } from 'zod';
 import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { GoalSchema } from '../../src/contracts/domain.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import { telegramIntakeGoalCreatedReply, telegramOnce } from '../../src/entry/telegram.ts';
@@ -16,9 +17,9 @@ import { telegramIntakeGoalPath } from '../../src/persistence/telegram-intake.ts
 import type { TelegramBotTransport } from '../../src/telegram/get-updates.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { gogo } from '../contracts/fixtures.ts';
-import { emptyGoalIntake } from '../fixtures/goal-artifacts.ts';
 import { address } from '../fixtures/telegram-review.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
+import { commissionTelegramIntakeEvidence, intakeEvidenceCases, intakeEvidenceState } from './telegram-intake-evidence.ts';
 import { seedTelegramPollOperator } from './telegram-long-poll.ts';
 
 const text = (updateId: number, body: string, topicId: number, overrides: Record<string, unknown> = {}) => ({ update_id: updateId,
@@ -75,7 +76,9 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   const host: TelegramProductionHost = { config, route, bot: config.bot, pool: app, journal, transport, client, grant,
     verifyBot: () => Promise.resolve(), gate: () => Promise.resolve(),
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' }, close: () => Promise.resolve() };
-  const { once, lane } = telegramProductionLanes(host, { control: { goalArtifacts: emptyGoalIntake } });
+  // TGP-P1b: the Product's intake Brain, key and readers are commissioned; the lane writes the evidence itself.
+  const commissioned = await commissionTelegramIntakeEvidence(admin, gogo, owner.principal.subject, 'pg-lane');
+  const { once, lane } = telegramProductionLanes(host, { control: commissioned.control });
   const run = (updates: unknown[]) => {
     pending = updates;
     return telegramOnce(once);
@@ -93,6 +96,11 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   assert.deepEqual(first.dispositions.map(({ updateId, disposition }) => [updateId, disposition]), [[1, 'reply']]);
   assert.deepEqual(await state(), { goals: 1, bindings: 1, behind: [goal(501).goalId] });
   assert.deepEqual(starts, []);
+  // From an empty manifest to exactly one direct ref: one source, document and artifact, one ACL pair per commissioned
+  // reader, the `input` binding and the `direct` origin, an expiry that survives the round trip, intake digest cleared.
+  const evidence = { sources: 1, documents: 1, source_acl: 1, document_acl: 1, artifacts: 1, bindings: 1, inputs: 1, directs: 1,
+    far: true, pending: 0 };
+  assert.deepEqual(await intakeEvidenceState(admin, goal(501)), evidence);
 
   // One poll: the Owner reads the bound Goal Topic, a foreign sender writes in it, and a new Topic is accepted.
   // goal-status has no provisioned grant for this Goal, so it is denied and recorded without a reply.
@@ -120,5 +128,11 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   await lane.relay();
   assert.equal(starts.length, 2);
   assert.deepEqual(await state(), { goals: 2, bindings: 2, behind: null });
+  // The duplicate wrote no second evidence row for either Goal.
+  assert.deepEqual(await intakeEvidenceState(admin, goal(501)), evidence);
+  assert.deepEqual(await intakeEvidenceState(admin, goal(503)), evidence);
+  const stored = await withConnection(admin, async sql => GoalSchema.parse((await sql.query(
+    'SELECT body FROM v2.goals WHERE scope_id=$1 AND goal_id=$2', [scopeKey(gogo), goal(501).goalId])).rows[0]?.body));
+  await intakeEvidenceCases(admin, app, commissioned, stored, route, 1);
   t.diagnostic(JSON.stringify({ starts: starts.length, replies: sent.length }));
 }

@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { Client, Connection } from '@temporalio/client';
-import { canonicalDigest } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
+import { telegramIntakeEvidenceBytes } from '../../src/planning/telegram-intake-evidence.ts';
 import { pilotRolePolicy } from '../../src/contracts/g5-pilot-policy.ts';
 import { OPERATION_REGISTRY, rolePolicyDigest } from '../../src/contracts/policy.ts';
 import type { RolePolicy } from '../../src/contracts/policy.ts';
@@ -44,7 +45,9 @@ function configInput(root = custody, overrides: Record<string, unknown> = {}) {
     journal: { directory: join(root, 'journal'), witness: join(root, 'witness.json'), keyFile: join(root, 'secrets', 'journal.key') },
     gateFile: join(root, 'gate'), credentialRoot: join(root, 'credentials'), grantsFile: join(root, 'grants.json'),
     custodyRoot: root, g5CustodyRoots: [g5Root], forbiddenRoots: [join(root, 'share')],
-    pollIntervalMs: 2000, relayIntervalMs: 2000, ...overrides,
+    pollIntervalMs: 2000, relayIntervalMs: 2000,
+    planning: { planner: { keyFile: join(root, 'planner', 'key'), capMicros: 300_000 }, privacyReviewId: 'privacy-review-1' },
+    ...overrides,
   };
 }
 
@@ -181,6 +184,17 @@ void test('#574 TGP-P1 doctor refuses without Owner membership, planning authori
   }
 });
 
+void test('#574 TGP-P1b doctor refuses without planning providers, without a privacy/DPA review or with a key outside custody', async () => {
+  const base = configInput();
+  await assert.rejects(doctorTelegramProduction(fakeHost({ ...base, planning: undefined }), installed()),
+    { message: 'telegram_production_planning_providers' });
+  await assert.rejects(doctorTelegramProduction(fakeHost({ ...base, planning: { ...base.planning, privacyReviewId: undefined } }), installed()),
+    { message: 'telegram_production_provider_review_required' });
+  // A provider key outside the profile's custody root is refused when the config is parsed.
+  assert.throws(() => parseTelegramProductionConfig({ ...base, planning: { ...base.planning,
+    planner: { ...base.planning.planner, keyFile: join(g5Root, 'planner.key') } } }), { message: 'telegram_production_isolation' });
+});
+
 void test('#574 TGP-P1 doctor refuses a custody file that resolves into a G5 pilot custody root', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'tg-production-link-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -216,18 +230,33 @@ void test('#574 TGP-P1 the host reads its DSN, token and journal key from files 
   await assert.rejects(open('postgres://gogo_telegram_app:x@localhost/gogo_telegram'), { message: 'telegram_bot_identity' });
 });
 
+const intakeControl = { goalArtifacts: emptyGoalIntake, intakeKeyId: 'telegram-intake-key',
+  intakeReaders: [{ scope: gogo, principalId: 'planner-worker', actorId: 'planner-worker', purpose: 'planning', export: true }] };
+
 void test('#574 TGP-P1 the poll lane composes intake, bound Topics and wake; P2 paths stay disabled with a reason', async () => {
   const host = fakeHost(configInput());
-  const once = telegramProductionOnceConfig(host, { control: { goalArtifacts: emptyGoalIntake } });
+  const once = telegramProductionOnceConfig(host, { control: intakeControl });
   assert.deepEqual(once.host?.intakeRoute, host.route);
   assert.equal(typeof once.host?.bound?.dispatch, 'function');
   assert.equal(typeof once.wake, 'function');
-  assert.deepEqual(await once.intake.resolve(cli, undefined as never), []);
+  // TGP-P1b: the create stages the Owner's request as the Goal's one direct artifact, in the intake Brain, and a
+  // trusted provisioner (not the generic one) writes its lineage, ACLs and direct origin after the create commits.
+  const goal = { version: 1, path: { scope: gogo, goalId: 'tg-' + 'a'.repeat(64) }, environmentId, owner, phase: 'intake',
+    workflowSequence: 0, projectionLag: 0, objective: 'Sửa câu chào', createdAt: '2026-12-25T08:00:00.000Z' } as const;
+  const staged = await once.intake.resolve(cli, goal);
+  assert.equal(staged.length, 1);
+  const [artifact] = staged;
+  assert.ok(artifact && 'bytes' in artifact);
+  assert.deepEqual(artifact.evidence.brain, 'telegram-intake');
+  assert.equal(artifact.evidence.ref.digest, sha256(telegramIntakeEvidenceBytes(goal, host.route)));
+  assert.equal(artifact.keyId, 'telegram-intake-key');
+  assert.deepEqual(artifact.origin, { kind: 'input', locator: goal.path.goalId, sourceRevision: `${goal.path.goalId}:1` });
+  assert.equal(typeof once.intake.provision, 'function');
   const authority = once.authority as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
   for (const port of ['resolvePlanDigests', 'resolveDecision', 'resolveReplan']) {
     await assert.rejects(authority[port]!(), { message: telegramProductionDisabled.decisions }, port);
   }
-  assert.equal(typeof telegramProductionLanes(host, { control: { goalArtifacts: emptyGoalIntake } }).lane.relay, 'function');
+  assert.equal(typeof telegramProductionLanes(host, { control: intakeControl }).lane.relay, 'function');
 });
 
 void test('#574 TGP-P1 provisioned grants are read live: a Goal provisioned later resolves, a removed grant does not', async t => {

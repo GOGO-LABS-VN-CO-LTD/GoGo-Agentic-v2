@@ -149,6 +149,9 @@ export type GoalArtifactIntake = {
   pool: ConnectionPool;
   encryption: Pick<ArtifactEncryption, 'seal'>;
   resolve(context: TenantContext, goal: Goal): Promise<readonly (Omit<GoalArtifact, 'path'> | ExistingGoalArtifact)[]>;
+  // A trusted provisioner that writes the artifact's own lineage too (TGP-P1b direct intake evidence); absent, the
+  // artifact links to sources and documents that already exist.
+  provision?: (artifact: GoalArtifact) => Promise<void>;
 };
 type ResolvedGoalIntake = { artifacts: Awaited<ReturnType<GoalArtifactIntake['resolve']>>; manifest: string };
 type StageIntake = (sql: Sql, replay: Event | undefined) => Promise<void>;
@@ -821,6 +824,24 @@ export class Commands {
     return event;
   }
 
+  // TGP-P1b (#574): a host restart after a create committed resumes at its ACK without replaying the create. If that
+  // create's artifact intake is still pending (the process stopped before the provisioner committed), the Goal's own
+  // Owner finishes it here with the same manifest; otherwise this is a no-op. Nothing is authorized again.
+  async resumeGoalIntake(context: TenantContext, path: GoalPath) {
+    const target = GoalPathSchema.parse(path);
+    requireContext(context, target.scope, context.scopeEpoch);
+    const intake = await this.broker.run(context, { purpose: operationRegistry.get('goal.create')!.purposes[0]!, action: 'read' }, async sql => {
+      const head = await lockGoal(sql, target, 'metadata');
+      if (!head.intake_digest || intakeCancelled(head) || await requestGoalClosed(sql, target, head)) return undefined;
+      const goal = await readGoalOwner(sql, target);
+      if (!sameSubject(context.principal.subject, goal.owner)) return deny('goal_owner_required');
+      const resolved = await this.#resolveIntake(context, goal);
+      if (resolved.manifest !== head.intake_digest) return deny('incomplete_goal_intake');
+      return resolved;
+    });
+    if (intake) await this.#finishIntake(context, target, intake);
+  }
+
   async reviseRequest(context: TenantContext, input: unknown, environmentId: string) {
     const request = followUpRequest.parse(input);
     const { path, parentDigest, expectedRequestRevision, commandId } = request;
@@ -929,7 +950,8 @@ export class Commands {
     const intake = this.intake ?? deny('goal_artifact_intake_required');
     for (const artifact of artifacts) {
       if ('bytes' in artifact) {
-        await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
+        if (intake.provision) await intake.provision({ ...artifact, path: target });
+        else await provisionGoalArtifact(intake.pool, intake.encryption, { ...artifact, path: target });
       } else {
         await this.broker.run(context, { purpose: artifact.purpose, action: 'read' },
           sql => bindExistingGoalArtifact(intake.pool, sql, target, artifact.evidence, artifact.origin));

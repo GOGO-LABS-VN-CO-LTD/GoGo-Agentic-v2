@@ -121,9 +121,14 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // Two Goals race the window's only planner reservation: the conditional debit serializes them, exactly one commits.
   const raced = await Promise.allSettled([start(first), start(second)]);
   const won = raced.flatMap((result, index) => result.status === 'fulfilled' ? [index] : []);
-  assert.equal(won.length, 1, JSON.stringify(raced.map(result => result.status)));
+  // Diagnostics only (no retry, no catch): a lock cycle names its SQLSTATE, detail and statement context.
+  const failure = (reason: unknown) => {
+    const fields = typeof reason === 'object' && reason !== null ? reason as { code?: unknown; detail?: unknown; where?: unknown } : {};
+    return { message: String(reason), code: fields.code, detail: fields.detail, where: fields.where };
+  };
+  assert.equal(won.length, 1, JSON.stringify(raced.map(result => result.status === 'fulfilled' ? 'fulfilled' : failure(result.reason))));
   const lost = raced.find(result => result.status === 'rejected');
-  assert.ok(lost && denied('budget_reservation_unavailable')(lost.reason), String(lost?.reason));
+  assert.ok(lost && denied('budget_reservation_unavailable')(lost.reason), JSON.stringify(failure(lost?.reason)));
   const winner = won[0] === 0 ? first : second;
   const loser = won[0] === 0 ? second : first;
   const started = (raced[won[0]!] as PromiseFulfilledResult<Awaited<ReturnType<typeof start>>>).value;

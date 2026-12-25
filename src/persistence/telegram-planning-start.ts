@@ -136,7 +136,10 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
     return gate.withAuthorizedIn(sql, operation, decision, async token => {
       gate.requireAuthorizedOperation(token, operation, resource, epoch);
       signal.throwIfAborted();
-      await sql.query('SELECT v2.lock_g2_window($1)', [turn.window]);
+      // No window row lock here. Every Goal on the signed route shares this window row, and the definer's global lock
+      // order is turn advisory -> lock_budget(account, scope/goal) -> the window row's conditional debit (0117). A
+      // FOR SHARE taken here first (lock_g2_window) let two Goals each hold a share lock, one take the account lock and
+      // wait to upgrade on the other's share: 40P01 (#574 PG-A run 51848615369).
       const before = performance.now();
       // One definer: the G3 reservation (route window, account and signed caps), the ledger row and the start commit
       // together, or none does. It derives the lease ID and expiry itself and requires this allow row.

@@ -2,7 +2,11 @@
   "version": 2,
   "gateVersion": 1,
   "roster": [
-    { "slot": "v2", "kind": "check", "script": "check" },
+    {
+      "slot": "v2",
+      "kind": "check",
+      "script": "check"
+    },
     {
       "slot": "integration-v2-unit-a",
       "kind": "tap",
@@ -46,7 +50,9 @@
       "script": "test:it:a",
       "title": "PostgreSQL + pgvector persistence and restore",
       "minimum": 203,
-      "requiredCases": ["G4 #272 Telegram catalog replay with PostgreSQL"]
+      "requiredCases": [
+        "G4 #272 Telegram catalog replay with PostgreSQL"
+      ]
     },
     {
       "slot": "integration-postgres-b-publication",
@@ -229,6 +235,13 @@
       "minimum": 2
     },
     {
+      "slot": "integration-cognee",
+      "kind": "tap",
+      "script": "test:cognee:it",
+      "title": "PROBE F-05 Cognee stack boot",
+      "minimum": 1
+    },
+    {
       "slot": "integration-temporal-br20",
       "kind": "tap",
       "script": "test:temporal-br20:it",
@@ -258,7 +271,9 @@
       "title": "G5 workspace ownership",
       "minimum": 11,
       "requiredCase": "FixRoundResumesSameSessionAndTree",
-      "requiredCases": ["G4 #272 Telegram catalog poll and publication replay"]
+      "requiredCases": [
+        "G4 #272 Telegram catalog poll and publication replay"
+      ]
     }
   ]
 }

@@ -18,16 +18,13 @@ type Settled = NonNullable<Awaited<ReturnType<ClaimedPlanningStore['settle']>>>;
 const settledAs = (outcome: 'succeeded' | 'failed', output: unknown) =>
   ({ usage: { outcome }, output, outputDigest: canonicalDigest(output), observationDigest: 'o'.repeat(64) } as unknown as Settled);
 
-function ports(options: { before?: Settled; after?: Settled; dispatch?: () => Promise<void>; planner?: PlannerResult;
+function ports(options: { before?: Settled; after?: Settled; refused?: boolean; lostAck?: boolean; planner?: PlannerResult;
   parked?: boolean }) {
   const log: string[] = [];
   let settles = 0;
   const value: ClaimedSynthesisPorts = {
     start: () => { log.push('start'); return Promise.resolve({ deadline: performance.now() + 60_000, leaseId: 'lease', leaseEpoch: 1,
-      attemptId: 'invocation', invocation: {} as never, checkLease: async (_signal: AbortSignal, dispatch?: boolean) => {
-        log.push(dispatch ? 'dispatch' : 'check');
-        await options.dispatch?.();
-      } }); },
+      attemptId: 'invocation', invocation: {} as never, checkLease: () => { log.push('check'); return Promise.resolve(undefined); } }); },
     store: {
       observe: observation => { log.push(`observe:${observation.output === null ? 'null' : 'reply'}:${observation.billedUsd ?? '-'}`);
         return Promise.resolve(undefined); },
@@ -37,17 +34,23 @@ function ports(options: { before?: Settled; after?: Settled; dispatch?: () => Pr
       author: (replyDigest, settled) => { log.push(`author:${replyDigest === settled.outputDigest}`);
         return Promise.resolve({ replyDigest, usage: settled.usage }); },
     },
-    planner: () => { log.push('planner'); return Promise.resolve(options.planner
-      ?? { ok: true, receipt: lost, proposal: { candidate: {} }, billedMicros: 50_000 }); },
+    // The provider adapter over IPC: its compare-and-set, the one POST and the request-ID bind all happen behind it.
+    dispatch: (_turn, leaseId) => {
+      log.push(`adapter:${leaseId}`);
+      if (options.lostAck) return Promise.reject(new Error('unavailable'));
+      if (options.refused) return Promise.resolve({ kind: 'refused' as const });
+      return Promise.resolve({ kind: 'answered' as const, result: options.planner
+        ?? { ok: true, receipt: lost, proposal: { candidate: {} }, billedMicros: 50_000 } });
+    },
   };
   return { value, log };
 }
 
-void test('#574 claimed synthesis: start, dispatch fence, one provider call, then seal only after settlement', async () => {
+void test('#574 claimed synthesis: start, then one adapter dispatch (its CAS and POST), then seal only after settlement', async () => {
   const { value, log } = ports({ after: settledAs('succeeded', { candidate: {} }) });
   const result = await runClaimedSynthesis(input, value, 'Plan this objective');
   assert.equal(result.kind, 'sealed');
-  assert.deepEqual(log, ['settle', 'start', 'dispatch', 'planner', 'observe:reply:0.05', 'settle', 'author:true']);
+  assert.deepEqual(log, ['settle', 'start', 'adapter:lease', 'observe:reply:0.05', 'settle', 'author:true']);
 });
 
 void test('#574 claimed synthesis: a started turn is settled from storage and never calls the provider again', async () => {
@@ -59,16 +62,22 @@ void test('#574 claimed synthesis: a started turn is settled from storage and ne
   assert.deepEqual(failed.log, ['settle']);
 });
 
-void test('#574 claimed synthesis: a refused dispatch fence never reaches the provider or records an observation', async () => {
-  const { value, log } = ports({ dispatch: () => Promise.reject(new Error('claimed_planning_deadline')) });
-  await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective'), /claimed_planning_deadline/u);
-  assert.deepEqual(log, ['settle', 'start', 'dispatch']);
+void test('#574 claimed synthesis: a dispatch the adapter refused records no observation', async () => {
+  const { value, log } = ports({ refused: true });
+  await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective'), /claimed_planning_dispatch_refused/u);
+  assert.deepEqual(log, ['settle', 'start', 'adapter:lease']);
+});
+
+void test('#574 claimed synthesis: a lost adapter answer records no observation and is not retried by the worker', async () => {
+  const { value, log } = ports({ lostAck: true });
+  await assert.rejects(runClaimedSynthesis(input, value, 'Plan this objective'), /unavailable/u);
+  assert.deepEqual(log, ['settle', 'start', 'adapter:lease']);
 });
 
 void test('#574 claimed synthesis: a refused planner reply settles as failed and is never sealed', async () => {
   const { value, log } = ports({ planner: { ok: false, code: 'planner_over_cap', receipt: lost }, after: settledAs('failed', null) });
   assert.equal((await runClaimedSynthesis(input, value, 'Plan this objective')).kind, 'failed');
-  assert.deepEqual(log, ['settle', 'start', 'dispatch', 'planner', 'observe:null:-', 'settle']);
+  assert.deepEqual(log, ['settle', 'start', 'adapter:lease', 'observe:null:-', 'settle']);
 });
 
 void test('#574 claimed synthesis: a dispatched start with a lost reply stays parked; the worker never reconciles it', async () => {

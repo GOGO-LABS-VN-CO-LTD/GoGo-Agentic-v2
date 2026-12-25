@@ -7,6 +7,8 @@ import type { ConnectionPool, Sql } from './postgres.ts';
 import { scopeParts, transaction, withConnection } from './postgres.ts';
 import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
 import type { ClaimedTurn } from './telegram-planning-turns.ts';
+import type { PlannerResult, PlannerTurn } from '../entry/production-planning.ts';
+import { MAX_PROMPT_BYTES } from '../reasoning/routes.ts';
 
 // TGP-P1b budget (#574, tgp1b-budget.md §1, §3; tgp1b-cap.md §2): the trusted side of a claimed turn. The worker
 // session never writes a settlement fact, a provider request ID or a stop proof; these run on the provisioning identity
@@ -46,6 +48,43 @@ export class ClaimedProviderRequests {
       'SELECT v2.record_telegram_planning_provider_request($1,$2,$3) AS ok', [turn.turnId, id.parse(leaseId), id.parse(providerRequestId)]))
       .rows[0]?.ok);
     if (ok !== true) return deny('claimed_planning_provider_request_unbound');
+  }
+}
+
+// tgp1b-adapter.md: the planner dispatch, run by the provider adapter (its own process, UID and provider key) for one
+// IPC request of the worker. Only the caller whose compare-and-set moves the start pending -> dispatched (0118) sends
+// the one provider POST; a replayed or concurrent request finds the start dispatched and sends nothing. The POST runs
+// on the lease's own deadline, never on the worker's connection, and the request ID the provider returned is bound to
+// the turn before the reply goes back, refusals and over-cap replies included. A crash between the POST and the bind
+// leaves the start dispatched and unbound: the reservation stays and the turn is parked for the reconciler; nothing is
+// ever sent again. A reply without any provider request ID binds nothing and parks the same way.
+export type ClaimedDispatchOutcome = { kind: 'answered'; result: PlannerResult } | { kind: 'refused' };
+export type ClaimedDispatch = (turn: ClaimedTurn, leaseId: string, prompt: string, signal: AbortSignal) => Promise<ClaimedDispatchOutcome>;
+const Dispatched = z.strictObject({ turnId: id, invocation: z.unknown(), leaseId: id, remainingMs: z.number().nonnegative() });
+
+export class ClaimedPlannerDispatch {
+  readonly #requests: ClaimedProviderRequests;
+  constructor(private readonly pool: ConnectionPool, private readonly environmentId: string, private readonly planner: PlannerTurn) {
+    this.#requests = new ClaimedProviderRequests(pool, environmentId);
+  }
+
+  async dispatch(input: ClaimedTurn, leaseId: string, prompt: string): Promise<ClaimedDispatchOutcome> {
+    const turn = ClaimedTurnSchema.parse(input);
+    const lease = id.parse(leaseId);
+    // Refused before the compare-and-set: a start is never marked dispatched for a request that cannot be sent.
+    if (turn.role !== 'synthesis' || turn.invocation.route !== 'api') return deny('claimed_turn_binding');
+    if (Buffer.byteLength(prompt) > MAX_PROMPT_BYTES) return deny('context_prompt_too_large');
+    const claimed: unknown = await provision(this.pool, turn, this.environmentId, async sql => (await sql.query(
+      'SELECT v2.dispatch_claimed_turn($1,$2) AS dispatched', [turn.turnId, lease])).rows[0]?.dispatched);
+    if (claimed == null) return { kind: 'refused' };
+    const won = Dispatched.parse(claimed);
+    if (won.turnId !== turn.turnId || won.leaseId !== lease || canonicalDigest(won.invocation) !== canonicalDigest(turn.invocation)) {
+      return deny('claimed_turn_binding');
+    }
+    const result = await this.planner(prompt, AbortSignal.timeout(Math.max(1, won.remainingMs)));
+    const requestId = result.receipt.providerRequestId;
+    if (requestId !== null) await this.#requests.bind(turn, lease, requestId);
+    return { kind: 'answered', result };
   }
 }
 

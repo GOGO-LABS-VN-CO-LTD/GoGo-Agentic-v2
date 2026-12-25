@@ -151,16 +151,13 @@ export async function startClaimedPlanningTurn(input: ClaimedStart) {
     });
   }, signal);
 
-  // Dispatch moves pending -> dispatched once under the create fence; a plain check keeps the lease honest while the
-  // provider runs. Either failing aborts the call.
-  const checkLease = async (lifetime: AbortSignal, dispatch = false) => {
+  // A plain lease check. The dispatch itself (pending -> dispatched, under the attempt fence) is the provider adapter's
+  // compare-and-set (0118 `dispatch_claimed_turn`, tgp1b-adapter.md); the worker's dispatch path is closed.
+  const checkLease = async (lifetime: AbortSignal) => {
     lifetime.throwIfAborted();
     if (performance.now() >= lease.deadline) return deny('claimed_planning_deadline');
-    const ok = await broker.run(context, access, async sql => {
-      if (dispatch) await planning.fence(sql, turn.claim, goal);
-      return (await sql.query('SELECT v2.check_telegram_planning_start($1,$2,$3,$4) AS ok',
-        [turn.turnId, turn.claim.grantSetDigest, lease.leaseId, dispatch])).rows[0]?.ok === true;
-    }, lifetime);
+    const ok = await broker.run(context, access, async sql => (await sql.query('SELECT v2.check_telegram_planning_start($1,$2,$3,false) AS ok',
+      [turn.turnId, turn.claim.grantSetDigest, lease.leaseId])).rows[0]?.ok === true, lifetime);
     if (!ok || performance.now() >= lease.deadline) return deny('claimed_planning_deadline');
   };
   return { ...lease, checkLease };

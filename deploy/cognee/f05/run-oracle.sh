@@ -108,6 +108,17 @@ if [[ "$command" == up && -n "$out" && -n "${3:-}" && -n "${4:-}" ]]; then
   : "${gate_image:?images.env lacks gate_image}" "${collector_image:?images.env lacks collector_image}"
   # shellcheck disable=SC1091
   . "$run/stack.env"
+  # Third-party images (postgres, front) are fetched only here, each by the exact digest compose.yml pins, and must
+  # carry that digest afterwards; `up` keeps --pull never, so nothing resolves a tag or floats.
+  pinned=$(sed -n 's/^ *image: *\([^ ]*@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$here/compose.yml")
+  [[ $(wc -l <<< "$pinned") -eq 2 ]] || { echo "F05 up: expected 2 digest-pinned images in compose.yml" >&2; exit 1; }
+  while read -r ref; do
+    docker pull --quiet "$ref" >> "$run/pull.log" 2>&1 || { tail -n 20 "$run/pull.log" >&2; exit 1; }
+    want="${ref%%:*}@${ref##*@}"
+    docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" | grep -Fxq "$want" ||
+      { echo "F05 up: $ref does not carry $want" >&2; exit 1; }
+    printf 'F05 up: third-party %s\n' "$want" >&2
+  done <<< "$pinned"
   docker image tag "$gate_image" "gogo-f05-gate:$F05_RUN_ID"
   docker image tag "$collector_image" "gogo-f05-collector:$F05_RUN_ID"
   free() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }

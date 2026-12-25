@@ -1338,4 +1338,9 @@ async function verifyLifecycle(t: TestContext, topology: TemporalTopology, pool:
     });
   }
 
+  // TGP-P1 (#574) F-08: production Telegram lane, real PostgreSQL + Temporal, both crash windows.
+  await t.test('#574 TGP-P1 production lane starts one Temporal execution per Goal across both crash windows', async st => {
+    const { telegramProductionTemporalCase } = await import('./temporal-telegram-production.ts');
+    await telegramProductionTemporalCase(st, topology, ownerContext, endpoint);
+  });
 }

@@ -27,6 +27,7 @@ import { workflowKey } from '../../src/persistence/commands.ts';
 import { opaqueWorkflowId } from '../../src/temporal/wire.ts';
 import { fixtureDeployment } from '../integration/pg-fixture.ts';
 import { integrationDeployment } from '../integration/worker-entry.ts';
+import { writeBrainMaterial } from '../brain/reasoning-worker-brain-fixture.ts';
 import { readBr07Ledger, br07Markers, br07Text, readBr07Frozen, recordBr07, refSpan } from '../integration/br07-recorder.ts';
 
 const objective = 'Which branch integrates group PRs?';
@@ -301,7 +302,7 @@ void test('BR-07 Worker api-turn records the evidence section at the transport',
   const text = 'The retention period requires an Owner decision.';
   const item = readmeEvidence(text);
   await writeFile(config, JSON.stringify({
-    directory, key: '0'.repeat(64), grants: {}, br07: { marker: text, foreign: 'BR07-FOREIGN', revoked: 'BR07-REVOKED' },
+    directory, brainDirectory: writeBrainMaterial(directory, fixtureDeployment.environmentId), key: '0'.repeat(64), grants: {}, br07: { marker: text, foreign: 'BR07-FOREIGN', revoked: 'BR07-REVOKED' },
     cases: { [goalId]: { artifact: { evidence: { ref: item.ref } }, deliveries: { 'entry-a': 'br07-test-attempt' } } },
   }));
   const scope = { ...gogo, productId: 'br07-worker-entry' };

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
-import { sha256 } from '../../src/contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../../src/contracts/digests.ts';
 import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import { PostgresBrainAudit } from '../../src/persistence/brain-audit.ts';
 import { PrincipalBroker } from '../../src/persistence/policy.ts';
@@ -11,7 +11,8 @@ import type { TelegramIntakeRoute } from '../../src/persistence/telegram-intake.
 import { installTelegramPlanningManifest, readTelegramPlanningManifest } from '../../src/persistence/telegram-planning-manifest.ts';
 import { modelIdentity } from '../../src/reasoning/routes.ts';
 import { gogo, workspace } from '../contracts/fixtures.ts';
-import { planningTestClaims, planningTestKey, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
+import { planningLauncherManifest, planningLauncherPin, planningTestClaims, planningTestKey, planningTestWindow, signPlanningManifest }
+  from '../fixtures/telegram-planning-manifest.ts';
 import type { TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
 import { fixtureDeployment, provision } from './pg-fixture.ts';
 
@@ -29,19 +30,31 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await provision(admin, async sql => {
     await sql.query('INSERT INTO v2.g5_owner_key_pin (environment_id,spki_digest,spki) VALUES ($1,$2,$3)',
       [fixtureDeployment.environmentId, key.signerKeyId, key.publicKey.export({ format: 'der', type: 'spki' })]);
-    for (const [service, privileges, purposes] of [['planning-worker', ['command', 'dispatch'], ['command', 'planning', 'reason']],
+    for (const [service, privileges, purposes] of [['planning-worker', ['command', 'dispatch', 'read', 'export'], ['command', 'planning', 'reason', 'verify']],
       ['origin-reader', ['goal_read'], ['command']]] as const) {
       await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
         VALUES ($1,$2,$2,'service',$3,$5,$4)`, [scope, service, owner.scopeEpoch, privileges, purposes]);
       await sql.query(`INSERT INTO v2.identity_bindings (channel,external_digest,actor_id,scope_id,principal_id,epoch,active)
         VALUES ('worker',$1,$2,$3,$2,$4,true)`, [sha256(service), service, scope, owner.scopeEpoch]);
     }
+    // tgp1b-producer.md §2a: both slots' read-only launchers registered and enabled for the signed window, and that
+    // window open (lane g3) around now. Test qualification values; production ones are Owner commissions.
+    for (const destination of ['openrouter', 'claude'] as const) {
+      const manifest = planningLauncherManifest(gogo, destination);
+      const key = [scope, manifest.manifestId, manifest.manifestVersion];
+      await sql.query('INSERT INTO v2.tool_manifests VALUES ($1,$2,$3,$4,$5)', [...key, canonicalDigest(manifest), manifest]);
+      await sql.query('INSERT INTO v2.tool_enablement VALUES ($1,$2,$3,true)', key);
+    }
+    await sql.query(`INSERT INTO v2.reasoning_windows (scope_id,window_id,starts_at,ends_at,max_calls,openrouter_cap_micros,lane)
+      VALUES ($1,$2,statement_timestamp()-interval '1 minute',statement_timestamp()+interval '23 hours',20,5000000,'g3')`,
+    [scope, planningTestWindow]);
   });
   const binding = { environmentId: fixtureDeployment.environmentId, scope: gogo, route, planner: modelIdentity(productionPlannerRoute),
     critic: modelIdentity(productionCriticRoute), now: new Date() };
   const claims = planningTestClaims({ environmentId: fixtureDeployment.environmentId, scope: gogo, route, signerKeyId: key.signerKeyId,
     worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
     policyVersion: fixtureDeployment.rolePolicy.policyId });
+  const claimsFor = (draft: TelegramPlanningClaims) => signPlanningManifest(draft, key.privateKey);
   const edit = (change: (draft: TelegramPlanningClaims) => void, signer = key.privateKey) => {
     const draft = structuredClone(claims);
     change(draft);
@@ -61,6 +74,31 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => {
     draft.worker = { actorId: 'origin-reader', principalId: 'origin-reader' }; }), binding),
   { message: 'planning_manifest_subjects' });
+  // tgp1b-producer.md §2a: a worker without read/export/verify, a launcher disabled or bound to another window, or a
+  // pin with another digest installs nothing.
+  await provision(admin, sql => sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+    VALUES ($1,'partial-worker','partial-worker','service',$2,ARRAY['command','planning','reason'],ARRAY['command','dispatch'])`,
+  [scope, owner.scopeEpoch]).then(() => undefined));
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => {
+    draft.worker = { actorId: 'partial-worker', principalId: 'partial-worker' }; }), binding),
+  { message: 'planning_manifest_subjects' });
+  await assert.rejects(installTelegramPlanningManifest(admin, edit(draft => {
+    draft.providerGrantPolicy.launchers.challenger.manifestHash = 'e'.repeat(64); }), binding),
+  { message: 'planning_manifest_launchers' });
+  const challenger = planningLauncherManifest(gogo, 'claude');
+  const toggle = (enabled: boolean) => provision(admin, sql => sql.query(`UPDATE v2.tool_enablement SET enabled=$4
+    WHERE scope_id=$1 AND manifest_id=$2 AND manifest_version=$3`, [scope, challenger.manifestId, challenger.manifestVersion, enabled])
+    .then(() => undefined));
+  await toggle(false);
+  await assert.rejects(installTelegramPlanningManifest(admin, claimsFor(claims), binding), { message: 'planning_manifest_launchers' });
+  await toggle(true);
+  // Another window: the signed window's launchers are not registered for it.
+  const otherWindow = structuredClone(claims);
+  otherWindow.budget.windowId = 'window-2';
+  for (const [slot, destination] of [['synthesis', 'openrouter'], ['challenger', 'claude']] as const) {
+    otherWindow.providerGrantPolicy.launchers[slot] = planningLauncherPin(gogo, destination, 'window-2');
+  }
+  await assert.rejects(installTelegramPlanningManifest(admin, claimsFor(otherWindow), binding), { message: 'planning_manifest_launchers' });
   await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 1; }), binding);
   const pinned = await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding);
   await installTelegramPlanningManifest(admin, edit(draft => { draft.revision = 2; }), binding);
@@ -96,8 +134,9 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   assert.equal(await readerBroker.transactions.run(reader, command, origins), 1);
   await assert.rejects(readerBroker.transactions.run(reader, command, sql => readTelegramPlanningManifest(sql, binding)),
     { message: 'planning_manifest_unpinned' });
-  // Another purpose binds no membership: neither origin nor pin is visible.
-  assert.equal(await workerBroker.transactions.run(worker, { purpose: 'reason', action: 'read' }, origins), 0);
+  // A purpose outside the worker's profile binds no membership: neither origin nor pin is visible. (`reason` and `verify`
+  // are in the 2a profile, tgp1b-producer.md §0; `execution` never is.)
+  assert.equal(await workerBroker.transactions.run(worker, { purpose: 'execution', action: 'read' }, origins), 0);
 
   // The audit path: the same `command` membership writes the Brain `none` record; goal_read cannot.
   const auditBinding = (activityId: string) => Object.freeze({

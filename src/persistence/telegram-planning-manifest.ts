@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { sha256 } from '../contracts/digests.ts';
+import { canonicalDigest, sha256 } from '../contracts/digests.ts';
+import { ToolManifestSchema } from '../contracts/expansion.ts';
 import { digest, revision } from '../contracts/scope.ts';
 import { planningWorkerPrivileges, planningWorkerPurposes, requireTelegramPlanningClaims, SignedTelegramPlanningManifestSchema,
   telegramPlanningManifestBytes, verifyTelegramPlanningManifest } from '../planning/telegram-planning-manifest.ts';
@@ -22,6 +23,7 @@ export async function installTelegramPlanningManifest(pool: ConnectionPool, sign
     const verified = verifyTelegramPlanningManifest(signed, { ...binding, key, signerKeyId: g5OwnerSpkiDigest(key) });
     const { claims } = verified;
     await requireManifestSubjects(sql, claims, binding.route.ownerUserId);
+    await requirePlanningLaunchers(sql, claims);
     const saved = await sql.query(`SELECT manifest_digest FROM v2.telegram_planning_manifests
       WHERE (environment_id, route_id, revision) = ($1,$2,$3)`, [claims.environmentId, claims.routeId, claims.revision]);
     if (saved.rows.length) {
@@ -56,6 +58,22 @@ async function requireManifestSubjects(sql: Sql, claims: TelegramPlanningClaims,
   [scopeKey(claims.scope), sha256(ownerUserId), grantor.actorId, grantor.principalId, claims.worker.actorId, claims.worker.principalId,
     [...planningWorkerPrivileges], [...planningWorkerPurposes]]);
   if (rows[0]?.owner !== true || rows[0]?.worker !== true) throw new Error('planning_manifest_subjects');
+}
+
+// Both pinned launchers are registered read-only, enabled, with exactly the pinned digest, destination and the signed
+// budget window as their rate and budget scope. Read by the installer (provision) and the doctor (worker, `command`).
+export async function requirePlanningLaunchers(sql: Sql, claims: TelegramPlanningClaims) {
+  for (const pin of Object.values(claims.providerGrantPolicy.launchers)) {
+    const { rows } = await sql.query(`SELECT t.digest, t.body, e.enabled FROM v2.tool_manifests t JOIN v2.tool_enablement e
+      USING (scope_id, manifest_id, manifest_version) WHERE t.scope_id=$1 AND t.manifest_id=$2 AND t.manifest_version=$3`,
+    [scopeKey(claims.scope), pin.manifestId, pin.manifestVersion]);
+    const body = rows.length === 1 ? ToolManifestSchema.safeParse(rows[0]?.body).data : undefined;
+    if (!body || rows[0]?.enabled !== true || rows[0]?.digest !== pin.manifestHash || canonicalDigest(body) !== pin.manifestHash
+        || body.approvalClass !== 'read_only' || body.destination !== pin.destination || body.capability.capabilityId !== pin.manifestId
+        || body.rateScopeId !== claims.budget.windowId || body.budgetScopeId !== claims.budget.windowId) {
+      throw new Error('planning_manifest_launchers');
+    }
+  }
 }
 
 const PinRow = z.object({ revision: z.coerce.number().pipe(revision.min(1)), manifest_digest: digest, signer_digest: digest,

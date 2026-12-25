@@ -19,7 +19,7 @@ import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import { TelegramProductionConfigSchema, telegramPollOperator, telegramProductionRoute } from './telegram-production-config.ts';
 import { provisionedGrant, telegramProductionProviderKeys, within } from './telegram-production-config.ts';
 import { modelIdentity } from '../reasoning/routes.ts';
-import { readTelegramPlanningManifest } from '../persistence/telegram-planning-manifest.ts';
+import { readTelegramPlanningManifest, requirePlanningLaunchers } from '../persistence/telegram-planning-manifest.ts';
 import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/telegram-planning-manifest.ts';
 import { productionCriticRoute, productionPlannerRoute, productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
 import type { TelegramProductionConfig, TelegramProductionDeployment, TelegramProductionHost } from './telegram-production-config.ts';
@@ -207,6 +207,8 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
           || claims.publishGrantPolicy.policyVersion !== config.rolePolicy.policyId) {
         throw new Error('manifest');
       }
+      // tgp1b-producer.md §2a: both pinned launchers registered, enabled and bound to the signed window.
+      await requirePlanningLaunchers(sql, claims);
     }), 'telegram_production_planning_manifest');
   }
   await check(() => host.verifyBot(), 'telegram_bot_identity');

@@ -138,6 +138,6 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   await intakeEvidenceCases(admin, app, commissioned, stored, route, 1);
   // TGP-P1b step 2: the planning manifest commission and the worker membership, on the same database and Goal.
   const commission = await telegramPlanningCommissionCases({ admin, app, journal, owner, route, goal: goal(501) });
-  await telegramPlanningClaimCases({ admin, goal: goal(501), owner, commission });
+  await telegramPlanningClaimCases({ admin, goal: goal(501), other: goal(503), owner, commission });
   t.diagnostic(JSON.stringify({ starts: starts.length, replies: sent.length }));
 }

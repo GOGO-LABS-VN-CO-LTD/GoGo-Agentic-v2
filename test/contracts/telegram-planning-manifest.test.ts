@@ -5,10 +5,10 @@ import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/p
 import { installTelegramPlanningManifest, readTelegramPlanningManifest } from '../../src/persistence/telegram-planning-manifest.ts';
 import type { ConnectionPool, Sql } from '../../src/persistence/postgres.ts';
 import { telegramIntakeRouteId } from '../../src/persistence/telegram-intake.ts';
-import { modelIdentity } from '../../src/reasoning/routes.ts';
+import { launcherTool, modelIdentity } from '../../src/reasoning/routes.ts';
 import { telegramPlanningManifestBytes, verifyTelegramPlanningManifest } from '../../src/planning/telegram-planning-manifest.ts';
 import type { SignedTelegramPlanningManifest, TelegramPlanningClaims } from '../../src/planning/telegram-planning-manifest.ts';
-import { planningTestClaims, planningTestKey, planningTestNow, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
+import { planningLauncherRows, planningTestClaims, planningTestKey, planningTestNow, signPlanningManifest } from '../fixtures/telegram-planning-manifest.ts';
 import { gogo, workspace } from './fixtures.ts';
 
 const environmentId = 'tg-production';
@@ -80,6 +80,28 @@ void test('#574 TGP-P1b the planning manifest catalog resolves and the route sta
   }
 });
 
+void test('#574 TGP-P1b 2a the planning manifest carries the provider grant policy with both slots\' window-bound launchers', () => {
+  // A publish-only manifest (pre-2a) never parses: the claim has no provider policy to mint from.
+  const publishOnly = structuredClone(claims) as Partial<TelegramPlanningClaims>;
+  delete publishOnly.providerGrantPolicy;
+  assert.throws(() => verifyTelegramPlanningManifest(signPlanningManifest(publishOnly as TelegramPlanningClaims, key.privateKey), verifying),
+    { message: 'planning_manifest_invalid' });
+  // TTL above the release ceiling, or an extra field, never parses.
+  for (const change of [(draft: TelegramPlanningClaims) => { draft.providerGrantPolicy.ttlSeconds = 3601; },
+    (draft: TelegramPlanningClaims) => { Object.assign(draft.providerGrantPolicy, { exportAll: true }); }]) {
+    assert.throws(() => verifyTelegramPlanningManifest(edit(change), verifying), { message: 'planning_manifest_invalid' });
+  }
+  // Launchers swapped between slots, another window's version, another manifest ID: refused.
+  for (const change of [
+    (draft: TelegramPlanningClaims) => { const { synthesis, challenger } = draft.providerGrantPolicy.launchers;
+      draft.providerGrantPolicy.launchers = { synthesis: challenger, challenger: synthesis }; },
+    (draft: TelegramPlanningClaims) => { draft.providerGrantPolicy.launchers.synthesis.manifestVersion = launcherTool('openrouter', 'window-2').manifestVersion; },
+    (draft: TelegramPlanningClaims) => { draft.providerGrantPolicy.launchers.challenger.manifestId = 'reasoning-launcher-codex'; },
+    (draft: TelegramPlanningClaims) => { draft.budget.windowId = 'window-2'; },
+  ]) assert.throws(() => verifyTelegramPlanningManifest(edit(change), verifying), { message: 'planning_manifest_launchers' });
+  assert.equal(verifyTelegramPlanningManifest(signed, verifying).claims.providerGrantPolicy.launchers.synthesis.destination, 'openrouter');
+});
+
 type Row = { revision: number; manifest_digest: string; signer_digest: string; body: unknown };
 
 function readSql(rows: Row[]): Sql {
@@ -103,7 +125,8 @@ void test('#574 TGP-P1b the pinned planning manifest reads back only with its ow
 });
 
 // A recording v2_provision connection: the Owner pin, the installed revisions and the forward-only trigger.
-function installPool(installed: Map<number, string>, pin = key.publicKey, subjects = { owner: true, worker: true }) {
+function installPool(installed: Map<number, string>, pin = key.publicKey, subjects = { owner: true, worker: true },
+  launcher?: Parameters<typeof planningLauncherRows>[2]) {
   const log: string[] = [];
   const pool = { end: () => Promise.resolve(), connect: () => Promise.resolve({
     release() {},
@@ -113,9 +136,13 @@ function installPool(installed: Map<number, string>, pin = key.publicKey, subjec
         return Promise.resolve({ rows: [{ spki: pin.export({ format: 'der', type: 'spki' }),
           spki_digest: sha256(pin.export({ format: 'der', type: 'spki' })) }], rowCount: 1 });
       }
+      if (statement.includes('FROM v2.tool_manifests t JOIN v2.tool_enablement e')) {
+        const rows = planningLauncherRows(gogo, args, launcher);
+        return Promise.resolve({ rows, rowCount: rows.length });
+      }
       if (statement.includes('FROM v2.identity_bindings i')) {
-        // The worker must hold command+dispatch for command, planning and reason (claimed synthesis start).
-        assert.deepEqual([args[6], args[7]], [['command', 'dispatch'], ['command', 'planning', 'reason']]);
+        // The worker's full planning profile (tgp1b-producer.md §0).
+        assert.deepEqual([args[6], args[7]], [['command', 'dispatch', 'read', 'export'], ['command', 'planning', 'reason', 'verify']]);
         return Promise.resolve({ rows: [{ owner: subjects.owner, worker: subjects.worker }], rowCount: 1 });
       }
       if (statement.includes('SELECT manifest_digest')) {
@@ -155,6 +182,13 @@ void test('#574 TGP-P1b the installer verifies against the pinned Owner key, app
   await assert.rejects(installTelegramPlanningManifest(pool, foreign, binding), { message: 'planning_manifest_signature' });
   assert.deepEqual([...installed.keys()], [1, 3]);
   // The signed grantor must be the route's bound Owner and the worker a service member for command and planning.
+  // tgp1b-producer.md §2a: a disabled launcher installs nothing.
+  {
+    const fresh = new Map<number, string>();
+    await assert.rejects(installTelegramPlanningManifest(installPool(fresh, key.publicKey, undefined, row => ({ ...row, enabled: false })).pool,
+      signed, binding), { message: 'planning_manifest_launchers' });
+    assert.equal(fresh.size, 0);
+  }
   for (const subjects of [{ owner: false, worker: true }, { owner: true, worker: false }]) {
     const fresh = new Map<number, string>();
     await assert.rejects(installTelegramPlanningManifest(installPool(fresh, key.publicKey, subjects).pool, signed, binding),

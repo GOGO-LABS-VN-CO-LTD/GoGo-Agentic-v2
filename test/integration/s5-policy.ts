@@ -186,7 +186,7 @@ export const S5_SEEDED_TABLES = ['action_intents', 'approvals', 'benchmark_recor
   ...criticTables, 'pilot_planner_turns', 'pilot_planning_envelopes', 'plan_critique_drafts', 'plan_critique_entries', 'plan_tasks', 'plan_versions', 'reasoning_content', 'reasoning_notices',
   'reasoning_requests', 'reasoning_retries', 'reasoning_segments', 'reasoning_turns', 'reasoning_windows', 'replan_decisions',
   'replan_resolutions', 'replan_triggers', 'run_checkpoints', 'run_checkpoint_outbox', 'scheduler_claim_successions', 'scheduler_claims', 'scheduler_turns', 'skill_versions', 'task_fences',
-  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_planning_attempts', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
+  'telegram_bindings', 'telegram_intake_routes', 'telegram_intake_topics', 'telegram_planning_attempts', 'telegram_planning_attempt_grants', 'telegram_polls', 'telegram_updates', 'telegram_review_feedback', 'tool_enablement', 'tool_manifests', 'usage_ledger',
   'usage_reservations', 'v1_import_history', 'workflow_steps'] as const;
 const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'reasoning_content.stage': 'observed',
   'reasoning_turns.stage': 'prepared', 'brain_turn_records.outcome': 'ok', 'effect_receipts.status': 'confirmed',
@@ -196,6 +196,7 @@ const ENUMS: Record<string, string> = { 'benchmark_records.stage': 'claimed', 'r
   'g5_attempt_cancellations.disposition': 'cancelled', 'goal_evidence_origins.origin': 'direct', 'v1_import_history.watermark': '0'.repeat(40),
   'reasoning_segments.status': 'complete', 'leases.state': 'held', 'audit.event_kind': 'action',
   'outbox.delivery_channel': 'events', 'reasoning_notices.provider': 'codex',
+  'telegram_planning_attempt_grants.binding': 'publish', 'telegram_planning_attempt_grants.resource_kind': 'plan',
   'budget_window_bindings.lane': 'g3', 'reasoning_windows.lane': 'g3', 'replan_resolutions.decision': 'repair', 'usage_ledger.kind': 'reservation',
   'goal_role_routes.role': 'challenger', 'pilot_critic_turns.slot': 'ba', 'telegram_updates.disposition': 'rejected',
   'telegram_review_feedback.subtype': 'question', 'telegram_review_feedback.sender_id': '401', 'workflow_steps.phase': 'planning' };
@@ -231,6 +232,13 @@ export function seedRow(table: string, columns: readonly Column[], scope: Scope,
     else if (key === 'telegram_planning_attempts.issued_at') row[name] = early;
     else if (key === 'telegram_planning_attempts.expires_at') row[name] = new Date(Date.parse(early) + 1_800_000).toISOString();
     else if (key === 'telegram_planning_attempts.worker_actor' || key === 'telegram_planning_attempts.worker_principal') row[name] = owner;
+    // 0115 binding rows: the seeded attempt's own publish binding (same derived attempt and grant IDs, same TTL rule).
+    else if (table === 'telegram_planning_attempt_grants' && ['attempt_id', 'grant_id'].includes(name)) {
+      row[name] = `tgp-${name === 'attempt_id' ? 'attempt' : 'publish'}-${sha256(`${name}${scopeKey(scope)}${suffix}`)}`;
+    } else if (key === 'telegram_planning_attempt_grants.revision') row[name] = 1;
+    else if (key === 'telegram_planning_attempt_grants.revoke_epoch') row[name] = 0;
+    else if (key === 'telegram_planning_attempt_grants.issued_at') row[name] = early;
+    else if (key === 'telegram_planning_attempt_grants.expires_at') row[name] = new Date(Date.parse(early) + 1_800_000).toISOString();
     else if (NULLS.has(key) || (!column.notnull && !['lease_id', 'lease_epoch', 'task_id'].includes(name))) row[name] = null;
     else if (key === 'g5_attempt_cancellations.claim_request_id') row[name] = 's5-request_id';
     else if (key === 'g5_publish_dispatches.attempt_id') row[name] = 's5-publish-attempt';
@@ -790,11 +798,14 @@ async function matrixCase(f: Fixture, t: TestContext) {
     const result: Record<string, { scope: string; principal: string | null; n: number }[]> = {};
     for (const table of tables) {
       if (!table.scoped) continue;
-      // 0114 names its owning worker worker_principal; it is the actor column of the `actor: true` rule.
+      // 0114 names its owning worker worker_principal; it is the actor column of the `actor: true` rule. A 0115 binding
+      // row belongs to its attempt's worker.
       const principal = table.columns.some(column => column.name === 'principal_id') ? 'principal_id'
-        : table.columns.some(column => column.name === 'worker_principal') ? 'worker_principal' : 'NULL';
-      result[table.name] = (await sql.query(`SELECT scope_id AS scope, ${principal}::text AS principal, count(*)::int AS n
-        FROM v2.${table.name} GROUP BY 1,2`)).rows as { scope: string; principal: string | null; n: number }[];
+        : table.columns.some(column => column.name === 'worker_principal') ? 'worker_principal'
+          : table.name === 'telegram_planning_attempt_grants' ? `(SELECT a.worker_principal FROM v2.telegram_planning_attempts a
+            WHERE (a.scope_id, a.attempt_id) = (t.scope_id, t.attempt_id))` : 'NULL';
+      result[table.name] = (await sql.query(`SELECT t.scope_id AS scope, ${principal}::text AS principal, count(*)::int AS n
+        FROM v2.${table.name} t GROUP BY 1,2`)).rows as { scope: string; principal: string | null; n: number }[];
     }
     return result;
   });

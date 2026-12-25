@@ -371,6 +371,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
 
     // Astra F-01 (#357): Telegram receives the reply, the response is lost, launchd relaunches.
     // The update is answered at most once: the relaunch polls past it and sends nothing.
+    // Its receipt stays reply_pending: the ACK was never confirmed.
     await gate('open');
     const offset = () => (pollRequests().at(-1)?.body as { offset: number }).offset;
     poll = res => { if (offset() <= 103) success(res, update(103)); else success(res); };
@@ -383,7 +384,7 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
     assert.equal(sends().length, 3, 'the relaunch sent the same reply again');
     assert.deepEqual(pollRequests().map(({ body }) => (body as { offset: number }).offset).slice(-2), [103, 104]);
     assert.deepEqual(await ledger(), [{ update_id: 101, disposition: 'reply' }, { update_id: 102, disposition: 'reply' },
-      { update_id: 103, disposition: 'reply' }]);
+      { update_id: 103, disposition: 'reply_pending' }]);
 
     for (const [id, refusal] of [[104, 'telegram_gate_closed'], [105, 'telegram_host_binding_lost']] as const) {
       await gate('open');
@@ -410,7 +411,8 @@ void test(scenario ?? 'missing scenario', { timeout: 76_000 }, async t => {
       assert.equal(sends().length - sentBefore, 0, 'reply sent after host authorization changed');
       assert.deepEqual(result, { code: 1, output: { status: 'blocked', code: refusal } });
       assert.deepEqual(await cursor(), [{ state: 'ready', next_offset: id + 1 }]);
-      assert.deepEqual((await ledger()).at(-1), { update_id: id, disposition: 'reply' });
+      // The pending receipt committed before the send fence refused it.
+      assert.deepEqual((await ledger()).at(-1), { update_id: id, disposition: 'blocked_before_send' });
     }
   } else {
     assert.equal(scenario, 'custody');

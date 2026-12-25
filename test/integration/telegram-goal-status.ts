@@ -245,7 +245,13 @@ export async function telegramGoalStatusCases(t: TestContext, { admin, app, jour
     }
   });
 
-  await t.test('#353 the host pilot shows the confirmed PR from its publish ledger', async () => {
+  await t.test('#353 the host pilot shows the confirmed PR from its publish ledger', async subtest => {
+    // A commissioned pilot Owner holds command and goal_read (tools/g5-pilot-telegram-binding.ts): the host poll
+    // relays queued review cards through the command fence after the reply.
+    const privileges = (value: string[]) => withConnection(admin, sql => sql.query(
+      'UPDATE v2.memberships SET privileges=$3 WHERE scope_id=$1 AND principal_id=$2', [scopeKey(gogo), owner.principalId, value]));
+    await privileges(['goal_read', 'command']);
+    subtest.after(() => privileges(['goal_read']));
     // Seeded here so a fixture error fails this case only.
     await seedPublication(admin, target, plan.path.planId);
     writeLedger(publicationLedgerPath);

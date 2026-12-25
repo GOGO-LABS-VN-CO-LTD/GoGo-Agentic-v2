@@ -283,13 +283,19 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         // #353: a Goal reply is sent only while its read binding is still the Topic's active route.
         const { fence, ...reply } = 'fence' in answer ? answer : { ...answer, fence: undefined };
         await recheckHost();
-        const send = () => sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
+        // #357: an unconfirmed send keeps its reply_pending receipt and still stops this run, as before the fence.
+        let unconfirmed: Error | undefined;
+        const send = () => sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text).catch((error: unknown) => {
+          if (!(error instanceof TelegramSendRejected)) unconfirmed = error instanceof Error ? error : new Error('telegram_https_unresolved');
+          throw error;
+        });
         if (fence) {
           await lane.discard(update, 'reply_pending');
           const outcome = await sendFencedReply(fence, () => host?.gate() ?? Promise.resolve(), send);
           const disposition = outcome === 'gate_closed' ? 'blocked_before_send' : outcome;
           if (disposition !== 'reply_pending') await lane.withBot(sql => lane.finishReplyIn(sql, update, disposition));
           if (outcome === 'gate_closed') throw new Error('telegram_gate_closed');
+          if (disposition === 'reply_pending' && unconfirmed) throw unconfirmed;
           if (disposition !== 'reply') {
             dispositions.push({ updateId, disposition, eventId: null });
             continue;

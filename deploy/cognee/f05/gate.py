@@ -2,9 +2,11 @@
 
 Two listeners share one process, one event loop and one Cognee app (wrapped by recorder.wrap):
 
-* gate listener (TLS 1.3, client certificate optional): `GET /openapi.json` without admission, and
-  `POST /api/v1/search` only with a valid admission token presented by the pinned receiver certificate. One request
-  per connection, Content-Length bodies only, no keep-alive, no pipelining. Every other route is 404.
+* gate listener (TLS 1.3, client certificate optional, receiver CA and broker CA): `GET /openapi.json` without
+  admission; `POST /api/v1/search` only from a pinned receiver leaf with a valid admission token; and the two native
+  auth routes `POST /api/v1/auth/login` and `GET /api/v1/users/me` only from the pinned broker leaf (routes.py; one
+  origin keeps the providerInstance/endpointId/origin/image binding). One request per connection, Content-Length
+  bodies only, no keep-alive, no pipelining. Every other route is 404.
 * admin listener (uvicorn, TLS 1.3, client certificate required, separate CA): ingestion and administration for the
   seeding operator. Search never runs there: the patched retrieval refuses any search without a gate admission.
 
@@ -28,6 +30,7 @@ import ssl
 import sys
 import time
 
+from . import routes as rt
 from . import verify_token as vt
 
 ADMISSION_HEADER = b"x-gogo-brain-admission"
@@ -35,7 +38,12 @@ MAX_HEAD = 16 * 1024
 MAX_BODY = 64 * 1024
 MAX_RESPONSE = 1_048_576 - 2_048
 HEAD_TIMEOUT_S = 5.0
-SEARCH_PATH = "/api/v1/search"
+# Native auth on the gate listener: real Cognee password login and bearer self-read, bounded per call and in number.
+AUTH_TIMEOUT_S = 10.0
+MAX_AUTH_RESPONSE = 32 * 1024
+MAX_CONCURRENT_LOGINS = 2
+# Only these request headers reach Cognee on an auth route: no cookie session, no client identity header.
+AUTH_HEADERS = {b"content-type", b"content-length", b"authorization"}
 # Identity a client might assert in headers. TLS and the token are the only identity sources here.
 STRIPPED_HEADERS = {
     b"forwarded", b"x-forwarded-for", b"x-forwarded-host", b"x-forwarded-proto", b"x-real-ip", b"x-client-cert",
@@ -86,6 +94,8 @@ class Config:
     gate_cert: str
     gate_key: str
     receiver_ca: str
+    broker_ca: str
+    peers: rt.Peers
     admin_host: str
     admin_port: int
     admin_cert: str
@@ -108,6 +118,8 @@ class Config:
         return Config(
             gate_host=_env("F05_GATE_HOST"), gate_port=int(_env("F05_GATE_PORT")),
             gate_cert=_env("F05_GATE_CERT"), gate_key=_env("F05_GATE_KEY"), receiver_ca=_env("F05_RECEIVER_CA"),
+            broker_ca=_env("F05_BROKER_CA"),
+            peers=rt.Peers.parse(_env("F05_RECEIVER_PEERS"), _env("F05_BROKER_PEERS")),
             admin_host=_env("F05_ADMIN_HOST"), admin_port=int(_env("F05_ADMIN_PORT")),
             admin_cert=_env("F05_ADMIN_CERT"), admin_key=_env("F05_ADMIN_KEY"), admin_ca=_env("F05_ADMIN_CA"),
             issuer=_env("F05_ADMISSION_ISSUER"), kid=_env("F05_ADMISSION_KID"), audience=_env("F05_ADMISSION_AUDIENCE"),
@@ -241,8 +253,10 @@ async def _read_request(reader: asyncio.StreamReader) -> Request:
     return Request(parts[0].decode("ascii"), parts[1].decode("ascii"), headers, body)
 
 
-async def _call_app(app, request: Request, peer: tuple | None) -> tuple[int, list, bytes]:
-    headers = [(k, v) for k, v in request.headers if k not in STRIPPED_HEADERS]
+async def _call_app(app, request: Request, peer: tuple | None, allowed: set[bytes] | None = None,
+                    limit: int = MAX_RESPONSE) -> tuple[int, list, bytes]:
+    headers = [(k, v) for k, v in request.headers
+               if k not in STRIPPED_HEADERS and (allowed is None or k in allowed)]
     scope = {
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
         "method": request.method, "scheme": "https", "path": request.path, "raw_path": request.path.encode("ascii"),
@@ -271,7 +285,7 @@ async def _call_app(app, request: Request, peer: tuple | None) -> tuple[int, lis
         elif message["type"] == "http.response.body":
             body = message.get("body", b"")
             size += len(body)
-            if size > MAX_RESPONSE:
+            if size > limit:
                 raise GateDenied(502)
             chunks.append(body)
 
@@ -361,6 +375,33 @@ async def _search(app, request: Request, peer_der: bytes | None, peer: tuple | N
     return status, result, content_type
 
 
+_LOGINS: asyncio.Semaphore | None = None
+
+
+async def _native_auth(app, request: Request, route: str, peer: tuple | None) -> tuple[int, bytes, bytes | None]:
+    """Login and self-read for the pinned broker (routes.classify already checked peer, method, body and bearer).
+    The credential and the issued JWT pass through in memory only: no log line, and the recorder keeps digests."""
+    global _LOGINS
+    if route == rt.LOGIN:
+        if _header(request.headers, b"content-type") != b"application/x-www-form-urlencoded":
+            raise GateDenied(415)
+        if _LOGINS is None:
+            _LOGINS = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
+        if _LOGINS.locked():
+            raise GateDenied(429)
+        async with _LOGINS:
+            call = _call_app(app, request, peer, AUTH_HEADERS, MAX_AUTH_RESPONSE)
+            status, headers, body = await asyncio.wait_for(call, AUTH_TIMEOUT_S)
+    else:
+        call = _call_app(app, request, peer, AUTH_HEADERS, MAX_AUTH_RESPONSE)
+        status, headers, body = await asyncio.wait_for(call, AUTH_TIMEOUT_S)
+    if status != 200:
+        # Error bodies are never relayed; redirects are not followed by the broker either.
+        return (status if 400 <= status <= 599 else 502), b"", None
+    content_type = next((v for k, v in headers if k.lower() == b"content-type"), b"application/json")
+    return 200, body, content_type
+
+
 def _handler(app):
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         ssl_object = writer.get_extra_info("ssl_object")
@@ -368,17 +409,25 @@ def _handler(app):
         peer = writer.get_extra_info("peername")
         try:
             request = await _read_request(reader)
-            if request.method == "GET" and request.path == "/openapi.json" and not request.body:
+            try:
+                route = rt.classify(request.method, request.path, peer_der, len(request.body),
+                                    _header(request.headers, b"authorization") is not None, _config().peers)
+            except rt.RouteDenied as denied:
+                raise GateDenied(denied.status) from denied
+            if route == rt.OPENAPI:
                 status, headers, body = await _call_app(app, request, peer)
                 content_type = next((v for k, v in headers if k.lower() == b"content-type"), None)
                 _write(writer, status, body if status == 200 else b"", content_type)
-            elif request.path == SEARCH_PATH:
+            elif route == rt.SEARCH:
                 status, body, content_type = await _search(app, request, peer_der, peer)
                 _write(writer, status, body, content_type)
             else:
-                _write(writer, 404)
+                status, body, content_type = await _native_auth(app, request, route, peer)
+                _write(writer, status, body, content_type)
         except GateDenied as denied:
             _write(writer, denied.status)
+        except asyncio.TimeoutError:
+            _write(writer, 504)
         except Exception:
             _write(writer, 503)
         finally:
@@ -390,12 +439,14 @@ def _handler(app):
     return handle
 
 
-def _tls(cert: str, key: str, ca: str, required: bool) -> ssl.SSLContext:
+def _tls(cert: str, key: str, cas: tuple[str, ...], required: bool) -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.maximum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(cert, key)
-    context.load_verify_locations(cafile=ca)
+    # Chain validation only. Which leaf may use which route is routes.classify's decision, never the issuing CA.
+    for ca in cas:
+        context.load_verify_locations(cafile=ca)
     context.verify_mode = ssl.CERT_REQUIRED if required else ssl.CERT_OPTIONAL
     return context
 
@@ -424,7 +475,7 @@ async def _serve(config: Config) -> None:
         await asyncio.sleep(0.05)
     server = await asyncio.start_server(
         _handler(app), host=config.gate_host, port=config.gate_port,
-        ssl=_tls(config.gate_cert, config.gate_key, config.receiver_ca, required=False), limit=MAX_HEAD,
+        ssl=_tls(config.gate_cert, config.gate_key, (config.receiver_ca, config.broker_ca), required=False), limit=MAX_HEAD,
         ssl_handshake_timeout=5.0)
     async with server:
         await asyncio.gather(server.serve_forever(), admin_task)

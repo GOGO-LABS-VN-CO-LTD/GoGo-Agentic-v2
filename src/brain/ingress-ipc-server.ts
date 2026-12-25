@@ -32,6 +32,8 @@ function openApi(origin: string, ca: Buffer, serverIdentity: string, signal: Abo
     const wipe = () => { for (const chunk of chunks) chunk.fill(0); };
     const req = httpsRequest(new URL('/openapi.json', origin), {
       method: 'GET', agent: false, ca, rejectUnauthorized: true, signal,
+      // SNI from the pinned DNS identity, also when the origin dials an IP (#576 B1 front routing).
+      ...(isIP(serverIdentity) ? {} : { servername: serverIdentity }),
       checkServerIdentity: (_host, cert) => {
         const peer = new X509Certificate(cert.raw);
         const matches = isIP(serverIdentity) ? peer.checkIP(serverIdentity)

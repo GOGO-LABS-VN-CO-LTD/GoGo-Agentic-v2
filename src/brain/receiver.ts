@@ -57,7 +57,9 @@ function forward(backend: Backend, client: TlsCredentials, bearer: string, token
     const wipe = () => { for (const chunk of chunks) chunk.fill(0); };
     const req = httpsRequest(new URL('/api/v1/search', backend.origin), {
       method: 'POST', agent: false, ca: backend.ca, cert: client.cert, key: client.key, rejectUnauthorized: true,
-      minVersion: 'TLSv1.3', signal,
+      // SNI comes from the pin, never from the origin: an IP-dialled origin still names the pinned DNS identity, which
+      // the front routes on. The CA and the exact SAN check below decide identity.
+      minVersion: 'TLSv1.3', signal, ...(isIP(backend.serverIdentity) ? {} : { servername: backend.serverIdentity }),
       headers: { authorization: bearer, [admissionHeader]: token, 'content-type': 'application/json',
         'content-length': String(body.byteLength) },
       checkServerIdentity: (_host, cert) => {

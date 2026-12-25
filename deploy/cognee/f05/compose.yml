@@ -1,6 +1,7 @@
 # #576 B1 F-05 qualification stack, driven only by run-oracle.sh. Cognee limits follow deploy/cognee/compose.yml.
 # F05_RUN_DIR holds the per-run PKI, admission public key, gate DSN, collector log and front log; it is created
-# fresh per run and never committed. Secrets enter only as read-only files.
+# fresh per run by `run-oracle.sh pki` (stack.env) and `up` (ports.env) and never committed. Secrets enter only as
+# read-only files.
 name: gogo-f05
 services:
   postgres:
@@ -63,6 +64,11 @@ services:
       F05_GATE_CERT: /run/f05-pki/gate.crt
       F05_GATE_KEY: /run/f05-pki/gate.key
       F05_RECEIVER_CA: /run/f05-pki/receiver-ca.crt
+      # Native auth shares the gate origin (oracle design decision 1). Both CAs only validate chains; the exact leaf
+      # digests decide the route: receivers -> search, broker -> /api/v1/auth/login and /api/v1/users/me (routes.py).
+      F05_BROKER_CA: /run/f05-pki/broker-ca.crt
+      F05_RECEIVER_PEERS: ${F05_RECEIVER_PEERS:?}
+      F05_BROKER_PEERS: ${F05_BROKER_PEERS:?}
       F05_ADMIN_HOST: 0.0.0.0
       F05_ADMIN_PORT: "9443"
       F05_ADMIN_CERT: /run/f05-pki/gate.crt

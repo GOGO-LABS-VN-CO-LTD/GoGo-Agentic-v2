@@ -7,7 +7,7 @@ import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { digest, id } from '../contracts/scope.ts';
 import { pinnedCa } from './broker-ipc-wire.ts';
-import type { CaPin } from './broker-ipc-wire.ts';
+import type { CaPin, TlsCredentials } from './broker-ipc-wire.ts';
 import { BrainIssuanceFailure, filterIssuanceFailure } from './issuance-outcome.ts';
 
 const loginPath = '/api/v1/auth/login';
@@ -18,6 +18,8 @@ const accessToken = z.object({ access_token: z.string().min(1).max(16_384) });
 const openApi = z.object({ paths: z.object({ [selfPath]: z.object({ get: z.object({}) }) }) });
 
 // The deployment supplies the served OpenAPI snapshot bound to the pinned image and origin.
+// `client` is the broker's own certificate (#576 B1): an F-05 gate authorizes the two native-auth routes only for this
+// pinned peer on the shared origin, so the key is the broker's, read-only for the broker UID, never the receiver's.
 export type BrainNativeAuthPin = CaPin & Readonly<{
   providerInstance: string;
   endpointId: string;
@@ -27,7 +29,14 @@ export type BrainNativeAuthPin = CaPin & Readonly<{
   imageDigest: string | null;
   servedOpenApi: unknown;
   credentialMounts: ReadonlyMap<string, string>;
+  client?: TlsCredentials;
 }>;
+
+// The origin decides where to connect, the pinned identity what to verify (SAN) and announce (SNI). Either they name
+// the same host, or the origin dials an IP literal and the identity is a DNS name carried in SNI (#576 B1 front).
+function originMatchesIdentity(hostname: string, serverIdentity: string) {
+  return hostname === serverIdentity || (isIP(hostname) !== 0 && isIP(serverIdentity) === 0);
+}
 
 async function readCredentials(path: string, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -58,10 +67,12 @@ export function createBrainNativeAuthEndpoint(pin: BrainNativeAuthPin) {
       || !openApi.safeParse(pin.servedOpenApi).success) return undefined;
   const origin = new URL(pin.origin);
   if (origin.protocol !== 'https:' || origin.origin !== pin.origin || !id.safeParse(providerInstance).success
-      || !id.safeParse(endpointId).success || origin.hostname.replace(/^\[|\]$/g, '') !== serverIdentity) {
+      || !id.safeParse(endpointId).success || !originMatchesIdentity(origin.hostname.replace(/^\[|\]$/g, ''), serverIdentity)) {
     throw new BrainIssuanceFailure('denied');
   }
   const ca = pinnedCa(pin);
+  const client = pin.client ? { cert: pin.client.cert, key: pin.client.key } : {};
+  const sni = isIP(serverIdentity) ? {} : { servername: serverIdentity };
   const mounts = new Map(pin.credentialMounts);
   for (const [reference, path] of mounts) {
     if (!id.safeParse(reference).success || !isAbsolute(path)) throw new BrainIssuanceFailure('denied');
@@ -80,6 +91,7 @@ export function createBrainNativeAuthEndpoint(pin: BrainNativeAuthPin) {
       return await new Promise<unknown>((resolve, reject) => {
         const req = request(new URL(path, origin), {
           method: path === loginPath ? 'POST' : 'GET', agent: false, ca, rejectUnauthorized: true, signal, headers,
+          ...client, ...sni,
           checkServerIdentity: (_name, cert) => {
             const peer = new X509Certificate(cert.raw);
             const name = isIP(serverIdentity) ? peer.checkIP(serverIdentity)

@@ -15,11 +15,12 @@
 // Decision 3 barrier cells (brain-f05-barrier.ts: oracle-held PG locks, arrived proven by pg_blocking_pids, watchdog
 // below command_timeout): late R, late spend (exp < D and exp = D), A->C resumed after D, C->E with the E receipt sample held
 // past D and discard, two receiver replicas on one ledger racing one frame, the spent token replayed directly at the gate,
-// restart with the ledger intact and frame replays through receivers, and both revoke orders around one real
+// restart with the ledger intact and frame replays through receivers, crash before E (receiver killed after R; gate
+// ledger session killed at C) and lost ACK after E (receiver killed while confirming the receipt), each with a
+// recovery replay that adds 0/0/0/0, and both revoke orders around one real
 // credential revoke (last, since it ends the reader).
 //
 // Not yet in this suite, with the reason and where each runs:
-// - Crash before E and lost ACK after E: next commit on this chain with the same barriers; CI + mini.
 // - Real U through a Temporal worker and Activity (decision 4): next session; CI + mini. With it, the third revoke order
 //   (revoke after the response, before the gateway's final reauthorization -> 1/1/1/0) is measured at that boundary.
 // - C->E with the protected read itself after D (a real late read, not only a late receipt): no PG lock separates C
@@ -636,6 +637,143 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     const row = await ledgerRow(built, raced.dispatchId);
     assert.deepEqual([row?.spend, row?.execution], ['admitted', 'timely'], 'the original dispatch is unchanged');
     t.diagnostic(`f05 restart replay R/A/E/U+=0/0/0/0 ${cell.value.join('; ')}`);
+  });
+
+  // Crash points (ADR 0006: crash before E -> E = 0; lost ACK after E -> exactly one original E, caller unknown,
+  // recovery adds 0/0). The oracle kills only: a receiver is closed (its ingress connections drop, as in a crash)
+  // and a fresh one starts on the same ledger, or the gate's ledger session is terminated. Recovery replays the
+  // recorded frame through the restarted receiver: it never re-mints, re-spends or re-runs.
+  const recover = async (built: F05Chain, frame: ReceiverFrame) => {
+    const cell = await measured(built, () => built.sendFrame(built.receiver().port, frame));
+    assert.ok(cell.value.kind === 'error' || cell.value.status !== 200, 'recovery releases nothing');
+    assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads], [0, 0, 0, 0, 0], 'recovery adds R/A/E/U = 0/0/0/0');
+    assert.equal(cell.window.complete, true, 'recovery collector window complete');
+    return cell.value.kind === 'response' ? `status=${cell.value.status}` : `error=${cell.value.error}`;
+  };
+
+  await t.test('B1 F-05 crash before E: receiver killed after R, before mint/forward: R/A/E/U = 1/0/0/0, caller unknown', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const holds: LockHold[] = [];
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const first = await LockHold.begin(barrierPool, 'crash-receiver/R');
+      holds.push(first);
+      await first.lock('brain_receiver_reservations', 'SHARE');
+      const pending = built.dispatch('crash-receiver', { mode: 'CHUNKS', topK: 1, query }, new Date(Date.now() + 30_000));
+      t.diagnostic(arrivedLine('crash-receiver/R', await first.arrived({ user: receiverLogin, statement: 'reserve_brain_receiver' })));
+      const second = await LockHold.begin(admin, 'crash-receiver/after-R');
+      holds.push(second);
+      void second.lock('brain_receiver_reservations', 'ACCESS EXCLUSIVE');
+      await first.arrived({ statement: 'LOCK TABLE v2.brain_receiver_reservations', pid: second.pid });
+      await first.release();
+      await second.whenGranted();
+      const atMint = await second.arrived({ user: receiverLogin, statement: 'brain_receiver_mint_window' });
+      t.diagnostic(arrivedLine('crash-receiver/mint-window', atMint));
+      const killed = Date.now();
+      await built.restartReceiver();
+      await second.release();
+      const result = await pending;
+      return { killed, result };
+    }));
+    const { result } = cell.value;
+    const frame = result.frame;
+    assert.ok(frame, 'frame observed');
+    assert.deepEqual(result.outcome, { kind: 'error', error: 'unavailable' }, 'caller: unknown outcome');
+    const row = await ledgerRow(built, frame.dispatchId);
+    assert.ok(row, 'R = 1 at the crash point');
+    assert.deepEqual([row.spend, row.execution], [null, null]);
+    assert.deepEqual([cell.R, cell.A, cell.E, cell.searches, cell.reads, used(built, result)], [1, 0, 0, 0, 0, 0]);
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    const recovered = await recover(built, frame);
+    t.diagnostic(`f05 crash receiver-before-forward R/A/E/U=1/0/0/0 caller ${describe(result)}; recovery ${recovered} +0/0/0/0`);
+  });
+
+  await t.test('B1 F-05 crash before E: gate ledger session killed while C waits: R/A/E/U = 1/1/0/0', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const holds: LockHold[] = [];
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const hold = await LockHold.begin(barrierPool, 'crash-gate/C');
+      holds.push(hold);
+      await hold.lock('brain_execution_receipts', 'SHARE');
+      const pending = built.dispatch('crash-gate', { mode: 'CHUNKS', topK: 1, query }, new Date(Date.now() + 30_000));
+      const atC = await hold.arrived({ application: gateApplication, statement: 'check_brain_execution' });
+      t.diagnostic(arrivedLine('crash-gate/C', atC));
+      const terminated = await hold.query('SELECT pg_terminate_backend($1) AS done', [atC.pid]);
+      assert.equal(terminated.rows[0]?.done, true, 'gate session terminated');
+      await hold.release();
+      const result = await pending;
+      await statementGone(admin, { application: gateApplication, statement: 'check_brain_execution' });
+      return { result };
+    }));
+    const { result } = cell.value;
+    const frame = result.frame;
+    assert.ok(frame, 'frame observed');
+    const row = await ledgerRow(built, frame.dispatchId);
+    assert.ok(row, 'R = 1');
+    assert.deepEqual([row.spend, row.execution], ['admitted', null], 'A = 1 reconciled, no C');
+    assert.deepEqual([cell.R, cell.A, cell.E], [1, 1, 0]);
+    assert.equal(cell.searches, 1, 'the admitted request reached Cognee once');
+    assert.equal(cell.reads, 0, 'E = 0: no protected read');
+    assert.equal(used(built, result), 0, 'U = 0');
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    const recovered = await recover(built, frame);
+    t.diagnostic(`f05 crash gate-session-at-C R/A/E/U=1/1/0/0 caller ${describe(result)}; recovery ${recovered} +0/0/0/0`);
+  });
+
+  await t.test('B1 F-05 lost ACK after E: receiver killed while confirming the receipt: one E, caller unknown, U = 0', async () => {
+    assert.ok(chain, 'chain built by the control step');
+    const built = chain;
+    const holds: LockHold[] = [];
+    const cell = await measured(built, () => withHolds(holds, async () => {
+      const first = await LockHold.begin(barrierPool, 'lost-ack/C');
+      holds.push(first);
+      await first.lock('brain_execution_receipts', 'SHARE');
+      const pending = built.dispatch('lost-ack', { mode: 'CHUNKS', topK: 1, query }, new Date(Date.now() + 30_000));
+      t.diagnostic(arrivedLine('lost-ack/C', await first.arrived({ application: gateApplication, statement: 'check_brain_execution' })));
+      // SHARE ROW EXCLUSIVE behind C: C commits, the read runs, finish samples upper(E) and waits at its UPDATE.
+      const second = await LockHold.begin(admin, 'lost-ack/E');
+      holds.push(second);
+      void second.lock('brain_execution_receipts', 'SHARE ROW EXCLUSIVE');
+      await first.arrived({ statement: 'LOCK TABLE v2.brain_execution_receipts', pid: second.pid });
+      await first.release();
+      await second.whenGranted();
+      const atE = await second.arrived({ application: gateApplication, statement: 'finish_brain_execution' });
+      t.diagnostic(arrivedLine('lost-ack/E', atE));
+      // ACCESS EXCLUSIVE on reservations behind the receipt transaction (which holds ACCESS SHARE there): granted when
+      // E commits, it stops the receiver's post-response ledger read, the receiver's last step before replying.
+      const third = await LockHold.begin(barrierPool, 'lost-ack/ACK');
+      holds.push(third);
+      void third.lock('brain_receiver_reservations', 'ACCESS EXCLUSIVE');
+      await second.arrived({ statement: 'LOCK TABLE v2.brain_receiver_reservations', pid: third.pid }, atE.pid);
+      await second.release();
+      await third.whenGranted();
+      const atAck = await third.arrived({ user: receiverLogin, statement: 'read_brain_dispatch_ledger' });
+      t.diagnostic(arrivedLine('lost-ack/receipt-read', atAck));
+      await built.restartReceiver();
+      await third.release();
+      const result = await pending;
+      return { result };
+    }));
+    const { result } = cell.value;
+    const frame = result.frame;
+    assert.ok(frame, 'frame observed');
+    assert.deepEqual(result.outcome, { kind: 'error', error: 'unavailable' }, 'caller: unknown outcome');
+    const row = await ledgerRow(built, frame.dispatchId);
+    assert.ok(row, 'R = 1');
+    assert.deepEqual([row.spend, row.execution], ['admitted', 'timely'], 'one original E, timely');
+    assert.deepEqual([cell.R, cell.A, cell.E], [1, 1, 1]);
+    assert.equal(cell.searches, 1, 'exactly one search reached Cognee');
+    assert.ok(cell.reads > 0, 'the original E read the dataset');
+    assert.deepEqual(cell.window.reads.filter(event => event.dispatch && event.dispatch !== row.dispatch_id), [],
+      'no read attributed to another dispatch');
+    assert.equal(used(built, result), 0, 'U = 0');
+    assert.equal(cell.sends, 1, 'one send, zero resend');
+    assert.equal(cell.window.complete, true, 'collector window complete');
+    const recovered = await recover(built, frame);
+    t.diagnostic(`f05 lost-ACK R/A/E/U=1/1/1/0 caller ${describe(result)} reads=${cell.reads}; recovery ${recovered} +0/0/0/0`);
   });
 
   // Revoke orders. One real revoke of the reader's D1 credential (Recovery.apply, journaled): the control completes

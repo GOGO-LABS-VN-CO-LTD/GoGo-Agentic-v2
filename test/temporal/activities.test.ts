@@ -329,3 +329,73 @@ for (const recovery of [false, true]) {
     }
   });
 }
+
+void test('#246/B1b the delegation activity returns one awaiting_claim reservation and maps every issuer refusal to a wait', async () => {
+  const ref = { goal: 'a'.repeat(64), lineage: '50acd9c5-395e-46d0-b82d-f729ca9356eb' };
+  const path = { scope: gogo, goalId: 'goal-a' };
+  const receipt = { version: 1, kind: 'delegation-reservation', environmentId: 'env', envelopeId: 'pilot-delegation',
+    envelopeRevision: 1, envelopeDigest: 'e'.repeat(64), revokeEpoch: 0, killEpoch: 0, logicalRunId: 'goal-' + ref.goal,
+    windowPurpose: 'run', generation: 0, goal: path, planId: 'plan-1', planDigest: 'd'.repeat(64), approvalId: 'approval-1',
+    runVerdict: 'eligible', windowId: 'w-1', inputDigest: 'b'.repeat(64), requestDigest: 'c'.repeat(64), capUnit: 'usd_micros',
+    capAmount: 1, calls: 1, windowStartsAt: '2026-12-25T00:00:00.000Z', windowEndsAt: '2026-12-25T01:00:00.000Z' } as const;
+  const requests: unknown[] = [];
+  let failure: Error | undefined;
+  const issuer = { reserve: (request: unknown) => {
+    requests.push(request);
+    return failure ? Promise.reject(failure) : Promise.resolve(receipt);
+  } };
+  let bound = true;
+  // Loaded per test: the delegation activity is the unit under test (#246 B1b).
+  const { GoalDelegation } = await import('../../src/temporal/delegation.ts');
+  const { delegationActivities } = await import('../../src/temporal/activities.ts');
+  const delegation = new GoalDelegation(issuer, { environmentId: 'env', envelopeId: 'pilot-delegation' },
+    goal => Promise.resolve(bound && goal.goal === ref.goal ? { path, logicalRunId: 'goal-' + goal.goal } : null));
+  const { reserveDelegation } = delegationActivities(delegation);
+  const environment = new MockActivityEnvironment();
+  const reservation = { logicalRunId: receipt.logicalRunId, generation: 0, envelopeDigest: receipt.envelopeDigest, revokeEpoch: 0,
+    approvalId: 'approval-1', runVerdict: 'eligible', requestDigest: receipt.requestDigest };
+  // The activity sends references only: environment, envelope, logical Run, purpose, generation and the Goal path.
+  assert.deepEqual(await environment.run(reserveDelegation, ref), { status: 'awaiting_claim', reservation });
+  assert.deepEqual(requests, [{ environmentId: 'env', envelopeId: 'pilot-delegation', logicalRunId: 'goal-' + ref.goal,
+    windowPurpose: 'run', generation: 0, goal: path }]);
+  for (const [code, reason] of [['delegation_run_unconfirmed', 'run_unconfirmed'], ['delegation_approval_stale', 'approval_stale'],
+    ['delegation_unavailable', 'unavailable'], ['delegation_reservation_conflict', 'conflict'], ['delegation_window_closed', 'window'],
+    ['delegation_target_unbound', 'denied']] as const) {
+    failure = Object.assign(new Error(code), { code: '42501' });
+    assert.deepEqual(await environment.run(reserveDelegation, ref), { status: 'waiting', reason }, code);
+  }
+  // An inherited property name is not a refusal code.
+  failure = new Error('toString');
+  await assert.rejects(environment.run(reserveDelegation, ref), (error: unknown) =>
+    error instanceof ApplicationFailure && error.type === 'GOAL_ACTIVITY_UNAVAILABLE');
+  failure = undefined;
+  bound = false;
+  assert.deepEqual(await environment.run(reserveDelegation, ref), { status: 'waiting', reason: 'goal_unbound' });
+  await assert.rejects(environment.run(reserveDelegation, { goal: 'not-a-digest', lineage: ref.lineage }),
+    (error: unknown) => error instanceof ApplicationFailure && error.type === 'GOAL_INVALID_INPUT');
+  // Without an issuer port the activity is registered but reserves nothing.
+  assert.deepEqual(await environment.run(delegationActivities().reserveDelegation, ref), { status: 'waiting', reason: 'disabled' });
+});
+
+void test('#246/B1b F-01 the worker delegation profile resolves the Goal through GoalOrder and reserves generation 0', async () => {
+  const { goalDelegationPort } = await import('../../src/temporal/delegation-profile.ts');
+  const goal = 'd'.repeat(64);
+  const path = { scope: gogo, goalId: 'goal-1' };
+  const asked: unknown[] = [];
+  const requests: unknown[] = [];
+  const receipt = { logicalRunId: 'goal-' + goal, generation: 0, envelopeDigest: 'e'.repeat(64), revokeEpoch: 0,
+    approvalId: 'approval-1', runVerdict: 'eligible', requestDigest: 'f'.repeat(64) } as const;
+  const port = goalDelegationPort({ delegationGoal: ref => {
+    asked.push(ref);
+    return Promise.resolve(ref.goal === goal ? { path, logicalRunId: 'goal-' + goal } : null);
+  } }, { environmentId: 'env-1', envelopeId: 'pilot-delegation', issuer: { reserve: request => {
+    requests.push(request);
+    return Promise.resolve(receipt as never);
+  } } });
+  const ref = { goal, lineage: '00000000-0000-4000-8000-000000000001' };
+  assert.deepEqual(await port.reserve(ref), { status: 'awaiting_claim', reservation: receipt });
+  assert.deepEqual(await port.reserve({ ...ref, goal: 'e'.repeat(64) }), { status: 'waiting', reason: 'goal_unbound' });
+  assert.deepEqual(asked, [ref, { ...ref, goal: 'e'.repeat(64) }]);
+  assert.deepEqual(requests, [{ environmentId: 'env-1', envelopeId: 'pilot-delegation', logicalRunId: 'goal-' + goal,
+    windowPurpose: 'run', generation: 0, goal: path }]);
+});

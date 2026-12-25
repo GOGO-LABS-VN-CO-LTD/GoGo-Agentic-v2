@@ -2,8 +2,8 @@ import { z } from 'zod';
 import { ApplicationFailure, patched } from '@temporalio/workflow';
 import { GoalStateSchema } from '../../contracts/domain.ts';
 import { digest, id, revision } from '../../contracts/scope.ts';
-import { blockReasons } from './protocol.ts';
-import type { ControlActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
+import { blockReasons, delegationWaitReasons } from './protocol.ts';
+import type { ControlActivities, DelegationActivities, GoalRef, Incident, Operation, ReasoningActivities, Recovery, RecoveryActivities, Snapshot } from './protocol.ts';
 
 export const cursorSchema = z.strictObject({ sequence: revision, token: digest.nullable() }).refine(
   cursor => (cursor.sequence === 0) === (cursor.token === null), 'invalid_cursor');
@@ -99,6 +99,11 @@ function recoveryMatchesSnapshot({ goal, lineage, recovery }: Snapshot): boolean
 }
 
 const reasoningQueueSchema = z.string().min(1);
+export const delegationReservationSchema = z.strictObject({
+  logicalRunId: id, generation: revision, envelopeDigest: digest, revokeEpoch: revision, approvalId: id,
+  runVerdict: z.enum(['eligible', 'confirm_run']), requestDigest: digest,
+});
+const delegationStateSchema = z.strictObject({ mode: z.literal('reserve'), reservation: delegationReservationSchema.nullable() });
 // Older runs omit the recovery driver state and newer bookkeeping fields.
 export const snapshotSchema = z.strictObject({
   goal: digest, reasoningQueue: reasoningQueueSchema, lineage: z.uuid().nullable(),
@@ -110,18 +115,20 @@ export const snapshotSchema = z.strictObject({
   blockWriteFailure: BlockReasonSchema.exactOptional(), recoveryThrough: revision.exactOptional(),
   reasoningRetry: z.strictObject({ failures: revision, retryAt: revision, reason: BlockReasonSchema.exactOptional() }).exactOptional(),
   reconciliationPending: z.boolean().exactOptional(), stallPending: z.boolean().exactOptional(), recovery: recoverySchema.exactOptional(),
-  pending: pendingSchema.nullable(), wake: revision,
+  pending: pendingSchema.nullable(), wake: revision, delegation: delegationStateSchema.exactOptional(),
 }).refine(recoveryMatchesSnapshot, { path: ['recovery'], message: 'invalid_recovery_goal_ref' }) satisfies z.ZodType<Snapshot>;
 
 export const goalStartSchema = z.object({
   goal: digest, reasoningQueue: reasoningQueueSchema, cancelling: z.boolean().optional(),
+  // #246 B1b: set only by an ingress composed with the delegation opt-in.
+  delegation: z.literal('reserve').optional(),
   // Validate without rewriting the serialized state carried into replay and continue-as-new.
   continuation: z.custom<Snapshot>(value => snapshotSchema.safeParse(value).success, 'invalid_goal_snapshot').optional(),
 }).refine(({ goal, reasoningQueue, continuation }) =>
   !continuation || (continuation.goal === goal && continuation.reasoningQueue === reasoningQueue),
 'invalid_goal_continuation_binding');
 
-type Activities = ControlActivities & ReasoningActivities & RecoveryActivities;
+type Activities = ControlActivities & ReasoningActivities & RecoveryActivities & DelegationActivities;
 type Reply<K extends keyof Activities> = Awaited<ReturnType<Activities[K]>>;
 const blockedReply = z.enum(['ok', 'blocked']);
 const fencedReply = z.strictObject({ kind: z.literal('fenced') });
@@ -168,6 +175,10 @@ const replySchemas: { [K in keyof Activities]: z.ZodType<Reply<K>> } = {
   lookupRecovery: z.union([revision.nullable(), z.literal('conflict')]),
   cleanupRecovery: voidReply,
   runRecoveryTurn: z.enum(['complete', 'superseded', 'queued', 'deferred']),
+  reserveDelegation: z.union([
+    z.strictObject({ status: z.literal('awaiting_claim'), reservation: delegationReservationSchema }),
+    z.strictObject({ status: z.literal('waiting'), reason: z.enum(delegationWaitReasons) }),
+  ]),
 };
 
 function checkedReply<T>(schema: z.ZodType<T>, reply: Promise<T>): Promise<T> {

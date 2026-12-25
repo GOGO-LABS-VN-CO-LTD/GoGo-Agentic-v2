@@ -33,9 +33,16 @@ export type TelegramOnceConfig = {
   // The bound Owner whose committed notifications are sent. Host mode uses host.binding.address.
   reportOwner?: TelegramAddress;
   host?: TelegramHostGate & (
-    | { binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string }; intakeRoute?: never }
-    // A commissioned intake route polls before any Goal binding exists (#269).
-    | { intakeRoute: TelegramIntakeRoute; binding?: never }
+    | {
+      binding: { address: TelegramAddress; path: GoalPath; bindingId: string; reviewRef: string };
+      // #246 B1b: opt-in, default off. Present, the bound Owner's decision buttons are recorded and decided like
+      // any commissioned deployment's, and wake() tells the Goal driver to re-read authority. Absent, every callback
+      // is still rejected before dispatch.
+      callbacks?: { wake(path: GoalPath): Promise<unknown> };
+      intakeRoute?: never;
+    }
+    // A commissioned intake route polls before any Goal binding exists (#269). It never decides a callback.
+    | { intakeRoute: TelegramIntakeRoute; binding?: never; callbacks?: never }
   );
   authority: CommandAuthority;
   grant: IngressPolicy['grant'];

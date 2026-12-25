@@ -1121,7 +1121,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
 
   await t.test('G4 #356 Telegram decision buttons through telegram once', async suite => {
     const { telegramCallbackCases } = await import('./telegram-callback.ts');
-    for (const scenario of ['approve', 'reject', 'changes', 'run', 'material_replan', 'negatives', 'sourced', 'pinned'] as const) {
+    for (const scenario of ['approve', 'reject', 'changes', 'run', 'material_replan', 'negatives', 'sourced', 'pinned', 'host'] as const) {
       await suite.test(scenario, async cases => {
         const name = 'v2_telegram_callback_' + scenario;
         const { db, caseJournal } = await telegramDatabase(cases, name);

@@ -8,7 +8,7 @@
       "kind": "tap",
       "script": "test:v2:a",
       "title": "V2 unit A",
-      "minimum": 1144,
+      "minimum": 1156,
       "skipped": 53,
       "conditionalCases": []
     },
@@ -18,7 +18,7 @@
       "script": "test:v2:b",
       "title": "V2 unit B",
       "minimum": 1656,
-      "skipped": 71,
+      "skipped": 73,
       "conditionalCases": [
         "TA2-F-01 admission cannot edit the source DAG and can overwrite its dist copy",
         "GOGO-82 production Git still refuses the root-owned checkout in the admission guest"
@@ -68,7 +68,7 @@
       "kind": "tap",
       "script": "test:it:b:publication:reconcile",
       "title": "PostgreSQL G5 publication reconciliation",
-      "minimum": 11,
+      "minimum": 13,
       "requiredCases": [
         "#351 G5 CLI Telegram binding and concurrent run conflict",
         "#351 G5 CLI Telegram binding and concurrent topic conflict",
@@ -219,7 +219,7 @@
       "kind": "tap",
       "script": "test:temporal-workflow:it",
       "title": "Workflow behavior on the pinned Temporal server",
-      "minimum": 15
+      "minimum": 17
     },
     {
       "slot": "integration-temporal-brain",

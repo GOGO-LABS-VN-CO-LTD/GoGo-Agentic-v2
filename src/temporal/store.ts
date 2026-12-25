@@ -9,7 +9,7 @@ import type { GoalPath, Product } from '../contracts/scope.ts';
 import { BlockReasonSchema, Commands, currentOrder, deliverNext, goalKey, intakeCancelled, lockGoal, requestGoalClosed, reasoningTrigger, recoveryDelivery, recoveryNotice, workflowBlockRecorded, workflowKey } from '../persistence/commands.ts';
 import { scopeKey } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
-import { anchorSchema, goalRefSchema, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
+import { anchorSchema, goalRefSchema, opaqueWorkflowId, project, reasoningAnchorSchema, stepSchema, waitDigest, waitRefSchema } from './wire.ts';
 import { REASONING_RECONCILIATION_REQUIRED, terminal } from './workflows/protocol.ts';
 import type { Anchor, BlockReason, ClaimInspection, ControlActivities, Cursor, GoalRef, HoldOutcome, Incident, NoticeReceipt, OrderedOutcome, Poll, ReasoningActivities, ReasoningAnchor, Step, Turn, WaitRef, WorkflowBlock } from './workflows/protocol.ts';
 import type { WorkerControl } from '../contracts/lifecycle.ts';
@@ -68,6 +68,14 @@ export class GoalOrder {
       if (head.intake_digest || intakeCancelled(head)) return missing();
       return work(sql, path, head);
     });
+  }
+
+  // #246 B1b: the Goal and logical Run behind this workflow lineage, for the delegation activity. A fenced head or
+  // another lineage names nothing; the issuer re-reads the approval and Run state itself.
+  async delegationGoal(input: GoalRef): Promise<{ path: GoalPath; logicalRunId: string } | null> {
+    const ref = goalRefSchema.parse(input);
+    return this.#run(ref, (_sql, path, head) => Promise.resolve(head.workflow_fenced || head.workflow_lineage !== ref.lineage ? null
+      : { path, logicalRunId: opaqueWorkflowId(ref.goal) }), () => null, 'metadata');
   }
 
   async verifyRestoredCursor(input: Anchor): Promise<boolean> {

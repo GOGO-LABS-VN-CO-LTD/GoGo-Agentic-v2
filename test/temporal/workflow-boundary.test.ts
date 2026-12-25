@@ -324,3 +324,84 @@ void test('#377 readback consumes the durable abandon disposition and finishes',
   assert.equal(state.phase, 'abandoned');
   assert.equal(state.recovery?.incident, undefined);
 });
+
+// #246 B1b: an opted-in Goal reserves its Run window through the delegation activity instead of admitting itself.
+const reservation = { logicalRunId: 'goal-' + base.goal, generation: 0, envelopeDigest: 'e'.repeat(64), revokeEpoch: 0,
+  approvalId: 'approval-1', runVerdict: 'confirm_run', requestDigest: 'f'.repeat(64) } as const;
+const delegated = { cursor, phase: 'awaiting_approval', admission: true, delegation: { mode: 'reserve', reservation: null } } as const;
+
+void test('#246/B1b an approved opted-in Goal reserves through the activity and never admits itself', async t => {
+  const run = await start(t, false, delegated);
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), ['reserveDelegation']);
+  // Duyệt alone under a Run policy: the issuer refuses, nothing is reserved, the Goal waits without a fence.
+  await run.reply('reserveDelegation', { status: 'waiting', reason: 'run_unconfirmed' });
+  assert.deepEqual(run.activityNames(), []);
+  let state = await run.state();
+  assert.deepEqual([state.delegation?.reservation, state.recovery?.incident, state.fence], [null, undefined, false]);
+  await run.signal(WAKE_SIGNAL, 1);
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), ['reserveDelegation']);
+  await run.reply('reserveDelegation', { status: 'awaiting_claim', reservation });
+  assert.deepEqual(run.activityNames(), []);
+  state = await run.state();
+  assert.deepEqual(state.delegation, { mode: 'reserve', reservation });
+  assert.equal(state.admission, true);
+  // A later wake polls again but neither reserves twice nor admits: B2 owns the claim.
+  await run.signal(WAKE_SIGNAL, 2);
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), []);
+});
+
+void test('#246/B1b a failed delegation activity waits for the next poll instead of fencing the Goal', async t => {
+  const run = await start(t, false, delegated);
+  await run.reply('poll', idle);
+  await run.reject('reserveDelegation', true);
+  assert.deepEqual(run.activityNames(), []);
+  const state = await run.state();
+  assert.deepEqual([state.delegation?.reservation, state.recovery?.incident, state.fence], [null, undefined, false]);
+});
+
+void test('#246/B1b a restart after the reservation keeps awaiting_claim with no claim, admission or second reserve', async t => {
+  const run = await start(t, false, { ...delegated, delegation: { mode: 'reserve', reservation } }, false, true);
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), []);
+  const state = await run.state();
+  assert.deepEqual(state.delegation, { mode: 'reserve', reservation });
+});
+
+void test('#246/B1b a Goal without the opt-in still admits through recoveryAdmit', async t => {
+  const run = await start(t, false, { cursor, phase: 'awaiting_approval', admission: true });
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), ['recoveryAdmit']);
+});
+
+// #246 B1b review F-03: a reservation names one approval. A reject or material replan withdraws it in the reducer, so
+// the Goal asks the issuer again after the next approval instead of holding receipt A forever.
+void test('#246/B1b F-03 replan after a reservation clears it and the next approval asks the issuer again', async t => {
+  const run = await start(t, false, { ...delegated, delegation: { mode: 'reserve', reservation } });
+  await run.reply('poll', { kind: 'event', sequence: 3, fingerprint: base.goal, control: { kind: 'material_replan' } });
+  await run.reply('commit', { kind: 'ok', cursor: { sequence: 3, token: base.goal } });
+  let state = await run.state();
+  assert.deepEqual([state.phase, state.admission, state.delegation], ['replanning', false, { mode: 'reserve', reservation: null }]);
+  await run.reply('poll', { kind: 'event', sequence: 4, fingerprint: base.goal, control: { kind: 'plan' } });
+  await run.reply('commit', { kind: 'ok', cursor: { sequence: 4, token: base.goal } });
+  await run.reply('poll', { kind: 'event', sequence: 5, fingerprint: base.goal, control: { kind: 'approve' } });
+  await run.reply('commit', { kind: 'ok', cursor: { sequence: 5, token: base.goal } });
+  await run.reply('poll', idle);
+  assert.deepEqual(run.activityNames(), ['reserveDelegation'], 'approval B goes back to the issuer');
+  // B1a keeps the Run's generation-0 reservation for approval A: plan B waits; it never admits itself.
+  await run.reply('reserveDelegation', { status: 'waiting', reason: 'conflict' });
+  assert.deepEqual(run.activityNames(), []);
+  state = await run.state();
+  assert.deepEqual([state.admission, state.delegation, state.recovery?.incident, state.fence],
+    [true, { mode: 'reserve', reservation: null }, undefined, false]);
+});
+
+void test('#246/B1b F-03 reject after a reservation clears it before any later approval', async t => {
+  const run = await start(t, false, { ...delegated, delegation: { mode: 'reserve', reservation } });
+  await run.reply('poll', { kind: 'event', sequence: 3, fingerprint: base.goal, control: { kind: 'reject' } });
+  await run.reply('commit', { kind: 'ok', cursor: { sequence: 3, token: base.goal } });
+  const state = await run.state();
+  assert.deepEqual([state.admission, state.delegation], [false, { mode: 'reserve', reservation: null }]);
+});

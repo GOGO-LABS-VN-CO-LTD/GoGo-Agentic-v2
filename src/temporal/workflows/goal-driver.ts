@@ -14,7 +14,7 @@ const goalWake = defineSignal<[number]>(WAKE_SIGNAL);
 const goalRetryFence = defineSignal<[string]>(RETRY_FENCE_SIGNAL);
 const goalState = defineQuery<Snapshot>(STATE_QUERY);
 
-export type GoalStart = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean };
+export type GoalStart = { goal: string; reasoningQueue: string; continuation?: Snapshot; cancelling?: boolean; delegation?: 'reserve' };
 type ReasoningWork = { scope: CancellationScope; done: boolean; stalled: boolean; failure?: TransitionBlocked; input: ReasoningAnchor };
 
 export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): Promise<void> {
@@ -25,6 +25,8 @@ export async function runGoal(input: unknown, testTiming?: WorkflowTestTiming): 
     goal: start.goal, reasoningQueue: start.reasoningQueue, lineage: null,
     cursor: { sequence: 0, token: null }, phase: 'intake', wait: null, fence: false,
     pending: null, wake: 0, admission: false, reasoning: false, pausedFrom: null,
+    // #246 B1b: only an opted-in start carries the field, so other histories and snapshots keep their shape.
+    ...(start.delegation && { delegation: { mode: 'reserve', reservation: null } }),
   };
   const lineage = state.lineage ?? workflowInfo().runId;
   state.lineage = lineage;

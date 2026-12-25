@@ -7,7 +7,8 @@ import type { Product } from '../contracts/scope.ts';
 import { id } from '../contracts/scope.ts';
 import type { GoalOrder, WorkflowNotice } from './store.ts';
 import { withTimeout } from '../persistence/postgres.ts';
-import { controlActivities, reasoningActivities } from './activities.ts';
+import { controlActivities, delegationActivities, reasoningActivities } from './activities.ts';
+import type { GoalDelegationPort } from './delegation.ts';
 import type { RunReasoning } from './activities.ts';
 import { workflowQueues } from './wire.ts';
 import { workflowDispatchCheck } from './ingress.ts';
@@ -17,6 +18,8 @@ export const workflowsPath = fileURLToPath(new URL(import.meta.url.endsWith('.ts
 
 type WorkerConfig = {
   connection: NativeConnection; namespace: string; environmentId: string; scope: Product; buildId: string; order: GoalOrder; identity?: string | undefined;
+  // #246 B1b: the delegation issuer port of an opted-in deployment. Absent, reserveDelegation reserves nothing.
+  delegation?: GoalDelegationPort | undefined;
 };
 // Resolve after the Owner channel has durably accepted this event ID. A retry
 // may present the same ID after an ACK timeout or a control-worker restart.
@@ -74,7 +77,8 @@ export function goalWorkerOptions(config: WorkerConfig & Partial<ControlWorkerCo
     ...(reasoning ? { activities: reasoningActivities(config.order, reasoning,
       workflowDispatchCheck(new Client({ connection: config.connection, namespace: config.namespace }))),
       maxConcurrentActivityTaskExecutions: 1 }
-      : { workflowsPath, activities: controlActivities(config.order), maxConcurrentActivityTaskExecutions: 4 }),
+      : { workflowsPath, activities: { ...controlActivities(config.order), ...delegationActivities(config.delegation) },
+        maxConcurrentActivityTaskExecutions: 4 }),
   };
 }
 

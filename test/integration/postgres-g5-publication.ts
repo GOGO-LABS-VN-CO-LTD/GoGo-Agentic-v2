@@ -39,6 +39,16 @@ export async function registerPublicationCases(t: TestContext, optedIn: boolean,
         const { delegationConcurrentReservation } = await import('./g5-delegation.ts');
         await delegationConcurrentReservation(child);
       });
+    await t.test('#246/B1b Goal driver activity reserves once after Duyệt and the Run press; replays stay awaiting_claim',
+      { skip: !optedIn, timeout: 240_000 }, async child => {
+        const { delegationGoalDriverRun } = await import('./g5-delegation.ts');
+        await delegationGoalDriverRun(child);
+      });
+    await t.test('#246/B1b Goal driver activity reserves nothing for a stale approval or a revoked envelope',
+      { skip: !optedIn, timeout: 240_000 }, async child => {
+        const { delegationGoalDriverRevoke } = await import('./g5-delegation.ts');
+        await delegationGoalDriverRevoke(child);
+      });
   }
   if (group !== 'publication') {
     for (const conflict of ['run', 'topic'] as const) {

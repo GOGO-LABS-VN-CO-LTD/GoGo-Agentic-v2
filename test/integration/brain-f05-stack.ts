@@ -14,8 +14,11 @@ import { bootstrap, fixtureDeployment } from './pg-fixture.ts';
 
 // Reserved, non-deliverable (RFC 2606 example.org; no MX for the subdomain). Cognee validates registration with
 // pydantic EmailStr / email-validator, which refuses special-use names such as `.invalid` or `.test` outright.
-/** compose.yml JWT_LIFETIME_SECONDS for the gate's Cognee: below the five-minute ticket cap. */
-export const f05NativeJwtLifetimeSeconds = 180;
+/**
+ * compose.yml JWT_LIFETIME_SECONDS for the gate's Cognee. The credential broker refuses a native JWT that lives more
+ * than 60 s (credential-broker.ts jwtClaims, D2 0035); 50 s keeps a margin under it and below every ticket.
+ */
+export const f05NativeJwtLifetimeSeconds = 50;
 export const f05NativeEmail = 'brain-native@f05.example.org';
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const maxAdminResponse = 8 * 1024 * 1024;
@@ -131,8 +134,8 @@ export async function waitForLines(file: string, patterns: readonly RegExp[], ti
 export type SeedDocument = Readonly<{ name: string; text: string }>;
 export type NativeSeed = Readonly<{
   nativeId: string; datasetId: string; credentialFile: string; documents: readonly SeedDocument[];
-  // Operator-side native session for the export only; in memory, never written or logged.
-  token: string;
+  /** Operator-side, in memory, never written or logged: a fresh native login on the admin listener: the native JWT lives at most f05NativeJwtLifetimeSeconds. */
+  token: () => Promise<string>;
 }>;
 
 /**
@@ -148,11 +151,14 @@ export async function seedF05Native(stack: F05Stack, datasetName: string, docume
     body: Buffer.from(JSON.stringify({ email: f05NativeEmail, password })) });
   assert.equal(register.status, 201, `native registration must create the account in a fresh volume (HTTP ${register.status})`);
   const form = Buffer.from(new URLSearchParams({ username: f05NativeEmail, password }).toString());
-  const login = json(await admin('/api/v1/auth/login', { method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form }), 'native login');
-  const token = login.access_token;
-  assert.ok(typeof token === 'string' && token.length > 0, 'native login token');
-  const bearer = { authorization: 'Bearer ' + token };
+  const freshToken = async () => {
+    const login = json(await admin('/api/v1/auth/login', { method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form }), 'native login');
+    const value = login.access_token;
+    assert.ok(typeof value === 'string' && value.length > 0, 'native login token');
+    return value;
+  };
+  const bearer = { authorization: 'Bearer ' + await freshToken() };
   const me = json(await admin('/api/v1/users/me', { headers: bearer }), 'native /users/me');
   assert.ok(typeof me.id === 'string' && uuidPattern.test(me.id), 'native id');
   assert.equal(me.email, f05NativeEmail);
@@ -178,7 +184,7 @@ export async function seedF05Native(stack: F05Stack, datasetName: string, docume
   // The broker reads its credential from a 0400 file (broker-native-auth.ts readCredentials). Never logged.
   const credentialFile = join(stack.runDir, 'host', 'native-credential.json');
   writeFileSync(credentialFile, JSON.stringify({ username: f05NativeEmail, password }), { mode: 0o400, flag: 'wx' });
-  return { nativeId: me.id, datasetId: dataset.id, credentialFile, documents, token };
+  return { nativeId: me.id, datasetId: dataset.id, credentialFile, documents, token: freshToken };
 }
 
 export type F05Registration = Readonly<{
@@ -236,7 +242,7 @@ export function f05RegistrationsFromGraph(graph: unknown, documents: readonly Se
 /** Export after cognify, before any measured search, with ingestion stopped (the suite runs no add/cognify after). */
 export async function exportF05Registrations(stack: F05Stack, seed: NativeSeed) {
   const graph = await f05Call(stack, stack.adminOrigin, `/api/v1/datasets/${seed.datasetId}/graph`,
-    { client: stack.operator, headers: { authorization: 'Bearer ' + seed.token } });
+    { client: stack.operator, headers: { authorization: 'Bearer ' + await seed.token() } });
   return f05RegistrationsFromGraph(json(graph, 'graph export'), seed.documents);
 }
 

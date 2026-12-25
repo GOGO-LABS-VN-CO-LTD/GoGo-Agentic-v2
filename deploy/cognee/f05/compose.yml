@@ -57,9 +57,10 @@ services:
       GLINER_INFERENCE_THREADS: "2"
       EMBEDDING_BATCH_SIZE: "8"
       FASTAPI_USERS_JWT_SECRET: ${BRAIN_JWT_SECRET:?}
-      # Native JWT lifetime (cognee/modules/users/authentication/get_api_auth_backend.py reads it). Pinned below the
-      # five-minute ticket cap so the control can run both D sources: ticket-limited and JWT-limited. Config only.
-      JWT_LIFETIME_SECONDS: "180"
+      # Native JWT lifetime (cognee/modules/users/authentication/get_api_auth_backend.py reads it). The GoGo credential
+      # broker refuses a native JWT living more than 60 s (credential-broker.ts jwtClaims); 50 s keeps a margin and lets
+      # the control run both D sources, ticket-limited and JWT-limited. Config only.
+      JWT_LIFETIME_SECONDS: "50"
       F05_RECORDER_SOCKET: /run/f05/recorder.sock
       F05_ENTRYPOINTS: /opt/gogo-f05/entrypoints.json
       F05_GATE_HOST: 0.0.0.0

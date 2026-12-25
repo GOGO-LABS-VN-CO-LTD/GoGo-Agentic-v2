@@ -229,7 +229,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     assert.ok(seed, 'seed step ran');
     const boundary = await collectorBoundary(stack);
     const response = await f05Call(stack, stack.adminOrigin, '/api/v1/search', { client: stack.operator, method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + seed.token },
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + await seed.token() },
       body: searchBodyBytes({ datasetIds: [seed.datasetId], searchType: 'CHUNKS', queryText: 'ferry', topK: 1 }) });
     assert.notEqual(response.status, 200, 'refused by the patched retrieval');
     assert.equal(response.body.includes('ferry'), false, 'no passage in the refusal');
@@ -241,7 +241,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
     t.diagnostic(`f05 admin-search status=${response.status} E=0`);
   });
   // Decision 3 control: one fresh invocation per mode through broker -> ingress -> receiver -> front -> gate -> Cognee.
-  // Both D sources: a 90 s ticket under the 180 s native JWT (D = ticket), and the default 240 s ticket over it
+  // Both D sources: a 25 s ticket under the 50 s native JWT (D = ticket), and the default 240 s ticket over it
   // (D = JWT exp). JWT_LIFETIME_SECONDS is a pinned compose value, never a clock or token change.
   await t.test('B1 F-05 seeded control: each mode runs R/A/E/U = 1/1/1/1 on the seed, once, inside D', async () => {
     assert.ok(seed, 'seed step ran');
@@ -257,7 +257,7 @@ void test('B1 F-05 Cognee oracle: native auth, SNI and registration on the real 
       const loginsBefore = built.logins.count;
       const boundary = await collectorBoundary(stack);
       const result = await built.dispatchOnce(`control-${mode.toLowerCase()}-${source}`, { mode, topK: 1,
-        query: 'harbour ferry for tenant gogo sails at nine' }, source === 'ticket' ? new Date(Date.now() + 90_000) : undefined);
+        query: 'harbour ferry for tenant gogo sails at nine' }, source === 'ticket' ? new Date(Date.now() + 25_000) : undefined);
       const jwtExp = (JSON.parse(Buffer.from(result.jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as { exp: number }).exp;
       assert.ok(jwtExp * 1_000 <= Date.now() + (f05NativeJwtLifetimeSeconds + 5) * 1_000, label + ': pinned JWT lifetime');
       assert.equal(result.status, 200, label + ': released');

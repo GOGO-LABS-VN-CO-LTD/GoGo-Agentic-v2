@@ -9,7 +9,7 @@ import { postgresPool } from '../../../src/persistence/postgres.ts';
 import { planAuthority, gogo } from '../../contracts/fixtures.ts';
 import { fixtureReviewFor } from '../../fixtures/critique.ts';
 import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
-import { address } from '../../fixtures/telegram-review.ts';
+import { address, v1ReviewRef } from '../../fixtures/telegram-review.ts';
 import { fixtureDeployment } from '../pg-fixture.ts';
 
 // NODE_OPTIONS also loads this preload in npm, which only forwards the caller's pipes.
@@ -79,6 +79,11 @@ function fixture(): TelegramOnceConfig {
     senderSessionId: 'verified-telegram-owner',
     pollOperator: { externalId: 'telegram-poll-service', sessionId: 'telegram-poll-service' },
     resetOwner: address,
+    ...(process.env.V2_TELEGRAM_TEST_HOST_GOAL && { host: {
+      binding: { bindingId: 'topic-301', address, path: { scope: gogo, goalId: process.env.V2_TELEGRAM_TEST_HOST_GOAL }, reviewRef: v1ReviewRef },
+      gate: () => Promise.resolve(), verifyBot: () => Promise.resolve(),
+    } }),
+    ...(process.env.V2_TELEGRAM_TEST_REPORT === '1' && { reportOwner: address }),
     authority: {
       reviewTelegramProduct: gogo,
       ...(process.env.V2_TELEGRAM_TEST_OMIT_VERIFIER !== '1' && {

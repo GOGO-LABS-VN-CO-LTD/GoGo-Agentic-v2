@@ -7,6 +7,7 @@ import { goalResource } from '../src/persistence/ingress-policy.ts';
 import { scopeKey, transaction, withConnection } from '../src/persistence/postgres.ts';
 import type { ConnectionPool, JournalHead, Sql } from '../src/persistence/postgres.ts';
 import { ReviewTicket } from '../src/planning/owner-review.ts';
+import { telegramIntakeRouteId } from '../src/persistence/telegram-intake.ts';
 import { readPilotCustodyPlan } from '../src/entry/g5-pilot-custody.ts';
 import { permitted, requirePilot } from '../src/entry/g5-pilot-dispatch-config.ts';
 import { pilotPlanPath } from './g5-pilot-dispatch.ts';
@@ -158,5 +159,75 @@ export async function bindPilotTelegram(config: PilotConfig, journalHead: Journa
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ARRAY[$9]::text[])`, [bindingId, ...topic, scope, goalId, reviewId, ownerUserId]);
     }
     return { bindingId, path: { scope: path.scope, goalId }, reviewRef: reviewId, pollExternalId, grants };
+  }));
+}
+
+// #269 A1: commission the Owner's intake route. It binds no Goal, review or grant; Goal creation (A2) resolves
+// its own authority later. The route, poll operator and Owner Telegram identity come from the approved custody plan.
+export async function bindPilotTelegramIntake(config: PilotConfig, journalHead: JournalHead, owner: PilotIdentity,
+  provision: () => Promise<ConnectionPool>) {
+  const settings = config.dispatch;
+  requirePilot(settings, 'telegram_custody');
+  requirePilot(config.rolePolicy.operations.some(row => row.operationId === 'goal.create' && row.channels.includes('gogo_telegram')
+    && row.roles.includes('owner') && row.resourceKinds.includes('goal') && row.purposes.includes('planning')), 'telegram_policy');
+  const path = pilotPlanPath(config, settings.runId);
+  const { environmentId, policyDigest } = config;
+  const { tenantRoot, worktreeRoot } = settings;
+  const { telegramIntake } = await permitted('telegram_custody', () =>
+    readPilotCustodyPlan({ environmentId, policyDigest, plan: path, tenantRoot, worktreeRoot }, 'telegram_custody'));
+  requirePilot(telegramIntake, 'telegram_custody');
+  const { botId, chatId, ownerUserId, repository, baseRef, allowedPaths } = telegramIntake;
+  const scope = scopeKey(path.scope);
+  const { context } = owner;
+  const { actorId, principalId } = context.principal.subject;
+  const epoch = context.scopeEpoch;
+  const pollExternalId = 'telegram-poll-' + canonicalDigest({ environmentId, scope, botId });
+  const routeId = telegramIntakeRouteId(environmentId, path.scope, botId, chatId);
+  const route = [routeId, environmentId, botId, chatId, scope, ownerUserId, repository, baseRef, allowedPaths];
+  const pool = await provision();
+  return withConnection(pool, client => transaction(client, async sql => {
+    await sql.query('SET LOCAL ROLE v2_provision');
+    const fence = await sql.query('SELECT v2.lock_telegram_provision($1,$2) AS locked',
+      [String(journalHead.sequence), journalHead.hash]);
+    requirePilot(fence.rows[0]?.locked === true, 'telegram_recovery_gate');
+    await owner.broker.bind(sql, context, { purpose: 'command', action: 'read' }, journalHead);
+    await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 269))', [JSON.stringify([environmentId, botId, chatId])]);
+    const existing = await sql.query(`SELECT active,
+        (route_id,environment_id,bot_id,chat_id,scope_id,owner_user_id,repository,base_ref,allowed_paths)
+          = ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[]) AS exact
+      FROM v2.telegram_intake_routes WHERE route_id=$1 OR (environment_id,bot_id,chat_id)=($2,$3,$4) FOR UPDATE`, route);
+    const retry = existing.rows.length > 0;
+    // A revoked or different route is never reactivated or edited here.
+    requirePilot(!retry || (existing.rows.length === 1 && existing.rows[0]?.active && existing.rows[0]?.exact),
+      'telegram_intake_conflict');
+
+    const member = await sql.query(`SELECT 1 FROM v2.memberships m JOIN v2.identity_bindings b
+      USING (scope_id,principal_id,actor_id,epoch) CROSS JOIN v2.deployment d
+      WHERE (m.scope_id,m.principal_id,m.actor_id,m.epoch)=($1,$2,$3,$4) AND m.role='owner'
+        AND m.active AND b.channel='cli' AND b.external_digest=$5 AND b.active AND b.named_by IS NULL
+        AND m.purposes @> ARRAY['command','planning']::v2.id[]
+        AND m.privileges @> ARRAY['command','goal_read']
+        AND (d.environment_id,d.policy_digest)=($6,$7)`,
+    [scope, principalId, actorId, epoch, sha256(config.identities.owner.externalId), environmentId, policyDigest]);
+    requirePilot(member.rowCount === 1, 'telegram_owner_membership');
+
+    if (!retry) {
+      await sql.query(`INSERT INTO v2.memberships (scope_id,principal_id,actor_id,role,epoch,purposes,privileges)
+        VALUES ($1,$2,$2,'service',$3,ARRAY['telegram-poll']::v2.id[],ARRAY['telegram_poll'])
+        ON CONFLICT DO NOTHING`, [scope, pollExternalId, epoch]);
+    }
+    const operator = await sql.query(`SELECT 1 FROM v2.memberships
+      WHERE (scope_id,principal_id,actor_id,role,epoch)=($1,$2,$2,'service',$3)
+        AND active AND purposes=ARRAY['telegram-poll']::v2.id[] AND privileges=ARRAY['telegram_poll']`,
+    [scope, pollExternalId, epoch]);
+    requirePilot(operator.rowCount === 1, 'telegram_operator_mismatch');
+    await ensureIdentity(sql, [scope, pollExternalId, pollExternalId, 'worker', sha256(pollExternalId), epoch], retry);
+    await ensureIdentity(sql, [scope, principalId, actorId, 'gogo_telegram', sha256(ownerUserId), epoch], retry);
+    if (!retry) {
+      await sql.query(`INSERT INTO v2.telegram_intake_routes
+        (route_id,environment_id,bot_id,chat_id,scope_id,owner_user_id,repository,base_ref,allowed_paths)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[])`, route);
+    }
+    return { routeId, scope: path.scope, botId, chatId, ownerUserId, repository, baseRef, allowedPaths, pollExternalId };
   }));
 }

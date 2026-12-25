@@ -55,6 +55,24 @@ Retry yêu cầu grant do lệnh tạo có cùng cửa sổ thời gian đã duy
 Telegram catalog readback cần migration `0097_telegram_catalog_read.sql`.
 `commission` áp dụng migration này qua registry chuẩn.
 
+Intake Telegram (#269) dùng profile `telegram-v4` (v3 thêm `goal.create` cho
+`gogo_telegram`). Owner duyệt trường `telegramIntake` trong custody plan: `botId`,
+`chatId`, `ownerUserId`, `repository`, `baseRef`, `allowedPaths`. Lệnh
+`g5-pilot bind-telegram-intake <config>` ghi một route active cho mỗi chat, poll
+operator và identity Telegram của Owner. Lệnh không tạo Goal, binding hay grant;
+membership Owner cần purpose `command` và `planning`. Route khác hoặc đã thu hồi thì
+lệnh dừng ở `telegram_intake_conflict`. Config host dùng `intake` thay cho `runId`,
+`route`, `reviewRef`, `grants`. Host chỉ poll khi route trong DB khớp config. Khi
+mất route, host dừng ở `telegram_host_route_lost` trước `getUpdates`. Ở A1, yêu cầu
+hợp lệ chỉ nhận câu trả lời `telegram_intake_pending` trong đúng Topic.
+Host đang ở v3 lên v4 bằng `transition-telegram-policy` có Owner ký; CLI chỉ nhận hai
+bước mặc định → v3 và v3 → v4. Mỗi Topic nhận một yêu cầu: tin đầu tiên hợp lệ giữ
+Topic, tin sau trong Topic đó bị bỏ qua (kể cả khi Topic đã thuộc Product khác). Sau
+restart, update đã giữ Topic không gửi lại câu trả lời. `repo:` không rõ thì bot hỏi
+lại bằng `telegram_intake_repo_unclear`. Khi bot đã có Goal binding active ở bất kỳ
+Product nào, intake dừng ở `telegram_intake_bot_bound` trước `getUpdates` để không
+lấy mất update của Goal đang chạy.
+
 Module services đã duyệt nối OpenRouter planner với Claude critic qua
 `configurePilotPlanning()`. Provision và planning cùng suy window từ `dispatch.runId`. Với run dạng `pilot-<suffix>`, window là `w-<suffix>`. Các run ID khác dùng `run-` nối với `canonicalDigest(runId)`.
 Custodian dùng config của run và file JSON mode `0600` chứa điều khoản đã được

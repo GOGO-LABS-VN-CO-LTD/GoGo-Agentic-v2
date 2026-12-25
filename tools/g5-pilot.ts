@@ -74,7 +74,7 @@ const dispatchLengths = { renew: 4, 'renew-export': 8, prepare: 2, review: 3, ap
   'resume-checkpoint': 3, 'resume-claim': 9, handover: 7, status: 6,
   attest: 7, 'attest-export': 9, 'attest-import': 8, receipt: 6, reconcile: 6, 'adopt-readback': 6, finalize: 5, abandon: 6, quarantines: 5,
   'quarantine-reject': 8, 'quarantine-adopt': 9, 'cancel-attempt': 6, 'release-stopped-claim': 4, 'close-unadmitted-goal': 4, 'relay-notices': 2,
-  'bind-telegram': 5, 'reissue-caller-grants': 4, 'issue-grant': 4, 'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
+  'bind-telegram': 5, 'bind-telegram-intake': 2, 'reissue-caller-grants': 4, 'issue-grant': 4, 'record-verification': 4, replan: 4, 'prepare-replan': 4, 'replan-owner-evidence': 4 };
 
 class PilotFailure extends Error {}
 function requireCheck(condition: unknown, check: string): asserts condition {
@@ -1039,6 +1039,11 @@ export async function runPilotCli(args: string[], testInventoryPinPath?: string,
         const owner = await host.resolve('owner');
         return await permitted('telegram_provision', () =>
           bindPilotTelegram(config, head, owner, args.slice(2), host.provision));
+      }
+      if (command === 'bind-telegram-intake') {
+        const { bindPilotTelegramIntake } = await import('./g5-pilot-telegram-binding.ts');
+        const owner = await host.resolve('owner');
+        return await permitted('telegram_provision', () => bindPilotTelegramIntake(config, head, owner, host.provision));
       }
       if (command === 'route-change') {
         const { changeRoleRoute } = await import('../src/persistence/role-route-change.ts');

@@ -9,6 +9,7 @@ import { TelegramAddressSchema } from '../contracts/identity.ts';
 import { ReplanCompletionSchema, ReplanEvidenceSchema } from '../contracts/replan.ts';
 import { digest, EvidenceRefSchema, id, PlanPathSchema, revision, samePlan, SubjectSchema, timestamp } from '../contracts/scope.ts';
 import { CompletionReadback } from '../persistence/replan.ts';
+import { TelegramIntakeRouteSchema } from '../persistence/telegram-intake.ts';
 
 import { requirePilot } from './g5-pilot-dispatch-config.ts';
 import type { PilotCustodyHost } from './g5-pilot-dispatch-config.ts';
@@ -20,6 +21,8 @@ export const pilotTelegramRoute = TelegramAddressSchema.omit({ userId: true }).e
 export const PilotCustodyPlanSchema = z.strictObject({
   environmentId: id, policyDigest: digest, path: PlanPathSchema, planDigest: digest,
   telegram: pilotTelegramRoute.extend({ createdAt: timestamp, grantExpiresAt: timestamp }).optional(),
+  // #269: the Owner-approved intake route (no Goal, review or grant).
+  telegramIntake: TelegramIntakeRouteSchema.omit({ routeId: true, scope: true }).optional(),
   memberships: z.array(z.strictObject({
     name: z.enum(['owner', 'worker']), role: z.enum(['owner', 'service']), subject: SubjectSchema,
     epoch: revision, purposes: z.array(id), privileges: z.array(id),

@@ -8,7 +8,7 @@ import { goalKey, intakeCancelled, readGoalHead } from '../persistence/commands.
 import { scopeKey } from '../persistence/postgres.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { TelegramSenderDenied } from '../persistence/telegram-binding.ts';
-import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import type { TelegramReadBinding } from '../persistence/telegram-binding.ts';
 
 // #353: the /goal-status projection of one Goal. Every field is a stored fact of that Goal; the reply composes them.
 export type GoalStatusProjection = {
@@ -31,7 +31,7 @@ const maxLength = 4096;
 
 // Reads inside the caller's goal.read transaction. Only Goal-owned rows of this Goal are selected.
 export async function readGoalStatus(sql: Sql, path: GoalPath, environmentId: string, owner: Subject,
-  route: { binding: TelegramBinding; address: TelegramAddress }): Promise<GoalStatusProjection> {
+  route: { binding: TelegramReadBinding; address: TelegramAddress }): Promise<GoalStatusProjection> {
   const keys = goalKey(path);
   const { rows: [goal] } = await sql.query(`SELECT owner_actor,owner_id FROM v2.goals
     WHERE (scope_id,goal_id)=($1,$2) AND body->>'environmentId'=$3`, [...keys, environmentId]);

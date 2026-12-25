@@ -5,7 +5,7 @@ import type { TelegramAddress, TenantContext } from '../contracts/identity.ts';
 import { deny, sameScope } from '../contracts/scope.ts';
 import type { GoalPath, Product } from '../contracts/scope.ts';
 import { PolicyDenied } from '../persistence/policy.ts';
-import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import type { TelegramBinding, TelegramReadBinding } from '../persistence/telegram-binding.ts';
 import type { TelegramPollUpdate, TelegramReceivedUpdate } from '../persistence/telegram-poll.ts';
 import { telegramReviewCallbackData, telegramReviewReplay } from './review-ingress.ts';
 import type { OwnerReview, ReadLedgerPublication, ReviewFeedback } from './review-ingress.ts';
@@ -70,7 +70,7 @@ export interface TelegramReplaySource {
     // Present when Goals are enabled. Only this bot displays Goal/Dashboard commands.
     goalCoordinatorBotId?: string;
   };
-  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath; reviewRef?: string; binding?: TelegramBinding } | null>;
+  resolve(address: TelegramAddress): Promise<{ context: TenantContext; path: GoalPath; reviewRef?: string; binding?: TelegramBinding; readBinding?: TelegramReadBinding } | null>;
 }
 
 function addressedCommand(text: string, botUsername: string) {
@@ -187,7 +187,7 @@ export class TelegramReplay {
         return deny('review_topic_mismatch');
       }
       requireContext(context, product, context.scopeEpoch);
-      if (goalStatus) return this.#goalStatus(context, path, address.data, binding.binding, poll);
+      if (goalStatus) return this.#goalStatus(context, path, address.data, binding.readBinding ?? binding.binding, poll);
       await this.source.authorizeCatalog?.(context, path);
       if (readCommand) {
         const catalog = this.#catalog;
@@ -233,7 +233,7 @@ export class TelegramReplay {
 
   // #353: Goal commands belong to the Goal coordinator: the roster's AgentManager, or the host pilot's bot, whose
   // deployment pins it to the AgentManager token and allows only /goal-status.
-  async #goalStatus(context: TenantContext, path: GoalPath, address: TelegramAddress, binding: TelegramBinding | undefined,
+  async #goalStatus(context: TenantContext, path: GoalPath, address: TelegramAddress, binding: TelegramReadBinding | undefined,
     poll: TelegramPollUpdate | undefined) {
     const coordinator = this.#catalog?.roster.agentManager;
     const served = coordinator

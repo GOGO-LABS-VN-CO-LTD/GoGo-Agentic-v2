@@ -31,7 +31,7 @@ const hostPort = z.string().regex(/^(?:127\.0\.0\.1|\[::1\]|localhost|[a-z0-9.-]
 export const g5PilotReserved = Object.freeze({ appLogin: 'g5_exec_app', namespaces: ['default'] as readonly string[] });
 
 // The bound Topic operations a provisioned grant may cover in P1.
-export const telegramProductionGrantOperations = ['telegram.command.goal-status'] as const;
+export const telegramProductionGrantOperations = ['telegram.command.goal-status', 'goal.read'] as const;
 
 // TGP-P1 (#574): one Product, one repository, one base ref and its path list (decision 2026-12-25, choice 2).
 export const TelegramProductionConfigSchema = z.strictObject({

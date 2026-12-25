@@ -137,8 +137,23 @@ export async function telegramGoalStatusCases(t: TestContext, { admin, app, jour
   const sent: unknown[] = [];
   let revokeOnTopicCheck = false;
   // The roster poller, or the host pilot: no roster, its bot and binding pinned by the deployment.
+  let checkedOut = 0;
+  const pilotPool: ConnectionPool = {
+    async connect() {
+      assert.ok(checkedOut < 2, 'pilot poll attempted a third pool checkout');
+      checkedOut++;
+      try {
+        const client = await app.connect();
+        return { ...client, query: client.query.bind(client), release(destroy) { checkedOut--; client.release(destroy); } };
+      } catch (error) {
+        checkedOut--;
+        throw error;
+      }
+    },
+    end: () => Promise.resolve(),
+  };
   const poller = (mode: 'roster' | 'host', gate = () => Promise.resolve()) => (...updates: unknown[]) => telegramOnce({
-    pool: app, journal, deployment: { ...fixtureDeployment, telegramProduct: gogo },
+    pool: mode === 'host' ? pilotPool : app, journal, deployment: { ...fixtureDeployment, telegramProduct: gogo },
     bot: { ...coordinator, tokenRef: '/fixture/telegram/agent-manager' }, senderSessionId: sessionId, publicationLedgerPath,
     ...(mode === 'roster' ? { roleCatalog: roster } : { host: { gate, verifyBot: () => Promise.resolve(),
       binding: { address: route, path: target, bindingId: 'goal-status-topic', reviewRef } } }),
@@ -170,10 +185,10 @@ export async function telegramGoalStatusCases(t: TestContext, { admin, app, jour
     Promise.resolve({ channel: 'gogo_telegram', externalId: sender.userId, sessionId, telegram: sender }), gogo);
   const routeA: TenantContext = await principals.resolve(route, gogo);
   // The usage reader as the Telegram Owner on route A, for a binding and a Goal.
-  const usageFor = (bindingId: string, path: GoalPath, address = route) => principals.transactions.run(routeA,
+  const usageFor = (bindingId: string, path: GoalPath, address = route, ref: string | null = reviewRef) => principals.transactions.run(routeA,
     { purpose: 'owner-review', action: 'read' }, async sql => (await sql.query(
       'SELECT v2.read_telegram_goal_usage($1,$2,$3,$4,$5,$6,$7,$8) AS units',
-      [bindingId, scopeKey(gogo), path.goalId, address.botId, address.chatId, address.topicId, address.userId, reviewRef])).rows[0]?.units);
+      [bindingId, scopeKey(gogo), path.goalId, address.botId, address.chatId, address.topicId, address.userId, ref])).rows[0]?.units);
   const reported = (value: number) => ({ status: 'reported', value });
   // Admin view of the backends blocked on a lock, by statement text (case-insensitive regular expression).
   const waitForLockWaiter = async (pattern: string) => {
@@ -301,6 +316,48 @@ export async function telegramGoalStatusCases(t: TestContext, { admin, app, jour
     assert.equal(await usageFor('goal-status-other-topic', otherTarget, otherRoute), null);
   });
 
+  await t.test('intake NULL matches only the exact active read route and never authorizes a command', async () => {
+    const bindingId = 'g5-telegram-intake-goal-' + 'c'.repeat(64);
+    const lock = (ref: string | null, command = false) => principals.transactions.run(routeA,
+      { purpose: 'owner-review', action: 'read' }, async sql => (await sql.query(command
+        ? 'SELECT v2.lock_telegram_binding($1,$2,$3,$4,$5,$6,$7,$8) AS active'
+        : 'SELECT v2.lock_telegram_binding_for_read($1,$2,$3,$4,$5,$6,$7,$8) AS active',
+      [bindingId, scopeKey(gogo), target.goalId, route.botId, route.chatId, route.topicId, route.userId, ref])).rows[0]?.active);
+    const expectedUnits = await usageFor('goal-status-topic', target);
+    await withConnection(admin, sql => sql.query(
+      "UPDATE v2.telegram_bindings SET binding_id=$1,review_ref=NULL WHERE binding_id='goal-status-topic'", [bindingId]));
+    try {
+      assert.equal(await lock(null), true);
+      // Grant command privilege temporarily to isolate the command lock's review requirement.
+      await withConnection(admin, sql => sql.query(
+        "UPDATE v2.memberships SET privileges=ARRAY['goal_read','command'] WHERE scope_id=$1 AND principal_id=$2",
+        [scopeKey(gogo), owner.principalId]));
+      try {
+        assert.equal(await lock(null, true), false);
+      } finally {
+        await withConnection(admin, sql => sql.query(
+          "UPDATE v2.memberships SET privileges=ARRAY['goal_read'] WHERE scope_id=$1 AND principal_id=$2",
+          [scopeKey(gogo), owner.principalId]));
+      }
+      assert.equal(await lock(reviewRef), false);
+      assert.deepEqual(await usageFor(bindingId, target, route, null), expectedUnits);
+      assert.equal(await usageFor(bindingId, otherTarget, route, null), null);
+      assert.equal(await usageFor(bindingId, target, otherRoute, null), null);
+      assert.equal(await usageFor(bindingId, target), null);
+      for (const reader of ['lock_telegram_binding_for_read', 'read_telegram_goal_usage']) {
+        await assert.rejects(principals.transactions.run(routeA, { purpose: 'owner-review', action: 'read' }, async sql => {
+          await sql.query("SELECT set_config('v2.policy',$1,true)", [canonicalDigest('stale-policy')]);
+          await sql.query(`SELECT v2.${reader}($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [bindingId, scopeKey(gogo), target.goalId, route.botId, route.chatId, route.topicId, route.userId, null]);
+        }), { code: '42501' });
+      }
+    } finally {
+      await withConnection(admin, sql => sql.query(
+        "UPDATE v2.telegram_bindings SET binding_id='goal-status-topic',review_ref=$2 WHERE binding_id=$1", [bindingId, reviewRef]));
+    }
+    assert.equal(await usageFor('goal-status-topic', target, route, null), null);
+  });
+
   await t.test('#353 a rebind after the read and before the send stops the reply', async () => {
     const before = await effects();
     const sends = sent.length;
@@ -334,7 +391,7 @@ export async function telegramGoalStatusCases(t: TestContext, { admin, app, jour
       return polled;
     });
     await rebind;
-    assert.deepEqual(batch.dispositions, [{ updateId: update.update_id, disposition: 'rejected', eventId: null }]);
+    assert.deepEqual(batch.dispositions, [{ updateId: update.update_id, disposition: 'blocked_before_send', eventId: null }]);
     assert.equal(sent.length, sends, 'the reply of the old Goal must not reach the rebound Topic');
     assert.deepEqual(await effects(), { ...before, reads: before.reads + 2 });
     // Restore the Topic to the first Goal for the remaining cases.

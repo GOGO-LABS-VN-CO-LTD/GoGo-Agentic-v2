@@ -42,7 +42,7 @@ export function parseTelegramProductionConfig(input: unknown): TelegramProductio
 
 // The production profile's own Telegram operations: an Owner creates a Goal from the intake route and reads it in
 // its Topic. A rolePolicy without them is another profile, whatever its digest.
-const requiredOperations = [['goal.create', 'planning'], ['telegram.command.goal-status', 'owner-review']] as const;
+const requiredOperations = [['goal.create', 'planning'], ['telegram.command.goal-status', 'owner-review'], ['goal.read', 'owner-review']] as const;
 function servesProduction(policy: RolePolicy) {
   return requiredOperations.every(([operation, purpose]) => policy.operations.some(row => row.operationId === operation
     && row.channels.includes('gogo_telegram') && row.roles.includes('owner') && row.resourceKinds.includes('goal')

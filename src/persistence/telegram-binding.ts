@@ -6,6 +6,7 @@ import { requireTransaction, scopeKey } from './postgres.ts';
 import type { Sql } from './postgres.ts';
 
 export type TelegramBinding = { bindingId: string; path: GoalPath; reviewRef: string };
+export type TelegramReadBinding = Omit<TelegramBinding, 'reviewRef'> & { reviewRef: string | null };
 export class TelegramSenderDenied extends DomainDenial {
   constructor() { super('review_topic_mismatch'); }
 }
@@ -25,7 +26,11 @@ export async function resolveTelegramBinding(sql: Sql, environmentId: string, sc
     path: GoalPathSchema.parse({ scope, goalId: binding.goal_id }) };
 }
 
-export async function lockTelegramBinding(sql: Sql, binding: TelegramBinding, address: TelegramAddress, path: GoalPath,
+export function lockTelegramBinding(sql: Sql, binding: TelegramBinding, address: TelegramAddress, path: GoalPath,
+  access?: 'command'): Promise<void>;
+export function lockTelegramBinding(sql: Sql, binding: TelegramReadBinding, address: TelegramAddress, path: GoalPath,
+  access: 'read'): Promise<void>;
+export async function lockTelegramBinding(sql: Sql, binding: TelegramReadBinding, address: TelegramAddress, path: GoalPath,
   access: 'command' | 'read' = 'command') {
   requireTransaction(sql);
   const { rows } = await sql.query(access === 'read'

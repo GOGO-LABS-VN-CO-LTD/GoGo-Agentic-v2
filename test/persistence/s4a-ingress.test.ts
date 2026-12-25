@@ -284,9 +284,9 @@ async function productionFixtureHost(pool: ConnectionPool, transport: TelegramBo
   // The provisioning file, read on every lookup: a test provisions or removes a Goal's grant between polls.
   const grant = provisionedGrant(config, () => {
     provisioning.onRead?.();
-    return Promise.resolve(Buffer.from(JSON.stringify({ version: 1, grants: provisioning.statusGrants.map(topic => ({
-      goalId: intakeGoal(Number(topic)).goalId, operation: 'telegram.command.goal-status',
-      grant: { grantId: 's4a-status-' + topic, revision: 1, revokeEpoch: 1 } })) })));
+    return Promise.resolve(Buffer.from(JSON.stringify({ version: 1, grants: provisioning.statusGrants.flatMap(topic =>
+      ['telegram.command.goal-status', 'goal.read'].map(operation => ({ goalId: intakeGoal(Number(topic)).goalId, operation,
+        grant: { grantId: 's4a-status-' + topic, revision: 1, revokeEpoch: 1 } }))) })));
   });
   return { config, route, bot: config.bot, pool, journal: { head: () => Promise.resolve(genesis) }, transport,
     verifyBot: () => Promise.resolve(), client, grant,
@@ -348,7 +348,7 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       grantCalls.push([...args]);
       return [{ ref: grantRef ? { grantId: createGrant(String(args[1])).grantId, revision: 1, revokeEpoch: 0 } : null }];
     }
-    if (sql.includes('v2.policy_caller_grants') && args[6] === 'telegram.command.goal-status') {
+    if (sql.includes('v2.policy_caller_grants') && (args[6] === 'telegram.command.goal-status' || args[6] === 'goal.read')) {
       return [{ body: { ...direct({ scope: gogo, kind: 'goal', resourceId: String(args[5]) }, 'owner-review', 'read', false, cli),
         grantId: String(args[1]) } }];
     }
@@ -368,9 +368,16 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
       return state.bindings.get(topic) === args[5] && !revoked.has(topic) && !reviewRefs.has(topic) ? [{ bound: 1 }] : [];
     }
     // TGP-P1 (#574): the current intake binding, before and after P2 attaches a review to the same row.
-    if (sql.includes('SELECT review_ref FROM v2.telegram_bindings')) {
+    if (sql.includes('SELECT binding_id,review_ref FROM v2.telegram_bindings')) {
       const topic = String(args[3]);
-      return state.bindings.get(topic) === args[5] && !revoked.has(topic) ? [{ review_ref: reviewRefs.get(topic) ?? null }] : [];
+      return state.bindings.get(topic) === args[5] && !revoked.has(topic) ? [{ binding_id: 'g5-telegram-intake-goal-' + 'b'.repeat(64), review_ref: reviewRefs.get(topic) ?? null }] : [];
+    }
+    if (sql.includes('v2.lock_telegram_binding_for_read') || sql.includes('v2.read_telegram_goal_usage')) {
+      const topic = String(args[5]);
+      const active = args[0] === 'g5-telegram-intake-goal-' + 'b'.repeat(64) && args[1] === scopeKey(gogo)
+        && state.bindings.get(topic) === args[2] && args[3] === route.botId && args[4] === route.chatId
+        && args[6] === route.ownerUserId && args[7] === (reviewRefs.get(topic) ?? null) && !revoked.has(topic);
+      return sql.includes('v2.read_telegram_goal_usage') ? [{ units: active ? [] : null }] : [{ active }];
     }
     if (sql.includes('FROM v2.request_bindings')) {
       const saved = state.requests.get(String(args[3]));
@@ -391,7 +398,7 @@ async function telegramIntakeFixture({ routeRows = true, botBound = false, owner
     }
     if (sql.includes('SELECT 1 FROM v2.goals WHERE (scope_id,goal_id)')) return state.goals.has(String(args[1])) ? [{}] : [];
     if (sql.includes('INSERT INTO v2.goals')) { state.goals.set(String(args[1]), 0); return [{}]; }
-    if (sql.includes('SELECT * FROM v2.goal_heads')) {
+    if (sql.includes('SELECT * FROM v2.goal_heads') || sql.includes('SELECT h.* FROM v2.goal_heads')) {
       const sequence = state.goals.get(String(args[1]));
       return sequence === undefined ? [] : [{ revision: sequence, sequence, scope_epoch: cli.scopeEpoch, plan_id: null,
         admission_open: false, intake_digest: null, workflow_terminal_pending: false,
@@ -2023,7 +2030,7 @@ void test('#574 TGP-P1 one production poll reads a bound Goal Topic and accepts 
     [501, telegramIntakeGoalCreatedReply.text], [501, status.text], [503, telegramIntakeGoalCreatedReply.text]]);
   assert.deepEqual([...f.committed().goals.keys()], [intakeGoal(501).goalId, intakeGoal(503).goalId]);
   assert.deepEqual(f.decisions.map(({ outcome, operation }) => [outcome, operation]), [['allow', 'goal.create'],
-    ['allow', 'telegram.command.goal-status'], ['allow', 'goal.create']]);
+    ['allow', 'telegram.command.goal-status'], ['allow', 'goal.read'], ['allow', 'goal.read'], ['allow', 'goal.create']]);
   // One workflow per Goal, started with the Goal's own workflow ID; a relay pass finds both already notified.
   assert.deepEqual(await f.relay(), { checked: 2, woken: 0 });
   assert.deepEqual(f.starts.map(args => ((args as unknown[])[1] as { workflowId: string }).workflowId),
@@ -2245,4 +2252,25 @@ void test('#574 a lost final receipt after a confirmed ACK leaves redelivery pen
   assert.equal(f.sent().length, 2);
   assert.deepEqual(lanes(await f.run(batch)), [[2, 'reply_pending']]);
   assert.equal(f.sent().length, 2);
+});
+
+void test('#574 rotating the review after reservation blocks a stale intake projection', async () => {
+  const production: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production });
+  await f.run([intakeText(1, 'Fix validation', { message_thread_id: 501 })]);
+  production.onReplyPending = () => f.attachReview('501', 'GoGo-BE#907');
+  const batch = [goalStatus(2, 501)];
+  for (let pass = 0; pass < 2; pass++) assert.deepEqual(lanes(await f.run(batch)), [[2, 'blocked_before_send']]);
+  assert.equal(f.sent().length, 1);
+});
+
+void test('#574 removing the Goal read grant after reservation blocks delivery', async () => {
+  const production: ProductionProvisioning = { statusGrants: ['501'] };
+  const f = await telegramIntakeFixture({ production });
+  await f.run([intakeText(1, 'Fix validation', { message_thread_id: 501 })]);
+  production.onReplyPending = () => { production.statusGrants.length = 0; };
+  assert.deepEqual(lanes(await f.run([goalStatus(2, 501)])), [[2, 'blocked_before_send']]);
+  assert.equal(f.decisions.at(-1)?.operation, 'goal.read');
+  assert.equal(f.decisions.at(-1)?.outcome, 'deny');
+  assert.equal(f.sent().length, 1);
 });

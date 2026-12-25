@@ -33,7 +33,9 @@ BEGIN
       AND b.bot_id = received_bot AND b.chat_id = received_chat AND b.topic_id = received_topic
       AND received_chat = v2.setting('telegram_chat') AND received_topic = v2.setting('telegram_topic')
       AND sender = v2.setting('telegram_sender')
-      AND sender = ANY(b.allowed_user_ids) AND b.review_ref = ref
+      AND EXISTS (SELECT 1 FROM v2.deployment d WHERE d.singleton
+        AND (d.environment_id,d.policy_digest) = (v2.setting('environment'),v2.setting('policy')))
+      AND sender = ANY(b.allowed_user_ids) AND b.review_ref IS NOT DISTINCT FROM ref
     FOR SHARE OF b;
   IF NOT FOUND THEN
     RETURN NULL;

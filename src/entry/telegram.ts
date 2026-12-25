@@ -33,6 +33,7 @@ import type { TelegramIntakeCandidate } from '../planning/telegram-intake.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
 import { closeForumTopic, getUpdates, sendTopicReply, TelegramRateLimited, TelegramSendRejected } from '../telegram/get-updates.ts';
 import { callbackCardButtonKinds, drainTelegramOutbox, planReadyPayload } from '../telegram/outbox.ts';
+import { sendFencedReply } from './telegram-reply.ts';
 import { ManagedTelegramBotSchema, takeTelegramOnceConfig } from './telegram-config.ts';
 import type { TelegramHostGate, TelegramOnceConfig } from './telegram-config.ts';
 
@@ -282,25 +283,21 @@ export async function telegramOnce(config: TelegramOnceConfig) {
         // #353: a Goal reply is sent only while its read binding is still the Topic's active route.
         const { fence, ...reply } = 'fence' in answer ? answer : { ...answer, fence: undefined };
         await recheckHost();
-        // Issue #357: the disposition and cursor commit before the send, so a lost response or a relaunch between
-        // send and commit never answers the same update twice (at most once). #353: when the reply reads a Goal, the
-        // commit and the send both happen while its read binding is still the Topic's active route.
-        const commitAndSend = async () => {
-          await lane.discard(update, 'reply');
-          await recheckHost();
-          await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
-        };
+        const send = () => sendTopicReply(transport, replyTo.chatId, replyTo.topicId, reply.text);
         if (fence) {
-          if (!await fence(async () => {
-            await host?.gate();
-            await commitAndSend();
-          })) {
-            await lane.discard(update, 'rejected');
-            dispositions.push({ updateId, disposition: 'rejected' as const, eventId: null });
+          await lane.discard(update, 'reply_pending');
+          const outcome = await sendFencedReply(fence, () => host?.gate() ?? Promise.resolve(), send);
+          const disposition = outcome === 'gate_closed' ? 'blocked_before_send' : outcome;
+          if (disposition !== 'reply_pending') await lane.withBot(sql => lane.finishReplyIn(sql, update, disposition));
+          if (outcome === 'gate_closed') throw new Error('telegram_gate_closed');
+          if (disposition !== 'reply') {
+            dispositions.push({ updateId, disposition, eventId: null });
             continue;
           }
         } else {
-          await commitAndSend();
+          await lane.discard(update, 'reply');
+          await recheckHost();
+          await send();
         }
         dispositions.push({ updateId, disposition: 'reply', eventId: null, reply });
       } else if ('prompt' in result) {

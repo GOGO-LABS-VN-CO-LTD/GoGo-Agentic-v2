@@ -108,12 +108,12 @@ export async function advanceTelegramIntakeReply(sql: Sql, environmentId: string
 export async function telegramIntakeGoalBinding(sql: Sql, environmentId: string, route: TelegramIntakeRoute, topicId: string,
   path: GoalPath) {
   requireTransaction(sql);
-  const { rows } = await sql.query(`SELECT review_ref FROM v2.telegram_bindings
+  const { rows } = await sql.query(`SELECT binding_id,review_ref FROM v2.telegram_bindings
     WHERE (environment_id,bot_id,chat_id,topic_id,scope_id,goal_id)=($1,$2,$3,$4,$5,$6) AND active
       AND binding_id ~ '^g5-telegram-intake-goal-[0-9a-f]{64}$' AND allowed_user_ids = ARRAY[$7]::text[]`,
   [environmentId, route.botId, route.chatId, topicId, scopeKey(path.scope), path.goalId, route.ownerUserId]);
-  const row = z.object({ review_ref: z.string().nullable() }).optional().parse(rows.length === 1 ? rows[0] : undefined);
-  return row && { reviewRef: row.review_ref };
+  const row = z.object({ binding_id: id, review_ref: z.string().min(1).nullable() }).optional().parse(rows.length === 1 ? rows[0] : undefined);
+  return row && { bindingId: row.binding_id, path, reviewRef: row.review_ref };
 }
 
 // TGP-P1 (#574): the update that claimed a Topic. A production lane leaves that exact update to intake, which

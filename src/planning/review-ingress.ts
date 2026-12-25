@@ -18,7 +18,7 @@ import { tenantBinding, transactionIO } from '../persistence/postgres.ts';
 import type { ConnectionBroker, Sql } from '../persistence/postgres.ts';
 import { openReplanEscalation, pendingTriggers } from '../persistence/replan.ts';
 import { lockTelegramBinding, TelegramSenderDenied } from '../persistence/telegram-binding.ts';
-import type { TelegramBinding } from '../persistence/telegram-binding.ts';
+import type { TelegramBinding, TelegramReadBinding } from '../persistence/telegram-binding.ts';
 import { enqueueChangePrompt, isTelegramDecision, telegramCallbackEvidence, telegramPromptForReply } from '../persistence/telegram-callback.ts';
 import type { TelegramDecisionKind, TelegramUpdateDecision } from '../persistence/telegram-callback.ts';
 import { recordTelegramUpdate, telegramReviewCommandId, TelegramTicketDenied } from '../persistence/telegram-poll.ts';
@@ -225,7 +225,7 @@ export class OwnerReview {
   }
 
   // #353: /goal-status reads the bound Goal only while its exact Topic binding stays active in this transaction.
-  telegramGoalStatus(context: TenantContext, path: GoalPath, source: Pick<TelegramCatalogRead, 'readPublication'> & { binding: TelegramBinding }) {
+  telegramGoalStatus(context: TenantContext, path: GoalPath, source: Pick<TelegramCatalogRead, 'readPublication'> & { binding: TelegramReadBinding }) {
     return this.#readStatus(context, path, async sql => {
       const environmentId = tenantBinding(sql)?.deployment?.environmentId;
       if (!context.telegram || !environmentId) throw new TelegramSenderDenied();
@@ -241,7 +241,7 @@ export class OwnerReview {
 
   // #353: the read commits before the reply is sent. The send runs inside a new goal.read transaction that holds the
   // same binding FOR SHARE, so a rebind of the Topic waits for the send, and a rebind before it stops the send.
-  telegramReplyFence(context: TenantContext, path: GoalPath, binding: TelegramBinding, send: () => Promise<void>) {
+  telegramReplyFence(context: TenantContext, path: GoalPath, binding: TelegramReadBinding, send: () => Promise<void>) {
     return this.#readStatus(context, path, async sql => {
       if (!context.telegram) return false;
       try { await lockTelegramBinding(sql, binding, context.telegram, path, 'read'); }

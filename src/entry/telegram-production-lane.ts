@@ -14,7 +14,11 @@ import type { TelegramPollUpdate } from '../persistence/telegram-poll.ts';
 import type { Sql } from '../persistence/postgres.ts';
 import { OwnerReview } from '../planning/review-ingress.ts';
 import { TelegramReplay } from '../planning/telegram-replay.ts';
-import { sendTopicReply, TelegramSendRejected } from '../telegram/get-updates.ts';
+import { sendFencedReply } from './telegram-reply.ts';
+import { readLedgerPublication } from './telegram.ts';
+import { TelegramSenderDenied } from '../persistence/telegram-binding.ts';
+import type { TelegramReadBinding } from '../persistence/telegram-binding.ts';
+import { sendTopicReply } from '../telegram/get-updates.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import type { TelegramBoundDisposition, TelegramBoundLane, TelegramIntakeFence, TelegramOnceConfig } from './telegram-config.ts';
 
@@ -68,24 +72,23 @@ export function createTelegramProductionLane(config: TelegramOnceConfig, route: 
       ? context : null;
   };
   const policy = { gate: new PolicyGate(principals, code => { throw new Error(code); }), grant: config.grant };
-  let resolved: { address: TelegramAddress; context: TenantContext; path: GoalPath } | undefined;
-  // The Topic check behind every bound command: the exact sender and Goal that dispatch() resolved under the bot fence.
-  const authority = { ...config.authority, reviewTelegramProduct: product,
-    verifyReviewTopic: (context: TenantContext, target: GoalPath, address: TelegramAddress) => Promise.resolve(Boolean(resolved
-      && resolved.context === context && canonicalDigest(resolved.address) === canonicalDigest(address)
-      && canonicalDigest(context.telegram ?? null) === canonicalDigest(address)
-      && canonicalDigest(resolved.path) === canonicalDigest(target))) };
-  const reviews = new OwnerReview(principals.transactions, {
-    // No bound command in P1 commits a review event.
-    submit: () => Promise.reject(new Error(telegramProductionDisabled.decisions)),
-  }, policy, authority);
-  const replay = new TelegramReplay(reviews, {
-    botId: bot.botId, botUsername: bot.username, commands: telegramProductionBoundCommands, catalogProduct: product,
-    authorizeCatalog: (context, path) => reviews.authorizeTelegram(context, path, 'telegram.command.goal-status'),
-    // dispatch() resolved the bound Topic under the bot fence just before; only that exact sender and Goal resolve.
-    resolve: address => Promise.resolve(resolved && canonicalDigest(resolved.address) === canonicalDigest(address)
-      ? { context: resolved.context, path: resolved.path } : null),
-  });
+  const ledger = config.publicationLedgerPath;
+  function replayFor(ownerContext: TenantContext, binding: TelegramReadBinding) {
+    // Keep this update's resolved route available to the later send fence.
+    const matchesSender = (address: TelegramAddress) => canonicalDigest(ownerContext.telegram ?? null) === canonicalDigest(address);
+    const authority = { ...config.authority, reviewTelegramProduct: product,
+      verifyReviewTopic: (context: TenantContext, target: GoalPath, address: TelegramAddress) => Promise.resolve(
+        context === ownerContext && matchesSender(address) && canonicalDigest(binding.path) === canonicalDigest(target)) };
+    const reviews = new OwnerReview(principals.transactions, {
+      submit: () => Promise.reject(new Error(telegramProductionDisabled.decisions)),
+    }, policy, authority);
+    return new TelegramReplay(reviews, {
+      botId: bot.botId, botUsername: bot.username, commands: telegramProductionBoundCommands, catalogProduct: product,
+      authorizeCatalog: (context, path) => reviews.authorizeTelegram(context, path, 'telegram.command.goal-status'),
+      ...(ledger && { readPublication: (action, attempt, intent) => readLedgerPublication(ledger, action, attempt, intent) }),
+      resolve: address => Promise.resolve(matchesSender(address) ? { context: ownerContext, path: binding.path, readBinding: binding } : null),
+    });
+  }
 
   function topicAddress(envelope: unknown) {
     const parsed = topicUpdate.safeParse(envelope).data;
@@ -102,7 +105,7 @@ export function createTelegramProductionLane(config: TelegramOnceConfig, route: 
     return fence(async sql => {
       const claim = await telegramIntakeClaimUpdate(sql, deployment.environmentId, expected, address.topicId);
       if (!claim || (claim.generation === update.generation && claim.updateId === String(update.updateId))) return undefined;
-      return await telegramIntakeGoalBinding(sql, deployment.environmentId, expected, address.topicId, path) ? path : undefined;
+      return telegramIntakeGoalBinding(sql, deployment.environmentId, expected, address.topicId, path);
     });
   }
 
@@ -114,7 +117,8 @@ export function createTelegramProductionLane(config: TelegramOnceConfig, route: 
 
   // A committed pending receipt consumes the update even if the process dies before finalization.
   async function replyIn(fence: TelegramIntakeFence, lane: TelegramPoll, update: TelegramPollUpdate,
-    address: TelegramAddress, path: GoalPath, replyTo: { chatId: string; topicId: string }, text: string) {
+    address: TelegramAddress, path: GoalPath, replyTo: { chatId: string; topicId: string }, text: string,
+    readFence: (send: () => Promise<void>) => Promise<boolean>) {
     const binding = (sql: Sql) => telegramIntakeGoalBinding(sql, deployment.environmentId, expected, address.topicId, path);
     const reserved = await fence(async sql => {
       if (!await binding(sql)) {
@@ -132,22 +136,15 @@ export function createTelegramProductionLane(config: TelegramOnceConfig, route: 
         await lane.finishReplyIn(sql, update, 'blocked_before_send');
         return 'blocked_before_send' as const;
       }
-      try { await config.host?.gate(); } catch (error) {
-        if (!(error instanceof Error && error.message === 'telegram_gate_closed')) throw error;
-        await lane.finishReplyIn(sql, update, 'blocked_before_send');
-        return 'gate_closed' as const;
-      }
-      try {
+      const result = await sendFencedReply(readFence, () => config.host?.gate() ?? Promise.resolve(), async () => {
         const transport = config.transportForBot(bot);
         sendStarted = true;
         await sendTopicReply(transport, replyTo.chatId, replyTo.topicId, text);
-      } catch (error) {
-        if (!(error instanceof TelegramSendRejected)) return 'reply_pending' as const;
-        await lane.finishReplyIn(sql, update, 'send_rejected');
-        return 'send_rejected' as const;
+      });
+      if (result !== 'reply_pending') {
+        await lane.finishReplyIn(sql, update, result === 'gate_closed' ? 'blocked_before_send' : result);
       }
-      await lane.finishReplyIn(sql, update, 'reply');
-      return 'reply' as const;
+      return result;
     }).catch(async (error: unknown) => {
       // Route loss can refuse entry to the send transaction itself. The session still owns the poll lock.
       if (!sendStarted && error instanceof Error && ['telegram_host_route_lost', 'telegram_intake_bot_bound'].includes(error.message)) {
@@ -197,28 +194,26 @@ export function createTelegramProductionLane(config: TelegramOnceConfig, route: 
     async dispatch({ lane, envelope, update, fence }) {
       const topic = topicAddress(envelope);
       if (!topic) return undefined;
-      const path = await boundGoal(fence, update, topic.address);
-      if (!path) return undefined;
+      const binding = await boundGoal(fence, update, topic.address);
+      if (!binding) return undefined;
       if (topic.isBot) return discard(fence, lane, update, 'bot_origin');
       // Callback decisions stay off until P2 wires the decision authority; a tap is recorded and changes nothing.
       if (topic.callback || topic.address.userId !== expected.ownerUserId) return discard(fence, lane, update, 'rejected');
       const context = await owner(topic.address);
       if (!context) return discard(fence, lane, update, 'rejected');
-      resolved = { address: topic.address, context, path };
+      const replay = replayFor(context, binding);
       let result: Awaited<ReturnType<TelegramReplay['dispatch']>> | { ignored: 'rejected' };
       try {
         result = await replay.dispatch(envelope, update);
       } catch (error) {
-        if (!(error instanceof PolicyDenied) || transientDenials.has(error.code ?? '')) throw error;
+        if (!(error instanceof TelegramSenderDenied) && (!(error instanceof PolicyDenied) || transientDenials.has(error.code ?? ''))) throw error;
         result = { ignored: 'rejected' };
-      } finally {
-        resolved = undefined;
       }
       if ('ignored' in result) return discard(fence, lane, update, result.ignored);
-      if (!('text' in result) || !result.replyTo) throw new Error(telegramProductionDisabled.decisions);
+      if (!('text' in result) || !result.replyTo || !('fence' in result) || !result.fence) throw new Error(telegramProductionDisabled.decisions);
       const { replyTo, text } = result;
       const code = 'code' in result && typeof result.code === 'string' ? result.code : 'telegram_command_reply';
-      const disposition = await replyIn(fence, lane, update, topic.address, path, replyTo, text);
+      const disposition = await replyIn(fence, lane, update, topic.address, binding.path, replyTo, text, result.fence);
       if (disposition !== 'reply') {
         return { updateId: update.updateId, disposition, eventId: null };
       }

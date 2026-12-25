@@ -265,16 +265,20 @@ void test('#574 TGP-P1 provisioned grants are read live: a Goal provisioned late
   assert.equal(await status('goal-1'), undefined);
   await provision([{ goalId: 'goal-1', operation: 'telegram.command.goal-status', grant: ref('status-1') }]);
   assert.deepEqual(await status('goal-1'), ref('status-1'));
+  assert.equal(await grant(cli, request('goal.read', 'goal-1')), undefined);
   assert.equal(await status('goal-2'), undefined);
   assert.equal(await grant(cli, request('telegram.command.goal-approve', 'goal-1')), undefined);
   assert.equal(await grant(cli, request('telegram.command.goal-status', 'goal-1', { ...gogo, productId: 'other' })), undefined);
   // Provisioning adds a Goal after startup; the same resolver sees it.
   await provision([{ goalId: 'goal-1', operation: 'telegram.command.goal-status', grant: ref('status-1') },
-    { goalId: 'goal-2', operation: 'telegram.command.goal-status', grant: ref('status-2') }]);
+    { goalId: 'goal-2', operation: 'telegram.command.goal-status', grant: ref('status-2') },
+    { goalId: 'goal-1', operation: 'goal.read', grant: ref('read-1') }]);
+  assert.deepEqual(await grant(cli, request('goal.read', 'goal-1')), ref('read-1'));
   assert.deepEqual(await status('goal-2'), ref('status-2'));
   // Provisioning removes goal-1's grant: it no longer resolves. A malformed or ambiguous file resolves nothing.
   await provision([{ goalId: 'goal-2', operation: 'telegram.command.goal-status', grant: ref('status-2') }]);
   assert.equal(await status('goal-1'), undefined);
+  assert.equal(await grant(cli, request('goal.read', 'goal-1')), undefined);
   await provision([0, 1].map(() => ({ goalId: 'goal-2', operation: 'telegram.command.goal-status', grant: ref('status-2') })));
   assert.equal(await status('goal-2'), undefined);
   await writeFile(file, '{', { mode: 0o600 });

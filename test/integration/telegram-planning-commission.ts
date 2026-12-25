@@ -51,8 +51,10 @@ export async function telegramPlanningCommissionCases({ admin, app, journal, own
   });
   const binding = { environmentId: fixtureDeployment.environmentId, scope: gogo, route, planner: modelIdentity(productionPlannerRoute),
     critic: modelIdentity(productionCriticRoute), now: new Date() };
+  // tgp1b-cap.md §1 defaults: the signed route window total holds two planner turns (2 x 425984), so the start cases can
+  // show both Goals reserving on one window and a race for the last reservation.
   const claims = planningTestClaims({ environmentId: fixtureDeployment.environmentId, scope: gogo, route, signerKeyId: key.signerKeyId,
-    worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
+    capMicros: 851_968, worker: { actorId: 'planning-worker', principalId: 'planning-worker' }, grantor: owner.principal.subject,
     policyVersion: fixtureDeployment.rolePolicy.policyId });
   const claimsFor = (draft: TelegramPlanningClaims) => signPlanningManifest(draft, key.privateKey);
   const edit = (change: (draft: TelegramPlanningClaims) => void, signer = key.privateKey) => {

@@ -5,17 +5,17 @@ import { canonicalDigest } from '../../src/contracts/digests.ts';
 import type { TenantContext } from '../../src/contracts/identity.ts';
 import type { GoalPath } from '../../src/contracts/scope.ts';
 import { snapshotTarget, telegramSnapshotWriter } from '../../src/context/telegram-snapshot.ts';
-import { productionPlannerRoute } from '../../src/entry/production-planning.ts';
+import { productionCriticRoute, productionPlannerRoute } from '../../src/entry/production-planning.ts';
 import { ArtifactEncryption } from '../../src/persistence/brain.ts';
 import { PolicyGate } from '../../src/persistence/policy.ts';
 import type { PrincipalBroker } from '../../src/persistence/policy.ts';
-import { scopeKey, withConnection } from '../../src/persistence/postgres.ts';
+import { scopeKey, transaction, withConnection } from '../../src/persistence/postgres.ts';
 import type { ConnectionPool } from '../../src/persistence/postgres.ts';
 import { TelegramPlanningAttempts } from '../../src/persistence/telegram-planning-claim.ts';
 import type { PlanningClaimReceipt, PlanningClaimRef } from '../../src/persistence/telegram-planning-claim.ts';
 import { ClaimedPlanningStore, ClaimedTurnInProgress, CLAIMED_SYNTHESIS_LEASE_MS, startClaimedPlanningTurn }
   from '../../src/persistence/telegram-planning-start.ts';
-import { ClaimedProviderRequests, ClaimedReceiptVerifier } from '../../src/persistence/telegram-planning-trusted.ts';
+import { ClaimedProviderRequests, ClaimedReceiptVerifier, ClaimedReconciler } from '../../src/persistence/telegram-planning-trusted.ts';
 import type { ProviderRequestReadback } from '../../src/persistence/telegram-planning-trusted.ts';
 import { buildClaimedTurn, TelegramPlanningTurns } from '../../src/persistence/telegram-planning-turns.ts';
 import type { ClaimedTurn } from '../../src/persistence/telegram-planning-turns.ts';
@@ -60,7 +60,10 @@ export async function prepareClaimedSynthesis({ admin, claims, worker, workerBro
 // two Goals race the route window's last planner reservation and exactly one start commits; a second start of a
 // committed turn never starts again; the settlement comes only from the request the provider adapter bound, read back
 // independently (a worker-made receipt or another turn's generation never settles); no plan row is written.
-// The fixture's signed window total is 425984: one planner turn for the whole route window.
+// The commissioned signed window total is 851968: two planner turns for the whole route window (tgp1b-cap.md §1 defaults).
+// Rows 3-7 of tgp1b-budget.md: rolled-back probes for every window, account, binding, grant and control boundary; a
+// two-connection race for the last reservation; both Goals reserving while the total holds; control before dispatch;
+// lost ACK, reconcile and observation ordering; settlement after expiry.
 // Returns the revocation case the claim cases run after the second attempt's grant is revoked.
 export async function telegramPlanningStartCases(commissioned: Commissioned, first: Live & { turn: ClaimedTurn; turnDigest: string },
   second: Live & { turn: ClaimedTurn; turnDigest: string }) {
@@ -118,7 +121,151 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   { message: 'crash_before_commit' });
   assert.deepEqual(await ledger(), empty);
 
-  // Two Goals race the window's only planner reservation: the conditional debit serializes them, exactly one commits.
+  // Probes (tgp1b-budget.md rows 3-5 boundaries): the production start runs to its end in a worker transaction that is
+  // then rolled back, so one live turn can be tried against many window, account, binding and grant states. Every
+  // fixture write below is the superuser's (no runtime role changes a window, an account cap, a route binding, a grant
+  // expiry or a lease), and each is restored before the next.
+  class Probed extends Error { constructor(readonly value: unknown) { super('probed'); } }
+  const rolledBack = { run: <T>(...args: Parameters<typeof workerBroker.transactions.run<T>>) => workerBroker.transactions.run<T>(args[0],
+    args[1], async sql => { throw new Probed(await args[2](sql)); }, args[3]) };
+  const probe = async (live: { turn: ClaimedTurn; turnDigest: string }) => {
+    try {
+      await startClaimedPlanningTurn({ broker: rolledBack, policy, context: worker, planning: attempts, turn: live.turn,
+        turnDigest: live.turnDigest, route: productionPlannerRoute, leaseMs: CLAIMED_SYNTHESIS_LEASE_MS, signal: new AbortController().signal });
+      return { outcome: 'committed', remainingMs: 0 };
+    } catch (error: unknown) {
+      if (error instanceof Probed) {
+        return { outcome: 'started', remainingMs: z.object({ deadline: z.number() }).parse(error.value).deadline - performance.now() };
+      }
+      return { outcome: error instanceof Error ? error.message : String(error), remainingMs: 0 };
+    }
+  };
+  const superuser = (statement: string, values: unknown[] = [], replica = false) => withConnection(admin, client => transaction(client,
+    async sql => {
+      if (replica) await sql.query('SET LOCAL session_replication_role = replica');
+      return (await sql.query(statement, values)).rowCount ?? 0;
+    }));
+  const setWindow = (assignment: string) => superuser(`UPDATE v2.reasoning_windows SET ${assignment}
+    WHERE scope_id = $1 AND window_id = $2 AND lane = 'g3'`, [scope, windowId]);
+  const opened = z.object({ starts: z.date(), ends: z.date(), max: z.int(), cap: z.coerce.number() }).parse((await withConnection(admin,
+    sql => sql.query(`SELECT starts_at AS starts, ends_at AS ends, max_calls AS max, openrouter_cap_micros AS cap
+      FROM v2.reasoning_windows WHERE scope_id = $1 AND window_id = $2 AND lane = 'g3'`, [scope, windowId]))).rows[0]);
+  const restoreWindow = () => superuser(`UPDATE v2.reasoning_windows SET starts_at = $3, ends_at = $4, max_calls = $5,
+    openrouter_cap_micros = $6 WHERE scope_id = $1 AND window_id = $2 AND lane = 'g3'`,
+  [scope, windowId, opened.starts, opened.ends, opened.max, opened.cap]);
+  const expect = async (live: { turn: ClaimedTurn; turnDigest: string }, outcome: string, label: string) => {
+    const result = await probe(live);
+    assert.equal(result.outcome, outcome, label);
+    assert.deepEqual(await ledger(), empty, label);
+    return result;
+  };
+  // The signed route total is two planner turns (851968); the provisioned window cap is larger.
+  assert.equal(claims.budget.capMicros, 851_968);
+  await expect(first, 'started', 'baseline');
+  await expect(second, 'started', 'baseline, second Goal');
+
+  // Row 4 boundaries. Window calls: the last call fits, none past it.
+  await setWindow('calls = 1, max_calls = 1');
+  await expect(first, 'budget_reservation_unavailable', 'window calls exhausted');
+  await setWindow('calls = 0, max_calls = 1');
+  await expect(first, 'started', 'last window call');
+  await setWindow('calls = 0');
+  await restoreWindow();
+  // Window micros: a full ceiling fits exactly, one micro less does not.
+  await setWindow('openrouter_cap_micros = 425984');
+  await expect(first, 'started', 'last window micros');
+  await setWindow('openrouter_cap_micros = 425983');
+  await expect(first, 'budget_reservation_unavailable', 'window micros one short');
+  await restoreWindow();
+  // Window time: ended, not yet open, and ending within the lease (the lease is cut at ends_at).
+  await setWindow('ends_at = clock_timestamp()');
+  await expect(first, 'budget_reservation_unavailable', 'window ended');
+  await restoreWindow();
+  await setWindow("starts_at = clock_timestamp() + interval '1 minute'");
+  await expect(first, 'budget_reservation_unavailable', 'window not open');
+  await restoreWindow();
+  await setWindow("ends_at = clock_timestamp() + interval '5 seconds'");
+  const cut = await expect(first, 'started', 'window ends within the lease');
+  assert.ok(cut.remainingMs > 0 && cut.remainingMs <= 5_000, String(cut.remainingMs));
+  await restoreWindow();
+  // Account cap (the billing account's meter across every scope): the last call and a full ceiling fit, one micro short
+  // does not. The account row is restored as found.
+  const account = (await withConnection(admin, sql => sql.query(`SELECT max_calls, cap_micros::text AS cap FROM v2.budget_accounts
+    WHERE account_id = $1`, [claims.budget.billingAccountId]))).rows[0];
+  const meter = z.object({ calls: z.coerce.number(), micros: z.coerce.number() }).parse((await withConnection(admin, sql => sql.query(
+    'SELECT account_calls AS calls, account_micros AS micros FROM v2.g3_budget_usage($1,$2,$3)',
+    [claims.budget.billingAccountId, scope, first.goal.goalId]))).rows[0]);
+  const setAccount = (calls: number, micros: number) => superuser(`INSERT INTO v2.budget_accounts (account_id, max_calls, cap_micros)
+    VALUES ($1,$2,$3) ON CONFLICT (account_id) DO UPDATE SET max_calls = EXCLUDED.max_calls, cap_micros = EXCLUDED.cap_micros`,
+  [claims.budget.billingAccountId, calls, micros]);
+  await setAccount(meter.calls + 1, meter.micros + 425_984);
+  await expect(first, 'started', 'last account call and micros');
+  await setAccount(meter.calls + 1, meter.micros + 425_983);
+  await expect(first, 'budget_reservation_unavailable', 'account micros one short');
+  if (meter.calls > 0) {
+    await setAccount(meter.calls, meter.micros + 5_000_000);
+    await expect(first, 'budget_reservation_unavailable', 'account calls exhausted');
+  }
+  if (account) await setAccount(z.int().parse(account.max_calls), Number(account.cap));
+  else await superuser('DELETE FROM v2.budget_accounts WHERE account_id = $1', [claims.budget.billingAccountId]);
+
+  // Row 3 swaps. The installer's route binding names the window's route, environment, account and cost center: change
+  // any of them, or drop the binding, and the window reserves nothing.
+  const bound = z.object({ environment_id: z.string(), route_id: z.string(), account_id: z.string(), cost_center_id: z.string() })
+    .parse((await withConnection(admin, sql => sql.query(`SELECT environment_id, route_id, account_id, cost_center_id
+      FROM v2.telegram_planning_route_windows WHERE scope_id = $1 AND window_id = $2`, [scope, windowId]))).rows[0]);
+  for (const [column, value] of [['environment_id', 'other-environment'], ['account_id', 'account-2'],
+    ['cost_center_id', 'cost-center-2']] as const) {
+    assert.equal(await superuser(`UPDATE v2.telegram_planning_route_windows SET ${column} = $3 WHERE scope_id = $1 AND window_id = $2`,
+      [scope, windowId, value]), 1);
+    await expect(first, 'budget_reservation_unavailable', `route binding ${column} swapped`);
+    await superuser(`UPDATE v2.telegram_planning_route_windows SET ${column} = $3 WHERE scope_id = $1 AND window_id = $2`,
+      [scope, windowId, bound[column]]);
+  }
+  await superuser('DELETE FROM v2.telegram_planning_route_windows WHERE scope_id = $1 AND window_id = $2', [scope, windowId]);
+  await expect(first, 'budget_reservation_unavailable', 'unbound window');
+  await superuser(`INSERT INTO v2.telegram_planning_route_windows (scope_id, window_id, environment_id, route_id, account_id, cost_center_id)
+    VALUES ($1,$2,$3,$4,$5,$6)`, [scope, windowId, bound.environment_id, bound.route_id, bound.account_id, bound.cost_center_id]);
+  // A pilot owner never takes the route's window (the owner trigger fires for every role, the superuser included).
+  await assert.rejects(withConnection(admin, sql => sql.query('INSERT INTO v2.pilot_window_owners (scope_id, window_id, goal_id) VALUES ($1,$2,$3)',
+    [scope, windowId, first.goal.goalId])), (error: unknown) => sqlState(error) === '23514');
+  // One attempt's turn carrying the other attempt's grant set or business grant is not the stored turn: refused.
+  for (const [label, turn] of [
+    ['grant set swapped', { ...first.turn, claim: { ...first.turn.claim, grantSetDigest: second.claimRef.grantSetDigest } }],
+    ['business grant swapped', { ...first.turn, businessGrant: second.turn.businessGrant }]] as const) {
+    const result = await probe({ turn, turnDigest: canonicalDigest(turn) });
+    assert.ok(['planning_grant_set_mismatch', 'claimed_turn_binding'].includes(result.outcome), `${label}: ${result.outcome}`);
+    assert.deepEqual(await ledger(), empty, label);
+  }
+
+  // Row 5, control before start: an expired grant of the attempt, or a disabled launcher, wins over the start: no debit,
+  // no start. Restored after.
+  const setGrantExpiry = async (live: Live, expression: string) => {
+    const grant = await attempts.grantOf({ attemptId: live.receipt.attemptId }, 'caller_evidence_export');
+    assert.ok(grant);
+    for (const table of ['grants', 'telegram_planning_attempt_grants']) {
+      await superuser(`UPDATE v2.${table} SET expires_at = ${expression} WHERE scope_id = $1 AND grant_id = $2`, [scope, grant.grantId], true);
+    }
+    return grant;
+  };
+  const exportGrant = async (live: Live) => {
+    const grant = await attempts.grantOf({ attemptId: live.receipt.attemptId }, 'caller_evidence_export');
+    assert.ok(grant?.expiresAt);
+    return grant.expiresAt;
+  };
+  const secondExpiry = await exportGrant(second);
+  await setGrantExpiry(second, "issued_at + interval '1 millisecond'");
+  await expect(second, 'planning_grant_expired', 'grant expired before start');
+  await setGrantExpiry(second, `'${secondExpiry}'::timestamptz`);
+  const launcher = [scope, first.turn.tool.manifestId, first.turn.tool.manifestVersion];
+  await superuser('UPDATE v2.tool_enablement SET enabled = false WHERE scope_id = $1 AND manifest_id = $2 AND manifest_version = $3', launcher);
+  await expect(first, 'reasoning_launcher_binding_mismatch', 'launcher disabled before start');
+  await superuser('UPDATE v2.tool_enablement SET enabled = true WHERE scope_id = $1 AND manifest_id = $2 AND manifest_version = $3', launcher);
+  await expect(first, 'started', 'all restored');
+
+  // Row 4 race: the provisioned window cap leaves room for exactly one more planner reservation. Two Goals race it on two
+  // connections: the conditional debit serializes them, exactly one commits, the loser writes nothing.
+  await setWindow('openrouter_cap_micros = 851967');
   const raced = await Promise.allSettled([start(first), start(second)]);
   const won = raced.flatMap((result, index) => result.status === 'fulfilled' ? [index] : []);
   // Diagnostics only (no retry, no catch): a lock cycle names its SQLSTATE, detail and statement context.
@@ -140,8 +287,31 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   await assert.rejects(start(winner), (error: unknown) => error instanceof ClaimedTurnInProgress && error.retryAfterMs > 0);
   assert.deepEqual(await ledger(), once);
 
+  // Row 3: with the signed total (851968) still holding a planner turn, the other Goal reserves too, on the same window,
+  // each invocation attributed to its own Goal. The route total is then spent.
+  await restoreWindow();
+  const loserStarted = await start(loser);
+  const both = { ...empty, calls: 2, micros: 851_968, reservations: 2, g3: 2, starts: 2, reserved: 2 };
+  assert.deepEqual(await ledger(), both);
+  assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT invocation_id, goal_id FROM v2.usage_reservations
+    WHERE scope_id = $1 AND invocation_id = ANY($2) ORDER BY invocation_id`, [scope, invocations]))).rows,
+  [first, second].map(live => ({ invocation_id: live.turn.invocation.invocationId, goal_id: live.goal.goalId }))
+    .sort((a, b) => a.invocation_id < b.invocation_id ? -1 : 1));
+  await assert.rejects(start(loser), (error: unknown) => error instanceof ClaimedTurnInProgress);
+  const dispatchState = async (live: { turn: ClaimedTurn }) => z.string().parse((await withConnection(admin, sql => sql.query(
+    'SELECT dispatch_state FROM v2.telegram_planning_starts WHERE scope_id = $1 AND turn_id = $2', [scope, live.turn.turnId]))).rows[0]?.dispatch_state);
+
   // Dispatch, then the worker's sealed observation (its receipt says 0.05 USD on its request).
+  const reconciler = new ClaimedReconciler(admin, environmentId);
+  const proof = (live: { turn: ClaimedTurn }, tag: string) => 'tgp-proof-' + canonicalDigest([live.turn.turnId, tag]);
+  const stopEvidence = { evidenceId: 'tgp-stop-evidence', revision: 1, digest: 'a'.repeat(64) };
   await started.checkLease(new AbortController().signal, true);
+  assert.equal(await dispatchState(winner), 'dispatched');
+  // Row 6, lost ACK / replayed dispatch: only the pending -> dispatched winner may call the provider; a second dispatch
+  // of the same start is refused, so a replay never sends a second request.
+  await assert.rejects(started.checkLease(new AbortController().signal, true), denied('claimed_planning_deadline'));
+  // Row 7: a live lease is never closed by the reconciler.
+  assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'live')), 'in_progress');
   const requestId = 'gen-' + winner.turn.turnId.slice(-16);
   const receipt = { raw: { source: 'provider', eventId: requestId, sourceVersion: 'openrouter-chat-v1', usage: { input_tokens: 10, output_tokens: 5 } },
     served: winner.turn.invocation.requested, servedSource: 'provider_reported', providerRequestId: requestId } as const;
@@ -153,6 +323,8 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     new ClaimedReceiptVerifier(admin, environmentId, readback));
   const output = { candidate: { title: 'Kế hoạch' } };
   await store.observe({ output, receipt, billedUsd: 0.05 });
+  // Row 7, observation first: the sealed observation is the fact; the reconciler never closes the start over it.
+  assert.equal(await reconciler.reconcile(winner.turn, proof(winner, 'observed')), 'observed');
   // No request bound by the adapter: the worker's own receipt never settles; the reservation stays.
   await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
   const adapter = new ClaimedProviderRequests(admin, environmentId);
@@ -161,6 +333,12 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   await adapter.bind(winner.turn, started.leaseId, requestId);
   await adapter.bind(winner.turn, started.leaseId, requestId);
   await assert.rejects(adapter.bind(winner.turn, started.leaseId, 'gen-other'), (error: unknown) => sqlState(error) === '23505');
+  // Row 7: a stop proof for another request than the bound one, or with the CLI's terminal kind on an API turn, is refused.
+  await assert.rejects(reconciler.recordStop(winner.turn, { terminal: 'provider_terminal', proofId: proof(winner, 'other-request'),
+    launcherManifestId: winner.turn.tool.manifestId, providerRequestId: 'gen-other', evidence: stopEvidence }),
+  (error: unknown) => sqlState(error) === '22023');
+  await assert.rejects(reconciler.recordStop(winner.turn, { terminal: 'session_ended', proofId: proof(winner, 'session'),
+    launcherManifestId: winner.turn.tool.manifestId, evidence: stopEvidence }), (error: unknown) => sqlState(error) === '22023');
   // Bound, but the readback has nothing yet (404), answers with another turn's real generation, or bills another amount
   // or served model than the sealed observation: parked, nothing recorded.
   await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
@@ -169,19 +347,55 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
     generations.set(requestId, { kind: 'terminal', ...answer });
     await assert.rejects(store.settle(), denied('claimed_planning_reconciliation_required'));
   }
-  assert.deepEqual(await ledger(), once);
-  // The independent readback of the bound request, agreeing with the observation, settles once.
+  assert.deepEqual(await ledger(), both);
+  // The independent readback of the bound request, agreeing with the observation, settles once. Row 5: dispatch won,
+  // so the invocation settles even while its attempt's grant has expired (restored after).
   generations.set(requestId, { kind: 'terminal', receipt, billedUsd: 0.05 });
+  const winnerExpiry = await exportGrant(winner);
+  await setGrantExpiry(winner, "issued_at + interval '1 millisecond'");
   const settled = await store.settle();
+  await setGrantExpiry(winner, `'${winnerExpiry}'::timestamptz`);
   assert.ok(settled);
   assert.equal(settled.usage.outcome, 'succeeded');
   assert.deepEqual(settled.usage.cost.kind === 'provider_billed' && [settled.usage.cost.amount, settled.usage.providerRequestId], ['0.05', requestId]);
   assert.deepEqual(settled.output, output);
   assert.equal(canonicalDigest((await store.settle())?.usage), canonicalDigest(settled.usage));
-  const after = { ...once, settled: 1 };
-  assert.deepEqual(await ledger(), after);
+  // Row 6: the author is sealed only for a verified served model equal to the pinned route.
+  await assert.rejects(store.author('d'.repeat(64), settled, productionCriticRoute), denied('claimed_planning_author_unavailable'));
+  const winnerSettled = { ...both, settled: 1 };
+  assert.deepEqual(await ledger(), winnerSettled);
   // Settled: a retry of the start is refused and starts nothing.
   await assert.rejects(start(winner), denied('claimed_planning_started'));
+  assert.deepEqual(await ledger(), winnerSettled);
+
+  // Row 5, start won but control before dispatch: the other Goal's start committed (pending); its attempt's grant then
+  // expires, and the dispatch CAS is refused, so no provider call is made. A pending start has no stop proof; the
+  // reconciler leaves it alone while its lease runs, and turns it absent once the lease is over (the lease end is the
+  // superuser's write). Its settlement (failed, cost unknown, not reported) still runs while the grant is expired.
+  const loserExpiry = await exportGrant(loser);
+  await setGrantExpiry(loser, "issued_at + interval '1 millisecond'");
+  await assert.rejects(loserStarted.checkLease(new AbortController().signal, true), denied('planning_grant_expired'));
+  assert.equal(await dispatchState(loser), 'pending');
+  await assert.rejects(reconciler.recordStop(loser.turn, { terminal: 'provider_terminal', proofId: proof(loser, 'pending'),
+    launcherManifestId: loser.turn.tool.manifestId, providerRequestId: 'gen-' + loser.turn.turnId.slice(-16), evidence: stopEvidence }),
+  denied('claimed_planning_stop_unverified'));
+  assert.equal(await reconciler.reconcile(loser.turn, proof(loser, 'pending')), 'in_progress');
+  assert.equal(await superuser(`UPDATE v2.telegram_planning_starts SET lease_expires_at = clock_timestamp()
+    WHERE scope_id = $1 AND turn_id = $2`, [scope, loser.turn.turnId], true), 1);
+  assert.equal(await reconciler.reconcile(loser.turn, proof(loser, 'pending')), 'absent');
+  const loserStore = new ClaimedPlanningStore(workerBroker.transactions, worker, loser.turn,
+    new ArtifactEncryption(() => Promise.resolve(observationKey)), 'claimed-observation-key',
+    new ClaimedReceiptVerifier(admin, environmentId, readback));
+  const absent = await loserStore.settle();
+  assert.ok(absent);
+  assert.deepEqual([absent.usage.outcome, absent.usage.cost.kind, absent.output], ['failed', 'unknown', null]);
+  assert.equal(canonicalDigest((await loserStore.settle())?.usage), canonicalDigest(absent.usage));
+  await setGrantExpiry(loser, `'${loserExpiry}'::timestamptz`);
+  assert.equal(await dispatchState(loser), 'absent');
+  const after = { ...both, settled: 2 };
+  assert.deepEqual(await ledger(), after);
+  // Neither start ever runs again.
+  await assert.rejects(start(loser), denied('claimed_planning_started'));
   assert.deepEqual(await ledger(), after);
 
   // Revocation versus start (run by the claim cases after the second attempt's grant is revoked): the second Goal's
@@ -189,7 +403,7 @@ export async function telegramPlanningStartCases(commissioned: Commissioned, fir
   // writes no start, reservation or ledger row.
   return async () => {
     await assert.rejects(start(second), (error: unknown) => error instanceof Error
-      && ['planning_grant_revoked', 'claimed_planning_grant'].includes(error.message));
+      && ['planning_grant_revoked', 'claimed_planning_grant', 'claimed_planning_started'].includes(error.message));
     assert.deepEqual(await ledger(), after);
   };
 }

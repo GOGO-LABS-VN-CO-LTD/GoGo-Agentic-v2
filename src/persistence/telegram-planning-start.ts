@@ -20,7 +20,7 @@ import type { PlanningGrantBinding, TelegramPlanningAttempts } from './telegram-
 import { ClaimedTurnSchema } from './telegram-planning-turns.ts';
 import type { ClaimedTurn } from './telegram-planning-turns.ts';
 import { ClaimedObservation, observedSettlement } from './telegram-planning-trusted.ts';
-import type { ClaimedReceiptWriter } from './telegram-planning-trusted.ts';
+import type { ClaimedReceiptVerification } from './telegram-planning-trusted.ts';
 import { hasTerminalReceipt } from '../reasoning/receipt.ts';
 import { providerVerifiedModel } from '../contracts/cli.ts';
 import { launcherTool, modelIdentity } from '../reasoning/routes.ts';
@@ -178,8 +178,11 @@ function observationBinding(turn: ClaimedTurn, digestValue: string) {
   } };
 }
 
-// Every reported fact of two settlements of one invocation, without the first settler's recordedAt.
-const settlementFacts = (record: UsageSettlement) => canonicalDigest({ ...record, recordedAt: null });
+// What the sealed observation and the independent settlement must agree on: the request, the served model, the outcome
+// and the billed cost. Units are the verifier's readback alone (tgp1b-cap.md §2).
+const agreedFacts = (record: UsageSettlement) => canonicalDigest({ providerRequestId: record.providerRequestId,
+  served: record.served, servedSource: record.servedSource ?? null, outcome: record.outcome, invocation: record.invocation,
+  cost: record.cost.kind === 'provider_billed' ? record.cost.amount : record.cost.kind });
 
 // The sealed observation, its one settlement and the planner's authorship, all by turn ID. The settlement never calls
 // the live check: an invocation that started always settles. The settlement record is built by the 0117 definer from
@@ -187,7 +190,7 @@ const settlementFacts = (record: UsageSettlement) => canonicalDigest({ ...record
 export class ClaimedPlanningStore {
   constructor(private readonly broker: Pick<ConnectionBroker, 'run'>, private readonly context: TenantContext,
     private readonly turn: ClaimedTurn, private readonly encryption: ArtifactEncryption, private readonly keyId: string,
-    private readonly receipts: Pick<ClaimedReceiptWriter, 'record'>) {}
+    private readonly receipts: ClaimedReceiptVerification) {}
 
   #run<T>(work: (sql: Sql) => Promise<T>) {
     return this.broker.run(this.context, { purpose: 'reason', action: 'read' }, work);
@@ -215,7 +218,7 @@ export class ClaimedPlanningStore {
     return parsed;
   }
 
-  // Seals the observation, then hands the launcher's terminal receipt to the trusted writer bound to its digest.
+  // Seals the observation. Its settlement comes later, from the independent receipt verifier (settle()).
   async observe(observation: ClaimedObservation) {
     const value = ClaimedObservation.parse(observation);
     if (!hasTerminalReceipt(value.receipt)) return deny('claimed_planning_reconciliation_required');
@@ -226,7 +229,6 @@ export class ClaimedPlanningStore {
     const state = await this.#run(async sql => (await sql.query('SELECT v2.record_telegram_planning_observation($1,$2::jsonb) AS state',
       [this.turn.turnId, JSON.stringify(envelope)])).rows[0]?.state);
     if (state !== 'recorded') return deny('claimed_planning_observation_conflict');
-    await this.receipts.record(this.turn, sealed, value);
   }
 
   // Settles the one invocation from its stored terminal fact. Undefined when nothing ever started; in progress while a
@@ -246,12 +248,11 @@ export class ClaimedPlanningStore {
       observationBinding(this.turn, stored.digest));
     if (sha256(bytes) !== stored.digest) return deny('artifact_digest_mismatch');
     const observation = ClaimedObservation.parse(JSON.parse(Buffer.from(bytes).toString('utf8')));
-    // A crash between the observation and its receipt: the trusted writer records it now (same facts, same digest).
-    if (!state.receipt) await this.receipts.record(this.turn, stored.digest, observation);
-    const usage = await this.#settleClaimed(stored.digest) ?? deny('claimed_planning_receipt_unavailable');
-    if (settlementFacts(usage) !== settlementFacts({ ...observedSettlement(this.turn, observation), recordedAt: usage.recordedAt })) {
-      return deny('claimed_planning_settlement_mismatch');
-    }
+    // The verifier reads the run the provider adapter bound to this turn back on the billing credential and compares it
+    // with this sealed observation. Unverifiable or disagreeing: parked, nothing recorded, reservation kept.
+    if (!state.receipt) await this.receipts.verify(this.turn, stored.digest, observation);
+    const usage = await this.#settleClaimed(stored.digest) ?? deny('claimed_planning_reconciliation_required');
+    if (agreedFacts(usage) !== agreedFacts(observedSettlement(this.turn, observation))) return deny('claimed_planning_settlement_mismatch');
     return { usage, output: observation.output, outputDigest: canonicalDigest(observation.output), observationDigest: stored.digest,
       author: state.author == null ? undefined : ClaimedAuthor.parse(state.author) };
   }

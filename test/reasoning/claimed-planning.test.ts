@@ -92,7 +92,7 @@ void test('#574 claimed store: settle reads its turn by ID and parks a lost repl
   const sql = { query: (text: string) => { queries.push(text);
     return Promise.resolve({ rows: [text.includes('claimed_turn_state') ? { state } : { record: null }] }); } };
   const broker = { run: (_context: unknown, _access: unknown, work: (s: typeof sql) => Promise<unknown>) => work(sql) };
-  const receipts = { record: () => Promise.reject(new Error('receipt written without an observation')) };
+  const receipts = { verify: () => Promise.reject(new Error('receipt verified without an observation')) };
   const store = new ClaimedPlanningStore(broker as never, {} as never, claimed, {} as never, 'key-1', receipts);
   // Never started: nothing to settle and no settlement definer called.
   assert.equal(await store.settle(), undefined);
@@ -123,7 +123,7 @@ void test('#574 claimed synthesis: only the synthesis slot, and the prompt bound
 void test('#574 claimed store: authorship refuses an unverified or other served model without touching storage', async () => {
   const broker = { run: () => Promise.reject(new Error('storage touched')) };
   const store = new ClaimedPlanningStore(broker, {} as never, turn, {} as never, 'key-1',
-    { record: () => Promise.reject(new Error('storage touched')) });
+    { verify: () => Promise.reject(new Error('storage touched')) });
   const usage = { kind: 'settlement', outcome: 'succeeded', invocation: { invocationId: 'i' }, providerRequestId: 'gen-1',
     cost: { kind: 'provider_billed', amount: '0.05' }, servedSource: 'provider_reported',
     served: { provider: 'openrouter', model: 'openai/gpt-6.2-sol', family: 'gpt' } };

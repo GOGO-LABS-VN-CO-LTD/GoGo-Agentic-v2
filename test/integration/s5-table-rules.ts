@@ -121,9 +121,10 @@ export const S5_TABLE_RULES: Readonly<Record<string, TableRule>> = {
   telegram_planning_turns: rule(rows(['command'], { actor: true })),
   telegram_planning_starts: rule(rows(['command'], { actor: true })),
   telegram_planning_handoffs: rule(rows(['command'], { actor: true })),
-  // 0117 (tgp1b-budget.md): the route window, the trusted receipts and stop proofs are written by v2_provision through
+  // 0117 (tgp1b-budget.md, tgp1b-cap.md): the route window, the adapter's provider requests, the trusted receipts and stop proofs are written by v2_provision through
   // v2_policy definers; v2_app reads them only through the claimed settle and readback definers.
   telegram_planning_route_windows: rule(none),
+  telegram_planning_provider_requests: rule(none),
   telegram_planning_receipts: rule(none),
   telegram_planning_stop_proofs: rule(none),
   usage_ledger: rule(rows(['finance', 'dispatch']), insert(['finance'])),

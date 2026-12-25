@@ -18,7 +18,7 @@ import { hostOwnerGateOpen, readHostCredential } from './g5-host-files.ts';
 import { ManagedTelegramBotSchema } from './telegram-config.ts';
 import { TelegramProductionConfigSchema, telegramPollOperator, telegramProductionRoute } from './telegram-production-config.ts';
 import { provisionedGrant, telegramProductionProviderKeys, within } from './telegram-production-config.ts';
-import { modelIdentity } from '../reasoning/routes.ts';
+import { modelIdentity, reasoningApiReserveMicros } from '../reasoning/routes.ts';
 import { readTelegramPlanningManifest, requirePlanningLaunchers } from '../persistence/telegram-planning-manifest.ts';
 import { planningWorkerPrivileges, planningWorkerPurposes } from '../planning/telegram-planning-manifest.ts';
 import { productionCriticRoute, productionPlannerRoute, productionPlanningProviderCodes, requireProductionPlanningProviders } from './production-planning.ts';
@@ -195,13 +195,16 @@ export async function doctorTelegramProduction(host: TelegramProductionHost,
       }
     }), 'telegram_production_worker_membership');
     // TGP-P1b step 2 §2: the Owner-signed planning manifest is pinned for this route, still in its window, names this
-    // worker, the release's planner and critic, the same cap and privacy review the provider config carries, and a
-    // publish-grant policy whose grantor is the route's bound Owner under this profile's role policy.
+    // worker, the release's planner and critic, the privacy review the provider config carries, and a publish-grant
+    // policy whose grantor is the route's bound Owner under this profile's role policy. tgp1b-cap.md §1: the signed cap
+    // is the route window's total and holds at least one full planner reservation; the provider config's cap is the
+    // per-turn acceptance bound, a different quantity (no equality).
     await check(() => workers.transactions.run(worker, { purpose: 'command', action: 'read' }, async sql => {
       const { claims } = await readTelegramPlanningManifest(sql, { environmentId: config.environmentId, scope: config.scope,
         route, planner: modelIdentity(productionPlannerRoute), critic: modelIdentity(productionCriticRoute), now: new Date() });
       if (claims.worker.actorId !== worker.principal.subject.actorId || claims.worker.principalId !== worker.principal.subject.principalId
-          || claims.budget.capMicros !== providers.planner.capMicros || claims.privacyReviewId !== providers.privacyReviewId
+          || claims.budget.capMicros < reasoningApiReserveMicros(productionPlannerRoute) || providers.planner.capMicros <= 0
+          || claims.privacyReviewId !== providers.privacyReviewId
           || claims.publishGrantPolicy.grantor.actorId !== routeOwner.actorId
           || claims.publishGrantPolicy.grantor.principalId !== routeOwner.principalId
           || claims.publishGrantPolicy.policyVersion !== config.rolePolicy.policyId) {

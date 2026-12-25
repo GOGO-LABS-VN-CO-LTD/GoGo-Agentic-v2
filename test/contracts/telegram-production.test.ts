@@ -235,7 +235,8 @@ void test('#574 TGP-P1b doctor refuses without the worker command membership or 
   for (const manifest of [
     () => null,
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.worker = { actorId: 'other', principalId: 'other' }; }),
-    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.budget.capMicros = 400_000; }),
+    // tgp1b-cap.md §1: a signed window total below one full planner reservation (425984) refuses.
+    (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.budget.capMicros = 425_983; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.privacyReviewId = 'privacy-review-2'; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.notAfter = '2026-01-01T00:00:00.000Z'; }),
     (config: TelegramProductionConfig) => manifestFor(config, claims => { claims.routeDigest = 'd'.repeat(64); }),

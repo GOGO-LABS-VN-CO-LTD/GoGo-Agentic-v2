@@ -344,12 +344,10 @@ export async function g5EntryCase(t: TestContext, admin: ConnectionPool, app: Co
     await migrate(admin);
     const currentHistory = (await history()).rows;
     assertMigrationUpgrade(withRequestIdentity, currentHistory, migrationsFrom('0065_run_checkpoints.sql'));
-    assert.deepEqual(currentHistory.slice(-10).map(row => row.name),
-      ['0096_telegram_review_feedback.sql',
-        '0097_telegram_catalog_read.sql', '0098_telegram_outbox.sql', '0099_telegram_intake_route.sql',
-        '0100_telegram_intake_goal.sql', '0109_telegram_intake_direct_origin.sql', '0112_telegram_planning_manifest.sql',
-        '0114_telegram_planning_attempts.sql', '0115_telegram_planning_grant_set.sql',
-        '0116_telegram_planning_turns.sql']);
+    // The Telegram migrations close the history in file order; computed from the migration directory, so a new
+    // migration needs no edit here (a hard-coded tail broke on every one, PG-A 51842975528).
+    const telegram = migrationsFrom('0096_telegram_review_feedback.sql');
+    assert.deepEqual(currentHistory.slice(-telegram.length).map(row => row.name), telegram);
     assert.deepEqual((await withConnection(admin, sql => sql.query(`SELECT pg_get_userbyid(proowner) AS owner,
       has_schema_privilege('v2_policy','v2','CREATE') AS can_create FROM pg_proc
       WHERE oid='v2.release_stopped_claim(text,jsonb,v2.digest,v2.digest)'::regprocedure`))).rows,

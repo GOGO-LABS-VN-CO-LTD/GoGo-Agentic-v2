@@ -15,7 +15,7 @@ export const v2UnitShards = [
     script: 'test:v2:a',
     title: 'V2 unit A',
     conditionalCases: [],
-    minimum: 1106,
+    minimum: 1121,
     skipped: 53,
     gate: 'Run V2 unit A',
   },
@@ -26,7 +26,7 @@ export const v2UnitShards = [
     title: 'V2 unit B',
     conditionalCases: v2GuestCases,
     minimum: 1655,
-    skipped: 72,
+    skipped: 89,
     gate: 'Run V2 unit B',
   },
 ] as const;
@@ -89,7 +89,7 @@ export const integrationShards = [
     kind: 'postgres',
     script: 'test:it:b:publication:reconcile',
     title: 'PostgreSQL G5 publication reconciliation',
-    minimum: 12,
+    minimum: 29,
     requiredCases: [
       '#351 G5 CLI Telegram binding and concurrent run conflict',
       '#351 G5 CLI Telegram binding and concurrent topic conflict',

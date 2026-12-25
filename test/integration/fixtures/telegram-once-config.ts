@@ -8,6 +8,7 @@ import { FileDenialJournal } from '../../../src/persistence/journal.ts';
 import { postgresPool } from '../../../src/persistence/postgres.ts';
 import { planAuthority, gogo } from '../../contracts/fixtures.ts';
 import { fixtureReviewFor } from '../../fixtures/critique.ts';
+import { inProcessTelegramCritique } from '../../fixtures/telegram-critique.ts';
 import { emptyGoalIntake } from '../../fixtures/goal-artifacts.ts';
 import { address, v1ReviewRef } from '../../fixtures/telegram-review.ts';
 import { fixtureDeployment } from '../pg-fixture.ts';
@@ -86,6 +87,7 @@ function fixture(): TelegramOnceConfig {
     ...(process.env.V2_TELEGRAM_TEST_REPORT === '1' && { reportOwner: address }),
     authority: {
       reviewTelegramProduct: gogo,
+      telegramCritique: inProcessTelegramCritique,
       ...(process.env.V2_TELEGRAM_TEST_OMIT_VERIFIER !== '1' && {
         verifyReviewTopic: () => Promise.resolve(process.env.V2_TELEGRAM_TEST_DENY_TOPIC !== '1'),
       }),

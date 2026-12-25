@@ -91,6 +91,7 @@ import { critiqueEntryKey, critiqueEvidenceReader, PostgresCritiqueLedger } from
 import type { CritiqueEntry, PlanReviewAuthority } from '../../src/planning/critique-ledger.ts';
 import { attestCritique } from '../../src/planning/critique-attestation.ts';
 import { challenger, clearCritique, confirmedCritique, fixtureAuthor, fixtureReview, independentCritique, seedPlanCritique } from '../fixtures/critique.ts';
+import { inProcessTelegramCritique } from '../fixtures/telegram-critique.ts';
 import { assembleCandidates, revalidateCandidateEvidence } from '../../src/planning/candidates.ts';
 import { appendUsage } from '../../src/persistence/usage.ts';
 import { EMPTY_SCRATCH, GRAPH_VERSION } from '../../src/reasoning/graph.ts';
@@ -806,6 +807,7 @@ void test('PostgreSQL + pgvector persistence and restore', {
   const authority: CommandAuthority = {
     reviewExecution: () => Promise.resolve('eligible'),
     resolvePlanDigests,
+    telegramCritique: inProcessTelegramCritique,
     resolveDecision(_context, _callback, live) {
       return Promise.resolve({
         version: 1, live, expected: { version: 1, callbackId: 'callback-owner', path: live.plan.path, taskId: null,

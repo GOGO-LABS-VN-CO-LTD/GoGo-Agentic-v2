@@ -36,8 +36,8 @@ import { goalResource, ingressRequest, operationRegistry } from './ingress-polic
 import type { IngressPolicy } from './ingress-policy.ts';
 import { readArtifact } from './brain.ts';
 import type { ArtifactDecryptor, ArtifactEncryption } from './brain.ts';
-import type { PlanReviewAuthority } from '../planning/critique-ledger.ts';
-import { followsCritiqueAncestor, readPlanCritique, requirePlanCritique } from '../planning/critique-ledger.ts';
+import type { PlanCritiqueChecks, PlanReviewAuthority } from '../planning/critique-ledger.ts';
+import { followsCritiqueAncestor, planCritiqueChecks, readPlanCritique, requirePlanCritique } from '../planning/critique-ledger.ts';
 import { planQuestion, planQuestionReference, reviewButtons, reviewDeadline, ReviewResponse, ReviewTicket,
   ReviewToken, sameResponse } from '../planning/owner-review.ts';
 import { PolicyDenied } from './policy.ts';
@@ -206,7 +206,22 @@ export type CommandAuthority = {
     Promise<z.infer<typeof CompletionReadback> | null>;
   readReplanCompletions?(context: TenantContext, parent: PlanVersion, candidate: PlanVersion,
     eligible: readonly string[]): Promise<ReplanCompletion[]>;
+  // #575: required for a Telegram Duyệt. Without it a Telegram approval is denied; there is no fallback reader.
+  telegramCritique?: TelegramCritiqueGate;
 };
+/**
+ * #575 TGP-P2a: what a Telegram Duyệt hands the critique gate. `Commands` has already rechecked the three plan digests
+ * and the SQL-local critique (`checks`) with the Telegram context; the gate supplies only the evidence half, and the
+ * production gate (`critiqueAttestationGate`) does so by verifying and consuming a pinned verifier's attestation in
+ * this transaction. The Telegram principal never re-exports evidence itself.
+ */
+export type TelegramCritiqueInput = {
+  context: TenantContext; plan: PlanVersion; ticket: ReviewTicket; commandId: string;
+  review: PlanReviewAuthority; checks: PlanCritiqueChecks;
+};
+export interface TelegramCritiqueGate {
+  consume(sql: Sql, input: TelegramCritiqueInput): Promise<void>;
+}
 const OrderedProofSchema = z.strictObject({ lineage: z.uuid(), sequence: revision, token: digest });
 type OrderedProof = z.infer<typeof OrderedProofSchema>;
 const ProjectedWait = z.strictObject({
@@ -562,15 +577,32 @@ export class Commands {
     return !run.confirmed && (execution === 'confirm_run' || (execution === 'eligible' && run.required));
   }
 
+  // #575: a Telegram Duyệt decision keeps every live check except the evidence re-export, which the gate replaces.
+  async #telegramPlanReview(sql: Sql, context: TenantContext, plan: PlanVersion, resolve: ResolvePlanDigests,
+    ticket: ReviewTicket | undefined, commandId: string) {
+    const { review, digests: current } = await resolvePlanBindings(context, plan.path, resolve);
+    if (plan.effectiveConfigDigest !== current.effectiveConfigDigest || plan.grantSnapshotDigest !== current.grantSnapshotDigest
+        || plan.budgetPolicyDigest !== current.budgetPolicyDigest) return deny('stale_plan_binding');
+    const checks = await planCritiqueChecks(sql, plan, review);
+    const gate = this.authority?.telegramCritique ?? deny('critique_attestation_unavailable');
+    if (!ticket) return deny('critique_attestation_binding');
+    if (!review) return deny('planning_review_authority_unavailable');
+    await gate.consume(sql, { context, plan, ticket, commandId, review, checks });
+    return checks.schedule;
+  }
+
   async #saveDecision(sql: Sql, context: TenantContext, live: PlanAuthority, callback: Callback, authority: DecisionAuthority,
-    command: Command, head: Awaited<ReturnType<typeof lockGoal>>, manifestDigest?: string) {
+    command: Command, head: Awaited<ReturnType<typeof lockGoal>>, manifestDigest?: string, telegramTicket?: ReviewTicket) {
     const approval = recordOwnerDecision(context, callback, {
       ...authority, live, commandId: command.commandId, grants: { ...authority.grants, now: await databaseTime(sql) },
     });
     const keys = [...goalKey(command.path)];
     if (approval.decision === 'approve') {
       if (planQuestion(live.plan) || head.workflow_phase === 'waiting_input') return deny('goal_question_unanswered');
-      const schedule = await checkPlanReview(sql, context, live.plan, this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable'));
+      const resolve = this.authority?.resolvePlanDigests ?? deny('candidate_authority_unavailable');
+      const schedule = context.channel === 'gogo_telegram'
+        ? await this.#telegramPlanReview(sql, context, live.plan, resolve, telegramTicket, command.commandId)
+        : await checkPlanReview(sql, context, live.plan, resolve);
       if (manifestDigest && manifestDigest !== schedule.manifestDigest) return deny('review_manifest_mismatch');
       const prior = await latestPlanDecision(sql, live.plan.path);
       if (prior?.decision === 'reject') return deny('rejected_plan_requires_successor');
@@ -1556,7 +1588,8 @@ export class Commands {
           const permission = await transactionIO(() => authorize(context, callback, live));
           const authority = parseGeneratedValue(DecisionAuthoritySchema, { ...permission, version: 1, live, expected: callback,
             approvalId: command.commandId, commandId: command.commandId }, 'invalid_owner_review_decision_authority');
-          const approval = await this.#saveDecision(sql, context, live, callback, authority, command, head, ticket.plan.manifestDigest);
+          const approval = await this.#saveDecision(sql, context, live, callback, authority, command, head, ticket.plan.manifestDigest,
+            ticket);
           responseRecord = { kind: response.kind, approvalId: approval.approvalId };
           if (action !== 'approve') {
             const input = 'text' in response ? { kind: response.kind, input: await capture() } : response;

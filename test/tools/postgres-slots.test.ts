@@ -77,8 +77,29 @@ const goalDriverCases = [
   '#246/B1b Goal driver activity reserves once after Duyệt and the Run press; replays stay awaiting_claim',
   '#246/B1b Goal driver activity reserves nothing for a stale approval or a revoked envelope',
 ];
+// #575 F-06: the critique attestation matrix registers only under the reconcile group.
+const critiqueCases = [
+  '#575 critique attestation: a NULL ticket cannot read a Goal with an open ticket',
+  '#575 critique attestation: Commands replays one approval and consume with the same command ID',
+  '#575 critique attestation: worker commissioning refuses a previously enrolled verifier key',
+  '#575 critique attestation: valid Telegram Duyệt consumes one verifier attestation',
+  '#575 critique attestation: replay of the same receipt records once and consumes once',
+  '#575 critique attestation: a rolled-back approval leaves the attestation unconsumed',
+  '#575 critique attestation: wrong ticket or decision is refused',
+  '#575 critique attestation: a changed plan is refused',
+  '#575 critique attestation: a changed source row moves the evidence fence',
+  '#575 critique attestation: a revoked citation grant moves the evidence fence',
+  '#575 critique attestation: a changed verifier membership is refused',
+  '#575 critique attestation: pin revoke, kill fence and expiry are refused',
+  '#575 critique attestation: a non-independent verifier is not pinned or does not sign',
+  '#575 critique attestation: a wrong purpose is never recorded',
+  '#575 critique attestation: the verifier reads only an exact open ticket and never its tokens',
+  '#575 critique attestation: the CLI decision path is unchanged and cannot consume',
+  '#575 critique attestation: pin revoke and approval serialize on the pin row',
+];
 const reconciliationCases = [
   ...telegramBindingCases,
+  ...critiqueCases,
   delegationReservationCase,
   ...goalDriverCases,
   '#289 G5 attempt cancellation via Owner CLI and worker entry: before_launch',
@@ -155,7 +176,7 @@ void test('#480 CI matrix publishes the PostgreSQL admission shards', () => {
   assert.ok(matrix);
   const { include } = JSON.parse(matrix) as { include: { name: string; script: string; title: string; minimum: number }[] };
   const { roster } = policySchema.parse(JSON.parse(readFileSync(new URL('tools/trusted-admission/policy.json', root), 'utf8')));
-  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 15], ['b-publication-reconcile', 12], ['b-recovery', 10],
+  const expected = [['a-entry', 12], ['a', 203], ['b-publication', 15], ['b-publication-reconcile', 29], ['b-recovery', 10],
     ['b-recovery-resume', 6], ['c', 11]] as const;
   assert.deepEqual(include.filter(({ name }) => name.startsWith('integration-postgres-')).map(({ name }) => name),
     expected.map(([suffix]) => `integration-postgres-${suffix}`));
@@ -195,7 +216,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
 
   for (const [suffix, script, title, minimum, expected] of [
     ['b:publication', publication, 'PostgreSQL G5 publication', 15, publicationCases],
-    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 12, reconciliationCases],
+    ['b:publication:reconcile', reconcile, 'PostgreSQL G5 publication reconciliation', 29, reconciliationCases],
     ['b:recovery', recovery, 'PostgreSQL G5 recovery', 10, recoveryCases],
     ['b:recovery:resume', recoveryResume, 'PostgreSQL G5 recovery resume', 6, recoveryResumeCases],
     ['c', c, 'PostgreSQL G5 ordered pilot admission', 11, slotCCases],
@@ -220,7 +241,7 @@ void test('#409 package entries register each PostgreSQL case once in its assign
     }
   }
 
-  assert.equal(observedG5Cases.size, 54);
+  assert.equal(observedG5Cases.size, 71);
   assert.ok(slotA.every(name => !observedG5Cases.has(name)));
   assert.ok(!slotA.includes(diagnosticCase));
   assert.deepEqual(slotA.sort(), [...slotACases].sort());
@@ -230,8 +251,9 @@ void test('#409 package entries register each PostgreSQL case once in its assign
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 0).map(({ name }) => name),
     ['PostgreSQL G5 cancellation and publication']);
   assert.deepEqual(legacyCases.filter(({ depth }) => depth === 4).map(({ name }) => name).sort(),
-    // Split-only cases (#443, #504, #246) register only under a named publication group.
-    [...reconciliationCases.filter(name => name !== delegationReservationCase && !goalDriverCases.includes(name)),
+    // Split-only cases (#443, #504, #246, #575) register only under a named publication group.
+    [...reconciliationCases.filter(name => name !== delegationReservationCase && !goalDriverCases.includes(name)
+      && !critiqueCases.includes(name)),
       ...publicationCases.filter(name => !name.startsWith('#443/') && name !== qualificationCase && !delegationCases.includes(name)),
       ...recoveryCases].sort());
   const files = [aEntry, a, publication, reconcile, recovery, recoveryResume, c].map(script => script.split(' ').at(-1));

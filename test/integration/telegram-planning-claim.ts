@@ -24,8 +24,10 @@ const sqlState = (error: unknown) => error instanceof Error && 'code' in error ?
 // Temporal production case projects it for real.
 export async function telegramPlanningClaimCases({ admin, goal, other, owner, commission, liveCases }: {
   admin: ConnectionPool; goal: GoalPath; other: GoalPath; owner: TenantContext;
-  // Storage commit 1: cases that need this live attempt run before the manifest revision moves.
-  liveCases?: (receipt: PlanningClaimReceipt, claimRef: PlanningClaimRef, claims: TelegramPlanningClaims) => Promise<unknown>;
+  // Storage commit 1 and the budget cases: they need both live attempts, so they run once the second Goal is claimed and
+  // before its grants expire or are revoked. The function they return runs after the revocation below.
+  liveCases?: (receipt: PlanningClaimReceipt, claimRef: PlanningClaimRef, claims: TelegramPlanningClaims,
+    other: { receipt: PlanningClaimReceipt; claimRef: PlanningClaimRef }) => Promise<(() => Promise<void>) | void>;
   commission: { workerBroker: PrincipalBroker<unknown>; worker: TenantContext;
     readerBroker: { transactions: Pick<ConnectionBroker, 'run'> }; reader: TenantContext; binding: PlanningClaimsBinding;
     install: (revision: number) => Promise<unknown> };
@@ -212,6 +214,7 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
   assert.equal(await attempts.verify(otherRef), true);
   await assert.rejects(attempts.verify({ ...claimRef, grantSetDigest: otherReceipt.grantSetDigest }), { message: 'planning_grant_set_mismatch' });
   await assert.rejects(attempts.verify({ ...otherRef, grantId: receipt.grant.grantId }), { message: 'planning_unclaimable' });
+  const revokedCases = liveCases ? await liveCases(receipt, claimRef, claims, { receipt: otherReceipt, claimRef: otherRef }) : undefined;
 
   // Expiry and revocation of one provider grant park the attempt (live and replay), on the second Goal. The expiry is
   // written by the superuser on both stored tuples (nobody else may), then restored.
@@ -241,6 +244,7 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
   await assert.rejects(attempts.verify(otherRef), { message: 'planning_grant_revoked' });
   assert.deepEqual(await claimTelegramPlanning(workerBroker.transactions, worker, otherInput, binding), { kind: 'parked', code: 'grant_revoked' });
   assert.deepEqual(await counts(other), minted);
+  if (revokedCases) await revokedCases();
   // The first attempt is untouched by the second's revocation.
   assert.equal(await attempts.verify(claimRef), true);
 
@@ -296,7 +300,6 @@ export async function telegramPlanningClaimCases({ admin, goal, other, owner, co
       (error: unknown) => sqlState(error) === '42501');
   }
 
-  if (liveCases) await liveCases(receipt, claimRef, claims);
   // A new manifest revision wins over the receipt: the replay parks and mints nothing.
   await commission.install(3);
   assert.deepEqual(await claimTelegramPlanning(workerBroker.transactions, worker, input, binding), { kind: 'parked', code: 'manifest_changed' });

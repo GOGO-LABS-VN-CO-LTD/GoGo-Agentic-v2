@@ -24,6 +24,7 @@ import { seedTelegramPollOperator } from './telegram-long-poll.ts';
 import { telegramPlanningClaimCases } from './telegram-planning-claim.ts';
 import { telegramPlanningCommissionCases } from './telegram-planning-commission.ts';
 import { telegramPlanningTurnCases } from './telegram-planning-turns.ts';
+import { prepareClaimedSynthesis, telegramPlanningStartCases } from './telegram-planning-start.ts';
 
 const text = (updateId: number, body: string, topicId: number, overrides: Record<string, unknown> = {}) => ({ update_id: updateId,
   message: { message_id: updateId, date: 1_766_448_000 + updateId, text: body, from: { id: Number(address.userId), is_bot: false },
@@ -139,9 +140,15 @@ export async function telegramProductionLaneCase(t: TestContext, { admin, app, j
   await intakeEvidenceCases(admin, app, commissioned, stored, route, 1);
   // TGP-P1b step 2: the planning manifest commission and the worker membership, on the same database and Goal.
   const commission = await telegramPlanningCommissionCases({ admin, app, journal, owner, route, goal: goal(501) });
-  // Storage commit 1: snapshot pin, canonical synthesis turn and start refusal on the live attempt of goal(501).
+  // Storage commit 1: snapshot pin, canonical synthesis turn and start refusal on the live attempt of goal(501); then the
+  // budget cases on both live attempts (goal(501) and goal(503)), whose revocation case runs after goal(503) is revoked.
   await telegramPlanningClaimCases({ admin, goal: goal(501), other: goal(503), owner, commission,
-    liveCases: (receipt, claimRef, claims) => telegramPlanningTurnCases({ admin, goal: goal(501), receipt, claimRef, claims,
-      worker: commission.worker, workerBroker: commission.workerBroker, binding: commission.binding }) });
+    liveCases: async (receipt, claimRef, claims, other) => {
+      const commissioned = { admin, claims, worker: commission.worker, workerBroker: commission.workerBroker, binding: commission.binding };
+      const { turn } = await telegramPlanningTurnCases({ ...commissioned, goal: goal(501), receipt, claimRef });
+      const second = await prepareClaimedSynthesis(commissioned, { goal: goal(503), ...other });
+      return telegramPlanningStartCases(commissioned, { goal: goal(501), receipt, claimRef, turn, turnDigest: canonicalDigest(turn) },
+        { goal: goal(503), ...other, ...second });
+    } });
   t.diagnostic(JSON.stringify({ starts: starts.length, replies: sent.length }));
 }
